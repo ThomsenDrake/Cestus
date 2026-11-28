@@ -719,6 +719,17 @@ function wrapSdkError(prefix: string, error: unknown): HelixClientError {
   );
 }
 
+export function storedNodesFromReadRows(
+  rows: unknown,
+  databaseName: string,
+  label: string
+): readonly StoredHelixNode[] {
+  if (!Array.isArray(rows)) {
+    return Object.freeze([]);
+  }
+  return Object.freeze(rows.map((row) => decodeStoredNode(row, databaseName, label)));
+}
+
 function decodeStoredNode(raw: unknown, fallbackDb: string, fallbackLabel: string): StoredHelixNode {
   const record = asRecord(raw);
   const properties = extractScalarProperties(record);

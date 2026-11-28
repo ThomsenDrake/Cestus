@@ -279,6 +279,98 @@ count is unchanged.
 
 ---
 
+## Read-only cross-agency passage query
+
+`npm run helix:query` searches `Passage.text` on the configured Helix endpoint
+(default `http://127.0.0.1:6969`, or `CESTUS_HELIX_URL`). It is read-only: it
+sends `POST /v2/query` read batches only, and it does not write to Helix or
+open `ledger/ontology.sqlite`. `DO_NOT_TRACK` and `HELIX_TELEMETRY_LEVEL` are
+not required for this command.
+
+The traversal is the same shape used for the I-4 corridor term check: Passage
+nodes in the workspace database whose `text` contains any of the `--contains`
+terms (`Predicate.or` of `Predicate.contains`, case-sensitive). Document and
+Agency nodes are then read in that same database. Each hit's `agencyName` is
+`Agency.name`. The document ingest-time label snapshot is not used.
+`documentId` is the Document stable key (`doc:<evidenceId>`). `contentHash`
+comes from the Document node when that node is present.
+
+`--workspace` is a portable workspace root (the database id is read from
+`cestus-workspace.json`) or a database id such as `ws_i4_corridor`.
+`--agency` keeps hits whose `Agency.name` matches (case-insensitive) or whose
+`sourceCollectionId` matches exactly. `--min-agencies N` does not drop hits; it
+sets `summary.spansMinAgencies` to whether the distinct agencies in the hits
+are at least N. Omit `--json` for the human-readable report.
+
+Reproduce the 287(g) / WSO / Task Force Model search against the I-4 workspace:
+
+```bash
+CESTUS_HELIX_URL=http://127.0.0.1:6969 \
+npm run helix:query -- \
+  --workspace /srv/cestus/i4-workspace \
+  --contains "287(g)" \
+  --contains "287g" \
+  --contains "WSO" \
+  --contains "Task Force Model" \
+  --min-agencies 2 \
+  --json
+```
+
+The same query addressed by database id, without mounting a workspace root:
+
+```bash
+npm run helix:query -- \
+  --workspace ws_i4_corridor \
+  --contains "287(g)" \
+  --contains "287g" \
+  --contains "WSO" \
+  --contains "Task Force Model"
+```
+
+`--json` prints a report of this shape (counts and hits depend on the live
+graph; this example is only the contract):
+
+```json
+{
+  "ok": true,
+  "endpoint": "http://127.0.0.1:6969",
+  "database": "ws_i4_corridor",
+  "terms": ["287(g)", "287g", "WSO", "Task Force Model"],
+  "agency": null,
+  "minAgencies": 2,
+  "summary": {
+    "hitCount": 1,
+    "agencyCount": 1,
+    "spansMinAgencies": false,
+    "hitsByAgency": [
+      {
+        "agencyName": "Seminole County Sheriff",
+        "sourceCollectionId": "src_seminole_sheriff",
+        "hitCount": 1
+      }
+    ]
+  },
+  "hits": [
+    {
+      "passageId": "passage:ev_example:parse_1:0",
+      "locator": "{\"kind\":\"page\",\"page\":3}",
+      "snippet": "...287(g) task force...",
+      "documentId": "doc:ev_example",
+      "evidenceId": "ev_example",
+      "contentHash": "sha256:<64 hex chars>",
+      "sourceCollectionId": "src_seminole_sheriff",
+      "agencyName": "Seminole County Sheriff"
+    }
+  ]
+}
+```
+
+`summary.hitsByAgency` lists one row per agency (plus an unknown-agency row
+when a hit has no source collection). `summary.agencyCount` counts identified
+agencies only.
+
+---
+
 ## Fronting With Tailscale Later
 
 HelixDB itself stays bound to `127.0.0.1:6969` because the standalone server
