@@ -1,0 +1,283 @@
+import {
+  readNodesByLabel,
+  readNodesContainingAny,
+  type HelixReadClient,
+  type ScalarPropertyValue,
+  type StoredHelixNode
+} from "../../helix-contrib/src/index.js";
+
+export interface HelixPassageHit {
+  readonly passageId: string;
+  readonly locator: string | null;
+  readonly snippet: string;
+  readonly documentId: string | null;
+  readonly evidenceId: string | null;
+  readonly contentHash: string | null;
+  readonly sourceCollectionId: string | null;
+  readonly agencyName: string | null;
+}
+
+export interface HelixPassageAgencyCount {
+  readonly agencyName: string | null;
+  readonly sourceCollectionId: string | null;
+  readonly hitCount: number;
+}
+
+export interface HelixPassageQuerySummary {
+  readonly hitCount: number;
+  readonly agencyCount: number;
+  readonly spansMinAgencies: boolean | null;
+  readonly hitsByAgency: readonly HelixPassageAgencyCount[];
+}
+
+export interface HelixPassageQueryResult {
+  readonly databaseName: string;
+  readonly terms: readonly string[];
+  readonly agency: string | null;
+  readonly minAgencies: number | null;
+  readonly summary: HelixPassageQuerySummary;
+  readonly hits: readonly HelixPassageHit[];
+}
+
+export interface HelixQueryReport {
+  readonly ok: true;
+  readonly endpoint: string;
+  readonly database: string;
+  readonly terms: readonly string[];
+  readonly agency: string | null;
+  readonly minAgencies: number | null;
+  readonly summary: HelixPassageQuerySummary;
+  readonly hits: readonly HelixPassageHit[];
+}
+
+export interface HelixPassageQueryInput {
+  readonly databaseName: string;
+  readonly terms: readonly string[];
+  readonly agency?: string;
+  readonly minAgencies?: number;
+}
+
+const SNIPPET_CONTEXT = 80;
+
+export async function queryHelixPassages(
+  client: HelixReadClient,
+  input: HelixPassageQueryInput
+): Promise<HelixPassageQueryResult> {
+  if (input.databaseName.trim().length === 0) {
+    throw new Error("databaseName must be a non-empty string.");
+  }
+  if (input.terms.length === 0 || input.terms.some((term) => term.length === 0)) {
+    throw new Error("At least one non-empty --contains term is required.");
+  }
+  if (input.agency !== undefined && input.agency.trim().length === 0) {
+    throw new Error("agency filter must be a non-empty string.");
+  }
+  if (
+    input.minAgencies !== undefined &&
+    (!Number.isSafeInteger(input.minAgencies) || input.minAgencies < 1)
+  ) {
+    throw new Error("minAgencies must be an integer greater than or equal to 1.");
+  }
+
+  const [passages, documents, agencies] = await Promise.all([
+    readNodesContainingAny(client, {
+      label: "Passage",
+      databaseName: input.databaseName,
+      property: "text",
+      terms: input.terms,
+      binding: "passages"
+    }),
+    readNodesByLabel(client, input.databaseName, "Document"),
+    readNodesByLabel(client, input.databaseName, "Agency")
+  ]);
+
+  const documentsByEvidence = indexDocuments(documents);
+  const agenciesBySource = indexAgencies(agencies);
+  const hits: HelixPassageHit[] = [];
+  for (const passage of passages) {
+    const passageId = passage.stableKey.length > 0 ? passage.stableKey : (passage.engineId ?? "");
+    if (passageId.length === 0) {
+      continue;
+    }
+    const evidenceId =
+      stringProp(passage.properties.evidenceId) ?? stringProp(passage.properties.sourceId) ?? null;
+    const document = evidenceId === null ? undefined : documentsByEvidence.get(evidenceId);
+    const sourceCollectionId =
+      document === undefined ? null : (stringProp(document.properties.sourceCollectionId) ?? null);
+    const agency = sourceCollectionId === null ? undefined : agenciesBySource.get(sourceCollectionId);
+    // Agency.name is the producing-agency label. The document's ingest-time label snapshot is not read.
+    const agencyName = agency === undefined ? null : (stringProp(agency.properties.name) ?? null);
+    const contentHash =
+      (document === undefined ? undefined : stringProp(document.properties.contentHash)) ??
+      stringProp(passage.properties.contentHash) ??
+      null;
+    const hit: HelixPassageHit = {
+      passageId,
+      locator: stringProp(passage.properties.locator) ?? null,
+      snippet: passageSnippet(stringProp(passage.properties.text) ?? "", input.terms),
+      documentId: document === undefined || document.stableKey.length === 0 ? null : document.stableKey,
+      evidenceId,
+      contentHash,
+      sourceCollectionId,
+      agencyName
+    };
+    if (input.agency !== undefined && !agencyMatches(hit, input.agency)) {
+      continue;
+    }
+    hits.push(hit);
+  }
+
+  hits.sort(
+    (left, right) =>
+      compareNullable(left.agencyName, right.agencyName) ||
+      compareNullable(left.sourceCollectionId, right.sourceCollectionId) ||
+      compareNullable(left.documentId, right.documentId) ||
+      left.passageId.localeCompare(right.passageId) ||
+      compareNullable(left.locator, right.locator)
+  );
+
+  const minAgencies = input.minAgencies ?? null;
+  return Object.freeze({
+    databaseName: input.databaseName,
+    terms: Object.freeze([...input.terms]),
+    agency: input.agency ?? null,
+    minAgencies,
+    summary: summarize(hits, minAgencies),
+    hits: Object.freeze(hits.map((hit) => Object.freeze(hit)))
+  });
+}
+
+export function toHelixQueryReport(result: HelixPassageQueryResult, endpoint: string): HelixQueryReport {
+  return Object.freeze({
+    ok: true,
+    endpoint,
+    database: result.databaseName,
+    terms: result.terms,
+    agency: result.agency,
+    minAgencies: result.minAgencies,
+    summary: result.summary,
+    hits: result.hits
+  });
+}
+
+function indexDocuments(nodes: readonly StoredHelixNode[]): Map<string, StoredHelixNode> {
+  const byEvidence = new Map<string, StoredHelixNode>();
+  for (const document of nodes) {
+    const evidenceId = stringProp(document.properties.evidenceId) ?? stringProp(document.properties.sourceId);
+    if (evidenceId === undefined) {
+      continue;
+    }
+    const existing = byEvidence.get(evidenceId);
+    if (existing === undefined || (document.stableKey === `doc:${evidenceId}` && existing.stableKey !== `doc:${evidenceId}`)) {
+      byEvidence.set(evidenceId, document);
+    }
+  }
+  return byEvidence;
+}
+
+function indexAgencies(nodes: readonly StoredHelixNode[]): Map<string, StoredHelixNode> {
+  const bySource = new Map<string, StoredHelixNode>();
+  for (const agency of nodes) {
+    const sourceCollectionId = stringProp(agency.properties.sourceCollectionId);
+    if (sourceCollectionId === undefined) {
+      continue;
+    }
+    const existing = bySource.get(sourceCollectionId);
+    if (existing === undefined || labelRevision(agency) >= labelRevision(existing)) {
+      bySource.set(sourceCollectionId, agency);
+    }
+  }
+  return bySource;
+}
+
+function labelRevision(node: StoredHelixNode): number {
+  const value = node.properties.labelRevision;
+  return typeof value === "number" && Number.isFinite(value) ? value : 0;
+}
+
+function summarize(hits: readonly HelixPassageHit[], minAgencies: number | null): HelixPassageQuerySummary {
+  const buckets = new Map<string, { agencyName: string | null; sourceCollectionId: string | null; hitCount: number }>();
+  for (const hit of hits) {
+    const key =
+      hit.sourceCollectionId !== null
+        ? `id:${hit.sourceCollectionId}`
+        : hit.agencyName !== null
+          ? `name:${hit.agencyName}`
+          : "unknown";
+    const existing = buckets.get(key);
+    if (existing === undefined) {
+      buckets.set(key, {
+        agencyName: hit.agencyName,
+        sourceCollectionId: hit.sourceCollectionId,
+        hitCount: 1
+      });
+    } else {
+      existing.hitCount += 1;
+      if (existing.agencyName === null && hit.agencyName !== null) {
+        existing.agencyName = hit.agencyName;
+      }
+    }
+  }
+  const hitsByAgency = [...buckets.values()]
+    .map((row) => Object.freeze({ ...row }))
+    .sort(
+      (left, right) =>
+        compareNullable(left.agencyName, right.agencyName) ||
+        compareNullable(left.sourceCollectionId, right.sourceCollectionId)
+    );
+  const agencyCount = hitsByAgency.filter((row) => row.sourceCollectionId !== null || row.agencyName !== null).length;
+  return Object.freeze({
+    hitCount: hits.length,
+    agencyCount,
+    spansMinAgencies: minAgencies === null ? null : agencyCount >= minAgencies,
+    hitsByAgency: Object.freeze(hitsByAgency)
+  });
+}
+
+function agencyMatches(hit: HelixPassageHit, filter: string): boolean {
+  if (hit.sourceCollectionId === filter) {
+    return true;
+  }
+  if (hit.agencyName === null) {
+    return false;
+  }
+  return hit.agencyName.localeCompare(filter, "en", { sensitivity: "accent" }) === 0;
+}
+
+function passageSnippet(text: string, terms: readonly string[]): string {
+  let matchAt = -1;
+  let matchLength = 0;
+  for (const term of terms) {
+    const found = text.indexOf(term);
+    if (found !== -1 && (matchAt === -1 || found < matchAt)) {
+      matchAt = found;
+      matchLength = term.length;
+    }
+  }
+  const start = matchAt === -1 ? 0 : Math.max(0, matchAt - SNIPPET_CONTEXT);
+  const end =
+    matchAt === -1
+      ? Math.min(text.length, SNIPPET_CONTEXT * 2)
+      : Math.min(text.length, matchAt + matchLength + SNIPPET_CONTEXT);
+  const window = text.slice(start, end).replace(/\s+/g, " ").trim();
+  const prefix = start > 0 ? "..." : "";
+  const suffix = end < text.length ? "..." : "";
+  return `${prefix}${window}${suffix}`;
+}
+
+function stringProp(value: ScalarPropertyValue | undefined): string | undefined {
+  return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
+function compareNullable(left: string | null, right: string | null): number {
+  if (left === right) {
+    return 0;
+  }
+  if (left === null) {
+    return 1;
+  }
+  if (right === null) {
+    return -1;
+  }
+  return left.localeCompare(right);
+}

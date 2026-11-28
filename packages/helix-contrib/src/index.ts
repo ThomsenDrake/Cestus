@@ -25,6 +25,7 @@ export {
   InMemoryHelixGraphTransport,
   assertTelemetryDisabled,
   isTelemetryDisabledEnv,
+  storedNodesFromReadRows,
   type HelixClientOptions,
   type HelixDiagnosticCheck,
   type HelixDiagnosticsReport,
@@ -35,6 +36,13 @@ export {
   type StoredHelixEdge,
   type StoredHelixNode
 } from "./client.js";
+export {
+  buildPropertyContainsAnyBatch,
+  readNodesByLabel,
+  readNodesContainingAny,
+  type HelixReadClient,
+  type PropertyContainsAnyQuery
+} from "./read-query.js";
 export {
   HelixProvenanceError,
   isValidContentHash,
