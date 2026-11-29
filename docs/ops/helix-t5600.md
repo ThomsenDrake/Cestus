@@ -37,8 +37,10 @@ Justification:
 
 - Linux `x86_64` with Docker Engine + Docker Compose v2 (`docker compose version`)
 - Node.js 22+ and npm (`npm ci` run in this repo)
-- Poppler tools for PDF extraction (`sudo apt-get install -y poppler-utils` —
-  provides `pdfinfo` and `pdftotext`; no cloud OCR is ever used)
+- Poppler tools for local PDF extraction (`sudo apt-get install -y poppler-utils` —
+  provides `pdfinfo` and `pdftotext`). Mistral OCR is a separate approved step
+  later in this runbook. It is not part of bringing Helix up, and it is not a
+  Tesseract or `ocrmypdf` pass.
 - Tailscale installed and authenticated (Cestus `local-runtime` binds to the
   T5600 tailnet IP; HelixDB stays strictly on `127.0.0.1:6969`)
 
@@ -452,6 +454,61 @@ agencies only. When `--allow-stale` was required, the same object includes
 the requested cap.
 
 ---
+
+## Mistral OCR for zero-text and locally failed PDFs
+
+Poppler remains the parser for text-bearing PDFs. Use this section only when a
+file's latest local result has no passages, or `ingestion.parse.failed` reports
+the local 32 MiB, 500-page, or 30-second limit, and you have decided that file
+may leave the machine. Do not point these commands at the real I-4 corpus until
+that decision is made for each file. A file over 50 MiB or 1,000 pages is not
+sent. PDFs inside those caps are sent in windows of at most 50 pages. Each
+window repeats the original PDF bytes; the approval result reports
+`repeatedTransferBytes`.
+
+The key is `MISTRAL_API_KEY` in the environment of the process that runs the
+job. Do not put it in a command argument, a ledger event, or a test.
+
+1. Finish local import and `parse` for the workspace so each file has a local
+   result. Read the evidence id and `contentHash` from that result.
+2. Approve one file. The command prints the page count, the zero-based windows,
+   and the repeated-transfer total. It does not call Mistral.
+
+```bash
+node packages/ingestion/bin/cestus-ingest.mjs ingest approve-mistral-ocr \
+  --workspace /srv/cestus/i4-workspace \
+  --evidence ev_REPLACE \
+  --content-hash sha256:REPLACE \
+  --approved-by actor_REPLACE \
+  --region-retention "REPLACE with the region and retention terms you accept for this file."
+```
+
+3. Read that JSON. If `callCount` is not what you intend to pay for, stop.
+4. Run the approved job. `--calls` must equal the printed `callCount`.
+
+```bash
+MISTRAL_API_KEY="REPLACE" \
+node packages/ingestion/bin/cestus-ingest.mjs ingest run-mistral-ocr \
+  --workspace /srv/cestus/i4-workspace \
+  --evidence ev_REPLACE \
+  --approval evt_REPLACE \
+  --calls REPLACE
+```
+
+5. Confirm the new `ingestion.parse.completed` event names parser `mistral-ocr`,
+   an `outputHash`, and `coverageStatus`. The derivative at that hash has
+   `extractor.engine` and `extractor.engineVersion` set to the concrete model
+   string from the provider, not `mistral-ocr-latest`, plus `pageConfidence`
+   and zero-based `ocrBlocks`. Passage locators stay 1-based PDF pages.
+6. Run the same `run-mistral-ocr` command again. It must report
+   `"networkCalls": 0`.
+7. Rebuild the projection. The SQLite event count stays the same, and the
+   passage stable keys and span hashes match the previous rebuild. Rebuild
+   reads the stored derivative and does not call Mistral.
+
+`.xlsx` files are not OCR. After `parse`, a workbook's passages are cached
+cells. A formula without a cached value is an empty cell. A file that is not a
+workbook remains `ingestion.parse.failed` with the unsupported message.
 
 ## Fronting With Tailscale Later
 

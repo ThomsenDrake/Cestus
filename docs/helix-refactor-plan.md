@@ -103,7 +103,7 @@ These stay in SQLite and are not mirrored into Helix except as an optional point
 - JSON-LD export (`packages/ontology/src/jsonld-export.ts`). Remains a ledger projection.
 - Optimistic concurrency (`expectedGlobalEventCount`, stream sequence). Helix has single-request write batches. It has no equivalent of the ledger's global revision. The ledger check remains the lock. Helix apply is idempotent on `authorityId`.
 - Operator-status command policy (`packages/operator-status/src/contracts.ts`). The forbidden-text patterns already reject "projection rebuild" and destructive ledger/ontology phrases in operator copy. The cockpit does not gain a button whose label is that phrase. The human runs the existing workspace-ops command.
-- OCR. `packages/ingestion/src/extraction.ts` records a textless PDF page as partial coverage and does not OCR. A scanned page has no passage to attach. That is an ingestion limit, not a Helix schema.
+- OCR. Poppler still records a textless PDF page as partial coverage and does not OCR. Mistral OCR is a second parse job. The operator decision on 2026-11-29 selects that provider and retires the "no cloud OCR" line in this plan. The Helix schema is unchanged: a completed derivative becomes `Passage` nodes on rebuild, and rebuild does not call Mistral.
 
 ## Per-package changes
 
@@ -118,7 +118,7 @@ These stay in SQLite and are not mirrored into Helix except as an optional point
 | `packages/workspace-ops/src/projection-rebuild.ts`, `node-runner.ts` | The placeholder builder (`workspace-ops.projection-placeholder.v1` in `node-runner.ts`) for one named projection becomes "replay the ledger into Helix, write a fingerprint manifest under the projection root". Rebuild still reads the ledger and still uses a temp path before promote for that manifest. It does not open the ledger read-write. | `preservationCheck`, readiness failure blocks the rebuild. |
 | `packages/local-runtime/src/ontology-http-routes.ts`, `knowledge-http-routes.ts`, `investigation-http-routes.ts` | Production reader is Helix. Tests inject the pure reader. Helix down → 503, not a silent ledger scan. | Route paths. Draft/send behavior elsewhere is untouched. |
 | `packages/local-runtime/src/ingestion-http-routes.ts` | No route change required. `POST /api/ingestion/parse/run` already calls `runParseJobs`. | |
-| `packages/ingestion/src/cli.ts`, `runtime.ts` | Additive only: a `parse` command that calls the existing `runParseJobs`, and a visible `imp_` rejection. Today `importBatchIdSchema` is `^imp_[a-zA-Z0-9_-]+$` (`contracts.ts`) and `approveRawImport` turns a schema throw into `INGESTION_RUNTIME_INTERNAL` (`runtime.ts`). The CLI has no `parse` command. | Register, dry-run, approve, import, Poppler extractors, no cloud OCR. |
+| `packages/ingestion/src/cli.ts`, `runtime.ts` | `parse` calls `runParseJobs`. `approve-mistral-ocr` and `run-mistral-ocr` are the exact-byte Mistral lane and are not the Poppler command. | Register, dry-run, approve, import, Poppler extractors, and the separate Mistral OCR approval. |
 | `packages/ingestion/src/central-fl-ice-preview.ts`, `packages/ontology-bootstrap/` | Not on this path. The preview targets an unmounted legacy SSD and is not exported from the ingestion index. Bootstrap's fake runtime records no side effects. Neither is wired to Helix. | Left in tree until a later deletion; not extended. |
 | `packages/prr/`, `packages/ui/`, `packages/agent/` | No structural rewrite. They keep appending ledger events. The ontology UI follows whatever `/api/ontology/knowledge` returns. | Human send gate, report truth boundary. |
 
@@ -184,7 +184,7 @@ Done when all of these are true:
 
 ### 3. Every produced I-4 document is loaded, and three cross-agency queries are source-checked
 
-Depends on: milestone 2, and on the three produced sets. How many of those files are scans is unverified. A scan with no text layer still counts as loaded only when its `Document` node and its unextracted marker exist. It cannot support a source-checked hit. If every produced file is a scan, this milestone is not done until local OCR (a separate v1 ingestion workstream, not this refactor) has written a derivative and the passages carry that derivative's hash and the original evidence id. Cloud OCR is out.
+Depends on: milestone 2, and on the three produced sets. How many of those files are scans is unverified. A scan with no text layer still counts as loaded only when its `Document` node and its unextracted marker exist. It cannot support a source-checked hit. If every produced file is a scan, this milestone is not done until an approved Mistral OCR derivative exists and the passages carry that derivative's hash and the original evidence id. Tesseract and `ocrmypdf` are not the fallback.
 
 Done when all of these are true:
 

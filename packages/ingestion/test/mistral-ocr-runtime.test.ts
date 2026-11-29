@@ -1,0 +1,178 @@
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { InMemoryHelixGraphTransport, prepareTextSpanNode } from "../../helix-contrib/src/index.js";
+import { planHelixReplayFromLedger, rebuildHelixFromLedger } from "../../ontology/src/helix-adapter.js";
+import { extractionArtifactSchema } from "../../ontology/src/extraction-contracts.js";
+import { sha256ContentHash } from "../../helix-contrib/src/provenance.js";
+import { createIngestionRuntime } from "../src/runtime.js";
+import { buildIngestionProjection } from "../src/projection.js";
+import type { MistralOcrCall } from "../src/mistral-ocr.js";
+import { syntheticPdf } from "./fixtures/synthetic-pdf.js";
+import { createFakeMountedWorkspace } from "./runtime-test-helpers.js";
+import { readFileSync } from "node:fs";
+import { strToU8, zipSync } from "fflate";
+
+const actor = { id: "actor_extraction_test", kind: "human" as const, label: "Extraction test" };
+const recorded = JSON.parse(readFileSync(new URL("./fixtures/mistral-ocr-page.json", import.meta.url), "utf8")) as { pages: Array<{ index: number; markdown: string }> };
+const disclosure = "Mistral processes this file in the European Union under the operator's published retention schedule.";
+const roots: string[] = [];
+afterEach(() => {
+  vi.unstubAllGlobals();
+  roots.splice(0).forEach((root) => rmSync(root, { force: true, recursive: true }));
+});
+
+function transport() {
+  const calls: MistralOcrCall[] = [];
+  return {
+    calls,
+    ready: () => true,
+    recognize: vi.fn(async (call: MistralOcrCall) => {
+      calls.push({ ...call, bytes: Buffer.from(call.bytes) });
+      if (call.pages === undefined) return structuredClone(recorded);
+      return {
+        model: "mistral-ocr-2505",
+        usage_info: { pages_processed: call.pages.length, doc_size_bytes: null },
+        pages: call.pages.map((index) => ({
+          ...structuredClone(recorded.pages[0]),
+          index,
+          markdown: `Page ${index} detainer`,
+          blocks: [{ type: "text", content: `Page ${index} detainer`, top_left_x: 0, top_left_y: 0, bottom_right_x: 10, bottom_right_y: 10 }],
+          confidence_scores: {
+            average_page_confidence_score: 0.8,
+            word_confidence_scores: [{ confidence: 0.8, start_index: 0, text: `Page ${index} detainer` }]
+          }
+        }))
+      };
+    })
+  };
+}
+
+async function imported(name: string, bytes: Buffer) {
+  vi.stubGlobal("fetch", () => { throw new Error("network"); });
+  const workspace = createFakeMountedWorkspace();
+  roots.push(workspace.rootDir);
+  const sourceRoot = join(workspace.rootDir, "source");
+  mkdirSync(sourceRoot);
+  writeFileSync(join(sourceRoot, name), bytes);
+  const client = transport();
+  const runtime = createIngestionRuntime({
+    mountedWorkspace: workspace,
+    actor,
+    mistralOcr: {
+      transport: client,
+      countPdfPages: async (content) => content.toString("latin1").match(/\/Type\s*\/Page(?!s)/g)?.length ?? 0
+    }
+  });
+  await runtime.registerSource({ sourceCollectionId: "src_test", label: "Synthetic", rootUri: `file://${sourceRoot}`, sourceRoot });
+  await runtime.dryRunScan({ sourceCollectionId: "src_test", scanBatchId: "scan_one" });
+  await runtime.approveRawImport({ sourceCollectionId: "src_test", scanBatchId: "scan_one", importBatchId: "imp_one", approvedBy: actor.id });
+  await runtime.importApproved({ sourceCollectionId: "src_test", scanBatchId: "scan_one", importBatchId: "imp_one" });
+  return { workspace, runtime, client };
+}
+
+describe("approved Mistral OCR", () => {
+  it("stores a concrete-model derivative, then reruns and rebuilds with no network call", async () => {
+    const { workspace, runtime, client } = await imported("scan.pdf", syntheticPdf([{ imageOnly: true }]));
+    await runtime.runParseJobs({});
+    const local = [...buildIngestionProjection(await workspace.ledger.readAll()).parseJobs.values()][0]!;
+    expect(local.parser).toMatchObject({ name: "cestus-local-extraction", version: "1.1.0" });
+    expect(local.coverageStatus).toBe("partial");
+    const evidence = buildIngestionProjection(await workspace.ledger.readAll()).evidenceById.get(local.evidenceId)!;
+    const approved = await runtime.approveMistralOcr({ evidenceId: evidence.evidenceId, contentHash: evidence.contentHash, approvedBy: actor.id, regionRetention: disclosure });
+    expect(approved).toMatchObject({ ok: true, plan: { pageCount: 1, callCount: 1, repeatedTransferBytes: evidence.sizeBytes } });
+    expect((await workspace.ledger.readAll()).some((event) => event.type === "ingestion.provider.approved")).toBe(false);
+    if (!approved.ok) throw new Error(approved.error.message);
+    const first = await runtime.runMistralOcr({ evidenceId: evidence.evidenceId, approvalEventId: approved.eventIds[0]!, acknowledgedCallCount: approved.plan.callCount });
+    expect(first).toMatchObject({ ok: true, networkCalls: 1 });
+    if (!first.ok) throw new Error(first.error.message);
+    expect(client.calls).toHaveLength(1);
+    expect(client.calls[0]?.pages).toEqual([0]);
+    expect(JSON.stringify(client.calls)).not.toContain("MISTRAL_API_KEY");
+    const artifact = extractionArtifactSchema.parse(JSON.parse((await workspace.derivativeStore.get(first.job.outputHash as `sha256:${string}`)).toString("utf8")));
+    expect(artifact.extractor).toMatchObject({ engine: "mistral-ocr-2505", engineVersion: "mistral-ocr-2505" });
+    expect(artifact.pageConfidence).toEqual([{ page: 1, confidence: 0.8 }]);
+    expect(artifact.ocrBlocks?.[0]?.page).toBe(0);
+    expect(artifact.passages[0]?.locator).toMatchObject({ kind: "pdf", page: 1 });
+    const completed = (await workspace.ledger.readAll()).find((event) => event.type === "ingestion.parse.completed" && event.payload.parseJobId === first.job.parseJobId);
+    expect(completed?.payload).toMatchObject({ parser: { name: "mistral-ocr", version: "1.0.0" }, outputHash: first.job.outputHash, coverageStatus: "complete" });
+
+    const eventsBeforeRerun = await workspace.ledger.readAll();
+    const second = await runtime.runMistralOcr({ evidenceId: evidence.evidenceId, approvalEventId: approved.eventIds[0]!, acknowledgedCallCount: 1 });
+    expect(second).toMatchObject({ ok: true, networkCalls: 0, job: { parseJobId: first.job.parseJobId, outputHash: first.job.outputHash } });
+    expect(client.recognize).toHaveBeenCalledTimes(1);
+    expect(await workspace.ledger.readAll()).toEqual(eventsBeforeRerun);
+
+    const events = await workspace.ledger.readAll();
+    const input = { events, databaseName: "ws_ocr", blobStore: workspace.blobStore, derivativeStore: workspace.derivativeStore };
+    const spans = (plan: Awaited<ReturnType<typeof planHelixReplayFromLedger>>) => plan.entries.filter((entry) => entry.kind === "text-span").map((entry) => {
+      const prepared = prepareTextSpanNode(entry);
+      return { stableKey: prepared.stableKey, spanHash: prepared.spanHash, locator: prepared.locator };
+    });
+    const firstPlan = await planHelixReplayFromLedger(input);
+    const secondPlan = await planHelixReplayFromLedger(input);
+    expect(spans(secondPlan)).toEqual(spans(firstPlan));
+    expect(spans(firstPlan).map((span) => span.stableKey)).toEqual([`passage:${evidence.evidenceId}:${first.job.parseJobId}:0`]);
+    expect(spans(firstPlan)[0]?.spanHash).toBe(sha256ContentHash(artifact.passages[0]!.text));
+    const rebuilt = await rebuildHelixFromLedger({ ...input, transport: new InMemoryHelixGraphTransport() });
+    expect(rebuilt.ledgerEventCount).toBe(events.length);
+    expect((await workspace.ledger.readAll()).length).toBe(events.length);
+    expect(client.recognize).toHaveBeenCalledTimes(1);
+  });
+
+  it("chunks a 120-page PDF into 50-page windows and does not call again on rerun", async () => {
+    const { workspace, runtime, client } = await imported("large.pdf", syntheticPdf(Array.from({ length: 120 }, () => ({ imageOnly: true }))));
+    const evidence = [...buildIngestionProjection(await workspace.ledger.readAll()).evidenceById.values()][0]!;
+    const approved = await runtime.approveMistralOcr({ evidenceId: evidence.evidenceId, contentHash: evidence.contentHash, approvedBy: actor.id, regionRetention: disclosure });
+    if (!approved.ok) throw new Error(approved.error.message);
+    expect(approved.plan.windows).toEqual([{ firstPage: 0, lastPage: 49 }, { firstPage: 50, lastPage: 99 }, { firstPage: 100, lastPage: 119 }]);
+    expect(approved.plan.repeatedTransferBytes).toBe(evidence.sizeBytes * 3);
+    const ran = await runtime.runMistralOcr({ evidenceId: evidence.evidenceId, approvalEventId: approved.eventIds[0]!, acknowledgedCallCount: 3 });
+    expect(ran).toMatchObject({ ok: true, networkCalls: 3 });
+    expect(client.calls.map((call) => call.pages)).toEqual([Array.from({ length: 50 }, (_, index) => index), Array.from({ length: 50 }, (_, index) => index + 50), Array.from({ length: 20 }, (_, index) => index + 100)]);
+    const again = await runtime.runMistralOcr({ evidenceId: evidence.evidenceId, approvalEventId: approved.eventIds[0]!, acknowledgedCallCount: 3 });
+    expect(again).toMatchObject({ ok: true, networkCalls: 0 });
+    expect(client.recognize).toHaveBeenCalledTimes(3);
+  });
+
+  it("does not send bytes when the approval hash or page cap does not match", async () => {
+    const { workspace, runtime, client } = await imported("scan.pdf", syntheticPdf([{ imageOnly: true }]));
+    const evidence = [...buildIngestionProjection(await workspace.ledger.readAll()).evidenceById.values()][0]!;
+    expect(await runtime.approveMistralOcr({ evidenceId: evidence.evidenceId, contentHash: `sha256:${"cd".repeat(32)}`, approvedBy: actor.id, regionRetention: disclosure })).toMatchObject({ ok: false, error: { code: "INGESTION_OCR_SEND_BLOCKED" } });
+    const runtimeOverCap = createIngestionRuntime({
+      mountedWorkspace: workspace,
+      actor,
+      mistralOcr: { transport: client, countPdfPages: async () => 1001 }
+    });
+    expect(await runtimeOverCap.approveMistralOcr({ evidenceId: evidence.evidenceId, contentHash: evidence.contentHash, approvedBy: actor.id, regionRetention: disclosure })).toMatchObject({ ok: false, error: { code: "INGESTION_OCR_SEND_BLOCKED" } });
+    expect(client.recognize).not.toHaveBeenCalled();
+    expect((await workspace.ledger.readAll()).some((event) => event.type === "ingestion.ocr.approved" || event.type === "ingestion.provider.approved")).toBe(false);
+  });
+
+  it("keeps a text-bearing PDF on Poppler and reads an xlsx workbook locally", async () => {
+    const { workspace, runtime, client } = await imported("notes.pdf", syntheticPdf(["Visible agreement text"]));
+    const sourceRoot = join(workspace.rootDir, "source");
+    writeFileSync(join(sourceRoot, "rates.xlsx"), Buffer.from(zipSync({
+      "xl/workbook.xml": strToU8(`<?xml version="1.0"?><workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Rates" sheetId="1" r:id="rId1"/></sheets></workbook>`),
+      "xl/_rels/workbook.xml.rels": strToU8(`<?xml version="1.0"?><Relationships><Relationship Id="rId1" Type="worksheet" Target="worksheets/sheet1.xml"/></Relationships>`),
+      "xl/sharedStrings.xml": strToU8(`<?xml version="1.0"?><sst><si><t>Housing per diem</t></si></sst>`),
+      "xl/worksheets/sheet1.xml": strToU8(`<?xml version="1.0"?><worksheet><sheetData><c r="A1" t="s"><v>0</v></c><c r="B1"><f>1+1</f></c></sheetData></worksheet>`)
+    })));
+    await runtime.dryRunScan({ sourceCollectionId: "src_test", scanBatchId: "scan_two" });
+    await runtime.approveRawImport({ sourceCollectionId: "src_test", scanBatchId: "scan_two", importBatchId: "imp_two", approvedBy: actor.id });
+    await runtime.importApproved({ sourceCollectionId: "src_test", scanBatchId: "scan_two", importBatchId: "imp_two" });
+    expect(await runtime.runParseJobs({})).toMatchObject({ ok: true });
+    const projection = buildIngestionProjection(await workspace.ledger.readAll());
+    const jobs = [...projection.parseJobs.values()];
+    const pdf = jobs.find((job) => projection.evidenceById.get(job.evidenceId)?.mediaType === "application/pdf")!;
+    const sheet = jobs.find((job) => projection.evidenceById.get(job.evidenceId)?.mediaType !== "application/pdf")!;
+    const pdfArtifact = extractionArtifactSchema.parse(JSON.parse((await workspace.derivativeStore.get(pdf.outputHash as `sha256:${string}`)).toString("utf8")));
+    const sheetArtifact = extractionArtifactSchema.parse(JSON.parse((await workspace.derivativeStore.get(sheet.outputHash as `sha256:${string}`)).toString("utf8")));
+    expect(pdfArtifact.extractor.engine).toBe("poppler-pdftotext");
+    expect(sheetArtifact.passages).toEqual([
+      { locator: { kind: "xlsx", sheet: 1, row: 1, column: 1, valueView: "cached" }, text: "Housing per diem" },
+      { locator: { kind: "xlsx", sheet: 1, row: 1, column: 2, valueView: "formula-without-cache" }, text: "" }
+    ]);
+    expect(client.recognize).not.toHaveBeenCalled();
+  });
+});
