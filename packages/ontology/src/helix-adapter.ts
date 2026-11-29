@@ -191,14 +191,11 @@ export async function planHelixReplayFromLedger(
   const firstLinkBySourceId = new Map<string, KnowledgeEventOf<"ingestion.evidence.linked">>();
   const linkByEvidenceId = new Map<string, KnowledgeEventOf<"ingestion.evidence.linked">>();
   const ingestedByEvidenceId = new Map<string, KnowledgeEventOf<"evidence.ingested">>();
-  const latestParseCompletedByEvidenceId = new Map<
-    string,
-    { readonly ordinal: number; readonly event: KnowledgeEventOf<"ingestion.parse.completed"> }
-  >();
-  const latestParseFailedByEvidenceId = new Map<
-    string,
-    { readonly ordinal: number; readonly event: KnowledgeEventOf<"ingestion.parse.failed"> }
-  >();
+  const jobTerminalById = new Map<string, {
+    readonly ordinal: number;
+    readonly event: KnowledgeEventOf<"ingestion.parse.completed"> | KnowledgeEventOf<"ingestion.parse.failed">;
+  }>();
+  const jobIdsByEvidenceId = new Map<string, string[]>();
 
   for (let ordinal = 0; ordinal < events.length; ordinal += 1) {
     const event = events[ordinal]!;
@@ -227,10 +224,16 @@ export async function planHelixReplayFromLedger(
       }
     } else if (event.type === "evidence.ingested") {
       ingestedByEvidenceId.set(event.payload.evidenceId, event);
-    } else if (event.type === "ingestion.parse.completed") {
-      latestParseCompletedByEvidenceId.set(event.payload.evidenceId, { ordinal, event });
-    } else if (event.type === "ingestion.parse.failed") {
-      latestParseFailedByEvidenceId.set(event.payload.evidenceId, { ordinal, event });
+    } else if (event.type === "ingestion.parse.completed" || event.type === "ingestion.parse.failed") {
+      const previous = jobTerminalById.get(event.payload.parseJobId);
+      if (previous === undefined || ordinal >= previous.ordinal) {
+        jobTerminalById.set(event.payload.parseJobId, { ordinal, event });
+        const ids = jobIdsByEvidenceId.get(event.payload.evidenceId) ?? [];
+        if (!ids.includes(event.payload.parseJobId)) {
+          ids.push(event.payload.parseJobId);
+          jobIdsByEvidenceId.set(event.payload.evidenceId, ids);
+        }
+      }
     }
   }
 
@@ -424,18 +427,25 @@ export async function planHelixReplayFromLedger(
       });
     }
 
-    const completed = latestParseCompletedByEvidenceId.get(evidenceId);
-    const failed = latestParseFailedByEvidenceId.get(evidenceId);
+    let completed: { readonly ordinal: number; readonly event: KnowledgeEventOf<"ingestion.parse.completed"> } | undefined;
+    let failed: { readonly ordinal: number; readonly event: KnowledgeEventOf<"ingestion.parse.failed"> } | undefined;
+    for (const jobId of jobIdsByEvidenceId.get(evidenceId) ?? []) {
+      const terminal = jobTerminalById.get(jobId);
+      if (terminal === undefined) continue;
+      if (terminal.event.type === "ingestion.parse.completed") {
+        if (completed === undefined || terminal.ordinal >= completed.ordinal) completed = { ordinal: terminal.ordinal, event: terminal.event };
+      } else if (failed === undefined || terminal.ordinal >= failed.ordinal) {
+        failed = { ordinal: terminal.ordinal, event: terminal.event };
+      }
+    }
 
     let extractionStatus: HelixDocumentSummary["extractionStatus"] = "unextracted";
     let unextracted = true;
     let passageCount = 0;
     let parseFailureMessage: string | undefined;
 
-    if (
-      completed !== undefined &&
-      (failed === undefined || completed.ordinal >= failed.ordinal)
-    ) {
+    // A later failure of a different parse job does not hide a completed derivative.
+    if (completed !== undefined) {
       let artifact: ExtractionArtifact | undefined;
       if (
         completed.event.payload.outputMediaType === extractionMediaType &&

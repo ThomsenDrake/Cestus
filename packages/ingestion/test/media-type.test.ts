@@ -13,6 +13,13 @@ describe("ingestionMediaTypeForPath", () => {
     ["page.html", "text/html"],
     ["page.htm", "text/html"],
     ["source.pdf", "application/pdf"],
+    ["rates.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"],
+    ["scan.png", "image/png"],
+    ["scan.jpg", "image/jpeg"],
+    ["scan.jpeg", "image/jpeg"],
+    ["scan.webp", "image/webp"],
+    ["scan.tif", "image/tiff"],
+    ["scan.tiff", "image/tiff"],
     ["opaque.bin", "application/octet-stream"]
   ])("classifies %s as %s", (sourcePath, expectedMediaType) => {
     expect(ingestionMediaTypeForPath(sourcePath)).toBe(expectedMediaType);

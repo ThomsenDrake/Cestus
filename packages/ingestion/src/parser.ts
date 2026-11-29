@@ -150,7 +150,9 @@ export class LocalParseService {
   async completeExtraction(input: CreateLocalParseJobInput, artifact: ExtractionArtifact): Promise<KnowledgeEventOf<"ingestion.parse.completed">> {
     const parsed = extractionArtifactSchema.parse(artifact);
     if (parsed.evidenceId !== input.evidenceId || parsed.extractionId !== input.parseJobId) throw new Error("Extraction identity mismatch");
-    return this.completeTextParse({ ...input, text: JSON.stringify(parsed), outputMediaType: extractionMediaType, ...(parsed.pdfCoverage === undefined ? {} : { coverageStatus: parsed.pdfCoverage.status }) });
+    const imageCoverage = parsed.format === "image" ? (parsed.passages.length > 0 ? "complete" as const : "partial" as const) : undefined;
+    const coverageStatus = parsed.pdfCoverage?.status ?? imageCoverage;
+    return this.completeTextParse({ ...input, text: JSON.stringify(parsed), outputMediaType: extractionMediaType, ...(coverageStatus === undefined ? {} : { coverageStatus }) });
   }
 
   async completeTextParse(input: CompleteTextParseInput): Promise<KnowledgeEventOf<"ingestion.parse.completed">> {

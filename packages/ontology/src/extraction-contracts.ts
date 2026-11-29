@@ -6,13 +6,62 @@ const span = { block: z.number().int().positive(), start: z.number().int().nonne
 export const evidenceLocatorSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("text"), ...span }).strict(),
   z.object({ kind: z.literal("pdf"), page: z.number().int().positive(), ...span }).strict(),
-  z.object({ kind: z.literal("csv"), row: z.number().int().positive(), column: z.number().int().positive() }).strict()
-]).refine((locator) => locator.kind === "csv" || locator.end >= locator.start, "Span end must not precede its start.");
+  z.object({ kind: z.literal("csv"), row: z.number().int().positive(), column: z.number().int().positive() }).strict(),
+  z.object({
+    kind: z.literal("xlsx"),
+    sheet: z.number().int().positive(),
+    row: z.number().int().positive(),
+    column: z.number().int().positive(),
+    valueView: z.enum(["cached", "formula-without-cache"])
+  }).strict()
+]).refine((locator) => locator.kind === "csv" || locator.kind === "xlsx" || locator.end >= locator.start, "Span end must not precede its start.");
 /** Embedded-text coverage only; a page with text can still contain unextracted visual evidence. */
 export const pdfCoverageSchema = z.object({
   status: z.enum(["complete", "partial"]),
-  pages: z.array(z.object({ page: z.number().int().positive(), status: z.enum(["text-extracted", "unextracted"]) }).strict()).min(1).max(500)
+  pages: z.array(z.object({ page: z.number().int().positive(), status: z.enum(["text-extracted", "unextracted"]) }).strict()).min(1).max(1_000)
 }).strict();
+const ocrRangeSchema = z.object({
+  start: z.number().int().nonnegative(),
+  end: z.number().int().nonnegative()
+}).strict().refine((range) => range.end >= range.start, "Range end must not precede its start.");
+export const ocrPageBlockSchema = z.object({
+  page: z.number().int().nonnegative(),
+  blockOrdinal: z.number().int().nonnegative(),
+  blockType: z.enum(["text", "list", "image", "table", "title", "equation", "caption", "code", "references", "aside_text", "header", "footer", "signature"]),
+  box: z.object({
+    x0: z.number().finite(),
+    y0: z.number().finite(),
+    x1: z.number().finite(),
+    y1: z.number().finite()
+  }).strict().refine((box) => box.x0 <= box.x1 && box.y0 <= box.y1, "Box corners must be ordered.").nullable(),
+  markdownRange: z.object({
+    unit: z.literal("utf8-byte"),
+    start: z.number().int().nonnegative(),
+    end: z.number().int().nonnegative()
+  }).strict().refine((range) => range.end >= range.start, "Markdown range end must not precede its start."),
+  tableLocator: z.object({
+    tableOrdinal: z.number().int().nonnegative(),
+    rowStart: z.number().int().nonnegative(),
+    rowEnd: z.number().int().nonnegative(),
+    columnStart: z.number().int().nonnegative(),
+    columnEnd: z.number().int().nonnegative()
+  }).strict().refine((table) => table.rowEnd >= table.rowStart && table.columnEnd >= table.columnStart, "Table range end must not precede its start.").nullable(),
+  wordRange: ocrRangeSchema,
+  wordConfidence: z.array(z.number().finite().min(0).max(1)).max(500_000),
+  dimensions: z.object({
+    width: z.number().int().nonnegative(),
+    height: z.number().int().nonnegative()
+  }).strict().nullable(),
+  invocationId: identity,
+  windowId: identity
+}).strict().superRefine((block, ctx) => {
+  if (block.invocationId === block.windowId) ctx.addIssue({ code: "custom", message: "OCR invocation and window identities must differ." });
+  if (block.wordConfidence.length !== block.wordRange.end - block.wordRange.start) ctx.addIssue({ code: "custom", message: "Word confidence must cover the word range." });
+});
+export const pageConfidenceSchema = z.array(z.object({
+  page: z.number().int().positive(),
+  confidence: z.number().finite().min(0).max(1)
+}).strict()).min(1).max(1_000);
 export type PdfCoverage = z.infer<typeof pdfCoverageSchema>;
 export const extractionArtifactSchema = z.object({
   schemaVersion: z.literal("evidence-extraction.v1"),
@@ -20,11 +69,22 @@ export const extractionArtifactSchema = z.object({
   evidenceId: z.string().regex(/^ev_[a-zA-Z0-9_-]+$/),
   sourceContentHash: hash,
   extractor: z.object({ name: identity, version: identity, engine: identity.optional(), engineVersion: identity.optional() }).strict(),
-  format: z.enum(["text", "csv", "pdf"]),
+  format: z.enum(["text", "csv", "pdf", "xlsx", "image"]),
   text: z.string().max(8_000_000),
   pdfCoverage: pdfCoverageSchema.optional(),
+  pageConfidence: pageConfidenceSchema.optional(),
+  ocrBlocks: z.array(ocrPageBlockSchema).max(100_000).optional(),
   passages: z.array(z.object({ locator: evidenceLocatorSchema, text: z.string().max(8_000_000) }).strict()).max(100_000)
 }).strict().superRefine((artifact, ctx) => {
+  if (artifact.format === "image") {
+    if (artifact.pdfCoverage !== undefined) ctx.addIssue({ code: "custom", message: "Image derivatives do not use PDF page coverage." });
+    if (artifact.pageConfidence?.length !== 1 || artifact.pageConfidence[0]?.page !== 1) ctx.addIssue({ code: "custom", message: "An image derivative records confidence for page 1." });
+    if (artifact.passages.some((passage) => passage.locator.kind !== "pdf" || passage.locator.page !== 1)) ctx.addIssue({ code: "custom", message: "Image passages use a single page 1 locator." });
+  }
+  if (artifact.pageConfidence !== undefined) {
+    if (artifact.pageConfidence.some((page, index) => page.page !== index + 1)) ctx.addIssue({ code: "custom", message: "Page confidence must follow 1-based page order." });
+    if (artifact.pdfCoverage !== undefined && artifact.pageConfidence.length !== artifact.pdfCoverage.pages.length) ctx.addIssue({ code: "custom", message: "Page confidence must cover every PDF page." });
+  }
   const coverage = artifact.pdfCoverage;
   if (coverage === undefined) return; // Existing immutable v1 artifacts predate coverage metadata.
   if (artifact.format !== "pdf") ctx.addIssue({ code: "custom", message: "Page coverage requires PDF format." });
@@ -43,6 +103,9 @@ export type ExtractionArtifact = z.infer<typeof extractionArtifactSchema>;
 export type EvidenceLocator = z.infer<typeof evidenceLocatorSchema>;
 export const extractionMediaType = "application/vnd.cestus.extraction+json";
 export const localExtractorIdentity = { name: "cestus-local-extraction", version: "1.1.0" } as const;
+export const mistralOcrParserIdentity = { name: "mistral-ocr", version: "1.0.0" } as const;
+export const mistralOcrEndpoint = "https://api.mistral.ai/v1/ocr" as const;
+export const mistralOcrModelAlias = "mistral-ocr-latest" as const;
 
 /** Workspace-wide references deliberately carry no case-owned identity. */
 export const boundedEvidenceReferenceSchema = z.object({
