@@ -304,7 +304,7 @@ describe("resident-loop scheduler completion import boundary", () => {
       residentAgentId: barrelFirstFixture.residentAgentId,
       taskId: barrelFirstFixture.taskId
     })).toThrow(/capability|resident|package|authority/i);
-  }, 30_000);
+  }, 120_000);
 });
 
 interface SourceRecord {

@@ -1,5 +1,5 @@
 /** @vitest-environment jsdom */
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../src/App.js";
 import { createStaticEvidenceWorkspaceAdapter } from "../src/evidence/evidence-adapter.js";
@@ -62,7 +62,12 @@ describe("App evidence citation routing", () => {
   it("restores a bookmarked non-first record before evidence loading completes", async () => {
     setHash(citation); mount();
     await expectCitedRecord();
-    expect(fetch).toHaveBeenCalledWith("/api/evidence/ev_ing_blocked/content?extractionId=extraction_saved", expect.anything());
+    await waitFor(() => {
+      expect(fetch).toHaveBeenCalledWith(
+        "/api/evidence/ev_ing_blocked/content?extractionId=extraction_saved",
+        expect.anything()
+      );
+    });
   });
 
   it("opens a saved citation from Command on hashchange and preserves module navigation", async () => {
