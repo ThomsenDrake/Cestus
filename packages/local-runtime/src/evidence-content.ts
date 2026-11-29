@@ -147,7 +147,10 @@ export async function resolveExternalDocumentSelection(workspace: MountedWorkspa
   authorizeEvidence(events, selection.evidenceId, actor);
   const governance = buildGovernanceProjection(events).evidenceGovernance.get(selection.evidenceId);
   const publicSafe = governance?.currentTags.get("public_safe");
-  if (publicSafe?.status !== "active" || publicSafe.source !== "human" || !events.some(event => event.id === publicSafe.eventId && event.type === "evidence.governance.reviewed") || restrictedExportTags.some(tag => governance?.currentTags.get(tag)?.status === "active")) throw new EvidenceContentError(403, "Review this evidence as public_safe and resolve restricted classifications before external processing.");
+  // knowledge.local_extraction.authorized is intentionally not read here.
+  // A workspace local-only policy never turns non-public evidence into public_safe
+  // and never authorizes this external selection.
+  if (publicSafe?.status !== "active" || publicSafe.source !== "human" || !events.some(event => event.id === publicSafe.eventId && event.type === "evidence.governance.reviewed") || restrictedExportTags.some(tag => governance?.currentTags.get(tag)?.status === "active")) throw new EvidenceContentError(403, "Review this evidence as public_safe and resolve restricted classifications before external processing. A local-only extraction authorization does not grant an external provider.");
   const indexes = selection.passageIndexes;
   if (!indexes.length || indexes.length > 100 || new Set(indexes).size !== indexes.length || indexes.some(index => !Number.isInteger(index) || index < 0 || !content.extraction!.passages[index])) throw new EvidenceContentError(400, "Select 1–100 exact existing passages.");
   const policyEvents = events.filter(event => ("evidenceId" in event.payload && event.payload.evidenceId === selection.evidenceId) || event.type === "governance.policy.installed");

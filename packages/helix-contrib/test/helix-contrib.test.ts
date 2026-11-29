@@ -3,6 +3,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
+  buildCitationEdge,
   AppendOnlyHelixWriter,
   EndpointAllowlist,
   HelixAllowlistError,
@@ -65,6 +66,23 @@ describe("helix-contrib provenance and text spans", () => {
     expect(span.spanHash).toBe(sha256ContentHash("Hello world."));
     expect(span.provenance.locator).toBe("page=1;block=1;start=0;end=12");
     expect(span.properties.locator).toBe("page=1;block=1;start=0;end=12");
+  });
+
+  it("records a citation as a quote hash and does not copy the quote onto the edge", () => {
+    const quote = "48 dollars per diem";
+    const edge = buildCitationEdge({
+      edgeLabel: "CITES",
+      stableKey: "cites:record:span",
+      from: { label: "Record", stableKey: "record:1" },
+      to: { label: "TextSpan", stableKey: "span:1" },
+      provenance: BASE_PROVENANCE,
+      quote,
+      properties: { passageKey: "span:1" }
+    });
+    expect(edge.properties?.quoteHash).toBe(sha256ContentHash(quote));
+    expect(edge.properties?.passageKey).toBe("span:1");
+    expect(JSON.stringify(edge)).not.toContain(quote);
+    expect(() => buildCitationEdge({ ...edge, quote: "" })).toThrow(HelixProvenanceError);
   });
 });
 

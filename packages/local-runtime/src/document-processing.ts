@@ -316,6 +316,8 @@ export class DocumentProcessingService {
   }
   private async resolve(selection: DocumentSelection, actor: ActorRef): Promise<ResolvedDocumentSelection> {
     const value = await this.options.resolveSelection(selection, actor);
+    // External knowledge-extraction.v1 stays public_safe only. Do not consult
+    // knowledge.local_extraction.authorized; that gate cannot satisfy this check.
     if (value.evidenceId !== selection.evidenceId || value.extractionId !== selection.extractionId || value.classification !== "public_safe" ||
       !value.classificationEventId || !value.reviewEventId || !value.policyRevision ||
       !/^sha256:[a-f0-9]{64}$/.test(value.sourceHash) || !/^sha256:[a-f0-9]{64}$/.test(value.extractionHash) ||
