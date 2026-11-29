@@ -9,6 +9,14 @@ import {
   type Traversal,
   type WriteBatch
 } from "@helix-db/helix-db";
+import { executeInMemoryRead, executeInMemoryTextIndexWrite } from "./in-memory-read.js";
+import {
+  InMemoryTextIndexRegistry,
+  createNodeTextIndex,
+  dropNodeTextIndex as dropNodeTextIndexOnServer,
+  recreateNodeTextIndex as recreateNodeTextIndexOnServer,
+  type NodeTextIndexSpec
+} from "./text-index.js";
 import type { ScalarPropertyValue } from "./text-span.js";
 
 export type HelixEnv = Readonly<Record<string, string | undefined>>;
@@ -95,6 +103,9 @@ export interface HelixGraphTransport {
   insertEdge(input: InsertHelixEdgeInput): Promise<StoredHelixEdge>;
   dropDatabase(databaseName: string): Promise<void>;
   dropSyntheticNode(databaseName: string, label: string, stableKey: string): Promise<void>;
+  ensureNodeTextIndex(spec: NodeTextIndexSpec): Promise<void>;
+  dropNodeTextIndex(spec: NodeTextIndexSpec): Promise<void>;
+  recreateNodeTextIndex(spec: NodeTextIndexSpec): Promise<void>;
 }
 
 export class HelixTelemetryPreconditionError extends Error {
@@ -470,6 +481,20 @@ export class HttpHelixGraphTransport implements HelixGraphTransport {
     await this.client.executeWrite(batch);
   }
 
+  async ensureNodeTextIndex(spec: NodeTextIndexSpec): Promise<void> {
+    await createNodeTextIndex(this.client, spec);
+  }
+
+  dropNodeTextIndex(spec: NodeTextIndexSpec): Promise<void> {
+    this.assertWritePreconditions();
+    return dropNodeTextIndexOnServer(this.client, spec);
+  }
+
+  recreateNodeTextIndex(spec: NodeTextIndexSpec): Promise<void> {
+    this.assertWritePreconditions();
+    return recreateNodeTextIndexOnServer(this.client, spec);
+  }
+
   close(): Promise<void> {
     return this.client.close();
   }
@@ -482,6 +507,7 @@ export class InMemoryHelixGraphTransport implements HelixGraphTransport {
   private nextEngineId = 1;
   private readonly nodes: StoredHelixNode[] = [];
   private readonly edges: StoredHelixEdge[] = [];
+  private readonly textIndexes = new InMemoryTextIndexRegistry();
 
   constructor(options: { readonly endpoint?: string; readonly env?: HelixEnv } = {}) {
     this.endpoint = options.endpoint ?? "memory://helix-test";
@@ -635,6 +661,39 @@ export class InMemoryHelixGraphTransport implements HelixGraphTransport {
     });
     this.edges.push(edge);
     return edge;
+  }
+
+  async ensureNodeTextIndex(spec: NodeTextIndexSpec): Promise<void> {
+    this.assertWritePreconditions();
+    this.assertHealthy();
+    this.textIndexes.ensure(spec);
+  }
+
+  async dropNodeTextIndex(spec: NodeTextIndexSpec): Promise<void> {
+    this.assertWritePreconditions();
+    this.assertHealthy();
+    this.textIndexes.drop(spec);
+  }
+
+  async recreateNodeTextIndex(spec: NodeTextIndexSpec): Promise<void> {
+    await this.dropNodeTextIndex(spec);
+    await this.ensureNodeTextIndex(spec);
+  }
+
+  hasActiveNodeTextIndex(label: string, property: string): boolean {
+    return this.textIndexes.isActive(label, property);
+  }
+
+  async executeRead<R = Record<string, unknown>>(batch: ReadBatch): Promise<R> {
+    this.assertHealthy();
+    return executeInMemoryRead(this.nodes, batch) as R;
+  }
+
+  async executeWrite<R = Record<string, unknown>>(batch: WriteBatch): Promise<R> {
+    this.assertWritePreconditions();
+    this.assertHealthy();
+    executeInMemoryTextIndexWrite(this.textIndexes, batch);
+    return {} as R;
   }
 
   async dropDatabase(databaseName: string): Promise<void> {
