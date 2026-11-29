@@ -113,9 +113,11 @@ export interface QuotedExactNumber {
 
 /**
  * A quoted number whose exact digits are one standalone token.
- * A hyphen between tokens is a separator, not a sign. Leading zeros,
- * decimals that do not print back to those digits, and integers outside
- * `Number.MAX_SAFE_INTEGER` are not matches.
+ * `$` is currency, not part of the value. Trailing fractional zeros are
+ * insignificant, so `12.50` and `12.5` are the same value and `1,234.00`
+ * is `1234`. A hyphen between tokens is a separator, not a sign. Leading
+ * zeros, decimals that do not print back after stripping those zeros, and
+ * integers outside `Number.MAX_SAFE_INTEGER` are not matches.
  */
 export function findQuotedExactNumbers(quote: string): QuotedExactNumber[] {
   const found: QuotedExactNumber[] = [];
@@ -126,24 +128,54 @@ export function findQuotedExactNumbers(quote: string): QuotedExactNumber[] {
     const canonical = body.replaceAll(",", "");
     const whole = canonical.split(".")[0] ?? "";
     if (whole.length > 1 && whole.startsWith("0")) continue;
-    let start = bodyStart;
-    let sign: "" | "+" | "-" = "";
-    if (bodyStart > 0 && (quote[bodyStart - 1] === "+" || quote[bodyStart - 1] === "-")) {
-      const beforeSign = quote[bodyStart - 2] ?? "";
-      if (!/[\p{L}\p{N}_,\-]/u.test(beforeSign)) {
-        sign = quote[bodyStart - 1] as "+" | "-";
-        start = bodyStart - 1;
-      }
-    }
+    const prefix = readNumberPrefix(quote, bodyStart);
     const end = bodyStart + body.length;
-    if (!isStandaloneNumberToken(quote, start, end)) continue;
-    const signed = `${sign === "-" ? "-" : ""}${canonical}`;
-    const numeric = Number(signed);
-    if (!Number.isFinite(numeric) || String(numeric) !== signed) continue;
-    if (!canonical.includes(".") && !Number.isSafeInteger(numeric)) continue;
-    found.push({ start, end, value: numeric });
+    if (!isStandaloneNumberToken(quote, prefix.start, end)) continue;
+    const printed = `${prefix.sign === "-" ? "-" : ""}${stripTrailingFractionalZeros(canonical)}`;
+    const numeric = Number(`${prefix.sign === "-" ? "-" : ""}${canonical}`);
+    if (!Number.isFinite(numeric) || String(numeric) !== printed) continue;
+    if (!printed.includes(".") && !Number.isSafeInteger(numeric)) continue;
+    found.push({ start: prefix.start, end, value: numeric });
   }
   return found;
+}
+
+function readNumberPrefix(quote: string, bodyStart: number): { start: number; sign: "" | "+" | "-" } {
+  let start = bodyStart;
+  let sign: "" | "+" | "-" = "";
+  const takeDollar = () => {
+    if (quote[start - 1] !== "$") return;
+    const before = quote[start - 2] ?? "";
+    if (isNumberGlue(before) || before === "$") return;
+    start -= 1;
+  };
+  const takeSign = () => {
+    const mark = quote[start - 1];
+    if (mark !== "+" && mark !== "-") return;
+    const before = quote[start - 2] ?? "";
+    if (isNumberGlue(before)) return;
+    sign = mark;
+    start -= 1;
+  };
+  if (quote[start - 1] === "+" || quote[start - 1] === "-") {
+    takeSign();
+    takeDollar();
+  } else if (quote[start - 1] === "$") {
+    takeDollar();
+    takeSign();
+  }
+  return { start, sign };
+}
+
+function stripTrailingFractionalZeros(digits: string): string {
+  if (!digits.includes(".")) return digits;
+  const [whole, fraction = ""] = digits.split(".");
+  const trimmed = fraction.replace(/0+$/, "");
+  return trimmed.length === 0 ? whole! : `${whole}.${trimmed}`;
+}
+
+function isNumberGlue(character: string): boolean {
+  return /[\p{L}\p{N}_,\-]/u.test(character);
 }
 
 function isStandaloneNumberToken(quote: string, start: number, end: number): boolean {
