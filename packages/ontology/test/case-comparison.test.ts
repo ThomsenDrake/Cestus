@@ -23,6 +23,7 @@ function fixture() {
     bindings: [],
     bindingHistory: [],
     lineage: [],
+    localExtraction: { posture: "absent", externalProviders: "separately-approved" },
     entities: [],
     relationships: [],
     occurrences: [],

@@ -24,6 +24,10 @@ import {
 } from "./extraction-contracts.js";
 import { buildGovernanceProjection } from "./governance-projection.js";
 import {
+  applyVersion2KnowledgeProjection,
+  helixPassageStableKey
+} from "./helix-knowledge-replay.js";
+import {
   buildOntologyWorkspaceReadDto,
   type OntologyAssertionReadDto,
   type OntologyDocumentReadDto,
@@ -50,6 +54,9 @@ export const CESTUS_HELIX_ALLOWLIST = new EndpointAllowlist([
   { fromLabel: "Document", edgeLabel: "HAS_PASSAGE", toLabel: "Passage" },
   { fromLabel: "Document", edgeLabel: "HAS_EXTRACTION", toLabel: "ExtractionRecord" },
   { fromLabel: "Mention", edgeLabel: "BOUND_TO", toLabel: "Entity" },
+  { fromLabel: "Mention", edgeLabel: "CITES", toLabel: "Passage" },
+  { fromLabel: "Entity", edgeLabel: "CITES", toLabel: "Passage" },
+  { fromLabel: "Assertion", edgeLabel: "CITES", toLabel: "Passage" },
   { fromLabel: "Entity", edgeLabel: "paid", toLabel: "Entity" },
   { fromLabel: "Entity", edgeLabel: "awarded", toLabel: "Entity" },
   { fromLabel: "Entity", edgeLabel: "employed_by", toLabel: "Entity" },
@@ -327,6 +334,8 @@ export async function planHelixReplayFromLedger(
     });
   }
 
+  const passageStableKeys = new Set<string>();
+  const contentHashByEvidenceId = new Map<string, ContentHash>();
   const orderedEvidenceIds = [...ingestedByEvidenceId.keys()].sort((a, b) => a.localeCompare(b));
   for (const evidenceId of orderedEvidenceIds) {
     if (hiddenEvidenceIds.has(evidenceId)) {
@@ -334,6 +343,7 @@ export async function planHelixReplayFromLedger(
     }
     const ingested = ingestedByEvidenceId.get(evidenceId)!;
     const contentHash = ingested.payload.contentHash as ContentHash;
+    contentHashByEvidenceId.set(evidenceId, contentHash);
 
     // Verify canonical evidence bytes match the ledger contentHash when blobStore is provided.
     if (input.blobStore !== undefined) {
@@ -537,7 +547,8 @@ export async function planHelixReplayFromLedger(
       for (let passageIndex = 0; passageIndex < passages.length; passageIndex += 1) {
         const passage = passages[passageIndex]!;
         const locatorText = JSON.stringify(passage.locator);
-        const passageStableKey = `passage:${evidenceId}:${completed.event.payload.parseJobId}:${passageIndex}`;
+        const passageStableKey = helixPassageStableKey(evidenceId, completed.event.payload.parseJobId, passageIndex);
+        passageStableKeys.add(passageStableKey);
         const passageProvenance = {
           sourceId: evidenceId,
           contentHash,
@@ -634,6 +645,15 @@ export async function planHelixReplayFromLedger(
       if (hiddenEvidenceIds.has(assertion.evidenceId)) {
         continue;
       }
+      // Version-2 proposals stay in the ledger until a human accepts them.
+      // Version-1 proposed assertions remain so old ledgers keep their replay.
+      if (
+        assertion.reviewState !== "accepted" &&
+        assertion.citationScope === "passage" &&
+        assertion.packVersions.some((pack) => pack.name === "knowledge")
+      ) {
+        continue;
+      }
       const evidenceEvent = ingestedByEvidenceId.get(assertion.evidenceId);
       if (evidenceEvent === undefined) {
         continue;
@@ -728,7 +748,42 @@ export async function planHelixReplayFromLedger(
           packVersionsJson: JSON.stringify(relationship.packVersions)
         }
       });
+      if (
+        relationship.relationshipType !== "RELATES_TO" &&
+        CESTUS_HELIX_ALLOWLIST.isAllowed("Entity", relationship.relationshipType, "Entity")
+      ) {
+        entries.push({
+          kind: "edge",
+          edgeLabel: relationship.relationshipType,
+          stableKey: `${relationship.relationshipType}:${relationship.relationshipId}`,
+          from: { label: "Entity", stableKey: `entity:${relationship.fromEntityId}` },
+          to: { label: "Entity", stableKey: `entity:${relationship.toEntityId}` },
+          provenance: {
+            sourceId: primaryEvidenceId,
+            contentHash: evidenceEvent.payload.contentHash as ContentHash,
+            authorityId: relationship.eventIds.at(-1) ?? evidenceEvent.id
+          },
+          properties: {
+            relationshipId: relationship.relationshipId,
+            fromEntityId: relationship.fromEntityId,
+            toEntityId: relationship.toEntityId,
+            relationshipType: relationship.relationshipType,
+            reviewState: relationship.reviewState,
+            supportingAssertionIdsJson: JSON.stringify(relationship.supportingAssertionIds),
+            contradictingAssertionIdsJson: JSON.stringify(relationship.contradictingAssertionIds),
+            evidenceIdsJson: JSON.stringify(relationship.evidenceIds),
+            eventIdsJson: JSON.stringify(relationship.eventIds),
+            packVersionsJson: JSON.stringify(relationship.packVersions)
+          }
+        });
+      }
     }
+    applyVersion2KnowledgeProjection({
+      entries,
+      events,
+      passageStableKeys,
+      contentHashByEvidenceId
+    });
   }
 
   const lastEventId = events.at(-1)?.id ?? null;
