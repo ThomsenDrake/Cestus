@@ -26,6 +26,11 @@ export const mistralOcrLimits = {
 const blockTypes = ["text", "list", "image", "table", "title", "equation", "caption", "code", "references", "aside_text", "header", "footer", "signature"] as const;
 type OcrBlockType = typeof blockTypes[number];
 const unitInterval = z.number().finite().min(0).max(1);
+const wordConfidenceSchema = z.array(z.object({
+  confidence: unitInterval,
+  start_index: z.number().int().nonnegative(),
+  text: z.string().max(10_000).optional()
+}).strict()).max(mistralOcrLimits.maxWordConfidencePerWindow);
 
 export interface OcrWindowPlan {
   readonly firstPage: number;
@@ -146,11 +151,14 @@ export function createMistralOcrHttpTransport(env: NodeJS.ProcessEnv = process.e
       if (response.status >= 300 && response.status < 400) throw new Error("ocr-redirect");
       const raw = await response.text();
       if (raw.includes(key) || raw.length > mistralOcrLimits.maxResponseBytes || !response.ok) throw new Error("ocr-provider");
+      let parsed: unknown;
       try {
-        return JSON.parse(raw) as unknown;
+        parsed = JSON.parse(raw) as unknown;
       } catch {
         throw new Error("ocr-provider");
       }
+      if (valueContainsSecret(parsed, key)) throw new Error("ocr-provider");
+      return parsed;
     }
   };
 }
@@ -167,7 +175,7 @@ export interface ValidatedOcrPage {
   readonly index: number;
   readonly markdown: string;
   readonly confidence: number;
-  readonly dimensions: { readonly width: number; readonly height: number };
+  readonly dimensions: { readonly width: number; readonly height: number } | null;
   readonly words: readonly { readonly confidence: number; readonly startIndex: number }[];
   readonly blocks: readonly NormalizedBlock[];
 }
@@ -188,7 +196,7 @@ const providerResponseSchema = z.object({
       dpi: z.number().int().nonnegative().optional(),
       width: z.number().int().positive(),
       height: z.number().int().positive()
-    }).strict(),
+    }).strict().nullable().optional(),
     images: z.array(z.object({
       id: z.string().max(200).optional(),
       top_left_x: z.number().finite().nullable().optional(),
@@ -196,7 +204,7 @@ const providerResponseSchema = z.object({
       bottom_right_x: z.number().finite().nullable().optional(),
       bottom_right_y: z.number().finite().nullable().optional(),
       image_base64: z.union([z.string().max(0), z.null()]).optional(),
-      image_annotation: z.null().optional()
+      image_annotation: z.union([z.string().max(100_000), z.null()]).optional()
     }).strict()).max(10_000).optional(),
     blocks: z.array(z.object({
       type: z.enum(blockTypes),
@@ -216,13 +224,14 @@ const providerResponseSchema = z.object({
     confidence_scores: z.object({
       average_page_confidence_score: unitInterval.nullable().optional(),
       minimum_page_confidence_score: unitInterval.nullable().optional(),
-      word_confidence_scores: z.array(z.object({
-        confidence: unitInterval,
-        start_index: z.number().int().nonnegative(),
-        text: z.string().max(10_000).optional()
-      }).strict()).max(mistralOcrLimits.maxWordConfidencePerWindow).optional()
+      word_confidence_scores: wordConfidenceSchema.optional()
     }).strict().nullable().optional(),
-    tables: z.array(z.object({ id: z.string().max(200), content: z.string(), format: z.enum(["markdown", "html"]) }).strict()).max(10_000).optional(),
+    tables: z.array(z.object({
+      id: z.string().max(200),
+      content: z.string(),
+      format: z.enum(["markdown", "html"]),
+      word_confidence_scores: wordConfidenceSchema.optional()
+    }).strict()).max(10_000).optional(),
     hyperlinks: z.array(z.record(z.string(), z.union([z.string().max(4_000), z.number().finite(), z.boolean(), z.null()]))).max(10_000).optional()
   }).strict()).max(mistralOcrLimits.windowPages),
   usage_info: z.object({
@@ -230,6 +239,16 @@ const providerResponseSchema = z.object({
     doc_size_bytes: z.number().int().nullable().optional()
   }).strict()
 }).strict();
+
+export function valueContainsSecret(value: unknown, secret: string): boolean {
+  if (secret.length === 0) return false;
+  if (typeof value === "string") return value.includes(secret);
+  if (Array.isArray(value)) return value.some((item) => valueContainsSecret(item, secret));
+  if (value !== null && typeof value === "object") {
+    return Object.entries(value).some(([key, child]) => key.includes(secret) || valueContainsSecret(child, secret));
+  }
+  return false;
+}
 
 function rejectEmbeddedImages(value: unknown): void {
   if (Array.isArray(value)) {
@@ -290,7 +309,7 @@ export function validateMistralOcrResponse(raw: unknown, expectedPages: readonly
       index: page.index,
       markdown: canonical,
       confidence,
-      dimensions: { width: page.dimensions.width, height: page.dimensions.height },
+      dimensions: page.dimensions === null || page.dimensions === undefined ? null : { width: page.dimensions.width, height: page.dimensions.height },
       words: words.map((word) => ({ confidence: word.confidence, startIndex: word.start_index + prefix.length })),
       blocks
     };

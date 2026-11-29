@@ -158,6 +158,11 @@ describe("approved Mistral OCR", () => {
       "xl/sharedStrings.xml": strToU8(`<?xml version="1.0"?><sst><si><t>Housing per diem</t></si></sst>`),
       "xl/worksheets/sheet1.xml": strToU8(`<?xml version="1.0"?><worksheet><sheetData><c r="A1" t="s"><v>0</v></c><c r="B1"><f>1+1</f></c></sheetData></worksheet>`)
     })));
+    writeFileSync(join(sourceRoot, "formulas.xlsx"), Buffer.from(zipSync({
+      "xl/workbook.xml": strToU8(`<?xml version="1.0"?><workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Blank" sheetId="1" r:id="rId1"/></sheets></workbook>`),
+      "xl/_rels/workbook.xml.rels": strToU8(`<?xml version="1.0"?><Relationships><Relationship Id="rId1" Type="worksheet" Target="worksheets/sheet1.xml"/></Relationships>`),
+      "xl/worksheets/sheet1.xml": strToU8(`<?xml version="1.0"?><worksheet><sheetData><c r="A1"><f>1+1</f></c></sheetData></worksheet>`)
+    })));
     await runtime.dryRunScan({ sourceCollectionId: "src_test", scanBatchId: "scan_two" });
     await runtime.approveRawImport({ sourceCollectionId: "src_test", scanBatchId: "scan_two", importBatchId: "imp_two", approvedBy: actor.id });
     await runtime.importApproved({ sourceCollectionId: "src_test", scanBatchId: "scan_two", importBatchId: "imp_two" });
@@ -165,14 +170,21 @@ describe("approved Mistral OCR", () => {
     const projection = buildIngestionProjection(await workspace.ledger.readAll());
     const jobs = [...projection.parseJobs.values()];
     const pdf = jobs.find((job) => projection.evidenceById.get(job.evidenceId)?.mediaType === "application/pdf")!;
-    const sheet = jobs.find((job) => projection.evidenceById.get(job.evidenceId)?.mediaType !== "application/pdf")!;
+    const workbooks = await Promise.all(jobs.filter((job) => projection.evidenceById.get(job.evidenceId)?.mediaType === "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet").map(async (job) => ({
+      job,
+      artifact: extractionArtifactSchema.parse(JSON.parse((await workspace.derivativeStore.get(job.outputHash as `sha256:${string}`)).toString("utf8")))
+    })));
+    const sheetArtifact = workbooks.find((item) => item.artifact.passages.some((passage) => passage.text === "Housing per diem"))?.artifact;
+    const formula = workbooks.find((item) => item.artifact.passages.length === 0);
     const pdfArtifact = extractionArtifactSchema.parse(JSON.parse((await workspace.derivativeStore.get(pdf.outputHash as `sha256:${string}`)).toString("utf8")));
-    const sheetArtifact = extractionArtifactSchema.parse(JSON.parse((await workspace.derivativeStore.get(sheet.outputHash as `sha256:${string}`)).toString("utf8")));
     expect(pdfArtifact.extractor.engine).toBe("poppler-pdftotext");
-    expect(sheetArtifact.passages).toEqual([
-      { locator: { kind: "xlsx", sheet: 1, row: 1, column: 1, valueView: "cached" }, text: "Housing per diem" },
-      { locator: { kind: "xlsx", sheet: 1, row: 1, column: 2, valueView: "formula-without-cache" }, text: "" }
+    expect(sheetArtifact?.passages).toEqual([
+      { locator: { kind: "xlsx", sheet: 1, row: 1, column: 1, valueView: "cached" }, text: "Housing per diem" }
     ]);
+    expect(formula?.artifact.passages).toEqual([]);
+    const plan = await planHelixReplayFromLedger({ events: await workspace.ledger.readAll(), databaseName: "ws_xlsx", blobStore: workspace.blobStore, derivativeStore: workspace.derivativeStore });
+    expect(plan.documents.find((document) => document.evidenceId === formula?.job.evidenceId)).toMatchObject({ extractionStatus: "unextracted", passageCount: 0 });
+    expect(plan.entries.some((entry) => entry.kind === "text-span" && entry.provenance.sourceId === formula?.job.evidenceId)).toBe(false);
     expect(client.recognize).not.toHaveBeenCalled();
   });
 });

@@ -52,10 +52,11 @@ export function readXlsxCachedCells(content: Buffer): CachedXlsxCell[] {
       const formula = /<f\b[^>]*>([\s\S]*?)<\/f>/.exec(body);
       const cached = /<v\b[^>]*>([\s\S]*?)<\/v>/.exec(body);
       const inline = /<is\b[^>]*>([\s\S]*?)<\/is>/.exec(body);
-      if (formula !== null && cached === null && inline === null) {
-        cells.push({ sheet: sheetIndex + 1, row, column, text: "", valueView: "formula-without-cache" });
-      } else if (cached !== null || inline !== null) {
-        cells.push({ sheet: sheetIndex + 1, row, column, text: cachedText(type, cached?.[1], inline?.[1], shared), valueView: "cached" });
+      if (formula !== null && cached === null && inline === null) continue;
+      if (cached !== null || inline !== null) {
+        const text = cachedText(type, cached?.[1], inline?.[1], shared);
+        if (text.length === 0) continue;
+        cells.push({ sheet: sheetIndex + 1, row, column, text, valueView: "cached" });
       }
       if (cells.length > 100_000) throw new XlsxReadError("limit");
     }
