@@ -3,10 +3,13 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { extractionArtifactSchema, localExtractorIdentity, type ExtractionArtifact, type PdfCoverage } from "../../ontology/src/extraction-contracts.js";
+import { readXlsxCachedCells, XlsxReadError } from "./xlsx-workbook.js";
 
 export const extractionFailureMessages = {
   version: "The local extractor version has changed. Scan, approve, and import the source again to create a current extraction; previous citations remain preserved.",
-  unsupported: "This format is not supported by the local extractor. Use UTF-8 text, CSV, or a text-bearing PDF.",
+  unsupported: "This format is not supported by the local extractor. Use UTF-8 text, CSV, a text-bearing PDF, or an .xlsx workbook.",
+  ocrInvalid: "Mistral OCR response failed validation. No derivative was published.",
+  ocrUncertain: "Mistral OCR stopped after a call that may have been processed. No automatic retry was sent.",
   invalidText: "Text is not valid UTF-8 or contains binary control characters. Convert a copy to UTF-8 and import it as a new source version.",
   invalidCsv: "CSV is incomplete or malformed. Repair a copy and import it as a new source version.",
   invalidPdf: "PDF is corrupt, incomplete, or encrypted. Import a complete, readable copy as a new source version.",
@@ -38,6 +41,17 @@ export async function extractDocument(input: { evidenceId: string; extractionId:
     const text = decodeText(input.content);
     format = input.mediaType === "text/plain" ? "text" : "csv";
     passages = format === "csv" ? csvPassages(text) : textPassages(text);
+  } else if (input.mediaType === "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet") {
+    format = "xlsx";
+    try {
+      passages = readXlsxCachedCells(input.content).map((cell) => ({
+        locator: { kind: "xlsx" as const, sheet: cell.sheet, row: cell.row, column: cell.column, valueView: cell.valueView },
+        text: cell.text
+      }));
+    } catch (error) {
+      if (error instanceof XlsxReadError) throw new ExtractionFailure(error.reason === "limit" ? "limit" : "unsupported");
+      throw new ExtractionFailure("unsupported");
+    }
   } else throw new ExtractionFailure("unsupported");
   const text = passages.map((passage) => passage.text).join("\n\n");
   if (text.length > maxOutput || passages.length > 100_000) throw new ExtractionFailure("limit");

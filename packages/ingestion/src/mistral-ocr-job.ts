@@ -1,0 +1,359 @@
+import { createHash } from "node:crypto";
+import { buildGovernanceProjection } from "../../ontology/src/governance-projection.js";
+import {
+  mistralOcrEndpoint,
+  mistralOcrModelAlias,
+  mistralOcrParserIdentity
+} from "../../ontology/src/extraction-contracts.js";
+import type { AppendableKnowledgeEvent, KnowledgeEvent, KnowledgeEventOf } from "../../ontology/src/contracts.js";
+import type { EventLedger } from "../../ontology/src/event-ledger.js";
+import { extractionFailureMessages } from "./extraction.js";
+import type { WorkspaceBlobStore } from "./mount-contract.js";
+import {
+  assessOcrAdmission,
+  composeMistralOcrArtifact,
+  imageBytesMatch,
+  MistralOcrResponseError,
+  pagesInWindow,
+  validateMistralOcrResponse,
+  windowIdFor,
+  type MistralOcrTransport,
+  type OcrWindowPlan,
+  type ValidatedOcrWindow
+} from "./mistral-ocr.js";
+import { LocalParseService } from "./parser.js";
+import { buildIngestionProjection, type IngestionParseJobSummary } from "./projection.js";
+
+const parserActor = { id: "actor_local_parser", kind: "system" as const, label: "Local Parser" };
+type HumanActor = { readonly id: string; readonly kind: "human"; readonly label: string };
+type ContentHash = `sha256:${string}`;
+
+export interface MistralOcrJobDependencies {
+  readonly ledger: EventLedger;
+  readonly blobStore: WorkspaceBlobStore;
+  readonly derivativeStore: WorkspaceBlobStore;
+  readonly human: HumanActor;
+  readonly transport: MistralOcrTransport;
+  readonly countPdfPages: (content: Buffer) => Promise<number>;
+  readonly now?: () => string;
+}
+
+export interface ApproveMistralOcrInput {
+  readonly evidenceId: string;
+  readonly contentHash: string;
+  readonly approvedBy: string;
+  readonly regionRetention: string;
+}
+
+export interface MistralOcrPlan {
+  readonly byteCount: number;
+  readonly pageCount: number;
+  readonly callCount: number;
+  readonly windows: readonly OcrWindowPlan[];
+  readonly repeatedTransferBytes: number;
+}
+
+export type MistralOcrRefusal = "approval" | "blocked" | "limit" | "invalid-pdf" | "timeout" | "unavailable" | "unconfigured" | "storage";
+
+export function mistralOcrParseJobId(evidenceId: string, approvalEventId: string): string {
+  return `parse_ocr_${createHash("sha256").update(`${evidenceId}\n${approvalEventId}`).digest("hex").slice(0, 32)}`;
+}
+
+export async function approveMistralOcr(dependencies: MistralOcrJobDependencies, input: ApproveMistralOcrInput): Promise<
+  | { readonly ok: true; readonly event: KnowledgeEventOf<"ingestion.ocr.approved">; readonly plan: MistralOcrPlan }
+  | { readonly ok: false; readonly error: MistralOcrRefusal }
+> {
+  if (dependencies.human.kind !== "human" || input.approvedBy !== dependencies.human.id) return { ok: false, error: "approval" };
+  const located = await locateEvidence(dependencies, input.evidenceId, input.contentHash);
+  if (!located.ok) return located;
+  const admission = await admit(dependencies, located.content, located.evidence.mediaType);
+  if (!admission.ok) return admission;
+  const plan = planFor(located.content.length, admission.pageCount, admission.windows);
+  const payload = {
+    evidenceId: input.evidenceId,
+    contentHash: located.evidence.contentHash,
+    approvedBy: input.approvedBy,
+    approvedAt: (dependencies.now ?? (() => new Date().toISOString()))(),
+    endpoint: mistralOcrEndpoint,
+    modelAlias: mistralOcrModelAlias,
+    regionRetention: input.regionRetention,
+    mediaType: admission.mediaType,
+    byteCount: plan.byteCount,
+    pageCount: plan.pageCount,
+    callCount: plan.callCount,
+    windows: plan.windows.map((window) => ({ firstPage: window.firstPage, lastPage: window.lastPage }))
+  };
+  const streamId = `ingestion_ocr_${input.evidenceId}`;
+  const existing = await dependencies.ledger.readStream(streamId);
+  const match = existing.find((event): event is KnowledgeEventOf<"ingestion.ocr.approved"> =>
+    event.type === "ingestion.ocr.approved" && sameApproval(event.payload, payload));
+  if (match !== undefined) return { ok: true, event: match, plan };
+  try {
+    const appended = await dependencies.ledger.append({
+      type: "ingestion.ocr.approved",
+      version: 1,
+      streamId,
+      context: contextFor(dependencies, `corr_ocr_${input.evidenceId}`),
+      payload
+    } as AppendableKnowledgeEvent<"ingestion.ocr.approved">, { expectedNextSequence: existing.length + 1 });
+    if (appended.type !== "ingestion.ocr.approved") return { ok: false, error: "blocked" };
+    return { ok: true, event: appended, plan };
+  } catch {
+    return { ok: false, error: "blocked" };
+  }
+}
+
+export async function runApprovedMistralOcr(dependencies: MistralOcrJobDependencies, input: {
+  readonly evidenceId: string;
+  readonly approvalEventId: string;
+  readonly acknowledgedCallCount: number;
+}): Promise<
+  | { readonly ok: true; readonly job: IngestionParseJobSummary; readonly networkCalls: number; readonly eventIds: readonly string[] }
+  | { readonly ok: false; readonly error: MistralOcrRefusal }
+> {
+  if (dependencies.human.kind !== "human") return { ok: false, error: "approval" };
+  const approval = (await dependencies.ledger.readStream(`ingestion_ocr_${input.evidenceId}`))
+    .find((event): event is KnowledgeEventOf<"ingestion.ocr.approved"> => event.type === "ingestion.ocr.approved" && event.id === input.approvalEventId);
+  if (approval === undefined || approval.payload.evidenceId !== input.evidenceId || approval.context.actor.kind !== "human" || approval.payload.approvedBy !== approval.context.actor.id) {
+    return { ok: false, error: "approval" };
+  }
+  const located = await locateEvidence(dependencies, input.evidenceId, approval.payload.contentHash);
+  if (!located.ok) return located;
+  if (governanceBlocks(await dependencies.ledger.readAll(), input.evidenceId)) return { ok: false, error: "blocked" };
+  const admission = await admit(dependencies, located.content, located.evidence.mediaType);
+  if (!admission.ok) return admission;
+  if (!imageBytesMatch(admission.mediaType, located.content) || admission.mediaType !== approval.payload.mediaType) return { ok: false, error: "blocked" };
+  const plan = planFor(located.content.length, admission.pageCount, admission.windows);
+  if (
+    input.acknowledgedCallCount !== approval.payload.callCount ||
+    approval.payload.endpoint !== mistralOcrEndpoint ||
+    approval.payload.modelAlias !== mistralOcrModelAlias ||
+    approval.payload.regionRetention.trim().length === 0 ||
+    approval.payload.byteCount !== plan.byteCount ||
+    approval.payload.pageCount !== plan.pageCount ||
+    approval.payload.callCount !== plan.callCount ||
+    JSON.stringify(approval.payload.windows) !== JSON.stringify(plan.windows)
+  ) return { ok: false, error: "blocked" };
+
+  const parseJobId = mistralOcrParseJobId(input.evidenceId, approval.id);
+  const parserInput = {
+    parseJobId,
+    sourceCollectionId: located.link.sourceCollectionId,
+    importBatchId: located.link.importBatchId,
+    evidenceId: input.evidenceId,
+    parser: { ...mistralOcrParserIdentity }
+  };
+  const parser = new LocalParseService({ ledger: dependencies.ledger, derivativeStore: dependencies.derivativeStore, actor: parserActor });
+  const current = buildIngestionProjection(await dependencies.ledger.readAll()).parseJobs.get(parseJobId);
+  if (current?.state === "succeeded" || (current?.state === "failed" && current.retryable === false)) {
+    return { ok: true, job: current, networkCalls: 0, eventIds: [] };
+  }
+  const windows = plan.windows.map((window) => ({ window, windowId: windowIdFor(window), pages: pagesInWindow(window) }));
+  const prepared: Array<{ readonly windowId: string; readonly validated: ValidatedOcrWindow }> = [];
+  for (const window of windows) {
+    let stored: ValidatedOcrWindow | "pending" | "uncertain";
+    try {
+      stored = await readStoredWindow(dependencies, parseJobId, window.windowId, window.pages);
+    } catch {
+      if (current === undefined) await parser.createLocalParseJob(parserInput);
+      const job = await failJob(dependencies, parser, parserInput, extractionFailureMessages.ocrInvalid);
+      return { ok: true, job, networkCalls: 0, eventIds: [] };
+    }
+    if (stored === "uncertain") {
+      if (current === undefined) await parser.createLocalParseJob(parserInput);
+      const job = await failJob(dependencies, parser, parserInput, extractionFailureMessages.ocrUncertain);
+      return { ok: true, job, networkCalls: 0, eventIds: [] };
+    }
+    if (stored !== "pending") prepared.push({ windowId: window.windowId, validated: stored });
+  }
+  if (prepared.length !== windows.length && !dependencies.transport.ready()) return { ok: false, error: "unconfigured" };
+  const eventIds: string[] = [];
+  if (current === undefined) eventIds.push((await parser.createLocalParseJob(parserInput)).id);
+  if (current === undefined || current.state === "queued" || current.state === "failed") {
+    await parser.startParseJob(parserInput);
+  }
+  let networkCalls = 0;
+  const validated = [...prepared];
+  for (const window of windows) {
+    if (validated.some((item) => item.windowId === window.windowId)) continue;
+    const streamId = `ingestion_ocr_window_${parseJobId}_${window.windowId}`;
+    const prior = await dependencies.ledger.readStream(streamId);
+    const dispatched = await dependencies.ledger.append({
+      type: "ingestion.ocr.window.dispatched",
+      version: 1,
+      streamId,
+      context: contextFor(dependencies, `corr_${parseJobId}`, parserActor),
+      payload: {
+        evidenceId: input.evidenceId,
+        contentHash: located.evidence.contentHash,
+        approvalEventId: approval.id,
+        parseJobId,
+        windowId: window.windowId,
+        invocationId: parseJobId,
+        dispatchedAt: (dependencies.now ?? (() => new Date().toISOString()))()
+      }
+    } as AppendableKnowledgeEvent<"ingestion.ocr.window.dispatched">, { expectedNextSequence: prior.length + 1 });
+    eventIds.push(dispatched.id);
+    networkCalls += 1;
+    let raw: unknown;
+    try {
+      raw = await dependencies.transport.recognize({ mediaType: admission.mediaType, bytes: located.content, ...(admission.mediaType === "application/pdf" ? { pages: window.pages } : {}) });
+    } catch {
+      const job = await failJob(dependencies, parser, parserInput, extractionFailureMessages.ocrUncertain);
+      return { ok: true, job, networkCalls, eventIds };
+    }
+    let windowResult: ValidatedOcrWindow;
+    try {
+      windowResult = validateMistralOcrResponse(raw, window.pages);
+    } catch (error) {
+      if (!(error instanceof MistralOcrResponseError)) throw error;
+      const job = await failJob(dependencies, parser, parserInput, extractionFailureMessages.ocrInvalid);
+      return { ok: true, job, networkCalls, eventIds };
+    }
+    const storedBytes = Buffer.from(JSON.stringify(raw), "utf8");
+    const stored = await dependencies.derivativeStore.put(storedBytes);
+    const recorded = await dependencies.ledger.append({
+      type: "ingestion.ocr.window.stored",
+      version: 1,
+      streamId,
+      context: contextFor(dependencies, `corr_${parseJobId}`, parserActor, dispatched.id),
+      payload: {
+        evidenceId: input.evidenceId,
+        contentHash: located.evidence.contentHash,
+        approvalEventId: approval.id,
+        parseJobId,
+        windowId: window.windowId,
+        invocationId: parseJobId,
+        responseHash: stored.contentHash,
+        concreteModel: windowResult.model,
+        pagesProcessed: window.pages.length,
+        storedAt: (dependencies.now ?? (() => new Date().toISOString()))()
+      }
+    } as AppendableKnowledgeEvent<"ingestion.ocr.window.stored">, { expectedNextSequence: prior.length + 2 });
+    eventIds.push(recorded.id);
+    validated.push({ windowId: window.windowId, validated: windowResult });
+  }
+  try {
+    const artifact = composeMistralOcrArtifact({
+      evidenceId: input.evidenceId,
+      extractionId: parseJobId,
+      sourceContentHash: located.evidence.contentHash,
+      kind: admission.mediaType === "application/pdf" ? "pdf" : "image",
+      invocationId: parseJobId,
+      windows: windows.map((window) => validated.find((item) => item.windowId === window.windowId)!)
+    });
+    eventIds.push((await parser.completeExtraction(parserInput, artifact)).id);
+  } catch {
+    const job = await failJob(dependencies, parser, parserInput, extractionFailureMessages.ocrInvalid);
+    return { ok: true, job, networkCalls, eventIds };
+  }
+  const job = buildIngestionProjection(await dependencies.ledger.readAll()).parseJobs.get(parseJobId);
+  if (job === undefined) return { ok: false, error: "storage" };
+  return { ok: true, job, networkCalls, eventIds };
+}
+
+async function locateEvidence(dependencies: MistralOcrJobDependencies, evidenceId: string, contentHash: string): Promise<
+  | {
+      readonly ok: true;
+      readonly evidence: { readonly contentHash: ContentHash; readonly mediaType: string };
+      readonly link: { readonly sourceCollectionId: string; readonly importBatchId: string };
+      readonly content: Buffer;
+    }
+  | { readonly ok: false; readonly error: MistralOcrRefusal }
+> {
+  const events = await dependencies.ledger.readAll();
+  const evidence = events.find((event): event is KnowledgeEventOf<"evidence.ingested"> => event.type === "evidence.ingested" && event.payload.evidenceId === evidenceId);
+  const link = events.find((event): event is KnowledgeEventOf<"ingestion.evidence.linked"> => event.type === "ingestion.evidence.linked" && event.payload.evidenceId === evidenceId);
+  if (evidence === undefined || link === undefined || evidence.payload.contentHash !== contentHash || link.payload.contentHash !== contentHash) return { ok: false, error: "blocked" };
+  let content: Buffer;
+  try {
+    content = await dependencies.blobStore.get(evidence.payload.contentHash as ContentHash);
+  } catch {
+    return { ok: false, error: "storage" };
+  }
+  if (sha256(content) !== evidence.payload.contentHash) return { ok: false, error: "storage" };
+  return {
+    ok: true,
+    evidence: { contentHash: evidence.payload.contentHash as ContentHash, mediaType: evidence.payload.mediaType },
+    link: { sourceCollectionId: link.payload.sourceCollectionId, importBatchId: link.payload.importBatchId },
+    content
+  };
+}
+
+async function admit(dependencies: MistralOcrJobDependencies, content: Buffer, mediaType: string): Promise<
+  | { readonly ok: true; readonly mediaType: "application/pdf" | "image/png" | "image/jpeg" | "image/webp"; readonly pageCount: number; readonly windows: readonly OcrWindowPlan[] }
+  | { readonly ok: false; readonly error: MistralOcrRefusal }
+> {
+  let pageCount = 1;
+  if (mediaType === "application/pdf") {
+    try {
+      pageCount = await dependencies.countPdfPages(content);
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : "";
+      if (reason === "timeout") return { ok: false, error: "timeout" };
+      if (reason === "unavailable") return { ok: false, error: "unavailable" };
+      return { ok: false, error: "invalid-pdf" };
+    }
+  }
+  const admission = assessOcrAdmission({ byteLength: content.length, pageCount, mediaType });
+  if (!admission.ok) return { ok: false, error: admission.reason === "limit" ? "limit" : "blocked" };
+  return { ok: true, mediaType: admission.mediaType, pageCount, windows: admission.windows };
+}
+
+function planFor(byteCount: number, pageCount: number, windows: readonly OcrWindowPlan[]): MistralOcrPlan {
+  return { byteCount, pageCount, callCount: windows.length, windows, repeatedTransferBytes: byteCount * windows.length };
+}
+
+function sameApproval(existing: KnowledgeEventOf<"ingestion.ocr.approved">["payload"], next: KnowledgeEventOf<"ingestion.ocr.approved">["payload"]): boolean {
+  const { approvedAt: _existingAt, ...left } = existing;
+  const { approvedAt: _nextAt, ...right } = next;
+  return JSON.stringify(left) === JSON.stringify(right);
+}
+
+async function readStoredWindow(dependencies: MistralOcrJobDependencies, parseJobId: string, windowId: string, pages: readonly number[]): Promise<ValidatedOcrWindow | "pending" | "uncertain"> {
+  const events = await dependencies.ledger.readStream(`ingestion_ocr_window_${parseJobId}_${windowId}`);
+  const stored = events.find((event): event is KnowledgeEventOf<"ingestion.ocr.window.stored"> => event.type === "ingestion.ocr.window.stored");
+  if (stored !== undefined) {
+    const bytes = await dependencies.derivativeStore.get(stored.payload.responseHash as ContentHash);
+    return validateMistralOcrResponse(JSON.parse(bytes.toString("utf8")) as unknown, pages);
+  }
+  return events.some((event) => event.type === "ingestion.ocr.window.dispatched") ? "uncertain" : "pending";
+}
+
+async function failJob(dependencies: MistralOcrJobDependencies, parser: LocalParseService, input: Parameters<LocalParseService["createLocalParseJob"]>[0], message: string): Promise<IngestionParseJobSummary> {
+  const existing = buildIngestionProjection(await dependencies.ledger.readAll()).parseJobs.get(input.parseJobId);
+  if (existing?.state !== "failed" || existing.retryable !== false) {
+    try {
+      await parser.failParseJob({ ...input, message, retryable: false });
+    } catch {
+      // A completed or already terminal job keeps its recorded state.
+    }
+  }
+  const job = buildIngestionProjection(await dependencies.ledger.readAll()).parseJobs.get(input.parseJobId);
+  if (job === undefined) throw new Error("OCR parse job was not recorded.");
+  return job;
+}
+
+function governanceBlocks(events: readonly KnowledgeEvent[], evidenceId: string): boolean {
+  const governance = buildGovernanceProjection(events).evidenceGovernance.get(evidenceId);
+  return governance?.tombstoned === true || governance?.quarantined === true;
+}
+
+function contextFor(dependencies: MistralOcrJobDependencies, correlationId: string, actor: HumanActor | typeof parserActor = dependencies.human, causationId?: string): AppendableKnowledgeEvent["context"] {
+  return {
+    actor,
+    occurredAt: (dependencies.now ?? (() => new Date().toISOString()))(),
+    ...(causationId === undefined ? {} : { causationId }),
+    correlationId,
+    coreVersion: "0.1.0",
+    packVersions: { core: "0.1.0", ingestion: "0.1.0" }
+  };
+}
+
+function sha256(content: Buffer): ContentHash {
+  return `sha256:${createHash("sha256").update(content).digest("hex")}`;
+}
+
+export function isOcrApprovalEvent(event: KnowledgeEvent): event is KnowledgeEventOf<"ingestion.ocr.approved"> {
+  return event.type === "ingestion.ocr.approved";
+}

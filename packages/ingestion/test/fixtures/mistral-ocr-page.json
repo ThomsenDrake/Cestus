@@ -1,0 +1,30 @@
+{
+  "model": "mistral-ocr-2505",
+  "pages": [
+    {
+      "index": 0,
+      "markdown": "Detainer received.",
+      "dimensions": { "dpi": 200, "width": 1700, "height": 2200 },
+      "images": [],
+      "blocks": [
+        {
+          "type": "text",
+          "content": "Detainer received.",
+          "top_left_x": 10,
+          "top_left_y": 20,
+          "bottom_right_x": 400,
+          "bottom_right_y": 80
+        }
+      ],
+      "confidence_scores": {
+        "average_page_confidence_score": 0.91,
+        "minimum_page_confidence_score": 0.9,
+        "word_confidence_scores": [
+          { "confidence": 0.9, "start_index": 0, "text": "Detainer" },
+          { "confidence": 0.92, "start_index": 9, "text": "received." }
+        ]
+      }
+    }
+  ],
+  "usage_info": { "pages_processed": 1, "doc_size_bytes": null }
+}

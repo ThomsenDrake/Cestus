@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { strToU8, zipSync } from "fflate";
 import { extractDocument, ExtractionFailure } from "../src/extraction.js";
 import { syntheticPdf } from "./fixtures/synthetic-pdf.js";
 const base = { evidenceId: "ev_test", extractionId: "parse_test", sourceContentHash: `sha256:${"a".repeat(64)}` };
@@ -29,6 +30,24 @@ describe("bounded actual local extraction", () => {
     expect(result.pdfCoverage).toEqual({ status: "partial", pages: [{ page: 1, status: "unextracted" }] });
     expect(result.passages).toEqual([]);
     expect(result.text).toBe("");
+  });
+  it("reads cached xlsx cells and does not evaluate a formula", async () => {
+    const files: Record<string, string> = {
+      "xl/workbook.xml": `<?xml version="1.0"?><workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Rates" sheetId="1" r:id="rId1"/></sheets></workbook>`,
+      "xl/_rels/workbook.xml.rels": `<?xml version="1.0"?><Relationships><Relationship Id="rId1" Type="worksheet" Target="worksheets/sheet1.xml"/></Relationships>`,
+      "xl/sharedStrings.xml": `<?xml version="1.0"?><sst><si><t>Housing per diem</t></si></sst>`,
+      "xl/worksheets/sheet1.xml": `<?xml version="1.0"?><worksheet><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1"><f>1+1</f><v>5</v></c><c r="C1"><f>1+1</f></c></row></sheetData></worksheet>`
+    };
+    const content = Buffer.from(zipSync(Object.fromEntries(Object.entries(files).map(([name, xml]) => [name, strToU8(xml)]))));
+    const result = await extractDocument({ ...base, mediaType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", content });
+    expect(result.format).toBe("xlsx");
+    expect(result.passages).toEqual([
+      { locator: { kind: "xlsx", sheet: 1, row: 1, column: 1, valueView: "cached" }, text: "Housing per diem" },
+      { locator: { kind: "xlsx", sheet: 1, row: 1, column: 2, valueView: "cached" }, text: "5" },
+      { locator: { kind: "xlsx", sheet: 1, row: 1, column: 3, valueView: "formula-without-cache" }, text: "" }
+    ]);
+    expect(result.passages.map((passage) => passage.text)).not.toContain("2");
+    await expect(extractDocument({ ...base, mediaType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", content: Buffer.from("not a workbook") })).rejects.toMatchObject({ message: expect.stringContaining("not supported") });
   });
   it("fails closed on invalid UTF8, incomplete CSV, corrupt PDFs and unsupported formats", async () => {
     for (const [mediaType, content] of [["text/plain", Buffer.from([0xff])], ["text/csv", Buffer.from('a,"unclosed')], ["application/pdf", Buffer.from("%PDF-1.4 broken")], ["application/octet-stream", Buffer.from("binary")]] as const) {

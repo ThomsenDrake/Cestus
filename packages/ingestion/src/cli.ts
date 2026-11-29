@@ -1,5 +1,6 @@
 import { pathToFileURL } from "node:url";
 import type {
+  ApproveMistralOcrCommand,
   ApproveProviderParsingInput,
   ApproveRawImportInput,
   DryRunScanInput,
@@ -8,6 +9,7 @@ import type {
   ListIngestionJobsInput,
   RegisterSourceInput,
   RetryIngestionJobInput,
+  RunMistralOcrCommand,
   UpdateSourceInput
 } from "./runtime.js";
 import type { LegacyImportRuntime } from "./legacy-runtime.js";
@@ -32,6 +34,8 @@ export const ingestionOperationalCommands = [
   "list-jobs",
   "retry",
   "approve-provider",
+  "approve-mistral-ocr",
+  "run-mistral-ocr",
   "diagnostics"
 ] as const;
 
@@ -98,6 +102,8 @@ export interface IngestionCliRuntime {
   listJobs(input: ListIngestionJobsInput): Promise<unknown> | unknown;
   retryJob(input: RetryIngestionJobInput): Promise<unknown> | unknown;
   approveProviderParsing(input: ApproveProviderParsingInput): Promise<unknown> | unknown;
+  approveMistralOcr?(input: ApproveMistralOcrCommand): Promise<unknown> | unknown;
+  runMistralOcr?(input: RunMistralOcrCommand): Promise<unknown> | unknown;
   diagnostics(input: IngestionDiagnosticsInput): Promise<unknown> | unknown;
 }
 
@@ -196,6 +202,8 @@ export function formatIngestionCliUsage(executableName = "cestus-ingest"): strin
     "  jobs                List ingestion jobs.",
     "  retry               Retry a failed ingestion job.",
     "  approve-provider    Approve an outbound provider parse batch.",
+    "  approve-mistral-ocr Approve one evidence file's exact bytes for Mistral OCR.",
+    "  run-mistral-ocr     Run an approved Mistral OCR job. A completed job does not call the network.",
     "  diagnostics         Inspect ingestion diagnostics.",
     "  legacy artifact-ask Print the first legacy artifact ask as JSON.",
     "  legacy inspect      Inspect an old-Cestus root and store a migration report.",
@@ -351,6 +359,12 @@ async function callRuntime(
       return runtime.retryJob(retryInput(argv));
     case "approve-provider":
       return runtime.approveProviderParsing(approveProviderInput(argv));
+    case "approve-mistral-ocr":
+      if (runtime.approveMistralOcr === undefined) throw new Error("Ingestion runtime does not expose approveMistralOcr.");
+      return runtime.approveMistralOcr(approveMistralOcrInput(argv));
+    case "run-mistral-ocr":
+      if (runtime.runMistralOcr === undefined) throw new Error("Ingestion runtime does not expose runMistralOcr.");
+      return runtime.runMistralOcr(runMistralOcrInput(argv));
     case "diagnostics":
       return runtime.diagnostics(optionalSourceInput(argv));
   }
@@ -496,6 +510,23 @@ function retryInput(argv: ParsedArgv): RetryIngestionJobInput {
   };
 }
 
+function approveMistralOcrInput(argv: ParsedArgv): ApproveMistralOcrCommand {
+  return {
+    evidenceId: requiredOption(argv, "evidence"),
+    contentHash: requiredOption(argv, "content-hash"),
+    approvedBy: requiredOption(argv, "approved-by"),
+    regionRetention: requiredOption(argv, "region-retention")
+  };
+}
+
+function runMistralOcrInput(argv: ParsedArgv): RunMistralOcrCommand {
+  return {
+    evidenceId: requiredOption(argv, "evidence"),
+    approvalEventId: requiredOption(argv, "approval"),
+    acknowledgedCallCount: positiveIntegerOption(argv, "calls")
+  };
+}
+
 function approveProviderInput(argv: ParsedArgv): ApproveProviderParsingInput {
   return {
     providerJobId: requiredOption(argv, "provider-job"),
@@ -605,6 +636,8 @@ const ingestionRuntimeCommands = [
   "list-jobs",
   "retry",
   "approve-provider",
+  "approve-mistral-ocr",
+  "run-mistral-ocr",
   "diagnostics"
 ] as const;
 
