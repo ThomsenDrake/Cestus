@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { isGroundedDate, normalizeWrittenDate } from "./knowledge-dates.js";
-import { findQuotedSafeIntegers, type KnowledgeCitation, type KnowledgeProposal } from "./knowledge-contracts.js";
+import { findQuotedExactNumbers, type KnowledgeCitation, type KnowledgeProposal } from "./knowledge-contracts.js";
 
 const monthName =
   "(?:January|February|March|April|May|June|July|August|September|October|November|December|Jan\\.?|Feb\\.?|Mar\\.?|Apr\\.?|Jun\\.?|Jul\\.?|Aug\\.?|Sept?\\.?|Oct\\.?|Nov\\.?|Dec\\.?)";
@@ -62,7 +62,7 @@ export function planDeterministicLiteralProposals(input: DeterministicLiteralPla
   }
 
   const seenAmounts = new Set<number>();
-  for (const token of findQuotedSafeIntegers(quote)) {
+  for (const token of findQuotedExactNumbers(quote)) {
     if (overlaps(token.start, token.end, occupied)) continue;
     if (seenAmounts.has(token.value)) continue;
     seenAmounts.add(token.value);

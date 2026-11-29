@@ -468,15 +468,34 @@ describe("version-2 knowledge projection", () => {
     });
     const amount = (await service.read()).proposals.find((item) => item.assertionId === "as_sync_paid")!;
     await decide({ action: "review", reviews: [{ assertionId: amount.assertionId, proposalEventId: amount.proposalEventId, action: "accept", rationale: "48 is the quoted amount." }] });
-    await expect(syncLedgerToHelix(await syncInput())).resolves.toBeTruthy();
+    const events = await ledger.readAll();
+    await syncLedgerToHelix({ ...(await syncInput()), transport: withStaleEntityAuthority(transport), events });
     const writer = createCestusHelixWriter(transport, "ws_fixture");
-    expect((await writer.readLatestWatermark())?.revision).toBe((await ledger.readAll()).length);
+    expect((await writer.readLatestWatermark())?.revision).toBe(events.length);
     expect((await writer.findEdgesByLabel("CITES")).some((edge) => edge.properties.assertionId === "as_sync_paid")).toBe(true);
-    await rebuildHelixFromLedger(await syncInput());
+    const stale = (await writer.findNodesByLabel("Entity")).find((node) => node.properties.entityId === "ent_sync_ada");
+    expect(stale?.properties.acceptedFactsJson).toBeUndefined();
+    await rebuildHelixFromLedger({ ...(await syncInput()), events });
     const entity = (await writer.findNodesByLabel("Entity")).find((node) => node.properties.entityId === "ent_sync_ada");
     expect(String(entity?.properties.acceptedFactsJson)).toContain("\"value\":48");
   });
 });
+
+function withStaleEntityAuthority(inner: InMemoryHelixGraphTransport): InMemoryHelixGraphTransport {
+  return new Proxy(inner, {
+    get(target, property, receiver) {
+      if (property === "findNode") {
+        return async (databaseName: string, label: string, stableKey: string) => {
+          const node = await target.findNode(databaseName, label, stableKey);
+          if (label !== "Entity" || node === undefined) return node;
+          return { ...node, properties: { ...node.properties, authorityId: "auth_stale_entity" } };
+        };
+      }
+      const value = Reflect.get(target, property, receiver);
+      return typeof value === "function" ? value.bind(target) : value;
+    }
+  });
+}
 
 function proposal(
   assertionId: string,

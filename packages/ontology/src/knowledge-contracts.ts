@@ -103,53 +103,55 @@ export const knowledgePayloadSchemas = {
 } as const;
 export type KnowledgeV2Type = keyof typeof knowledgePayloadSchemas;
 
-const integerBodyPattern = /\d{1,3}(?:,\d{3})+|\d+/g;
+const numberBodyPattern = /(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?/g;
 
-export interface QuotedSafeInteger {
+export interface QuotedExactNumber {
   readonly start: number;
   readonly end: number;
   readonly value: number;
 }
 
 /**
- * A safe integer whose exact digits are one standalone token.
- * A hyphen between tokens is a separator, not a sign. Leading zeros and
- * values that do not round-trip through Number are not matches.
+ * A quoted number whose exact digits are one standalone token.
+ * A hyphen between tokens is a separator, not a sign. Leading zeros,
+ * decimals that do not print back to those digits, and integers outside
+ * `Number.MAX_SAFE_INTEGER` are not matches.
  */
-export function findQuotedSafeIntegers(quote: string): QuotedSafeInteger[] {
-  const found: QuotedSafeInteger[] = [];
-  for (const match of quote.matchAll(integerBodyPattern)) {
+export function findQuotedExactNumbers(quote: string): QuotedExactNumber[] {
+  const found: QuotedExactNumber[] = [];
+  for (const match of quote.matchAll(numberBodyPattern)) {
     const bodyStart = match.index ?? -1;
     if (bodyStart < 0) continue;
     const body = match[0];
-    const digits = body.replaceAll(",", "");
-    if (digits.length > 1 && digits.startsWith("0")) continue;
+    const canonical = body.replaceAll(",", "");
+    const whole = canonical.split(".")[0] ?? "";
+    if (whole.length > 1 && whole.startsWith("0")) continue;
     let start = bodyStart;
     let sign: "" | "+" | "-" = "";
     if (bodyStart > 0 && (quote[bodyStart - 1] === "+" || quote[bodyStart - 1] === "-")) {
       const beforeSign = quote[bodyStart - 2] ?? "";
-      if (!/[\p{L}\p{N}_-]/u.test(beforeSign)) {
+      if (!/[\p{L}\p{N}_,\-]/u.test(beforeSign)) {
         sign = quote[bodyStart - 1] as "+" | "-";
         start = bodyStart - 1;
       }
     }
     const end = bodyStart + body.length;
-    if (!isStandaloneIntegerToken(quote, start, end)) continue;
-    const numeric = Number(`${sign === "-" ? "-" : ""}${digits}`);
-    if (!Number.isSafeInteger(numeric)) continue;
-    const expected = sign === "-" ? `-${digits}` : digits;
-    if (String(numeric) !== expected) continue;
+    if (!isStandaloneNumberToken(quote, start, end)) continue;
+    const signed = `${sign === "-" ? "-" : ""}${canonical}`;
+    const numeric = Number(signed);
+    if (!Number.isFinite(numeric) || String(numeric) !== signed) continue;
+    if (!canonical.includes(".") && !Number.isSafeInteger(numeric)) continue;
     found.push({ start, end, value: numeric });
   }
   return found;
 }
 
-function isStandaloneIntegerToken(quote: string, start: number, end: number): boolean {
+function isStandaloneNumberToken(quote: string, start: number, end: number): boolean {
   const before = quote[start - 1] ?? "";
   const after = quote[end] ?? "";
-  if (/[\p{L}\p{N}_-]/u.test(before)) return false;
+  if (/[\p{L}\p{N}_,\-]/u.test(before)) return false;
   if (before === "." && /\d/u.test(quote[start - 2] ?? "")) return false;
-  if (/[\p{L}\p{N}_-]/u.test(after)) return false;
+  if (/[\p{L}\p{N}_,\-]/u.test(after)) return false;
   if (after === "." && /\d/u.test(quote[end + 1] ?? "")) return false;
   return true;
 }
@@ -158,7 +160,7 @@ function isStandaloneIntegerToken(quote: string, start: number, end: number): bo
 export function isKnowledgeValueGrounded(value: Exclude<KnowledgeValue, { type: "entity" }>, quote: string): boolean {
   if (value.type === "date") return isGroundedDate(value.value, quote, value.normalization);
   if (value.type === "number") {
-    return findQuotedSafeIntegers(quote).some((token) => token.value === value.value)
+    return findQuotedExactNumbers(quote).some((token) => token.value === value.value)
       && (!value.unit || quote.includes(value.unit));
   }
   const literal = String(value.value);
