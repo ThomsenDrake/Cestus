@@ -1,5 +1,6 @@
 import {
   HelixError,
+  IndexSpec,
   g,
   parseIndexDdlReceipt,
   parseIndexOperationStatus,
@@ -168,6 +169,23 @@ export class InMemoryTextIndexRegistry {
     existing.active = true;
   }
 
+  drop(spec: NodeTextIndexSpec): void {
+    const checked = assertNodeTextIndexSpec(spec);
+    const existing = this.indexes.find(
+      (index) => index.label === checked.label && index.property === checked.property
+    );
+    if (existing === undefined) {
+      return;
+    }
+    if (existing.tenantProperty !== checked.tenantProperty) {
+      throw new HelixTextIndexError(
+        "index_definition_conflict",
+        `Text index ${checked.label}.${checked.property} is already defined with tenant property "${existing.tenantProperty}".`
+      );
+    }
+    existing.active = false;
+  }
+
   isActive(label: string, property: string): boolean {
     return this.indexes.some((index) => index.label === label && index.property === property && index.active);
   }
@@ -204,6 +222,16 @@ export function buildNodeTextSearchBatch(query: NodeTextSearchQuery): ReadBatch 
     .returning([checked.binding]);
 }
 
+export function buildDropNodeTextIndexBatch(spec: NodeTextIndexSpec): WriteBatch {
+  const checked = assertNodeTextIndexSpec(spec);
+  return writeBatch()
+    .varAs(
+      "dropped",
+      g().dropIndex(IndexSpec.nodeText(checked.label, checked.property, checked.tenantProperty))
+    )
+    .returning(["dropped"]);
+}
+
 export function buildGetIndexOperationBatch(operationId: string): ReadBatch {
   return readBatch().varAs("operation", g().getIndexOperation(operationId)).returning(["operation"]);
 }
@@ -220,6 +248,40 @@ export async function createNodeTextIndex(
   }
   await waitUntilIndexBuildSucceeded(client, receipt.operation_id, control);
   return receipt;
+}
+
+export async function dropNodeTextIndex(
+  client: HelixTextIndexReader & HelixTextIndexWriter,
+  spec: NodeTextIndexSpec,
+  control: TextIndexActivationControl = {}
+): Promise<void> {
+  let written: unknown;
+  try {
+    written = await client.executeWrite(buildDropNodeTextIndexBatch(spec));
+  } catch (error) {
+    const visible = visibleTextIndexFailure(error);
+    if (visible instanceof HelixTextIndexError && visible.code === "index_not_found") {
+      return;
+    }
+    throw visible;
+  }
+  const receipt = readDdlReceipt(written, "dropped");
+  if (receipt.kind === "already_active") {
+    throw new HelixTextIndexError(
+      "text_index_error",
+      `Helix text index ${spec.label}.${spec.property} drop reported the index still active.`
+    );
+  }
+  await waitUntilIndexBuildSucceeded(client, receipt.operation_id, control);
+}
+
+export async function recreateNodeTextIndex(
+  client: HelixTextIndexReader & HelixTextIndexWriter,
+  spec: NodeTextIndexSpec,
+  control: TextIndexActivationControl = {}
+): Promise<void> {
+  await dropNodeTextIndex(client, spec, control);
+  await createNodeTextIndex(client, spec, control);
 }
 
 export async function searchNodeTextIndex(
@@ -290,9 +352,9 @@ async function readIndexOperation(client: HelixTextIndexReader, operationId: str
   }
 }
 
-function readDdlReceipt(result: unknown): IndexDdlReceipt {
+function readDdlReceipt(result: unknown, binding = "index"): IndexDdlReceipt {
   try {
-    return parseIndexDdlReceipt(firstBoundValue(result, "index"));
+    return parseIndexDdlReceipt(firstBoundValue(result, binding));
   } catch (error) {
     throw new HelixTextIndexError(
       "text_index_error",

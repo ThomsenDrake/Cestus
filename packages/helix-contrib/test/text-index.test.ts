@@ -12,8 +12,10 @@ import {
   InMemoryHelixGraphTransport,
   WATERMARK_NODE_LABEL,
   buildCreateNodeTextIndexBatch,
+  buildDropNodeTextIndexBatch,
   buildNodeTextSearchBatch,
   createNodeTextIndex,
+  recreateNodeTextIndex,
   helixTextQueryTokens,
   helixTextTokens,
   readNodesContainingAny,
@@ -180,7 +182,7 @@ describe("text index readiness", () => {
       logDigest: PROVENANCE.contentHash,
       provenance: PROVENANCE
     });
-    expect(transport.events).toEqual(["index", "watermark"]);
+    expect(transport.events).toEqual(["drop", "index", "watermark"]);
 
     const blocked = new BlockedIndexTransport();
     const blockedWriter = new AppendOnlyHelixWriter({
@@ -193,6 +195,77 @@ describe("text index readiness", () => {
       code: "index_operation_blocked"
     });
     expect(await blocked.findNodesByLabel("db_bm25", WATERMARK_NODE_LABEL)).toEqual([]);
+  });
+
+  it("drops the text index and waits for that drop before creating the replacement", async () => {
+    const events: string[] = [];
+    const dropOperationId = "22222222-2222-4222-8222-222222222222";
+    let dropPolls = 0;
+    const dropJson = buildDropNodeTextIndexBatch(NOTE_INDEX).toQueryJson();
+    expect(dropJson).toContain("drop_index");
+    expect(dropJson).not.toContain("if_not_exists");
+    await recreateNodeTextIndex({
+      async executeWrite<R>(batch: { toQueryJson(): string }): Promise<R> {
+        const json = batch.toQueryJson();
+        if (json.includes("drop_index")) {
+          events.push("drop-write");
+          return {
+            dropped: [{
+              kind: "accepted",
+              operation_id: dropOperationId,
+              index_id: "7",
+              generation: "1"
+            }]
+          } as R;
+        }
+        events.push("create-write");
+        return { index: [alreadyActiveReceipt()] } as R;
+      },
+      async executeRead<R>(batch: { toQueryJson(): string }): Promise<R> {
+        expect(batch.toQueryJson()).toContain(dropOperationId);
+        dropPolls += 1;
+        events.push(dropPolls === 1 ? "drop-running" : "drop-succeeded");
+        return {
+          operation: [{
+            ...operationStatus(dropPolls === 1 ? "running" : "succeeded"),
+            operation_id: dropOperationId,
+            operation_kind: "drop"
+          }]
+        } as R;
+      }
+    }, NOTE_INDEX, { sleep: async () => undefined, pollIntervalMs: 0, maxPolls: 4 });
+    expect(events).toEqual(["drop-write", "drop-running", "drop-succeeded", "create-write"]);
+  });
+
+  it("creates the index when the drop reports index_not_found", async () => {
+    const events: string[] = [];
+    await recreateNodeTextIndex({
+      async executeWrite<R>(batch: { toQueryJson(): string }): Promise<R> {
+        if (batch.toQueryJson().includes("drop_index")) {
+          events.push("drop");
+          throw new HelixTextIndexError("index_not_found", "Helix text index is not active (index_not_found).");
+        }
+        events.push("create");
+        return { index: [alreadyActiveReceipt()] } as R;
+      },
+      async executeRead(): Promise<never> {
+        throw new Error("no poll");
+      }
+    }, NOTE_INDEX);
+    expect(events).toEqual(["drop", "create"]);
+  });
+
+  it("changes which tied hit the 800 cap keeps when entity ids are reassigned", () => {
+    const keys = Array.from({ length: HELIX_TEXT_SEARCH_LIMIT + 1 }, (_unused, index) => `note:${index}`);
+    const forward = keys.map((key, index) => ({ key, score: 1, entityId: String(index + 1) }));
+    const reversed = [...forward].reverse().map((row, index) => ({ ...row, entityId: String(index + 1) }));
+    const excluded = (rows: readonly { readonly key: string; readonly score: number; readonly entityId: string }[]) => {
+      const kept = new Set(helixScoreCutoff(rows, HELIX_TEXT_SEARCH_LIMIT).map((row) => row.key));
+      return rows.map((row) => row.key).find((key) => !kept.has(key));
+    };
+    expect(excluded(forward)).toBe("note:800");
+    expect(excluded(reversed)).toBe("note:0");
+    expect(excluded(forward)).not.toBe(excluded(reversed));
   });
 });
 
@@ -326,6 +399,29 @@ async function containsKeys(transport: InMemoryHelixGraphTransport): Promise<str
 
 const OPERATION_ID = "11111111-1111-4111-8111-111111111111";
 
+function helixScoreCutoff<T extends { readonly score: number; readonly entityId: string }>(
+  rows: readonly T[],
+  k: number
+): T[] {
+  return [...rows]
+    .sort((left, right) => {
+      const scoreDelta = right.score - left.score;
+      if (scoreDelta !== 0) {
+        return scoreDelta;
+      }
+      const leftId = BigInt(left.entityId);
+      const rightId = BigInt(right.entityId);
+      if (leftId < rightId) {
+        return -1;
+      }
+      if (leftId > rightId) {
+        return 1;
+      }
+      return 0;
+    })
+    .slice(0, k);
+}
+
 function alreadyActiveReceipt() {
   return { kind: "already_active", index_id: "3", generation: "1" };
 }
@@ -374,6 +470,11 @@ function scriptedIndexClient(input: {
 
 class OrderTransport extends InMemoryHelixGraphTransport {
   readonly events: string[] = [];
+
+  override async dropNodeTextIndex(spec: NodeTextIndexSpec): Promise<void> {
+    this.events.push("drop");
+    await super.dropNodeTextIndex(spec);
+  }
 
   override async ensureNodeTextIndex(spec: NodeTextIndexSpec): Promise<void> {
     this.events.push("index");

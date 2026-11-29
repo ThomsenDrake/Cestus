@@ -13,6 +13,8 @@ import { executeInMemoryRead, executeInMemoryTextIndexWrite } from "./in-memory-
 import {
   InMemoryTextIndexRegistry,
   createNodeTextIndex,
+  dropNodeTextIndex as dropNodeTextIndexOnServer,
+  recreateNodeTextIndex as recreateNodeTextIndexOnServer,
   type NodeTextIndexSpec
 } from "./text-index.js";
 import type { ScalarPropertyValue } from "./text-span.js";
@@ -102,6 +104,8 @@ export interface HelixGraphTransport {
   dropDatabase(databaseName: string): Promise<void>;
   dropSyntheticNode(databaseName: string, label: string, stableKey: string): Promise<void>;
   ensureNodeTextIndex(spec: NodeTextIndexSpec): Promise<void>;
+  dropNodeTextIndex(spec: NodeTextIndexSpec): Promise<void>;
+  recreateNodeTextIndex(spec: NodeTextIndexSpec): Promise<void>;
 }
 
 export class HelixTelemetryPreconditionError extends Error {
@@ -481,6 +485,16 @@ export class HttpHelixGraphTransport implements HelixGraphTransport {
     await createNodeTextIndex(this.client, spec);
   }
 
+  dropNodeTextIndex(spec: NodeTextIndexSpec): Promise<void> {
+    this.assertWritePreconditions();
+    return dropNodeTextIndexOnServer(this.client, spec);
+  }
+
+  recreateNodeTextIndex(spec: NodeTextIndexSpec): Promise<void> {
+    this.assertWritePreconditions();
+    return recreateNodeTextIndexOnServer(this.client, spec);
+  }
+
   close(): Promise<void> {
     return this.client.close();
   }
@@ -653,6 +667,17 @@ export class InMemoryHelixGraphTransport implements HelixGraphTransport {
     this.assertWritePreconditions();
     this.assertHealthy();
     this.textIndexes.ensure(spec);
+  }
+
+  async dropNodeTextIndex(spec: NodeTextIndexSpec): Promise<void> {
+    this.assertWritePreconditions();
+    this.assertHealthy();
+    this.textIndexes.drop(spec);
+  }
+
+  async recreateNodeTextIndex(spec: NodeTextIndexSpec): Promise<void> {
+    await this.dropNodeTextIndex(spec);
+    await this.ensureNodeTextIndex(spec);
   }
 
   hasActiveNodeTextIndex(label: string, property: string): boolean {

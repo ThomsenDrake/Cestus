@@ -739,6 +739,7 @@ describe("helix:query cli runner", () => {
       databaseName: "ws_i4_corridor",
       query: "task force",
       k: 1,
+      agency: "Seminole County Sheriff",
       minAgencies: 2
     });
     expect(result.summary.truncated).toBe(true);

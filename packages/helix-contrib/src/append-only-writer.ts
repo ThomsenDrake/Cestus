@@ -378,9 +378,9 @@ export class AppendOnlyHelixWriter {
       }
     }
 
-    // A node drop does not drop a text index. Wait until each configured index is
-    // already_active, or its build status is succeeded, before the watermark is recorded.
-    await this.ensureTextIndexes();
+    // A node drop leaves the text index in place. Drop and recreate it, and wait
+    // until the new build is active, before the watermark is recorded.
+    await this.recreateTextIndexes();
 
     if (watermark !== undefined) {
       await this.appendWatermark(watermark);
@@ -412,6 +412,12 @@ export class AppendOnlyHelixWriter {
   async ensureTextIndexes(): Promise<void> {
     for (const spec of this.textIndexes) {
       await this.transport.ensureNodeTextIndex(spec);
+    }
+  }
+
+  async recreateTextIndexes(): Promise<void> {
+    for (const spec of this.textIndexes) {
+      await this.transport.recreateNodeTextIndex(spec);
     }
   }
 
