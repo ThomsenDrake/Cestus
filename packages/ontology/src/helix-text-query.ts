@@ -1,16 +1,13 @@
 import {
   HELIX_TEXT_SEARCH_LIMIT,
   helixTextQueryTokens,
-  latestStoredWatermark,
   readNodesByLabel,
   readNodesContainingAny,
   searchNodeTextIndex,
-  WATERMARK_NODE_LABEL,
   type HelixReadClient,
   type RankedTextNode,
   type ScalarPropertyValue,
-  type StoredHelixNode,
-  type StoredWatermarkRecord
+  type StoredHelixNode
 } from "../../helix-contrib/src/index.js";
 
 export interface HelixPassageHit {
@@ -185,14 +182,6 @@ export async function queryHelixPassagesByBm25(
     "bm25",
     ranked.length >= k
   );
-}
-
-export async function readHelixProjectionWatermark(
-  client: HelixReadClient,
-  databaseName: string
-): Promise<StoredWatermarkRecord | undefined> {
-  const nodes = await readNodesByLabel(client, databaseName, WATERMARK_NODE_LABEL);
-  return latestStoredWatermark(nodes);
 }
 
 export function toHelixQueryReport(

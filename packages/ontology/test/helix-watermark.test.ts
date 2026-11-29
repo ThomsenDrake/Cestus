@@ -29,9 +29,25 @@ describe("helix watermark", () => {
     expect(helixWatermarkIsCurrent(ledger, current)).toBe(true);
     expect(() => assertHelixWatermarkCurrent("ws_i4_corridor", ledger, current)).not.toThrow();
 
-    expect(helixWatermarkIsCurrent(ledgerWatermarkFromEvents([]), undefined)).toBe(true);
+    const empty = ledgerWatermarkFromEvents([]);
+    expect(helixWatermarkIsCurrent(empty, undefined)).toBe(true);
+    expect(
+      helixWatermarkIsCurrent(empty, {
+        revision: 0,
+        lastAuthorityId: "empty",
+        logDigest: empty.logDigest
+      })
+    ).toBe(true);
+    expect(
+      helixWatermarkIsCurrent(empty, {
+        revision: 1,
+        lastAuthorityId: "evt_other",
+        logDigest: empty.logDigest
+      })
+    ).toBe(false);
     expect(helixWatermarkIsCurrent(ledger, undefined)).toBe(false);
     expect(helixWatermarkIsCurrent(ledger, { ...current, revision: 1 })).toBe(false);
+    expect(helixWatermarkIsCurrent(ledger, { ...current, revision: 9 })).toBe(false);
     expect(helixWatermarkIsCurrent(ledger, { ...current, lastAuthorityId: "evt_one" })).toBe(false);
     expect(helixWatermarkIsCurrent(ledger, { ...current, logDigest: sha256ContentHash("other") })).toBe(false);
 
@@ -45,6 +61,11 @@ describe("helix watermark", () => {
       expect((error as HelixProjectionLagError).ledgerHighWaterMark).toBe(2);
       expect((error as HelixProjectionLagError).helixHighWaterMark).toBe(0);
       expect((error as HelixProjectionLagError).message).toContain("ws_i4_corridor");
+      expect((error as HelixProjectionLagError).message).toContain("HELIX_PROJECTION_LAG");
+      expect((error as HelixProjectionLagError).message).toContain(
+        `Ledger head: revision=2 lastAuthorityId=evt_two logDigest=${ledger.logDigest}`
+      );
+      expect((error as HelixProjectionLagError).message).toContain("Projection watermark: none");
     }
   });
 
@@ -55,8 +76,8 @@ describe("helix watermark", () => {
         if (json.includes('"_AppendOnlyWatermark"')) {
           return {
             nodes: [
-              { stableKey: "watermark:1", _db: "ws_demo", revision: 1, lastAuthorityId: "evt_one", logDigest: "sha256:aa" },
-              { stableKey: "watermark:4", _db: "ws_demo", revision: 4, lastAuthorityId: "evt_four", logDigest: "sha256:bb" },
+              { stableKey: "watermark:1", _db: "ws_demo", revision: 1, lastAuthorityId: "evt_one", logDigest: sha256ContentHash("aa") },
+              { stableKey: "watermark:4", _db: "ws_demo", revision: 4, lastAuthorityId: "evt_four", logDigest: sha256ContentHash("bb") },
               { stableKey: "watermark:bad", _db: "ws_demo", revision: "9", lastAuthorityId: "evt_nine", logDigest: "sha256:cc" }
             ]
           } as R;
@@ -82,12 +103,47 @@ describe("helix watermark", () => {
     };
 
     const watermark = await readHelixWatermark(client, "ws_demo");
-    expect(watermark).toEqual({ revision: 4, lastAuthorityId: "evt_four", logDigest: "sha256:bb" });
+    expect(watermark).toEqual({
+      revision: 4,
+      lastAuthorityId: "evt_four",
+      logDigest: sha256ContentHash("bb")
+    });
 
     const passages = await readHelixPassageTexts(client, "ws_demo");
     expect(passages).toHaveLength(1);
     expect(passages[0]?.text.startsWith("x".repeat(200))).toBe(true);
     expect(passages[0]?.text.endsWith("y".repeat(200))).toBe(true);
     expect(passages[0]?.text.length).toBeGreaterThan(160);
+  });
+
+  it("fails closed when watermark heads tie or a higher node is unreadable", async () => {
+    const digestA = sha256ContentHash("left");
+    const digestB = sha256ContentHash("right");
+    const clientFor = (nodes: readonly Record<string, unknown>[]): HelixReadClient => ({
+      async executeRead<R>(batch: ReadBatch): Promise<R> {
+        expect(batch.toQueryJson()).toContain("_AppendOnlyWatermark");
+        return { nodes } as R;
+      }
+    });
+
+    await expect(
+      readHelixWatermark(
+        clientFor([
+          { stableKey: "watermark:a", _db: "ws_demo", revision: 4, lastAuthorityId: "evt_a", logDigest: digestA },
+          { stableKey: "watermark:b", _db: "ws_demo", revision: 4, lastAuthorityId: "evt_b", logDigest: digestB }
+        ]),
+        "ws_demo"
+      )
+    ).rejects.toThrow(/disagree at revision 4/);
+
+    await expect(
+      readHelixWatermark(
+        clientFor([
+          { stableKey: "watermark:old", _db: "ws_demo", revision: 2, lastAuthorityId: "evt_old", logDigest: digestA },
+          { stableKey: "watermark:bad", _db: "ws_demo", revision: 9, lastAuthorityId: "evt_bad", logDigest: "not-a-hash" }
+        ]),
+        "ws_demo"
+      )
+    ).rejects.toThrow(/above revision 2/);
   });
 });
