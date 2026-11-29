@@ -194,8 +194,8 @@ const providerResponseSchema = z.object({
     footer: z.string().nullable().optional(),
     dimensions: z.object({
       dpi: z.number().int().nonnegative().optional(),
-      width: z.number().int().positive(),
-      height: z.number().int().positive()
+      width: z.number().int().nonnegative().optional(),
+      height: z.number().int().nonnegative().optional()
     }).strict().nullable().optional(),
     images: z.array(z.object({
       id: z.string().max(200).optional(),
@@ -232,7 +232,10 @@ const providerResponseSchema = z.object({
       format: z.enum(["markdown", "html"]),
       word_confidence_scores: wordConfidenceSchema.optional()
     }).strict()).max(10_000).optional(),
-    hyperlinks: z.array(z.record(z.string(), z.union([z.string().max(4_000), z.number().finite(), z.boolean(), z.null()]))).max(10_000).optional()
+    hyperlinks: z.array(z.union([
+      z.string().max(4_000),
+      z.record(z.string(), z.union([z.string().max(4_000), z.number().finite(), z.boolean(), z.null()]))
+    ])).max(10_000).optional()
   }).strict()).max(mistralOcrLimits.windowPages),
   usage_info: z.object({
     pages_processed: z.number().int().nonnegative(),
@@ -268,6 +271,11 @@ function boxFrom(block: { top_left_x?: number | undefined; top_left_y?: number |
   if (present.length === 0) return null;
   if (present.length !== 4 || block.top_left_x! > block.bottom_right_x! || block.top_left_y! > block.bottom_right_y!) throw new MistralOcrResponseError("schema");
   return { x0: block.top_left_x!, y0: block.top_left_y!, x1: block.bottom_right_x!, y1: block.bottom_right_y! };
+}
+
+function pageDimensions(dimensions: { width?: number | undefined; height?: number | undefined } | null | undefined): ValidatedOcrPage["dimensions"] {
+  if (dimensions?.width === undefined || dimensions.height === undefined) return null;
+  return { width: dimensions.width, height: dimensions.height };
 }
 
 export function validateMistralOcrResponse(raw: unknown, expectedPages: readonly number[]): ValidatedOcrWindow {
@@ -309,7 +317,7 @@ export function validateMistralOcrResponse(raw: unknown, expectedPages: readonly
       index: page.index,
       markdown: canonical,
       confidence,
-      dimensions: page.dimensions === null || page.dimensions === undefined ? null : { width: page.dimensions.width, height: page.dimensions.height },
+      dimensions: pageDimensions(page.dimensions),
       words: words.map((word) => ({ confidence: word.confidence, startIndex: word.start_index + prefix.length })),
       blocks
     };

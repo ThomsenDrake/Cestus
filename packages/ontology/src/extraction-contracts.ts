@@ -49,8 +49,8 @@ export const ocrPageBlockSchema = z.object({
   wordRange: ocrRangeSchema,
   wordConfidence: z.array(z.number().finite().min(0).max(1)).max(500_000),
   dimensions: z.object({
-    width: z.number().int().positive(),
-    height: z.number().int().positive()
+    width: z.number().int().nonnegative(),
+    height: z.number().int().nonnegative()
   }).strict().nullable(),
   invocationId: identity,
   windowId: identity

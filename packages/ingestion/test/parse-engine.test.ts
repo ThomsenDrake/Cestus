@@ -193,4 +193,29 @@ describe("workspace parse engine", () => {
     expect(jobs.find((job) => job.parser.name === "cestus-local-extraction")).toMatchObject({ state: "failed", message: expect.stringContaining("local parser was not used") });
     expect(jobs.some((job) => job.state === "succeeded" && job.parser.name === "cestus-local-extraction")).toBe(false);
   });
+
+  it("does not store a parsed response that contains the API key", async () => {
+    const key = "test-only-ocr-value";
+    const previous = process.env.MISTRAL_API_KEY;
+    process.env.MISTRAL_API_KEY = key;
+    try {
+      const leaked = structuredClone(recorded) as unknown as {
+        pages: Array<{ index: number; markdown: string; blocks: Array<{ content: string }> }>;
+      };
+      const text = `Detainer received. ${key}`;
+      leaked.pages[0]!.markdown = text;
+      leaked.pages[0]!.blocks[0]!.content = text;
+      const { workspace, runtime, client } = await workspaceWith("label.png", png);
+      client.recognize.mockImplementation(async () => leaked as typeof recorded);
+      await runtime.configureParseEngine({ engine: "mistral-ocr", approvedBy: actor.id, regionRetention: disclosure });
+      expect(await runtime.runParseJobs({})).toMatchObject({ ok: true });
+      const events = await workspace.ledger.readAll();
+      expect(events.some((event) => event.type === "ingestion.ocr.window.stored")).toBe(false);
+      expect(events.some((event) => event.type === "ingestion.parse.failed" && event.payload.message.includes(key))).toBe(false);
+      expect([...buildIngestionProjection(events).parseJobs.values()].some((job) => job.message?.includes("failed validation"))).toBe(true);
+    } finally {
+      if (previous === undefined) delete process.env.MISTRAL_API_KEY;
+      else process.env.MISTRAL_API_KEY = previous;
+    }
+  });
 });
