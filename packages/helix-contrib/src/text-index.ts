@@ -1,8 +1,12 @@
 import {
   HelixError,
   g,
+  parseIndexDdlReceipt,
+  parseIndexOperationStatus,
   readBatch,
   writeBatch,
+  type IndexDdlReceipt,
+  type IndexOperationStatus,
   type ReadBatch,
   type WriteBatch
 } from "@helix-db/helix-db";
@@ -20,6 +24,7 @@ const TEXT_TOKEN = /[\p{L}\p{N}]+/gu;
 export type HelixTextIndexErrorCode =
   | "index_not_found"
   | "index_definition_conflict"
+  | "index_operation_blocked"
   | "invalid_search_input"
   | "text_index_error";
 
@@ -60,6 +65,15 @@ export interface HelixTextIndexReader {
 export interface HelixTextIndexWriter {
   executeWrite<R = Record<string, unknown>>(batch: WriteBatch): Promise<R>;
 }
+
+export interface TextIndexActivationControl {
+  readonly pollIntervalMs?: number;
+  readonly maxPolls?: number;
+  readonly sleep?: (ms: number) => Promise<void>;
+}
+
+const DEFAULT_INDEX_POLL_INTERVAL_MS = 200;
+const DEFAULT_INDEX_MAX_POLLS = 300;
 
 export interface RankedTextNode {
   readonly engineId?: string;
@@ -154,10 +168,8 @@ export class InMemoryTextIndexRegistry {
     existing.active = true;
   }
 
-  deactivateAll(): void {
-    for (const index of this.indexes) {
-      index.active = false;
-    }
+  isActive(label: string, property: string): boolean {
+    return this.indexes.some((index) => index.label === label && index.property === property && index.active);
   }
 
   requireActive(label: string, property: string): InMemoryTextIndex {
@@ -192,11 +204,22 @@ export function buildNodeTextSearchBatch(query: NodeTextSearchQuery): ReadBatch 
     .returning([checked.binding]);
 }
 
+export function buildGetIndexOperationBatch(operationId: string): ReadBatch {
+  return readBatch().varAs("operation", g().getIndexOperation(operationId)).returning(["operation"]);
+}
+
 export async function createNodeTextIndex(
-  client: HelixTextIndexWriter,
-  spec: NodeTextIndexSpec
-): Promise<void> {
-  await client.executeWrite(buildCreateNodeTextIndexBatch(spec));
+  client: HelixTextIndexReader & HelixTextIndexWriter,
+  spec: NodeTextIndexSpec,
+  control: TextIndexActivationControl = {}
+): Promise<IndexDdlReceipt> {
+  const written = await client.executeWrite<Record<string, unknown>>(buildCreateNodeTextIndexBatch(spec));
+  const receipt = readDdlReceipt(written);
+  if (receipt.kind === "already_active") {
+    return receipt;
+  }
+  await waitUntilIndexBuildSucceeded(client, receipt.operation_id, control);
+  return receipt;
 }
 
 export async function searchNodeTextIndex(
@@ -218,6 +241,77 @@ export async function searchNodeTextIndex(
     );
   }
   return Object.freeze(rows.map((row) => rankedHitFromRow(row, checked.label, checked.tenantValue)));
+}
+
+async function waitUntilIndexBuildSucceeded(
+  client: HelixTextIndexReader,
+  operationId: string,
+  control: TextIndexActivationControl
+): Promise<void> {
+  const sleep = control.sleep ?? delay;
+  const interval = control.pollIntervalMs ?? DEFAULT_INDEX_POLL_INTERVAL_MS;
+  const maxPolls = control.maxPolls ?? DEFAULT_INDEX_MAX_POLLS;
+  if (!Number.isSafeInteger(maxPolls) || maxPolls < 1) {
+    throw new HelixTextIndexError("invalid_search_input", "Text index readiness maxPolls must be a positive integer.");
+  }
+  for (let attempt = 0; attempt < maxPolls; attempt += 1) {
+    const status = await readIndexOperation(client, operationId);
+    if (status.status === "succeeded") {
+      return;
+    }
+    if (status.status === "blocked") {
+      const detail = status.message ? ` ${status.message}` : "";
+      throw new HelixTextIndexError(
+        "index_operation_blocked",
+        `Helix text index build is blocked (${status.blocker_code}).${detail} The projection is not ready.`
+      );
+    }
+    if (status.status === "aborted") {
+      throw new HelixTextIndexError("text_index_error", "Helix text index build was aborted. The projection is not ready.");
+    }
+    await sleep(interval);
+  }
+  throw new HelixTextIndexError(
+    "text_index_error",
+    "Helix text index build did not succeed before the readiness wait ended. The projection is not ready."
+  );
+}
+
+async function readIndexOperation(client: HelixTextIndexReader, operationId: string): Promise<IndexOperationStatus> {
+  const result = await client.executeRead<Record<string, unknown>>(buildGetIndexOperationBatch(operationId));
+  try {
+    return parseIndexOperationStatus(firstBoundValue(result, "operation"));
+  } catch (error) {
+    throw new HelixTextIndexError(
+      "text_index_error",
+      `Helix index operation status was not readable. ${error instanceof Error ? error.message : String(error)}`,
+      error
+    );
+  }
+}
+
+function readDdlReceipt(result: unknown): IndexDdlReceipt {
+  try {
+    return parseIndexDdlReceipt(firstBoundValue(result, "index"));
+  } catch (error) {
+    throw new HelixTextIndexError(
+      "text_index_error",
+      `Helix text index create did not return a DDL receipt. The projection is not ready. ${error instanceof Error ? error.message : String(error)}`,
+      error
+    );
+  }
+}
+
+function firstBoundValue(result: unknown, binding: string): unknown {
+  const record = asRecord(result);
+  const bound = record[binding] ?? result;
+  return Array.isArray(bound) ? bound[0] : bound;
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
 }
 
 function checkedSearchQuery(query: NodeTextSearchQuery): NodeTextSearchQuery & { readonly binding: string } {

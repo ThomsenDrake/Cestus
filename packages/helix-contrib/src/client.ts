@@ -477,8 +477,8 @@ export class HttpHelixGraphTransport implements HelixGraphTransport {
     await this.client.executeWrite(batch);
   }
 
-  ensureNodeTextIndex(spec: NodeTextIndexSpec): Promise<void> {
-    return createNodeTextIndex(this.client, spec);
+  async ensureNodeTextIndex(spec: NodeTextIndexSpec): Promise<void> {
+    await createNodeTextIndex(this.client, spec);
   }
 
   close(): Promise<void> {
@@ -655,9 +655,13 @@ export class InMemoryHelixGraphTransport implements HelixGraphTransport {
     this.textIndexes.ensure(spec);
   }
 
+  hasActiveNodeTextIndex(label: string, property: string): boolean {
+    return this.textIndexes.isActive(label, property);
+  }
+
   async executeRead<R = Record<string, unknown>>(batch: ReadBatch): Promise<R> {
     this.assertHealthy();
-    return executeInMemoryRead(this.nodes, this.textIndexes, batch) as R;
+    return executeInMemoryRead(this.nodes, batch) as R;
   }
 
   async executeWrite<R = Record<string, unknown>>(batch: WriteBatch): Promise<R> {
@@ -670,8 +674,6 @@ export class InMemoryHelixGraphTransport implements HelixGraphTransport {
   async dropDatabase(databaseName: string): Promise<void> {
     this.assertWritePreconditions();
     this.assertHealthy();
-    // A database drop deactivates text indexes. Search fails until they are created again.
-    this.textIndexes.deactivateAll();
     for (let i = this.nodes.length - 1; i >= 0; i -= 1) {
       if (this.nodes[i]?.databaseName === databaseName) {
         this.nodes.splice(i, 1);

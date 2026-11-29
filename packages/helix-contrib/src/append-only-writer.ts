@@ -378,12 +378,13 @@ export class AppendOnlyHelixWriter {
       }
     }
 
+    // A node drop does not drop a text index. Wait until each configured index is
+    // already_active, or its build status is succeeded, before the watermark is recorded.
+    await this.ensureTextIndexes();
+
     if (watermark !== undefined) {
       await this.appendWatermark(watermark);
     }
-
-    // Index definitions are not replay-log entries. Create them again after every rebuild.
-    await this.ensureTextIndexes();
 
     fingerprintRecords.sort((a, b) => a.localeCompare(b));
     const sortedNodeCounts: Record<string, number> = {};

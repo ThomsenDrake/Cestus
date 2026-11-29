@@ -706,6 +706,46 @@ describe("helix:query cli runner", () => {
     expect(stderr).not.toContain('"hits": []');
   });
 
+  it("marks a full BM25 cap as truncated and does not treat the agency span as exhaustive", async () => {
+    const client: HelixReadClient = {
+      async executeRead<R>(batch: ReadBatch): Promise<R> {
+        const json = batch.toQueryJson();
+        if (json.includes("text_search_nodes")) {
+          return {
+            passages: [
+              {
+                $id: "1",
+                $label: "Passage",
+                $score: 1,
+                stableKey: "passage:ev_sem:parse:0",
+                _db: "ws_i4_corridor",
+                evidenceId: "ev_sem",
+                text: "task force",
+                locator: "page=1"
+              }
+            ]
+          } as R;
+        }
+        if (json.includes('"string":"Document"')) {
+          return { nodes: documentRows() } as R;
+        }
+        if (json.includes('"string":"Agency"')) {
+          return { nodes: agencyRows() } as R;
+        }
+        throw new Error(`unexpected read ${json}`);
+      }
+    };
+    const result = await queryHelixPassagesByBm25(client, {
+      databaseName: "ws_i4_corridor",
+      query: "task force",
+      k: 1,
+      minAgencies: 2
+    });
+    expect(result.summary.truncated).toBe(true);
+    expect(result.summary.spansMinAgencies).toBeNull();
+    expect(result.summary.hitCount).toBe(1);
+  });
+
   it("does not turn a missing text index into an empty BM25 hit list", async () => {
     const client: HelixReadClient = {
       async executeRead() {
