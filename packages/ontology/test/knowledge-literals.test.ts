@@ -56,6 +56,8 @@ describe("deterministic literal proposals", () => {
     }).map((proposal) => proposal.value);
 
     expect(values("paid 2500 dollars")).toEqual([{ type: "number", value: 2500 }]);
+    expect(values("paid 48.5 dollars")).toEqual([{ type: "number", value: 48.5 }]);
+    expect(values("paid 48.50 dollars")).toEqual([]);
     expect(values("room 1014")).toEqual([{ type: "number", value: 1014 }]);
     expect(values("code 0148")).toEqual([]);
     expect(values("call 555-1212")).toEqual([]);
@@ -66,6 +68,8 @@ describe("deterministic literal proposals", () => {
     expect(rounded).toBe(9007199254740992);
     expect(isKnowledgeValueGrounded({ type: "number", value: rounded }, "unsafe 9007199254740993")).toBe(false);
     expect(isKnowledgeValueGrounded({ type: "number", value: 2500 }, "paid 2500 dollars")).toBe(true);
+    expect(isKnowledgeValueGrounded({ type: "number", value: 48.5 }, "paid 48.5 dollars")).toBe(true);
+    expect(isKnowledgeValueGrounded({ type: "number", value: 48.5 }, "paid 48.50 dollars")).toBe(false);
     expect(isKnowledgeValueGrounded({ type: "number", value: 555 }, "call 555-1212")).toBe(false);
     expect(isKnowledgeValueGrounded({ type: "number", value: -1212 }, "call 555-1212")).toBe(false);
   });
