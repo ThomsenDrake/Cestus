@@ -2,6 +2,9 @@ import { createHash } from "node:crypto";
 import { buildGovernanceProjection } from "../../ontology/src/governance-projection.js";
 import { extractDocument, ExtractionFailure, extractionFailureMessages } from "./extraction.js";
 import { localExtractorIdentity } from "../../ontology/src/extraction-contracts.js";
+import { countPdfPagesWithPoppler, createMistralOcrHttpTransport, isWorkspaceOcrMedia, type MistralOcrTransport } from "./mistral-ocr.js";
+import { approveMistralOcr, runApprovedMistralOcr, runWorkspaceMistralOcr, type MistralOcrPlan, type MistralOcrRefusal } from "./mistral-ocr-job.js";
+import { configureParseEngine, latestParseEngine, type ParseEngineMode } from "./parse-engine.js";
 import { fileURLToPath } from "node:url";
 import type { z } from "zod";
 import {
@@ -48,6 +51,11 @@ export interface CreateIngestionRuntimeInput {
   readonly actor: ActorRef;
   readonly providerRegistry?: Readonly<Record<string, unknown>>;
   readonly afterLedgerCommit?: (workspace: MountedWorkspace) => Promise<IngestionHelixSyncStatus>;
+  readonly mistralOcr?: {
+    readonly transport?: MistralOcrTransport;
+    readonly countPdfPages?: (content: Buffer) => Promise<number>;
+    readonly now?: () => string;
+  };
 }
 
 export interface RegisterSourceInput {
@@ -94,6 +102,25 @@ export interface RetryIngestionJobInput {
 
 export type ApproveProviderParsingInput = ApproveProviderBatchInput;
 
+export interface ApproveMistralOcrCommand {
+  readonly evidenceId: string;
+  readonly contentHash: string;
+  readonly approvedBy: string;
+  readonly regionRetention: string;
+}
+
+export interface RunMistralOcrCommand {
+  readonly evidenceId: string;
+  readonly approvalEventId: string;
+  readonly acknowledgedCallCount: number;
+}
+
+export interface ConfigureParseEngineCommand {
+  readonly engine: ParseEngineMode;
+  readonly approvedBy: string;
+  readonly regionRetention?: string;
+}
+
 export interface IngestionDiagnosticsInput {
   readonly sourceCollectionId?: string;
 }
@@ -110,6 +137,19 @@ async function withExtractionLock<T>(workspace: MountedWorkspace, action: () => 
 }
 
 export function createIngestionRuntime(input: CreateIngestionRuntimeInput) {
+  async function settleWorkspaceOcrJob(workspace: MountedWorkspace, job: IngestionParseJobSummary): Promise<void> {
+    const result = await runWorkspaceMistralOcr(mistralDependencies(workspace, input), { workspaceId: workspace.workspaceId, evidenceId: job.evidenceId });
+    if (job.state !== "queued" && !(job.state === "failed" && job.retryable === true)) return;
+    const parser = localParser(workspace);
+    const parseInput = parseInputFor(job);
+    if (result.ok) {
+      await parser.failParseJob({ ...parseInput, message: extractionFailureMessages.ocrSupersedesLocal, retryable: false });
+      return;
+    }
+    const retryable = result.error === "approval" || result.error === "unconfigured" || result.error === "timeout" || result.error === "unavailable";
+    await parser.failParseJob({ ...parseInput, message: mistralLocalFailureMessage(result.error), retryable });
+  }
+
   return {
     async registerSource(command: RegisterSourceInput): Promise<IngestionRuntimeResult<{
       review: IngestionReview;
@@ -452,8 +492,15 @@ export function createIngestionRuntime(input: CreateIngestionRuntimeInput) {
           const before = await workspace.ledger.readAll();
           const projection = buildIngestionProjection(before);
           if (command.sourceCollectionId !== undefined && !projection.sources.has(command.sourceCollectionId)) return sourceNotRegisteredError(command.sourceCollectionId);
-          const jobs = [...projection.parseJobs.values()].filter((job) => job.lane === "local" && (command.sourceCollectionId === undefined || job.sourceCollectionId === command.sourceCollectionId));
+          const jobs = [...projection.parseJobs.values()].filter((job) => job.lane === "local" && job.parser.name === localExtractorIdentity.name && (command.sourceCollectionId === undefined || job.sourceCollectionId === command.sourceCollectionId));
+          const engine = latestParseEngine(before, workspace.workspaceId);
           for (const job of jobs) {
+            const mediaType = projection.evidenceById.get(job.evidenceId)?.mediaType ?? "";
+            if (engine.mode === "mistral-ocr" && isWorkspaceOcrMedia(mediaType)) {
+              if (input.actor.kind !== "human") return ocrRefusal("approval");
+              await settleWorkspaceOcrJob(workspace, job);
+              continue;
+            }
             if (job.state === "running") {
               await localParser(workspace).failParseJob({ ...parseInputFor(job), message: extractionFailureMessages.interrupted, retryable: true });
             } else if (job.state === "queued") await executeLocalParse(workspace, job);
@@ -499,7 +546,14 @@ export function createIngestionRuntime(input: CreateIngestionRuntimeInput) {
           const projection = buildIngestionProjection(before);
           const job = projection.parseJobs.get(command.jobId);
           if (job === undefined || job.lane !== "local" || job.state !== "failed" || !job.retryable || !job.createdEventId || !projection.evidenceById.has(job.evidenceId)) return jobNotRetryableError();
-          await executeLocalParse(workspace.workspace, job);
+          const engine = latestParseEngine(before, workspace.workspace.workspaceId);
+          const mediaType = projection.evidenceById.get(job.evidenceId)?.mediaType ?? "";
+          if (engine.mode === "mistral-ocr" && isWorkspaceOcrMedia(mediaType)) {
+            if (input.actor.kind !== "human") return ocrRefusal("approval");
+            await settleWorkspaceOcrJob(workspace.workspace, job);
+          } else {
+            await executeLocalParse(workspace.workspace, job);
+          }
           const after = await workspace.workspace.ledger.readAll();
           return { ok: true as const, job: jobsForProjection(buildIngestionProjection(after)).find((candidate) => candidate.jobId === command.jobId)!, review: await reviewFor(workspace.workspace, job.sourceCollectionId), eventIds: eventIdsAddedAfter(before, after) };
         } catch { return runtimeInternalError("retry"); }
@@ -547,6 +601,84 @@ export function createIngestionRuntime(input: CreateIngestionRuntimeInput) {
       } catch {
         return runtimeInternalError("provider approval");
       }
+    },
+
+    async configureParseEngine(command: ConfigureParseEngineCommand): Promise<IngestionRuntimeResult<{
+      eventIds: string[];
+      engine: ParseEngineMode;
+      approved: boolean;
+    }>> {
+      const mounted = requireMountedWorkspace(input.mountedWorkspace, "write");
+      if (!mounted.ok) return mounted;
+      if (input.actor.kind !== "human" || command.approvedBy !== input.actor.id) return ocrRefusal("approval");
+      const actor = input.actor;
+      return withExtractionLock(mounted.workspace, async () => {
+        const result = await configureParseEngine({
+          ledger: mounted.workspace.ledger,
+          human: { id: actor.id, kind: "human", label: actor.label },
+          workspaceId: mounted.workspace.workspaceId,
+          engine: command.engine,
+          ...(command.regionRetention === undefined ? {} : { regionRetention: command.regionRetention })
+        });
+        if (result === "approval") return ocrRefusal("approval");
+        if (result === "blocked") return ocrRefusal("blocked");
+        const resolved = latestParseEngine(await mounted.workspace.ledger.readAll(), mounted.workspace.workspaceId);
+        return { ok: true, eventIds: [result.id], engine: resolved.mode, approved: resolved.approved };
+      });
+    },
+
+    async approveMistralOcr(command: ApproveMistralOcrCommand): Promise<IngestionRuntimeResult<{
+      review: IngestionReview;
+      eventIds: string[];
+      plan: MistralOcrPlan;
+    }>> {
+      const mounted = requireMountedWorkspace(input.mountedWorkspace, "write");
+      if (!mounted.ok) return mounted;
+      if (input.actor.kind !== "human") return ocrRefusal("approval");
+      return withExtractionLock(mounted.workspace, async () => {
+        try {
+          const result = await approveMistralOcr(mistralDependencies(mounted.workspace, input), command);
+          if (!result.ok) return ocrRefusal(result.error);
+          const link = [...(await projectionFor(mounted.workspace)).evidenceLinks.values()].find((item) => item.evidenceId === command.evidenceId);
+          if (link === undefined) return ocrRefusal("blocked");
+          return { ok: true, review: await reviewFor(mounted.workspace, link.sourceCollectionId), eventIds: [result.event.id], plan: result.plan };
+        } catch {
+          return runtimeInternalError("ocr");
+        }
+      });
+    },
+
+    async runMistralOcr(command: RunMistralOcrCommand): Promise<IngestionRuntimeResult<{
+      job: IngestionParseJobSummary;
+      networkCalls: number;
+      eventIds: string[];
+      review: IngestionReview;
+      helixSync?: IngestionHelixSyncStatus;
+    }>> {
+      const mounted = requireMountedWorkspace(input.mountedWorkspace, "write");
+      if (!mounted.ok) return mounted;
+      if (!mounted.workspace.capabilities.canWriteDerivatives) return workspaceNotWritableError();
+      if (input.actor.kind !== "human") return ocrRefusal("approval");
+      return withExtractionLock(mounted.workspace, async () => {
+        try {
+          const before = await mounted.workspace.ledger.readAll();
+          const result = await runApprovedMistralOcr(mistralDependencies(mounted.workspace, input), command);
+          if (!result.ok) return ocrRefusal(result.error);
+          const link = [...buildIngestionProjection(await mounted.workspace.ledger.readAll()).evidenceLinks.values()].find((item) => item.evidenceId === command.evidenceId);
+          if (link === undefined) return ocrRefusal("blocked");
+          const helixSync = await runAfterLedgerCommit(input.afterLedgerCommit, mounted.workspace);
+          return {
+            ok: true,
+            job: result.job,
+            networkCalls: result.networkCalls,
+            eventIds: result.eventIds.length > 0 ? [...result.eventIds] : eventIdsAddedAfter(before, await mounted.workspace.ledger.readAll()),
+            review: await reviewFor(mounted.workspace, link.sourceCollectionId),
+            ...(helixSync === undefined ? {} : { helixSync })
+          };
+        } catch {
+          return runtimeInternalError("ocr");
+        }
+      });
     },
 
     async diagnostics(command: IngestionDiagnosticsInput): Promise<IngestionRuntimeResult<IngestionDiagnosticsDto>> {
@@ -742,6 +874,63 @@ function completionFor(
     && completion.scanBatchId === input.scanBatchId
     ? completion
     : undefined;
+}
+
+function mistralLocalFailureMessage(error: MistralOcrRefusal): string {
+  if (error === "unconfigured") return extractionFailureMessages.ocrUnconfigured;
+  if (error === "limit") return extractionFailureMessages.ocrLimit;
+  if (error === "approval") return extractionFailureMessages.ocrWorkspaceApproval;
+  if (error === "invalid-pdf") return extractionFailureMessages.invalidPdf;
+  if (error === "timeout") return extractionFailureMessages.timeout;
+  if (error === "unavailable") return extractionFailureMessages.unavailable;
+  if (error === "uncertain") return extractionFailureMessages.ocrUncertain;
+  return extractionFailureMessages.ocrInvalid;
+}
+
+function mistralDependencies(workspace: MountedWorkspace, input: CreateIngestionRuntimeInput): Parameters<typeof approveMistralOcr>[0] {
+  const actor = input.actor;
+  if (actor.kind !== "human") throw new Error("Mistral OCR requires a human runtime actor.");
+  return {
+    ledger: workspace.ledger,
+    blobStore: workspace.blobStore,
+    derivativeStore: workspace.derivativeStore,
+    human: { id: actor.id, kind: actor.kind, label: actor.label },
+    transport: input.mistralOcr?.transport ?? createMistralOcrHttpTransport(),
+    countPdfPages: input.mistralOcr?.countPdfPages ?? countPdfPagesWithPoppler,
+    ...(input.mistralOcr?.now === undefined ? {} : { now: input.mistralOcr.now })
+  };
+}
+
+function ocrRefusal(error: MistralOcrRefusal): IngestionRuntimeResult<never> {
+  if (error === "approval") {
+    return stableIngestionError({
+      code: "INGESTION_OCR_APPROVAL_REQUIRED",
+      message: "Mistral OCR requires the configured human and an approval of these exact bytes.",
+      allowedRepairActions: ["approve the exact evidence content hash", "retry as the configured human"]
+    });
+  }
+  const message = error === "limit"
+    ? "Mistral OCR was not sent. The file is outside the 50 MiB, 20 MiB image, or 1000 page cap."
+    : error === "invalid-pdf"
+      ? "Mistral OCR was not sent. The PDF is corrupt, incomplete, or encrypted."
+      : error === "timeout"
+        ? "Mistral OCR was not sent. Page counting exceeded its time limit."
+        : error === "unavailable"
+          ? "Mistral OCR was not sent. Local PDF page counting is unavailable."
+          : error === "unconfigured"
+            ? "Mistral OCR was not sent. Set MISTRAL_API_KEY in the environment for the approved job."
+            : error === "storage"
+              ? "Mistral OCR was not sent. Original bytes are unavailable or fail their stored content hash."
+              : error === "uncertain"
+                ? extractionFailureMessages.ocrUncertain
+                : error === "invalid"
+                  ? extractionFailureMessages.ocrInvalid
+                  : "Mistral OCR was not sent. The exact-byte approval does not match this evidence.";
+  return stableIngestionError({
+    code: "INGESTION_OCR_SEND_BLOCKED",
+    message,
+    allowedRepairActions: ["review the approval and the stored bytes", "retry only after the exact plan matches"]
+  });
 }
 
 function configuredHumanApprovalError(
@@ -1123,6 +1312,7 @@ type RuntimeAction =
   | "jobs"
   | "retry"
   | "provider approval"
+  | "ocr"
   | "diagnostics";
 
 function runtimeInternalError(action: RuntimeAction): IngestionRuntimeResult<never> {
@@ -1153,6 +1343,8 @@ function repairActionsFor(action: RuntimeAction): string[] {
       return ["refresh ingestion jobs", "retry the job action", "inspect runtime diagnostics"];
     case "provider approval":
       return ["verify the provider approval input", "retry provider approval", "inspect runtime diagnostics"];
+    case "ocr":
+      return ["review the exact-byte OCR approval", "retry the OCR job", "inspect runtime diagnostics"];
     case "diagnostics":
       return ["refresh ingestion workspace", "retry diagnostics", "inspect runtime diagnostics"];
   }

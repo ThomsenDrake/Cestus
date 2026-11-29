@@ -221,6 +221,52 @@ describe("ontology helix adapter", () => {
     expect((await ledger.readAll()).length).toBe(events.length);
   });
 
+  it("keeps a completed derivative when a later parse job fails", async () => {
+    const ledger = new InMemoryEventLedger();
+    const { blobStore, derivativeStore } = makeStores();
+    const rawBytes = Buffer.from("Visible agreement text\n", "utf8");
+    const storedBlob = await blobStore.put(rawBytes);
+    const artifact = {
+      schemaVersion: "evidence-extraction.v1" as const,
+      extractionId: "parse_local_001",
+      evidenceId: "ev_keep_001",
+      sourceContentHash: storedBlob.contentHash,
+      extractor: { ...localExtractorIdentity, engine: "poppler-pdftotext", engineVersion: "24.02.0" },
+      format: "pdf" as const,
+      text: "Visible agreement text",
+      pdfCoverage: { status: "complete" as const, pages: [{ page: 1, status: "text-extracted" as const }] },
+      passages: [{ locator: { kind: "pdf" as const, page: 1, block: 1, start: 0, end: 22 }, text: "Visible agreement text" }]
+    };
+    const storedDerivative = await derivativeStore.put(Buffer.from(JSON.stringify(artifact), "utf8"));
+    await ledger.append({
+      type: "evidence.ingested", version: 1, streamId: "evidence_ev_keep_001", context: ctx("corr_keep"),
+      payload: { evidenceId: "ev_keep_001", source: { kind: "file", label: "keep.pdf" }, contentHash: storedBlob.contentHash, mediaType: "application/pdf", sizeBytes: storedBlob.sizeBytes }
+    } as AppendableKnowledgeEvent<"evidence.ingested">);
+    await ledger.append({
+      type: "ingestion.parse.completed", version: 1, streamId: "ingestion_parse_parse_local_001", context: ctx("corr_keep_parse"),
+      payload: {
+        parseJobId: "parse_local_001", sourceCollectionId: "src_keep", importBatchId: "imp_keep", evidenceId: "ev_keep_001",
+        lane: "local", parser: { ...localExtractorIdentity }, outputHash: storedDerivative.contentHash, outputMediaType: extractionMediaType,
+        coverageStatus: "complete", completedAt: "2026-11-28T00:02:00.000Z"
+      }
+    } as AppendableKnowledgeEvent<"ingestion.parse.completed">);
+    await ledger.append({
+      type: "ingestion.parse.failed", version: 1, streamId: "ingestion_parse_parse_ocr_001", context: ctx("corr_keep_fail"),
+      payload: {
+        parseJobId: "parse_ocr_001", sourceCollectionId: "src_keep", importBatchId: "imp_keep", evidenceId: "ev_keep_001",
+        lane: "local", parser: { name: "mistral-ocr", version: "1.0.0" }, failedAt: "2026-11-28T00:03:00.000Z",
+        message: "Mistral OCR response failed validation. No derivative was published.", retryable: false
+      }
+    } as AppendableKnowledgeEvent<"ingestion.parse.failed">);
+    const transport = new InMemoryHelixGraphTransport();
+    const events = await ledger.readAll();
+    await rebuildHelixFromLedger({ transport, databaseName: "ws_keep", events, blobStore, derivativeStore });
+    const dto = await readOntologyWorkspaceFromHelix({ transport, databaseName: "ws_keep", ledger });
+    expect(dto.documents?.[0]).toMatchObject({ evidenceId: "ev_keep_001", extractionStatus: "extracted", passageCount: 1 });
+    expect(dto.documents?.[0]?.passages?.[0]).toMatchObject({ extractionId: "parse_local_001", text: "Visible agreement text" });
+    expect((await ledger.readAll()).length).toBe(events.length);
+  });
+
   it("marks an unextracted scanned PDF without fabricating passages", async () => {
     const ledger = new InMemoryEventLedger();
     const { blobStore, derivativeStore } = makeStores();

@@ -37,8 +37,10 @@ Justification:
 
 - Linux `x86_64` with Docker Engine + Docker Compose v2 (`docker compose version`)
 - Node.js 22+ and npm (`npm ci` run in this repo)
-- Poppler tools for PDF extraction (`sudo apt-get install -y poppler-utils` —
-  provides `pdfinfo` and `pdftotext`; no cloud OCR is ever used)
+- Poppler tools for local PDF extraction (`sudo apt-get install -y poppler-utils` —
+  provides `pdfinfo` and `pdftotext`). Mistral OCR is a separate approved step
+  later in this runbook. It is not part of bringing Helix up, and it is not a
+  Tesseract or `ocrmypdf` pass.
 - Tailscale installed and authenticated (Cestus `local-runtime` binds to the
   T5600 tailnet IP; HelixDB stays strictly on `127.0.0.1:6969`)
 
@@ -452,6 +454,97 @@ agencies only. When `--allow-stale` was required, the same object includes
 the requested cap.
 
 ---
+
+## PDF and image parse engine
+
+New workspaces record `ingestion.parse-engine.configured` with engine
+`mistral-ocr`. That event does not by itself send bytes. A human records the
+region and retention sentence once for the workspace. The latest event wins.
+A ledger with no such event keeps Poppler first and per-file OCR approval
+(`poppler-with-approval`). Do not point these commands at the real I-4 corpus
+until that workspace sentence is one you accept.
+
+`mistral-ocr` sends every PDF, PNG, JPEG, WEBP, and TIFF through Mistral.
+Images use `document.type: "image_url"` and a base64 `data:` URL. An image is
+one page: the passage locator is page 1, and the derivative still stores the
+concrete model, confidence, and zero-based blocks. PDFs stay in windows of at
+most 50 pages, repeating the original bytes, inside 50 MiB and 1,000 pages.
+Images must be 20 MiB or smaller. A missing environment variable or a file
+outside those caps fails that file and does not fall back to Poppler. A
+dispatched window with no stored response is not sent again. Switching the
+engine and switching back reuses stored windows.
+
+`poppler-with-approval` is the previous path. Poppler parses PDFs. Mistral runs
+only after `approve-mistral-ocr` for that file's exact bytes. Images have no
+local parser: without that per-file approval they stay unparsed and the job
+says so.
+
+`public_safe` still gates external knowledge extraction. It does not gate this
+OCR path.
+
+The key is `MISTRAL_API_KEY` in the environment of the process that runs the
+job. Do not put it in a command argument, a ledger event, or a test.
+
+1. Set the engine. This does not call Mistral.
+
+```bash
+node packages/ingestion/bin/cestus-ingest.mjs ingest configure-parse-engine \
+  --workspace /srv/cestus/i4-workspace \
+  --engine mistral-ocr \
+  --approved-by actor_REPLACE \
+  --region-retention "REPLACE with the region and retention terms you accept."
+```
+
+To return to Poppler plus per-file approval:
+
+```bash
+node packages/ingestion/bin/cestus-ingest.mjs ingest configure-parse-engine \
+  --workspace /srv/cestus/i4-workspace \
+  --engine poppler-with-approval \
+  --approved-by actor_REPLACE
+```
+
+2. Import, then `parse`. In `mistral-ocr` mode that sends each eligible PDF and
+   image. In `poppler-with-approval` mode, approve one file when you want OCR.
+   The per-file command prints the page count, the zero-based windows, and the
+   repeated-transfer total. It does not call Mistral.
+
+```bash
+node packages/ingestion/bin/cestus-ingest.mjs ingest approve-mistral-ocr \
+  --workspace /srv/cestus/i4-workspace \
+  --evidence ev_REPLACE \
+  --content-hash sha256:REPLACE \
+  --approved-by actor_REPLACE \
+  --region-retention "REPLACE with the region and retention terms you accept for this file."
+```
+
+3. Read that JSON. If `callCount` is not what you intend to pay for, stop.
+4. Run the approved job. `--calls` must equal the printed `callCount`.
+
+```bash
+MISTRAL_API_KEY="REPLACE" \
+node packages/ingestion/bin/cestus-ingest.mjs ingest run-mistral-ocr \
+  --workspace /srv/cestus/i4-workspace \
+  --evidence ev_REPLACE \
+  --approval evt_REPLACE \
+  --calls REPLACE
+```
+
+5. Confirm the new `ingestion.parse.completed` event names parser `mistral-ocr`,
+   an `outputHash`, and `coverageStatus`. The derivative at that hash has
+   `extractor.engine` and `extractor.engineVersion` set to the concrete model
+   string from the provider, not `mistral-ocr-latest`, plus `pageConfidence`
+   and zero-based `ocrBlocks`. PDF passage locators stay 1-based pages. An image
+   uses a single page 1 locator.
+6. Run the same `run-mistral-ocr` command again. It must report
+   `"networkCalls": 0`.
+7. Rebuild the projection. The SQLite event count stays the same, and the
+   passage stable keys and span hashes match the previous rebuild. Rebuild
+   reads the stored derivative and does not call Mistral.
+
+`.xlsx` files are not OCR. After `parse`, a workbook's passages are cached
+cells. A formula without a cached value is an empty cell. A file that is not a
+workbook remains `ingestion.parse.failed` with the unsupported message.
 
 ## Fronting With Tailscale Later
 

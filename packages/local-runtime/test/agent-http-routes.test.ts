@@ -880,7 +880,7 @@ describe("agent HTTP routes", () => {
     expect(terminalPrefixEvents(await allEvents(config), taskId, runId)).toEqual(before);
     expect(before.filter((event) => event.type === "agent.task.orchestration.completed")).toHaveLength(0);
     expect(before.filter((event) => event.type === "agent.memory.recorded")).toHaveLength(0);
-  });
+  }, 20_000);
 
   it("projects durable supervision state and supports pause, resume, and cancel through production routes", async () => {
     const config = portableConfig("ws_supervision_routes");

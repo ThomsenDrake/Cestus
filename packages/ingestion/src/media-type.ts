@@ -22,6 +22,21 @@ export function ingestionMediaTypeForPath(sourcePath: string): string {
   if (lowerPath.endsWith(".pdf")) {
     return "application/pdf";
   }
+  if (lowerPath.endsWith(".xlsx")) {
+    return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+  }
+  if (lowerPath.endsWith(".png")) {
+    return "image/png";
+  }
+  if (lowerPath.endsWith(".jpg") || lowerPath.endsWith(".jpeg")) {
+    return "image/jpeg";
+  }
+  if (lowerPath.endsWith(".webp")) {
+    return "image/webp";
+  }
+  if (lowerPath.endsWith(".tif") || lowerPath.endsWith(".tiff")) {
+    return "image/tiff";
+  }
 
   return "application/octet-stream";
 }

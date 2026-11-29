@@ -2826,6 +2826,74 @@ const ingestionProviderApprovedPayloadSchema = z.object({
   policy: z.literal("send-all-technically-eligible")
 }).strict();
 
+const ocrWindowPlanSchema = z.object({
+  firstPage: z.number().int().nonnegative(),
+  lastPage: z.number().int().nonnegative()
+}).strict().refine((window) => window.lastPage >= window.firstPage && window.lastPage - window.firstPage < 50, "An OCR window contains at most 50 pages.");
+
+const ingestionOcrApprovedPayloadSchema = z.object({
+  evidenceId: evidenceIdSchema,
+  contentHash: contentHashSchema,
+  approvedBy: secretSafeStringSchema.min(3),
+  approvedAt: z.string().datetime(),
+  endpoint: z.literal("https://api.mistral.ai/v1/ocr"),
+  modelAlias: z.literal("mistral-ocr-latest"),
+  regionRetention: secretSafeTextSchema.max(2_000),
+  mediaType: z.enum(["application/pdf", "image/png", "image/jpeg", "image/webp", "image/tiff"]),
+  byteCount: z.number().int().positive().max(50_000_000),
+  pageCount: z.number().int().positive().max(1_000),
+  callCount: z.number().int().positive().max(20),
+  windows: z.array(ocrWindowPlanSchema).min(1).max(20)
+}).strict().superRefine((payload, ctx) => {
+  if (payload.callCount !== payload.windows.length) ctx.addIssue({ code: "custom", message: "OCR call count must match the window plan." });
+  const covered = payload.windows.reduce((sum, window) => sum + (window.lastPage - window.firstPage + 1), 0);
+  if (covered !== payload.pageCount) ctx.addIssue({ code: "custom", message: "OCR windows must cover every page once." });
+  if (payload.mediaType !== "application/pdf" && (payload.pageCount !== 1 || payload.byteCount > 20_000_000)) {
+    ctx.addIssue({ code: "custom", message: "An OCR image is one page and at most 20 MiB." });
+  }
+});
+
+const ocrWindowIdentityFields = {
+  evidenceId: evidenceIdSchema,
+  contentHash: contentHashSchema,
+  approvalEventId: eventIdSchema,
+  parseJobId: parseJobIdSchema,
+  windowId: z.string().regex(/^win_[0-9]+_[0-9]+$/),
+  invocationId: parseJobIdSchema
+};
+const ocrWindowIdentityCheck = (payload: { readonly invocationId: string; readonly parseJobId: string; readonly windowId: string }) =>
+  payload.invocationId === payload.parseJobId && payload.invocationId !== payload.windowId;
+
+const ingestionOcrWindowDispatchedPayloadSchema = z.object({
+  ...ocrWindowIdentityFields,
+  dispatchedAt: z.string().datetime()
+}).strict().refine(ocrWindowIdentityCheck, "OCR invocation and window identities must differ.");
+
+const ingestionParseEngineConfiguredPayloadSchema = z.object({
+  workspaceId: z.string().regex(/^ws_[a-zA-Z0-9_-]+$/),
+  engine: z.enum(["mistral-ocr", "poppler-with-approval"]),
+  configuredBy: secretSafeStringSchema.min(3),
+  configuredAt: z.string().datetime(),
+  regionRetention: secretSafeTextSchema.max(2_000).optional(),
+  endpoint: z.literal("https://api.mistral.ai/v1/ocr").optional(),
+  modelAlias: z.literal("mistral-ocr-latest").optional()
+}).strict().superRefine((payload, ctx) => {
+  const approvalFields = [payload.regionRetention, payload.endpoint, payload.modelAlias].filter((value) => value !== undefined).length;
+  if (payload.engine === "poppler-with-approval") {
+    if (approvalFields !== 0) ctx.addIssue({ code: "custom", message: "Poppler mode does not record a Mistral approval." });
+    return;
+  }
+  if (approvalFields !== 0 && approvalFields !== 3) ctx.addIssue({ code: "custom", message: "A Mistral workspace approval includes the region terms, endpoint, and model alias." });
+});
+
+const ingestionOcrWindowStoredPayloadSchema = z.object({
+  ...ocrWindowIdentityFields,
+  responseHash: contentHashSchema,
+  concreteModel: secretSafeStringSchema.min(1).max(200).refine((model) => model !== "mistral-ocr-latest", "OCR provenance requires the concrete model."),
+  pagesProcessed: z.number().int().positive().max(50),
+  storedAt: z.string().datetime()
+}).strict().refine(ocrWindowIdentityCheck, "OCR invocation and window identities must differ.");
+
 const legacyImportReportGeneratedPayloadSchema = z.object({
   legacyReportId: legacyReportIdSchema,
   sourceCollectionId: sourceCollectionIdSchema,
@@ -3503,6 +3571,10 @@ export const payloadSchemas = {
   "ingestion.parse.completed": ingestionParseCompletedPayloadSchema,
   "ingestion.parse.failed": ingestionParseFailedPayloadSchema,
   "ingestion.provider.approved": ingestionProviderApprovedPayloadSchema,
+  "ingestion.ocr.approved": ingestionOcrApprovedPayloadSchema,
+  "ingestion.parse-engine.configured": ingestionParseEngineConfiguredPayloadSchema,
+  "ingestion.ocr.window.dispatched": ingestionOcrWindowDispatchedPayloadSchema,
+  "ingestion.ocr.window.stored": ingestionOcrWindowStoredPayloadSchema,
   "legacy.import.report.generated": legacyImportReportGeneratedPayloadSchema,
   "legacy.ontology.staging.approved": legacyOntologyStagingApprovedPayloadSchema,
   "governance.policy.installed": governancePolicyInstalledPayloadSchema,
@@ -4201,6 +4273,34 @@ export const eventContracts = {
     agentGuidance: "Use only for batch-level provider approval. Never record provider credentials or imply autonomous outbound parsing.",
     invariants: ["approvedBy is required", "eligibleMediaTypes cannot be empty", "policy must be send-all-technically-eligible"]
   },
+  "ingestion.ocr.approved": {
+    type: "ingestion.ocr.approved",
+    version: 1,
+    description: "Records human approval to send one evidence item's exact bytes to Mistral OCR.",
+    agentGuidance: "Use only after the human has seen the byte count, page windows, and region retention disclosure for this content hash. This does not approve any other file.",
+    invariants: ["approvedBy matches the human actor", "contentHash is the exact source bytes", "policy is not send-all-technically-eligible", "the payload contains no credential"]
+  },
+  "ingestion.parse-engine.configured": {
+    type: "ingestion.parse-engine.configured",
+    version: 1,
+    description: "Records the workspace PDF and image parse engine. The latest event wins.",
+    agentGuidance: "Use mistral-ocr only with the operator's region and retention sentence before bytes are sent. poppler-with-approval keeps Poppler first and requires a per-file OCR approval.",
+    invariants: ["latest event for the workspace wins", "a Mistral send requires the region and retention sentence", "the payload contains no credential"]
+  },
+  "ingestion.ocr.window.dispatched": {
+    type: "ingestion.ocr.window.dispatched",
+    version: 1,
+    description: "Records that one OCR page window is about to be sent and must not be sent again automatically.",
+    agentGuidance: "Append this before the network call. A later run reuses a stored response or stops when this event has no stored response.",
+    invariants: ["approvalEventId names the exact-byte approval", "windowId differs from invocationId", "no credential is recorded"]
+  },
+  "ingestion.ocr.window.stored": {
+    type: "ingestion.ocr.window.stored",
+    version: 1,
+    description: "Records the content hash of one validated Mistral OCR window response.",
+    agentGuidance: "Replay reads this derivative and does not call Mistral. The concrete model is the provider response model, not the latest alias.",
+    invariants: ["responseHash is sha256 of the stored response", "concreteModel is not mistral-ocr-latest", "no request body or credential is recorded"]
+  },
   "legacy.import.report.generated": {
     type: "legacy.import.report.generated",
     version: 1,
@@ -4505,6 +4605,7 @@ const alwaysHumanGatedEventTypes = new Set<KnowledgeEventType>([
   "network.exposure.enabled",
   "device.session.approved",
   "legacy.ontology.staging.approved",
+  "ingestion.ocr.approved",
   "prr.request.sent",
   "prr.followup.sent",
   "prr.deadline.confirmed",
@@ -4899,6 +5000,40 @@ const rawKnowledgeEventSchema = knowledgeEventBaseSchema
           message: "provider approval streamId must match source, import, and provider job identity",
           path: ["streamId"]
         });
+      }
+    }
+
+    if (event.type === "ingestion.parse-engine.configured") {
+      const enginePayload = payload.data as PayloadByEventType["ingestion.parse-engine.configured"];
+      if (event.streamId !== `ingestion_parse_engine_${enginePayload.workspaceId}`) {
+        ctx.addIssue({ code: "custom", message: "Parse engine streamId must match the workspace id", path: ["streamId"] });
+      }
+      if (enginePayload.configuredBy !== event.context.actor.id) {
+        ctx.addIssue({ code: "custom", message: "Parse engine configuration must match its actor", path: ["payload", "configuredBy"] });
+      }
+      const sendsBytes = enginePayload.engine === "mistral-ocr" && enginePayload.regionRetention !== undefined;
+      if ((enginePayload.engine === "poppler-with-approval" || sendsBytes) && event.context.actor.kind !== "human") {
+        ctx.addIssue({ code: "custom", message: "Choosing a parse engine that sends bytes requires a human actor", path: ["context", "actor", "kind"] });
+      }
+    }
+
+    if (event.type === "ingestion.ocr.approved") {
+      const ocrPayload = payload.data as PayloadByEventType["ingestion.ocr.approved"];
+      if (event.streamId !== `ingestion_ocr_${ocrPayload.evidenceId}`) {
+        ctx.addIssue({ code: "custom", message: "OCR approval streamId must match the evidence id", path: ["streamId"] });
+      }
+      if (ocrPayload.approvedBy !== event.context.actor.id) {
+        ctx.addIssue({ code: "custom", message: "OCR approval must match its human actor", path: ["payload", "approvedBy"] });
+      }
+    }
+
+    if (event.type === "ingestion.ocr.window.dispatched" || event.type === "ingestion.ocr.window.stored") {
+      const windowPayload = payload.data as PayloadByEventType["ingestion.ocr.window.dispatched"];
+      if (event.streamId !== `ingestion_ocr_window_${windowPayload.parseJobId}_${windowPayload.windowId}`) {
+        ctx.addIssue({ code: "custom", message: "OCR window streamId must match the parse job and window", path: ["streamId"] });
+      }
+      if (windowPayload.invocationId !== windowPayload.parseJobId) {
+        ctx.addIssue({ code: "custom", message: "OCR invocation identity must be the parse job", path: ["payload", "invocationId"] });
       }
     }
 
