@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
-import { extractionArtifactSchema } from "../../ontology/src/extraction-contracts.js";
+import { extractionArtifactSchema, mistralOcrEndpoint } from "../../ontology/src/extraction-contracts.js";
 import {
   assessOcrAdmission,
   buildMistralOcrRequestBody,
@@ -78,6 +78,37 @@ describe("Mistral OCR contract", () => {
     expect(artifact.ocrBlocks?.[0]?.invocationId).not.toBe(artifact.ocrBlocks?.[0]?.windowId);
   });
 
+  it("accepts a table, null dimensions, and a string image annotation", () => {
+    const page = structuredClone(recorded) as {
+      pages: Array<{
+        dimensions: unknown;
+        images: unknown[];
+        tables?: unknown[];
+      }>;
+    };
+    page.pages[0]!.dimensions = null;
+    page.pages[0]!.images = [{ id: "img-0", image_base64: null, image_annotation: "{\"label\":\"seal\"}" }];
+    page.pages[0]!.tables = [{
+      id: "tbl-0",
+      content: "| Housing | 5 |",
+      format: "markdown",
+      word_confidence_scores: [{ confidence: 0.8, start_index: 0, text: "Housing" }]
+    }];
+    const validated = validateMistralOcrResponse(page, [0]);
+    expect(validated.pages[0]?.dimensions).toBeNull();
+    const artifact = composeMistralOcrArtifact({
+      evidenceId: "ev_scan_001",
+      extractionId: "parse_ocr_recorded",
+      sourceContentHash: `sha256:${"ab".repeat(32)}`,
+      kind: "pdf",
+      invocationId: "parse_ocr_recorded",
+      windows: [{ windowId: "win_0_0", validated }]
+    });
+    expect(artifact.ocrBlocks?.[0]?.dimensions).toBeNull();
+    expect(artifact.passages[0]?.text).toBe("Detainer received.");
+    expect(artifact.passages[0]?.locator).toMatchObject({ kind: "pdf", page: 1 });
+  });
+
   it("rejects an alias-only model, a missing page, and response image bytes", () => {
     const alias = structuredClone(recorded) as { model: string };
     alias.model = "mistral-ocr-latest";
@@ -90,12 +121,32 @@ describe("Mistral OCR contract", () => {
 
   it("sends no follow of a redirect and does not echo the environment credential", async () => {
     const key = "test-only-ocr-value";
-    const fetchImpl = vi.fn(async (_url: string, init?: RequestInit) => new Response(JSON.stringify({ leaked: key }), { status: 302, headers: { location: "https://example.invalid/ocr" } }));
+    const location = "https://example.invalid/ocr-redirect-target";
+    const seen: string[] = [];
+    const fetchImpl = vi.fn(async (url: string, init?: RequestInit) => {
+      seen.push(String(url));
+      if (init?.redirect !== "error") {
+        seen.push(location);
+        return new Response("followed", { status: 200 });
+      }
+      return new Response(JSON.stringify({ leaked: key }), { status: 302, headers: { location } });
+    });
     const transport = createMistralOcrHttpTransport({ MISTRAL_API_KEY: key }, fetchImpl as typeof fetch);
     await expect(transport.recognize({ mediaType: "application/pdf", bytes: Buffer.from("%PDF-1.4\n%%EOF\n"), pages: [0] })).rejects.toThrow("ocr-redirect");
-    expect(fetchImpl.mock.calls[0]?.[1]).toMatchObject({ redirect: "error" });
+    expect(seen).toEqual([mistralOcrEndpoint]);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
     const body = String(fetchImpl.mock.calls[0]?.[1]?.body);
     expect(body).not.toContain(key);
     expect(body).not.toContain("Authorization");
+  });
+
+  it("rejects a 200 body whose unicode escapes decode to the API key", async () => {
+    const key = "test-only-ocr-value";
+    const escaped = [...key].map((char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`).join("");
+    const raw = `{"model":"mistral-ocr-2505","note":"${escaped}"}`;
+    expect(raw).not.toContain(key);
+    const fetchImpl = vi.fn(async () => new Response(raw, { status: 200, headers: { "content-type": "application/json" } }));
+    const transport = createMistralOcrHttpTransport({ MISTRAL_API_KEY: key }, fetchImpl as typeof fetch);
+    await expect(transport.recognize({ mediaType: "image/png", bytes: Buffer.from([0x89, 0x50, 0x4e, 0x47]) })).rejects.toThrow("ocr-provider");
   });
 });

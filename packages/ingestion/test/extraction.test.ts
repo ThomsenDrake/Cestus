@@ -43,10 +43,18 @@ describe("bounded actual local extraction", () => {
     expect(result.format).toBe("xlsx");
     expect(result.passages).toEqual([
       { locator: { kind: "xlsx", sheet: 1, row: 1, column: 1, valueView: "cached" }, text: "Housing per diem" },
-      { locator: { kind: "xlsx", sheet: 1, row: 1, column: 2, valueView: "cached" }, text: "5" },
-      { locator: { kind: "xlsx", sheet: 1, row: 1, column: 3, valueView: "formula-without-cache" }, text: "" }
+      { locator: { kind: "xlsx", sheet: 1, row: 1, column: 2, valueView: "cached" }, text: "5" }
     ]);
     expect(result.passages.map((passage) => passage.text)).not.toContain("2");
+    expect(result.passages.some((passage) => passage.text === "")).toBe(false);
+    const formulasOnly = Buffer.from(zipSync({
+      "xl/workbook.xml": strToU8(`<?xml version="1.0"?><workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Rates" sheetId="1" r:id="rId1"/></sheets></workbook>`),
+      "xl/_rels/workbook.xml.rels": strToU8(`<?xml version="1.0"?><Relationships><Relationship Id="rId1" Type="worksheet" Target="worksheets/sheet1.xml"/></Relationships>`),
+      "xl/worksheets/sheet1.xml": strToU8(`<?xml version="1.0"?><worksheet><sheetData><c r="A1"><f>1+1</f></c><c r="B1"><f>2+2</f><v></v></c></row></sheetData></worksheet>`)
+    }));
+    const emptySheet = await extractDocument({ ...base, mediaType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", content: formulasOnly });
+    expect(emptySheet.passages).toEqual([]);
+    expect(emptySheet.text).toBe("");
     await expect(extractDocument({ ...base, mediaType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", content: Buffer.from("not a workbook") })).rejects.toMatchObject({ message: expect.stringContaining("not supported") });
   });
   it("leaves an image unparsed until Mistral OCR is approved for that file", async () => {

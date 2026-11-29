@@ -51,7 +51,7 @@ export const ocrPageBlockSchema = z.object({
   dimensions: z.object({
     width: z.number().int().positive(),
     height: z.number().int().positive()
-  }).strict(),
+  }).strict().nullable(),
   invocationId: identity,
   windowId: identity
 }).strict().superRefine((block, ctx) => {

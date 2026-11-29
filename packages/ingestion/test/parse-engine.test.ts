@@ -7,6 +7,8 @@ import { extractionArtifactSchema } from "../../ontology/src/extraction-contract
 import { createIngestionRuntime } from "../src/runtime.js";
 import { buildIngestionProjection } from "../src/projection.js";
 import { imageBytesMatch, type MistralOcrCall } from "../src/mistral-ocr.js";
+import { recordDefaultParseEngine } from "../src/parse-engine.js";
+import { syntheticPdf } from "./fixtures/synthetic-pdf.js";
 import { createFakeMountedWorkspace } from "./runtime-test-helpers.js";
 
 const actor = { id: "actor_extraction_test", kind: "human" as const, label: "Extraction test" };
@@ -19,11 +21,11 @@ afterEach(() => {
   roots.splice(0).forEach((root) => rmSync(root, { force: true, recursive: true }));
 });
 
-function clientFor(ready = true) {
+function clientFor(ready: boolean | (() => boolean) = true) {
   const calls: MistralOcrCall[] = [];
   return {
     calls,
-    ready: () => ready,
+    ready: () => (typeof ready === "function" ? ready() : ready),
     recognize: vi.fn(async (call: MistralOcrCall) => {
       calls.push(call);
       return structuredClone(recorded);
@@ -31,7 +33,7 @@ function clientFor(ready = true) {
   };
 }
 
-async function workspaceWith(name: string, bytes: Buffer, ready = true) {
+async function workspaceWith(name: string, bytes: Buffer, ready: boolean | (() => boolean) = true) {
   vi.stubGlobal("fetch", () => { throw new Error("network"); });
   const workspace = createFakeMountedWorkspace();
   roots.push(workspace.rootDir);
@@ -114,5 +116,81 @@ describe("workspace parse engine", () => {
     const failed = [...buildIngestionProjection(await workspace.ledger.readAll()).parseJobs.values()][0]!;
     expect(failed).toMatchObject({ state: "failed", retryable: true, message: expect.stringContaining("environment variable is unset") });
     expect(client.recognize).not.toHaveBeenCalled();
+  });
+
+  it("does not send when the default mistral-ocr event has no region sentence", async () => {
+    const { workspace, runtime, client } = await workspaceWith("label.png", png);
+    await recordDefaultParseEngine(workspace.ledger, workspace.workspaceId, "2026-11-29T00:00:00.000Z");
+    expect(await runtime.runParseJobs({})).toMatchObject({ ok: true });
+    expect(client.recognize).not.toHaveBeenCalled();
+    const failed = [...buildIngestionProjection(await workspace.ledger.readAll()).parseJobs.values()][0]!;
+    expect(failed).toMatchObject({ state: "failed", retryable: true, message: expect.stringContaining("workspace approval") });
+    expect(await runtime.retryJob({ jobId: failed.parseJobId })).toMatchObject({ ok: true, job: { state: "failed", message: expect.stringContaining("workspace approval") } });
+    expect(client.recognize).not.toHaveBeenCalled();
+    expect((await workspace.ledger.readAll()).some((event) => event.type === "ingestion.ocr.window.dispatched")).toBe(false);
+  });
+
+  it("does not resend a dispatched window that has no stored response", async () => {
+    const { workspace, runtime, client } = await workspaceWith("label.png", png);
+    client.recognize.mockImplementation(async () => {
+      throw new Error("down");
+    });
+    await runtime.configureParseEngine({ engine: "mistral-ocr", approvedBy: actor.id, regionRetention: disclosure });
+    expect(await runtime.runParseJobs({})).toMatchObject({ ok: true });
+    expect(client.recognize).toHaveBeenCalledTimes(1);
+    const events = await workspace.ledger.readAll();
+    expect(events.some((event) => event.type === "ingestion.ocr.window.dispatched")).toBe(true);
+    expect(events.some((event) => event.type === "ingestion.ocr.window.stored")).toBe(false);
+    const local = [...buildIngestionProjection(events).parseJobs.values()].find((job) => job.parser.name === "cestus-local-extraction");
+    expect(local).toMatchObject({ state: "failed", retryable: false, message: expect.stringContaining("may have been processed") });
+    expect(local?.message).not.toContain("parsed this file");
+    await runtime.configureParseEngine({ engine: "poppler-with-approval", approvedBy: actor.id });
+    expect(await runtime.runParseJobs({})).toMatchObject({ ok: true });
+    await runtime.configureParseEngine({ engine: "mistral-ocr", approvedBy: actor.id, regionRetention: disclosure });
+    expect(await runtime.runParseJobs({})).toMatchObject({ ok: true });
+    expect(client.recognize).toHaveBeenCalledTimes(1);
+  });
+
+  it("stores a received window that has a table, null dimensions, and a string image annotation", async () => {
+    const { workspace, runtime, client } = await workspaceWith("label.png", png);
+    const response = structuredClone(recorded) as typeof recorded & {
+      pages: Array<{ index: number; dimensions: null; images: unknown; tables: unknown }>;
+    };
+    response.pages[0] = {
+      ...response.pages[0]!,
+      index: response.pages[0]!.index,
+      dimensions: null,
+      images: [{ id: "img-0", image_annotation: "{\"label\":\"seal\"}" }],
+      tables: [{ id: "tbl-0", content: "| A |", format: "markdown", word_confidence_scores: [{ confidence: 0.5, start_index: 0, text: "A" }] }]
+    };
+    client.recognize.mockImplementation(async () => response);
+    await runtime.configureParseEngine({ engine: "mistral-ocr", approvedBy: actor.id, regionRetention: disclosure });
+    expect(await runtime.runParseJobs({})).toMatchObject({ ok: true });
+    const events = await workspace.ledger.readAll();
+    expect(events.some((event) => event.type === "ingestion.ocr.window.stored")).toBe(true);
+    const ocr = [...buildIngestionProjection(events).parseJobs.values()].find((job) => job.parser.name === "mistral-ocr");
+    expect(ocr).toMatchObject({ state: "succeeded" });
+    const artifact = extractionArtifactSchema.parse(JSON.parse((await workspace.derivativeStore.get(ocr!.outputHash as `sha256:${string}`)).toString("utf8")));
+    expect(artifact.ocrBlocks?.[0]?.dimensions).toBeNull();
+    expect(artifact.passages[0]?.text).toBe("Detainer received.");
+    expect(await runtime.runParseJobs({})).toMatchObject({ ok: true });
+    expect(client.recognize).toHaveBeenCalledTimes(1);
+  });
+
+  it("retries a Mistral failure through Mistral and does not fall back to Poppler", async () => {
+    let ready = false;
+    const { workspace, runtime, client } = await workspaceWith("scan.pdf", syntheticPdf(["Visible agreement text"]), () => ready);
+    await runtime.configureParseEngine({ engine: "mistral-ocr", approvedBy: actor.id, regionRetention: disclosure });
+    expect(await runtime.runParseJobs({})).toMatchObject({ ok: true });
+    const failed = [...buildIngestionProjection(await workspace.ledger.readAll()).parseJobs.values()][0]!;
+    expect(failed).toMatchObject({ state: "failed", retryable: true, message: expect.stringContaining("environment variable is unset") });
+    expect(client.recognize).not.toHaveBeenCalled();
+    ready = true;
+    expect(await runtime.retryJob({ jobId: failed.parseJobId })).toMatchObject({ ok: true });
+    expect(client.recognize).toHaveBeenCalledTimes(1);
+    const jobs = [...buildIngestionProjection(await workspace.ledger.readAll()).parseJobs.values()];
+    expect(jobs.find((job) => job.parser.name === "mistral-ocr")).toMatchObject({ state: "succeeded" });
+    expect(jobs.find((job) => job.parser.name === "cestus-local-extraction")).toMatchObject({ state: "failed", message: expect.stringContaining("local parser was not used") });
+    expect(jobs.some((job) => job.state === "succeeded" && job.parser.name === "cestus-local-extraction")).toBe(false);
   });
 });

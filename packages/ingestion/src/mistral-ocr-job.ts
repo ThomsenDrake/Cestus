@@ -54,7 +54,7 @@ export interface MistralOcrPlan {
   readonly repeatedTransferBytes: number;
 }
 
-export type MistralOcrRefusal = "approval" | "blocked" | "limit" | "invalid-pdf" | "timeout" | "unavailable" | "unconfigured" | "storage";
+export type MistralOcrRefusal = "approval" | "blocked" | "limit" | "invalid-pdf" | "timeout" | "unavailable" | "unconfigured" | "storage" | "invalid" | "uncertain";
 
 export function mistralOcrParseJobId(evidenceId: string, approvalEventId: string): string {
   return `parse_ocr_${createHash("sha256").update(`${evidenceId}\n${approvalEventId}`).digest("hex").slice(0, 32)}`;
@@ -160,9 +160,8 @@ export async function runApprovedMistralOcr(dependencies: MistralOcrJobDependenc
   };
   const parser = new LocalParseService({ ledger: dependencies.ledger, derivativeStore: dependencies.derivativeStore, actor: parserActor });
   const current = buildIngestionProjection(await dependencies.ledger.readAll()).parseJobs.get(parseJobId);
-  if (current?.state === "succeeded" || (current?.state === "failed" && current.retryable === false)) {
-    return { ok: true, job: current, networkCalls: 0, eventIds: [] };
-  }
+  if (current?.state === "succeeded") return { ok: true, job: current, networkCalls: 0, eventIds: [] };
+  if (current?.state === "failed" && current.retryable === false) return { ok: false, error: "invalid" };
   const windows = plan.windows.map((window) => ({ window, windowId: windowIdFor(window), pages: pagesInWindow(window) }));
   const prepared: Array<{ readonly windowId: string; readonly validated: ValidatedOcrWindow }> = [];
   for (const window of windows) {
@@ -171,13 +170,13 @@ export async function runApprovedMistralOcr(dependencies: MistralOcrJobDependenc
       stored = await readStoredWindow(dependencies, located.evidence.contentHash, window.windowId, window.pages);
     } catch {
       if (current === undefined) await parser.createLocalParseJob(parserInput);
-      const job = await failJob(dependencies, parser, parserInput, extractionFailureMessages.ocrInvalid);
-      return { ok: true, job, networkCalls: 0, eventIds: [] };
+      await failJob(dependencies, parser, parserInput, extractionFailureMessages.ocrInvalid);
+      return { ok: false, error: "invalid" };
     }
     if (stored === "uncertain") {
       if (current === undefined) await parser.createLocalParseJob(parserInput);
-      const job = await failJob(dependencies, parser, parserInput, extractionFailureMessages.ocrUncertain);
-      return { ok: true, job, networkCalls: 0, eventIds: [] };
+      await failJob(dependencies, parser, parserInput, extractionFailureMessages.ocrUncertain);
+      return { ok: false, error: "uncertain" };
     }
     if (stored !== "pending") prepared.push({ windowId: window.windowId, validated: stored });
   }
@@ -214,16 +213,16 @@ export async function runApprovedMistralOcr(dependencies: MistralOcrJobDependenc
     try {
       raw = await dependencies.transport.recognize({ mediaType: admission.mediaType, bytes: located.content, ...(admission.mediaType === "application/pdf" ? { pages: window.pages } : {}) });
     } catch {
-      const job = await failJob(dependencies, parser, parserInput, extractionFailureMessages.ocrUncertain);
-      return { ok: true, job, networkCalls, eventIds };
+      await failJob(dependencies, parser, parserInput, extractionFailureMessages.ocrUncertain);
+      return { ok: false, error: "uncertain" };
     }
     let windowResult: ValidatedOcrWindow;
     try {
       windowResult = validateMistralOcrResponse(raw, window.pages);
     } catch (error) {
       if (!(error instanceof MistralOcrResponseError)) throw error;
-      const job = await failJob(dependencies, parser, parserInput, extractionFailureMessages.ocrInvalid);
-      return { ok: true, job, networkCalls, eventIds };
+      await failJob(dependencies, parser, parserInput, extractionFailureMessages.ocrInvalid);
+      return { ok: false, error: "invalid" };
     }
     const storedBytes = Buffer.from(JSON.stringify(raw), "utf8");
     const stored = await dependencies.derivativeStore.put(storedBytes);
@@ -259,8 +258,8 @@ export async function runApprovedMistralOcr(dependencies: MistralOcrJobDependenc
     });
     eventIds.push((await parser.completeExtraction(parserInput, artifact)).id);
   } catch {
-    const job = await failJob(dependencies, parser, parserInput, extractionFailureMessages.ocrInvalid);
-    return { ok: true, job, networkCalls, eventIds };
+    await failJob(dependencies, parser, parserInput, extractionFailureMessages.ocrInvalid);
+    return { ok: false, error: "invalid" };
   }
   const job = buildIngestionProjection(await dependencies.ledger.readAll()).parseJobs.get(parseJobId);
   if (job === undefined) return { ok: false, error: "storage" };
