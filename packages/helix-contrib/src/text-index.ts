@@ -1,0 +1,350 @@
+import {
+  HelixError,
+  g,
+  readBatch,
+  writeBatch,
+  type ReadBatch,
+  type WriteBatch
+} from "@helix-db/helix-db";
+import type { ScalarPropertyValue } from "./text-span.js";
+
+/**
+ * Whole-index BM25 cap documented for Helix server v0.0.19.
+ * `createTextIndexNodes` and `textSearchNodes` are on `@helix-db/helix-db` 3.2.0.
+ * `createTextIndexNodes` encodes `CreateIndex` with `if_not_exists: true`.
+ */
+export const HELIX_TEXT_SEARCH_LIMIT = 800;
+
+const TEXT_TOKEN = /[\p{L}\p{N}]+/gu;
+
+export type HelixTextIndexErrorCode =
+  | "index_not_found"
+  | "index_definition_conflict"
+  | "invalid_search_input"
+  | "text_index_error";
+
+export class HelixTextIndexError extends Error {
+  readonly code: HelixTextIndexErrorCode;
+
+  constructor(
+    code: HelixTextIndexErrorCode,
+    message: string,
+    readonly causeError?: unknown
+  ) {
+    super(message);
+    this.name = "HelixTextIndexError";
+    this.code = code;
+  }
+}
+
+export interface NodeTextIndexSpec {
+  readonly label: string;
+  readonly property: string;
+  readonly tenantProperty: string;
+}
+
+export interface NodeTextSearchQuery {
+  readonly label: string;
+  readonly property: string;
+  readonly tenantValue: string;
+  readonly queryText: string;
+  readonly k: number;
+  readonly binding?: string;
+  readonly properties?: readonly string[];
+}
+
+export interface HelixTextIndexReader {
+  executeRead<R = Record<string, unknown>>(batch: ReadBatch): Promise<R>;
+}
+
+export interface HelixTextIndexWriter {
+  executeWrite<R = Record<string, unknown>>(batch: WriteBatch): Promise<R>;
+}
+
+export interface RankedTextNode {
+  readonly engineId?: string;
+  readonly label: string;
+  readonly databaseName: string;
+  readonly stableKey: string;
+  readonly properties: Readonly<Record<string, ScalarPropertyValue>>;
+}
+
+export interface RankedTextHit {
+  readonly node: RankedTextNode;
+  readonly score: number;
+}
+
+export interface InMemoryTextIndex {
+  readonly label: string;
+  readonly property: string;
+  readonly tenantProperty: string;
+  active: boolean;
+}
+
+export function helixTextTokens(text: string): readonly string[] {
+  return text.toLowerCase().match(TEXT_TOKEN) ?? [];
+}
+
+export function helixTextQueryTokens(text: string): readonly string[] {
+  const seen = new Set<string>();
+  const tokens: string[] = [];
+  for (const token of helixTextTokens(text)) {
+    if (seen.has(token)) {
+      continue;
+    }
+    seen.add(token);
+    tokens.push(token);
+  }
+  return tokens;
+}
+
+export function assertNodeTextIndexSpec(spec: NodeTextIndexSpec): NodeTextIndexSpec {
+  assertToken("label", spec.label);
+  assertToken("property", spec.property);
+  assertToken("tenantProperty", spec.tenantProperty);
+  return Object.freeze({
+    label: spec.label,
+    property: spec.property,
+    tenantProperty: spec.tenantProperty
+  });
+}
+
+export function normalizeNodeTextIndexSpecs(
+  specs: readonly NodeTextIndexSpec[]
+): readonly NodeTextIndexSpec[] {
+  const seen = new Map<string, NodeTextIndexSpec>();
+  const normalized: NodeTextIndexSpec[] = [];
+  for (const spec of specs) {
+    const checked = assertNodeTextIndexSpec(spec);
+    const key = `${checked.label}\u0000${checked.property}`;
+    const prior = seen.get(key);
+    if (prior !== undefined && prior.tenantProperty !== checked.tenantProperty) {
+      throw new HelixTextIndexError(
+        "index_definition_conflict",
+        `Text index ${checked.label}.${checked.property} is already defined with tenant property "${prior.tenantProperty}".`
+      );
+    }
+    if (prior !== undefined) {
+      continue;
+    }
+    seen.set(key, checked);
+    normalized.push(checked);
+  }
+  return Object.freeze(normalized);
+}
+
+export class InMemoryTextIndexRegistry {
+  private readonly indexes: InMemoryTextIndex[] = [];
+
+  ensure(spec: NodeTextIndexSpec): void {
+    const checked = assertNodeTextIndexSpec(spec);
+    const existing = this.indexes.find(
+      (index) => index.label === checked.label && index.property === checked.property
+    );
+    if (existing === undefined) {
+      this.indexes.push({ ...checked, active: true });
+      return;
+    }
+    if (existing.tenantProperty !== checked.tenantProperty) {
+      throw new HelixTextIndexError(
+        "index_definition_conflict",
+        `Text index ${checked.label}.${checked.property} is already defined with tenant property "${existing.tenantProperty}".`
+      );
+    }
+    existing.active = true;
+  }
+
+  deactivateAll(): void {
+    for (const index of this.indexes) {
+      index.active = false;
+    }
+  }
+
+  requireActive(label: string, property: string): InMemoryTextIndex {
+    const existing = this.indexes.find((index) => index.label === label && index.property === property);
+    if (existing === undefined || !existing.active) {
+      throw new HelixTextIndexError(
+        "index_not_found",
+        `Helix text index ${label}.${property} is not active (index_not_found).`
+      );
+    }
+    return existing;
+  }
+}
+
+export function buildCreateNodeTextIndexBatch(spec: NodeTextIndexSpec): WriteBatch {
+  const checked = assertNodeTextIndexSpec(spec);
+  return writeBatch()
+    .varAs("index", g().createTextIndexNodes(checked.label, checked.property, checked.tenantProperty))
+    .returning(["index"]);
+}
+
+export function buildNodeTextSearchBatch(query: NodeTextSearchQuery): ReadBatch {
+  const checked = checkedSearchQuery(query);
+  const properties = searchProperties(checked);
+  return readBatch()
+    .varAs(
+      checked.binding,
+      g()
+        .textSearchNodes(checked.label, checked.property, checked.queryText, checked.k, checked.tenantValue)
+        .valueMap(properties)
+    )
+    .returning([checked.binding]);
+}
+
+export async function createNodeTextIndex(
+  client: HelixTextIndexWriter,
+  spec: NodeTextIndexSpec
+): Promise<void> {
+  await client.executeWrite(buildCreateNodeTextIndexBatch(spec));
+}
+
+export async function searchNodeTextIndex(
+  client: HelixTextIndexReader,
+  query: NodeTextSearchQuery
+): Promise<readonly RankedTextHit[]> {
+  const checked = checkedSearchQuery(query);
+  let result: Record<string, unknown>;
+  try {
+    result = await client.executeRead<Record<string, unknown>>(buildNodeTextSearchBatch(checked));
+  } catch (error) {
+    throw visibleTextIndexFailure(error);
+  }
+  const rows = result[checked.binding];
+  if (!Array.isArray(rows)) {
+    throw new HelixTextIndexError(
+      "text_index_error",
+      "Helix text search did not return a hit list. Refusing to treat that as an empty result."
+    );
+  }
+  return Object.freeze(rows.map((row) => rankedHitFromRow(row, checked.label, checked.tenantValue)));
+}
+
+function checkedSearchQuery(query: NodeTextSearchQuery): NodeTextSearchQuery & { readonly binding: string } {
+  assertToken("label", query.label);
+  assertToken("property", query.property);
+  assertToken("tenantValue", query.tenantValue);
+  if (typeof query.queryText !== "string" || query.queryText.trim().length === 0) {
+    throw new HelixTextIndexError("invalid_search_input", "Text search query must be a non-empty string.");
+  }
+  if (!Number.isSafeInteger(query.k) || query.k < 1 || query.k > HELIX_TEXT_SEARCH_LIMIT) {
+    throw new HelixTextIndexError(
+      "invalid_search_input",
+      `Text search k must be an integer from 1 through ${HELIX_TEXT_SEARCH_LIMIT}.`
+    );
+  }
+  const binding = query.binding ?? "hits";
+  assertToken("binding", binding);
+  return Object.freeze({
+    label: query.label,
+    property: query.property,
+    tenantValue: query.tenantValue,
+    queryText: query.queryText,
+    k: query.k,
+    binding,
+    ...(query.properties === undefined ? {} : { properties: query.properties })
+  });
+}
+
+function searchProperties(query: NodeTextSearchQuery & { readonly binding: string }): string[] {
+  const properties = ["$id", "$label", "$score", query.property, "stableKey", "_db"];
+  if (query.properties !== undefined) {
+    for (const property of query.properties) {
+      assertToken("properties", property);
+      properties.push(property);
+    }
+  }
+  return [...new Set(properties)];
+}
+
+function visibleTextIndexFailure(error: unknown): unknown {
+  if (error instanceof HelixTextIndexError) {
+    return error;
+  }
+  const code = readHelixErrorCode(error);
+  if (code === "index_not_found" || errorMentions(error, "index_not_found")) {
+    return new HelixTextIndexError(
+      "index_not_found",
+      "Helix text index is not active (index_not_found).",
+      error
+    );
+  }
+  return error;
+}
+
+function readHelixErrorCode(error: unknown): string | undefined {
+  if (error instanceof HelixError && typeof error.code === "string" && error.code.length > 0) {
+    return error.code;
+  }
+  if (error instanceof Error && "causeError" in error) {
+    return readHelixErrorCode((error as { causeError?: unknown }).causeError);
+  }
+  if (error instanceof Error && "code" in error && typeof error.code === "string" && error.code.length > 0) {
+    return error.code;
+  }
+  return undefined;
+}
+
+function errorMentions(error: unknown, needle: string): boolean {
+  if (error instanceof Error && error.message.includes(needle)) {
+    return true;
+  }
+  if (error instanceof Error && "causeError" in error) {
+    return errorMentions((error as { causeError?: unknown }).causeError, needle);
+  }
+  return false;
+}
+
+function rankedHitFromRow(row: unknown, fallbackLabel: string, fallbackDatabase: string): RankedTextHit {
+  const record = asRecord(row);
+  const score = record.$score;
+  if (typeof score !== "number" || !Number.isFinite(score)) {
+    throw new HelixTextIndexError("text_index_error", "Helix text search hit is missing a numeric $score.");
+  }
+  const properties: Record<string, ScalarPropertyValue> = {};
+  for (const [key, value] of Object.entries(record)) {
+    if (key.startsWith("$")) {
+      continue;
+    }
+    if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") {
+      properties[key] = value;
+    }
+  }
+  const engineId = stringifyEngineId(record.$id);
+  const label = typeof record.$label === "string" && record.$label.length > 0 ? record.$label : fallbackLabel;
+  const databaseName = typeof properties._db === "string" && properties._db.length > 0 ? properties._db : fallbackDatabase;
+  const stableKey = typeof properties.stableKey === "string" ? properties.stableKey : "";
+  return Object.freeze({
+    score,
+    node: Object.freeze({
+      ...(engineId === undefined ? {} : { engineId }),
+      label,
+      databaseName,
+      stableKey,
+      properties: Object.freeze(properties)
+    })
+  });
+}
+
+function stringifyEngineId(value: unknown): string | undefined {
+  if (typeof value === "number" || typeof value === "bigint") {
+    return String(value);
+  }
+  if (typeof value === "string" && value.length > 0) {
+    return value;
+  }
+  return undefined;
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+  if (value !== null && typeof value === "object" && !Array.isArray(value)) {
+    return value as Record<string, unknown>;
+  }
+  return {};
+}
+
+function assertToken(field: string, value: string): void {
+  if (typeof value !== "string" || value.trim().length === 0) {
+    throw new HelixTextIndexError("invalid_search_input", `${field} must be a non-empty string.`);
+  }
+}

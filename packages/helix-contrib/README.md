@@ -18,6 +18,9 @@ This package contains no application-specific domain types. It provides:
   working around non-deduplicating `addE` and re-reading edges by stable key.
 - **Endpoint allowlist** validating `(fromLabel, edgeLabel, toLabel)` before write.
 - **Generic text-span node** storing a locator, text, and `sha256:` span hash.
+- **BM25 text index** helpers over `createTextIndexNodes` and `textSearchNodes` in
+  `@helix-db/helix-db` `3.2.0`: tenant-scoped node indexes, idempotent create, and a
+  search that fails closed when the server reports `index_not_found`.
 - **Thin `@helix-db/helix-db` `3.2.0` client wrapper** over `POST /v2/query` with
   `/healthz`, `/readyz`, `/v2/diagnostics`, and a telemetry-off write precondition
   (`DO_NOT_TRACK` and `HELIX_TELEMETRY_LEVEL=off`).

@@ -4,6 +4,7 @@ import {
   sha256ContentHash,
   type ContentHash,
   type HelixGraphTransport,
+  type NodeTextIndexSpec,
   type RebuildFingerprint,
   type ReplayLogEntry,
   type ScalarPropertyValue,
@@ -36,6 +37,12 @@ import {
 export interface ReadOnlyBlobStore {
   get(contentHash: ContentHash): Promise<Buffer>;
 }
+
+export const CESTUS_PASSAGE_TEXT_INDEX: NodeTextIndexSpec = Object.freeze({
+  label: "Passage",
+  property: "text",
+  tenantProperty: "_db"
+});
 
 export const CESTUS_HELIX_ALLOWLIST = new EndpointAllowlist([
   { fromLabel: "Agency", edgeLabel: "PRODUCED", toLabel: "Production" },
@@ -141,7 +148,8 @@ export function createCestusHelixWriter(
   return new AppendOnlyHelixWriter({
     transport,
     databaseName,
-    allowlist: CESTUS_HELIX_ALLOWLIST
+    allowlist: CESTUS_HELIX_ALLOWLIST,
+    textIndexes: [CESTUS_PASSAGE_TEXT_INDEX]
   });
 }
 
@@ -784,6 +792,7 @@ export async function syncLedgerToHelix(input: SyncHelixInput): Promise<HelixSyn
     }
   }
   await writer.appendWatermark(plan.watermark);
+  await writer.ensureTextIndexes();
 
   return Object.freeze({
     databaseName: input.databaseName,

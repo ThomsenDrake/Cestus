@@ -18,6 +18,10 @@ import {
   type ScalarPropertyValue,
   type TextSpanNodeInput
 } from "./text-span.js";
+import {
+  normalizeNodeTextIndexSpecs,
+  type NodeTextIndexSpec
+} from "./text-index.js";
 
 export const PROVENANCE_PROPERTY_KEYS = Object.freeze([
   "_db",
@@ -112,6 +116,7 @@ export interface AppendOnlyHelixWriterOptions {
   readonly transport: HelixGraphTransport;
   readonly databaseName: string;
   readonly allowlist: EndpointAllowlist | readonly EndpointAllowlistRule[];
+  readonly textIndexes?: readonly NodeTextIndexSpec[];
 }
 
 export class AppendOnlyHelixWriter {
@@ -119,6 +124,7 @@ export class AppendOnlyHelixWriter {
   readonly endpoint: string;
   private readonly transport: HelixGraphTransport;
   private readonly allowlist: EndpointAllowlist;
+  private readonly textIndexes: readonly NodeTextIndexSpec[];
 
   constructor(options: AppendOnlyHelixWriterOptions) {
     if (options.databaseName.trim().length === 0) {
@@ -131,6 +137,7 @@ export class AppendOnlyHelixWriter {
       options.allowlist instanceof EndpointAllowlist
         ? options.allowlist
         : new EndpointAllowlist(options.allowlist);
+    this.textIndexes = normalizeNodeTextIndexSpecs(options.textIndexes ?? []);
   }
 
   healthCheck(): Promise<HelixHealthStatus> {
@@ -375,6 +382,9 @@ export class AppendOnlyHelixWriter {
       await this.appendWatermark(watermark);
     }
 
+    // Index definitions are not replay-log entries. Create them again after every rebuild.
+    await this.ensureTextIndexes();
+
     fingerprintRecords.sort((a, b) => a.localeCompare(b));
     const sortedNodeCounts: Record<string, number> = {};
     for (const key of Object.keys(nodeCounts).sort((a, b) => a.localeCompare(b))) {
@@ -396,6 +406,12 @@ export class AppendOnlyHelixWriter {
       contentHashes: Object.freeze([...contentHashSet].sort((a, b) => a.localeCompare(b))),
       authorityIds: Object.freeze([...authorityIdSet].sort((a, b) => a.localeCompare(b)))
     });
+  }
+
+  async ensureTextIndexes(): Promise<void> {
+    for (const spec of this.textIndexes) {
+      await this.transport.ensureNodeTextIndex(spec);
+    }
   }
 
   findNodeByStableKey(label: string, stableKey: string): Promise<StoredHelixNode | undefined> {

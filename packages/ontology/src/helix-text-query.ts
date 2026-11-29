@@ -1,9 +1,13 @@
 import {
+  HELIX_TEXT_SEARCH_LIMIT,
+  helixTextQueryTokens,
   latestStoredWatermark,
   readNodesByLabel,
   readNodesContainingAny,
+  searchNodeTextIndex,
   WATERMARK_NODE_LABEL,
   type HelixReadClient,
+  type RankedTextNode,
   type ScalarPropertyValue,
   type StoredHelixNode,
   type StoredWatermarkRecord
@@ -18,6 +22,7 @@ export interface HelixPassageHit {
   readonly contentHash: string | null;
   readonly sourceCollectionId: string | null;
   readonly agencyName: string | null;
+  readonly score?: number;
 }
 
 export interface HelixPassageAgencyCount {
@@ -40,6 +45,7 @@ export interface HelixPassageQueryResult {
   readonly minAgencies: number | null;
   readonly summary: HelixPassageQuerySummary;
   readonly hits: readonly HelixPassageHit[];
+  readonly retrieval?: "bm25";
 }
 
 export interface HelixQueryReport {
@@ -52,6 +58,7 @@ export interface HelixQueryReport {
   readonly minAgencies: number | null;
   readonly summary: HelixPassageQuerySummary;
   readonly hits: readonly HelixPassageHit[];
+  readonly retrieval?: "bm25";
 }
 
 export interface HelixPassageQueryInput {
@@ -60,6 +67,16 @@ export interface HelixPassageQueryInput {
   readonly agency?: string;
   readonly minAgencies?: number;
 }
+
+export interface HelixBm25PassageQueryInput {
+  readonly databaseName: string;
+  readonly query: string;
+  readonly k?: number;
+  readonly agency?: string;
+  readonly minAgencies?: number;
+}
+
+const PASSAGE_BM25_PROPERTIES = ["locator", "evidenceId", "sourceId", "contentHash"] as const;
 
 const SNIPPET_CONTEXT = 80;
 
@@ -95,60 +112,70 @@ export async function queryHelixPassages(
     readNodesByLabel(client, input.databaseName, "Agency")
   ]);
 
-  const documentsByEvidence = indexDocuments(documents);
-  const agenciesBySource = indexAgencies(agencies);
-  const hits: HelixPassageHit[] = [];
-  for (const passage of passages) {
-    const passageId = passage.stableKey.length > 0 ? passage.stableKey : (passage.engineId ?? "");
-    if (passageId.length === 0) {
-      continue;
-    }
-    const evidenceId =
-      stringProp(passage.properties.evidenceId) ?? stringProp(passage.properties.sourceId) ?? null;
-    const document = evidenceId === null ? undefined : documentsByEvidence.get(evidenceId);
-    const sourceCollectionId =
-      document === undefined ? null : (stringProp(document.properties.sourceCollectionId) ?? null);
-    const agency = sourceCollectionId === null ? undefined : agenciesBySource.get(sourceCollectionId);
-    // Agency.name is the producing-agency label. The document's ingest-time label snapshot is not read.
-    const agencyName = agency === undefined ? null : (stringProp(agency.properties.name) ?? null);
-    const contentHash =
-      (document === undefined ? undefined : stringProp(document.properties.contentHash)) ??
-      stringProp(passage.properties.contentHash) ??
-      null;
-    const hit: HelixPassageHit = {
-      passageId,
-      locator: stringProp(passage.properties.locator) ?? null,
-      snippet: passageSnippet(stringProp(passage.properties.text) ?? "", input.terms),
-      documentId: document === undefined || document.stableKey.length === 0 ? null : document.stableKey,
-      evidenceId,
-      contentHash,
-      sourceCollectionId,
-      agencyName
-    };
-    if (input.agency !== undefined && !agencyMatches(hit, input.agency)) {
-      continue;
-    }
-    hits.push(hit);
-  }
+  const hits = shapePassageHits(
+    passages.map((node) => ({ node })),
+    documents,
+    agencies,
+    input.terms,
+    input.agency,
+    true
+  );
+  sortContainsHits(hits);
+  return freezePassageResult(input.databaseName, input.terms, input.agency, input.minAgencies, hits);
+}
 
+export async function queryHelixPassagesByBm25(
+  client: HelixReadClient,
+  input: HelixBm25PassageQueryInput
+): Promise<HelixPassageQueryResult> {
+  if (input.databaseName.trim().length === 0) {
+    throw new Error("databaseName must be a non-empty string.");
+  }
+  if (input.query.trim().length === 0) {
+    throw new Error("BM25 query must be a non-empty string.");
+  }
+  if (input.agency !== undefined && input.agency.trim().length === 0) {
+    throw new Error("agency filter must be a non-empty string.");
+  }
+  if (
+    input.minAgencies !== undefined &&
+    (!Number.isSafeInteger(input.minAgencies) || input.minAgencies < 1)
+  ) {
+    throw new Error("minAgencies must be an integer greater than or equal to 1.");
+  }
+  const k = input.k ?? HELIX_TEXT_SEARCH_LIMIT;
+  const [ranked, documents, agencies] = await Promise.all([
+    searchNodeTextIndex(client, {
+      label: "Passage",
+      property: "text",
+      tenantValue: input.databaseName,
+      queryText: input.query,
+      k,
+      binding: "passages",
+      properties: PASSAGE_BM25_PROPERTIES
+    }),
+    readNodesByLabel(client, input.databaseName, "Document"),
+    readNodesByLabel(client, input.databaseName, "Agency")
+  ]);
+  const snippetTerms = helixTextQueryTokens(input.query);
+  const hits = shapePassageHits(
+    ranked.map((hit) => ({ node: hit.node, score: hit.score })),
+    documents,
+    agencies,
+    snippetTerms.length > 0 ? snippetTerms : [input.query],
+    input.agency,
+    false
+  );
   hits.sort(
     (left, right) =>
+      (right.score ?? 0) - (left.score ?? 0) ||
       compareNullable(left.agencyName, right.agencyName) ||
       compareNullable(left.sourceCollectionId, right.sourceCollectionId) ||
       compareNullable(left.documentId, right.documentId) ||
       left.passageId.localeCompare(right.passageId) ||
       compareNullable(left.locator, right.locator)
   );
-
-  const minAgencies = input.minAgencies ?? null;
-  return Object.freeze({
-    databaseName: input.databaseName,
-    terms: Object.freeze([...input.terms]),
-    agency: input.agency ?? null,
-    minAgencies,
-    summary: summarize(hits, minAgencies),
-    hits: Object.freeze(hits.map((hit) => Object.freeze(hit)))
-  });
+  return freezePassageResult(input.databaseName, [input.query], input.agency, input.minAgencies, hits, "bm25");
 }
 
 export async function readHelixProjectionWatermark(
@@ -173,7 +200,86 @@ export function toHelixQueryReport(
     agency: result.agency,
     minAgencies: result.minAgencies,
     summary: result.summary,
-    hits: result.hits
+    hits: result.hits,
+    ...(result.retrieval === undefined ? {} : { retrieval: result.retrieval })
+  });
+}
+
+function shapePassageHits(
+  passages: readonly { readonly node: StoredHelixNode | RankedTextNode; readonly score?: number }[],
+  documents: readonly StoredHelixNode[],
+  agencies: readonly StoredHelixNode[],
+  terms: readonly string[],
+  agencyFilter: string | undefined,
+  matchCase: boolean
+): HelixPassageHit[] {
+  const documentsByEvidence = indexDocuments(documents);
+  const agenciesBySource = indexAgencies(agencies);
+  const hits: HelixPassageHit[] = [];
+  for (const passage of passages) {
+    const node = passage.node;
+    const passageId = node.stableKey.length > 0 ? node.stableKey : (node.engineId ?? "");
+    if (passageId.length === 0) {
+      continue;
+    }
+    const evidenceId = stringProp(node.properties.evidenceId) ?? stringProp(node.properties.sourceId) ?? null;
+    const document = evidenceId === null ? undefined : documentsByEvidence.get(evidenceId);
+    const sourceCollectionId =
+      document === undefined ? null : (stringProp(document.properties.sourceCollectionId) ?? null);
+    const agency = sourceCollectionId === null ? undefined : agenciesBySource.get(sourceCollectionId);
+    // Agency.name is the producing-agency label. The document's ingest-time label snapshot is not read.
+    const agencyName = agency === undefined ? null : (stringProp(agency.properties.name) ?? null);
+    const contentHash =
+      (document === undefined ? undefined : stringProp(document.properties.contentHash)) ??
+      stringProp(node.properties.contentHash) ??
+      null;
+    const hit: HelixPassageHit = {
+      passageId,
+      locator: stringProp(node.properties.locator) ?? null,
+      snippet: passageSnippet(stringProp(node.properties.text) ?? "", terms, matchCase),
+      documentId: document === undefined || document.stableKey.length === 0 ? null : document.stableKey,
+      evidenceId,
+      contentHash,
+      sourceCollectionId,
+      agencyName,
+      ...(passage.score === undefined ? {} : { score: passage.score })
+    };
+    if (agencyFilter !== undefined && !agencyMatches(hit, agencyFilter)) {
+      continue;
+    }
+    hits.push(hit);
+  }
+  return hits;
+}
+
+function sortContainsHits(hits: HelixPassageHit[]): void {
+  hits.sort(
+    (left, right) =>
+      compareNullable(left.agencyName, right.agencyName) ||
+      compareNullable(left.sourceCollectionId, right.sourceCollectionId) ||
+      compareNullable(left.documentId, right.documentId) ||
+      left.passageId.localeCompare(right.passageId) ||
+      compareNullable(left.locator, right.locator)
+  );
+}
+
+function freezePassageResult(
+  databaseName: string,
+  terms: readonly string[],
+  agency: string | undefined,
+  minAgenciesInput: number | undefined,
+  hits: readonly HelixPassageHit[],
+  retrieval?: "bm25"
+): HelixPassageQueryResult {
+  const minAgencies = minAgenciesInput ?? null;
+  return Object.freeze({
+    databaseName,
+    terms: Object.freeze([...terms]),
+    agency: agency ?? null,
+    minAgencies,
+    summary: summarize(hits, minAgencies),
+    hits: Object.freeze(hits.map((hit) => Object.freeze(hit))),
+    ...(retrieval === undefined ? {} : { retrieval })
   });
 }
 
@@ -261,11 +367,16 @@ function agencyMatches(hit: HelixPassageHit, filter: string): boolean {
   return hit.agencyName.localeCompare(filter, "en", { sensitivity: "accent" }) === 0;
 }
 
-function passageSnippet(text: string, terms: readonly string[]): string {
+function passageSnippet(text: string, terms: readonly string[], matchCase: boolean): string {
   let matchAt = -1;
   let matchLength = 0;
+  const haystack = matchCase ? text : text.toLowerCase();
   for (const term of terms) {
-    const found = text.indexOf(term);
+    const needle = matchCase ? term : term.toLowerCase();
+    if (needle.length === 0) {
+      continue;
+    }
+    const found = haystack.indexOf(needle);
     if (found !== -1 && (matchAt === -1 || found < matchAt)) {
       matchAt = found;
       matchLength = term.length;

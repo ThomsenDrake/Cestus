@@ -3,9 +3,18 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ReadBatch } from "@helix-db/helix-db";
 import { afterEach, describe, expect, it } from "vitest";
-import { buildPropertyContainsAnyBatch, type HelixReadClient } from "../../helix-contrib/src/index.js";
+import {
+  buildPropertyContainsAnyBatch,
+  HelixTextIndexError,
+  type HelixReadClient
+} from "../../helix-contrib/src/index.js";
 import { computeLedgerLogDigest } from "../src/helix-adapter.js";
-import { queryHelixPassages, readHelixProjectionWatermark, toHelixQueryReport } from "../src/helix-text-query.js";
+import {
+  queryHelixPassages,
+  queryHelixPassagesByBm25,
+  readHelixProjectionWatermark,
+  toHelixQueryReport
+} from "../src/helix-text-query.js";
 import { SQLiteEventLedger } from "../src/sqlite-event-ledger.js";
 import {
   formatHelixQueryText,
@@ -99,6 +108,25 @@ describe("helix:query argument parsing", () => {
     expect(parseHelixQueryArgs(["--workspace", "ws_x", "--contains", "a", "--min-agencies", "2.5"], {}).kind).toBe("error");
     expect(parseHelixQueryArgs(["--workspace", "ws_x", "--contains", "a", "--nope"], {}).kind).toBe("error");
     expect(parseHelixQueryArgs(["--help", "--contains"], {})).toEqual({ kind: "help" });
+    expect(parseHelixQueryArgs(["--workspace", "ws_x", "--contains", "a", "--bm25", "task force"], {}).kind).toBe("error");
+    expect(parseHelixQueryArgs(["--workspace", "ws_x", "--bm25", "--json"], {}).kind).toBe("error");
+    expect(formatHelixQueryUsage()).toContain("--bm25 <query>");
+    expect(formatHelixQueryUsage()).not.toContain("vector");
+  });
+
+  it("parses one BM25 query without contains terms", () => {
+    const parsed = parseHelixQueryArgs(["--workspace", "ws_i4_corridor", "--bm25", "task force", "--json"], {});
+    expect(parsed).toEqual({
+      kind: "ok",
+      options: {
+        helixUrl: "http://127.0.0.1:6969",
+        workspace: "ws_i4_corridor",
+        terms: [],
+        bm25: "task force",
+        json: true,
+        allowStale: false
+      }
+    });
   });
 
   it("resolves a workspace root from its manifest or a database id directly", () => {
@@ -595,6 +623,98 @@ describe("helix:query cli runner", () => {
     expect(JSON.parse(foreign.stderr).error).toContain("HELIX_PROJECTION_LAG");
     expect(JSON.parse(foreign.stderr).error).toContain("Ledger head: revision=0 lastAuthorityId=empty");
     expect(existsSync(ledgerPath)).toBe(false);
+  });
+
+  it("prints BM25 hits with scores and fails visibly when the index is not active", async () => {
+    const batches: string[] = [];
+    let stdout = "";
+    const active = await runHelixQueryCli(["--workspace", "ws_i4_corridor", "--bm25", "task force", "--json", "--allow-stale"], {
+      env: {},
+      stdout: (line) => {
+        stdout += line;
+      },
+      openClient: () => ({
+        endpoint: "http://127.0.0.1:6969",
+        async executeRead<R>(batch: ReadBatch): Promise<R> {
+          const json = batch.toQueryJson();
+          batches.push(json);
+          expect(JSON.parse(json).request_type).toBe("read");
+          if (json.includes("text_search_nodes")) {
+            expect(json).not.toContain("vector");
+            expect(json).toContain("ws_i4_corridor");
+            return {
+              passages: [
+                {
+                  $id: "9",
+                  $label: "Passage",
+                  $score: 2.5,
+                  stableKey: "passage:ev_sem:parse:0",
+                  _db: "ws_i4_corridor",
+                  evidenceId: "ev_sem",
+                  contentHash: HASH_PASSAGE,
+                  locator: "{\"kind\":\"page\",\"page\":4}",
+                  text: `${LONG_PREFIX} task force ${LONG_SUFFIX}`
+                }
+              ]
+            } as R;
+          }
+          if (json.includes('"string":"Document"')) {
+            return { nodes: documentRows() } as R;
+          }
+          if (json.includes('"string":"Agency"')) {
+            return { nodes: agencyRows() } as R;
+          }
+          throw new Error(`unexpected read ${json}`);
+        }
+      })
+    });
+    expect(active).toBe(0);
+    const report = JSON.parse(stdout) as {
+      retrieval?: string;
+      stale?: boolean;
+      hits: Array<{ passageId: string; score?: number; agencyName: string | null; snippet: string }>;
+    };
+    expect(report.retrieval).toBe("bm25");
+    expect(report.stale).toBe(true);
+    expect(report.hits[0]).toMatchObject({
+      passageId: "passage:ev_sem:parse:0",
+      score: 2.5,
+      agencyName: "Seminole County Sheriff"
+    });
+    expect(report.hits[0]?.snippet).toContain("task force");
+    expect(batches.some((batch) => batch.includes("text_search_nodes"))).toBe(true);
+
+    let stderr = "";
+    let failedStdout = "";
+    const inactive = await runHelixQueryCli(["--workspace", "ws_i4_corridor", "--bm25", "task force", "--json", "--allow-stale"], {
+      env: {},
+      stdout: (line) => {
+        failedStdout += line;
+      },
+      stderr: (line) => {
+        stderr += line;
+      },
+      openClient: () => ({
+        async executeRead() {
+          throw new HelixTextIndexError("index_not_found", "Helix text index is not active (index_not_found).");
+        }
+      })
+    });
+    expect(inactive).toBe(1);
+    expect(failedStdout).toBe("");
+    expect(stderr).toContain("index_not_found");
+    expect(stderr).not.toContain('"hits": []');
+  });
+
+  it("does not turn a missing text index into an empty BM25 hit list", async () => {
+    const client: HelixReadClient = {
+      async executeRead() {
+        throw new HelixTextIndexError("index_not_found", "Helix text index is not active (index_not_found).");
+      }
+    };
+    await expect(queryHelixPassagesByBm25(client, { databaseName: "ws_i4_corridor", query: "task force" })).rejects.toMatchObject({
+      code: "index_not_found"
+    });
   });
 });
 

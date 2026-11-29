@@ -46,6 +46,26 @@ export {
   type PropertyContainsAnyQuery
 } from "./read-query.js";
 export {
+  HELIX_TEXT_SEARCH_LIMIT,
+  HelixTextIndexError,
+  InMemoryTextIndexRegistry,
+  assertNodeTextIndexSpec,
+  buildCreateNodeTextIndexBatch,
+  buildNodeTextSearchBatch,
+  createNodeTextIndex,
+  helixTextQueryTokens,
+  helixTextTokens,
+  normalizeNodeTextIndexSpecs,
+  searchNodeTextIndex,
+  type HelixTextIndexErrorCode,
+  type HelixTextIndexReader,
+  type HelixTextIndexWriter,
+  type NodeTextIndexSpec,
+  type NodeTextSearchQuery,
+  type RankedTextHit,
+  type RankedTextNode
+} from "./text-index.js";
+export {
   HelixProvenanceError,
   isValidContentHash,
   provenanceRecordsEqual,
