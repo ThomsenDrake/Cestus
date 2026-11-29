@@ -17,6 +17,7 @@ import { startLocalRuntimeServer } from "./server.js";
 import { checkTailnetPreviewReadiness } from "./tailnet-preview-readiness.js";
 import { assertTailnetAddress } from "./tailnet-address.js";
 import { createPortableWorkspace, portableWorkspacePaths, readPortableWorkspaceManifest } from "../../workspace/src/index.js";
+import { recordDefaultParseEngine } from "../../ingestion/src/parse-engine.js";
 import { ensureDefaultResidentIdentity, type ResidentIdentityLifecycleDto } from "../../agent/src/identity-bootstrap.js";
 import type { ActorRef } from "../../ontology/src/contracts.js";
 import { SQLiteEventLedger } from "../../ontology/src/sqlite-event-ledger.js";
@@ -88,6 +89,7 @@ export async function runLocalRuntimeCli(
         if (lifecycle.state !== "ready") {
           throw new Error("Resident identity bootstrap failed.");
         }
+        await recordDefaultParseEngine(ledger, workspace.workspaceId);
       } finally {
         ledger.close();
       }

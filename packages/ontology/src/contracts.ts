@@ -2839,7 +2839,7 @@ const ingestionOcrApprovedPayloadSchema = z.object({
   endpoint: z.literal("https://api.mistral.ai/v1/ocr"),
   modelAlias: z.literal("mistral-ocr-latest"),
   regionRetention: secretSafeTextSchema.max(2_000),
-  mediaType: z.enum(["application/pdf", "image/png", "image/jpeg", "image/webp"]),
+  mediaType: z.enum(["application/pdf", "image/png", "image/jpeg", "image/webp", "image/tiff"]),
   byteCount: z.number().int().positive().max(50_000_000),
   pageCount: z.number().int().positive().max(1_000),
   callCount: z.number().int().positive().max(20),
@@ -2868,6 +2868,23 @@ const ingestionOcrWindowDispatchedPayloadSchema = z.object({
   ...ocrWindowIdentityFields,
   dispatchedAt: z.string().datetime()
 }).strict().refine(ocrWindowIdentityCheck, "OCR invocation and window identities must differ.");
+
+const ingestionParseEngineConfiguredPayloadSchema = z.object({
+  workspaceId: z.string().regex(/^ws_[a-zA-Z0-9_-]+$/),
+  engine: z.enum(["mistral-ocr", "poppler-with-approval"]),
+  configuredBy: secretSafeStringSchema.min(3),
+  configuredAt: z.string().datetime(),
+  regionRetention: secretSafeTextSchema.max(2_000).optional(),
+  endpoint: z.literal("https://api.mistral.ai/v1/ocr").optional(),
+  modelAlias: z.literal("mistral-ocr-latest").optional()
+}).strict().superRefine((payload, ctx) => {
+  const approvalFields = [payload.regionRetention, payload.endpoint, payload.modelAlias].filter((value) => value !== undefined).length;
+  if (payload.engine === "poppler-with-approval") {
+    if (approvalFields !== 0) ctx.addIssue({ code: "custom", message: "Poppler mode does not record a Mistral approval." });
+    return;
+  }
+  if (approvalFields !== 0 && approvalFields !== 3) ctx.addIssue({ code: "custom", message: "A Mistral workspace approval includes the region terms, endpoint, and model alias." });
+});
 
 const ingestionOcrWindowStoredPayloadSchema = z.object({
   ...ocrWindowIdentityFields,
@@ -3555,6 +3572,7 @@ export const payloadSchemas = {
   "ingestion.parse.failed": ingestionParseFailedPayloadSchema,
   "ingestion.provider.approved": ingestionProviderApprovedPayloadSchema,
   "ingestion.ocr.approved": ingestionOcrApprovedPayloadSchema,
+  "ingestion.parse-engine.configured": ingestionParseEngineConfiguredPayloadSchema,
   "ingestion.ocr.window.dispatched": ingestionOcrWindowDispatchedPayloadSchema,
   "ingestion.ocr.window.stored": ingestionOcrWindowStoredPayloadSchema,
   "legacy.import.report.generated": legacyImportReportGeneratedPayloadSchema,
@@ -4261,6 +4279,13 @@ export const eventContracts = {
     description: "Records human approval to send one evidence item's exact bytes to Mistral OCR.",
     agentGuidance: "Use only after the human has seen the byte count, page windows, and region retention disclosure for this content hash. This does not approve any other file.",
     invariants: ["approvedBy matches the human actor", "contentHash is the exact source bytes", "policy is not send-all-technically-eligible", "the payload contains no credential"]
+  },
+  "ingestion.parse-engine.configured": {
+    type: "ingestion.parse-engine.configured",
+    version: 1,
+    description: "Records the workspace PDF and image parse engine. The latest event wins.",
+    agentGuidance: "Use mistral-ocr only with the operator's region and retention sentence before bytes are sent. poppler-with-approval keeps Poppler first and requires a per-file OCR approval.",
+    invariants: ["latest event for the workspace wins", "a Mistral send requires the region and retention sentence", "the payload contains no credential"]
   },
   "ingestion.ocr.window.dispatched": {
     type: "ingestion.ocr.window.dispatched",
@@ -4975,6 +5000,20 @@ const rawKnowledgeEventSchema = knowledgeEventBaseSchema
           message: "provider approval streamId must match source, import, and provider job identity",
           path: ["streamId"]
         });
+      }
+    }
+
+    if (event.type === "ingestion.parse-engine.configured") {
+      const enginePayload = payload.data as PayloadByEventType["ingestion.parse-engine.configured"];
+      if (event.streamId !== `ingestion_parse_engine_${enginePayload.workspaceId}`) {
+        ctx.addIssue({ code: "custom", message: "Parse engine streamId must match the workspace id", path: ["streamId"] });
+      }
+      if (enginePayload.configuredBy !== event.context.actor.id) {
+        ctx.addIssue({ code: "custom", message: "Parse engine configuration must match its actor", path: ["payload", "configuredBy"] });
+      }
+      const sendsBytes = enginePayload.engine === "mistral-ocr" && enginePayload.regionRetention !== undefined;
+      if ((enginePayload.engine === "poppler-with-approval" || sendsBytes) && event.context.actor.kind !== "human") {
+        ctx.addIssue({ code: "custom", message: "Choosing a parse engine that sends bytes requires a human actor", path: ["context", "actor", "kind"] });
       }
     }
 

@@ -3,6 +3,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { extractionArtifactSchema, localExtractorIdentity, type ExtractionArtifact, type PdfCoverage } from "../../ontology/src/extraction-contracts.js";
+import { isWorkspaceOcrMedia } from "./mistral-ocr.js";
 import { readXlsxCachedCells, XlsxReadError } from "./xlsx-workbook.js";
 
 export const extractionFailureMessages = {
@@ -10,6 +11,11 @@ export const extractionFailureMessages = {
   unsupported: "This format is not supported by the local extractor. Use UTF-8 text, CSV, a text-bearing PDF, or an .xlsx workbook.",
   ocrInvalid: "Mistral OCR response failed validation. No derivative was published.",
   ocrUncertain: "Mistral OCR stopped after a call that may have been processed. No automatic retry was sent.",
+  ocrLimit: "Mistral OCR was not sent. The file is outside the 50 MiB PDF cap, the 20 MiB image cap, or 1000 pages.",
+  ocrUnconfigured: "Mistral OCR was not sent because its environment variable is unset.",
+  ocrWorkspaceApproval: "Mistral OCR is the workspace parse engine. Record the workspace approval, including the region and retention terms, before these bytes are sent.",
+  ocrSupersedesLocal: "The workspace Mistral OCR engine parsed this file. The local parser was not used.",
+  imageUnparsed: "This image has no local parser. It stays unparsed until a human approves Mistral OCR for this exact file.",
   invalidText: "Text is not valid UTF-8 or contains binary control characters. Convert a copy to UTF-8 and import it as a new source version.",
   invalidCsv: "CSV is incomplete or malformed. Repair a copy and import it as a new source version.",
   invalidPdf: "PDF is corrupt, incomplete, or encrypted. Import a complete, readable copy as a new source version.",
@@ -41,6 +47,8 @@ export async function extractDocument(input: { evidenceId: string; extractionId:
     const text = decodeText(input.content);
     format = input.mediaType === "text/plain" ? "text" : "csv";
     passages = format === "csv" ? csvPassages(text) : textPassages(text);
+  } else if (input.mediaType.startsWith("image/") && isWorkspaceOcrMedia(input.mediaType)) {
+    throw new ExtractionFailure("imageUnparsed");
   } else if (input.mediaType === "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet") {
     format = "xlsx";
     try {

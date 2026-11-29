@@ -34,6 +34,9 @@ export function ingestionMediaTypeForPath(sourcePath: string): string {
   if (lowerPath.endsWith(".webp")) {
     return "image/webp";
   }
+  if (lowerPath.endsWith(".tif") || lowerPath.endsWith(".tiff")) {
+    return "image/tiff";
+  }
 
   return "application/octet-stream";
 }

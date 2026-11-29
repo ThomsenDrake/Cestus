@@ -1,6 +1,7 @@
 import { pathToFileURL } from "node:url";
 import type {
   ApproveMistralOcrCommand,
+  ConfigureParseEngineCommand,
   ApproveProviderParsingInput,
   ApproveRawImportInput,
   DryRunScanInput,
@@ -36,6 +37,7 @@ export const ingestionOperationalCommands = [
   "approve-provider",
   "approve-mistral-ocr",
   "run-mistral-ocr",
+  "configure-parse-engine",
   "diagnostics"
 ] as const;
 
@@ -104,6 +106,7 @@ export interface IngestionCliRuntime {
   approveProviderParsing(input: ApproveProviderParsingInput): Promise<unknown> | unknown;
   approveMistralOcr?(input: ApproveMistralOcrCommand): Promise<unknown> | unknown;
   runMistralOcr?(input: RunMistralOcrCommand): Promise<unknown> | unknown;
+  configureParseEngine?(input: ConfigureParseEngineCommand): Promise<unknown> | unknown;
   diagnostics(input: IngestionDiagnosticsInput): Promise<unknown> | unknown;
 }
 
@@ -204,6 +207,8 @@ export function formatIngestionCliUsage(executableName = "cestus-ingest"): strin
     "  approve-provider    Approve an outbound provider parse batch.",
     "  approve-mistral-ocr Approve one evidence file's exact bytes for Mistral OCR.",
     "  run-mistral-ocr     Run an approved Mistral OCR job. A completed job does not call the network.",
+    "  configure-parse-engine",
+    "                      Set the workspace PDF and image parse engine. Latest ledger event wins.",
     "  diagnostics         Inspect ingestion diagnostics.",
     "  legacy artifact-ask Print the first legacy artifact ask as JSON.",
     "  legacy inspect      Inspect an old-Cestus root and store a migration report.",
@@ -365,6 +370,9 @@ async function callRuntime(
     case "run-mistral-ocr":
       if (runtime.runMistralOcr === undefined) throw new Error("Ingestion runtime does not expose runMistralOcr.");
       return runtime.runMistralOcr(runMistralOcrInput(argv));
+    case "configure-parse-engine":
+      if (runtime.configureParseEngine === undefined) throw new Error("Ingestion runtime does not expose configureParseEngine.");
+      return runtime.configureParseEngine(configureParseEngineInput(argv));
     case "diagnostics":
       return runtime.diagnostics(optionalSourceInput(argv));
   }
@@ -527,6 +535,19 @@ function runMistralOcrInput(argv: ParsedArgv): RunMistralOcrCommand {
   };
 }
 
+function configureParseEngineInput(argv: ParsedArgv): ConfigureParseEngineCommand {
+  const engine = requiredOption(argv, "engine");
+  if (engine !== "mistral-ocr" && engine !== "poppler-with-approval") {
+    throw new Error("Option --engine must be mistral-ocr or poppler-with-approval.");
+  }
+  const regionRetention = optionValue(argv, "region-retention");
+  return {
+    engine,
+    approvedBy: requiredOption(argv, "approved-by"),
+    ...(regionRetention === undefined ? {} : { regionRetention })
+  };
+}
+
 function approveProviderInput(argv: ParsedArgv): ApproveProviderParsingInput {
   return {
     providerJobId: requiredOption(argv, "provider-job"),
@@ -638,6 +659,7 @@ const ingestionRuntimeCommands = [
   "approve-provider",
   "approve-mistral-ocr",
   "run-mistral-ocr",
+  "configure-parse-engine",
   "diagnostics"
 ] as const;
 

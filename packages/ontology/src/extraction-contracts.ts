@@ -69,13 +69,18 @@ export const extractionArtifactSchema = z.object({
   evidenceId: z.string().regex(/^ev_[a-zA-Z0-9_-]+$/),
   sourceContentHash: hash,
   extractor: z.object({ name: identity, version: identity, engine: identity.optional(), engineVersion: identity.optional() }).strict(),
-  format: z.enum(["text", "csv", "pdf", "xlsx"]),
+  format: z.enum(["text", "csv", "pdf", "xlsx", "image"]),
   text: z.string().max(8_000_000),
   pdfCoverage: pdfCoverageSchema.optional(),
   pageConfidence: pageConfidenceSchema.optional(),
   ocrBlocks: z.array(ocrPageBlockSchema).max(100_000).optional(),
   passages: z.array(z.object({ locator: evidenceLocatorSchema, text: z.string().max(8_000_000) }).strict()).max(100_000)
 }).strict().superRefine((artifact, ctx) => {
+  if (artifact.format === "image") {
+    if (artifact.pdfCoverage !== undefined) ctx.addIssue({ code: "custom", message: "Image derivatives do not use PDF page coverage." });
+    if (artifact.pageConfidence?.length !== 1 || artifact.pageConfidence[0]?.page !== 1) ctx.addIssue({ code: "custom", message: "An image derivative records confidence for page 1." });
+    if (artifact.passages.some((passage) => passage.locator.kind !== "pdf" || passage.locator.page !== 1)) ctx.addIssue({ code: "custom", message: "Image passages use a single page 1 locator." });
+  }
   if (artifact.pageConfidence !== undefined) {
     if (artifact.pageConfidence.some((page, index) => page.page !== index + 1)) ctx.addIssue({ code: "custom", message: "Page confidence must follow 1-based page order." });
     if (artifact.pdfCoverage !== undefined && artifact.pageConfidence.length !== artifact.pdfCoverage.pages.length) ctx.addIssue({ code: "custom", message: "Page confidence must cover every PDF page." });
