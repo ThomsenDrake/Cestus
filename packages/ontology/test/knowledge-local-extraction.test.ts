@@ -127,6 +127,29 @@ describe("local-only extraction policy", () => {
     expect((await service.read()).entities).toEqual([]);
   });
 
+  it("rejects acceptance of a bare deterministic 48 and leaves that proposal unaccepted", async () => {
+    const { service, ledger } = setup();
+    await service.execute({
+      action: "authorizeLocalExtraction",
+      posture: "local-only",
+      rationale: "Local literals only.",
+      decisionId: "auth_bare",
+      expectedRevision: 0
+    }, actor);
+    await command(service, { action: "extractLocalLiterals", citation, decisionId: "extract_bare" });
+    const bare = (await service.read()).proposals.find((proposal) => proposal.predicate === "amount" && proposal.provenance.kind === "deterministic")!;
+    expect(bare.value).toEqual({ type: "number", value: 48 });
+    expect(bare.subjectMentionId).toBeUndefined();
+    expect(bare.reviewState).toBe("proposed");
+    const before = (await ledger.readAll()).length;
+    await expect(command(service, {
+      action: "review",
+      reviews: [{ assertionId: bare.assertionId, proposalEventId: bare.proposalEventId, action: "accept", rationale: "The number is in the quote." }]
+    })).rejects.toThrow(/cannot be accepted without a subject/);
+    expect(await ledger.readAll()).toHaveLength(before);
+    expect((await service.read()).proposals.find((proposal) => proposal.assertionId === bare.assertionId)?.reviewState).toBe("proposed");
+  });
+
   it("records facility and agreement only through reviewed schema additions", async () => {
     const { service } = setup();
     await command(service, { action: "extendSchema", baseSchemaId: "investigation.v1", addition: i4EntityTypeAdditions[0], rationale: "A detention site is not the organization that operates it." });
