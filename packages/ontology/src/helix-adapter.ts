@@ -149,6 +149,45 @@ export function computeLedgerLogDigest(events: readonly KnowledgeEvent[]): Conte
   return sha256ContentHash(events.map((event) => event.id).join("\n"));
 }
 
+export interface HelixProjectionCheckpoint {
+  readonly revision: number;
+  readonly lastAuthorityId: string;
+  readonly logDigest: string;
+}
+
+/** Same lag rule as GET /api/ontology/workspace (`HELIX_PROJECTION_LAG`). */
+export function assertHelixProjectionCaughtUp(input: {
+  readonly databaseName: string;
+  readonly ledgerEvents: readonly KnowledgeEvent[];
+  readonly watermark: HelixProjectionCheckpoint | undefined;
+}): void {
+  const ledgerRevision = input.ledgerEvents.length;
+  const ledgerLastAuthorityId = input.ledgerEvents.at(-1)?.id ?? "empty";
+  const ledgerLogDigest = computeLedgerLogDigest(input.ledgerEvents);
+  const watermark = input.watermark;
+  if (ledgerRevision > 0) {
+    if (
+      watermark === undefined ||
+      watermark.revision < ledgerRevision ||
+      watermark.lastAuthorityId !== ledgerLastAuthorityId ||
+      watermark.logDigest !== ledgerLogDigest
+    ) {
+      const helixRevision = watermark?.revision ?? 0;
+      throw new HelixProjectionLagError(
+        [
+          `Helix projection for "${input.databaseName}" is behind the ledger (HELIX_PROJECTION_LAG, helix=${helixRevision}, ledger=${ledgerRevision}).`,
+          `Ledger head: revision=${ledgerRevision} lastAuthorityId=${ledgerLastAuthorityId} logDigest=${ledgerLogDigest}`,
+          watermark === undefined
+            ? "Projection watermark: none"
+            : `Projection watermark: revision=${watermark.revision} lastAuthorityId=${watermark.lastAuthorityId} logDigest=${watermark.logDigest}`
+        ].join("\n"),
+        ledgerRevision,
+        helixRevision
+      );
+    }
+  }
+}
+
 export async function planHelixReplayFromLedger(
   input: PlanHelixReplayInput
 ): Promise<HelixReplayPlan> {
@@ -785,27 +824,14 @@ export async function readOntologyWorkspaceFromHelix(
   }
 
   const ledgerEvents = await input.ledger.readAll();
-  const ledgerRevision = ledgerEvents.length;
-  const ledgerLastId = ledgerEvents.at(-1)?.id ?? "empty";
-  const ledgerDigest = computeLedgerLogDigest(ledgerEvents);
 
   const writer = createCestusHelixWriter(input.transport, input.databaseName);
   const watermark = await writer.readLatestWatermark();
-
-  if (ledgerRevision > 0) {
-    if (
-      watermark === undefined ||
-      watermark.revision < ledgerRevision ||
-      watermark.lastAuthorityId !== ledgerLastId ||
-      watermark.logDigest !== ledgerDigest
-    ) {
-      throw new HelixProjectionLagError(
-        `Helix projection for "${input.databaseName}" is behind the ledger (helix=${watermark?.revision ?? 0}, ledger=${ledgerRevision}).`,
-        ledgerRevision,
-        watermark?.revision ?? 0
-      );
-    }
-  }
+  assertHelixProjectionCaughtUp({
+    databaseName: input.databaseName,
+    ledgerEvents,
+    watermark
+  });
 
   const [agencyNodes, documentNodes, extractionNodes, passageNodes, entityNodes, assertionNodes, relationshipEdges] =
     await Promise.all([

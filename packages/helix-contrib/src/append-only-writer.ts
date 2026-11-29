@@ -265,29 +265,7 @@ export class AppendOnlyHelixWriter {
 
   async readLatestWatermark(): Promise<StoredWatermarkRecord | undefined> {
     const nodes = await this.transport.findNodesByLabel(this.databaseName, WATERMARK_NODE_LABEL);
-    let latest: StoredWatermarkRecord | undefined;
-    for (const node of nodes) {
-      const revision = node.properties.revision;
-      const lastAuthorityId = node.properties.lastAuthorityId;
-      const logDigest = node.properties.logDigest;
-      if (
-        typeof revision !== "number" ||
-        typeof lastAuthorityId !== "string" ||
-        typeof logDigest !== "string" ||
-        !logDigest.startsWith("sha256:")
-      ) {
-        continue;
-      }
-      if (latest === undefined || revision > latest.revision) {
-        latest = Object.freeze({
-          revision,
-          lastAuthorityId,
-          logDigest: logDigest as ContentHash,
-          stableKey: node.stableKey
-        });
-      }
-    }
-    return latest;
+    return latestStoredWatermark(nodes);
   }
 
   drop(_label?: string, _stableKey?: string): never {
@@ -451,6 +429,34 @@ function validateSupersedesAuthorityIds(
     normalized.push(id);
   }
   return normalized;
+}
+
+export function latestStoredWatermark(
+  nodes: readonly StoredHelixNode[]
+): StoredWatermarkRecord | undefined {
+  let latest: StoredWatermarkRecord | undefined;
+  for (const node of nodes) {
+    const revision = node.properties.revision;
+    const lastAuthorityId = node.properties.lastAuthorityId;
+    const logDigest = node.properties.logDigest;
+    if (
+      typeof revision !== "number" ||
+      typeof lastAuthorityId !== "string" ||
+      typeof logDigest !== "string" ||
+      !logDigest.startsWith("sha256:")
+    ) {
+      continue;
+    }
+    if (latest === undefined || revision > latest.revision) {
+      latest = Object.freeze({
+        revision,
+        lastAuthorityId,
+        logDigest: logDigest as ContentHash,
+        stableKey: node.stableKey
+      });
+    }
+  }
+  return latest;
 }
 
 function buildElementProperties(
