@@ -4,16 +4,17 @@ import { pathToFileURL } from "node:url";
 import type { ReadBatch } from "@helix-db/helix-db";
 import { HelixClient } from "../../packages/helix-contrib/src/index.js";
 import {
-  assertHelixProjectionCaughtUp,
-  HelixProjectionLagError
-} from "../../packages/ontology/src/helix-adapter.js";
-import {
   queryHelixPassages,
   queryHelixPassagesByBm25,
-  readHelixProjectionWatermark,
   toHelixQueryReport,
   type HelixQueryReport
 } from "../../packages/ontology/src/helix-text-query.js";
+import {
+  assertHelixWatermarkCurrent,
+  HelixProjectionLagError,
+  ledgerWatermarkFromEvents,
+  readHelixWatermark
+} from "../../packages/ontology/src/helix-watermark.js";
 import {
   openReadOnlyEventLedger,
   type ReadOnlyEventLedger
@@ -332,13 +333,9 @@ export async function runHelixQueryCli(argv: readonly string[], io: HelixQueryCl
 
     if (ledgerRoot.kind !== "unchecked") {
       const ledgerEvents = ledger === undefined ? [] : await ledger.readAll();
-      const watermark = await readHelixProjectionWatermark(client, databaseName);
+      const watermark = await readHelixWatermark(client, databaseName);
       try {
-        assertHelixProjectionCaughtUp({
-          databaseName,
-          ledgerEvents,
-          watermark
-        });
+        assertHelixWatermarkCurrent(databaseName, ledgerWatermarkFromEvents(ledgerEvents), watermark);
       } catch (error) {
         if (!(error instanceof HelixProjectionLagError) || !parsed.options.allowStale) {
           throw error;

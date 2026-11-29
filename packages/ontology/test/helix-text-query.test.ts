@@ -12,9 +12,9 @@ import { computeLedgerLogDigest } from "../src/helix-adapter.js";
 import {
   queryHelixPassages,
   queryHelixPassagesByBm25,
-  readHelixProjectionWatermark,
   toHelixQueryReport
 } from "../src/helix-text-query.js";
+import { readHelixWatermark } from "../src/helix-watermark.js";
 import { SQLiteEventLedger } from "../src/sqlite-event-ledger.js";
 import {
   formatHelixQueryText,
@@ -276,7 +276,9 @@ describe("helix passage query shaping", () => {
     expect(cli).not.toContain("SQLiteEventLedger");
     expect(cli).not.toContain("syncLedgerToHelix");
     expect(cli).toContain("openReadOnlyEventLedger");
-    expect(cli).toContain("assertHelixProjectionCaughtUp");
+    expect(cli).toContain("assertHelixWatermarkCurrent");
+    expect(cli).toContain("readHelixWatermark");
+    expect(cli).not.toContain("assertHelixProjectionCaughtUp");
   });
 
   it("rejects a higher unreadable watermark instead of falling back to an older head", async () => {
@@ -302,7 +304,7 @@ describe("helix passage query shaping", () => {
         } as R;
       }
     };
-    await expect(readHelixProjectionWatermark(client, "ws_i4_corridor")).rejects.toThrow(/above revision 2/);
+    await expect(readHelixWatermark(client, "ws_i4_corridor")).rejects.toThrow(/above revision 2/);
     expect(batches[0]?.toQueryJson()).toContain("_AppendOnlyWatermark");
   });
 });

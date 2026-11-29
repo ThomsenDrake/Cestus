@@ -1,16 +1,13 @@
 import {
   HELIX_TEXT_SEARCH_LIMIT,
   helixTextQueryTokens,
-  latestStoredWatermark,
   readNodesByLabel,
   readNodesContainingAny,
   searchNodeTextIndex,
-  WATERMARK_NODE_LABEL,
   type HelixReadClient,
   type RankedTextNode,
   type ScalarPropertyValue,
-  type StoredHelixNode,
-  type StoredWatermarkRecord
+  type StoredHelixNode
 } from "../../helix-contrib/src/index.js";
 
 export interface HelixPassageHit {
@@ -187,14 +184,6 @@ export async function queryHelixPassagesByBm25(
   );
 }
 
-export async function readHelixProjectionWatermark(
-  client: HelixReadClient,
-  databaseName: string
-): Promise<StoredWatermarkRecord | undefined> {
-  const nodes = await readNodesByLabel(client, databaseName, WATERMARK_NODE_LABEL);
-  return latestStoredWatermark(nodes);
-}
-
 export function toHelixQueryReport(
   result: HelixPassageQueryResult,
   endpoint: string,
@@ -270,6 +259,89 @@ function sortContainsHits(hits: HelixPassageHit[]): void {
       left.passageId.localeCompare(right.passageId) ||
       compareNullable(left.locator, right.locator)
   );
+}
+
+export interface HelixPassageText {
+  readonly passageId: string;
+  readonly text: string;
+  readonly locator: string | null;
+  readonly evidenceId: string | null;
+  readonly contentHash: string | null;
+  readonly extractionId: string | null;
+  readonly spanHash: string | null;
+}
+
+export interface HelixExtractionRecordView {
+  readonly evidenceId: string;
+  readonly extractionId: string | null;
+  readonly extractionStatus: string | null;
+  readonly unextracted: boolean;
+  readonly ordinal: number;
+}
+
+/** Stored passage text. Claim checks use this, not {@link HelixPassageHit.snippet}. */
+export async function readHelixPassageTexts(
+  client: HelixReadClient,
+  databaseName: string
+): Promise<readonly HelixPassageText[]> {
+  if (databaseName.trim().length === 0) {
+    throw new Error("databaseName must be a non-empty string.");
+  }
+  const passages = await readNodesByLabel(client, databaseName, "Passage");
+  const records: HelixPassageText[] = [];
+  for (const passage of passages) {
+    const passageId = passage.stableKey.length > 0 ? passage.stableKey : (passage.engineId ?? "");
+    const text = stringProp(passage.properties.text);
+    if (passageId.length === 0 || text === undefined) {
+      continue;
+    }
+    records.push({
+      passageId,
+      text,
+      locator: stringProp(passage.properties.locator) ?? null,
+      evidenceId: stringProp(passage.properties.evidenceId) ?? stringProp(passage.properties.sourceId) ?? null,
+      contentHash: stringProp(passage.properties.contentHash) ?? null,
+      extractionId: stringProp(passage.properties.extractionId) ?? null,
+      spanHash: stringProp(passage.properties.spanHash) ?? null
+    });
+  }
+  records.sort(
+    (left, right) => left.passageId.localeCompare(right.passageId) || compareNullable(left.locator, right.locator)
+  );
+  return Object.freeze(records.map((record) => Object.freeze(record)));
+}
+
+export async function readHelixExtractionRecords(
+  client: HelixReadClient,
+  databaseName: string
+): Promise<readonly HelixExtractionRecordView[]> {
+  if (databaseName.trim().length === 0) {
+    throw new Error("databaseName must be a non-empty string.");
+  }
+  const nodes = await readNodesByLabel(client, databaseName, "ExtractionRecord");
+  const records: HelixExtractionRecordView[] = [];
+  for (const node of nodes) {
+    const evidenceId = stringProp(node.properties.evidenceId);
+    if (evidenceId === undefined) {
+      continue;
+    }
+    const unextracted = node.properties.unextracted;
+    const ordinal = node.properties.ordinal;
+    records.push({
+      evidenceId,
+      extractionId: stringProp(node.properties.extractionId) ?? null,
+      extractionStatus: stringProp(node.properties.extractionStatus) ?? null,
+      unextracted: unextracted === true,
+      ordinal: typeof ordinal === "number" && Number.isFinite(ordinal) ? ordinal : 0
+    });
+  }
+  records.sort(
+    (left, right) =>
+      left.evidenceId.localeCompare(right.evidenceId) ||
+      left.ordinal - right.ordinal ||
+      compareNullable(left.extractionId, right.extractionId)
+  );
+  return Object.freeze(records.map((record) => Object.freeze(record)));
 }
 
 function freezePassageResult(

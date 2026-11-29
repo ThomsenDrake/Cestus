@@ -13,13 +13,13 @@ import { extractionMediaType, localExtractorIdentity } from "../src/extraction-c
 import {
   HelixProjectionLagError,
   HelixUnavailableError,
-  assertHelixProjectionCaughtUp,
   computeLedgerLogDigest,
   createCestusHelixWriter,
   readOntologyWorkspaceFromHelix,
   rebuildHelixFromLedger,
   syncLedgerToHelix
 } from "../src/helix-adapter.js";
+import { assertHelixWatermarkCurrent, ledgerWatermarkFromEvents } from "../src/helix-watermark.js";
 import type { AppendableKnowledgeEvent } from "../src/contracts.js";
 
 const actor = { id: "actor_test", kind: "human" as const, label: "Test Investigator" };
@@ -52,22 +52,22 @@ function makeStores() {
 
 describe("ontology helix adapter", () => {
   it("accepts only a missing watermark or the empty head when the ledger has no events", () => {
+    const empty = ledgerWatermarkFromEvents([]);
     const emptyDigest = computeLedgerLogDigest([]);
+    expect(empty.logDigest).toBe(emptyDigest);
+    expect(() => assertHelixWatermarkCurrent("ws_empty", empty, undefined)).not.toThrow();
     expect(() =>
-      assertHelixProjectionCaughtUp({ databaseName: "ws_empty", ledgerEvents: [], watermark: undefined })
-    ).not.toThrow();
-    expect(() =>
-      assertHelixProjectionCaughtUp({
-        databaseName: "ws_empty",
-        ledgerEvents: [],
-        watermark: { revision: 0, lastAuthorityId: "empty", logDigest: emptyDigest }
+      assertHelixWatermarkCurrent("ws_empty", empty, {
+        revision: 0,
+        lastAuthorityId: "empty",
+        logDigest: emptyDigest
       })
     ).not.toThrow();
     expect(() =>
-      assertHelixProjectionCaughtUp({
-        databaseName: "ws_empty",
-        ledgerEvents: [],
-        watermark: { revision: 1, lastAuthorityId: "evt_other", logDigest: emptyDigest }
+      assertHelixWatermarkCurrent("ws_empty", empty, {
+        revision: 1,
+        lastAuthorityId: "evt_other",
+        logDigest: emptyDigest
       })
     ).toThrow(HelixProjectionLagError);
   });
