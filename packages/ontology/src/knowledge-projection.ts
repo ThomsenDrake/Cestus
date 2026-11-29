@@ -61,6 +61,14 @@ export interface KnowledgeWorkspaceDto {
     occurredAt: string;
   })[];
   lineage: Payload<"knowledge.source.lineage">[];
+  localExtraction: {
+    posture: "absent" | "local-only" | "revoked";
+    externalProviders: "separately-approved";
+    workspaceId?: string;
+    decisionId?: string;
+    eventId?: string;
+    rationale?: string;
+  };
   entities: KnowledgeEntityDto[];
   relationships: (GraphProjection["relationships"] extends Map<string, infer R>
     ? R & { caseIds: string[] }
@@ -91,6 +99,10 @@ export function applyKnowledgeEvents(
   const schemaHistory: NonNullable<KnowledgeWorkspaceDto["schemaHistory"]> = [];
   let schema: KnowledgeWorkspaceDto["schema"] = null;
   let selectedCaseId: string | null = null;
+  let localExtraction: KnowledgeWorkspaceDto["localExtraction"] = {
+    posture: "absent",
+    externalProviders: "separately-approved",
+  };
   for (const event of events) {
     switch (event.type) {
       case "knowledge.schema.extended":
@@ -177,6 +189,16 @@ export function applyKnowledgeEvents(
         break;
       case "knowledge.source.lineage":
         lineage.set(event.payload.evidenceId, event.payload);
+        break;
+      case "knowledge.local_extraction.authorized":
+        localExtraction = {
+          posture: event.payload.posture,
+          externalProviders: event.payload.externalProviders,
+          workspaceId: event.payload.workspaceId,
+          decisionId: event.payload.decisionId,
+          eventId: event.id,
+          rationale: event.payload.rationale,
+        };
         break;
     }
   }
@@ -353,6 +375,7 @@ export function applyKnowledgeEvents(
     bindings: [...activeBindings.values()],
     bindingHistory,
     lineage: [...lineage.values()],
+    localExtraction,
     entities,
     relationships: [...graph.relationships.values()].map((r) => ({
       ...r,
@@ -361,6 +384,30 @@ export function applyKnowledgeEvents(
     occurrences: [...occurrences.values()],
   };
 }
+/** Latest local-extraction decision for this workspace. Absent when none was recorded. */
+export function activeLocalExtractionPolicy(
+  events: readonly KnowledgeEvent[],
+  workspaceId: string
+): KnowledgeWorkspaceDto["localExtraction"] {
+  let policy: KnowledgeWorkspaceDto["localExtraction"] = {
+    posture: "absent",
+    externalProviders: "separately-approved",
+  };
+  for (const event of events) {
+    if (event.type !== "knowledge.local_extraction.authorized") continue;
+    if (event.payload.workspaceId !== workspaceId) continue;
+    policy = {
+      posture: event.payload.posture,
+      externalProviders: event.payload.externalProviders,
+      workspaceId: event.payload.workspaceId,
+      decisionId: event.payload.decisionId,
+      eventId: event.id,
+      rationale: event.payload.rationale,
+    };
+  }
+  return policy;
+}
+
 function scalar(
   value: KnowledgeValue,
   entityId?: string,

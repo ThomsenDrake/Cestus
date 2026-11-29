@@ -22,7 +22,7 @@ export const knowledgeProposalSchema = z.object({
   occurredTime: knowledgeTimeSchema.optional(), publicationTime: knowledgeTimeSchema.optional(),
   evidence: z.array(knowledgeCitationSchema).min(1).max(24),
   schemaId: id, modelScore: z.number().min(0).max(1).optional(),
-  provenance: z.object({ kind: z.enum(["manual", "provider"]), invocationId: id.optional(), outputHash: id.optional(), provider: id.optional(), model: id.optional(), promptVersion: id.optional() }).strict(),
+  provenance: z.object({ kind: z.enum(["manual", "provider", "deterministic"]), invocationId: id.optional(), outputHash: id.optional(), provider: id.optional(), model: id.optional(), promptVersion: id.optional() }).strict(),
   derivedFrom: id.optional()
 }).strict();
 export type KnowledgeProposal = z.infer<typeof knowledgeProposalSchema>;
@@ -41,6 +41,16 @@ export const vocabularyAdditionSchema = z.discriminatedUnion("kind", [
 export type VocabularyAddition = z.infer<typeof vocabularyAdditionSchema>;
 export type KnowledgeVocabulary = z.infer<typeof vocabularySchema>;
 const baseEntityTypes = ["person", "organization", "agency"];
+/**
+ * Facility and agreement are not members of `investigation.v1`.
+ * A detention site is not the organization that operates it, and an
+ * intergovernmental instrument is not the procurement `contract` type.
+ * A human records each addition with `knowledge.schema.extended`.
+ */
+export const i4EntityTypeAdditions = [
+  { kind: "entityType" as const, name: "facility" },
+  { kind: "entityType" as const, name: "agreement" }
+] as const;
 export const investigationVocabulary: z.infer<typeof vocabularySchema> = {
   schemaId: "investigation.v1", entityTypes: [...baseEntityTypes, "contract", "address"],
   predicates: [
@@ -77,7 +87,19 @@ export const knowledgePayloadSchemas = {
   "knowledge.proposed": knowledgeProposalSchema,
   "knowledge.reviewed": z.object({ assertionId: id, proposalEventId: id, action: z.enum(["accept", "reject", "withdraw", "supersede", "dispute"]), rationale: text, replacementId: id.optional(), decisionId: id }).strict(),
   "knowledge.mention.bound": z.object({ mentionId: id, entityId: z.string().regex(/^ent_[a-zA-Z0-9_-]+$/), entityType: id, label: text, assertionId: id, previousEntityId: id.nullable(), rationale: text, decisionId: id }).strict(),
-  "knowledge.source.lineage": z.object({ evidenceId: id, originId: id, independence: z.enum(["independent", "derived", "unknown"]), rationale: text }).strict()
+  "knowledge.source.lineage": z.object({ evidenceId: id, originId: id, independence: z.enum(["independent", "derived", "unknown"]), rationale: text }).strict(),
+  /**
+   * Workspace gate for local literal extraction. `externalProviders` is fixed:
+   * this event cannot authorize a provider call. External processing stays on
+   * the public_safe document-processing approval.
+   */
+  "knowledge.local_extraction.authorized": z.object({
+    workspaceId: id,
+    decisionId: id,
+    posture: z.enum(["local-only", "revoked"]),
+    externalProviders: z.literal("separately-approved"),
+    rationale: text
+  }).strict()
 } as const;
 export type KnowledgeV2Type = keyof typeof knowledgePayloadSchemas;
 

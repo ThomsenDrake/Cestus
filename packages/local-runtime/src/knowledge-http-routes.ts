@@ -32,6 +32,8 @@ export async function handleKnowledgeHttpRoute(input: { request: LocalRuntimeReq
     if (input.request.method === "GET" && path === "/api/ontology/knowledge") return json(200, await service.read(input.actor));
     if (input.request.method !== "POST") return json(405, { ok: false, message: "Use the displayed review controls." });
     const body: unknown = JSON.parse(input.request.body ?? "{}");
+    // Provider proposals enter only from a completed knowledge-extraction.v1 output.
+    // That operation still requires public_safe. A local-only extraction authorization cannot reach this path.
     if (path === "/api/ontology/import-provider") {
       const parsed = z.object({ invocationId: z.string().regex(/^inv_[A-Za-z0-9_-]+$/), decisionId: z.string().min(1).max(200), expectedRevision: z.number().int().nonnegative() }).strict().parse(body);
       if (!input.processing) throw new Error("Provider processing output unavailable.");

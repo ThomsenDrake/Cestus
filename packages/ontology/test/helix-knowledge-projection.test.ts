@@ -1,0 +1,334 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  InMemoryHelixGraphTransport,
+  sha256ContentHash,
+  type ContentHash
+} from "../../helix-contrib/src/index.js";
+import { FileBlobStore } from "../src/blob-store.js";
+import type { AppendableKnowledgeEvent } from "../src/contracts.js";
+import { InMemoryEventLedger } from "../src/event-ledger.js";
+import { extractionMediaType, localExtractorIdentity } from "../src/extraction-contracts.js";
+import { createCestusHelixWriter, rebuildHelixFromLedger } from "../src/helix-adapter.js";
+import { helixPassageStableKey } from "../src/helix-knowledge-replay.js";
+import { i4EntityTypeAdditions, type KnowledgeCitation, type KnowledgeProposal } from "../src/knowledge-contracts.js";
+import { KnowledgeService } from "../src/knowledge-service.js";
+
+const actor = { id: "actor_test", kind: "human" as const, label: "Test Investigator" };
+const quote = "On 2024-03-14 Baker Agency awarded contract IGSA-14 to Ada Morales for 48 dollars per diem.";
+const evidenceId = "ev_doc_fixture";
+const parseJobId = "parse_001";
+const tempDirs: string[] = [];
+
+afterEach(() => {
+  while (tempDirs.length > 0) rmSync(tempDirs.pop()!, { recursive: true, force: true });
+});
+
+function ctx(correlationId: string) {
+  return { actor, occurredAt: "2026-11-28T00:00:00.000Z", correlationId, coreVersion: "0.1.0", packVersions: { core: "0.1.0" } };
+}
+
+describe("version-2 knowledge projection", () => {
+  it("rejects an ungrounded literal, accepts a grounded fixture, and rebuilds the same entity and passage", async () => {
+    const ledger = new InMemoryEventLedger();
+    const dir = mkdtempSync(join(tmpdir(), "cestus-knowledge-helix-"));
+    tempDirs.push(dir);
+    const blobStore = new FileBlobStore(join(dir, "blobs"));
+    const derivativeStore = new FileBlobStore(join(dir, "derivatives"));
+    const storedBlob = await blobStore.put(Buffer.from(quote, "utf8"));
+    const extractionArtifact = {
+      schemaVersion: "evidence-extraction.v1" as const,
+      extractionId: parseJobId,
+      evidenceId,
+      sourceContentHash: storedBlob.contentHash,
+      extractor: { ...localExtractorIdentity },
+      format: "text" as const,
+      text: quote,
+      passages: [{ locator: { kind: "text" as const, block: 1, start: 0, end: quote.length }, text: quote }]
+    };
+    const storedDerivative = await derivativeStore.put(Buffer.from(JSON.stringify(extractionArtifact), "utf8"));
+    const providerJson = JSON.stringify({
+      proposals: [{ kind: "entity", entityType: "person", value: "Ada Morales", quote }]
+    });
+    const storedProvider = await derivativeStore.put(Buffer.from(providerJson, "utf8"));
+
+    await ledger.append({
+      type: "evidence.ingested", version: 1, streamId: `evidence_${evidenceId}`, context: ctx("corr_ev"),
+      payload: {
+        evidenceId,
+        source: { kind: "file", label: "fixture.txt", uri: "file:///synthetic/fixture.txt" },
+        contentHash: storedBlob.contentHash,
+        mediaType: "text/plain",
+        sizeBytes: storedBlob.sizeBytes
+      }
+    } as AppendableKnowledgeEvent<"evidence.ingested">);
+    const parsed = await ledger.append({
+      type: "ingestion.parse.completed", version: 1, streamId: `ingestion_parse_${parseJobId}`, context: ctx("corr_parse"),
+      payload: {
+        parseJobId, sourceCollectionId: "src_fixture", importBatchId: "imp_fixture", evidenceId, lane: "local", parser: { ...localExtractorIdentity },
+        outputHash: storedDerivative.contentHash, outputMediaType: extractionMediaType, completedAt: "2026-11-28T00:01:00.000Z"
+      }
+    } as AppendableKnowledgeEvent<"ingestion.parse.completed">);
+
+    const citation: KnowledgeCitation = {
+      workspaceId: "ws_fixture",
+      evidenceId,
+      sourceContentHash: storedBlob.contentHash,
+      extractionId: parseJobId,
+      extractionContentHash: storedDerivative.contentHash,
+      locator: { kind: "text", block: 1, start: 0, end: quote.length },
+      provenanceEventIds: [parsed.id],
+      quote,
+      passageIndex: 0
+    };
+    const service = new KnowledgeService({
+      ledger,
+      workspaceId: "ws_fixture",
+      resolveCitation: async (ref) => {
+        if (ref.evidenceId !== evidenceId || ref.sourceContentHash !== storedBlob.contentHash || !quote.includes(ref.quote)) {
+          throw new Error("Citation is not in the stored passage.");
+        }
+      }
+    });
+    const decide = async (input: Record<string, unknown>) => service.execute(
+      { decisionId: `d_${Math.random().toString(36).slice(2)}`, expectedRevision: (await service.read()).revision, ...input },
+      actor
+    );
+
+    const providerPerson = proposal("as_ada", {
+      kind: "entity", predicate: "name", mentionId: "m_ada", entityType: "person",
+      value: { type: "string", value: "Ada Morales" },
+      provenance: {
+        kind: "provider", invocationId: "inv_fixture", outputHash: storedProvider.contentHash,
+        provider: "fixture-provider", model: "fixture-model", promptVersion: "knowledge-extraction-prompt.v2"
+      }
+    }, citation);
+    await decide({ action: "propose", proposals: [providerPerson] });
+    const beforeReview = await service.read();
+    expect(beforeReview.proposals.find((item) => item.assertionId === "as_ada")).toMatchObject({ reviewState: "proposed" });
+    expect(beforeReview.entities).toEqual([]);
+    expect((await derivativeStore.get(storedProvider.contentHash)).toString("utf8")).toBe(providerJson);
+
+    const transport = new InMemoryHelixGraphTransport();
+    const rebuildInput = { transport, databaseName: "ws_fixture", events: await ledger.readAll(), blobStore, derivativeStore };
+    await rebuildHelixFromLedger(rebuildInput);
+    expect(await entityIds(transport)).toEqual([]);
+
+    await expect(decide({
+      action: "propose",
+      proposals: [proposal("as_not_in_quote", {
+        kind: "fact", predicate: "amount", subjectMentionId: "m_ada",
+        value: { type: "number", value: 99 }, provenance: { kind: "manual" }
+      }, citation)]
+    })).rejects.toThrow(/ground/);
+
+    await decide({
+      action: "propose",
+      proposals: [
+        proposal("as_wrong_person", {
+          kind: "entity", predicate: "name", mentionId: "m_wrong", entityType: "person",
+          value: { type: "string", value: "Baker Agency" }, provenance: { kind: "manual" }
+        }, citation),
+        proposal("as_baker", {
+          kind: "entity", predicate: "name", mentionId: "m_baker", entityType: "agency",
+          value: { type: "string", value: "Baker Agency" }, provenance: { kind: "manual" }
+        }, citation),
+        proposal("as_igsa", {
+          kind: "entity", predicate: "name", mentionId: "m_igsa", entityType: "contract",
+          value: { type: "string", value: "IGSA-14" }, provenance: { kind: "manual" }
+        }, citation),
+        proposal("as_amount_rejected", {
+          kind: "fact", predicate: "amount", subjectMentionId: "m_igsa",
+          value: { type: "number", value: 48 }, provenance: { kind: "manual" }
+        }, citation)
+      ]
+    });
+    const rejectedAmount = (await service.read()).proposals.find((item) => item.assertionId === "as_amount_rejected")!;
+    const wrongPerson = (await service.read()).proposals.find((item) => item.assertionId === "as_wrong_person")!;
+    await decide({
+      action: "review",
+      reviews: [
+        { assertionId: wrongPerson.assertionId, proposalEventId: wrongPerson.proposalEventId, action: "reject", rationale: "Baker Agency is the agency, not a person." },
+        { assertionId: rejectedAmount.assertionId, proposalEventId: rejectedAmount.proposalEventId, action: "reject", rationale: "The number is grounded, but this attachment is not accepted." }
+      ]
+    });
+    await decide({
+      action: "propose",
+      proposals: [
+        proposal("as_date", {
+          kind: "fact", predicate: "date", subjectMentionId: "m_ada",
+          value: { type: "date", value: "2024-03-14" }, provenance: { kind: "manual" }
+        }, citation),
+        proposal("as_amount", {
+          kind: "fact", predicate: "amount", subjectMentionId: "m_igsa",
+          value: { type: "number", value: 48 }, provenance: { kind: "manual" }
+        }, citation),
+        proposal("as_awarded", {
+          kind: "relationship", predicate: "awarded", subjectMentionId: "m_baker",
+          value: { type: "entity", mentionId: "m_igsa" }, provenance: { kind: "manual" }
+        }, citation),
+        proposal("as_rate", {
+          kind: "fact", predicate: "amount", subjectMentionId: "m_igsa",
+          value: { type: "number", value: 48, unit: "per diem" },
+          provenance: providerPerson.provenance
+        }, citation)
+      ]
+    });
+    const current = await service.read();
+    const reviewOf = (assertionId: string, action: "accept" | "reject") => {
+      const item = current.proposals.find((proposal) => proposal.assertionId === assertionId)!;
+      return { assertionId, proposalEventId: item.proposalEventId, action, rationale: "The quoted literal was reviewed by a person." };
+    };
+    await decide({
+      action: "review",
+      reviews: ["as_ada", "as_baker", "as_igsa", "as_date", "as_amount", "as_awarded"].map((assertionId) => reviewOf(assertionId, "accept"))
+    });
+    const accepted = await service.read();
+    expect(accepted.entities.map((entity) => [entity.entityId, entity.entityType]).sort()).toEqual([
+      ["ent_ada", "person"],
+      ["ent_baker", "agency"],
+      ["ent_igsa", "contract"]
+    ]);
+    expect(accepted.proposals.find((item) => item.assertionId === "as_rate")?.reviewState).toBe("proposed");
+    expect(accepted.proposals.find((item) => item.assertionId === "as_wrong_person")?.reviewState).toBe("rejected");
+
+    const passageKey = helixPassageStableKey(evidenceId, parseJobId, 0);
+    const first = await rebuildHelixFromLedger({ ...rebuildInput, events: await ledger.readAll() });
+    const firstSignature = await projectionSignature(transport, storedBlob.contentHash);
+    const second = await rebuildHelixFromLedger({ ...rebuildInput, events: await ledger.readAll() });
+    const secondSignature = await projectionSignature(transport, storedBlob.contentHash);
+    expect(second.fingerprint).toEqual(first.fingerprint);
+    expect(secondSignature).toEqual(firstSignature);
+    expect(secondSignature.entityIds).toEqual(["ent_ada", "ent_baker", "ent_igsa"]);
+    expect(secondSignature.passageKeys).toEqual([passageKey]);
+    expect(secondSignature.evidenceIds).toEqual([evidenceId]);
+    expect(secondSignature.contentHashes).toEqual([storedBlob.contentHash]);
+    expect(secondSignature.bound).toBe(3);
+    expect(secondSignature.awarded).toBe(1);
+    expect(secondSignature.relates).toBe(1);
+    expect(secondSignature.facts).toContainEqual(expect.objectContaining({ predicate: "amount", value: 48 }));
+    expect(secondSignature.facts.some((fact) => "unit" in fact && fact.unit === "per diem")).toBe(false);
+    expect(secondSignature.quoteHashes).toContain(sha256ContentHash(quote));
+  });
+
+  it("projects an accepted facility from a reviewed schema addition", async () => {
+    const ledger = new InMemoryEventLedger();
+    const dir = mkdtempSync(join(tmpdir(), "cestus-facility-helix-"));
+    tempDirs.push(dir);
+    const blobStore = new FileBlobStore(join(dir, "blobs"));
+    const derivativeStore = new FileBlobStore(join(dir, "derivatives"));
+    const siteQuote = "Baker Facility held 12 people on 2024-01-02.";
+    const storedBlob = await blobStore.put(Buffer.from(siteQuote, "utf8"));
+    const artifact = {
+      schemaVersion: "evidence-extraction.v1" as const,
+      extractionId: parseJobId,
+      evidenceId: "ev_site",
+      sourceContentHash: storedBlob.contentHash,
+      extractor: { ...localExtractorIdentity },
+      format: "text" as const,
+      text: siteQuote,
+      passages: [{ locator: { kind: "text" as const, block: 1, start: 0, end: siteQuote.length }, text: siteQuote }]
+    };
+    const storedDerivative = await derivativeStore.put(Buffer.from(JSON.stringify(artifact), "utf8"));
+    await ledger.append({
+      type: "evidence.ingested", version: 1, streamId: "evidence_ev_site", context: ctx("corr_site"),
+      payload: {
+        evidenceId: "ev_site",
+        source: { kind: "file", label: "site.txt", uri: "file:///synthetic/site.txt" },
+        contentHash: storedBlob.contentHash, mediaType: "text/plain", sizeBytes: storedBlob.sizeBytes
+      }
+    } as AppendableKnowledgeEvent<"evidence.ingested">);
+    await ledger.append({
+      type: "ingestion.parse.completed", version: 1, streamId: "ingestion_parse_site", context: ctx("corr_site_parse"),
+      payload: {
+        parseJobId, sourceCollectionId: "src_fixture", importBatchId: "imp_fixture", evidenceId: "ev_site", lane: "local", parser: { ...localExtractorIdentity },
+        outputHash: storedDerivative.contentHash, outputMediaType: extractionMediaType, completedAt: "2026-11-28T00:01:00.000Z"
+      }
+    } as AppendableKnowledgeEvent<"ingestion.parse.completed">);
+    const citation: KnowledgeCitation = {
+      workspaceId: "ws_fixture", evidenceId: "ev_site", sourceContentHash: storedBlob.contentHash,
+      extractionId: parseJobId, extractionContentHash: storedDerivative.contentHash,
+      locator: { kind: "text", block: 1, start: 0, end: siteQuote.length }, provenanceEventIds: ["evt_site"],
+      quote: siteQuote, passageIndex: 0
+    };
+    const service = new KnowledgeService({
+      ledger, workspaceId: "ws_fixture",
+      resolveCitation: async (ref) => {
+        if (!siteQuote.includes(ref.quote)) throw new Error("Citation is not in the stored passage.");
+      }
+    });
+    const decide = async (input: Record<string, unknown>) => service.execute(
+      { decisionId: `d_${Math.random().toString(36).slice(2)}`, expectedRevision: (await service.read()).revision, ...input },
+      actor
+    );
+    await decide({ action: "extendSchema", baseSchemaId: "investigation.v1", addition: i4EntityTypeAdditions[0], rationale: "A detention site is not the organization that operates it." });
+    const withFacility = (await service.read()).schema!;
+    await decide({ action: "extendSchema", baseSchemaId: withFacility.schemaId, addition: i4EntityTypeAdditions[1], rationale: "An intergovernmental instrument is not the procurement contract type." });
+    const schema = (await service.read()).schema!;
+    expect(schema.entityTypes).toEqual(expect.arrayContaining(["facility", "agreement"]));
+    await decide({
+      action: "propose",
+      proposals: [proposal("as_site", {
+        kind: "entity", predicate: "name", mentionId: "m_site", entityType: "facility",
+        value: { type: "string", value: "Baker Facility" }, provenance: { kind: "manual" }, schemaId: schema.schemaId
+      }, citation)]
+    });
+    const stored = (await service.read()).proposals.find((item) => item.assertionId === "as_site")!;
+    await decide({ action: "review", reviews: [{ assertionId: stored.assertionId, proposalEventId: stored.proposalEventId, action: "accept", rationale: "The quote names the facility." }] });
+    const transport = new InMemoryHelixGraphTransport();
+    const input = { transport, databaseName: "ws_fixture", events: await ledger.readAll(), blobStore, derivativeStore };
+    const first = await rebuildHelixFromLedger(input);
+    const passageKey = helixPassageStableKey("ev_site", parseJobId, 0);
+    const firstSignature = await projectionSignature(transport, storedBlob.contentHash);
+    const second = await rebuildHelixFromLedger({ ...input, events: await ledger.readAll() });
+    expect(await projectionSignature(transport, storedBlob.contentHash)).toEqual(firstSignature);
+    expect(second.fingerprint).toEqual(first.fingerprint);
+    expect(firstSignature.entityIds).toEqual(["ent_site"]);
+    expect(firstSignature.types).toEqual(["facility"]);
+    expect(firstSignature.passageKeys).toEqual([passageKey]);
+  });
+});
+
+function proposal(
+  assertionId: string,
+  fields: Omit<KnowledgeProposal, "assertionId" | "workspaceId" | "evidence" | "schemaId"> & { schemaId?: string },
+  evidence: KnowledgeCitation
+): KnowledgeProposal {
+  const { schemaId, ...rest } = fields;
+  return { assertionId, workspaceId: "ws_fixture", schemaId: schemaId ?? "investigation.v1", evidence: [evidence], ...rest };
+}
+
+async function entityIds(transport: InMemoryHelixGraphTransport): Promise<string[]> {
+  const nodes = await createCestusHelixWriter(transport, "ws_fixture").findNodesByLabel("Entity");
+  return nodes.map((node) => String(node.properties.entityId)).sort();
+}
+
+async function projectionSignature(transport: InMemoryHelixGraphTransport, contentHash: ContentHash) {
+  const writer = createCestusHelixWriter(transport, "ws_fixture");
+  const [entities, cites, bound, awarded, relates] = await Promise.all([
+    writer.findNodesByLabel("Entity"),
+    writer.findEdgesByLabel("CITES"),
+    writer.findEdgesByLabel("BOUND_TO"),
+    writer.findEdgesByLabel("awarded"),
+    writer.findEdgesByLabel("RELATES_TO")
+  ]);
+  const facts = entities.flatMap((node) => {
+    const raw = node.properties.acceptedFactsJson;
+    return typeof raw === "string" ? JSON.parse(raw) as Array<Record<string, unknown>> : [];
+  });
+  return {
+    entityIds: entities.map((node) => String(node.properties.entityId)).sort(),
+    types: entities.map((node) => String(node.properties.entityType)).sort(),
+    evidenceIds: [...new Set(entities.map((node) => String(node.properties.sourceId)))].sort(),
+    contentHashes: [...new Set(entities.map((node) => String(node.properties.contentHash)))].sort(),
+    passageKeys: [...new Set(cites.map((edge) => edge.toStableKey))].sort(),
+    quoteHashes: [...new Set(cites.map((edge) => String(edge.properties.quoteHash)))].sort(),
+    bound: bound.length,
+    awarded: awarded.length,
+    relates: relates.length,
+    facts: facts.sort((left, right) => String(left.assertionId).localeCompare(String(right.assertionId))),
+    contentHash
+  };
+}

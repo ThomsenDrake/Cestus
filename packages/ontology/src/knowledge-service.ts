@@ -10,6 +10,7 @@ import { ConcurrencyConflictError, hasAtomicAppendBatch, type EventLedger } from
 import {
   investigationVocabulary,
   isKnowledgeValueGrounded,
+  knowledgeCitationSchema,
   knowledgePayloadSchemas,
   knowledgeProposalSchema,
   vocabularyAdditionSchema,
@@ -21,10 +22,12 @@ import {
 import { extendKnowledgeVocabulary } from "./knowledge-vocabulary.js";
 import { buildOntologyWorkspaceReadDto } from "./ontology-workspace-read.js";
 import { buildGraphProjection } from "./graph-projection.js";
-import type {
-  KnowledgeWorkspaceDto,
-  ReviewedKnowledgeProposal,
+import {
+  activeLocalExtractionPolicy,
+  type KnowledgeWorkspaceDto,
+  type ReviewedKnowledgeProposal,
 } from "./knowledge-projection.js";
+import { planDeterministicLiteralProposals } from "./knowledge-literals.js";
 export type { KnowledgeWorkspaceDto } from "./knowledge-projection.js";
 const id = z.string().min(1).max(200),
   rationale = z.string().min(1).max(10000);
@@ -105,6 +108,21 @@ export const knowledgeCommandSchema = z.discriminatedUnion("action", [
       ...common,
       action: z.literal("lineage"),
       ...knowledgePayloadSchemas["knowledge.source.lineage"].shape,
+    })
+    .strict(),
+  z
+    .object({
+      ...common,
+      action: z.literal("authorizeLocalExtraction"),
+      posture: z.enum(["local-only", "revoked"]),
+      rationale,
+    })
+    .strict(),
+  z
+    .object({
+      ...common,
+      action: z.literal("extractLocalLiterals"),
+      citation: knowledgeCitationSchema,
     })
     .strict(),
 ]);
@@ -398,6 +416,7 @@ export class KnowledgeService {
             );
           if (p.kind === "entity") mentions.add(p.mentionId);
           await this.validateEvidence(p, actor);
+          this.validateProvenance(p, historical);
           this.validateShape(p, dto, false);
           if (
             p.schemaId !==
@@ -602,6 +621,44 @@ export class KnowledgeService {
           ]),
         );
         break;
+      case "authorizeLocalExtraction":
+        emit("knowledge.local_extraction.authorized", {
+          workspaceId: this.options.workspaceId,
+          decisionId: command.decisionId,
+          posture: command.posture,
+          externalProviders: "separately-approved",
+          rationale: command.rationale,
+        });
+        break;
+      case "extractLocalLiterals": {
+        this.assertLocalExtractionAuthorized(historical);
+        if (command.citation.workspaceId !== this.options.workspaceId)
+          throw new KnowledgeCommandError("Evidence belongs to another workspace.");
+        await this.options.resolveCitation(command.citation, actor);
+        if (!dto.schema) emit("knowledge.schema.recorded", investigationVocabulary);
+        const schemaId = dto.schema?.schemaId ?? investigationVocabulary.schemaId;
+        const proposals = planDeterministicLiteralProposals({
+          workspaceId: this.options.workspaceId,
+          schemaId,
+          citation: command.citation,
+          decisionId: command.decisionId,
+        });
+        if (proposals.length === 0)
+          throw new KnowledgeCommandError("No verbatim number or date is grounded in the quotation.");
+        if (proposals.length > 40)
+          throw new KnowledgeCommandError("Quotation has more grounded literals than one decision can record.");
+        const seen = new Set(dto.proposals.map((p) => p.assertionId));
+        for (const p of proposals) {
+          if (seen.has(p.assertionId))
+            throw new KnowledgeCommandError("Proposal identity already exists; edits require a new proposal.");
+          seen.add(p.assertionId);
+          await this.validateEvidence(p, actor);
+          this.validateProvenance(p, historical);
+          this.validateShape(p, dto, false);
+          emit("knowledge.proposed", p);
+        }
+        break;
+      }
     }
     if (!hasAtomicAppendBatch(this.options.ledger))
       throw new KnowledgeCommandError(
@@ -694,10 +751,13 @@ export class KnowledgeService {
       throw new KnowledgeCommandError(
         "Entity proposal requires a source mention, entity type, and string label.",
       );
-    if ((p.kind === "fact" || p.kind === "relationship") && !p.subjectMentionId)
-      throw new KnowledgeCommandError(
-        "Fact and relationship proposals require a subject mention.",
-      );
+    if ((p.kind === "fact" || p.kind === "relationship") && !p.subjectMentionId) {
+      const unattachedLiteral = p.provenance.kind === "deterministic" && p.kind === "fact";
+      if (!unattachedLiteral)
+        throw new KnowledgeCommandError(
+          "Fact and relationship proposals require a subject mention.",
+        );
+    }
     if (p.kind === "relationship" && p.value.type !== "entity")
       throw new KnowledgeCommandError(
         "Relationship requires an entity endpoint.",
@@ -706,6 +766,7 @@ export class KnowledgeService {
       throw new KnowledgeCommandError(
         "Occurrence requires identity and evidence-backed participants.",
       );
+    this.validateProvenanceShape(p);
     const vocabulary = dto.schema ?? investigationVocabulary;
     const predicate = vocabulary.predicates.find(
       (v) => v.name === p.predicate && v.kind === p.kind,
@@ -766,6 +827,37 @@ export class KnowledgeService {
       if (attribute.value.type === "entity")
         requireMention(attribute.value.mentionId);
     }
+  }
+  private validateProvenance(proposal: KnowledgeProposal, events: readonly KnowledgeEvent[]) {
+    this.validateProvenanceShape(proposal);
+    if (proposal.provenance.kind === "deterministic") this.assertLocalExtractionAuthorized(events);
+  }
+  private assertLocalExtractionAuthorized(events: readonly KnowledgeEvent[]) {
+    const policy = activeLocalExtractionPolicy(events, this.options.workspaceId);
+    if (policy.posture !== "local-only")
+      throw new KnowledgeCommandError(
+        "Local extraction requires a current workspace local-only authorization. It does not authorize an external provider.",
+      );
+  }
+  private validateProvenanceShape(proposal: KnowledgeProposal) {
+    const provenance = proposal.provenance;
+    if (provenance.kind === "provider") {
+      if (!provenance.invocationId || !provenance.outputHash || !provenance.provider || !provenance.model || !provenance.promptVersion)
+        throw new KnowledgeCommandError("Provider proposals require invocation, output hash, provider, model, and prompt version.");
+    }
+    if (provenance.kind !== "deterministic") return;
+    if (proposal.kind !== "fact" || (proposal.predicate !== "amount" && proposal.predicate !== "date"))
+      throw new KnowledgeCommandError("Deterministic proposals are limited to quoted numbers and dates.");
+    if (proposal.subjectMentionId || proposal.mentionId || proposal.entityType || proposal.modelScore !== undefined)
+      throw new KnowledgeCommandError("Deterministic proposals cannot classify an identity, a rate, or a subject.");
+    if (proposal.value.type === "number" && proposal.value.unit)
+      throw new KnowledgeCommandError("Deterministic proposals cannot classify an identity, a rate, or a subject.");
+    if (provenance.invocationId || provenance.outputHash || provenance.provider || provenance.model || provenance.promptVersion)
+      throw new KnowledgeCommandError("Deterministic proposals cannot claim provider provenance.");
+    if (proposal.predicate === "amount" && proposal.value.type !== "number")
+      throw new KnowledgeCommandError("Deterministic amount proposals require a number with no unit.");
+    if (proposal.predicate === "date" && proposal.value.type !== "date")
+      throw new KnowledgeCommandError("Deterministic date proposals require a grounded date.");
   }
 }
 function pick<T extends object>(

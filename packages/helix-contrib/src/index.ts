@@ -84,3 +84,4 @@ export {
   type ScalarPropertyValue,
   type TextSpanNodeInput
 } from "./text-span.js";
+export { buildCitationEdge, type CitationEdgeInput } from "./citation-edge.js";
