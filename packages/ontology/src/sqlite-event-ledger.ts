@@ -44,10 +44,23 @@ function eventId(): string {
   return `evt_${randomUUID().replaceAll("-", "")}`;
 }
 
+export interface ReadOnlyEventLedger {
+  readAll(): Promise<KnowledgeEvent[]>;
+  close(): void;
+}
+
+export function openReadOnlyEventLedger(dbPath: string): ReadOnlyEventLedger {
+  return new SQLiteEventLedger(dbPath, { readOnly: true });
+}
+
 export class SQLiteEventLedger implements PrecommitGuardedEventLedger {
   private readonly db: DatabaseSync;
 
-  constructor(dbPath: string) {
+  constructor(dbPath: string, options?: { readonly readOnly?: boolean }) {
+    if (options?.readOnly === true) {
+      this.db = new DatabaseSync(dbPath, { readOnly: true });
+      return;
+    }
     mkdirSync(dirname(dbPath), { recursive: true });
     this.db = new DatabaseSync(dbPath);
     this.db.exec(`

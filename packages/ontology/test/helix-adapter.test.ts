@@ -13,6 +13,8 @@ import { extractionMediaType, localExtractorIdentity } from "../src/extraction-c
 import {
   HelixProjectionLagError,
   HelixUnavailableError,
+  assertHelixProjectionCaughtUp,
+  computeLedgerLogDigest,
   createCestusHelixWriter,
   readOntologyWorkspaceFromHelix,
   rebuildHelixFromLedger,
@@ -49,6 +51,27 @@ function makeStores() {
 }
 
 describe("ontology helix adapter", () => {
+  it("accepts only a missing watermark or the empty head when the ledger has no events", () => {
+    const emptyDigest = computeLedgerLogDigest([]);
+    expect(() =>
+      assertHelixProjectionCaughtUp({ databaseName: "ws_empty", ledgerEvents: [], watermark: undefined })
+    ).not.toThrow();
+    expect(() =>
+      assertHelixProjectionCaughtUp({
+        databaseName: "ws_empty",
+        ledgerEvents: [],
+        watermark: { revision: 0, lastAuthorityId: "empty", logDigest: emptyDigest }
+      })
+    ).not.toThrow();
+    expect(() =>
+      assertHelixProjectionCaughtUp({
+        databaseName: "ws_empty",
+        ledgerEvents: [],
+        watermark: { revision: 1, lastAuthorityId: "evt_other", logDigest: emptyDigest }
+      })
+    ).toThrow(HelixProjectionLagError);
+  });
+
   it("syncs ingested and parsed documents with matching evidenceId, contentHash, and passages", async () => {
     const ledger = new InMemoryEventLedger();
     const { blobStore, derivativeStore } = makeStores();
@@ -328,9 +351,19 @@ describe("ontology helix adapter", () => {
       }
     } as AppendableKnowledgeEvent<"evidence.tombstoned">);
 
-    await expect(
-      readOntologyWorkspaceFromHelix({ transport, databaseName: "ws_gov", ledger })
-    ).rejects.toThrow(HelixProjectionLagError);
+    let lagError: unknown;
+    try {
+      await readOntologyWorkspaceFromHelix({ transport, databaseName: "ws_gov", ledger });
+    } catch (error) {
+      lagError = error;
+    }
+    expect(lagError).toBeInstanceOf(HelixProjectionLagError);
+    expect((lagError as HelixProjectionLagError).message).toContain("HELIX_PROJECTION_LAG");
+    expect((lagError as HelixProjectionLagError).message).toContain("Ledger head:");
+    expect((lagError as HelixProjectionLagError).message).toContain("Projection watermark:");
+    expect((lagError as HelixProjectionLagError).ledgerHighWaterMark).toBeGreaterThan(
+      (lagError as HelixProjectionLagError).helixHighWaterMark
+    );
 
     // Rebuilding hides the tombstoned evidence completely.
     const rebuilt = await rebuildHelixFromLedger({

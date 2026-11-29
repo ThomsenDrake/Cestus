@@ -11,14 +11,17 @@ import {
   HelixProvenanceError,
   HelixTelemetryPreconditionError,
   HttpHelixGraphTransport,
+  HelixWatermarkReadError,
   InMemoryHelixGraphTransport,
   assertTelemetryDisabled,
   isTelemetryDisabledEnv,
+  latestStoredWatermark,
   prepareTextSpanNode,
   sha256ContentHash,
   validateProvenanceRecord,
   type ProvenanceRecord,
-  type ReplayLogEntry
+  type ReplayLogEntry,
+  type StoredHelixNode
 } from "../src/index.js";
 
 const SAMPLE_HASH = sha256ContentHash("sample-source-bytes");
@@ -446,5 +449,60 @@ describe.runIf(Boolean(liveUrl))("helix-contrib live Helix server integration", 
 
     // Clean up test database namespace
     await transport.dropDatabase(dbName);
+  });
+});
+
+describe("latestStoredWatermark", () => {
+  const digestA = sha256ContentHash("head-a");
+  const digestB = sha256ContentHash("head-b");
+
+  function node(
+    revision: number | string,
+    lastAuthorityId: string,
+    logDigest: string,
+    stableKey = `watermark:${revision}:${lastAuthorityId}`
+  ): StoredHelixNode {
+    return {
+      label: "_AppendOnlyWatermark",
+      databaseName: "ws",
+      stableKey,
+      properties: { revision, lastAuthorityId, logDigest }
+    };
+  }
+
+  it("returns the single highest readable head and ignores an older unreadable node", () => {
+    expect(latestStoredWatermark([])).toBeUndefined();
+    expect(
+      latestStoredWatermark([
+        node(1, "evt_old", digestA, "old"),
+        node("not-a-revision", "evt_junk", digestB, "junk"),
+        node(2, "evt_new", digestB, "new")
+      ])
+    ).toMatchObject({ revision: 2, lastAuthorityId: "evt_new", logDigest: digestB });
+  });
+
+  it("fails closed when the same revision has two heads, in either order", () => {
+    const first = node(4, "evt_a", digestA, "a");
+    const second = node(4, "evt_b", digestB, "b");
+    expect(() => latestStoredWatermark([first, second])).toThrow(HelixWatermarkReadError);
+    expect(() => latestStoredWatermark([second, first])).toThrow(/disagree at revision 4/);
+    expect(latestStoredWatermark([first, { ...first, stableKey: "a-copy" }])).toMatchObject({
+      revision: 4,
+      lastAuthorityId: "evt_a",
+      logDigest: digestA
+    });
+  });
+
+  it("fails closed when a higher node is not a readable checkpoint", () => {
+    const current = node(2, "evt_current", digestA, "current");
+    expect(() => latestStoredWatermark([current, node(9, "evt_bad", "not-a-hash", "bad")])).toThrow(
+      /above revision 2/
+    );
+    expect(() => latestStoredWatermark([node(3.5, "evt_bad", digestA, "fraction")])).toThrow(
+      HelixWatermarkReadError
+    );
+    expect(() => latestStoredWatermark([node(1, "evt_bad", "sha256:zz", "short")])).toThrow(
+      /not a readable checkpoint/
+    );
   });
 });

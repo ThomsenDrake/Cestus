@@ -1,9 +1,12 @@
 import {
+  latestStoredWatermark,
   readNodesByLabel,
   readNodesContainingAny,
+  WATERMARK_NODE_LABEL,
   type HelixReadClient,
   type ScalarPropertyValue,
-  type StoredHelixNode
+  type StoredHelixNode,
+  type StoredWatermarkRecord
 } from "../../helix-contrib/src/index.js";
 
 export interface HelixPassageHit {
@@ -41,6 +44,7 @@ export interface HelixPassageQueryResult {
 
 export interface HelixQueryReport {
   readonly ok: true;
+  readonly stale?: true;
   readonly endpoint: string;
   readonly database: string;
   readonly terms: readonly string[];
@@ -147,9 +151,22 @@ export async function queryHelixPassages(
   });
 }
 
-export function toHelixQueryReport(result: HelixPassageQueryResult, endpoint: string): HelixQueryReport {
+export async function readHelixProjectionWatermark(
+  client: HelixReadClient,
+  databaseName: string
+): Promise<StoredWatermarkRecord | undefined> {
+  const nodes = await readNodesByLabel(client, databaseName, WATERMARK_NODE_LABEL);
+  return latestStoredWatermark(nodes);
+}
+
+export function toHelixQueryReport(
+  result: HelixPassageQueryResult,
+  endpoint: string,
+  stale = false
+): HelixQueryReport {
   return Object.freeze({
     ok: true,
+    ...(stale ? { stale: true as const } : {}),
     endpoint,
     database: result.databaseName,
     terms: result.terms,

@@ -4,15 +4,19 @@ import { join } from "node:path";
 import type { ReadBatch } from "@helix-db/helix-db";
 import { afterEach, describe, expect, it } from "vitest";
 import { buildPropertyContainsAnyBatch, type HelixReadClient } from "../../helix-contrib/src/index.js";
-import { queryHelixPassages, toHelixQueryReport } from "../src/helix-text-query.js";
+import { computeLedgerLogDigest } from "../src/helix-adapter.js";
+import { queryHelixPassages, readHelixProjectionWatermark, toHelixQueryReport } from "../src/helix-text-query.js";
+import { SQLiteEventLedger } from "../src/sqlite-event-ledger.js";
 import {
   formatHelixQueryText,
+  formatHelixQueryUsage,
   parseHelixQueryArgs,
   resolveHelixQueryDatabase,
   runHelixQueryCli,
   type HelixQueryCliOptions
 } from "../../../scripts/helix/query.js";
 import { createPortableWorkspace } from "../../workspace/src/index.js";
+import { evidenceEvent } from "./ledger-contract.test-helper.js";
 
 const TERMS = ["287(g)", "287g", "WSO", "Task Force Model"] as const;
 const HASH_DOC = `sha256:${"b".repeat(64)}`;
@@ -64,9 +68,14 @@ describe("helix:query argument parsing", () => {
         terms: ["287(g)", "287g", "WSO", "Task Force Model"],
         agency: "src_seminole_sheriff",
         minAgencies: 2,
-        json: true
+        json: true,
+        allowStale: false
       }
     });
+    expect(formatHelixQueryUsage()).toContain("--allow-stale");
+    expect(
+      okOptions(parseHelixQueryArgs(["--workspace", "ws_x", "--contains", "a", "--allow-stale"], {})).allowStale
+    ).toBe(true);
   });
 
   it("reads defaults from the environment and lets flags override them", () => {
@@ -191,6 +200,10 @@ describe("helix passage query shaping", () => {
     expect(formatHelixQueryText(report)).toContain("spans at least 2 agencies: yes");
     expect(formatHelixQueryText(report)).toContain("Seminole County Sheriff");
     expect(formatHelixQueryText(report)).not.toContain("Ingest Snapshot");
+    expect(formatHelixQueryText(report)).not.toContain("stale:");
+    const staleReport = toHelixQueryReport(result, "http://127.0.0.1:6969", true);
+    expect(staleReport.stale).toBe(true);
+    expect(formatHelixQueryText(staleReport)).toContain("stale: true");
   });
 
   it("filters by Agency.name or source id and reports when the span check fails", async () => {
@@ -234,6 +247,35 @@ describe("helix passage query shaping", () => {
     expect(cli).not.toContain("executeWrite");
     expect(cli).not.toContain("SQLiteEventLedger");
     expect(cli).not.toContain("syncLedgerToHelix");
+    expect(cli).toContain("openReadOnlyEventLedger");
+    expect(cli).toContain("assertHelixProjectionCaughtUp");
+  });
+
+  it("rejects a higher unreadable watermark instead of falling back to an older head", async () => {
+    const batches: ReadBatch[] = [];
+    const client: HelixReadClient = {
+      async executeRead<R>(batch: ReadBatch): Promise<R> {
+        batches.push(batch);
+        return {
+          nodes: [
+            {
+              stableKey: "watermark:old",
+              revision: 2,
+              lastAuthorityId: "evt_new",
+              logDigest: `sha256:${"b".repeat(64)}`
+            },
+            {
+              stableKey: "watermark:bad",
+              revision: 9,
+              lastAuthorityId: "evt_bad",
+              logDigest: "not-a-hash"
+            }
+          ]
+        } as R;
+      }
+    };
+    await expect(readHelixProjectionWatermark(client, "ws_i4_corridor")).rejects.toThrow(/above revision 2/);
+    expect(batches[0]?.toQueryJson()).toContain("_AppendOnlyWatermark");
   });
 });
 
@@ -280,13 +322,15 @@ describe("helix:query cli runner", () => {
         "Task Force Model",
         "--json",
         "--min-agencies",
-        "2"
+        "2",
+        "--allow-stale"
       ],
       {
         env: {},
         stdout: (line) => {
           stdout += line;
         },
+        stderr: () => undefined,
         openClient: () => ({
           endpoint: "http://127.0.0.1:6969",
           executeRead: client.executeRead.bind(client),
@@ -298,8 +342,14 @@ describe("helix:query cli runner", () => {
     );
     expect(code).toBe(0);
     expect(closed).toBe(true);
-    const report = JSON.parse(stdout) as { ok: boolean; summary: { spansMinAgencies: boolean }; hits: Array<{ agencyName: string | null }> };
+    const report = JSON.parse(stdout) as {
+      ok: boolean;
+      stale?: boolean;
+      summary: { spansMinAgencies: boolean };
+      hits: Array<{ agencyName: string | null }>;
+    };
     expect(report.ok).toBe(true);
+    expect(report.stale).toBe(true);
     expect(report.summary.spansMinAgencies).toBe(true);
     expect(report.hits.some((hit) => hit.agencyName === "Seminole County Sheriff")).toBe(true);
   });
@@ -307,7 +357,88 @@ describe("helix:query cli runner", () => {
   it("returns a JSON error when the read fails", async () => {
     let stderr = "";
     let stdout = "";
-    const code = await runHelixQueryCli(["--workspace", "ws_i4_corridor", "--contains", "alpha", "--json"], {
+    const code = await runHelixQueryCli(
+      ["--workspace", "ws_i4_corridor", "--contains", "alpha", "--json", "--allow-stale"],
+      {
+        env: {},
+        stdout: (line) => {
+          stdout += line;
+        },
+        stderr: (line) => {
+          stderr += line;
+        },
+        openClient: () => ({
+          async executeRead() {
+            throw new Error("connection refused");
+          }
+        })
+      }
+    );
+    expect(code).toBe(1);
+    expect(stdout).toBe("");
+    expect(stderr).toContain("Warning:");
+    expect(JSON.parse(stderr.slice(stderr.lastIndexOf("{")))).toEqual({ ok: false, error: "connection refused" });
+  });
+
+  it("answers when the projection watermark matches the ledger head", async () => {
+    const workspace = await workspaceWithLedgerHead();
+    const before = readFileSync(workspace.ledgerPath);
+    const run = await runWorkspaceQuery(workspace.root, watermarkNodes(workspace.events, false));
+    expect(run.code).toBe(0);
+    expect(run.stderr).toBe("");
+    expect(run.closed).toBe(true);
+    const report = JSON.parse(run.stdout) as { ok: boolean; stale?: boolean; summary: { hitCount: number } };
+    expect(report.ok).toBe(true);
+    expect(report.stale).toBeUndefined();
+    expect(report.summary.hitCount).toBeGreaterThan(0);
+    expect(readFileSync(workspace.ledgerPath).equals(before)).toBe(true);
+  });
+
+  it("exits non-zero when the projection watermark lags the ledger head", async () => {
+    const workspace = await workspaceWithLedgerHead();
+    const before = readFileSync(workspace.ledgerPath);
+    const head = workspace.events.at(-1);
+    if (head === undefined) {
+      throw new Error("expected a ledger head");
+    }
+    const run = await runWorkspaceQuery(workspace.root, watermarkNodes(workspace.events, true), { json: true });
+    expect(run.code).toBe(1);
+    expect(run.stdout).toBe("");
+    expect(run.closed).toBe(true);
+    const error = JSON.parse(run.stderr) as { ok: boolean; error: string };
+    expect(error.ok).toBe(false);
+    expect(error.error).toContain("HELIX_PROJECTION_LAG");
+    expect(error.error).toContain(
+      `Ledger head: revision=${workspace.events.length} lastAuthorityId=${head.id} logDigest=${computeLedgerLogDigest(workspace.events)}`
+    );
+    expect(error.error).toContain("Projection watermark:");
+    expect(error.error).toContain("lastAuthorityId=evt_stale_authority");
+    expect(error.error).toContain(`logDigest=sha256:${"ab".repeat(32)}`);
+    expect(readFileSync(workspace.ledgerPath).equals(before)).toBe(true);
+  });
+
+  it("continues with stale: true when --allow-stale overrides a lagging projection", async () => {
+    const workspace = await workspaceWithLedgerHead();
+    const run = await runWorkspaceQuery(workspace.root, watermarkNodes(workspace.events, true), {
+      json: true,
+      allowStale: true
+    });
+    expect(run.code).toBe(0);
+    expect(run.stderr).toContain("Warning:");
+    expect(run.stderr).toContain("Continuing because --allow-stale was set.");
+    expect(run.stderr).toContain("Ledger head:");
+    expect(run.stderr).toContain("Projection watermark:");
+    const report = JSON.parse(run.stdout) as { ok: boolean; stale?: boolean; hits: unknown[] };
+    expect(report.ok).toBe(true);
+    expect(report.stale).toBe(true);
+    expect(report.hits.length).toBeGreaterThan(0);
+  });
+
+  it("requires --allow-stale when workspace is a database id with no ledger root", async () => {
+    let opened = 0;
+    let stderr = "";
+    let stdout = "";
+    const refused = await runHelixQueryCli(["--workspace", "ws_i4_corridor", "--contains", "287(g)"], {
       env: {},
       stdout: (line) => {
         stdout += line;
@@ -315,15 +446,155 @@ describe("helix:query cli runner", () => {
       stderr: (line) => {
         stderr += line;
       },
-      openClient: () => ({
-        async executeRead() {
-          throw new Error("connection refused");
-        }
-      })
+      openClient: () => {
+        opened += 1;
+        throw new Error("should not open");
+      }
     });
-    expect(code).toBe(1);
+    expect(refused).toBe(1);
+    expect(opened).toBe(0);
     expect(stdout).toBe("");
-    expect(JSON.parse(stderr)).toEqual({ ok: false, error: "connection refused" });
+    expect(stderr).toContain("freshness can't be checked");
+    expect(stderr).toContain("database id with no ledger root");
+    expect(stderr).toContain("--allow-stale");
+
+    stderr = "";
+    const envOnly = await runHelixQueryCli(["--contains", "287(g)"], {
+      env: { CESTUS_HELIX_DATABASE: "ws_from_env" },
+      stderr: (line) => {
+        stderr += line;
+      },
+      openClient: () => {
+        opened += 1;
+        throw new Error("should not open");
+      }
+    });
+    expect(envOnly).toBe(1);
+    expect(opened).toBe(0);
+    expect(stderr).toContain("freshness can't be checked");
+    expect(stderr).toContain("no ledger root");
+    expect(stderr).toContain("--allow-stale");
+
+    const { client } = fixtureClient();
+    let warning = "";
+    let json = "";
+    const allowed = await runHelixQueryCli(
+      ["--workspace", "ws_i4_corridor", "--contains", "287(g)", "--json", "--allow-stale"],
+      {
+        env: {},
+        stdout: (line) => {
+          json += line;
+        },
+        stderr: (line) => {
+          warning += line;
+        },
+        openClient: () => ({
+          endpoint: "http://127.0.0.1:6969",
+          executeRead: client.executeRead.bind(client)
+        })
+      }
+    );
+    expect(allowed).toBe(0);
+    expect(warning).toContain("Warning:");
+    expect(warning).toContain("freshness can't be checked");
+    expect(warning).toContain("Continuing because --allow-stale was set.");
+    const report = JSON.parse(json) as { stale?: boolean; ok: boolean };
+    expect(report.ok).toBe(true);
+    expect(report.stale).toBe(true);
+  });
+
+  it("exits non-zero when the watermark is missing, ahead, tied, or unreadable", async () => {
+    const workspace = await workspaceWithLedgerHead();
+    const head = workspace.events.at(-1);
+    if (head === undefined) {
+      throw new Error("expected a ledger head");
+    }
+    const digest = computeLedgerLogDigest(workspace.events);
+    const matching = watermarkRecord({
+      revision: workspace.events.length,
+      lastAuthorityId: head.id,
+      logDigest: digest
+    });
+    const otherHead = watermarkRecord({
+      revision: workspace.events.length,
+      lastAuthorityId: "evt_other_head",
+      logDigest: `sha256:${"ef".repeat(32)}`
+    });
+    const ahead = watermarkRecord({
+      revision: workspace.events.length + 4,
+      lastAuthorityId: head.id,
+      logDigest: digest
+    });
+    const unreadable = {
+      stableKey: "watermark:bad",
+      revision: workspace.events.length + 5,
+      lastAuthorityId: "evt_bad",
+      logDigest: "not-a-hash"
+    };
+
+    const missing = await runWorkspaceQuery(workspace.root, []);
+    expect(missing.code).toBe(1);
+    expect(JSON.parse(missing.stderr).error).toContain("Projection watermark: none");
+
+    const aheadRun = await runWorkspaceQuery(workspace.root, [ahead]);
+    expect(aheadRun.code).toBe(1);
+    expect(JSON.parse(aheadRun.stderr).error).toContain(`helix=${workspace.events.length + 4}`);
+    expect(JSON.parse(aheadRun.stderr).error).toContain(`ledger=${workspace.events.length}`);
+    expect(JSON.parse(aheadRun.stderr).error).toContain(`lastAuthorityId=${head.id}`);
+
+    const tied = await runWorkspaceQuery(workspace.root, [matching, otherHead], { allowStale: true });
+    expect(tied.code).toBe(1);
+    expect(tied.stdout).toBe("");
+    expect(tied.stderr).toContain("disagree at revision");
+
+    const hidden = await runWorkspaceQuery(workspace.root, [matching, unreadable], { allowStale: true });
+    expect(hidden.code).toBe(1);
+    expect(hidden.stdout).toBe("");
+    expect(hidden.stderr).toContain("not a readable checkpoint");
+  });
+
+  it("checks an empty workspace ledger without creating the ledger file", async () => {
+    const root = mkdtempSync(join(tmpdir(), "helix-query-empty-"));
+    tempDirs.push(root);
+    createPortableWorkspace({
+      rootDir: root,
+      workspaceId: "ws_query_empty",
+      label: "Empty query fixture",
+      createdBy: "actor_test"
+    });
+    const ledgerPath = join(root, "ledger", "ontology.sqlite");
+    expect(existsSync(ledgerPath)).toBe(false);
+    const run = await runWorkspaceQuery(root, []);
+    expect(run.code).toBe(0);
+    expect(run.stderr).toBe("");
+    const report = JSON.parse(run.stdout) as { ok: boolean; stale?: boolean };
+    expect(report.ok).toBe(true);
+    expect(report.stale).toBeUndefined();
+    expect(existsSync(ledgerPath)).toBe(false);
+
+    const emptyHead = await runWorkspaceQuery(root, [
+      watermarkRecord({
+        revision: 0,
+        lastAuthorityId: "empty",
+        logDigest: computeLedgerLogDigest([])
+      })
+    ]);
+    expect(emptyHead.code).toBe(0);
+    expect(emptyHead.stderr).toBe("");
+    expect(existsSync(ledgerPath)).toBe(false);
+
+    const foreign = await runWorkspaceQuery(root, [
+      watermarkRecord({
+        revision: 2,
+        lastAuthorityId: "evt_foreign",
+        logDigest: `sha256:${"cd".repeat(32)}`
+      })
+    ]);
+    expect(foreign.code).toBe(1);
+    expect(foreign.stdout).toBe("");
+    expect(JSON.parse(foreign.stderr).error).toContain("HELIX_PROJECTION_LAG");
+    expect(JSON.parse(foreign.stderr).error).toContain("Ledger head: revision=0 lastAuthorityId=empty");
+    expect(existsSync(ledgerPath)).toBe(false);
   });
 });
 
@@ -332,6 +603,107 @@ function okOptions(result: ReturnType<typeof parseHelixQueryArgs>): HelixQueryCl
     throw new Error(`expected parsed options, received ${result.kind}`);
   }
   return result.options;
+}
+
+async function workspaceWithLedgerHead(): Promise<{
+  root: string;
+  ledgerPath: string;
+  events: Awaited<ReturnType<SQLiteEventLedger["readAll"]>>;
+}> {
+  const root = mkdtempSync(join(tmpdir(), "helix-query-fresh-"));
+  tempDirs.push(root);
+  createPortableWorkspace({
+    rootDir: root,
+    workspaceId: "ws_query_fixture",
+    label: "Query fixture",
+    createdBy: "actor_test"
+  });
+  const ledgerPath = join(root, "ledger", "ontology.sqlite");
+  const ledger = new SQLiteEventLedger(ledgerPath);
+  try {
+    await ledger.append(evidenceEvent("ev_query_head"));
+    return { root, ledgerPath, events: await ledger.readAll() };
+  } finally {
+    ledger.close();
+  }
+}
+
+function watermarkRecord(input: {
+  readonly revision: number;
+  readonly lastAuthorityId: string;
+  readonly logDigest: string;
+}): {
+  stableKey: string;
+  revision: number;
+  lastAuthorityId: string;
+  logDigest: string;
+} {
+  return {
+    stableKey: `watermark:${input.revision}:${input.lastAuthorityId}:${input.logDigest}`,
+    revision: input.revision,
+    lastAuthorityId: input.lastAuthorityId,
+    logDigest: input.logDigest
+  };
+}
+
+function watermarkNodes(
+  events: Awaited<ReturnType<SQLiteEventLedger["readAll"]>>,
+  drift: boolean
+): unknown[] {
+  const last = events.at(-1);
+  if (last === undefined) {
+    throw new Error("expected a ledger head");
+  }
+  const logDigest = drift ? `sha256:${"ab".repeat(32)}` : computeLedgerLogDigest(events);
+  const lastAuthorityId = drift ? "evt_stale_authority" : last.id;
+  return [
+    {
+      stableKey: `watermark:${events.length}:${lastAuthorityId}:${logDigest}`,
+      revision: events.length,
+      lastAuthorityId,
+      logDigest
+    }
+  ];
+}
+
+async function runWorkspaceQuery(
+  root: string,
+  nodes: readonly unknown[],
+  options: { readonly json?: boolean; readonly allowStale?: boolean } = {}
+): Promise<{ code: number; stdout: string; stderr: string; closed: boolean }> {
+  const { client } = fixtureClient();
+  let stdout = "";
+  let stderr = "";
+  let closed = false;
+  const args = ["--workspace", root, "--contains", "287(g)"];
+  if (options.json !== false) {
+    args.push("--json");
+  }
+  if (options.allowStale === true) {
+    args.push("--allow-stale");
+  }
+  const code = await runHelixQueryCli(args, {
+    env: {},
+    stdout: (line) => {
+      stdout += line;
+    },
+    stderr: (line) => {
+      stderr += line;
+    },
+    openClient: () => ({
+      endpoint: "http://127.0.0.1:6969",
+      async executeRead<R>(batch: ReadBatch): Promise<R> {
+        if (batch.toQueryJson().includes("_AppendOnlyWatermark")) {
+          return { nodes } as R;
+        }
+        return client.executeRead<R>(batch);
+      },
+      close: async () => {
+        closed = true;
+      }
+    })
+  });
+  return { code, stdout, stderr, closed };
 }
 
 function fixtureClient(): { client: HelixReadClient; batches: ReadBatch[] } {
