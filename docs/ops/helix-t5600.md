@@ -261,7 +261,7 @@ docker compose -f ops/helix/docker-compose.yml start helix
 
 Run `projection rebuild` for `--projection helix` (opens SQLite read-only,
 drops the workspace's logical database in Helix, replays ledger events +
-blobs/derivatives, and writes a fingerprint manifest under
+blobs/derivatives, creates the Passage BM25 text index again, and writes a fingerprint manifest under
 `projections/helix/projection.json`):
 
 ```bash
@@ -304,7 +304,13 @@ be checked. That form exits non-zero unless `--allow-stale` is set.
 
 The traversal is the same shape used for the I-4 corridor term check: Passage
 nodes in the workspace database whose `text` contains any of the `--contains`
-terms (`Predicate.or` of `Predicate.contains`, case-sensitive). Document and
+terms (`Predicate.or` of `Predicate.contains`, case-sensitive). `--bm25 <query>`
+is a separate ranked search of the `Passage.text` index for that workspace
+(`_db`). It uses the same hit fields plus `score`. It does not replace
+`--contains`: punctuation such as `287(g)` stays on the exact substring path.
+If the text index is not active, `--bm25` exits with an error instead of an
+empty hit list. `projection rebuild` creates that index again after the drop.
+This command still sends no writes. It does not run a vector search. Document and
 Agency nodes are then read in that same database. Each hit's `agencyName` is
 `Agency.name`. The document ingest-time label snapshot is not used.
 `documentId` is the Document stable key (`doc:<evidenceId>`). `contentHash`
@@ -342,6 +348,16 @@ npm run helix:query -- \
   --contains "287g" \
   --contains "WSO" \
   --contains "Task Force Model"
+```
+
+Rank ordinary words with the text index. The report adds `retrieval: "bm25"` and a `score` on each hit:
+
+```bash
+npm run helix:query -- \
+  --workspace ws_i4_corridor \
+  --allow-stale \
+  --bm25 "task force" \
+  --json
 ```
 
 `--json` prints a report of this shape (counts and hits depend on the live

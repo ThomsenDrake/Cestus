@@ -9,6 +9,12 @@ import {
   type Traversal,
   type WriteBatch
 } from "@helix-db/helix-db";
+import { executeInMemoryRead, executeInMemoryTextIndexWrite } from "./in-memory-read.js";
+import {
+  InMemoryTextIndexRegistry,
+  createNodeTextIndex,
+  type NodeTextIndexSpec
+} from "./text-index.js";
 import type { ScalarPropertyValue } from "./text-span.js";
 
 export type HelixEnv = Readonly<Record<string, string | undefined>>;
@@ -95,6 +101,7 @@ export interface HelixGraphTransport {
   insertEdge(input: InsertHelixEdgeInput): Promise<StoredHelixEdge>;
   dropDatabase(databaseName: string): Promise<void>;
   dropSyntheticNode(databaseName: string, label: string, stableKey: string): Promise<void>;
+  ensureNodeTextIndex(spec: NodeTextIndexSpec): Promise<void>;
 }
 
 export class HelixTelemetryPreconditionError extends Error {
@@ -470,6 +477,10 @@ export class HttpHelixGraphTransport implements HelixGraphTransport {
     await this.client.executeWrite(batch);
   }
 
+  ensureNodeTextIndex(spec: NodeTextIndexSpec): Promise<void> {
+    return createNodeTextIndex(this.client, spec);
+  }
+
   close(): Promise<void> {
     return this.client.close();
   }
@@ -482,6 +493,7 @@ export class InMemoryHelixGraphTransport implements HelixGraphTransport {
   private nextEngineId = 1;
   private readonly nodes: StoredHelixNode[] = [];
   private readonly edges: StoredHelixEdge[] = [];
+  private readonly textIndexes = new InMemoryTextIndexRegistry();
 
   constructor(options: { readonly endpoint?: string; readonly env?: HelixEnv } = {}) {
     this.endpoint = options.endpoint ?? "memory://helix-test";
@@ -637,9 +649,29 @@ export class InMemoryHelixGraphTransport implements HelixGraphTransport {
     return edge;
   }
 
+  async ensureNodeTextIndex(spec: NodeTextIndexSpec): Promise<void> {
+    this.assertWritePreconditions();
+    this.assertHealthy();
+    this.textIndexes.ensure(spec);
+  }
+
+  async executeRead<R = Record<string, unknown>>(batch: ReadBatch): Promise<R> {
+    this.assertHealthy();
+    return executeInMemoryRead(this.nodes, this.textIndexes, batch) as R;
+  }
+
+  async executeWrite<R = Record<string, unknown>>(batch: WriteBatch): Promise<R> {
+    this.assertWritePreconditions();
+    this.assertHealthy();
+    executeInMemoryTextIndexWrite(this.textIndexes, batch);
+    return {} as R;
+  }
+
   async dropDatabase(databaseName: string): Promise<void> {
     this.assertWritePreconditions();
     this.assertHealthy();
+    // A database drop deactivates text indexes. Search fails until they are created again.
+    this.textIndexes.deactivateAll();
     for (let i = this.nodes.length - 1; i >= 0; i -= 1) {
       if (this.nodes[i]?.databaseName === databaseName) {
         this.nodes.splice(i, 1);

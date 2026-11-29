@@ -9,6 +9,7 @@ import {
 } from "../../packages/ontology/src/helix-adapter.js";
 import {
   queryHelixPassages,
+  queryHelixPassagesByBm25,
   readHelixProjectionWatermark,
   toHelixQueryReport,
   type HelixQueryReport
@@ -28,6 +29,7 @@ export interface HelixQueryCliOptions {
   readonly workspace?: string;
   readonly helixDatabase?: string;
   readonly terms: readonly string[];
+  readonly bm25?: string;
   readonly agency?: string;
   readonly minAgencies?: number;
   readonly json: boolean;
@@ -65,7 +67,9 @@ export function formatHelixQueryUsage(): string {
     "Options:",
     "  --workspace <root-or-db-id>   Portable workspace root, or a Helix database id (ws_...)",
     "                                Default: CESTUS_WORKSPACE_ROOT",
-    "  --contains <term>             Passage text substring. Repeat to OR terms. Case-sensitive.",
+    "  --contains <term>             Exact substring on Passage text. Repeat to OR terms. Case-sensitive.",
+    "  --bm25 <query>                Ranked BM25 search of the Passage text index. One query.",
+    "                                Fails if that index is not active.",
     "  --agency <label-or-source-id> Keep hits for this Agency.name or sourceCollectionId",
     "  --min-agencies <n>            Report whether hits span at least n agencies",
     "  --json                        Print the JSON report (default is human-readable text)",
@@ -92,6 +96,7 @@ export function parseHelixQueryArgs(
   let minAgencies: number | undefined;
   let json = false;
   let allowStale = false;
+  let bm25: string | undefined;
   const terms: string[] = [];
 
   for (let index = 0; index < argv.length; index += 1) {
@@ -131,6 +136,19 @@ export function parseHelixQueryArgs(
       }
       terms.push(value);
       index += 1;
+    } else if (arg === "--bm25") {
+      const value = requiredValue(arg, next);
+      if (typeof value !== "string") {
+        return value;
+      }
+      if (value.length === 0) {
+        return { kind: "error", message: "--bm25 requires a non-empty query." };
+      }
+      if (bm25 !== undefined) {
+        return { kind: "error", message: "Only one --bm25 query is allowed." };
+      }
+      bm25 = value;
+      index += 1;
     } else if (arg === "--agency") {
       const value = requiredValue(arg, next);
       if (typeof value !== "string") {
@@ -165,8 +183,11 @@ export function parseHelixQueryArgs(
   }
 
   const uniqueTerms = dedupeTerms(terms);
-  if (uniqueTerms.length === 0) {
-    return { kind: "error", message: "At least one --contains <term> is required." };
+  if (bm25 !== undefined && uniqueTerms.length > 0) {
+    return { kind: "error", message: "Use either --contains or --bm25, not both." };
+  }
+  if (bm25 === undefined && uniqueTerms.length === 0) {
+    return { kind: "error", message: "At least one --contains <term> or one --bm25 <query> is required." };
   }
   if (workspace === undefined && helixDatabase === undefined) {
     return {
@@ -182,6 +203,7 @@ export function parseHelixQueryArgs(
       terms: uniqueTerms,
       json,
       allowStale,
+      ...(bm25 === undefined ? {} : { bm25 }),
       ...(workspace === undefined ? {} : { workspace }),
       ...(helixDatabase === undefined ? {} : { helixDatabase }),
       ...(agency === undefined ? {} : { agency }),
@@ -223,7 +245,7 @@ export function formatHelixQueryJson(report: HelixQueryReport): string {
 export function formatHelixQueryText(report: HelixQueryReport): string {
   const lines = [
     `Helix ${report.database} @ ${report.endpoint}`,
-    `terms: ${report.terms.join(" OR ")}`
+    report.retrieval === "bm25" ? `bm25: ${report.terms.join(" ")}` : `terms: ${report.terms.join(" OR ")}`
   ];
   if (report.stale === true) {
     lines.push("stale: true");
@@ -256,6 +278,9 @@ export function formatHelixQueryText(report: HelixQueryReport): string {
     lines.push(`  contentHash: ${hit.contentHash ?? ""}`);
     lines.push(`  source: ${hit.sourceCollectionId ?? ""}`);
     lines.push(`  agency: ${hit.agencyName ?? ""}`);
+    if (hit.score !== undefined) {
+      lines.push(`  score: ${hit.score}`);
+    }
     lines.push(`  snippet: ${hit.snippet}`);
   }
   return `${lines.join("\n")}\n`;
@@ -322,12 +347,22 @@ export async function runHelixQueryCli(argv: readonly string[], io: HelixQueryCl
       }
     }
 
-    const result = await queryHelixPassages(client, {
-      databaseName,
-      terms: parsed.options.terms,
+    const filters = {
       ...(parsed.options.agency === undefined ? {} : { agency: parsed.options.agency }),
       ...(parsed.options.minAgencies === undefined ? {} : { minAgencies: parsed.options.minAgencies })
-    });
+    };
+    const result =
+      parsed.options.bm25 === undefined
+        ? await queryHelixPassages(client, {
+            databaseName,
+            terms: parsed.options.terms,
+            ...filters
+          })
+        : await queryHelixPassagesByBm25(client, {
+            databaseName,
+            query: parsed.options.bm25,
+            ...filters
+          });
     const endpoint = client.endpoint ?? parsed.options.helixUrl;
     const report = toHelixQueryReport(result, endpoint, stale);
     stdout(json ? formatHelixQueryJson(report) : formatHelixQueryText(report));
