@@ -1,4 +1,5 @@
 import {
+  latestStoredWatermark,
   readNodesByLabel,
   sha256ContentHash,
   WATERMARK_NODE_LABEL,
@@ -9,13 +10,13 @@ import {
 /**
  * Shared Helix watermark check.
  *
- * `readOntologyWorkspaceFromHelix` and the investigation harness both call
- * `assertHelixWatermarkCurrent`. `scripts/helix/query.ts` does not. The
- * follow-up that teaches `helix:query` to refuse a stale projection should
- * call `ledgerWatermarkFromEvents`, `readHelixWatermark`, and
- * `assertHelixWatermarkCurrent` on the same read client. It should not copy
- * this predicate, and it should not turn a missing watermark into an empty
- * hit list.
+ * `readOntologyWorkspaceFromHelix`, `scripts/helix/query.ts`, and the
+ * investigation harness all call `assertHelixWatermarkCurrent`. Selection is
+ * `latestStoredWatermark`: one readable head, fail closed on a tie or an
+ * unreadable higher node. Freshness is an exact match with the ledger head.
+ * An empty ledger matches a missing watermark or that empty head, and a
+ * mismatch fails closed. A missing watermark on a non-empty ledger is a lag,
+ * not an empty hit list.
  */
 export class HelixProjectionLagError extends Error {
   readonly code = "HELIX_PROJECTION_LAG";
@@ -54,27 +55,19 @@ export function ledgerWatermarkFromEvents(events: readonly { readonly id: string
   });
 }
 
-/** Same predicate `readOntologyWorkspaceFromHelix` used before this helper existed. */
+/** Exact ledger-head match. An empty ledger is current only with no watermark or the empty head. */
 export function helixWatermarkIsCurrent(
   ledger: LedgerWatermarkView,
   helix: HelixWatermarkView | undefined
 ): boolean {
-  if (ledger.revision === 0) {
-    return true;
-  }
   if (helix === undefined) {
-    return false;
+    return ledger.revision === 0;
   }
-  if (helix.revision < ledger.revision) {
-    return false;
-  }
-  if (helix.lastAuthorityId !== ledger.lastEventId) {
-    return false;
-  }
-  if (helix.logDigest !== ledger.logDigest) {
-    return false;
-  }
-  return true;
+  return (
+    helix.revision === ledger.revision &&
+    helix.lastAuthorityId === ledger.lastEventId &&
+    helix.logDigest === ledger.logDigest
+  );
 }
 
 export function assertHelixWatermarkCurrent(
@@ -85,10 +78,17 @@ export function assertHelixWatermarkCurrent(
   if (helixWatermarkIsCurrent(ledger, helix)) {
     return;
   }
+  const helixRevision = helix?.revision ?? 0;
   throw new HelixProjectionLagError(
-    `Helix projection for "${databaseName}" is behind the ledger (helix=${helix?.revision ?? 0}, ledger=${ledger.revision}).`,
+    [
+      `Helix projection for "${databaseName}" does not match the ledger head (HELIX_PROJECTION_LAG, helix=${helixRevision}, ledger=${ledger.revision}).`,
+      `Ledger head: revision=${ledger.revision} lastAuthorityId=${ledger.lastEventId} logDigest=${ledger.logDigest}`,
+      helix === undefined
+        ? "Projection watermark: none"
+        : `Projection watermark: revision=${helix.revision} lastAuthorityId=${helix.lastAuthorityId} logDigest=${helix.logDigest}`
+    ].join("\n"),
     ledger.revision,
-    helix?.revision ?? 0
+    helixRevision
   );
 }
 
@@ -100,27 +100,13 @@ export async function readHelixWatermark(
     throw new Error("databaseName must be a non-empty string.");
   }
   const nodes = await readNodesByLabel(client, databaseName, WATERMARK_NODE_LABEL);
-  let latest: HelixWatermarkView | undefined;
-  for (const node of nodes) {
-    const revision = node.properties.revision;
-    const lastAuthorityId = node.properties.lastAuthorityId;
-    const logDigest = node.properties.logDigest;
-    if (typeof revision !== "number" || !Number.isSafeInteger(revision) || revision < 0) {
-      continue;
-    }
-    if (typeof lastAuthorityId !== "string" || lastAuthorityId.length === 0) {
-      continue;
-    }
-    if (typeof logDigest !== "string" || !logDigest.startsWith("sha256:")) {
-      continue;
-    }
-    if (latest === undefined || revision > latest.revision) {
-      latest = Object.freeze({
-        revision,
-        lastAuthorityId,
-        logDigest
-      });
-    }
+  const latest = latestStoredWatermark(nodes);
+  if (latest === undefined) {
+    return undefined;
   }
-  return latest;
+  return Object.freeze({
+    revision: latest.revision,
+    lastAuthorityId: latest.lastAuthorityId,
+    logDigest: latest.logDigest
+  });
 }

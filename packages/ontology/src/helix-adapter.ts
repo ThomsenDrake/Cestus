@@ -28,7 +28,11 @@ import {
   applyVersion2KnowledgeProjection,
   helixPassageStableKey
 } from "./helix-knowledge-replay.js";
-import { ledgerLogDigest } from "./helix-watermark.js";
+import {
+  assertHelixWatermarkCurrent,
+  ledgerLogDigest,
+  ledgerWatermarkFromEvents
+} from "./helix-watermark.js";
 import {
   buildOntologyWorkspaceReadDto,
   type OntologyAssertionReadDto,
@@ -153,45 +157,6 @@ export function createCestusHelixWriter(
 
 export function computeLedgerLogDigest(events: readonly KnowledgeEvent[]): ContentHash {
   return ledgerLogDigest(events);
-}
-
-export interface HelixProjectionCheckpoint {
-  readonly revision: number;
-  readonly lastAuthorityId: string;
-  readonly logDigest: string;
-}
-
-/** Same lag rule as GET /api/ontology/workspace (`HELIX_PROJECTION_LAG`). */
-export function assertHelixProjectionCaughtUp(input: {
-  readonly databaseName: string;
-  readonly ledgerEvents: readonly KnowledgeEvent[];
-  readonly watermark: HelixProjectionCheckpoint | undefined;
-}): void {
-  const ledgerRevision = input.ledgerEvents.length;
-  const ledgerLastAuthorityId = input.ledgerEvents.at(-1)?.id ?? "empty";
-  const ledgerLogDigest = computeLedgerLogDigest(input.ledgerEvents);
-  const watermark = input.watermark;
-  const matchesEmptyLedger = watermark === undefined && ledgerRevision === 0;
-  const matchesHead =
-    watermark !== undefined &&
-    watermark.revision === ledgerRevision &&
-    watermark.lastAuthorityId === ledgerLastAuthorityId &&
-    watermark.logDigest === ledgerLogDigest;
-  if (matchesEmptyLedger || matchesHead) {
-    return;
-  }
-  const helixRevision = watermark?.revision ?? 0;
-  throw new HelixProjectionLagError(
-    [
-      `Helix projection for "${input.databaseName}" does not match the ledger head (HELIX_PROJECTION_LAG, helix=${helixRevision}, ledger=${ledgerRevision}).`,
-      `Ledger head: revision=${ledgerRevision} lastAuthorityId=${ledgerLastAuthorityId} logDigest=${ledgerLogDigest}`,
-      watermark === undefined
-        ? "Projection watermark: none"
-        : `Projection watermark: revision=${watermark.revision} lastAuthorityId=${watermark.lastAuthorityId} logDigest=${watermark.logDigest}`
-    ].join("\n"),
-    ledgerRevision,
-    helixRevision
-  );
 }
 
 export async function planHelixReplayFromLedger(
@@ -892,11 +857,7 @@ export async function readOntologyWorkspaceFromHelix(
 
   const writer = createCestusHelixWriter(input.transport, input.databaseName);
   const watermark = await writer.readLatestWatermark();
-  assertHelixProjectionCaughtUp({
-    databaseName: input.databaseName,
-    ledgerEvents,
-    watermark
-  });
+  assertHelixWatermarkCurrent(input.databaseName, ledgerWatermarkFromEvents(ledgerEvents), watermark);
 
   const [agencyNodes, documentNodes, extractionNodes, passageNodes, entityNodes, assertionNodes, relationshipEdges] =
     await Promise.all([
