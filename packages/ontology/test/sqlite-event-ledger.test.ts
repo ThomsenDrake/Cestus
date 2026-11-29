@@ -1,11 +1,11 @@
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import { ConcurrencyConflictError, isConcurrencyConflict } from "../src/event-ledger.js";
-import { SQLiteEventLedger } from "../src/sqlite-event-ledger.js";
+import { openReadOnlyEventLedger, SQLiteEventLedger } from "../src/sqlite-event-ledger.js";
 import { describeEventLedgerContract, evidenceEvent } from "./ledger-contract.test-helper.js";
 
 const dirs: string[] = [];
@@ -33,6 +33,22 @@ describeEventLedgerContract("SQLiteEventLedger", {
 });
 
 describe("SQLiteEventLedger", () => {
+  it("reads an existing ledger read-only without creating or rewriting it", async () => {
+    const path = dbPath();
+    const writer = new SQLiteEventLedger(path);
+    const committed = await writer.append(evidenceEvent("ev_readonly"));
+    writer.close();
+    const before = readFileSync(path);
+
+    const reader = openReadOnlyEventLedger(path);
+    const events = await reader.readAll();
+    reader.close();
+
+    expect(events.map((event) => event.id)).toEqual([committed.id]);
+    expect(readFileSync(path).equals(before)).toBe(true);
+    expect(() => openReadOnlyEventLedger(join(dirname(path), "missing.sqlite"))).toThrow();
+  });
+
   it.each(["second event", "decision receipt"])("rolls back the whole batch when SQLite interrupts the %s write", async (point) => {
     const path = dbPath();
     const ledger = new SQLiteEventLedger(path);

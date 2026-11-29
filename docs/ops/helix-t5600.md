@@ -283,9 +283,24 @@ count is unchanged.
 
 `npm run helix:query` searches `Passage.text` on the configured Helix endpoint
 (default `http://127.0.0.1:6969`, or `CESTUS_HELIX_URL`). It is read-only: it
-sends `POST /v2/query` read batches only, and it does not write to Helix or
-open `ledger/ontology.sqlite`. `DO_NOT_TRACK` and `HELIX_TELEMETRY_LEVEL` are
-not required for this command.
+sends `POST /v2/query` read batches only, and it does not write to Helix.
+`DO_NOT_TRACK` and `HELIX_TELEMETRY_LEVEL` are not required for this command.
+
+When `--workspace` is a portable workspace root, the command opens
+`ledger/ontology.sqlite` read-only and compares the Helix projection watermark
+to the ledger head with the same check as `GET /api/ontology/workspace`
+(`HELIX_PROJECTION_LAG`). If the projection lags, the command exits non-zero
+and prints the ledger head (`revision`, `lastAuthorityId`, `logDigest`) and the
+projection watermark. It does not write the ledger. A workspace root that does
+not yet have `ledger/ontology.sqlite` is compared as an empty ledger head, and
+the command does not create the file. No watermark, or a watermark for that
+empty head (`revision` 0, `lastAuthorityId` `empty`, and the empty log digest),
+does not require `--allow-stale`. Any other stored watermark exits non-zero.
+
+`--allow-stale` continues anyway. It prints a warning and, with `--json`,
+sets `"stale": true` on the report. A `--workspace` value that is only a
+database id such as `ws_i4_corridor` has no ledger root, so freshness can't
+be checked. That form exits non-zero unless `--allow-stale` is set.
 
 The traversal is the same shape used for the I-4 corridor term check: Passage
 nodes in the workspace database whose `text` contains any of the `--contains`
@@ -296,7 +311,8 @@ Agency nodes are then read in that same database. Each hit's `agencyName` is
 comes from the Document node when that node is present.
 
 `--workspace` is a portable workspace root (the database id is read from
-`cestus-workspace.json`) or a database id such as `ws_i4_corridor`.
+`cestus-workspace.json`) or a database id such as `ws_i4_corridor`. A database
+id has no ledger to compare, so it requires `--allow-stale`.
 `--agency` keeps hits whose `Agency.name` matches (case-insensitive) or whose
 `sourceCollectionId` matches exactly. `--min-agencies N` does not drop hits; it
 sets `summary.spansMinAgencies` to whether the distinct agencies in the hits
@@ -321,6 +337,7 @@ The same query addressed by database id, without mounting a workspace root:
 ```bash
 npm run helix:query -- \
   --workspace ws_i4_corridor \
+  --allow-stale \
   --contains "287(g)" \
   --contains "287g" \
   --contains "WSO" \
@@ -367,7 +384,8 @@ graph; this example is only the contract):
 
 `summary.hitsByAgency` lists one row per agency (plus an unknown-agency row
 when a hit has no source collection). `summary.agencyCount` counts identified
-agencies only.
+agencies only. When `--allow-stale` was required, the same object includes
+`"stale": true`.
 
 ---
 

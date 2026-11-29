@@ -6,6 +6,7 @@ import type {
   StoredHelixNode
 } from "./client.js";
 import {
+  isValidContentHash,
   provenanceRecordsEqual,
   sha256ContentHash,
   validateProvenanceRecord,
@@ -35,6 +36,15 @@ export class HelixAppendOnlyError extends Error {
   constructor(message: string) {
     super(message);
     this.name = "HelixAppendOnlyError";
+  }
+}
+
+export class HelixWatermarkReadError extends Error {
+  readonly code = "HELIX_WATERMARK_UNREADABLE";
+
+  constructor(message: string) {
+    super(message);
+    this.name = "HelixWatermarkReadError";
   }
 }
 
@@ -265,29 +275,7 @@ export class AppendOnlyHelixWriter {
 
   async readLatestWatermark(): Promise<StoredWatermarkRecord | undefined> {
     const nodes = await this.transport.findNodesByLabel(this.databaseName, WATERMARK_NODE_LABEL);
-    let latest: StoredWatermarkRecord | undefined;
-    for (const node of nodes) {
-      const revision = node.properties.revision;
-      const lastAuthorityId = node.properties.lastAuthorityId;
-      const logDigest = node.properties.logDigest;
-      if (
-        typeof revision !== "number" ||
-        typeof lastAuthorityId !== "string" ||
-        typeof logDigest !== "string" ||
-        !logDigest.startsWith("sha256:")
-      ) {
-        continue;
-      }
-      if (latest === undefined || revision > latest.revision) {
-        latest = Object.freeze({
-          revision,
-          lastAuthorityId,
-          logDigest: logDigest as ContentHash,
-          stableKey: node.stableKey
-        });
-      }
-    }
-    return latest;
+    return latestStoredWatermark(nodes);
   }
 
   drop(_label?: string, _stableKey?: string): never {
@@ -451,6 +439,72 @@ function validateSupersedesAuthorityIds(
     normalized.push(id);
   }
   return normalized;
+}
+
+export function latestStoredWatermark(
+  nodes: readonly StoredHelixNode[]
+): StoredWatermarkRecord | undefined {
+  const acceptable: StoredWatermarkRecord[] = [];
+  const unreadableRevisions: number[] = [];
+  for (const node of nodes) {
+    const parsed = acceptableWatermark(node);
+    if (parsed !== undefined) {
+      acceptable.push(parsed);
+      continue;
+    }
+    const revision = node.properties.revision;
+    if (typeof revision === "number") {
+      unreadableRevisions.push(revision);
+    }
+  }
+  if (acceptable.length === 0) {
+    if (unreadableRevisions.length > 0) {
+      throw new HelixWatermarkReadError(
+        `Helix watermark node at revision ${formatRevision(unreadableRevisions[0])} is not a readable checkpoint.`
+      );
+    }
+    return undefined;
+  }
+  const maxRevision = acceptable.reduce((max, record) => Math.max(max, record.revision), 0);
+  if (unreadableRevisions.some((revision) => revision > maxRevision)) {
+    throw new HelixWatermarkReadError(
+      `Helix watermark node above revision ${maxRevision} is not a readable checkpoint.`
+    );
+  }
+  const heads = acceptable.filter((record) => record.revision === maxRevision);
+  const distinct = new Set(heads.map((record) => `${record.lastAuthorityId}\n${record.logDigest}`));
+  const head = heads[0];
+  if (head === undefined || distinct.size !== 1) {
+    throw new HelixWatermarkReadError(`Helix watermark nodes disagree at revision ${maxRevision}.`);
+  }
+  return head;
+}
+
+function acceptableWatermark(node: StoredHelixNode): StoredWatermarkRecord | undefined {
+  const revision = node.properties.revision;
+  const lastAuthorityId = node.properties.lastAuthorityId;
+  const logDigest = node.properties.logDigest;
+  if (
+    typeof revision !== "number" ||
+    !Number.isSafeInteger(revision) ||
+    revision < 0 ||
+    typeof lastAuthorityId !== "string" ||
+    lastAuthorityId.length === 0 ||
+    typeof logDigest !== "string" ||
+    !isValidContentHash(logDigest)
+  ) {
+    return undefined;
+  }
+  return Object.freeze({
+    revision,
+    lastAuthorityId,
+    logDigest,
+    stableKey: node.stableKey
+  });
+}
+
+function formatRevision(revision: number | undefined): string {
+  return revision === undefined ? "unknown" : String(revision);
 }
 
 function buildElementProperties(
