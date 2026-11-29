@@ -8,6 +8,7 @@ export {
   HelixAppendOnlyError,
   PROVENANCE_PROPERTY_KEYS,
   WATERMARK_NODE_LABEL,
+  latestStoredWatermark,
   type AppendEdgeInput,
   type AppendNodeInput,
   type AppendOnlyHelixWriterOptions,

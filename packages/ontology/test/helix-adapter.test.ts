@@ -328,9 +328,19 @@ describe("ontology helix adapter", () => {
       }
     } as AppendableKnowledgeEvent<"evidence.tombstoned">);
 
-    await expect(
-      readOntologyWorkspaceFromHelix({ transport, databaseName: "ws_gov", ledger })
-    ).rejects.toThrow(HelixProjectionLagError);
+    let lagError: unknown;
+    try {
+      await readOntologyWorkspaceFromHelix({ transport, databaseName: "ws_gov", ledger });
+    } catch (error) {
+      lagError = error;
+    }
+    expect(lagError).toBeInstanceOf(HelixProjectionLagError);
+    expect((lagError as HelixProjectionLagError).message).toContain("HELIX_PROJECTION_LAG");
+    expect((lagError as HelixProjectionLagError).message).toContain("Ledger head:");
+    expect((lagError as HelixProjectionLagError).message).toContain("Projection watermark:");
+    expect((lagError as HelixProjectionLagError).ledgerHighWaterMark).toBeGreaterThan(
+      (lagError as HelixProjectionLagError).helixHighWaterMark
+    );
 
     // Rebuilding hides the tombstoned evidence completely.
     const rebuilt = await rebuildHelixFromLedger({

@@ -4,10 +4,19 @@ import { pathToFileURL } from "node:url";
 import type { ReadBatch } from "@helix-db/helix-db";
 import { HelixClient } from "../../packages/helix-contrib/src/index.js";
 import {
+  assertHelixProjectionCaughtUp,
+  HelixProjectionLagError
+} from "../../packages/ontology/src/helix-adapter.js";
+import {
   queryHelixPassages,
+  readHelixProjectionWatermark,
   toHelixQueryReport,
   type HelixQueryReport
 } from "../../packages/ontology/src/helix-text-query.js";
+import {
+  openReadOnlyEventLedger,
+  type ReadOnlyEventLedger
+} from "../../packages/ontology/src/sqlite-event-ledger.js";
 import { readPortableWorkspaceManifest } from "../../packages/workspace/src/index.js";
 
 export const DEFAULT_HELIX_QUERY_URL = "http://127.0.0.1:6969";
@@ -22,6 +31,7 @@ export interface HelixQueryCliOptions {
   readonly agency?: string;
   readonly minAgencies?: number;
   readonly json: boolean;
+  readonly allowStale: boolean;
 }
 
 export type HelixQueryCliParseResult =
@@ -47,7 +57,10 @@ export function formatHelixQueryUsage(): string {
     "Usage: npm run helix:query -- [options]",
     "",
     "Read Passage text from the configured Helix endpoint and attach Document and Agency fields.",
-    "Reads only. Does not write to Helix and does not open the Cestus ledger.",
+    "Reads only. Does not write to Helix or the Cestus ledger.",
+    "When --workspace is a portable workspace root, compares the projection watermark to the",
+    "ledger head and exits if the projection lags. A database id with no ledger root cannot",
+    "be freshness-checked and requires --allow-stale.",
     "",
     "Options:",
     "  --workspace <root-or-db-id>   Portable workspace root, or a Helix database id (ws_...)",
@@ -56,6 +69,8 @@ export function formatHelixQueryUsage(): string {
     "  --agency <label-or-source-id> Keep hits for this Agency.name or sourceCollectionId",
     "  --min-agencies <n>            Report whether hits span at least n agencies",
     "  --json                        Print the JSON report (default is human-readable text)",
+    "  --allow-stale                 Continue when the projection lags the ledger, or when no",
+    "                                ledger root is available. Prints a warning and sets stale: true.",
     "  --helix-url <url>             Helix endpoint (default: CESTUS_HELIX_URL or http://127.0.0.1:6969)",
     "  --helix-database <id>         Logical database id (default: CESTUS_HELIX_DATABASE or the workspace id)",
     "  --help                        Show this help."
@@ -76,6 +91,7 @@ export function parseHelixQueryArgs(
   let agency: string | undefined;
   let minAgencies: number | undefined;
   let json = false;
+  let allowStale = false;
   const terms: string[] = [];
 
   for (let index = 0; index < argv.length; index += 1) {
@@ -141,6 +157,8 @@ export function parseHelixQueryArgs(
       index += 1;
     } else if (arg === "--json") {
       json = true;
+    } else if (arg === "--allow-stale") {
+      allowStale = true;
     } else {
       return { kind: "error", message: `Unexpected argument "${arg}".` };
     }
@@ -163,6 +181,7 @@ export function parseHelixQueryArgs(
       helixUrl,
       terms: uniqueTerms,
       json,
+      allowStale,
       ...(workspace === undefined ? {} : { workspace }),
       ...(helixDatabase === undefined ? {} : { helixDatabase }),
       ...(agency === undefined ? {} : { agency }),
@@ -206,6 +225,9 @@ export function formatHelixQueryText(report: HelixQueryReport): string {
     `Helix ${report.database} @ ${report.endpoint}`,
     `terms: ${report.terms.join(" OR ")}`
   ];
+  if (report.stale === true) {
+    lines.push("stale: true");
+  }
   if (report.agency !== null) {
     lines.push(`agency: ${report.agency}`);
   }
@@ -255,15 +277,51 @@ export async function runHelixQueryCli(argv: readonly string[], io: HelixQueryCl
 
   const json = parsed.options.json;
   let client: HelixQueryCliClient | undefined;
+  let ledger: ReadOnlyEventLedger | undefined;
   try {
     const databaseName = resolveHelixQueryDatabase({
       workspace: parsed.options.workspace,
       helixDatabase: parsed.options.helixDatabase
     });
+    const ledgerRoot = resolveHelixQueryLedger(parsed.options.workspace);
+    let stale = false;
+    if (ledgerRoot.kind === "unchecked") {
+      const message = uncheckedFreshnessMessage({
+        databaseName,
+        workspace: parsed.options.workspace
+      });
+      if (!parsed.options.allowStale) {
+        throw new Error(message);
+      }
+      stderr(staleOverrideWarning(message));
+      stale = true;
+    } else if (ledgerRoot.kind === "file") {
+      ledger = openReadOnlyEventLedger(ledgerRoot.ledgerPath);
+    }
+
     const openClient =
       io.openClient ??
       ((url: string) => new HelixClient({ url, env }));
     client = await openClient(parsed.options.helixUrl);
+
+    if (ledgerRoot.kind !== "unchecked") {
+      const ledgerEvents = ledger === undefined ? [] : await ledger.readAll();
+      const watermark = await readHelixProjectionWatermark(client, databaseName);
+      try {
+        assertHelixProjectionCaughtUp({
+          databaseName,
+          ledgerEvents,
+          watermark
+        });
+      } catch (error) {
+        if (!(error instanceof HelixProjectionLagError) || !parsed.options.allowStale) {
+          throw error;
+        }
+        stderr(staleOverrideWarning(error.message));
+        stale = true;
+      }
+    }
+
     const result = await queryHelixPassages(client, {
       databaseName,
       terms: parsed.options.terms,
@@ -271,7 +329,7 @@ export async function runHelixQueryCli(argv: readonly string[], io: HelixQueryCl
       ...(parsed.options.minAgencies === undefined ? {} : { minAgencies: parsed.options.minAgencies })
     });
     const endpoint = client.endpoint ?? parsed.options.helixUrl;
-    const report = toHelixQueryReport(result, endpoint);
+    const report = toHelixQueryReport(result, endpoint, stale);
     stdout(json ? formatHelixQueryJson(report) : formatHelixQueryText(report));
     return 0;
   } catch (error) {
@@ -283,8 +341,46 @@ export async function runHelixQueryCli(argv: readonly string[], io: HelixQueryCl
     }
     return 1;
   } finally {
+    ledger?.close();
     await client?.close?.();
   }
+}
+
+type HelixQueryLedgerRoot =
+  | { readonly kind: "unchecked" }
+  | { readonly kind: "empty" }
+  | { readonly kind: "file"; readonly ledgerPath: string };
+
+function resolveHelixQueryLedger(workspace: string | undefined): HelixQueryLedgerRoot {
+  if (workspace === undefined || workspace.trim().length === 0) {
+    return { kind: "unchecked" };
+  }
+  const trimmed = workspace.trim();
+  if (!(existsSync(trimmed) && statSync(trimmed).isDirectory())) {
+    return { kind: "unchecked" };
+  }
+  const ledgerPath = join(resolve(trimmed), "ledger", "ontology.sqlite");
+  if (!existsSync(ledgerPath)) {
+    return { kind: "empty" };
+  }
+  if (!statSync(ledgerPath).isFile()) {
+    throw new Error(`Ledger path is not a file: ${ledgerPath}`);
+  }
+  return { kind: "file", ledgerPath };
+}
+
+function uncheckedFreshnessMessage(input: {
+  readonly databaseName: string;
+  readonly workspace: string | undefined;
+}): string {
+  if (input.workspace !== undefined) {
+    return `Helix projection freshness can't be checked for "${input.databaseName}" because --workspace "${input.workspace}" is a database id with no ledger root. Pass a portable workspace root, or rerun with --allow-stale.`;
+  }
+  return `Helix projection freshness can't be checked for "${input.databaseName}" because no ledger root is available. Pass --workspace as a portable workspace root, or rerun with --allow-stale.`;
+}
+
+function staleOverrideWarning(message: string): string {
+  return `Warning: ${message}\nContinuing because --allow-stale was set.\n`;
 }
 
 function envString(env: Readonly<Record<string, string | undefined>>, key: string): string | undefined {
