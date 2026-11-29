@@ -6,6 +6,7 @@ export {
 export {
   AppendOnlyHelixWriter,
   HelixAppendOnlyError,
+  HelixWatermarkReadError,
   PROVENANCE_PROPERTY_KEYS,
   WATERMARK_NODE_LABEL,
   latestStoredWatermark,

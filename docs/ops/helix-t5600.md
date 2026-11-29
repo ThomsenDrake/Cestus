@@ -292,8 +292,10 @@ to the ledger head with the same check as `GET /api/ontology/workspace`
 (`HELIX_PROJECTION_LAG`). If the projection lags, the command exits non-zero
 and prints the ledger head (`revision`, `lastAuthorityId`, `logDigest`) and the
 projection watermark. It does not write the ledger. A workspace root that does
-not yet have `ledger/ontology.sqlite` is an empty ledger head: the command does
-not require `--allow-stale` and does not create the file.
+not yet have `ledger/ontology.sqlite` is compared as an empty ledger head, and
+the command does not create the file. No watermark, or a watermark for that
+empty head (`revision` 0, `lastAuthorityId` `empty`, and the empty log digest),
+does not require `--allow-stale`. Any other stored watermark exits non-zero.
 
 `--allow-stale` continues anyway. It prints a warning and, with `--json`,
 sets `"stale": true` on the report. A `--workspace` value that is only a

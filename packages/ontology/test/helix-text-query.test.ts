@@ -251,7 +251,7 @@ describe("helix passage query shaping", () => {
     expect(cli).toContain("assertHelixProjectionCaughtUp");
   });
 
-  it("reads the latest projection watermark and ignores malformed records", async () => {
+  it("rejects a higher unreadable watermark instead of falling back to an older head", async () => {
     const batches: ReadBatch[] = [];
     const client: HelixReadClient = {
       async executeRead<R>(batch: ReadBatch): Promise<R> {
@@ -260,32 +260,21 @@ describe("helix passage query shaping", () => {
           nodes: [
             {
               stableKey: "watermark:old",
-              revision: 1,
-              lastAuthorityId: "evt_old",
-              logDigest: `sha256:${"a".repeat(64)}`
+              revision: 2,
+              lastAuthorityId: "evt_new",
+              logDigest: `sha256:${"b".repeat(64)}`
             },
             {
               stableKey: "watermark:bad",
               revision: 9,
               lastAuthorityId: "evt_bad",
               logDigest: "not-a-hash"
-            },
-            {
-              stableKey: "watermark:new",
-              revision: 2,
-              lastAuthorityId: "evt_new",
-              logDigest: `sha256:${"b".repeat(64)}`
             }
           ]
         } as R;
       }
     };
-    const watermark = await readHelixProjectionWatermark(client, "ws_i4_corridor");
-    expect(watermark).toMatchObject({
-      revision: 2,
-      lastAuthorityId: "evt_new",
-      logDigest: `sha256:${"b".repeat(64)}`
-    });
+    await expect(readHelixProjectionWatermark(client, "ws_i4_corridor")).rejects.toThrow(/above revision 2/);
     expect(batches[0]?.toQueryJson()).toContain("_AppendOnlyWatermark");
   });
 });
@@ -514,6 +503,56 @@ describe("helix:query cli runner", () => {
     expect(report.stale).toBe(true);
   });
 
+  it("exits non-zero when the watermark is missing, ahead, tied, or unreadable", async () => {
+    const workspace = await workspaceWithLedgerHead();
+    const head = workspace.events.at(-1);
+    if (head === undefined) {
+      throw new Error("expected a ledger head");
+    }
+    const digest = computeLedgerLogDigest(workspace.events);
+    const matching = watermarkRecord({
+      revision: workspace.events.length,
+      lastAuthorityId: head.id,
+      logDigest: digest
+    });
+    const otherHead = watermarkRecord({
+      revision: workspace.events.length,
+      lastAuthorityId: "evt_other_head",
+      logDigest: `sha256:${"ef".repeat(32)}`
+    });
+    const ahead = watermarkRecord({
+      revision: workspace.events.length + 4,
+      lastAuthorityId: head.id,
+      logDigest: digest
+    });
+    const unreadable = {
+      stableKey: "watermark:bad",
+      revision: workspace.events.length + 5,
+      lastAuthorityId: "evt_bad",
+      logDigest: "not-a-hash"
+    };
+
+    const missing = await runWorkspaceQuery(workspace.root, []);
+    expect(missing.code).toBe(1);
+    expect(JSON.parse(missing.stderr).error).toContain("Projection watermark: none");
+
+    const aheadRun = await runWorkspaceQuery(workspace.root, [ahead]);
+    expect(aheadRun.code).toBe(1);
+    expect(JSON.parse(aheadRun.stderr).error).toContain(`helix=${workspace.events.length + 4}`);
+    expect(JSON.parse(aheadRun.stderr).error).toContain(`ledger=${workspace.events.length}`);
+    expect(JSON.parse(aheadRun.stderr).error).toContain(`lastAuthorityId=${head.id}`);
+
+    const tied = await runWorkspaceQuery(workspace.root, [matching, otherHead], { allowStale: true });
+    expect(tied.code).toBe(1);
+    expect(tied.stdout).toBe("");
+    expect(tied.stderr).toContain("disagree at revision");
+
+    const hidden = await runWorkspaceQuery(workspace.root, [matching, unreadable], { allowStale: true });
+    expect(hidden.code).toBe(1);
+    expect(hidden.stdout).toBe("");
+    expect(hidden.stderr).toContain("not a readable checkpoint");
+  });
+
   it("checks an empty workspace ledger without creating the ledger file", async () => {
     const root = mkdtempSync(join(tmpdir(), "helix-query-empty-"));
     tempDirs.push(root);
@@ -531,6 +570,30 @@ describe("helix:query cli runner", () => {
     const report = JSON.parse(run.stdout) as { ok: boolean; stale?: boolean };
     expect(report.ok).toBe(true);
     expect(report.stale).toBeUndefined();
+    expect(existsSync(ledgerPath)).toBe(false);
+
+    const emptyHead = await runWorkspaceQuery(root, [
+      watermarkRecord({
+        revision: 0,
+        lastAuthorityId: "empty",
+        logDigest: computeLedgerLogDigest([])
+      })
+    ]);
+    expect(emptyHead.code).toBe(0);
+    expect(emptyHead.stderr).toBe("");
+    expect(existsSync(ledgerPath)).toBe(false);
+
+    const foreign = await runWorkspaceQuery(root, [
+      watermarkRecord({
+        revision: 2,
+        lastAuthorityId: "evt_foreign",
+        logDigest: `sha256:${"cd".repeat(32)}`
+      })
+    ]);
+    expect(foreign.code).toBe(1);
+    expect(foreign.stdout).toBe("");
+    expect(JSON.parse(foreign.stderr).error).toContain("HELIX_PROJECTION_LAG");
+    expect(JSON.parse(foreign.stderr).error).toContain("Ledger head: revision=0 lastAuthorityId=empty");
     expect(existsSync(ledgerPath)).toBe(false);
   });
 });
@@ -563,6 +626,24 @@ async function workspaceWithLedgerHead(): Promise<{
   } finally {
     ledger.close();
   }
+}
+
+function watermarkRecord(input: {
+  readonly revision: number;
+  readonly lastAuthorityId: string;
+  readonly logDigest: string;
+}): {
+  stableKey: string;
+  revision: number;
+  lastAuthorityId: string;
+  logDigest: string;
+} {
+  return {
+    stableKey: `watermark:${input.revision}:${input.lastAuthorityId}:${input.logDigest}`,
+    revision: input.revision,
+    lastAuthorityId: input.lastAuthorityId,
+    logDigest: input.logDigest
+  };
 }
 
 function watermarkNodes(
