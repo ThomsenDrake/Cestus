@@ -22,7 +22,7 @@ export const knowledgeProposalSchema = z.object({
   occurredTime: knowledgeTimeSchema.optional(), publicationTime: knowledgeTimeSchema.optional(),
   evidence: z.array(knowledgeCitationSchema).min(1).max(24),
   schemaId: id, modelScore: z.number().min(0).max(1).optional(),
-  provenance: z.object({ kind: z.enum(["manual", "provider"]), invocationId: id.optional(), outputHash: id.optional(), provider: id.optional(), model: id.optional(), promptVersion: id.optional() }).strict(),
+  provenance: z.object({ kind: z.enum(["manual", "provider", "deterministic"]), invocationId: id.optional(), outputHash: id.optional(), provider: id.optional(), model: id.optional(), promptVersion: id.optional() }).strict(),
   derivedFrom: id.optional()
 }).strict();
 export type KnowledgeProposal = z.infer<typeof knowledgeProposalSchema>;
@@ -41,6 +41,16 @@ export const vocabularyAdditionSchema = z.discriminatedUnion("kind", [
 export type VocabularyAddition = z.infer<typeof vocabularyAdditionSchema>;
 export type KnowledgeVocabulary = z.infer<typeof vocabularySchema>;
 const baseEntityTypes = ["person", "organization", "agency"];
+/**
+ * Facility and agreement are not members of `investigation.v1`.
+ * A detention site is not the organization that operates it, and an
+ * intergovernmental instrument is not the procurement `contract` type.
+ * A human records each addition with `knowledge.schema.extended`.
+ */
+export const i4EntityTypeAdditions = [
+  { kind: "entityType" as const, name: "facility" },
+  { kind: "entityType" as const, name: "agreement" }
+] as const;
 export const investigationVocabulary: z.infer<typeof vocabularySchema> = {
   schemaId: "investigation.v1", entityTypes: [...baseEntityTypes, "contract", "address"],
   predicates: [
@@ -77,16 +87,112 @@ export const knowledgePayloadSchemas = {
   "knowledge.proposed": knowledgeProposalSchema,
   "knowledge.reviewed": z.object({ assertionId: id, proposalEventId: id, action: z.enum(["accept", "reject", "withdraw", "supersede", "dispute"]), rationale: text, replacementId: id.optional(), decisionId: id }).strict(),
   "knowledge.mention.bound": z.object({ mentionId: id, entityId: z.string().regex(/^ent_[a-zA-Z0-9_-]+$/), entityType: id, label: text, assertionId: id, previousEntityId: id.nullable(), rationale: text, decisionId: id }).strict(),
-  "knowledge.source.lineage": z.object({ evidenceId: id, originId: id, independence: z.enum(["independent", "derived", "unknown"]), rationale: text }).strict()
+  "knowledge.source.lineage": z.object({ evidenceId: id, originId: id, independence: z.enum(["independent", "derived", "unknown"]), rationale: text }).strict(),
+  /**
+   * Workspace gate for local literal extraction. `externalProviders` is fixed:
+   * this event cannot authorize a provider call. External processing stays on
+   * the public_safe document-processing approval.
+   */
+  "knowledge.local_extraction.authorized": z.object({
+    workspaceId: id,
+    decisionId: id,
+    posture: z.enum(["local-only", "revoked"]),
+    externalProviders: z.literal("separately-approved"),
+    rationale: text
+  }).strict()
 } as const;
 export type KnowledgeV2Type = keyof typeof knowledgePayloadSchemas;
+
+const numberBodyPattern = /(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?/g;
+
+export interface QuotedExactNumber {
+  readonly start: number;
+  readonly end: number;
+  readonly value: number;
+}
+
+/**
+ * A quoted number whose exact digits are one standalone token.
+ * `$` is currency, not part of the value. Trailing fractional zeros are
+ * insignificant, so `12.50` and `12.5` are the same value and `1,234.00`
+ * is `1234`. A hyphen between tokens is a separator, not a sign. Leading
+ * zeros, decimals that do not print back after stripping those zeros, and
+ * integers outside `Number.MAX_SAFE_INTEGER` are not matches.
+ */
+export function findQuotedExactNumbers(quote: string): QuotedExactNumber[] {
+  const found: QuotedExactNumber[] = [];
+  for (const match of quote.matchAll(numberBodyPattern)) {
+    const bodyStart = match.index ?? -1;
+    if (bodyStart < 0) continue;
+    const body = match[0];
+    const canonical = body.replaceAll(",", "");
+    const whole = canonical.split(".")[0] ?? "";
+    if (whole.length > 1 && whole.startsWith("0")) continue;
+    const prefix = readNumberPrefix(quote, bodyStart);
+    const end = bodyStart + body.length;
+    if (!isStandaloneNumberToken(quote, prefix.start, end)) continue;
+    const printed = `${prefix.sign === "-" ? "-" : ""}${stripTrailingFractionalZeros(canonical)}`;
+    const numeric = Number(`${prefix.sign === "-" ? "-" : ""}${canonical}`);
+    if (!Number.isFinite(numeric) || String(numeric) !== printed) continue;
+    if (!printed.includes(".") && !Number.isSafeInteger(numeric)) continue;
+    found.push({ start: prefix.start, end, value: numeric });
+  }
+  return found;
+}
+
+function readNumberPrefix(quote: string, bodyStart: number): { start: number; sign: "" | "+" | "-" } {
+  let start = bodyStart;
+  let sign: "" | "+" | "-" = "";
+  const takeDollar = () => {
+    if (quote[start - 1] !== "$") return;
+    const before = quote[start - 2] ?? "";
+    if (isNumberGlue(before) || before === "$") return;
+    start -= 1;
+  };
+  const takeSign = () => {
+    const mark = quote[start - 1];
+    if (mark !== "+" && mark !== "-") return;
+    const before = quote[start - 2] ?? "";
+    if (isNumberGlue(before)) return;
+    sign = mark;
+    start -= 1;
+  };
+  if (quote[start - 1] === "+" || quote[start - 1] === "-") {
+    takeSign();
+    takeDollar();
+  } else if (quote[start - 1] === "$") {
+    takeDollar();
+    takeSign();
+  }
+  return { start, sign };
+}
+
+function stripTrailingFractionalZeros(digits: string): string {
+  if (!digits.includes(".")) return digits;
+  const [whole, fraction = ""] = digits.split(".");
+  const trimmed = fraction.replace(/0+$/, "");
+  return trimmed.length === 0 ? whole! : `${whole}.${trimmed}`;
+}
+
+function isNumberGlue(character: string): boolean {
+  return /[\p{L}\p{N}_,\-]/u.test(character);
+}
+
+function isStandaloneNumberToken(quote: string, start: number, end: number): boolean {
+  const before = quote[start - 1] ?? "";
+  const after = quote[end] ?? "";
+  if (/[\p{L}\p{N}_,\-]/u.test(before)) return false;
+  if (before === "." && /\d/u.test(quote[start - 2] ?? "")) return false;
+  if (/[\p{L}\p{N}_,\-]/u.test(after)) return false;
+  if (after === "." && /\d/u.test(quote[end + 1] ?? "")) return false;
+  return true;
+}
 
 /** Literal grounding shared by manual commands and external proposal validation. */
 export function isKnowledgeValueGrounded(value: Exclude<KnowledgeValue, { type: "entity" }>, quote: string): boolean {
   if (value.type === "date") return isGroundedDate(value.value, quote, value.normalization);
   if (value.type === "number") {
-    const numbers = quote.match(/[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?/g) ?? [];
-    return numbers.some(number => Number(number.replaceAll(",", "")) === value.value)
+    return findQuotedExactNumbers(quote).some((token) => token.value === value.value)
       && (!value.unit || quote.includes(value.unit));
   }
   const literal = String(value.value);

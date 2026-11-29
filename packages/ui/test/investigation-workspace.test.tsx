@@ -204,7 +204,7 @@ describe("Investigation workspace", () => {
       name: "Cross-case analysis",
     });
     expect(result).toHaveTextContent("A tentative appointment pattern.");
-    expect(result).toHaveFocus();
+    await waitFor(() => expect(result).toHaveFocus());
     const setup = screen
       .getByText("Start a new comparison")
       .closest("details")!;
