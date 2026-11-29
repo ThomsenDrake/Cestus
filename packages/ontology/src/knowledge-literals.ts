@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { isGroundedDate, normalizeWrittenDate } from "./knowledge-dates.js";
-import type { KnowledgeCitation, KnowledgeProposal } from "./knowledge-contracts.js";
+import { findQuotedSafeIntegers, type KnowledgeCitation, type KnowledgeProposal } from "./knowledge-contracts.js";
 
 const monthName =
   "(?:January|February|March|April|May|June|July|August|September|October|November|December|Jan\\.?|Feb\\.?|Mar\\.?|Apr\\.?|Jun\\.?|Jul\\.?|Aug\\.?|Sept?\\.?|Oct\\.?|Nov\\.?|Dec\\.?)";
@@ -8,8 +8,8 @@ const writtenDatePattern = new RegExp(
   `(?:${monthName}\\s+(?:\\d{1,2}(?:,)?\\s+)?\\d{4}|\\d{1,2}\\s+${monthName}\\s+\\d{4})`,
   "gi"
 );
-const isoDatePattern = /\d{4}(?:-(?:0[1-9]|1[0-2])(?:-(?:0[1-9]|[12]\d|3[01]))?)?/g;
-const numberPattern = /[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?/g;
+/** A calendar date with at least a month. A bare 4-digit token is not a year. */
+const isoDatePattern = /\d{4}-(?:0[1-9]|1[0-2])(?:-(?:0[1-9]|[12]\d|3[01]))?/g;
 const continuingToken = /[\p{L}\p{N}_/-]/u;
 
 export interface DeterministicLiteralPlanInput {
@@ -62,19 +62,13 @@ export function planDeterministicLiteralProposals(input: DeterministicLiteralPla
   }
 
   const seenAmounts = new Set<number>();
-  for (const match of quote.matchAll(numberPattern)) {
-    const expression = match[0];
-    const start = match.index ?? -1;
-    if (start < 0) continue;
-    const end = start + expression.length;
-    if (overlaps(start, end, occupied)) continue;
-    if (!isStandaloneNumber(quote, start, end)) continue;
-    const value = Number(expression.replaceAll(",", ""));
-    if (!Number.isFinite(value) || seenAmounts.has(value)) continue;
-    seenAmounts.add(value);
+  for (const token of findQuotedSafeIntegers(quote)) {
+    if (overlaps(token.start, token.end, occupied)) continue;
+    if (seenAmounts.has(token.value)) continue;
+    seenAmounts.add(token.value);
     found.push({
-      start,
-      proposal: factProposal(input, "amount", { type: "number", value }, `amount:${value}`)
+      start: token.start,
+      proposal: factProposal(input, "amount", { type: "number", value: token.value }, `amount:${token.value}`)
     });
   }
 
@@ -109,14 +103,6 @@ function hasLiteralBoundary(quote: string, start: number, end: number): boolean 
   const before = quote[start - 1] ?? "";
   const after = quote[end] ?? "";
   return !continuingToken.test(before) && !continuingToken.test(after);
-}
-
-function isStandaloneNumber(quote: string, start: number, end: number): boolean {
-  const before = quote[start - 1] ?? "";
-  const after = quote[end] ?? "";
-  if (/[\p{L}_-]/u.test(before)) return false;
-  if (/[\p{L}_]/u.test(after)) return false;
-  return true;
 }
 
 function overlaps(start: number, end: number, spans: ReadonlyArray<[number, number]>): boolean {

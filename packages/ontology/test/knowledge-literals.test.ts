@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { planDeterministicLiteralProposals } from "../src/knowledge-literals.js";
-import type { KnowledgeCitation } from "../src/knowledge-contracts.js";
+import { isKnowledgeValueGrounded, type KnowledgeCitation } from "../src/knowledge-contracts.js";
 
 const citation = (quote: string): KnowledgeCitation => ({
   workspaceId: "ws_test",
@@ -45,5 +45,28 @@ describe("deterministic literal proposals", () => {
       { type: "date", value: "2024-03-14" },
       { type: "number", value: 1200 }
     ]);
+  });
+
+  it("keeps a bare 4-digit amount and does not split hyphenated tokens", () => {
+    const values = (quote: string) => planDeterministicLiteralProposals({
+      workspaceId: "ws_test",
+      schemaId: "investigation.v1",
+      decisionId: "literals_tokens",
+      citation: citation(quote)
+    }).map((proposal) => proposal.value);
+
+    expect(values("paid 2500 dollars")).toEqual([{ type: "number", value: 2500 }]);
+    expect(values("room 1014")).toEqual([{ type: "number", value: 1014 }]);
+    expect(values("code 0148")).toEqual([]);
+    expect(values("call 555-1212")).toEqual([]);
+    expect(values("14-IGSA and IGSA-14")).toEqual([]);
+    expect(values("invalid 2024-02-31")).toEqual([]);
+    expect(values("unsafe 9007199254740993")).toEqual([]);
+    const rounded = Number("9007199254740993");
+    expect(rounded).toBe(9007199254740992);
+    expect(isKnowledgeValueGrounded({ type: "number", value: rounded }, "unsafe 9007199254740993")).toBe(false);
+    expect(isKnowledgeValueGrounded({ type: "number", value: 2500 }, "paid 2500 dollars")).toBe(true);
+    expect(isKnowledgeValueGrounded({ type: "number", value: 555 }, "call 555-1212")).toBe(false);
+    expect(isKnowledgeValueGrounded({ type: "number", value: -1212 }, "call 555-1212")).toBe(false);
   });
 });

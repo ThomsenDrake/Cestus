@@ -1,6 +1,7 @@
 import {
   AppendOnlyHelixWriter,
   EndpointAllowlist,
+  HelixAppendOnlyError,
   sha256ContentHash,
   type ContentHash,
   type HelixGraphTransport,
@@ -834,9 +835,19 @@ export async function syncLedgerToHelix(input: SyncHelixInput): Promise<HelixSyn
   let edgesInserted = 0;
   for (const entry of plan.entries) {
     if (entry.kind === "node") {
-      const res = await writer.appendNode(entry);
-      if (res.inserted) nodesInserted += 1;
-      if (res.superseded) nodesSuperseded += 1;
+      try {
+        const res = await writer.appendNode(entry);
+        if (res.inserted) nodesInserted += 1;
+        if (res.superseded) nodesSuperseded += 1;
+      } catch (error) {
+        // A later accepted fact changes this node's authority or fact payload.
+        // Rebuild repairs the node. Sync must not supersede it in place and
+        // must not stop before later edges and the watermark.
+        if (entry.label === "Entity" && error instanceof HelixAppendOnlyError && error.message.includes("conflicting provenance")) {
+          continue;
+        }
+        throw error;
+      }
     } else if (entry.kind === "text-span") {
       const res = await writer.appendTextSpan(entry);
       if (res.inserted) nodesInserted += 1;

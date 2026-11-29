@@ -11,7 +11,7 @@ import { FileBlobStore } from "../src/blob-store.js";
 import type { AppendableKnowledgeEvent } from "../src/contracts.js";
 import { InMemoryEventLedger } from "../src/event-ledger.js";
 import { extractionMediaType, localExtractorIdentity } from "../src/extraction-contracts.js";
-import { createCestusHelixWriter, rebuildHelixFromLedger } from "../src/helix-adapter.js";
+import { createCestusHelixWriter, rebuildHelixFromLedger, syncLedgerToHelix } from "../src/helix-adapter.js";
 import { helixPassageStableKey } from "../src/helix-knowledge-replay.js";
 import { i4EntityTypeAdditions, type KnowledgeCitation, type KnowledgeProposal } from "../src/knowledge-contracts.js";
 import { KnowledgeService } from "../src/knowledge-service.js";
@@ -114,7 +114,10 @@ describe("version-2 knowledge projection", () => {
     const transport = new InMemoryHelixGraphTransport();
     const rebuildInput = { transport, databaseName: "ws_fixture", events: await ledger.readAll(), blobStore, derivativeStore };
     await rebuildHelixFromLedger(rebuildInput);
-    expect(await entityIds(transport)).toEqual([]);
+    const beforeAccept = createCestusHelixWriter(transport, "ws_fixture");
+    expect((await beforeAccept.findNodesByLabel("Entity")).map((node) => node.properties.entityId)).toEqual([]);
+    expect(await beforeAccept.findNodesByLabel("Assertion")).toEqual([]);
+    expect(await beforeAccept.findEdgesByLabel("CITES")).toEqual([]);
 
     await expect(decide({
       action: "propose",
@@ -389,6 +392,90 @@ describe("version-2 knowledge projection", () => {
     expect(await projectionSignature(transport, storedBlob.contentHash)).toEqual(signature);
     expect(again.fingerprint).toEqual(first.fingerprint);
   });
+
+  it("keeps syncing edges and the watermark when an entity fact conflicts", async () => {
+    const ledger = new InMemoryEventLedger();
+    const dir = mkdtempSync(join(tmpdir(), "cestus-entity-sync-"));
+    tempDirs.push(dir);
+    const blobStore = new FileBlobStore(join(dir, "blobs"));
+    const derivativeStore = new FileBlobStore(join(dir, "derivatives"));
+    const syncQuote = "Ada Morales was paid 48 dollars.";
+    const syncEvidenceId = "ev_sync";
+    const storedBlob = await blobStore.put(Buffer.from(syncQuote, "utf8"));
+    const artifact = {
+      schemaVersion: "evidence-extraction.v1" as const,
+      extractionId: parseJobId,
+      evidenceId: syncEvidenceId,
+      sourceContentHash: storedBlob.contentHash,
+      extractor: { ...localExtractorIdentity },
+      format: "text" as const,
+      text: syncQuote,
+      passages: [{ locator: { kind: "text" as const, block: 1, start: 0, end: syncQuote.length }, text: syncQuote }]
+    };
+    const storedDerivative = await derivativeStore.put(Buffer.from(JSON.stringify(artifact), "utf8"));
+    await ledger.append({
+      type: "evidence.ingested", version: 1, streamId: `evidence_${syncEvidenceId}`, context: ctx("corr_sync"),
+      payload: {
+        evidenceId: syncEvidenceId,
+        source: { kind: "file", label: "sync.txt", uri: "file:///synthetic/sync.txt" },
+        contentHash: storedBlob.contentHash, mediaType: "text/plain", sizeBytes: storedBlob.sizeBytes
+      }
+    } as AppendableKnowledgeEvent<"evidence.ingested">);
+    await ledger.append({
+      type: "ingestion.parse.completed", version: 1, streamId: "ingestion_parse_sync", context: ctx("corr_sync_parse"),
+      payload: {
+        parseJobId, sourceCollectionId: "src_fixture", importBatchId: "imp_fixture", evidenceId: syncEvidenceId,
+        lane: "local", parser: { ...localExtractorIdentity },
+        outputHash: storedDerivative.contentHash, outputMediaType: extractionMediaType, completedAt: "2026-11-28T00:01:00.000Z"
+      }
+    } as AppendableKnowledgeEvent<"ingestion.parse.completed">);
+    const citation: KnowledgeCitation = {
+      workspaceId: "ws_fixture", evidenceId: syncEvidenceId, sourceContentHash: storedBlob.contentHash,
+      extractionId: parseJobId, extractionContentHash: storedDerivative.contentHash,
+      locator: { kind: "text", block: 1, start: 0, end: syncQuote.length }, provenanceEventIds: ["evt_sync"],
+      quote: syncQuote, passageIndex: 0
+    };
+    const service = new KnowledgeService({
+      ledger, workspaceId: "ws_fixture",
+      resolveCitation: async (ref) => {
+        if (!syncQuote.includes(ref.quote)) throw new Error("Citation is not in the stored passage.");
+      }
+    });
+    const decide = async (input: Record<string, unknown>) => service.execute(
+      { decisionId: `d_${Math.random().toString(36).slice(2)}`, expectedRevision: (await service.read()).revision, ...input },
+      actor
+    );
+    await decide({
+      action: "propose",
+      proposals: [proposal("as_sync_ada", {
+        kind: "entity", predicate: "name", mentionId: "m_sync_ada", entityType: "person",
+        value: { type: "string", value: "Ada Morales" }, provenance: { kind: "manual" }
+      }, citation)]
+    });
+    const person = (await service.read()).proposals.find((item) => item.assertionId === "as_sync_ada")!;
+    await decide({ action: "review", reviews: [{ assertionId: person.assertionId, proposalEventId: person.proposalEventId, action: "accept", rationale: "The quote names Ada Morales." }] });
+    const transport = new InMemoryHelixGraphTransport();
+    const syncInput = async () => ({
+      transport, databaseName: "ws_fixture", events: await ledger.readAll(), blobStore, derivativeStore
+    });
+    await syncLedgerToHelix(await syncInput());
+    await decide({
+      action: "propose",
+      proposals: [proposal("as_sync_paid", {
+        kind: "fact", predicate: "amount", subjectMentionId: "m_sync_ada",
+        value: { type: "number", value: 48 }, provenance: { kind: "manual" }
+      }, citation)]
+    });
+    const amount = (await service.read()).proposals.find((item) => item.assertionId === "as_sync_paid")!;
+    await decide({ action: "review", reviews: [{ assertionId: amount.assertionId, proposalEventId: amount.proposalEventId, action: "accept", rationale: "48 is the quoted amount." }] });
+    await expect(syncLedgerToHelix(await syncInput())).resolves.toBeTruthy();
+    const writer = createCestusHelixWriter(transport, "ws_fixture");
+    expect((await writer.readLatestWatermark())?.revision).toBe((await ledger.readAll()).length);
+    expect((await writer.findEdgesByLabel("CITES")).some((edge) => edge.properties.assertionId === "as_sync_paid")).toBe(true);
+    await rebuildHelixFromLedger(await syncInput());
+    const entity = (await writer.findNodesByLabel("Entity")).find((node) => node.properties.entityId === "ent_sync_ada");
+    expect(String(entity?.properties.acceptedFactsJson)).toContain("\"value\":48");
+  });
 });
 
 function proposal(
@@ -398,11 +485,6 @@ function proposal(
 ): KnowledgeProposal {
   const { schemaId, ...rest } = fields;
   return { assertionId, workspaceId: "ws_fixture", schemaId: schemaId ?? "investigation.v1", evidence: [evidence], ...rest };
-}
-
-async function entityIds(transport: InMemoryHelixGraphTransport): Promise<string[]> {
-  const nodes = await createCestusHelixWriter(transport, "ws_fixture").findNodesByLabel("Entity");
-  return nodes.map((node) => String(node.properties.entityId)).sort();
 }
 
 async function projectionSignature(transport: InMemoryHelixGraphTransport, contentHash: ContentHash) {
