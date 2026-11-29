@@ -474,6 +474,10 @@ export class KnowledgeService {
               "Only accepted knowledge can be withdrawn or superseded.",
             );
           if (item.action === "accept") {
+            if (p.provenance.kind === "deterministic" && !p.subjectMentionId)
+              throw new KnowledgeCommandError(
+                "A deterministic number or date cannot be accepted without a subject. Propose a manual or provider fact that names the subject and predicate and is grounded in the same quotation.",
+              );
             this.validateShape(p, virtual, true);
             await this.validateEndpoints(p, virtual, actor);
             if (

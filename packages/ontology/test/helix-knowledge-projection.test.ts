@@ -289,6 +289,106 @@ describe("version-2 knowledge projection", () => {
     expect(firstSignature.types).toEqual(["facility"]);
     expect(firstSignature.passageKeys).toEqual([passageKey]);
   });
+
+  it("rejects a bare deterministic 48 and projects a later subject-bearing amount", async () => {
+    const ledger = new InMemoryEventLedger();
+    const dir = mkdtempSync(join(tmpdir(), "cestus-bare-amount-"));
+    tempDirs.push(dir);
+    const blobStore = new FileBlobStore(join(dir, "blobs"));
+    const derivativeStore = new FileBlobStore(join(dir, "derivatives"));
+    const amountQuote = "On 2024-03-14 Ada Morales was paid 48 dollars.";
+    const amountEvidenceId = "ev_amount";
+    const storedBlob = await blobStore.put(Buffer.from(amountQuote, "utf8"));
+    const artifact = {
+      schemaVersion: "evidence-extraction.v1" as const,
+      extractionId: parseJobId,
+      evidenceId: amountEvidenceId,
+      sourceContentHash: storedBlob.contentHash,
+      extractor: { ...localExtractorIdentity },
+      format: "text" as const,
+      text: amountQuote,
+      passages: [{ locator: { kind: "text" as const, block: 1, start: 0, end: amountQuote.length }, text: amountQuote }]
+    };
+    const storedDerivative = await derivativeStore.put(Buffer.from(JSON.stringify(artifact), "utf8"));
+    await ledger.append({
+      type: "evidence.ingested", version: 1, streamId: `evidence_${amountEvidenceId}`, context: ctx("corr_amount"),
+      payload: {
+        evidenceId: amountEvidenceId,
+        source: { kind: "file", label: "amount.txt", uri: "file:///synthetic/amount.txt" },
+        contentHash: storedBlob.contentHash, mediaType: "text/plain", sizeBytes: storedBlob.sizeBytes
+      }
+    } as AppendableKnowledgeEvent<"evidence.ingested">);
+    await ledger.append({
+      type: "ingestion.parse.completed", version: 1, streamId: "ingestion_parse_amount", context: ctx("corr_amount_parse"),
+      payload: {
+        parseJobId, sourceCollectionId: "src_fixture", importBatchId: "imp_fixture", evidenceId: amountEvidenceId,
+        lane: "local", parser: { ...localExtractorIdentity },
+        outputHash: storedDerivative.contentHash, outputMediaType: extractionMediaType, completedAt: "2026-11-28T00:01:00.000Z"
+      }
+    } as AppendableKnowledgeEvent<"ingestion.parse.completed">);
+    const citation: KnowledgeCitation = {
+      workspaceId: "ws_fixture", evidenceId: amountEvidenceId, sourceContentHash: storedBlob.contentHash,
+      extractionId: parseJobId, extractionContentHash: storedDerivative.contentHash,
+      locator: { kind: "text", block: 1, start: 0, end: amountQuote.length }, provenanceEventIds: ["evt_amount"],
+      quote: amountQuote, passageIndex: 0
+    };
+    const service = new KnowledgeService({
+      ledger, workspaceId: "ws_fixture",
+      resolveCitation: async (ref) => {
+        if (ref.evidenceId !== amountEvidenceId || !amountQuote.includes(ref.quote)) throw new Error("Citation is not in the stored passage.");
+      }
+    });
+    const decide = async (input: Record<string, unknown>) => service.execute(
+      { decisionId: `d_${Math.random().toString(36).slice(2)}`, expectedRevision: (await service.read()).revision, ...input },
+      actor
+    );
+    await decide({ action: "authorizeLocalExtraction", posture: "local-only", rationale: "Quote numbers on this machine." });
+    await decide({ action: "extractLocalLiterals", citation, decisionId: "extract_amount_quote" });
+    const bare = (await service.read()).proposals.find((item) => item.predicate === "amount" && item.provenance.kind === "deterministic")!;
+    expect(bare.value).toEqual({ type: "number", value: 48 });
+    const before = (await ledger.readAll()).length;
+    await expect(decide({
+      action: "review",
+      reviews: [{ assertionId: bare.assertionId, proposalEventId: bare.proposalEventId, action: "accept", rationale: "The number is in the quote." }]
+    })).rejects.toThrow(/cannot be accepted without a subject/);
+    expect(await ledger.readAll()).toHaveLength(before);
+    await decide({
+      action: "propose",
+      proposals: [
+        proposal("as_ada", {
+          kind: "entity", predicate: "name", mentionId: "m_ada", entityType: "person",
+          value: { type: "string", value: "Ada Morales" }, provenance: { kind: "manual" }
+        }, citation),
+        proposal("as_ada_amount", {
+          kind: "fact", predicate: "amount", subjectMentionId: "m_ada", derivedFrom: bare.assertionId,
+          value: { type: "number", value: 48 }, provenance: { kind: "manual" }
+        }, citation)
+      ]
+    });
+    const current = await service.read();
+    await decide({
+      action: "review",
+      reviews: ["as_ada", "as_ada_amount"].map((assertionId) => {
+        const item = current.proposals.find((stored) => stored.assertionId === assertionId)!;
+        return { assertionId, proposalEventId: item.proposalEventId, action: "accept" as const, rationale: "The subject and the quoted amount were reviewed." };
+      })
+    });
+    const accepted = await service.read();
+    expect(accepted.proposals.find((item) => item.assertionId === bare.assertionId)?.reviewState).toBe("proposed");
+    expect(accepted.proposals.find((item) => item.assertionId === "as_ada_amount")?.reviewState).toBe("accepted");
+    const transport = new InMemoryHelixGraphTransport();
+    const input = { transport, databaseName: "ws_fixture", events: await ledger.readAll(), blobStore, derivativeStore };
+    const first = await rebuildHelixFromLedger(input);
+    const signature = await projectionSignature(transport, storedBlob.contentHash);
+    const passageKey = helixPassageStableKey(amountEvidenceId, parseJobId, 0);
+    expect(signature.entityIds).toEqual(["ent_ada"]);
+    expect(signature.passageKeys).toEqual([passageKey]);
+    expect(signature.facts).toContainEqual(expect.objectContaining({ assertionId: "as_ada_amount", predicate: "amount", value: 48 }));
+    expect(signature.facts.some((fact) => fact.assertionId === bare.assertionId)).toBe(false);
+    const again = await rebuildHelixFromLedger({ ...input, events: await ledger.readAll() });
+    expect(await projectionSignature(transport, storedBlob.contentHash)).toEqual(signature);
+    expect(again.fingerprint).toEqual(first.fingerprint);
+  });
 });
 
 function proposal(
