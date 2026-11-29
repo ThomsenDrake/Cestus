@@ -257,7 +257,8 @@ export function formatHelixQueryText(report: HelixQueryReport): string {
     report.minAgencies === null || report.summary.spansMinAgencies === null
       ? ""
       : ` (spans at least ${report.minAgencies} agencies: ${report.summary.spansMinAgencies ? "yes" : "no"})`;
-  lines.push(`hits: ${report.summary.hitCount} across ${report.summary.agencyCount} agencies${span}`);
+  const truncated = report.summary.truncated === true ? " (truncated at the BM25 cap; agency span is not exhaustive)" : "";
+  lines.push(`hits: ${report.summary.hitCount} across ${report.summary.agencyCount} agencies${span}${truncated}`);
   lines.push("");
   lines.push("hits by agency:");
   if (report.summary.hitsByAgency.length === 0) {

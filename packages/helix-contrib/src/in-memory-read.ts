@@ -1,15 +1,6 @@
 import type { ReadBatch, WriteBatch } from "@helix-db/helix-db";
-import {
-  HelixTextIndexError,
-  InMemoryTextIndexRegistry,
-  helixTextQueryTokens,
-  helixTextTokens,
-  type InMemoryTextIndex
-} from "./text-index.js";
+import { HelixTextIndexError, type InMemoryTextIndexRegistry } from "./text-index.js";
 import type { ScalarPropertyValue } from "./text-span.js";
-
-const BM25_K1 = 1.2;
-const BM25_B = 0.75;
 
 export interface InMemoryReadableNode {
   readonly engineId?: string;
@@ -21,7 +12,6 @@ export interface InMemoryReadableNode {
 
 export function executeInMemoryRead(
   nodes: readonly InMemoryReadableNode[],
-  indexes: InMemoryTextIndexRegistry,
   batch: ReadBatch
 ): Record<string, unknown> {
   const parsed = JSON.parse(batch.toQueryJson()) as unknown;
@@ -40,7 +30,7 @@ export function executeInMemoryRead(
     if (typeof name !== "string" || name.length === 0) {
       throw new HelixTextIndexError("text_index_error", "In-memory read entry is missing a binding name.");
     }
-    result[name] = rowsForRoot(query.root, nodes, indexes);
+    result[name] = rowsForRoot(query.root, nodes);
   }
   return result;
 }
@@ -80,11 +70,7 @@ export function executeInMemoryTextIndexWrite(
   }
 }
 
-function rowsForRoot(
-  root: unknown,
-  nodes: readonly InMemoryReadableNode[],
-  indexes: InMemoryTextIndexRegistry
-): unknown[] {
+function rowsForRoot(root: unknown, nodes: readonly InMemoryReadableNode[]): unknown[] {
   const valueMap = asRecord(asRecord(root).value_map);
   if (asRecord(root).value_map === undefined) {
     throw new HelixTextIndexError("text_index_error", "In-memory read root is not a value_map.");
@@ -92,88 +78,13 @@ function rowsForRoot(
   const properties = Array.isArray(valueMap.properties)
     ? valueMap.properties.filter((property): property is string => typeof property === "string")
     : null;
-  const search = asRecord(valueMap.input).text_search_nodes;
-  if (search !== undefined) {
-    return textSearchRows(asRecord(search), nodes, indexes, properties);
+  if (asRecord(valueMap.input).text_search_nodes !== undefined) {
+    throw new HelixTextIndexError(
+      "text_index_error",
+      "The in-memory transport does not rank text. Stub Helix text-search rows in the test."
+    );
   }
   return filterNodes(valueMap.input, nodes).map((node) => projectNode(node, properties));
-}
-
-function textSearchRows(
-  search: Record<string, unknown>,
-  nodes: readonly InMemoryReadableNode[],
-  indexes: InMemoryTextIndexRegistry,
-  properties: readonly string[] | null
-): unknown[] {
-  const label = search.label;
-  const property = search.property;
-  const queryText = propertyInputString(search.query_text);
-  const tenantValue = propertyInputString(search.tenant_value);
-  const k = literalNumber(search.k);
-  if (typeof label !== "string" || typeof property !== "string" || queryText === undefined || tenantValue === undefined || k === undefined) {
-    throw new HelixTextIndexError("text_index_error", "In-memory text search batch is missing label, property, query, tenant, or k.");
-  }
-  const index = indexes.requireActive(label, property);
-  if (!Number.isSafeInteger(k) || k < 1) {
-    throw new HelixTextIndexError("invalid_search_input", "Text search k must be a positive integer.");
-  }
-  const queryTokens = helixTextQueryTokens(queryText);
-  if (queryTokens.length === 0) {
-    return [];
-  }
-  const corpus = nodes.filter((node) => searchable(node, index, tenantValue));
-  if (corpus.length === 0) {
-    return [];
-  }
-  const docs = corpus.map((node) => ({
-    node,
-    tokens: helixTextTokens(String(node.properties[property]))
-  }));
-  const averageLength = Math.max(docs.reduce((sum, doc) => sum + doc.tokens.length, 0) / docs.length, 1);
-  const documentFrequency = new Map<string, number>();
-  for (const token of queryTokens) {
-    documentFrequency.set(token, docs.filter((doc) => doc.tokens.includes(token)).length);
-  }
-  const ranked: Array<{ node: InMemoryReadableNode; score: number }> = [];
-  for (const doc of docs) {
-    const termFrequency = new Map<string, number>();
-    for (const token of doc.tokens) {
-      termFrequency.set(token, (termFrequency.get(token) ?? 0) + 1);
-    }
-    let score = 0;
-    for (const token of queryTokens) {
-      const frequency = termFrequency.get(token) ?? 0;
-      if (frequency === 0) {
-        continue;
-      }
-      const matchingDocs = documentFrequency.get(token) ?? 0;
-      const idf = Math.log(1 + (docs.length - matchingDocs + 0.5) / (matchingDocs + 0.5));
-      const denominator = frequency + BM25_K1 * (1 - BM25_B + BM25_B * (doc.tokens.length / averageLength));
-      score += idf * ((frequency * (BM25_K1 + 1)) / denominator);
-    }
-    if (score > 0) {
-      ranked.push({ node: doc.node, score });
-    }
-  }
-  ranked.sort(
-    (left, right) =>
-      right.score - left.score ||
-      left.node.stableKey.localeCompare(right.node.stableKey) ||
-      (left.node.engineId ?? "").localeCompare(right.node.engineId ?? "")
-  );
-  return ranked.slice(0, k).map((hit) => projectNode(hit.node, properties, hit.score));
-}
-
-function searchable(node: InMemoryReadableNode, index: InMemoryTextIndex, tenantValue: string): boolean {
-  if (node.label !== index.label) {
-    return false;
-  }
-  const tenant = node.properties[index.tenantProperty];
-  if (tenant !== tenantValue) {
-    return false;
-  }
-  const text = node.properties[index.property];
-  return typeof text === "string";
 }
 
 function filterNodes(step: unknown, nodes: readonly InMemoryReadableNode[]): InMemoryReadableNode[] {
@@ -239,23 +150,14 @@ function matchPredicate(predicate: unknown, node: InMemoryReadableNode): boolean
   throw new HelixTextIndexError("text_index_error", "Unsupported in-memory predicate.");
 }
 
-function projectNode(
-  node: InMemoryReadableNode,
-  properties: readonly string[] | null,
-  score?: number
-): Record<string, unknown> {
+function projectNode(node: InMemoryReadableNode, properties: readonly string[] | null): Record<string, unknown> {
   const full: Record<string, unknown> = {
     $id: node.engineId ?? node.stableKey,
     $label: node.label,
     ...node.properties
   };
-  if (score !== undefined) {
-    full.$score = score;
-  }
   if (properties === null) {
-    const projected = { ...full };
-    delete projected.$score;
-    return projected;
+    return full;
   }
   const projected: Record<string, unknown> = {};
   for (const property of properties) {
@@ -292,17 +194,6 @@ function constantString(value: unknown): string | undefined {
     return constant.string;
   }
   return literalString(value);
-}
-
-function literalNumber(value: unknown): number | undefined {
-  if (typeof value === "number" && Number.isFinite(value)) {
-    return value;
-  }
-  const literal = asRecord(value).literal;
-  if (typeof literal === "number" && Number.isFinite(literal)) {
-    return literal;
-  }
-  return undefined;
 }
 
 function asRecord(value: unknown): Record<string, unknown> {

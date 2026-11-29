@@ -261,7 +261,8 @@ docker compose -f ops/helix/docker-compose.yml start helix
 
 Run `projection rebuild` for `--projection helix` (opens SQLite read-only,
 drops the workspace's logical database in Helix, replays ledger events +
-blobs/derivatives, creates the Passage BM25 text index again, and writes a fingerprint manifest under
+blobs/derivatives, waits until the Passage text index is already active or its
+build has succeeded, and writes a fingerprint manifest under
 `projections/helix/projection.json`):
 
 ```bash
@@ -308,9 +309,15 @@ terms (`Predicate.or` of `Predicate.contains`, case-sensitive). `--bm25 <query>`
 is a separate ranked search of the `Passage.text` index for that workspace
 (`_db`). It uses the same hit fields plus `score`. It does not replace
 `--contains`: punctuation such as `287(g)` stays on the exact substring path.
-If the text index is not active, `--bm25` exits with an error instead of an
-empty hit list. `projection rebuild` creates that index again after the drop.
-This command still sends no writes. It does not run a vector search. Document and
+If the text index is missing or still building, `--bm25` exits with an error
+instead of an empty hit list. `--allow-stale` does not change that. Rebuild
+drops nodes, not the text index. `createTextIndexNodes` is `if_not_exists`, so
+a later rebuild often receives `already_active` instead of building again. The
+watermark is recorded only after that receipt, or after the build status is
+`succeeded`. A blocked build fails the rebuild. This command still sends no
+writes. It does not run a vector search. `--agency` is applied after the
+server's 800-hit cap. When that cap is full, `summary.truncated` is true and
+`spansMinAgencies` is null. Document and
 Agency nodes are then read in that same database. Each hit's `agencyName` is
 `Agency.name`. The document ingest-time label snapshot is not used.
 `documentId` is the Document stable key (`doc:<evidenceId>`). `contentHash`
@@ -398,10 +405,51 @@ graph; this example is only the contract):
 }
 ```
 
+A `--bm25` report uses the same hit fields plus `score`, and names the mode:
+
+```json
+{
+  "ok": true,
+  "endpoint": "http://127.0.0.1:6969",
+  "database": "ws_i4_corridor",
+  "terms": ["task force"],
+  "retrieval": "bm25",
+  "agency": null,
+  "minAgencies": null,
+  "summary": {
+    "hitCount": 1,
+    "agencyCount": 1,
+    "spansMinAgencies": null,
+    "truncated": true,
+    "hitsByAgency": [
+      {
+        "agencyName": "Seminole County Sheriff",
+        "sourceCollectionId": "src_seminole_sheriff",
+        "hitCount": 1
+      }
+    ]
+  },
+  "hits": [
+    {
+      "passageId": "passage:ev_example:parse_1:0",
+      "locator": "{\"kind\":\"page\",\"page\":3}",
+      "snippet": "...task force...",
+      "documentId": "doc:ev_example",
+      "evidenceId": "ev_example",
+      "contentHash": "sha256:<64 hex chars>",
+      "sourceCollectionId": "src_seminole_sheriff",
+      "agencyName": "Seminole County Sheriff",
+      "score": 1.5
+    }
+  ]
+}
+```
+
 `summary.hitsByAgency` lists one row per agency (plus an unknown-agency row
 when a hit has no source collection). `summary.agencyCount` counts identified
 agencies only. When `--allow-stale` was required, the same object includes
-`"stale": true`.
+`"stale": true`. `summary.truncated` is present only when a BM25 result filled
+the requested cap.
 
 ---
 

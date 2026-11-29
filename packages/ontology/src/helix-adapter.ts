@@ -791,8 +791,8 @@ export async function syncLedgerToHelix(input: SyncHelixInput): Promise<HelixSyn
       if (res.inserted) edgesInserted += 1;
     }
   }
-  await writer.appendWatermark(plan.watermark);
   await writer.ensureTextIndexes();
+  await writer.appendWatermark(plan.watermark);
 
   return Object.freeze({
     databaseName: input.databaseName,

@@ -36,6 +36,7 @@ export interface HelixPassageQuerySummary {
   readonly agencyCount: number;
   readonly spansMinAgencies: boolean | null;
   readonly hitsByAgency: readonly HelixPassageAgencyCount[];
+  readonly truncated?: true;
 }
 
 export interface HelixPassageQueryResult {
@@ -175,7 +176,15 @@ export async function queryHelixPassagesByBm25(
       left.passageId.localeCompare(right.passageId) ||
       compareNullable(left.locator, right.locator)
   );
-  return freezePassageResult(input.databaseName, [input.query], input.agency, input.minAgencies, hits, "bm25");
+  return freezePassageResult(
+    input.databaseName,
+    [input.query],
+    input.agency,
+    input.minAgencies,
+    hits,
+    "bm25",
+    ranked.length >= k
+  );
 }
 
 export async function readHelixProjectionWatermark(
@@ -269,15 +278,17 @@ function freezePassageResult(
   agency: string | undefined,
   minAgenciesInput: number | undefined,
   hits: readonly HelixPassageHit[],
-  retrieval?: "bm25"
+  retrieval?: "bm25",
+  truncated = false
 ): HelixPassageQueryResult {
   const minAgencies = minAgenciesInput ?? null;
+  const summary = summarize(hits, truncated ? null : minAgencies);
   return Object.freeze({
     databaseName,
     terms: Object.freeze([...terms]),
     agency: agency ?? null,
     minAgencies,
-    summary: summarize(hits, minAgencies),
+    summary: truncated ? Object.freeze({ ...summary, spansMinAgencies: null, truncated: true as const }) : summary,
     hits: Object.freeze(hits.map((hit) => Object.freeze(hit))),
     ...(retrieval === undefined ? {} : { retrieval })
   });

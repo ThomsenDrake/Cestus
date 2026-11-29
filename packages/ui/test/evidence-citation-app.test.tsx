@@ -63,10 +63,9 @@ describe("App evidence citation routing", () => {
     setHash(citation); mount();
     await expectCitedRecord();
     await waitFor(() => {
-      expect(fetch).toHaveBeenCalledWith(
-        "/api/evidence/ev_ing_blocked/content?extractionId=extraction_saved",
-        expect.anything()
-      );
+      const urls = vi.mocked(fetch).mock.calls.map((call) => String(call[0]));
+      const content = urls.filter((url) => url.startsWith("/api/evidence/ev_ing_blocked/content"));
+      expect(content.at(-1)).toBe("/api/evidence/ev_ing_blocked/content?extractionId=extraction_saved");
     });
   });
 

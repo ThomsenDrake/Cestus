@@ -10,9 +10,12 @@ import {
   HelixTextIndexError,
   HttpHelixGraphTransport,
   InMemoryHelixGraphTransport,
+  WATERMARK_NODE_LABEL,
   buildCreateNodeTextIndexBatch,
   buildNodeTextSearchBatch,
+  createNodeTextIndex,
   helixTextQueryTokens,
+  helixTextTokens,
   readNodesContainingAny,
   searchNodeTextIndex,
   sha256ContentHash,
@@ -119,8 +122,82 @@ describe("helix text index batches", () => {
   });
 });
 
-describe("in-memory BM25 index lifecycle", () => {
-  it("keeps contains exact, fails before the index is active, and returns the same keys after rebuild", async () => {
+describe("text index readiness", () => {
+  it("parses an already_active receipt without polling", async () => {
+    let reads = 0;
+    const receipt = await createNodeTextIndex(scriptedIndexClient({
+      receipts: [alreadyActiveReceipt()],
+      onRead: () => {
+        reads += 1;
+      }
+    }), NOTE_INDEX);
+    expect(receipt.kind).toBe("already_active");
+    expect(reads).toBe(0);
+  });
+
+  it("does not report ready until a build receipt succeeds", async () => {
+    const statuses = ["running", "succeeded"] as const;
+    let polls = 0;
+    const receipt = await createNodeTextIndex(
+      scriptedIndexClient({
+        receipts: [acceptedReceipt()],
+        statuses,
+        onRead: () => {
+          polls += 1;
+        }
+      }),
+      NOTE_INDEX,
+      { sleep: async () => undefined, pollIntervalMs: 0, maxPolls: 5 }
+    );
+    expect(receipt.kind).toBe("accepted");
+    expect(polls).toBe(2);
+  });
+
+  it("fails a blocked build instead of treating the index as ready", async () => {
+    await expect(
+      createNodeTextIndex(
+        scriptedIndexClient({
+          receipts: [acceptedReceipt()],
+          statuses: ["blocked"]
+        }),
+        NOTE_INDEX,
+        { sleep: async () => undefined, pollIntervalMs: 0, maxPolls: 3 }
+      )
+    ).rejects.toMatchObject({ code: "index_operation_blocked" });
+  });
+
+  it("records the watermark only after the text index is ready", async () => {
+    const transport = new OrderTransport();
+    const writer = new AppendOnlyHelixWriter({
+      transport,
+      databaseName: "db_bm25",
+      allowlist: ALLOWLIST,
+      textIndexes: [NOTE_INDEX]
+    });
+    await writer.rebuild("db_bm25", noteLog(), {
+      revision: 1,
+      lastAuthorityId: PROVENANCE.authorityId,
+      logDigest: PROVENANCE.contentHash,
+      provenance: PROVENANCE
+    });
+    expect(transport.events).toEqual(["index", "watermark"]);
+
+    const blocked = new BlockedIndexTransport();
+    const blockedWriter = new AppendOnlyHelixWriter({
+      transport: blocked,
+      databaseName: "db_bm25",
+      allowlist: ALLOWLIST,
+      textIndexes: [NOTE_INDEX]
+    });
+    await expect(blockedWriter.rebuild("db_bm25", noteLog())).rejects.toMatchObject({
+      code: "index_operation_blocked"
+    });
+    expect(await blocked.findNodesByLabel("db_bm25", WATERMARK_NODE_LABEL)).toEqual([]);
+  });
+});
+
+describe("in-memory text index lifecycle", () => {
+  it("keeps contains exact, fails before the index is active, and keeps the index across a node drop", async () => {
     const transport = new InMemoryHelixGraphTransport();
     const writer = new AppendOnlyHelixWriter({
       transport,
@@ -134,7 +211,7 @@ describe("in-memory BM25 index lifecycle", () => {
 
     const first = await writer.rebuild("db_bm25", log);
     const containsBefore = await containsKeys(transport);
-    const bm25Before = await searchNotes(transport, "task force");
+    const tokenBefore = await searchNotes(transport, "task force");
     expect(containsBefore).toEqual(["note:statute"]);
     const either = await readNodesContainingAny(transport, {
       label: "Note",
@@ -146,11 +223,7 @@ describe("in-memory BM25 index lifecycle", () => {
       "note:split",
       "note:statute"
     ]);
-    expect(bm25Before.map((hit) => hit.node.stableKey).sort((left, right) => left.localeCompare(right))).toEqual([
-      "note:apart",
-      "note:statute"
-    ]);
-    expect(bm25Before.every((hit) => typeof hit.score === "number" && hit.score > 0)).toBe(true);
+    expect(tokenBefore.map((hit) => hit.node.stableKey)).toEqual(["note:apart", "note:statute"]);
 
     const other = await transport.insertNode("db_other", "Note", "note:other", {
       ...PROVENANCE,
@@ -160,14 +233,11 @@ describe("in-memory BM25 index lifecycle", () => {
     expect((await searchNotes(transport, "task force")).map((hit) => hit.node.stableKey)).not.toContain("note:other");
 
     const second = await writer.rebuild("db_bm25", log);
-    const containsAfter = await containsKeys(transport);
-    const bm25After = await searchNotes(transport, "task force");
     expect(second).toEqual(first);
     expect(JSON.stringify(second)).not.toContain("score");
-    expect(containsAfter).toEqual(containsBefore);
-    expect(bm25After.map((hit) => hit.node.stableKey)).toEqual(bm25Before.map((hit) => hit.node.stableKey));
-    expect(Object.fromEntries(bm25After.map((hit) => [hit.node.stableKey, hit.score]))).toEqual(
-      Object.fromEntries(bm25Before.map((hit) => [hit.node.stableKey, hit.score]))
+    expect(await containsKeys(transport)).toEqual(containsBefore);
+    expect((await searchNotes(transport, "task force")).map((hit) => hit.node.stableKey)).toEqual(
+      tokenBefore.map((hit) => hit.node.stableKey)
     );
 
     await transport.dropDatabase("db_bm25");
@@ -175,10 +245,8 @@ describe("in-memory BM25 index lifecycle", () => {
       body: "Still contains 287(g) after the drop",
       ...PROVENANCE
     });
+    expect(transport.hasActiveNodeTextIndex("Note", "body")).toBe(true);
     expect(await containsKeys(transport)).toEqual(["note:statute"]);
-    await expect(searchNotes(transport, "287(g)")).rejects.toMatchObject({ code: "index_not_found" });
-    await transport.ensureNodeTextIndex(NOTE_INDEX);
-    await transport.ensureNodeTextIndex(NOTE_INDEX);
     expect((await searchNotes(transport, "287(g)")).map((hit) => hit.node.stableKey)).toEqual(["note:statute"]);
     expect(await searchNotes(transport, "---")).toEqual([]);
   });
@@ -196,7 +264,10 @@ describe("in-memory BM25 index lifecycle", () => {
     const original = globalThis.fetch;
     globalThis.fetch = async (_url, init) => {
       bodies.push(String(init?.body ?? ""));
-      return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
+      return new Response(JSON.stringify({ index: [alreadyActiveReceipt()] }), {
+        status: 200,
+        headers: { "content-type": "application/json" }
+      });
     };
     const transport = new HttpHelixGraphTransport({
       url: "http://127.0.0.1:6969",
@@ -253,12 +324,90 @@ async function containsKeys(transport: InMemoryHelixGraphTransport): Promise<str
   return nodes.map((node) => node.stableKey).sort((left, right) => left.localeCompare(right));
 }
 
-function searchNotes(transport: InMemoryHelixGraphTransport, queryText: string) {
-  return searchNodeTextIndex(transport, {
-    label: "Note",
-    property: "body",
-    tenantValue: "db_bm25",
-    queryText,
-    k: 10
-  });
+const OPERATION_ID = "11111111-1111-4111-8111-111111111111";
+
+function alreadyActiveReceipt() {
+  return { kind: "already_active", index_id: "3", generation: "1" };
+}
+
+function acceptedReceipt() {
+  return { kind: "accepted", operation_id: OPERATION_ID, index_id: "7", generation: "1" };
+}
+
+function operationStatus(status: "running" | "succeeded" | "blocked") {
+  return {
+    status,
+    operation_id: OPERATION_ID,
+    index_id: "7",
+    generation: "1",
+    operation_kind: "build",
+    family: "text",
+    stage: status === "blocked" ? "scan" : "activate",
+    attempt: 1,
+    progress: { entities: "0", input_bytes: "0", output_operations: "0", output_bytes: "0" },
+    ...(status === "blocked" ? { blocker_code: "oversized_entity" } : {})
+  };
+}
+
+function scriptedIndexClient(input: {
+  readonly receipts: readonly Record<string, unknown>[];
+  readonly statuses?: readonly ("running" | "succeeded" | "blocked")[];
+  readonly onRead?: () => void;
+}) {
+  let writes = 0;
+  let reads = 0;
+  return {
+    async executeWrite<R>(): Promise<R> {
+      const receipt = input.receipts[Math.min(writes, input.receipts.length - 1)];
+      writes += 1;
+      return { index: [receipt] } as R;
+    },
+    async executeRead<R>(): Promise<R> {
+      input.onRead?.();
+      const statuses = input.statuses ?? [];
+      const status = statuses[Math.min(reads, Math.max(statuses.length - 1, 0))] ?? "succeeded";
+      reads += 1;
+      return { operation: [operationStatus(status)] } as R;
+    }
+  };
+}
+
+class OrderTransport extends InMemoryHelixGraphTransport {
+  readonly events: string[] = [];
+
+  override async ensureNodeTextIndex(spec: NodeTextIndexSpec): Promise<void> {
+    this.events.push("index");
+    await super.ensureNodeTextIndex(spec);
+  }
+
+  override async insertNode(
+    databaseName: string,
+    label: string,
+    stableKey: string,
+    properties: Readonly<Record<string, string | number | boolean>>
+  ) {
+    if (label === WATERMARK_NODE_LABEL) {
+      this.events.push("watermark");
+    }
+    return super.insertNode(databaseName, label, stableKey, properties);
+  }
+}
+
+class BlockedIndexTransport extends InMemoryHelixGraphTransport {
+  override async ensureNodeTextIndex(): Promise<void> {
+    throw new HelixTextIndexError("index_operation_blocked", "Helix text index build is blocked (oversized_entity).");
+  }
+}
+
+async function searchNotes(transport: InMemoryHelixGraphTransport, queryText: string) {
+  if (!transport.hasActiveNodeTextIndex("Note", "body")) {
+    throw new HelixTextIndexError("index_not_found", "Helix text index Note.body is not active (index_not_found).");
+  }
+  const tokens = new Set(helixTextQueryTokens(queryText));
+  const nodes = await transport.findNodesByLabel("db_bm25", "Note");
+  return nodes
+    .filter((node) => node.databaseName === "db_bm25")
+    .filter((node) => helixTextTokens(String(node.properties.body ?? "")).some((token) => tokens.has(token)))
+    .sort((left, right) => left.stableKey.localeCompare(right.stableKey))
+    .map((node) => ({ node, score: 1 }));
 }

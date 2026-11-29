@@ -1,8 +1,15 @@
+import type { ReadBatch } from "@helix-db/helix-db";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { InMemoryHelixGraphTransport } from "../../helix-contrib/src/index.js";
+import {
+  HelixTextIndexError,
+  InMemoryHelixGraphTransport,
+  helixTextQueryTokens,
+  helixTextTokens,
+  type HelixReadClient
+} from "../../helix-contrib/src/index.js";
 import { FileBlobStore } from "../src/blob-store.js";
 import type { AppendableKnowledgeEvent } from "../src/contracts.js";
 import { InMemoryEventLedger } from "../src/event-ledger.js";
@@ -57,19 +64,20 @@ describe("passage retrieval across projection rebuild", () => {
 
     const events = await ledger.readAll();
     const input = { transport, databaseName, events, blobStore, derivativeStore };
+    const client = stubbedBm25Client(transport);
 
-    const containsBeforeIndex = await queryHelixPassages(transport, {
+    const containsBeforeIndex = await queryHelixPassages(client, {
       databaseName,
       terms: ["287(g)"]
     });
     expect(containsBeforeIndex.hits).toEqual([]);
     await expect(
-      queryHelixPassagesByBm25(transport, { databaseName, query: "task force" })
+      queryHelixPassagesByBm25(client, { databaseName, query: "task force" })
     ).rejects.toMatchObject({ name: "HelixTextIndexError", code: "index_not_found" });
 
     const rebuild1 = await rebuildHelixFromLedger(input);
-    const contains1 = await queryHelixPassages(transport, { databaseName, terms: ["287(g)"] });
-    const bm251 = await queryHelixPassagesByBm25(transport, { databaseName, query: "task force" });
+    const contains1 = await queryHelixPassages(client, { databaseName, terms: ["287(g)"] });
+    const bm251 = await queryHelixPassagesByBm25(client, { databaseName, query: "task force" });
     expect(contains1.hits.map((hit) => hit.passageId)).toEqual(["passage:ev_statute:parse_ev_statute:0"]);
     expect(contains1.retrieval).toBeUndefined();
     expect(contains1.hits[0]?.score).toBeUndefined();
@@ -101,15 +109,12 @@ describe("passage retrieval across projection rebuild", () => {
     expect(statute?.snippet).toContain("287(g)");
 
     const rebuild2 = await rebuildHelixFromLedger(input);
-    const contains2 = await queryHelixPassages(transport, { databaseName, terms: ["287(g)"] });
-    const bm252 = await queryHelixPassagesByBm25(transport, { databaseName, query: "task force" });
+    const contains2 = await queryHelixPassages(client, { databaseName, terms: ["287(g)"] });
+    const bm252 = await queryHelixPassagesByBm25(client, { databaseName, query: "task force" });
     expect(rebuild2.fingerprint).toEqual(rebuild1.fingerprint);
     expect(JSON.stringify(rebuild2.fingerprint)).not.toContain("score");
     expect(contains2.hits.map((hit) => hit.passageId)).toEqual(contains1.hits.map((hit) => hit.passageId));
     expect(bm252.hits.map((hit) => hit.passageId)).toEqual(bm251.hits.map((hit) => hit.passageId));
-    expect(Object.fromEntries(bm252.hits.map((hit) => [hit.passageId, hit.score]))).toEqual(
-      Object.fromEntries(bm251.hits.map((hit) => [hit.passageId, hit.score]))
-    );
     expect((await ledger.readAll()).length).toBe(events.length);
     expect(rebuild2.ledgerEventCount).toBe(events.length);
   });
@@ -179,6 +184,37 @@ async function ingestPassage(
     }
   } as AppendableKnowledgeEvent<"ingestion.parse.completed">);
   return storedBlob.contentHash;
+}
+
+function stubbedBm25Client(transport: InMemoryHelixGraphTransport): HelixReadClient {
+  return {
+    async executeRead<R>(batch: ReadBatch): Promise<R> {
+      const json = batch.toQueryJson();
+      if (json.includes("text_search_nodes")) {
+        if (!transport.hasActiveNodeTextIndex("Passage", "text")) {
+          throw new HelixTextIndexError(
+            "index_not_found",
+            "Helix text index Passage.text is not active (index_not_found)."
+          );
+        }
+        const queryText = /"query_text":\{"value":\{"string":"((?:\\.|[^"\\])*)"\}/.exec(json)?.[1] ?? "";
+        const tokens = new Set(helixTextQueryTokens(queryText));
+        const nodes = await transport.findNodesByLabel(databaseName, "Passage");
+        const passages = nodes
+          .filter((node) => node.databaseName === databaseName)
+          .filter((node) => helixTextTokens(String(node.properties.text ?? "")).some((token) => tokens.has(token)))
+          .sort((left, right) => left.stableKey.localeCompare(right.stableKey))
+          .map((node) => ({
+            $id: node.engineId,
+            $label: node.label,
+            $score: 1,
+            ...node.properties
+          }));
+        return { passages } as R;
+      }
+      return transport.executeRead(batch);
+    }
+  };
 }
 
 function ctx(correlationId: string) {
