@@ -16,6 +16,7 @@ import {
   MistralOcrResponseError,
   pagesInWindow,
   validateMistralOcrResponse,
+  valueContainsSecret,
   windowIdFor,
   type MistralOcrTransport,
   type OcrWindowPlan,
@@ -225,6 +226,11 @@ export async function runApprovedMistralOcr(dependencies: MistralOcrJobDependenc
       return { ok: false, error: "invalid" };
     }
     const storedBytes = Buffer.from(JSON.stringify(raw), "utf8");
+    const apiKey = process.env.MISTRAL_API_KEY;
+    if (typeof apiKey === "string" && apiKey.length > 0 && (valueContainsSecret(raw, apiKey) || storedBytes.includes(apiKey))) {
+      await failJob(dependencies, parser, parserInput, extractionFailureMessages.ocrInvalid);
+      return { ok: false, error: "invalid" };
+    }
     const stored = await dependencies.derivativeStore.put(storedBytes);
     const recorded = await dependencies.ledger.append({
       type: "ingestion.ocr.window.stored",

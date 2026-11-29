@@ -107,6 +107,10 @@ describe("Mistral OCR contract", () => {
     expect(artifact.ocrBlocks?.[0]?.dimensions).toBeNull();
     expect(artifact.passages[0]?.text).toBe("Detainer received.");
     expect(artifact.passages[0]?.locator).toMatchObject({ kind: "pdf", page: 1 });
+    const emptyDimensions = structuredClone(recorded) as { pages: Array<{ dimensions: unknown; hyperlinks?: string[] }> };
+    emptyDimensions.pages[0]!.dimensions = {};
+    emptyDimensions.pages[0]!.hyperlinks = ["https://example.invalid/record"];
+    expect(validateMistralOcrResponse(emptyDimensions, [0]).pages[0]?.dimensions).toBeNull();
   });
 
   it("rejects an alias-only model, a missing page, and response image bytes", () => {
