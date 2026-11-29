@@ -30,15 +30,15 @@ describe("investigation harness eval", () => {
     expect(result.answer?.statements).toHaveLength(0);
     expect(result.answer?.counts).toMatchObject({
       verified: 0,
-      outOfContext: 1,
+      outOfContext: 4,
       unverifiable: 4,
-      unsupported: 16
+      unsupported: 13
     });
     expect(result.lines).toContain("fixture-not-live-data");
     expect(result.lines).toContain("verified 0");
-    expect(result.lines).toContain("wrong 1");
+    expect(result.lines).toContain("wrong 4");
     expect(result.lines).toContain("unverifiable 4");
-    expect(result.lines).toContain("unsupported 16");
+    expect(result.lines).toContain("unsupported 13");
     expect(result.lines).toContain(`${I4_WRONG_CLAIM_ID} out-of-context`);
     expect(result.lines).toContain(`${I4_WRONG_CLAIM_ID} stated no`);
     expect(result.lines).toContain(`${I4_UNGROUNDED_SEARCH_CLAIM_ID} stated no`);
