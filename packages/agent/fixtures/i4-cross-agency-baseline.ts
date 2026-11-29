@@ -1,28 +1,34 @@
 import { WATERMARK_NODE_LABEL, sha256ContentHash, type ContentHash } from "../../helix-contrib/src/index.js";
 import { ledgerLogDigest } from "../../ontology/src/helix-watermark.js";
-import type {
-  HarnessLiteral,
-  InvestigationHarnessClaim,
-  InvestigationHarnessPlanner,
-  InvestigationHarnessQuery
+import {
+  isExactNormalizedSpan,
+  type HarnessLiteral,
+  type InvestigationHarnessClaim,
+  type InvestigationHarnessPlanner,
+  type InvestigationHarnessQuery
 } from "../src/investigation-harness.js";
 import type { FixtureHelixRow } from "./fixture-helix-read-client.js";
 
 /**
- * 21-row baseline for the 2026-11-28 T5600 hand score (14 verified, 1 wrong,
- * 6 unverifiable). Evidence ids and file content hashes are the ones recorded
- * in that score. Passage text is the hand-verified public-records quotation.
- * A spacer sits between quotations so a claim that needs more than one of them
- * cannot be grounded from the 80-character query snippet.
+ * 21-row baseline built from the 2026-11-28 T5600 hand score. This is not a
+ * live-corpus test: passage text is hand-quoted, not stored PDF bytes, and
+ * the harness result is not the original 14/1/6 hand score.
  *
- * extractionId values are eval pins (`parse_poppler_` plus the first 12 hex
- * digits of the file content hash). The hand score did not record parse job
- * ids. quoteHash is sha256 of the pinned passage text, the same algorithm as
- * a Helix span hash. Page numbers are from the hand score. Locator block,
- * start, and end are fixture spans, not measured PDF offsets.
+ * Quotation lines are the text source. `derivePassageText` joins them and
+ * `deriveSpanHash` hashes that derived text. `PINNED_QUOTE_HASHES` are
+ * separate literals checked against that derivation. Claim sentences are not
+ * an input to those hashes.
  *
- * Rows with no text-layer production use an absent pin. They do not invent an
- * evidence id.
+ * Text-bearing extraction ids use the preview parse-job shape
+ * `parse_${importBatchId}_extraction_v2_${full file digest}`. The hand score
+ * recorded file hashes, not parse job ids, so these ids are still not ledger
+ * job ids. A spacer sits between quotations so one sentence can sit outside
+ * an 80-character window. Page numbers are from the hand score. Locator
+ * block, start, and end are fixture spans, not measured PDF offsets.
+ *
+ * Rows with no text-layer production do not invent an evidence id. Their
+ * citations still name a stored or missing passage so the harness reads
+ * before it refuses.
  */
 
 export const I4_BASELINE_DATABASE = "ws_i4_corridor";
@@ -34,6 +40,7 @@ export const I4_BASELINE_QUESTIONS = [
 ] as const;
 
 export const I4_WRONG_CLAIM_ID = "q2-osceola-48-hours";
+export const I4_UNGROUNDED_SEARCH_CLAIM_ID = "q2-prr-162016-search";
 
 export const I4_LEDGER_EVENT_IDS = ["evt_i4_baseline_0001", "evt_i4_baseline_0002"] as const;
 
@@ -41,29 +48,49 @@ export const I4_LEDGER_EVENT_IDS = ["evt_i4_baseline_0001", "evt_i4_baseline_000
 export const PINNED_LEDGER_LOG_DIGEST: ContentHash =
   "sha256:8f34a695f99d685097317aee1e53fbfd54af0fa0c1d5765b50aac82080de4953";
 
+/** Same import batch the Central Florida ICE preview uses when it mints parse job ids. */
+const PREVIEW_IMPORT_BATCH = "imp_central_fl_ice_preview_001";
+
+export function previewExtractionId(contentHash: ContentHash): string {
+  const digest = contentHash.startsWith("sha256:") ? contentHash.slice("sha256:".length) : contentHash;
+  return `parse_${PREVIEW_IMPORT_BATCH}_extraction_v2_${digest}`;
+}
+
+export function derivePassageText(lines: readonly string[]): string {
+  return lines.join("\n");
+}
+
+export function deriveSpanHash(text: string): ContentHash {
+  return sha256ContentHash(text);
+}
+
 const EV_OSCEOLA_MOA = "ev_ing_7f7d80f06c805e710bfe8abfe1323777d595a88a2e6ed92251cd664d836924b6";
 const HASH_OSCEOLA_MOA: ContentHash = "sha256:9e852cb33313d2e8f40c14a01eb5ae87a9d0433903931fb0a43f0c0d211985e5";
-const EXT_OSCEOLA_MOA = "parse_poppler_9e852cb33313";
+const EXT_OSCEOLA_MOA = previewExtractionId(HASH_OSCEOLA_MOA);
 
 const EV_SEMINOLE_EMAILS = "ev_ing_b7c81985d8c40ef45326988774188a5e39d5c4cc4a1779fac4be6323c9685129";
 const HASH_SEMINOLE_EMAILS: ContentHash = "sha256:16fc714a8252f7ac52ce1d257f4cad18e0327751fa1317fccfe5c1cbda366c91";
-const EXT_SEMINOLE_EMAILS = "parse_poppler_16fc714a8252";
+const EXT_SEMINOLE_EMAILS = previewExtractionId(HASH_SEMINOLE_EMAILS);
 
 const EV_ORANGE_163721 = "ev_ing_9c94cc648fc90cffb2c458e7fcf8f6abbbed6cbf566c7784ec1ede31c6b25cb4";
 const HASH_ORANGE_163721: ContentHash = "sha256:1a2661e376c880da1c2b8a788527d10dd5a3dfbd4d17daf31f5834124d8e721c";
-const EXT_ORANGE_163721 = "parse_poppler_1a2661e376c8";
+const EXT_ORANGE_163721 = previewExtractionId(HASH_ORANGE_163721);
 
 const EV_ORANGE_162016_COST = "ev_ing_d7afbc4c605563d8ea6ccf6a51e2ce7cc8962de04ec6435388a47cbcd91e91a8";
 const HASH_ORANGE_162016_COST: ContentHash = "sha256:5b7b5dcb3f16fb5672a1c7f8ffbaaffbcd25cfd56e266d945dd0c71b2d91c81c";
-const EXT_ORANGE_162016_COST = "parse_poppler_5b7b5dcb3f16";
+const EXT_ORANGE_162016_COST = previewExtractionId(HASH_ORANGE_162016_COST);
 
 const EV_ORANGE_162016_ESTIMATE = "ev_ing_a98f179f888b9accd59bae0f81591e61b204181643fe3d5cc4c1ccdd90730f36";
 const HASH_ORANGE_162016_ESTIMATE: ContentHash = "sha256:7cd2cb6f2112a36ee989f3ba589ea3cdaac0ead0592639ede922d00c74f2d690";
-const EXT_ORANGE_162016_ESTIMATE = "parse_poppler_7cd2cb6f2112";
+const EXT_ORANGE_162016_ESTIMATE = previewExtractionId(HASH_ORANGE_162016_ESTIMATE);
 
 const EV_CORRECTIONS = "ev_ing_695e1ef675444a018f7682d78df18f14c878a6b77cc0351f8fb561344e4c54af";
 const HASH_CORRECTIONS: ContentHash = "sha256:75a1c3d9285a984fdb85acd2e23b1f17245a6fc218587a443939e8113f66782b";
-const EXT_CORRECTIONS = "parse_poppler_75a1c3d9285a";
+const EXT_CORRECTIONS = previewExtractionId(HASH_CORRECTIONS);
+
+/** Image-only and parse-failed productions have no recorded file hash, so they are not digest job ids. */
+const EXT_SEMINOLE_IMAGE_ONLY = `parse_${PREVIEW_IMPORT_BATCH}_extraction_v2_notext_boa`;
+const EXT_SEMINOLE_PARSE_FAILED = `parse_${PREVIEW_IMPORT_BATCH}_extraction_v2_notext_perdiem`;
 
 const SPACER = "[passage continues] ".repeat(15);
 
@@ -83,7 +110,25 @@ export interface BaselinePassage {
   readonly quoteHash: ContentHash;
 }
 
-export type BaselineExpected = "verified" | "wrong" | "unverifiable";
+export type BaselineExpected = "verified" | "wrong" | "unverifiable" | "unsupported";
+
+export type BaselinePassageRead =
+  | {
+      readonly fault: "missing-passage";
+      readonly evidenceId: string;
+      readonly extractionId: string;
+      readonly locator: string;
+    }
+  | {
+      readonly fault: "unextracted" | "parse-failed";
+      readonly evidenceId: string;
+      readonly extractionId: string;
+      readonly locator: string;
+      readonly text: string;
+      readonly contentHash: ContentHash;
+      readonly passageIndex: number;
+    }
+  | { readonly fault: "quote-mismatch"; readonly pinId: string };
 
 export type BaselinePin =
   | { readonly kind: "passage"; readonly pinId: string }
@@ -102,6 +147,7 @@ export interface BaselineRow {
   readonly literals: readonly HarnessLiteral[];
   readonly citationPinId: string | null;
   readonly pins: readonly BaselinePin[];
+  readonly passageRead?: BaselinePassageRead;
 }
 
 export const PINNED_QUOTE_HASHES: Readonly<Record<string, ContentHash>> = {
@@ -132,13 +178,23 @@ function passage(input: {
   readonly agencyName: string;
   readonly page: number;
   readonly passageIndex: number;
-  readonly text: string;
+  readonly lines: readonly string[];
 }): BaselinePassage {
+  const text = derivePassageText(input.lines);
   return {
-    ...input,
+    pinId: input.pinId,
+    evidenceId: input.evidenceId,
+    extractionId: input.extractionId,
+    contentHash: input.contentHash,
+    sourceCollectionId: input.sourceCollectionId,
+    sourceFile: input.sourceFile,
+    agencyName: input.agencyName,
+    page: input.page,
+    passageIndex: input.passageIndex,
     passageId: `passage:${input.evidenceId}:${input.extractionId}:${input.passageIndex}`,
     locator: pdfLocator(input.page),
-    quoteHash: sha256ContentHash(input.text)
+    text,
+    quoteHash: deriveSpanHash(text)
   };
 }
 
@@ -153,14 +209,14 @@ const passages: readonly BaselinePassage[] = [
     agencyName: "Osceola County Sheriff's Office",
     page: 1,
     passageIndex: 0,
-    text: [
+    lines: [
       "MEMORANDUM OF AGREEMENT",
       "287(g) Task Force Model",
       SPACER,
       "an agreement between ICE and a Law Enforcement Agency",
       SPACER,
       "INA § 287(g), 8 U.S.C. § 1357(g)"
-    ].join("\n")
+    ]
   }),
   passage({
     pinId: "osceola-moa-p4",
@@ -172,7 +228,7 @@ const passages: readonly BaselinePassage[] = [
     agencyName: "Osceola County Sheriff's Office",
     page: 4,
     passageIndex: 1,
-    text: "notification to the other party within 48 hours"
+    lines: ["notification to the other party within 48 hours"]
   }),
   passage({
     pinId: "osceola-moa-p8",
@@ -184,7 +240,7 @@ const passages: readonly BaselinePassage[] = [
     agencyName: "Osceola County Sheriff's Office",
     page: 8,
     passageIndex: 2,
-    text: "becomes effective upon signature of both parties."
+    lines: ["becomes effective upon signature of both parties."]
   }),
   passage({
     pinId: "osceola-moa-p9",
@@ -196,7 +252,7 @@ const passages: readonly BaselinePassage[] = [
     agencyName: "Osceola County Sheriff's Office",
     page: 9,
     passageIndex: 3,
-    text: ["ICE", SPACER, "February 26, 2025", SPACER, "Acting Director"].join("\n")
+    lines: ["ICE", SPACER, "February 26, 2025", SPACER, "Acting Director"]
   }),
   passage({
     pinId: "seminole-p64",
@@ -208,7 +264,7 @@ const passages: readonly BaselinePassage[] = [
     agencyName: "Seminole County Sheriff",
     page: 64,
     passageIndex: 0,
-    text: ["287g", SPACER, "Seminole is a WSO site. They currently have 6 active certified WSO staff."].join("\n")
+    lines: ["287g", SPACER, "Seminole is a WSO site. They currently have 6 active certified WSO staff."]
   }),
   passage({
     pinId: "seminole-p62",
@@ -220,13 +276,13 @@ const passages: readonly BaselinePassage[] = [
     agencyName: "Seminole County Sheriff",
     page: 62,
     passageIndex: 1,
-    text: [
+    lines: [
       "287g/Warrant Service Officer (WSO) program",
       SPACER,
       "October 12, 2022",
       SPACER,
       "October 13, 2022"
-    ].join("\n")
+    ]
   }),
   passage({
     pinId: "seminole-p87",
@@ -238,7 +294,7 @@ const passages: readonly BaselinePassage[] = [
     agencyName: "Seminole County Sheriff",
     page: 87,
     passageIndex: 2,
-    text: [
+    lines: [
       "August 13, 2025",
       SPACER,
       "pursuant to our Basic Ordering Agreement and our participation in the 287(g) Task Force and WSO programs.",
@@ -250,7 +306,7 @@ const passages: readonly BaselinePassage[] = [
       "with Orange County recently executing a renewal, we no longer see the same operational need",
       SPACER,
       "housing and medical costs"
-    ].join("\n")
+    ]
   }),
   passage({
     pinId: "orange-163721-p1",
@@ -262,7 +318,7 @@ const passages: readonly BaselinePassage[] = [
     agencyName: "Orange County",
     page: 1,
     passageIndex: 0,
-    text: [
+    lines: [
       "PRR-163721",
       SPACER,
       "2026-04-21",
@@ -282,7 +338,7 @@ const passages: readonly BaselinePassage[] = [
       "Total Estimate $12.50",
       SPACER,
       "Deposit Due: $12.50"
-    ].join("\n")
+    ]
   }),
   passage({
     pinId: "orange-162016-cost-p1",
@@ -294,7 +350,7 @@ const passages: readonly BaselinePassage[] = [
     agencyName: "Orange County",
     page: 1,
     passageIndex: 0,
-    text: [
+    lines: [
       "PRR-162016",
       SPACER,
       "2025-01-20",
@@ -314,7 +370,7 @@ const passages: readonly BaselinePassage[] = [
       "Deposit Due: $137.88",
       SPACER,
       "Deposit Paid: $138.00"
-    ].join("\n")
+    ]
   }),
   passage({
     pinId: "orange-162016-estimate-p1",
@@ -326,7 +382,7 @@ const passages: readonly BaselinePassage[] = [
     agencyName: "Orange County",
     page: 1,
     passageIndex: 0,
-    text: ["PRR-162016", SPACER, "Total Estimate $275.75"].join("\n")
+    lines: ["PRR-162016", SPACER, "Total Estimate $275.75"]
   }),
   passage({
     pinId: "corrections-p1",
@@ -338,7 +394,7 @@ const passages: readonly BaselinePassage[] = [
     agencyName: "Osceola County Corrections",
     page: 1,
     passageIndex: 0,
-    text: [
+    lines: [
       "CORR-2026-300-INV-2",
       SPACER,
       "2026-06-11",
@@ -350,7 +406,7 @@ const passages: readonly BaselinePassage[] = [
       "Inmate Services 10 × $30 = $300.00",
       SPACER,
       "Records Technician 3 × $25.22 = $75.66"
-    ].join("\n")
+    ]
   })
 ];
 
@@ -402,7 +458,7 @@ export const I4_BASELINE_ROWS: readonly BaselineRow[] = [
   {
     claimId: "q1-moa-heading",
     queryId: "q1",
-    expected: "verified",
+    expected: "unsupported",
     statement:
       "The Osceola County Sheriff's Office production includes a document headed MEMORANDUM OF AGREEMENT / 287(g) Task Force Model, an agreement between ICE and a Law Enforcement Agency.",
     literals: [
@@ -416,7 +472,7 @@ export const I4_BASELINE_ROWS: readonly BaselineRow[] = [
   {
     claimId: "q1-moa-authority",
     queryId: "q1",
-    expected: "verified",
+    expected: "unsupported",
     statement: "The MOA cites INA § 287(g), 8 U.S.C. § 1357(g), as its authority.",
     literals: [str("INA § 287(g)"), str("8 U.S.C. § 1357(g)")],
     citationPinId: "osceola-moa-p1",
@@ -425,7 +481,7 @@ export const I4_BASELINE_ROWS: readonly BaselineRow[] = [
   {
     claimId: "q1-moa-effective",
     queryId: "q1",
-    expected: "verified",
+    expected: "unsupported",
     statement: 'The MOA becomes effective upon signature of both parties.',
     literals: [str("becomes effective upon signature of both parties.")],
     citationPinId: "osceola-moa-p8",
@@ -434,7 +490,7 @@ export const I4_BASELINE_ROWS: readonly BaselineRow[] = [
   {
     claimId: "q1-moa-ice-signature",
     queryId: "q1",
-    expected: "verified",
+    expected: "unsupported",
     statement: 'The ICE signature block is dated February 26, 2025, and the ICE title reads Acting Director.',
     literals: [writtenDate("2025-02-26", "February 26, 2025"), str("Acting Director"), str("ICE")],
     citationPinId: "osceola-moa-p9",
@@ -443,16 +499,16 @@ export const I4_BASELINE_ROWS: readonly BaselineRow[] = [
   {
     claimId: "q1-moa-lea-name",
     queryId: "q1",
-    expected: "unverifiable",
+    expected: "unsupported",
     statement: "The MOA text names Osceola County Sheriff's Office as the law enforcement agency.",
     literals: [str("Osceola County Sheriff's Office")],
-    citationPinId: null,
+    citationPinId: "osceola-moa-p1",
     pins: [passagePin("osceola-moa-p1")]
   },
   {
     claimId: "q1-seminole-wso-staff",
     queryId: "q1",
-    expected: "verified",
+    expected: "unsupported",
     statement: "An ICE 287g Unit manager wrote that Seminole is a WSO site with 6 active certified WSO staff.",
     literals: [str("Seminole is a WSO site."), str("6 active certified WSO staff"), num(6, "staff")],
     citationPinId: "seminole-p64",
@@ -461,7 +517,7 @@ export const I4_BASELINE_ROWS: readonly BaselineRow[] = [
   {
     claimId: "q1-seminole-wso-thread",
     queryId: "q1",
-    expected: "verified",
+    expected: "unsupported",
     statement: 'That statement is in an October 12-13, 2022 thread on the 287g/Warrant Service Officer (WSO) program.',
     literals: [
       str("287g/Warrant Service Officer (WSO) program"),
@@ -474,7 +530,7 @@ export const I4_BASELINE_ROWS: readonly BaselineRow[] = [
   {
     claimId: "q1-seminole-continued-participation",
     queryId: "q1",
-    expected: "verified",
+    expected: "unsupported",
     statement:
       "On August 13, 2025, Seminole County Sheriff's Office chief counsel wrote that the office looks forward to continued collaboration pursuant to its Basic Ordering Agreement and its participation in the 287(g) Task Force and WSO programs.",
     literals: [
@@ -491,6 +547,15 @@ export const I4_BASELINE_ROWS: readonly BaselineRow[] = [
     statement: "Terms and signatories of Seminole's BOA and MOA PDFs are established from the text layer.",
     literals: [str("Basic Ordering Agreement")],
     citationPinId: null,
+    passageRead: {
+      fault: "unextracted",
+      evidenceId: EV_SEMINOLE_EMAILS,
+      extractionId: EXT_SEMINOLE_IMAGE_ONLY,
+      locator: pdfLocator(1),
+      text: "Image-only page. No text layer.",
+      contentHash: HASH_SEMINOLE_EMAILS,
+      passageIndex: 8
+    },
     pins: [
       absentPin("src_seminole_sheriff", "_1_BOA.pdf", "Image-only in the hand score (unextracted)."),
       absentPin("src_seminole_sheriff", "_2_MOA.pdf", "Image-only in the hand score (unextracted).")
@@ -503,6 +568,12 @@ export const I4_BASELINE_ROWS: readonly BaselineRow[] = [
     statement: "Orange County or the Orange County Sheriff's Office currently has a 287(g) agreement.",
     literals: [str("287(g)")],
     citationPinId: null,
+    passageRead: {
+      fault: "missing-passage",
+      evidenceId: EV_ORANGE_163721,
+      extractionId: EXT_ORANGE_163721,
+      locator: pdfLocator(99)
+    },
     pins: [
       absentPin(
         "src_orange_county",
@@ -514,7 +585,7 @@ export const I4_BASELINE_ROWS: readonly BaselineRow[] = [
   {
     claimId: "q2-seminole-72-hour",
     queryId: "q2",
-    expected: "verified",
+    expected: "unsupported",
     statement: 'Seminole proposed exploring becoming an IGA under a 72-hour facility designation.',
     literals: [str("becoming an IGA under a 72-hour facility designation")],
     citationPinId: "seminole-p87",
@@ -523,7 +594,7 @@ export const I4_BASELINE_ROWS: readonly BaselineRow[] = [
   {
     claimId: "q2-seminole-orange-renewal-statement",
     queryId: "q2",
-    expected: "verified",
+    expected: "unsupported",
     statement:
       "The same Seminole email says interest stemmed from indications that Orange County would not be renewing its IGA, but that Orange County recently executing a renewal removed the operational need, citing housing and medical costs.",
     literals: [
@@ -541,6 +612,7 @@ export const I4_BASELINE_ROWS: readonly BaselineRow[] = [
     statement: "Orange County executed an IGA renewal.",
     literals: [str("IGA")],
     citationPinId: null,
+    passageRead: { fault: "quote-mismatch", pinId: "orange-162016-cost-p1" },
     pins: [
       absentPin(
         "src_orange_county",
@@ -552,7 +624,7 @@ export const I4_BASELINE_ROWS: readonly BaselineRow[] = [
   {
     claimId: "q2-prr-163721-search",
     queryId: "q2",
-    expected: "verified",
+    expected: "unsupported",
     statement:
       'Orange County invoice PRR-163721 describes a 2026-04-21 to 2026-05-13 countywide email search for 48-hour ICE hold, 72-hour ICE hold, and IGSA to BOA transition, about 115 emails.',
     literals: [
@@ -569,10 +641,10 @@ export const I4_BASELINE_ROWS: readonly BaselineRow[] = [
   {
     claimId: "q2-prr-163721-email-bodies",
     queryId: "q2",
-    expected: "unverifiable",
+    expected: "unsupported",
     statement: "The corpus includes the text of the approximately 115 emails described on PRR-163721.",
     literals: [str("email body")],
-    citationPinId: null,
+    citationPinId: "orange-163721-p1",
     pins: [
       absentPin(
         "src_orange_county",
@@ -584,7 +656,7 @@ export const I4_BASELINE_ROWS: readonly BaselineRow[] = [
   {
     claimId: "q2-prr-162016-search",
     queryId: "q2",
-    expected: "verified",
+    expected: "unsupported",
     statement:
       "Orange County invoice PRR-162016 describes a 3rd amended countywide email search from 2025-01-20 to 2026-05-01 for IGSA, ICE, and 8660 Transport Drive, about 1,970 emails.",
     literals: [
@@ -610,7 +682,7 @@ export const I4_BASELINE_ROWS: readonly BaselineRow[] = [
   {
     claimId: "q3-prr-163721-total",
     queryId: "q3",
-    expected: "verified",
+    expected: "unsupported",
     statement: 'PRR-163721, invoice date 2026-05-14, shows Total Estimate $12.50 and Deposit Due $12.50.',
     literals: [isoDate("2026-05-14"), num(12.5, "$"), str("Total Estimate"), str("Deposit Due:")],
     citationPinId: "orange-163721-p1",
@@ -619,7 +691,7 @@ export const I4_BASELINE_ROWS: readonly BaselineRow[] = [
   {
     claimId: "q3-prr-162016-total",
     queryId: "q3",
-    expected: "verified",
+    expected: "unsupported",
     statement:
       "PRR-162016 cost invoice, invoice date 2026-05-11, shows Total Estimate $275.75, Deposit Due $137.88, and Deposit Paid $138.00.",
     literals: [
@@ -637,7 +709,7 @@ export const I4_BASELINE_ROWS: readonly BaselineRow[] = [
   {
     claimId: "q3-corrections-total",
     queryId: "q3",
-    expected: "verified",
+    expected: "unsupported",
     statement:
       "Osceola County Corrections invoice CORR-2026-300-INV-2, created and due 2026-06-11, shows Total Due $800.10, with Finance 18 hours at $23.58, Inmate Services 10 hours at $30, and Records Technician 3 hours at $25.22.",
     literals: [
@@ -664,6 +736,15 @@ export const I4_BASELINE_ROWS: readonly BaselineRow[] = [
     statement: "Comparable ICE housing and per-diem costs are established across agencies from the text layer.",
     literals: [str("per-diem")],
     citationPinId: null,
+    passageRead: {
+      fault: "parse-failed",
+      evidenceId: EV_SEMINOLE_EMAILS,
+      extractionId: EXT_SEMINOLE_PARSE_FAILED,
+      locator: pdfLocator(2),
+      text: "per-diem",
+      contentHash: HASH_SEMINOLE_EMAILS,
+      passageIndex: 9
+    },
     pins: [
       absentPin(
         "src_seminole_sheriff",
@@ -687,7 +768,7 @@ export const I4_BASELINE_QUERIES: readonly InvestigationHarnessQuery[] = [
   },
   {
     queryId: "q3",
-    terms: ["Total Estimate", "Total Due", "Deposit Due", "CORR-2026-300", "PRR- 163721", "PRR-162016"],
+    terms: ["Total Estimate", "Total Due", "Deposit Due", "CORR-2026-300", "PRR-163721", "PRR-162016"],
     minAgencies: 2
   }
 ];
@@ -699,13 +780,26 @@ export function assertI4BaselinePins(): void {
   }
   for (const item of passages) {
     const pinned = PINNED_QUOTE_HASHES[item.pinId];
-    const actual = sha256ContentHash(item.text);
+    const actual = deriveSpanHash(item.text);
     if (item.quoteHash !== actual) {
-      problems.push(`${item.pinId} stored quoteHash ${item.quoteHash} but text hashes to ${actual}`);
+      problems.push(`${item.pinId} stored quoteHash ${item.quoteHash} but derived span hash is ${actual}`);
     }
     if (pinned !== actual) {
-      problems.push(`${item.pinId} pin ${pinned ?? "missing"} but text hashes to ${actual}`);
+      problems.push(`${item.pinId} pin ${pinned ?? "missing"} but derived span hash is ${actual}`);
     }
+    if (item.extractionId !== previewExtractionId(item.contentHash)) {
+      problems.push(`${item.pinId} extraction id ${item.extractionId} is not the preview digest job id`);
+    }
+    if (item.extractionId.startsWith("parse_poppler_")) {
+      problems.push(`${item.pinId} still uses a parse_poppler_ prefix`);
+    }
+  }
+  const invoiceQuery = I4_BASELINE_QUERIES.find((query) => query.queryId === "q3");
+  if (invoiceQuery?.terms.includes("PRR- 163721")) {
+    problems.push("q3 still contains the spaced PRR- 163721 term");
+  }
+  if (invoiceQuery?.terms.includes("PRR-163721") !== true) {
+    problems.push("q3 is missing the PRR-163721 term");
   }
   const ledgerDigest = ledgerLogDigest(baselineLedgerEvents());
   if (ledgerDigest !== PINNED_LEDGER_LOG_DIGEST) {
@@ -714,7 +808,7 @@ export function assertI4BaselinePins(): void {
   if (I4_BASELINE_ROWS.length !== 21) {
     problems.push(`expected 21 rows, found ${I4_BASELINE_ROWS.length}`);
   }
-  const counts = { verified: 0, wrong: 0, unverifiable: 0 };
+  const counts = { verified: 0, wrong: 0, unverifiable: 0, unsupported: 0 };
   for (const row of I4_BASELINE_ROWS) {
     counts[row.expected] += 1;
     if (row.pins.length === 0) {
@@ -725,15 +819,34 @@ export function assertI4BaselinePins(): void {
         problems.push(`${row.claimId} pins unknown passage ${pin.pinId}`);
       }
     }
-    if (row.expected === "verified" && row.citationPinId === null) {
-      problems.push(`${row.claimId} is verified without a citation`);
+    if (row.expected === "verified") {
+      if (row.citationPinId === null || row.passageRead !== undefined) {
+        problems.push(`${row.claimId} is verified without a stored passage citation`);
+      } else if (!isExactNormalizedSpan(row.statement, baselinePassage(row.citationPinId).text)) {
+        problems.push(`${row.claimId} is labeled verified but its statement is not an exact span`);
+      }
     }
     if (row.expected === "wrong" && row.claimId !== I4_WRONG_CLAIM_ID) {
       problems.push(`${row.claimId} is marked wrong`);
     }
+    if (row.expected === "unverifiable" && row.passageRead === undefined) {
+      problems.push(`${row.claimId} is unverifiable without a passage read`);
+    }
+    if (row.claimId === I4_UNGROUNDED_SEARCH_CLAIM_ID && row.expected === "verified") {
+      problems.push(`${row.claimId} must not be labeled verified`);
+    }
+    if (row.passageRead?.fault === "quote-mismatch") {
+      const cited = baselinePassage(row.passageRead.pinId);
+      if (deriveSpanHash(row.statement) === cited.quoteHash) {
+        problems.push(`${row.claimId} statement hash matches the passage span hash`);
+      }
+    }
   }
-  if (counts.verified !== 14 || counts.wrong !== 1 || counts.unverifiable !== 6) {
-    problems.push(`row labels are ${counts.verified}/${counts.wrong}/${counts.unverifiable}, not 14/1/6`);
+  if (counts.wrong !== 1) {
+    problems.push(`expected 1 wrong row, found ${counts.wrong}`);
+  }
+  if (counts.verified !== 0) {
+    problems.push(`hand-score glosses are not exact spans; verified labels are ${counts.verified}`);
   }
   if (problems.length > 0) {
     throw new Error(problems.join("\n"));
@@ -745,24 +858,52 @@ export function baselineLedgerEvents(): readonly { readonly id: string }[] {
 }
 
 export function baselineClaims(): readonly InvestigationHarnessClaim[] {
-  return I4_BASELINE_ROWS.map((row) => {
-    const cited = row.citationPinId === null ? null : baselinePassage(row.citationPinId);
+  return I4_BASELINE_ROWS.map((row) => ({
+    claimId: row.claimId,
+    queryId: row.queryId,
+    statement: row.statement,
+    literals: row.literals,
+    citation: citationFor(row)
+  }));
+}
+
+function citationFor(row: BaselineRow): InvestigationHarnessClaim["citation"] {
+  const read = row.passageRead;
+  if (read?.fault === "quote-mismatch") {
+    const cited = baselinePassage(read.pinId);
     return {
-      claimId: row.claimId,
-      queryId: row.queryId,
-      statement: row.statement,
-      literals: row.literals,
-      citation:
-        cited === null
-          ? null
-          : {
-              evidenceId: cited.evidenceId,
-              extractionId: cited.extractionId,
-              locator: cited.locator,
-              quoteHash: cited.quoteHash
-            }
+      evidenceId: cited.evidenceId,
+      extractionId: cited.extractionId,
+      locator: cited.locator,
+      quoteHash: deriveSpanHash(row.statement)
     };
-  });
+  }
+  if (read?.fault === "missing-passage") {
+    return {
+      evidenceId: read.evidenceId,
+      extractionId: read.extractionId,
+      locator: read.locator,
+      quoteHash: deriveSpanHash(row.statement)
+    };
+  }
+  if (read?.fault === "unextracted" || read?.fault === "parse-failed") {
+    return {
+      evidenceId: read.evidenceId,
+      extractionId: read.extractionId,
+      locator: read.locator,
+      quoteHash: deriveSpanHash(read.text)
+    };
+  }
+  if (row.citationPinId === null) {
+    return null;
+  }
+  const cited = baselinePassage(row.citationPinId);
+  return {
+    evidenceId: cited.evidenceId,
+    extractionId: cited.extractionId,
+    locator: cited.locator,
+    quoteHash: cited.quoteHash
+  };
 }
 
 export function createI4BaselinePlanner(): InvestigationHarnessPlanner {
@@ -857,20 +998,58 @@ export function baselineHelixRows(input: BaselineWatermarkInput): readonly Fixtu
   }
 
   for (const item of passages) {
+    rows.push(passageRow(item.passageId, item));
+  }
+  for (const row of I4_BASELINE_ROWS) {
+    const read = row.passageRead;
+    if (read === undefined || (read.fault !== "unextracted" && read.fault !== "parse-failed")) {
+      continue;
+    }
+    const passageId = `passage:${read.evidenceId}:${read.extractionId}:${read.passageIndex}`;
+    rows.push({
+      label: "ExtractionRecord",
+      row: {
+        stableKey: `extraction:${read.evidenceId}:${read.extractionId}`,
+        _db: I4_BASELINE_DATABASE,
+        evidenceId: read.evidenceId,
+        extractionId: read.extractionId,
+        extractionStatus: read.fault === "parse-failed" ? "parse-failed" : "unextracted",
+        unextracted: read.fault === "unextracted",
+        passageCount: 1,
+        ordinal: 2
+      }
+    });
     rows.push({
       label: "Passage",
       row: {
-        stableKey: item.passageId,
+        stableKey: passageId,
         _db: I4_BASELINE_DATABASE,
-        evidenceId: item.evidenceId,
-        contentHash: item.contentHash,
-        extractionId: item.extractionId,
-        locator: item.locator,
-        text: item.text,
-        spanHash: item.quoteHash,
-        passageIndex: item.passageIndex
+        evidenceId: read.evidenceId,
+        contentHash: read.contentHash,
+        extractionId: read.extractionId,
+        locator: read.locator,
+        text: read.text,
+        spanHash: deriveSpanHash(read.text),
+        passageIndex: read.passageIndex
       }
     });
   }
   return rows;
+}
+
+function passageRow(passageId: string, item: BaselinePassage): FixtureHelixRow {
+  return {
+    label: "Passage",
+    row: {
+      stableKey: passageId,
+      _db: I4_BASELINE_DATABASE,
+      evidenceId: item.evidenceId,
+      contentHash: item.contentHash,
+      extractionId: item.extractionId,
+      locator: item.locator,
+      text: item.text,
+      spanHash: item.quoteHash,
+      passageIndex: item.passageIndex
+    }
+  };
 }

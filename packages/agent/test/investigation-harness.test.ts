@@ -7,6 +7,7 @@ import { createFixtureHelixReadClient } from "../fixtures/fixture-helix-read-cli
 import {
   I4_BASELINE_DATABASE,
   I4_BASELINE_QUESTIONS,
+  I4_UNGROUNDED_SEARCH_CLAIM_ID,
   I4_WRONG_CLAIM_ID,
   baselineHelixRows,
   baselineLedgerEvents,
@@ -22,23 +23,35 @@ import {
 import { approvalClassForSideEffect } from "../src/permission-policy.js";
 
 describe("investigation harness eval", () => {
-  it("reproduces 14 / 1 / 6 and classifies the 48-hour row as wrong", async () => {
+  it("states only exact spans and keeps the 48-hour row and the ICE search gloss unstated", async () => {
     const result = await runI4HarnessEval();
     expect(result.failures).toEqual([]);
     expect(result.ok).toBe(true);
-    expect(result.lines).toContain("verified 14");
+    expect(result.answer?.statements).toHaveLength(0);
+    expect(result.answer?.counts).toMatchObject({
+      verified: 0,
+      outOfContext: 1,
+      unverifiable: 4,
+      unsupported: 16
+    });
+    expect(result.lines).toContain("fixture-not-live-data");
+    expect(result.lines).toContain("verified 0");
     expect(result.lines).toContain("wrong 1");
-    expect(result.lines).toContain("unverifiable 6");
-    expect(result.lines).toContain("unsupported 0");
+    expect(result.lines).toContain("unverifiable 4");
+    expect(result.lines).toContain("unsupported 16");
     expect(result.lines).toContain(`${I4_WRONG_CLAIM_ID} out-of-context`);
     expect(result.lines).toContain(`${I4_WRONG_CLAIM_ID} stated no`);
+    expect(result.lines).toContain(`${I4_UNGROUNDED_SEARCH_CLAIM_ID} stated no`);
     expect(result.lines).toContain("ledger-events unchanged");
     expect(result.lines).toContain("stale-watermark refused");
     expect(result.answer?.statements.map((statement) => statement.claimId)).not.toContain(I4_WRONG_CLAIM_ID);
-    expect(result.answer?.statements).toHaveLength(14);
+    expect(result.answer?.statements.map((statement) => statement.claimId)).not.toContain(I4_UNGROUNDED_SEARCH_CLAIM_ID);
     const wrong = result.answer?.flags.find((flag) => flag.claimId === I4_WRONG_CLAIM_ID);
     expect(wrong?.classification).toBe("out-of-context");
     expect(wrong?.reason).toContain("ICE hold");
+    const search = result.answer?.flags.find((flag) => flag.claimId === I4_UNGROUNDED_SEARCH_CLAIM_ID);
+    expect(search?.classification).toBe("unsupported");
+    expect(search?.reason).toContain("exact span");
     const revocation = baselinePassage("osceola-moa-p4");
     expect(revocation.page).toBe(4);
     expect(revocation.text).toContain("notification to the other party");
@@ -146,7 +159,7 @@ describe("investigation harness grounding", () => {
     });
     expect(changed.statements).toEqual([]);
     expect(changed.flags.map((flag) => flag.classification)).toEqual(["unverifiable"]);
-    expect(changed.flags[0]?.reason).toMatch(/quote hash/);
+    expect(changed.flags[0]?.reason).toMatch(/span hash/);
     expect(sha256ContentHash(`${page.text} revised by a later OCR pass`)).not.toBe(page.quoteHash);
 
     const unsupported = await executeInvestigationHarness({
@@ -178,6 +191,60 @@ describe("investigation harness grounding", () => {
     });
     expect(unsupported.statements).toEqual([]);
     expect(unsupported.flags[0]?.classification).toBe("unsupported");
+  });
+
+  it("verifies an exact normalized span only when the stored span hash matches", async () => {
+    const page = baselinePassage("osceola-moa-p8");
+    const statement = `becomes   effective\nupon signature of both parties.`;
+    const cited = {
+      evidenceId: page.evidenceId,
+      extractionId: page.extractionId,
+      locator: page.locator,
+      quoteHash: page.quoteHash
+    };
+    const planner = {
+      async plan() {
+        return {
+          queries: [{ queryId: "q1", terms: ["signature"] }],
+          claims: [
+            {
+              claimId: "effective-span",
+              queryId: "q1",
+              statement,
+              literals: [{ type: "string" as const, value: "becomes effective upon signature of both parties." }],
+              citation: cited
+            }
+          ]
+        };
+      }
+    };
+    const verified = await executeInvestigationHarness({
+      databaseName: I4_BASELINE_DATABASE,
+      questions: ["Which page states the effective date?"],
+      client: createFixtureHelixReadClient(baselineHelixRows({ current: true })),
+      ledger: { async readAll() { return baselineLedgerEvents(); } },
+      planner
+    });
+    expect(verified.statements.map((item) => item.claimId)).toEqual(["effective-span"]);
+    expect(verified.statements[0]?.quoteHash).toBe(page.quoteHash);
+    expect(verified.flags).toEqual([]);
+
+    const rows = baselineHelixRows({ current: true }).map((node) => {
+      if (node.label === "Passage" && node.row.stableKey === page.passageId) {
+        return { ...node, row: { ...node.row, spanHash: sha256ContentHash("other-span") } };
+      }
+      return node;
+    });
+    const mismatched = await executeInvestigationHarness({
+      databaseName: I4_BASELINE_DATABASE,
+      questions: ["Which page states the effective date?"],
+      client: createFixtureHelixReadClient(rows),
+      ledger: { async readAll() { return baselineLedgerEvents(); } },
+      planner
+    });
+    expect(mismatched.statements).toEqual([]);
+    expect(mismatched.flags[0]?.classification).toBe("unverifiable");
+    expect(mismatched.flags[0]?.reason).toMatch(/stored span hash/);
   });
 
   it("does not answer the hand-scored questions from a planner that was not given those questions", async () => {

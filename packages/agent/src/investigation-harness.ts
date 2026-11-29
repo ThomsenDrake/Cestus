@@ -146,8 +146,9 @@ export function investigationHarnessReadRequest(input: {
 
 /**
  * Read-only gateway tool `investigation.harness.read`.
- * Plans queries, runs them through `queryHelixPassages`, and grounds each
- * claim with `isKnowledgeValueGrounded` on the full passage text.
+ * Plans queries, runs them through `queryHelixPassages`, and states a claim
+ * only when its sentence is an exact normalized span of the cited passage,
+ * the stored span hash matches that text, and every literal is grounded there.
  * It does not append ledger events.
  */
 export async function executeInvestigationHarness(
@@ -303,17 +304,24 @@ function judgeClaim(
   ) {
     return flag(claim, "unverifiable", "The cited document is unextracted.");
   }
-  const quoteHash = sha256ContentHash(passage.text);
-  if (quoteHash !== citation.quoteHash) {
-    return flag(claim, "unverifiable", "The passage quote hash does not match the pinned quote hash.");
+  const textHash = sha256ContentHash(passage.text);
+  if (passage.spanHash === null || passage.spanHash.length === 0) {
+    return flag(claim, "unverifiable", "The stored span hash is missing.");
+  }
+  if (passage.spanHash !== textHash) {
+    return flag(claim, "unverifiable", "The stored span hash does not match the passage text.");
+  }
+  if (citation.quoteHash !== passage.spanHash) {
+    return flag(claim, "unverifiable", "The citation quote hash does not match the stored span hash.");
   }
   if (claim.literals.length === 0) {
     return flag(claim, "unverifiable", "The claim has no literals to ground.");
   }
 
+  const statementGrounded = isExactNormalizedSpan(claim.statement, passage.text);
   const grounded = claim.literals.map((literal) => isKnowledgeValueGrounded(literal, passage.text));
   const groundedCount = grounded.filter(Boolean).length;
-  if (groundedCount === claim.literals.length) {
+  if (statementGrounded && groundedCount === claim.literals.length) {
     return {
       classification: "verified",
       statement: {
@@ -323,20 +331,54 @@ function judgeClaim(
         evidenceId: citation.evidenceId,
         extractionId: citation.extractionId,
         locator: citation.locator,
-        quoteHash,
+        quoteHash: passage.spanHash,
         passageId: passage.passageId
       }
     };
   }
-  if (groundedCount === 0) {
-    return flag(claim, "unsupported", "The cited passage does not contain a required literal.");
+  if (groundedCount > 0 && groundedCount < claim.literals.length) {
+    const missing = claim.literals.filter((_, index) => grounded[index] !== true).map(literalLabel);
+    return flag(
+      claim,
+      "out-of-context",
+      `An isolated literal is in the cited passage. Missing from that passage: ${missing.join("; ")}.`
+    );
   }
-  const missing = claim.literals.filter((_, index) => grounded[index] !== true).map(literalLabel);
-  return flag(
-    claim,
-    "out-of-context",
-    `An isolated literal is in the cited passage. Missing from that passage: ${missing.join("; ")}.`
-  );
+  if (!statementGrounded) {
+    return flag(claim, "unsupported", "The stated sentence is not an exact span of the cited passage.");
+  }
+  return flag(claim, "unsupported", "The cited passage does not contain a required literal.");
+}
+
+/** Whitespace-normalized containment. The sentence must be its own span, not a token inside a longer word. */
+export function isExactNormalizedSpan(statement: string, passageText: string): boolean {
+  const needle = normalizeSpan(statement);
+  const haystack = normalizeSpan(passageText);
+  if (needle.length === 0 || haystack.length === 0) {
+    return false;
+  }
+  let from = 0;
+  while (from < haystack.length) {
+    const index = haystack.indexOf(needle, from);
+    if (index === -1) {
+      return false;
+    }
+    const before = index === 0 ? "" : haystack.charAt(index - 1);
+    const after = index + needle.length >= haystack.length ? "" : haystack.charAt(index + needle.length);
+    if (!continuesSpanToken(before) && !continuesSpanToken(after)) {
+      return true;
+    }
+    from = index + 1;
+  }
+  return false;
+}
+
+function normalizeSpan(value: string): string {
+  return value.normalize("NFKC").replace(/\s+/gu, " ").trim();
+}
+
+function continuesSpanToken(character: string): boolean {
+  return character.length > 0 && /[\p{L}\p{N}]/u.test(character);
 }
 
 function flag(

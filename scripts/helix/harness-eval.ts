@@ -7,6 +7,7 @@ import {
   I4_BASELINE_DATABASE,
   I4_BASELINE_QUESTIONS,
   I4_BASELINE_ROWS,
+  I4_UNGROUNDED_SEARCH_CLAIM_ID,
   I4_WRONG_CLAIM_ID,
   assertI4BaselinePins,
   baselineHelixRows,
@@ -85,18 +86,34 @@ export async function runI4HarnessEval(): Promise<I4HarnessEvalResult> {
     }
   }
 
+  lines.push("fixture-not-live-data");
   lines.push(`verified ${answer.counts.verified}`);
   lines.push(`wrong ${answer.counts.outOfContext}`);
   lines.push(`unverifiable ${answer.counts.unverifiable}`);
   lines.push(`unsupported ${answer.counts.unsupported}`);
 
-  if (answer.counts.verified !== 14 || answer.counts.outOfContext !== 1 || answer.counts.unverifiable !== 6) {
+  const expectedCounts = { verified: 0, wrong: 0, unverifiable: 0, unsupported: 0 };
+  for (const row of I4_BASELINE_ROWS) {
+    expectedCounts[row.expected] += 1;
+  }
+  if (
+    answer.counts.verified !== expectedCounts.verified ||
+    answer.counts.outOfContext !== expectedCounts.wrong ||
+    answer.counts.unverifiable !== expectedCounts.unverifiable ||
+    answer.counts.unsupported !== expectedCounts.unsupported
+  ) {
     failures.push(
-      `counts ${answer.counts.verified}/${answer.counts.outOfContext}/${answer.counts.unverifiable}, expected 14/1/6`
+      `counts ${answer.counts.verified}/${answer.counts.outOfContext}/${answer.counts.unverifiable}/${answer.counts.unsupported}, expected ${expectedCounts.verified}/${expectedCounts.wrong}/${expectedCounts.unverifiable}/${expectedCounts.unsupported}`
     );
   }
-  if (answer.counts.unsupported !== 0) {
-    failures.push(`unsupported ${answer.counts.unsupported}, expected 0`);
+  if (stated.has(I4_UNGROUNDED_SEARCH_CLAIM_ID)) {
+    failures.push(`${I4_UNGROUNDED_SEARCH_CLAIM_ID} was stated as verified`);
+  } else if (flagged.get(I4_UNGROUNDED_SEARCH_CLAIM_ID) !== "unsupported") {
+    failures.push(
+      `${I4_UNGROUNDED_SEARCH_CLAIM_ID} was ${flagged.get(I4_UNGROUNDED_SEARCH_CLAIM_ID) ?? "missing"}, expected unsupported`
+    );
+  } else {
+    lines.push(`${I4_UNGROUNDED_SEARCH_CLAIM_ID} stated no`);
   }
   if (stated.has(I4_WRONG_CLAIM_ID)) {
     failures.push(`${I4_WRONG_CLAIM_ID} was stated as verified`);
@@ -116,19 +133,31 @@ export async function runI4HarnessEval(): Promise<I4HarnessEvalResult> {
   const effective = baselinePassage("osceola-moa-p8");
   const query1 = answer.queries.find((query) => query.queryId === "q1");
   if (query1 !== undefined && query1.hitPassageIds.includes(effective.passageId)) {
-    failures.push("MOA page 8 matched a contains term, so the effective-date claim no longer proves a full-passage read");
+    failures.push("MOA page 8 matched a contains term, so an exact sentence on that page would not prove a full-passage read");
   }
-  if (!stated.has("q1-moa-effective")) {
-    failures.push("the effective-date claim was not stated from the full passage");
+  if (stated.has("q1-moa-effective")) {
+    failures.push("the effective-date gloss was stated; it is not an exact span of page 8");
   }
   const heading = baselinePassage("osceola-moa-p1");
   const matchAt = heading.text.indexOf("287(g)");
   const snippet = heading.text.slice(Math.max(0, matchAt - 80), matchAt + "287(g)".length + 80);
   if (snippet.includes("Law Enforcement Agency")) {
-    failures.push("the 80-character window already contains every heading literal");
+    failures.push("the 80-character window already contains the later heading sentence");
   }
-  if (!stated.has("q1-moa-heading")) {
-    failures.push("the heading claim was not stated from the full passage");
+  if (stated.has("q1-moa-heading")) {
+    failures.push("the heading gloss was stated; it is not an exact span of page 1");
+  }
+  const passageReads: Readonly<Record<string, RegExp>> = {
+    "q1-seminole-boa-scans": /unextracted/,
+    "q1-orange-287g-status": /missing/,
+    "q2-orange-iga-renewal-fact": /span hash/,
+    "q3-per-diem": /parse-failed/
+  };
+  for (const [claimId, pattern] of Object.entries(passageReads)) {
+    const reason = answer.flags.find((flag) => flag.claimId === claimId)?.reason ?? "";
+    if (!pattern.test(reason)) {
+      failures.push(`${claimId} did not refuse after a passage read (${reason || "missing flag"})`);
+    }
   }
 
   const staleLedger = new CountingLedger(events);
