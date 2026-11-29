@@ -28,6 +28,7 @@ import {
   applyVersion2KnowledgeProjection,
   helixPassageStableKey
 } from "./helix-knowledge-replay.js";
+import { ledgerLogDigest } from "./helix-watermark.js";
 import {
   buildOntologyWorkspaceReadDto,
   type OntologyAssertionReadDto,
@@ -75,18 +76,7 @@ export class HelixUnavailableError extends Error {
   }
 }
 
-export class HelixProjectionLagError extends Error {
-  readonly code = "HELIX_PROJECTION_LAG";
-
-  constructor(
-    message: string,
-    readonly ledgerHighWaterMark: number,
-    readonly helixHighWaterMark: number
-  ) {
-    super(message);
-    this.name = "HelixProjectionLagError";
-  }
-}
+export { HelixProjectionLagError } from "./helix-watermark.js";
 
 export interface HelixDocumentSummary {
   readonly evidenceId: string;
@@ -162,7 +152,7 @@ export function createCestusHelixWriter(
 }
 
 export function computeLedgerLogDigest(events: readonly KnowledgeEvent[]): ContentHash {
-  return sha256ContentHash(events.map((event) => event.id).join("\n"));
+  return ledgerLogDigest(events);
 }
 
 export interface HelixProjectionCheckpoint {
