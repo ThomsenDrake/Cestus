@@ -311,11 +311,11 @@ is a separate ranked search of the `Passage.text` index for that workspace
 `--contains`: punctuation such as `287(g)` stays on the exact substring path.
 If the text index is missing or still building, `--bm25` exits with an error
 instead of an empty hit list. `--allow-stale` does not change that. Rebuild
-drops nodes, not the text index. `createTextIndexNodes` is `if_not_exists`, so
-a later rebuild often receives `already_active` instead of building again. The
-watermark is recorded only after that receipt, or after the build status is
-`succeeded`. A blocked build fails the rebuild. This command still sends no
-writes. It does not run a vector search. `--agency` is applied after the
+drops nodes and then drops and recreates the text index, because
+`createTextIndexNodes` is `if_not_exists` and would otherwise leave the old
+index in place. The watermark is recorded only after that new build is
+`already_active` or its status is `succeeded`. A blocked build fails the
+rebuild. This command still sends no writes. It does not run a vector search. `--agency` is applied after the
 server's 800-hit cap. When that cap is full, `summary.truncated` is true and
 `spansMinAgencies` is null. Document and
 Agency nodes are then read in that same database. Each hit's `agencyName` is
