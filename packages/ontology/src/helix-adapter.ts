@@ -165,27 +165,27 @@ export function assertHelixProjectionCaughtUp(input: {
   const ledgerLastAuthorityId = input.ledgerEvents.at(-1)?.id ?? "empty";
   const ledgerLogDigest = computeLedgerLogDigest(input.ledgerEvents);
   const watermark = input.watermark;
-  if (ledgerRevision > 0) {
-    if (
-      watermark === undefined ||
-      watermark.revision < ledgerRevision ||
-      watermark.lastAuthorityId !== ledgerLastAuthorityId ||
-      watermark.logDigest !== ledgerLogDigest
-    ) {
-      const helixRevision = watermark?.revision ?? 0;
-      throw new HelixProjectionLagError(
-        [
-          `Helix projection for "${input.databaseName}" is behind the ledger (HELIX_PROJECTION_LAG, helix=${helixRevision}, ledger=${ledgerRevision}).`,
-          `Ledger head: revision=${ledgerRevision} lastAuthorityId=${ledgerLastAuthorityId} logDigest=${ledgerLogDigest}`,
-          watermark === undefined
-            ? "Projection watermark: none"
-            : `Projection watermark: revision=${watermark.revision} lastAuthorityId=${watermark.lastAuthorityId} logDigest=${watermark.logDigest}`
-        ].join("\n"),
-        ledgerRevision,
-        helixRevision
-      );
-    }
+  const matchesEmptyLedger = watermark === undefined && ledgerRevision === 0;
+  const matchesHead =
+    watermark !== undefined &&
+    watermark.revision === ledgerRevision &&
+    watermark.lastAuthorityId === ledgerLastAuthorityId &&
+    watermark.logDigest === ledgerLogDigest;
+  if (matchesEmptyLedger || matchesHead) {
+    return;
   }
+  const helixRevision = watermark?.revision ?? 0;
+  throw new HelixProjectionLagError(
+    [
+      `Helix projection for "${input.databaseName}" does not match the ledger head (HELIX_PROJECTION_LAG, helix=${helixRevision}, ledger=${ledgerRevision}).`,
+      `Ledger head: revision=${ledgerRevision} lastAuthorityId=${ledgerLastAuthorityId} logDigest=${ledgerLogDigest}`,
+      watermark === undefined
+        ? "Projection watermark: none"
+        : `Projection watermark: revision=${watermark.revision} lastAuthorityId=${watermark.lastAuthorityId} logDigest=${watermark.logDigest}`
+    ].join("\n"),
+    ledgerRevision,
+    helixRevision
+  );
 }
 
 export async function planHelixReplayFromLedger(
