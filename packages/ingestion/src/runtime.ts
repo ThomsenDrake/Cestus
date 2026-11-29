@@ -2,8 +2,9 @@ import { createHash } from "node:crypto";
 import { buildGovernanceProjection } from "../../ontology/src/governance-projection.js";
 import { extractDocument, ExtractionFailure, extractionFailureMessages } from "./extraction.js";
 import { localExtractorIdentity } from "../../ontology/src/extraction-contracts.js";
-import { countPdfPagesWithPoppler, createMistralOcrHttpTransport, type MistralOcrTransport } from "./mistral-ocr.js";
-import { approveMistralOcr, runApprovedMistralOcr, type MistralOcrPlan, type MistralOcrRefusal } from "./mistral-ocr-job.js";
+import { countPdfPagesWithPoppler, createMistralOcrHttpTransport, isWorkspaceOcrMedia, type MistralOcrTransport } from "./mistral-ocr.js";
+import { approveMistralOcr, runApprovedMistralOcr, runWorkspaceMistralOcr, type MistralOcrPlan, type MistralOcrRefusal } from "./mistral-ocr-job.js";
+import { configureParseEngine, latestParseEngine, type ParseEngineMode } from "./parse-engine.js";
 import { fileURLToPath } from "node:url";
 import type { z } from "zod";
 import {
@@ -112,6 +113,12 @@ export interface RunMistralOcrCommand {
   readonly evidenceId: string;
   readonly approvalEventId: string;
   readonly acknowledgedCallCount: number;
+}
+
+export interface ConfigureParseEngineCommand {
+  readonly engine: ParseEngineMode;
+  readonly approvedBy: string;
+  readonly regionRetention?: string;
 }
 
 export interface IngestionDiagnosticsInput {
@@ -473,7 +480,33 @@ export function createIngestionRuntime(input: CreateIngestionRuntimeInput) {
           const projection = buildIngestionProjection(before);
           if (command.sourceCollectionId !== undefined && !projection.sources.has(command.sourceCollectionId)) return sourceNotRegisteredError(command.sourceCollectionId);
           const jobs = [...projection.parseJobs.values()].filter((job) => job.lane === "local" && job.parser.name === localExtractorIdentity.name && (command.sourceCollectionId === undefined || job.sourceCollectionId === command.sourceCollectionId));
+          const engine = latestParseEngine(before, workspace.workspaceId);
           for (const job of jobs) {
+            const mediaType = projection.evidenceById.get(job.evidenceId)?.mediaType ?? "";
+            if (engine.mode === "mistral-ocr" && isWorkspaceOcrMedia(mediaType)) {
+              if (input.actor.kind !== "human") return ocrRefusal("approval");
+              const result = await runWorkspaceMistralOcr(mistralDependencies(workspace, input), { workspaceId: workspace.workspaceId, evidenceId: job.evidenceId });
+              if (result.ok) {
+                if (job.state === "queued") await localParser(workspace).failParseJob({ ...parseInputFor(job), message: extractionFailureMessages.ocrSupersedesLocal, retryable: false });
+              } else if (job.state === "queued" || (job.state === "failed" && job.retryable === true)) {
+                const retryable = result.error === "approval" || result.error === "unconfigured" || result.error === "timeout" || result.error === "unavailable";
+                const message = result.error === "unconfigured"
+                  ? extractionFailureMessages.ocrUnconfigured
+                  : result.error === "limit"
+                    ? extractionFailureMessages.ocrLimit
+                    : result.error === "approval"
+                      ? extractionFailureMessages.ocrWorkspaceApproval
+                      : result.error === "invalid-pdf"
+                        ? extractionFailureMessages.invalidPdf
+                        : result.error === "timeout"
+                          ? extractionFailureMessages.timeout
+                          : result.error === "unavailable"
+                            ? extractionFailureMessages.unavailable
+                            : extractionFailureMessages.ocrInvalid;
+                await localParser(workspace).failParseJob({ ...parseInputFor(job), message, retryable });
+              }
+              continue;
+            }
             if (job.state === "running") {
               await localParser(workspace).failParseJob({ ...parseInputFor(job), message: extractionFailureMessages.interrupted, retryable: true });
             } else if (job.state === "queued") await executeLocalParse(workspace, job);
@@ -567,6 +600,30 @@ export function createIngestionRuntime(input: CreateIngestionRuntimeInput) {
       } catch {
         return runtimeInternalError("provider approval");
       }
+    },
+
+    async configureParseEngine(command: ConfigureParseEngineCommand): Promise<IngestionRuntimeResult<{
+      eventIds: string[];
+      engine: ParseEngineMode;
+      approved: boolean;
+    }>> {
+      const mounted = requireMountedWorkspace(input.mountedWorkspace, "write");
+      if (!mounted.ok) return mounted;
+      if (input.actor.kind !== "human" || command.approvedBy !== input.actor.id) return ocrRefusal("approval");
+      const actor = input.actor;
+      return withExtractionLock(mounted.workspace, async () => {
+        const result = await configureParseEngine({
+          ledger: mounted.workspace.ledger,
+          human: { id: actor.id, kind: "human", label: actor.label },
+          workspaceId: mounted.workspace.workspaceId,
+          engine: command.engine,
+          ...(command.regionRetention === undefined ? {} : { regionRetention: command.regionRetention })
+        });
+        if (result === "approval") return ocrRefusal("approval");
+        if (result === "blocked") return ocrRefusal("blocked");
+        const resolved = latestParseEngine(await mounted.workspace.ledger.readAll(), mounted.workspace.workspaceId);
+        return { ok: true, eventIds: [result.id], engine: resolved.mode, approved: resolved.approved };
+      });
     },
 
     async approveMistralOcr(command: ApproveMistralOcrCommand): Promise<IngestionRuntimeResult<{

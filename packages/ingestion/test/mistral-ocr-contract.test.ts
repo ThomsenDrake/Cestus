@@ -24,6 +24,8 @@ describe("Mistral OCR contract", () => {
     expect(assessOcrAdmission({ byteLength: 32 * 1024 * 1024 + 1, pageCount: 600, mediaType: "application/pdf" })).toMatchObject({ ok: true, windows: expect.any(Array) });
     expect(assessOcrAdmission({ byteLength: 50_000_001, pageCount: 1, mediaType: "application/pdf" })).toEqual({ ok: false, reason: "limit" });
     expect(assessOcrAdmission({ byteLength: 20_000_001, pageCount: 1, mediaType: "image/png" })).toEqual({ ok: false, reason: "limit" });
+    expect(assessOcrAdmission({ byteLength: 20_000_000, pageCount: 1, mediaType: "image/tiff" })).toMatchObject({ ok: true, mediaType: "image/tiff" });
+    expect(assessOcrAdmission({ byteLength: 100, pageCount: 1, mediaType: "image/gif" })).toEqual({ ok: false, reason: "media" });
     expect(assessOcrAdmission({ byteLength: 100, pageCount: 1_001, mediaType: "application/pdf" })).toEqual({ ok: false, reason: "limit" });
     expect(region).not.toMatch(/api[_-]?key|bearer|token|secret/i);
   });

@@ -49,6 +49,10 @@ describe("bounded actual local extraction", () => {
     expect(result.passages.map((passage) => passage.text)).not.toContain("2");
     await expect(extractDocument({ ...base, mediaType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", content: Buffer.from("not a workbook") })).rejects.toMatchObject({ message: expect.stringContaining("not supported") });
   });
+  it("leaves an image unparsed until Mistral OCR is approved for that file", async () => {
+    const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==", "base64");
+    await expect(extractDocument({ ...base, mediaType: "image/png", content: png })).rejects.toMatchObject({ message: expect.stringContaining("no local parser") });
+  });
   it("fails closed on invalid UTF8, incomplete CSV, corrupt PDFs and unsupported formats", async () => {
     for (const [mediaType, content] of [["text/plain", Buffer.from([0xff])], ["text/csv", Buffer.from('a,"unclosed')], ["application/pdf", Buffer.from("%PDF-1.4 broken")], ["application/octet-stream", Buffer.from("binary")]] as const) {
       await expect(extractDocument({ ...base, mediaType, content })).rejects.toBeInstanceOf(ExtractionFailure);

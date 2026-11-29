@@ -22,6 +22,7 @@ import {
   type ValidatedOcrWindow
 } from "./mistral-ocr.js";
 import { LocalParseService } from "./parser.js";
+import { latestParseEngine, type ParseEngineEvent } from "./parse-engine.js";
 import { buildIngestionProjection, type IngestionParseJobSummary } from "./projection.js";
 
 const parserActor = { id: "actor_local_parser", kind: "system" as const, label: "Local Parser" };
@@ -107,35 +108,49 @@ export async function runApprovedMistralOcr(dependencies: MistralOcrJobDependenc
   readonly evidenceId: string;
   readonly approvalEventId: string;
   readonly acknowledgedCallCount: number;
+  readonly workspaceApproval?: ParseEngineEvent;
 }): Promise<
   | { readonly ok: true; readonly job: IngestionParseJobSummary; readonly networkCalls: number; readonly eventIds: readonly string[] }
   | { readonly ok: false; readonly error: MistralOcrRefusal }
 > {
   if (dependencies.human.kind !== "human") return { ok: false, error: "approval" };
-  const approval = (await dependencies.ledger.readStream(`ingestion_ocr_${input.evidenceId}`))
-    .find((event): event is KnowledgeEventOf<"ingestion.ocr.approved"> => event.type === "ingestion.ocr.approved" && event.id === input.approvalEventId);
-  if (approval === undefined || approval.payload.evidenceId !== input.evidenceId || approval.context.actor.kind !== "human" || approval.payload.approvedBy !== approval.context.actor.id) {
+  const perFile = input.workspaceApproval === undefined
+    ? (await dependencies.ledger.readStream(`ingestion_ocr_${input.evidenceId}`))
+      .find((event): event is KnowledgeEventOf<"ingestion.ocr.approved"> => event.type === "ingestion.ocr.approved" && event.id === input.approvalEventId)
+    : undefined;
+  if (input.workspaceApproval === undefined && (perFile === undefined || perFile.payload.evidenceId !== input.evidenceId || perFile.context.actor.kind !== "human" || perFile.payload.approvedBy !== perFile.context.actor.id)) {
     return { ok: false, error: "approval" };
   }
-  const located = await locateEvidence(dependencies, input.evidenceId, approval.payload.contentHash);
+  const contentHash = input.workspaceApproval === undefined ? perFile!.payload.contentHash : (await dependencies.ledger.readAll()).find((event): event is KnowledgeEventOf<"evidence.ingested"> => event.type === "evidence.ingested" && event.payload.evidenceId === input.evidenceId)?.payload.contentHash;
+  if (contentHash === undefined) return { ok: false, error: "blocked" };
+  const located = await locateEvidence(dependencies, input.evidenceId, contentHash);
   if (!located.ok) return located;
   if (governanceBlocks(await dependencies.ledger.readAll(), input.evidenceId)) return { ok: false, error: "blocked" };
   const admission = await admit(dependencies, located.content, located.evidence.mediaType);
   if (!admission.ok) return admission;
-  if (!imageBytesMatch(admission.mediaType, located.content) || admission.mediaType !== approval.payload.mediaType) return { ok: false, error: "blocked" };
+  if (!imageBytesMatch(admission.mediaType, located.content)) return { ok: false, error: "blocked" };
   const plan = planFor(located.content.length, admission.pageCount, admission.windows);
-  if (
-    input.acknowledgedCallCount !== approval.payload.callCount ||
-    approval.payload.endpoint !== mistralOcrEndpoint ||
-    approval.payload.modelAlias !== mistralOcrModelAlias ||
-    approval.payload.regionRetention.trim().length === 0 ||
-    approval.payload.byteCount !== plan.byteCount ||
-    approval.payload.pageCount !== plan.pageCount ||
-    approval.payload.callCount !== plan.callCount ||
-    JSON.stringify(approval.payload.windows) !== JSON.stringify(plan.windows)
-  ) return { ok: false, error: "blocked" };
+  if (input.workspaceApproval === undefined) {
+    if (perFile === undefined || admission.mediaType !== perFile.payload.mediaType) return { ok: false, error: "blocked" };
+    if (
+      input.acknowledgedCallCount !== perFile.payload.callCount ||
+      perFile.payload.endpoint !== mistralOcrEndpoint ||
+      perFile.payload.modelAlias !== mistralOcrModelAlias ||
+      perFile.payload.regionRetention.trim().length === 0 ||
+      perFile.payload.byteCount !== plan.byteCount ||
+      perFile.payload.pageCount !== plan.pageCount ||
+      perFile.payload.callCount !== plan.callCount ||
+      JSON.stringify(perFile.payload.windows) !== JSON.stringify(plan.windows)
+    ) return { ok: false, error: "blocked" };
+  } else if (
+    input.workspaceApproval.payload.endpoint !== mistralOcrEndpoint ||
+    input.workspaceApproval.payload.modelAlias !== mistralOcrModelAlias ||
+    input.workspaceApproval.payload.regionRetention === undefined ||
+    input.workspaceApproval.payload.regionRetention.trim().length === 0
+  ) return { ok: false, error: "approval" };
 
-  const parseJobId = mistralOcrParseJobId(input.evidenceId, approval.id);
+  const approvalId = input.workspaceApproval?.id ?? perFile!.id;
+  const parseJobId = mistralOcrParseJobId(input.evidenceId, approvalId);
   const parserInput = {
     parseJobId,
     sourceCollectionId: located.link.sourceCollectionId,
@@ -153,7 +168,7 @@ export async function runApprovedMistralOcr(dependencies: MistralOcrJobDependenc
   for (const window of windows) {
     let stored: ValidatedOcrWindow | "pending" | "uncertain";
     try {
-      stored = await readStoredWindow(dependencies, parseJobId, window.windowId, window.pages);
+      stored = await readStoredWindow(dependencies, located.evidence.contentHash, window.windowId, window.pages);
     } catch {
       if (current === undefined) await parser.createLocalParseJob(parserInput);
       const job = await failJob(dependencies, parser, parserInput, extractionFailureMessages.ocrInvalid);
@@ -186,7 +201,7 @@ export async function runApprovedMistralOcr(dependencies: MistralOcrJobDependenc
       payload: {
         evidenceId: input.evidenceId,
         contentHash: located.evidence.contentHash,
-        approvalEventId: approval.id,
+        approvalEventId: approvalId,
         parseJobId,
         windowId: window.windowId,
         invocationId: parseJobId,
@@ -220,7 +235,7 @@ export async function runApprovedMistralOcr(dependencies: MistralOcrJobDependenc
       payload: {
         evidenceId: input.evidenceId,
         contentHash: located.evidence.contentHash,
-        approvalEventId: approval.id,
+        approvalEventId: approvalId,
         parseJobId,
         windowId: window.windowId,
         invocationId: parseJobId,
@@ -280,8 +295,28 @@ async function locateEvidence(dependencies: MistralOcrJobDependencies, evidenceI
   };
 }
 
+export async function runWorkspaceMistralOcr(dependencies: MistralOcrJobDependencies, input: {
+  readonly workspaceId: string;
+  readonly evidenceId: string;
+}): Promise<
+  | { readonly ok: true; readonly job: IngestionParseJobSummary; readonly networkCalls: number; readonly eventIds: readonly string[] }
+  | { readonly ok: false; readonly error: MistralOcrRefusal }
+> {
+  const events = await dependencies.ledger.readAll();
+  const engine = latestParseEngine(events, input.workspaceId);
+  if (engine.mode !== "mistral-ocr" || !engine.approved || engine.event === undefined) return { ok: false, error: "approval" };
+  const link = events.find((event): event is KnowledgeEventOf<"ingestion.evidence.linked"> => event.type === "ingestion.evidence.linked" && event.payload.evidenceId === input.evidenceId);
+  if (link === undefined) return { ok: false, error: "blocked" };
+  return runApprovedMistralOcr(dependencies, {
+    evidenceId: input.evidenceId,
+    approvalEventId: engine.event.id,
+    acknowledgedCallCount: 1,
+    workspaceApproval: engine.event
+  });
+}
+
 async function admit(dependencies: MistralOcrJobDependencies, content: Buffer, mediaType: string): Promise<
-  | { readonly ok: true; readonly mediaType: "application/pdf" | "image/png" | "image/jpeg" | "image/webp"; readonly pageCount: number; readonly windows: readonly OcrWindowPlan[] }
+  | { readonly ok: true; readonly mediaType: "application/pdf" | "image/png" | "image/jpeg" | "image/webp" | "image/tiff"; readonly pageCount: number; readonly windows: readonly OcrWindowPlan[] }
   | { readonly ok: false; readonly error: MistralOcrRefusal }
 > {
   let pageCount = 1;
@@ -310,14 +345,15 @@ function sameApproval(existing: KnowledgeEventOf<"ingestion.ocr.approved">["payl
   return JSON.stringify(left) === JSON.stringify(right);
 }
 
-async function readStoredWindow(dependencies: MistralOcrJobDependencies, parseJobId: string, windowId: string, pages: readonly number[]): Promise<ValidatedOcrWindow | "pending" | "uncertain"> {
-  const events = await dependencies.ledger.readStream(`ingestion_ocr_window_${parseJobId}_${windowId}`);
-  const stored = events.find((event): event is KnowledgeEventOf<"ingestion.ocr.window.stored"> => event.type === "ingestion.ocr.window.stored");
+async function readStoredWindow(dependencies: MistralOcrJobDependencies, contentHash: string, windowId: string, pages: readonly number[]): Promise<ValidatedOcrWindow | "pending" | "uncertain"> {
+  const events = await dependencies.ledger.readAll();
+  const stored = [...events].reverse().find((event): event is KnowledgeEventOf<"ingestion.ocr.window.stored"> =>
+    event.type === "ingestion.ocr.window.stored" && event.payload.contentHash === contentHash && event.payload.windowId === windowId);
   if (stored !== undefined) {
     const bytes = await dependencies.derivativeStore.get(stored.payload.responseHash as ContentHash);
     return validateMistralOcrResponse(JSON.parse(bytes.toString("utf8")) as unknown, pages);
   }
-  return events.some((event) => event.type === "ingestion.ocr.window.dispatched") ? "uncertain" : "pending";
+  return events.some((event) => event.type === "ingestion.ocr.window.dispatched" && event.payload.contentHash === contentHash && event.payload.windowId === windowId) ? "uncertain" : "pending";
 }
 
 async function failJob(dependencies: MistralOcrJobDependencies, parser: LocalParseService, input: Parameters<LocalParseService["createLocalParseJob"]>[0], message: string): Promise<IngestionParseJobSummary> {

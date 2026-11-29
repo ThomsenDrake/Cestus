@@ -32,7 +32,12 @@ export interface OcrWindowPlan {
   readonly lastPage: number;
 }
 
-export type OcrMediaType = "application/pdf" | "image/png" | "image/jpeg" | "image/webp";
+export type OcrMediaType = "application/pdf" | "image/png" | "image/jpeg" | "image/webp" | "image/tiff";
+export const mistralImageMediaTypes = ["image/png", "image/jpeg", "image/webp", "image/tiff"] as const;
+
+export function isWorkspaceOcrMedia(mediaType: string): boolean {
+  return mediaType === "application/pdf" || (mistralImageMediaTypes as readonly string[]).includes(mediaType);
+}
 
 export interface MistralOcrCall {
   readonly mediaType: OcrMediaType;
@@ -74,21 +79,22 @@ export function windowIdFor(window: OcrWindowPlan): string {
 export function assessOcrAdmission(input: { readonly byteLength: number; readonly pageCount: number; readonly mediaType: string }):
   | { readonly ok: true; readonly mediaType: OcrMediaType; readonly windows: readonly OcrWindowPlan[] }
   | { readonly ok: false; readonly reason: "media" | "limit" } {
-  if (input.mediaType !== "application/pdf" && input.mediaType !== "image/png" && input.mediaType !== "image/jpeg" && input.mediaType !== "image/webp") {
+  if (!isWorkspaceOcrMedia(input.mediaType)) {
     return { ok: false, reason: "media" };
   }
   const maxBytes = input.mediaType === "application/pdf" ? mistralOcrLimits.maxPdfBytes : mistralOcrLimits.maxImageBytes;
   if (!Number.isInteger(input.byteLength) || input.byteLength < 1 || input.byteLength > maxBytes) return { ok: false, reason: "limit" };
   if (!Number.isInteger(input.pageCount) || input.pageCount < 1 || input.pageCount > mistralOcrLimits.maxPages) return { ok: false, reason: "limit" };
   if (input.mediaType !== "application/pdf" && input.pageCount !== 1) return { ok: false, reason: "limit" };
-  return { ok: true, mediaType: input.mediaType, windows: planOcrWindows(input.pageCount) };
+  return { ok: true, mediaType: input.mediaType as OcrMediaType, windows: planOcrWindows(input.pageCount) };
 }
 
 export function imageBytesMatch(mediaType: OcrMediaType, bytes: Uint8Array): boolean {
   if (mediaType === "application/pdf") return bytes.length >= 8 && Buffer.from(bytes.subarray(0, 5)).toString("ascii") === "%PDF-";
   if (mediaType === "image/png") return bytes.length >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47;
   if (mediaType === "image/jpeg") return bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
-  return bytes.length >= 12 && bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 && bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50;
+  if (mediaType === "image/webp") return bytes.length >= 12 && bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 && bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50;
+  return bytes.length >= 4 && ((bytes[0] === 0x49 && bytes[1] === 0x49 && bytes[2] === 0x2a && bytes[3] === 0x00) || (bytes[0] === 0x4d && bytes[1] === 0x4d && bytes[2] === 0x00 && bytes[3] === 0x2a));
 }
 
 export function buildMistralOcrRequestBody(call: MistralOcrCall): string {
@@ -348,9 +354,7 @@ export function composeMistralOcrArtifact(input: {
       });
       if (block.content.trim().length === 0) return;
       passageOnPage += 1;
-      const locator = input.kind === "pdf"
-        ? { kind: "pdf" as const, page: displayPage, block: passageOnPage, start: block.charStart, end: block.charEnd }
-        : { kind: "text" as const, block: passageOnPage, start: block.charStart, end: block.charEnd };
+      const locator = { kind: "pdf" as const, page: displayPage, block: passageOnPage, start: block.charStart, end: block.charEnd };
       passages.push({ locator, text: block.content });
     });
     if (input.kind === "pdf") coveragePages.push({ page: displayPage, status: passageOnPage === 0 ? "unextracted" : "text-extracted" });
@@ -367,7 +371,7 @@ export function composeMistralOcrArtifact(input: {
     evidenceId: input.evidenceId,
     sourceContentHash: input.sourceContentHash,
     extractor: { ...mistralOcrParserIdentity, engine: model, engineVersion: model },
-    format: input.kind === "pdf" ? "pdf" : "text",
+    format: input.kind === "pdf" ? "pdf" : "image",
     text,
     passages,
     pageConfidence,

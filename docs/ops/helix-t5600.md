@@ -455,24 +455,59 @@ the requested cap.
 
 ---
 
-## Mistral OCR for zero-text and locally failed PDFs
+## PDF and image parse engine
 
-Poppler remains the parser for text-bearing PDFs. Use this section only when a
-file's latest local result has no passages, or `ingestion.parse.failed` reports
-the local 32 MiB, 500-page, or 30-second limit, and you have decided that file
-may leave the machine. Do not point these commands at the real I-4 corpus until
-that decision is made for each file. A file over 50 MiB or 1,000 pages is not
-sent. PDFs inside those caps are sent in windows of at most 50 pages. Each
-window repeats the original PDF bytes; the approval result reports
-`repeatedTransferBytes`.
+New workspaces record `ingestion.parse-engine.configured` with engine
+`mistral-ocr`. That event does not by itself send bytes. A human records the
+region and retention sentence once for the workspace. The latest event wins.
+A ledger with no such event keeps Poppler first and per-file OCR approval
+(`poppler-with-approval`). Do not point these commands at the real I-4 corpus
+until that workspace sentence is one you accept.
+
+`mistral-ocr` sends every PDF, PNG, JPEG, WEBP, and TIFF through Mistral.
+Images use `document.type: "image_url"` and a base64 `data:` URL. An image is
+one page: the passage locator is page 1, and the derivative still stores the
+concrete model, confidence, and zero-based blocks. PDFs stay in windows of at
+most 50 pages, repeating the original bytes, inside 50 MiB and 1,000 pages.
+Images must be 20 MiB or smaller. A missing environment variable or a file
+outside those caps fails that file and does not fall back to Poppler. A
+dispatched window with no stored response is not sent again. Switching the
+engine and switching back reuses stored windows.
+
+`poppler-with-approval` is the previous path. Poppler parses PDFs. Mistral runs
+only after `approve-mistral-ocr` for that file's exact bytes. Images have no
+local parser: without that per-file approval they stay unparsed and the job
+says so.
+
+`public_safe` still gates external knowledge extraction. It does not gate this
+OCR path.
 
 The key is `MISTRAL_API_KEY` in the environment of the process that runs the
 job. Do not put it in a command argument, a ledger event, or a test.
 
-1. Finish local import and `parse` for the workspace so each file has a local
-   result. Read the evidence id and `contentHash` from that result.
-2. Approve one file. The command prints the page count, the zero-based windows,
-   and the repeated-transfer total. It does not call Mistral.
+1. Set the engine. This does not call Mistral.
+
+```bash
+node packages/ingestion/bin/cestus-ingest.mjs ingest configure-parse-engine \
+  --workspace /srv/cestus/i4-workspace \
+  --engine mistral-ocr \
+  --approved-by actor_REPLACE \
+  --region-retention "REPLACE with the region and retention terms you accept."
+```
+
+To return to Poppler plus per-file approval:
+
+```bash
+node packages/ingestion/bin/cestus-ingest.mjs ingest configure-parse-engine \
+  --workspace /srv/cestus/i4-workspace \
+  --engine poppler-with-approval \
+  --approved-by actor_REPLACE
+```
+
+2. Import, then `parse`. In `mistral-ocr` mode that sends each eligible PDF and
+   image. In `poppler-with-approval` mode, approve one file when you want OCR.
+   The per-file command prints the page count, the zero-based windows, and the
+   repeated-transfer total. It does not call Mistral.
 
 ```bash
 node packages/ingestion/bin/cestus-ingest.mjs ingest approve-mistral-ocr \
@@ -499,7 +534,8 @@ node packages/ingestion/bin/cestus-ingest.mjs ingest run-mistral-ocr \
    an `outputHash`, and `coverageStatus`. The derivative at that hash has
    `extractor.engine` and `extractor.engineVersion` set to the concrete model
    string from the provider, not `mistral-ocr-latest`, plus `pageConfidence`
-   and zero-based `ocrBlocks`. Passage locators stay 1-based PDF pages.
+   and zero-based `ocrBlocks`. PDF passage locators stay 1-based pages. An image
+   uses a single page 1 locator.
 6. Run the same `run-mistral-ocr` command again. It must report
    `"networkCalls": 0`.
 7. Rebuild the projection. The SQLite event count stays the same, and the
