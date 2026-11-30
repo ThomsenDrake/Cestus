@@ -525,6 +525,7 @@ recorded a response-validation failure and a human approved a new job after
 that failure. Rerunning the failed job does not resend, and a dispatch with an
 uncertain outcome or no recorded failure still blocks resends. Switching the
 engine and switching back reuses validated windows from the pinned model.
+To recover a rejected file in workspace Mistral mode, use a new per-file approval.
 
 `poppler-with-approval` is the previous path. Poppler parses PDFs. Mistral runs
 only after `approve-mistral-ocr` for that file's exact bytes. Images have no
