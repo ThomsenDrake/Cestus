@@ -12,6 +12,30 @@ import {
 } from "../src/mistral-ocr.js";
 
 const recorded = JSON.parse(readFileSync(new URL("./fixtures/mistral-ocr-page.json", import.meta.url), "utf8")) as unknown;
+const unannotated = {
+  pages: [{
+    index: 1,
+    markdown: "Synthetic document.",
+    images: [],
+    tables: [],
+    hyperlinks: [],
+    header: null,
+    footer: null,
+    dimensions: { dpi: 93, height: 1023, width: 791 },
+    confidence_scores: {
+      word_confidence_scores: [
+        { text: "Synthetic", confidence: 0.99, start_index: 0 },
+        { text: "document.", confidence: 0.99, start_index: 10 }
+      ],
+      average_page_confidence_score: 0.99,
+      minimum_page_confidence_score: 0.99
+    },
+    blocks: []
+  }],
+  model: "mistral-ocr-2512",
+  document_annotation: null,
+  usage_info: { pages_processed: 1, doc_size_bytes: 110952 }
+};
 const region = "Mistral processes this file in the European Union under the operator's published retention schedule.";
 
 describe("Mistral OCR contract", () => {
@@ -34,7 +58,7 @@ describe("Mistral OCR contract", () => {
     const bytes = Buffer.from("%PDF-1.4\n%%EOF\n");
     const body = JSON.parse(buildMistralOcrRequestBody({ mediaType: "application/pdf", bytes, pages: [0, 1, 2] })) as Record<string, unknown>;
     expect(body).toMatchObject({
-      model: "mistral-ocr-latest",
+      model: "mistral-ocr-2512",
       document: { type: "document_url", document_url: `data:application/pdf;base64,${bytes.toString("base64")}` },
       pages: [0, 1, 2],
       table_format: "markdown",
@@ -46,7 +70,8 @@ describe("Mistral OCR contract", () => {
     });
     expect(body).not.toHaveProperty("document_annotation_prompt");
     expect(body).not.toHaveProperty("bbox_annotation_format");
-    const image = JSON.parse(buildMistralOcrRequestBody({ mediaType: "image/png", bytes: Buffer.from([0x89, 0x50, 0x4e, 0x47]) })) as { document: { image_url: { url: string } } };
+    const image = JSON.parse(buildMistralOcrRequestBody({ mediaType: "image/png", bytes: Buffer.from([0x89, 0x50, 0x4e, 0x47]) })) as { model: string; document: { image_url: { url: string } } };
+    expect(image.model).toBe("mistral-ocr-2512");
     expect(image.document.image_url.url).toMatch(/^data:image\/png;base64,/);
   });
 
@@ -76,6 +101,20 @@ describe("Mistral OCR contract", () => {
       windowId: "win_0_0"
     });
     expect(artifact.ocrBlocks?.[0]?.invocationId).not.toBe(artifact.ocrBlocks?.[0]?.windowId);
+  });
+
+  it("accepts the null document annotation returned for an unannotated request", () => {
+    expect(validateMistralOcrResponse(unannotated, [1])).toMatchObject({
+      model: "mistral-ocr-2512",
+      pages: [{ index: 1, blocks: [{ blockType: "text", content: "Synthetic document." }] }]
+    });
+  });
+
+  it("still rejects unsolicited document annotations and an alias-only model", () => {
+    expect(() => validateMistralOcrResponse({ ...unannotated, document_annotation: "{}" }, [1]))
+      .toThrow("Mistral OCR response failed validation (schema).");
+    expect(() => validateMistralOcrResponse({ ...unannotated, model: "mistral-ocr-latest" }, [1]))
+      .toThrow("Mistral OCR response failed validation (model).");
   });
 
   it("accepts a table, null dimensions, and a string image annotation", () => {
