@@ -9,7 +9,7 @@ import { createIngestionRuntime } from "../src/runtime.js";
 import { extractionFailureMessages } from "../src/extraction.js";
 import { buildIngestionProjection } from "../src/projection.js";
 import { composeMistralOcrArtifact, validateMistralOcrResponse, type MistralOcrCall } from "../src/mistral-ocr.js";
-import { mistralOcrParseJobId } from "../src/mistral-ocr-job.js";
+import { mistralOcrParseJobId } from "../src/ocr-approval.js";
 import { LocalParseService } from "../src/parser.js";
 import { syntheticPdf } from "./fixtures/synthetic-pdf.js";
 import { createFakeMountedWorkspace } from "./runtime-test-helpers.js";
@@ -200,7 +200,8 @@ describe("approved Mistral OCR", () => {
     const command = { evidenceId: evidence.evidenceId, acknowledgedCallCount: 1 };
     const first = await runtime.approveMistralOcr(approval);
     if (!first.ok) throw new Error(first.error.message);
-    const earlier = await runtime.approveMistralOcr({ ...approval, regionRetention: `${disclosure} The operator reviewed the terms twice.` });
+    const earlierApproval = { ...approval, regionRetention: `${disclosure} The operator reviewed the terms twice.` };
+    const earlier = await runtime.approveMistralOcr(earlierApproval);
     if (!earlier.ok) throw new Error(earlier.error.message);
     const invalid = { ...recorded, document_annotation: "unexpected" };
     client.recognize.mockResolvedValueOnce(invalid);
@@ -212,6 +213,9 @@ describe("approved Mistral OCR", () => {
     expect(client.recognize).toHaveBeenCalledTimes(1);
     expect((await workspace.ledger.readAll()).some((event) => event.type === "ingestion.ocr.window.stored")).toBe(false);
 
+    const refreshed = await runtime.approveMistralOcr(earlierApproval);
+    if (!refreshed.ok) throw new Error(refreshed.error.message);
+    expect(refreshed.eventIds[0]).not.toBe(earlier.eventIds[0]);
     const recovery = await runtime.approveMistralOcr(approval);
     if (!recovery.ok) throw new Error(recovery.error.message);
     expect(recovery.eventIds[0]).not.toBe(first.eventIds[0]);

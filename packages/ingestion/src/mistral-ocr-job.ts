@@ -9,6 +9,7 @@ import type { AppendableKnowledgeEvent, KnowledgeEvent, KnowledgeEventOf } from 
 import type { EventLedger } from "../../ontology/src/event-ledger.js";
 import { extractionFailureMessages } from "./extraction.js";
 import type { WorkspaceBlobStore } from "./mount-contract.js";
+import { hasOcrRejectionAfter, mistralOcrParseJobId } from "./ocr-approval.js";
 import {
   assessOcrAdmission,
   composeMistralOcrArtifact,
@@ -57,10 +58,6 @@ export interface MistralOcrPlan {
 
 export type MistralOcrRefusal = "approval" | "blocked" | "limit" | "invalid-pdf" | "timeout" | "unavailable" | "unconfigured" | "storage" | "invalid" | "uncertain";
 
-export function mistralOcrParseJobId(evidenceId: string, approvalEventId: string): string {
-  return `parse_ocr_${createHash("sha256").update(`${evidenceId}\n${approvalEventId}`).digest("hex").slice(0, 32)}`;
-}
-
 export async function approveMistralOcr(dependencies: MistralOcrJobDependencies, input: ApproveMistralOcrInput): Promise<
   | { readonly ok: true; readonly event: KnowledgeEventOf<"ingestion.ocr.approved">; readonly plan: MistralOcrPlan }
   | { readonly ok: false; readonly error: MistralOcrRefusal }
@@ -89,9 +86,8 @@ export async function approveMistralOcr(dependencies: MistralOcrJobDependencies,
   const existing = await dependencies.ledger.readStream(streamId);
   const match = existing.findLast((event): event is KnowledgeEventOf<"ingestion.ocr.approved"> =>
     event.type === "ingestion.ocr.approved" && sameApproval(event.payload, payload));
-  if (match !== undefined) {
-    const job = buildIngestionProjection(await dependencies.ledger.readAll()).parseJobs.get(mistralOcrParseJobId(input.evidenceId, match.id));
-    if (job?.state !== "failed" || job.message !== extractionFailureMessages.ocrInvalid) return { ok: true, event: match, plan };
+  if (match !== undefined && !hasOcrRejectionAfter(await dependencies.ledger.readAll(), match)) {
+    return { ok: true, event: match, plan };
   }
   try {
     const appended = await dependencies.ledger.append({

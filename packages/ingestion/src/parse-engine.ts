@@ -4,6 +4,7 @@ import {
 } from "../../ontology/src/extraction-contracts.js";
 import type { AppendableKnowledgeEvent, KnowledgeEvent, KnowledgeEventOf } from "../../ontology/src/contracts.js";
 import type { EventLedger } from "../../ontology/src/event-ledger.js";
+import { hasOcrRejectionAfter } from "./ocr-approval.js";
 
 export type ParseEngineMode = "mistral-ocr" | "poppler-with-approval";
 export type ParseEngineEvent = KnowledgeEventOf<"ingestion.parse-engine.configured">;
@@ -77,7 +78,8 @@ export async function configureParseEngine(input: {
   const streamId = parseEngineStreamId(input.workspaceId);
   const existing = await input.ledger.readStream(streamId);
   const latest = [...existing].reverse().find((event): event is ParseEngineEvent => event.type === "ingestion.parse-engine.configured");
-  if (latest !== undefined && sameEngineChoice(latest.payload, payload)) return latest;
+  if (latest !== undefined && sameEngineChoice(latest.payload, payload)
+    && (input.engine !== "mistral-ocr" || !hasOcrRejectionAfter(await input.ledger.readAll(), latest))) return latest;
   try {
     const appended = await input.ledger.append({
       type: "ingestion.parse-engine.configured",
