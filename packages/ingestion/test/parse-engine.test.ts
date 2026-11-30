@@ -26,7 +26,7 @@ function clientFor(ready: boolean | (() => boolean) = true) {
   return {
     calls,
     ready: () => (typeof ready === "function" ? ready() : ready),
-    recognize: vi.fn(async (call: MistralOcrCall) => {
+    recognize: vi.fn(async (call: MistralOcrCall): Promise<unknown> => {
       calls.push(call);
       return { ...structuredClone(recorded), model: "mistral-ocr-2512" };
     })
