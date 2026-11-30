@@ -12,7 +12,11 @@ import type { FixtureHelixRow } from "./fixture-helix-read-client.js";
 /**
  * 21-row baseline built from the 2026-11-28 T5600 hand score. This is not a
  * live-corpus test: passage text is hand-quoted, not stored PDF bytes, and
- * the harness result is not the original 14/1/6 hand score. Currency and
+ * the harness result is not the original 14/1/6 hand score. Live passage text
+ * is not stored here. On the T5600, `pnpm eval:repin` (or `npm run eval:repin`)
+ * reads the ledger and loopback Helix and writes
+ * `packages/agent/fixtures/i4-live-t5600.pinned.json` labeled `live-t5600-pinned`.
+ * Currency and
  * trailing zeros match, so $12.50 is 12.5, but the invoice glosses are still
  * not exact spans. Only the 48-hour ICE-hold row is out of context.
  *
