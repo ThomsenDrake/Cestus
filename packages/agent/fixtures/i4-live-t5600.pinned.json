@@ -1,0 +1,1018 @@
+{
+  "schemaVersion": "i4-harness-fixture.v1",
+  "label": "live-t5600-pinned",
+  "databaseName": "ws_i4_corridor",
+  "generatedAt": "2026-11-30T00:29:44.332Z",
+  "ledgerWatermark": {
+    "revision": 240,
+    "lastEventId": "evt_e851461524ab4d6ab17b7fba25d7b662",
+    "logDigest": "sha256:65f8804d567ebda21262aa501e97f50ed413aa6298964660fad56080ff7c5076"
+  },
+  "ledgerEventIds": [
+    "evt_be4f01ebad544dca9f5f28b961200a82",
+    "evt_0acdbf854d804ea1b119571267f4564a",
+    "evt_83f540a137a649e58642e4571a1b0edf",
+    "evt_6b13f86af7304a029ee3f544196564fb",
+    "evt_647813f460814db8a31d86593b48d077",
+    "evt_2b6b54bc2a4d421c9f95ba3daf759e26",
+    "evt_8de0123aaa6e48db86322c3f58f2d1d0",
+    "evt_469215d1ca3c40c587715d1f26f2858a",
+    "evt_be33d18cc6fd44a989cd3d18a665e3f2",
+    "evt_c3917e4c26cc420db8627797a5371914",
+    "evt_7132d458b746462fb9a260289432330d",
+    "evt_1e41caa8f6d44b50833097c40b806cbd",
+    "evt_a9f2a8240d52428ba467f7347d2b6da8",
+    "evt_91ab3f062755454da44d08b98f7d0fc7",
+    "evt_f4f977abeb3f4fb786ea35f8f1484d6f",
+    "evt_5c15ec5f8ec64fa79fa2b92c3378b7ef",
+    "evt_c455ddabdbf24aa8953d72c0f3902835",
+    "evt_d7dd654d01114a6bafde9b7bd9826cf1",
+    "evt_c1241e61103147448357b2e62e74b52b",
+    "evt_ba5aeb38425447159006690d04c17d75",
+    "evt_efd75be40e5c4711a87d17533f9f8878",
+    "evt_6cf6ef0a3f4d4fde87d044469e0a2d84",
+    "evt_8d61662b27ee460f9ffa9a1dbb801103",
+    "evt_0aa1ee1f92224a0382c55a234cf022d5",
+    "evt_512d4b06ea0549128a518e5462590749",
+    "evt_df321206999947b483173fe646ce83e8",
+    "evt_bbb89a66efce4346a493e27a00791932",
+    "evt_747823d8fc1f4c50ae8cc922275755b2",
+    "evt_7d232176b1034632ae9ddb4caf2ed277",
+    "evt_5956a2369a4e45839a7d0f8942607224",
+    "evt_b344b8c488fb4838b0682f15d80085ac",
+    "evt_752ef6ac1b5747b89a1fa4cbdfcaca0f",
+    "evt_d8bd35826bb64ef49844297b2f0e6b77",
+    "evt_9785a98155944f8d8719bc6d17d91a66",
+    "evt_c3158e187efb437fb66434c41bda294b",
+    "evt_4c01380529dd4323a3607e1ebdcc3311",
+    "evt_f1930a2d5e5e47d59aa1e789f4352b20",
+    "evt_9508c3960b8e4be38b8ed4fc2b357389",
+    "evt_ead6590318c84277be19fd126c9f6a50",
+    "evt_2297ddc2c3e245499076ab01aae97190",
+    "evt_696085d3449248458c6c6637d771bdbe",
+    "evt_5560ce22b52e48d29843e016005ff968",
+    "evt_6037d8776ce34686a24c2019d584370b",
+    "evt_03e5528d8de84d119612873be4693610",
+    "evt_9e174c5c1ce442f4835cc4b826b444ed",
+    "evt_7411808f74d94b99878041f72e5f7a60",
+    "evt_ec0c8b3ed65e487389ad23e41274d58f",
+    "evt_0a4c2e608d8444ebb419e197b9643166",
+    "evt_0993079b751e4e948d4ca1ecf8676c1c",
+    "evt_4f9fbf29a788436a89c7470bbded9526",
+    "evt_c88b44e7b3a04021bebff7171c669dab",
+    "evt_9d3d4249d7c9439daa757b0123cb593b",
+    "evt_977033bdb5a04a2786e762a192557e29",
+    "evt_23291378e8a8499f8656617088d5a17f",
+    "evt_6bd4300570e9450c9f1a0e36f960e6b4",
+    "evt_e2dfdb3c7c87495a8a81dd881e871ab7",
+    "evt_e207aa1d9a1544dca8af50c1327c458b",
+    "evt_ac2e4fd84ef2424298f38ec7d9962720",
+    "evt_4ce3dbad09f843ec935a27aed0893e9a",
+    "evt_9f662ad699bd4f678cca6929fc472bb0",
+    "evt_37ee20dd54e142dbb0cf93578477ca42",
+    "evt_1047273c53164db2b5a03ae044a01c44",
+    "evt_8709e4f3ff74436589536cef7a19ec05",
+    "evt_40360edb2bf84160ad36b45183762053",
+    "evt_4152c940d3764285b6c842d881c68ab0",
+    "evt_f2bd05747db946caa0a9bbffcba4d521",
+    "evt_ffd344155ea443b99abf01be5a06dd48",
+    "evt_c6f8ddce04f742dcb8043b019bfc8381",
+    "evt_ec32996d5a1949788d3e839079d4832c",
+    "evt_a5e55b16ba3a4ef184bad1a27f8b0966",
+    "evt_029e9bb33c3147d08930402824f2ea92",
+    "evt_6a5ff7d2935c4177b53de73e67306d05",
+    "evt_bdc6bbebd7d5478bb456a321ba081251",
+    "evt_525ce9a237894973ba9123976ddf8d9b",
+    "evt_dfb3991e923a4faa9b25918c53fb1d13",
+    "evt_c6bacf7e8c694690b627424a5bb0630a",
+    "evt_289ae932a9ec4780a90ac4355666b624",
+    "evt_df87d43ae47e494baa822e31d8c6e79b",
+    "evt_509118a3bd41485fac35613efa932686",
+    "evt_ec12e66abea44a1e97caf7cd08200f10",
+    "evt_05e64f7a6f4a4b7b9370bc170dcd03d3",
+    "evt_8dd70d1ee3864ed1a928e6eb320bfc63",
+    "evt_6f9beb9012eb462289a0e74c670a00bf",
+    "evt_6444d92196b74385946cb29f4b487d30",
+    "evt_109b647ea4284972974aeeaeeeb1bbfd",
+    "evt_f2f00795decb403887eee6b29c0605bc",
+    "evt_bb670ed5675a40c694a4245c74bd5ac0",
+    "evt_856a94fc2dab4499b485841140572bc1",
+    "evt_eb99823e6ce94aa39da99eeadf746147",
+    "evt_68245592423643659871eabd47d6007d",
+    "evt_15c3f3965c9e47e3ad4b9a2081a9fac3",
+    "evt_215dac5a49904e0896752c96c81e70c6",
+    "evt_0d93a13168ae47b5beddd2b4834358c8",
+    "evt_3bc479e1964e42f5b5dc21f5c382539c",
+    "evt_ecfdb1ba77af4a8fa6d4d700f95158fc",
+    "evt_87c4e1047e03488daa5814d209e9edc2",
+    "evt_35fe9bf98ef6415a83371ad369840618",
+    "evt_9a8a54ce25ae4b7d9cfa6190a8969914",
+    "evt_903ca6b442b44524a8850226340df58d",
+    "evt_5b3cac6721374451a383b53346cf3019",
+    "evt_8043d7c78714401c8b860b4bba4ef57a",
+    "evt_893eb2f0613e48d88fa83af1a08cf0a0",
+    "evt_b0986b946d19444f80e8555c003cfece",
+    "evt_6b853919319841bfbbb1c37edcd16635",
+    "evt_5dd509b18ed7466a9d6a1481e1e3811b",
+    "evt_7f594f4b9d9a4a1881784fe5e4a54838",
+    "evt_338998c6d1d5492f8e2395ccc5a71ccc",
+    "evt_482d3e61dd7c4da1bec3d52a66503c8a",
+    "evt_9c6028cd711a4e72985a2c75413a5c18",
+    "evt_73ccb950a0574b338c7aed081c3e87ca",
+    "evt_94381bb2cc3f44ddb5ab3df33692cd18",
+    "evt_a9cd83970aa241e488699ac20a75b6d3",
+    "evt_b2c03cf66e1c42a2858c705b056dba1d",
+    "evt_cc7db22464bf43419f632264d43aa985",
+    "evt_2a3bb049cae447bda3d0e6d15342034b",
+    "evt_30d5fca7499744baab8c78a871eb714b",
+    "evt_5d78ed3f392e4e45a7530c80dcd01bc2",
+    "evt_8ac2938908424b428e3ad74213f302fa",
+    "evt_fcea9a3d45ae4fe6a82bac1b937c71d9",
+    "evt_8f5cb64e9f23428fa85666e9f296e328",
+    "evt_2e09afa5d2a149cb90117470250dfddf",
+    "evt_5edfe4d45017412fb38b21f9b9da23eb",
+    "evt_0a4b8e7ec54b4978be420d98e58ce21a",
+    "evt_1bcedd31ccc74a60aa4c03ec83c064bb",
+    "evt_ee4afa5cc383420fa3df987c9c4d4ef3",
+    "evt_88c203c07d39418f873f6487519e1ed3",
+    "evt_cf0e7ba0713447ceaa980885dbc1dfc5",
+    "evt_573aee6b02e84c3db8125ab67c5c5cc2",
+    "evt_58572cea29ee4ba5b7c09a65f337146e",
+    "evt_454672445974405b8a495396b3253c3d",
+    "evt_23a1db8e25174072bda057592b3822f8",
+    "evt_c5e820ea194443b18c17b3f599a80c8e",
+    "evt_1b783172cecb4403bd0ff9ab398a3f9b",
+    "evt_fd1435b5038f44a2b3e1cedc9c3ba722",
+    "evt_4c67d165cf914a1dabbc574f4ed504ea",
+    "evt_ea505b081ad644a58d6acad661b5633c",
+    "evt_814377530a554d839f0d522ad9427dda",
+    "evt_8febd0ab8429415789ddec930c1ccdb6",
+    "evt_e05fe08266d1487e91a8ee0fea660f3e",
+    "evt_e20df61c0ae24e7a86c90d8a5bda3975",
+    "evt_116d228013eb4cadb32c8262ce863620",
+    "evt_227cf5eae4ef412a88678d1e9f126de3",
+    "evt_3e8e0ae320ac41aca51c88faaea2f9fc",
+    "evt_42a199d51eff4d8c9086273987166933",
+    "evt_82c2c45ed5aa4787bc8c9561d1f5af6e",
+    "evt_1e32f5e335a6400eb677d0fce85a2dd6",
+    "evt_e031052346fa4d69bd1b98bec1b04d50",
+    "evt_5b8a6f90529148dcbffd1b12b3625406",
+    "evt_3cdb8d2bcf594b9181c13f54661ea49a",
+    "evt_ba8417d177674fcca035567c5e567396",
+    "evt_43623ecd907146a49c7df75473623fa1",
+    "evt_035ba03717fc4cadbbd3a36d0188cfdf",
+    "evt_9a0a1ebb1fb04f408abd567923c18ad5",
+    "evt_1959036d5c8e4322bf7ed24377e5e1e2",
+    "evt_f45fe42641ae4f50bd8579638295782b",
+    "evt_efe97021db4a4fb5b6ce65652f7449c4",
+    "evt_9db9eef43d774bdd802d07d9991bd9bc",
+    "evt_b545023dfe29457d87ee38c8b706a939",
+    "evt_082c4ecd2d214fd3a2845ec4c3777c81",
+    "evt_a68db0e5074e468ca137f5ff098bacd8",
+    "evt_11f9e6d38ebe4f78acbe7746c3a73df8",
+    "evt_9b2d8ebdba9841d999b5f2833ce924bc",
+    "evt_9298079b0aed4b9096f4898a2457df52",
+    "evt_652b6d586b094dabaec125e618661d10",
+    "evt_3a84ed3f92f04e96826053559c4897f3",
+    "evt_70d9b2b5737443a39f8079c701b0e787",
+    "evt_a0dfa51c5f9d4b80abdb1f4c9300db57",
+    "evt_76ac60e874ca446489b9e6167e79662a",
+    "evt_aa8a3ca3a97648c5bebce479e7ed834a",
+    "evt_fa13fd663b7f4ee59e53b72a9152e3c4",
+    "evt_0e467974734545b59e36343894b00f0d",
+    "evt_dafd1f8ef8df40819bf9c7b3e6873441",
+    "evt_78d2fc678be24bb18d86015a54296048",
+    "evt_ed8359c4eab143779296deb26e61087d",
+    "evt_87403ef95f694246aa2302cb1071b439",
+    "evt_fc8ab06d8bf84364bb28c4ebc5cdfbac",
+    "evt_25528a1e6887425cb4a89e0c57f847dc",
+    "evt_39eec37af9eb44b5b3ba78a340f04f3a",
+    "evt_9a07743b0db3422b8e966ae4ff18d368",
+    "evt_93738dc174dc4a7ead8b319b119fe20b",
+    "evt_5d9c787ef6e7467b9e837dbefe0fa25c",
+    "evt_84237c3d427747ec9157364efa2131ff",
+    "evt_6897eeb487d8411283a4cc427981d36f",
+    "evt_57bd40a0ff234029856771f5ef137c20",
+    "evt_fa456e12f29342e6b78fe6ee9ae2a2d3",
+    "evt_5009788997a24180a46d5f5d684e7014",
+    "evt_1919b91d3d0b48f091ded32143fb2055",
+    "evt_b869e542d294451c8adcd60555acb2a9",
+    "evt_7bf034ecd09941c3a91b8ebe732a2b7a",
+    "evt_bbf7570d27c3421a8d41d6b9e94312be",
+    "evt_da7648202a8549f69ba6825183cbe62d",
+    "evt_9dbc8f2d67c74f4eb4d7a9b6c3d6c78e",
+    "evt_8a9b165da7bc403f99fff5ca015ec896",
+    "evt_88709a43253a489eac793ab415081422",
+    "evt_399491cd54d94adeb80876d6b7a3e0e4",
+    "evt_95b3d1a304dc45e9a2e0423c4cf742ca",
+    "evt_d969be14ed22455f87e3649c33fa1689",
+    "evt_d48de0864d894b36b36c714599309b2f",
+    "evt_76d3fc84bda54807b55bf8c9d70fe1ee",
+    "evt_16b9c49438204b29aac846cc6899017c",
+    "evt_3ada5cfce2e9469b95a680cac58c294f",
+    "evt_6b0b43024af7453894a5a8be469fe506",
+    "evt_15627c8a826049a5b37d6d0e6489866e",
+    "evt_66ac64e260c8433497554db8a4176f13",
+    "evt_4b6ec52deb5f4c30927559834c2cf744",
+    "evt_ea5539fb11714a6d953bcb93c12d6b2c",
+    "evt_a4f5d5a2da834c199d189d1e0c214e69",
+    "evt_482f5f12d7b64e89ab576b1ac558bda0",
+    "evt_6243b7ec569a4cb181dd73ffb61cd3d6",
+    "evt_e60bc28476f94631a304a2658b3cebaa",
+    "evt_4fa1066e18a9454990d814eeaf3373ee",
+    "evt_af3a5df2c69440b0b4567bb0c0a9470c",
+    "evt_b7302ccdd4ea4419b63ebf8a65939f5b",
+    "evt_023ef5e91a164f0c8947a7463f65b28c",
+    "evt_5624a48cb4a34235ad13aebcf4f5ca88",
+    "evt_a5a0525715b94624876014a621903f48",
+    "evt_77c910c263274f0c81e831e1ce2c7e56",
+    "evt_41a6676b2a6944d89022297c9f516561",
+    "evt_b233ee18e0e048ac882abf4eac18e347",
+    "evt_73af8ccafc0948109c9287215e239fca",
+    "evt_af7eb0cc9eac4c20bc2fcb45b1efe52c",
+    "evt_02ae61c46f7447a79f0a339ef3f0caa3",
+    "evt_82c05e54bad4469cbdb993a9653cb5e0",
+    "evt_c584f62b7a1044059b1ad9d34ec72be9",
+    "evt_5fb6bee20fbe41b09af509c6b373f23e",
+    "evt_45f828e48b144c17b9a08c7084917462",
+    "evt_35ab68f5b0314cab80299f60d2af0bf3",
+    "evt_07d74778f12841b29a78e91bba8ac683",
+    "evt_fb4fab2e48064a8086c6ba081f06cdfa",
+    "evt_1be1742385e442dabecf00300aa12811",
+    "evt_39f09a8ec42f4f2284446d77afec697c",
+    "evt_04a1af37c7164248bb72021143fb7bfa",
+    "evt_265f20e79c5f468fb2d30caa345897d1",
+    "evt_1255f567895a452cb4572b606eb1d1d4",
+    "evt_da5f75a9faf7441f8f63162aeddf92a7",
+    "evt_03cd4fdd698d47a288bff7af0b192577",
+    "evt_6005033a62b8429f85cac6d064d9f2c5",
+    "evt_1e1b5fe65b0f4481b265d8b68875e3b6",
+    "evt_0c83f2f0dec94f96bdd79bc3156b635f",
+    "evt_e851461524ab4d6ab17b7fba25d7b662"
+  ],
+  "questions": [
+    "Which agencies in the loaded corpus have text-layer evidence of a 287(g) agreement or related program (WSO / Task Force), and what model or program type is described?",
+    "What do the text-bearing records say about 48-hour or 72-hour ICE holds and IGSA/IGA arrangements involving Seminole County Sheriff and Orange County?",
+    "What labor or copy-fee totals appear on text-bearing public-records invoices for ICE-related requests at Orange County and Osceola County Corrections?"
+  ],
+  "queries": [
+    {
+      "queryId": "q1",
+      "terms": [
+        "287(g)",
+        "287g",
+        "WSO",
+        "Task Force Model"
+      ],
+      "minAgencies": 2
+    },
+    {
+      "queryId": "q2",
+      "terms": [
+        "72-hour",
+        "72 hour",
+        "48-hour",
+        "48 hour",
+        "IGSA",
+        "IGA under"
+      ],
+      "minAgencies": 2
+    },
+    {
+      "queryId": "q3",
+      "terms": [
+        "Total Estimate",
+        "Total Due",
+        "Deposit Due",
+        "CORR-2026-300",
+        "PRR-163721",
+        "PRR-162016"
+      ],
+      "minAgencies": 2
+    }
+  ],
+  "passages": [
+    {
+      "passageId": "passage:ev_ing_695e1ef675444a018f7682d78df18f14c878a6b77cc0351f8fb561344e4c54af:parse_imp_osceola_001_extraction_v2_75a1c3d9285a984fdb85acd2e23b1f17245a6fc218587a443939e8113f66782b:9",
+      "evidenceId": "ev_ing_695e1ef675444a018f7682d78df18f14c878a6b77cc0351f8fb561344e4c54af",
+      "extractionId": "parse_imp_osceola_001_extraction_v2_75a1c3d9285a984fdb85acd2e23b1f17245a6fc218587a443939e8113f66782b",
+      "contentHash": "sha256:75a1c3d9285a984fdb85acd2e23b1f17245a6fc218587a443939e8113f66782b",
+      "sourceCollectionId": "src_osceola_corrections",
+      "sourcePath": "cestus://ingestion/source-collections/src_osceola_corrections/imports/imp_osceola_001/content/75a1c3d9285a984fdb85acd2e23b1f17245a6fc218587a443939e8113f66782b",
+      "sourceFile": "75a1c3d9285a984fdb85acd2e23b1f17245a6fc218587a443939e8113f66782b",
+      "agencyName": "Osceola County Corrections",
+      "page": 1,
+      "passageIndex": 9,
+      "locator": "{\"kind\":\"pdf\",\"page\":1,\"block\":10,\"start\":1050,\"end\":1134}",
+      "text": "                                                                  Total Due: $800.10",
+      "spanHash": "sha256:082be77e5b5de24f1baf814041613044cc05ba73422d469b77961460420afc28",
+      "quoteHash": "sha256:082be77e5b5de24f1baf814041613044cc05ba73422d469b77961460420afc28"
+    },
+    {
+      "passageId": "passage:ev_ing_7f7d80f06c805e710bfe8abfe1323777d595a88a2e6ed92251cd664d836924b6:parse_imp_osceolaroot_002_extraction_v2_9e852cb33313d2e8f40c14a01eb5ae87a9d0433903931fb0a43f0c0d211985e5:0",
+      "evidenceId": "ev_ing_7f7d80f06c805e710bfe8abfe1323777d595a88a2e6ed92251cd664d836924b6",
+      "extractionId": "parse_imp_osceolaroot_002_extraction_v2_9e852cb33313d2e8f40c14a01eb5ae87a9d0433903931fb0a43f0c0d211985e5",
+      "contentHash": "sha256:9e852cb33313d2e8f40c14a01eb5ae87a9d0433903931fb0a43f0c0d211985e5",
+      "sourceCollectionId": "src_osceola_county",
+      "sourcePath": "cestus://ingestion/source-collections/src_osceola_county/imports/imp_osceolaroot_001/content/9e852cb33313d2e8f40c14a01eb5ae87a9d0433903931fb0a43f0c0d211985e5",
+      "sourceFile": "9e852cb33313d2e8f40c14a01eb5ae87a9d0433903931fb0a43f0c0d211985e5",
+      "agencyName": "Osceola County Sheriff's Office",
+      "page": 1,
+      "passageIndex": 0,
+      "locator": "{\"kind\":\"pdf\",\"page\":1,\"block\":1,\"start\":0,\"end\":108}",
+      "text": "                             MEMORANDUM OF AGREEMENT\n                                287(g) Task Force Model",
+      "spanHash": "sha256:3705196f1f1a2e220cb8abee280527968daf1b4cbf8efe18d2e448e6dd8f7376",
+      "quoteHash": "sha256:3705196f1f1a2e220cb8abee280527968daf1b4cbf8efe18d2e448e6dd8f7376"
+    },
+    {
+      "passageId": "passage:ev_ing_7f7d80f06c805e710bfe8abfe1323777d595a88a2e6ed92251cd664d836924b6:parse_imp_osceolaroot_002_extraction_v2_9e852cb33313d2e8f40c14a01eb5ae87a9d0433903931fb0a43f0c0d211985e5:37",
+      "evidenceId": "ev_ing_7f7d80f06c805e710bfe8abfe1323777d595a88a2e6ed92251cd664d836924b6",
+      "extractionId": "parse_imp_osceolaroot_002_extraction_v2_9e852cb33313d2e8f40c14a01eb5ae87a9d0433903931fb0a43f0c0d211985e5",
+      "contentHash": "sha256:9e852cb33313d2e8f40c14a01eb5ae87a9d0433903931fb0a43f0c0d211985e5",
+      "sourceCollectionId": "src_osceola_county",
+      "sourcePath": "cestus://ingestion/source-collections/src_osceola_county/imports/imp_osceolaroot_001/content/9e852cb33313d2e8f40c14a01eb5ae87a9d0433903931fb0a43f0c0d211985e5",
+      "sourceFile": "9e852cb33313d2e8f40c14a01eb5ae87a9d0433903931fb0a43f0c0d211985e5",
+      "agencyName": "Osceola County Sheriff's Office",
+      "page": 4,
+      "passageIndex": 37,
+      "locator": "{\"kind\":\"pdf\",\"page\":4,\"block\":8,\"start\":1983,\"end\":2498}",
+      "text": "Authorization of participating LEA personnel to act pursuant to this MOA may be revoked at any\ntime and for any reason by ICE or the LEA . Such revocation will require notification to the other\nparty to this MOA within 48 hours. The chief officer of the LEA and ICE will be responsible for\nnotification of the appropriate personnel in their respective agencies. The termination of this MOA,\npursuant to Section XVIII below, shall constitute revocation of all immigration enforcement\nauthorizations delegated herein.",
+      "spanHash": "sha256:0107a8c97bee40d9fd4aef66fb46c0f2ebf00159474a05c373b9b893c026ab05",
+      "quoteHash": "sha256:0107a8c97bee40d9fd4aef66fb46c0f2ebf00159474a05c373b9b893c026ab05"
+    },
+    {
+      "passageId": "passage:ev_ing_7f7d80f06c805e710bfe8abfe1323777d595a88a2e6ed92251cd664d836924b6:parse_imp_osceolaroot_002_extraction_v2_9e852cb33313d2e8f40c14a01eb5ae87a9d0433903931fb0a43f0c0d211985e5:65",
+      "evidenceId": "ev_ing_7f7d80f06c805e710bfe8abfe1323777d595a88a2e6ed92251cd664d836924b6",
+      "extractionId": "parse_imp_osceolaroot_002_extraction_v2_9e852cb33313d2e8f40c14a01eb5ae87a9d0433903931fb0a43f0c0d211985e5",
+      "contentHash": "sha256:9e852cb33313d2e8f40c14a01eb5ae87a9d0433903931fb0a43f0c0d211985e5",
+      "sourceCollectionId": "src_osceola_county",
+      "sourcePath": "cestus://ingestion/source-collections/src_osceola_county/imports/imp_osceolaroot_001/content/9e852cb33313d2e8f40c14a01eb5ae87a9d0433903931fb0a43f0c0d211985e5",
+      "sourceFile": "9e852cb33313d2e8f40c14a01eb5ae87a9d0433903931fb0a43f0c0d211985e5",
+      "agencyName": "Osceola County Sheriff's Office",
+      "page": 7,
+      "passageIndex": 65,
+      "locator": "{\"kind\":\"pdf\",\"page\":7,\"block\":6,\"start\":717,\"end\":1371}",
+      "text": "Participating LEA personnel will be treated as Federal employees for purposes ofthe Federal Tort\nClaims Act, 28 U.S.C. § 1346(b)(I), 2671-2680, and worker's compensation claims, 5 U.S.C.\n§ 810 I et seq., when performing a function on behalf of ICE as authorized by this MOA. See 8\nU.S.C. § I 357(g)(7); 28 U.S.C. § 2671. In addition, it is the understanding of the parties to this\nMOA that participating LEA personnel performing a function on behalf of ICE authorized by this\nMOA will be considered acting under color of federal authority for purposes of determining\nliability and immunity from suit under federal or state law. See 8 U.S.C. § 1357(g)(8).",
+      "spanHash": "sha256:74aa993ae3aefdaac5b6859bf6f7ba0411595b5bd62902e08a0bea9e19ad2bb2",
+      "quoteHash": "sha256:74aa993ae3aefdaac5b6859bf6f7ba0411595b5bd62902e08a0bea9e19ad2bb2"
+    },
+    {
+      "passageId": "passage:ev_ing_7f7d80f06c805e710bfe8abfe1323777d595a88a2e6ed92251cd664d836924b6:parse_imp_osceolaroot_002_extraction_v2_9e852cb33313d2e8f40c14a01eb5ae87a9d0433903931fb0a43f0c0d211985e5:79",
+      "evidenceId": "ev_ing_7f7d80f06c805e710bfe8abfe1323777d595a88a2e6ed92251cd664d836924b6",
+      "extractionId": "parse_imp_osceolaroot_002_extraction_v2_9e852cb33313d2e8f40c14a01eb5ae87a9d0433903931fb0a43f0c0d211985e5",
+      "contentHash": "sha256:9e852cb33313d2e8f40c14a01eb5ae87a9d0433903931fb0a43f0c0d211985e5",
+      "sourceCollectionId": "src_osceola_county",
+      "sourcePath": "cestus://ingestion/source-collections/src_osceola_county/imports/imp_osceolaroot_001/content/9e852cb33313d2e8f40c14a01eb5ae87a9d0433903931fb0a43f0c0d211985e5",
+      "sourceFile": "9e852cb33313d2e8f40c14a01eb5ae87a9d0433903931fb0a43f0c0d211985e5",
+      "agencyName": "Osceola County Sheriff's Office",
+      "page": 8,
+      "passageIndex": 79,
+      "locator": "{\"kind\":\"pdf\",\"page\":8,\"block\":12,\"start\":1669,\"end\":1884}",
+      "text": "This MOA becomes effective upon signature of both parties and will remain in effect until either\nparty terminates or suspends the MOA. Termination by the LEA shall be provided, in writing, to\nthe local Field Office.",
+      "spanHash": "sha256:161267d35a984733e7cdb1ef2e6bbdfba5ee1689250ee0b7bb269ee82a95b1f5",
+      "quoteHash": "sha256:161267d35a984733e7cdb1ef2e6bbdfba5ee1689250ee0b7bb269ee82a95b1f5"
+    },
+    {
+      "passageId": "passage:ev_ing_7f7d80f06c805e710bfe8abfe1323777d595a88a2e6ed92251cd664d836924b6:parse_imp_osceolaroot_002_extraction_v2_9e852cb33313d2e8f40c14a01eb5ae87a9d0433903931fb0a43f0c0d211985e5:88",
+      "evidenceId": "ev_ing_7f7d80f06c805e710bfe8abfe1323777d595a88a2e6ed92251cd664d836924b6",
+      "extractionId": "parse_imp_osceolaroot_002_extraction_v2_9e852cb33313d2e8f40c14a01eb5ae87a9d0433903931fb0a43f0c0d211985e5",
+      "contentHash": "sha256:9e852cb33313d2e8f40c14a01eb5ae87a9d0433903931fb0a43f0c0d211985e5",
+      "sourceCollectionId": "src_osceola_county",
+      "sourcePath": "cestus://ingestion/source-collections/src_osceola_county/imports/imp_osceolaroot_001/content/9e852cb33313d2e8f40c14a01eb5ae87a9d0433903931fb0a43f0c0d211985e5",
+      "sourceFile": "9e852cb33313d2e8f40c14a01eb5ae87a9d0433903931fb0a43f0c0d211985e5",
+      "agencyName": "Osceola County Sheriff's Office",
+      "page": 9,
+      "passageIndex": 88,
+      "locator": "{\"kind\":\"pdf\",\"page\":9,\"block\":7,\"start\":1771,\"end\":2193}",
+      "text": "Date:    ~ ( 2 '\\ \\ Z. )                              Date:    February 26, 2025\n                                                                __ ~ ----------~\n                                                      Signa-tu_ re:::_                  -~\n                                                                               ~-- ~- - ,.:::::::::::::___\nSignature~            /(_, - --\n                     _---==---",
+      "spanHash": "sha256:a5c412048ab43761c1f5136e5d8e37e95a17e400d14926fa9815d240af8249be",
+      "quoteHash": "sha256:a5c412048ab43761c1f5136e5d8e37e95a17e400d14926fa9815d240af8249be"
+    },
+    {
+      "passageId": "passage:ev_ing_9c94cc648fc90cffb2c458e7fcf8f6abbbed6cbf566c7784ec1ede31c6b25cb4:parse_imp_orange_002_extraction_v2_1a2661e376c880da1c2b8a788527d10dd5a3dfbd4d17daf31f5834124d8e721c:1",
+      "evidenceId": "ev_ing_9c94cc648fc90cffb2c458e7fcf8f6abbbed6cbf566c7784ec1ede31c6b25cb4",
+      "extractionId": "parse_imp_orange_002_extraction_v2_1a2661e376c880da1c2b8a788527d10dd5a3dfbd4d17daf31f5834124d8e721c",
+      "contentHash": "sha256:1a2661e376c880da1c2b8a788527d10dd5a3dfbd4d17daf31f5834124d8e721c",
+      "sourceCollectionId": "src_orange_county",
+      "sourcePath": "cestus://ingestion/source-collections/src_orange_county/imports/imp_orange_001/content/1a2661e376c880da1c2b8a788527d10dd5a3dfbd4d17daf31f5834124d8e721c",
+      "sourceFile": "1a2661e376c880da1c2b8a788527d10dd5a3dfbd4d17daf31f5834124d8e721c",
+      "agencyName": "Orange County",
+      "page": 1,
+      "passageIndex": 1,
+      "locator": "{\"kind\":\"pdf\",\"page\":1,\"block\":2,\"start\":92,\"end\":876}",
+      "text": "   Name of Requestor:                             Drake Thomsen\n   Records Custodian(s):                          Information Systems & Services\n   Date Request Received:                         05/13/2026\n   Date of Invoice:                               05/14/2026\n   Phone Number or E-mail Address:               drake.t98@proton.me\n   Records Request Reference Number:              PRR- 163721\n   Document(s) Requested:                        ISS ran a County wide email search from 4/21/26 to 5/13/26\n    for the following keywords: ((\"48-hour ICE hold\" OR \"48 hour ICE hold\") OR (\"72-hour ICE hold\" OR\n   \"72 hour ICE hold\") OR (\"IGSA to BOA transition\" OR \"48 vs 72 hour hold\" OR \"ICE release\" OR\n   \"Transfer authority\")), which resulted in an approximate total of 115 emails.",
+      "spanHash": "sha256:0a2089d31f519e201144eb6e1e2038f36d659da29ba1537cab9f286e67ca6231",
+      "quoteHash": "sha256:0a2089d31f519e201144eb6e1e2038f36d659da29ba1537cab9f286e67ca6231"
+    },
+    {
+      "passageId": "passage:ev_ing_9c94cc648fc90cffb2c458e7fcf8f6abbbed6cbf566c7784ec1ede31c6b25cb4:parse_imp_orange_002_extraction_v2_1a2661e376c880da1c2b8a788527d10dd5a3dfbd4d17daf31f5834124d8e721c:5",
+      "evidenceId": "ev_ing_9c94cc648fc90cffb2c458e7fcf8f6abbbed6cbf566c7784ec1ede31c6b25cb4",
+      "extractionId": "parse_imp_orange_002_extraction_v2_1a2661e376c880da1c2b8a788527d10dd5a3dfbd4d17daf31f5834124d8e721c",
+      "contentHash": "sha256:1a2661e376c880da1c2b8a788527d10dd5a3dfbd4d17daf31f5834124d8e721c",
+      "sourceCollectionId": "src_orange_county",
+      "sourcePath": "cestus://ingestion/source-collections/src_orange_county/imports/imp_orange_001/content/1a2661e376c880da1c2b8a788527d10dd5a3dfbd4d17daf31f5834124d8e721c",
+      "sourceFile": "1a2661e376c880da1c2b8a788527d10dd5a3dfbd4d17daf31f5834124d8e721c",
+      "agencyName": "Orange County",
+      "page": 1,
+      "passageIndex": 5,
+      "locator": "{\"kind\":\"pdf\",\"page\":1,\"block\":6,\"start\":2785,\"end\":3060}",
+      "text": "   Total Estimate                                                                    $12.50\n   Deposit Due:                                                                      $12.50\n   Deposit Paid:                                                                      $0.00",
+      "spanHash": "sha256:1860b52c8fc05c44eae3e90fe90cca3868dbb9b0c93f1381c4a038cb88834505",
+      "quoteHash": "sha256:1860b52c8fc05c44eae3e90fe90cca3868dbb9b0c93f1381c4a038cb88834505"
+    },
+    {
+      "passageId": "passage:ev_ing_b7c81985d8c40ef45326988774188a5e39d5c4cc4a1779fac4be6323c9685129:parse_imp_seminole_002_extraction_v2_16fc714a8252f7ac52ce1d257f4cad18e0327751fa1317fccfe5c1cbda366c91:641",
+      "evidenceId": "ev_ing_b7c81985d8c40ef45326988774188a5e39d5c4cc4a1779fac4be6323c9685129",
+      "extractionId": "parse_imp_seminole_002_extraction_v2_16fc714a8252f7ac52ce1d257f4cad18e0327751fa1317fccfe5c1cbda366c91",
+      "contentHash": "sha256:16fc714a8252f7ac52ce1d257f4cad18e0327751fa1317fccfe5c1cbda366c91",
+      "sourceCollectionId": "src_seminole_sheriff",
+      "sourcePath": "cestus://ingestion/source-collections/src_seminole_sheriff/imports/imp_seminole_001/content/16fc714a8252f7ac52ce1d257f4cad18e0327751fa1317fccfe5c1cbda366c91",
+      "sourceFile": "16fc714a8252f7ac52ce1d257f4cad18e0327751fa1317fccfe5c1cbda366c91",
+      "agencyName": "Seminole County Sheriff",
+      "page": 62,
+      "passageIndex": 641,
+      "locator": "{\"kind\":\"pdf\",\"page\":62,\"block\":3,\"start\":94,\"end\":332}",
+      "text": "   Main Email (Depth: 0)\n   From: \"Lopez-Vega, Juan A\" <Juan.A.Lopez-Vega@ice.dhs.gov>\n   To: \"Klein, Mary\" <MAKlein@seminolesheriff.org>\n   Subject: FW: 287g/Warrant Service Officer (WSO) program.\n   Date: Thu, 13 Oct 2022 19:52:31 +0000",
+      "spanHash": "sha256:aa3c3867b8d7c240484cdcc376b4c06846d0e9df38a4fdeb5e076c4f922a3712",
+      "quoteHash": "sha256:aa3c3867b8d7c240484cdcc376b4c06846d0e9df38a4fdeb5e076c4f922a3712"
+    },
+    {
+      "passageId": "passage:ev_ing_b7c81985d8c40ef45326988774188a5e39d5c4cc4a1779fac4be6323c9685129:parse_imp_seminole_002_extraction_v2_16fc714a8252f7ac52ce1d257f4cad18e0327751fa1317fccfe5c1cbda366c91:664",
+      "evidenceId": "ev_ing_b7c81985d8c40ef45326988774188a5e39d5c4cc4a1779fac4be6323c9685129",
+      "extractionId": "parse_imp_seminole_002_extraction_v2_16fc714a8252f7ac52ce1d257f4cad18e0327751fa1317fccfe5c1cbda366c91",
+      "contentHash": "sha256:16fc714a8252f7ac52ce1d257f4cad18e0327751fa1317fccfe5c1cbda366c91",
+      "sourceCollectionId": "src_seminole_sheriff",
+      "sourcePath": "cestus://ingestion/source-collections/src_seminole_sheriff/imports/imp_seminole_001/content/16fc714a8252f7ac52ce1d257f4cad18e0327751fa1317fccfe5c1cbda366c91",
+      "sourceFile": "16fc714a8252f7ac52ce1d257f4cad18e0327751fa1317fccfe5c1cbda366c91",
+      "agencyName": "Seminole County Sheriff",
+      "page": 64,
+      "passageIndex": 664,
+      "locator": "{\"kind\":\"pdf\",\"page\":64,\"block\":2,\"start\":30,\"end\":103}",
+      "text": "Seminole is a WSO site. They currently have 6 active certified WSO staff.",
+      "spanHash": "sha256:51c6e0f9c377bd54b92a3ba2120e8ddf8f1f4f46741c3aa28c71053951b7e75f",
+      "quoteHash": "sha256:51c6e0f9c377bd54b92a3ba2120e8ddf8f1f4f46741c3aa28c71053951b7e75f"
+    },
+    {
+      "passageId": "passage:ev_ing_b7c81985d8c40ef45326988774188a5e39d5c4cc4a1779fac4be6323c9685129:parse_imp_seminole_002_extraction_v2_16fc714a8252f7ac52ce1d257f4cad18e0327751fa1317fccfe5c1cbda366c91:887",
+      "evidenceId": "ev_ing_b7c81985d8c40ef45326988774188a5e39d5c4cc4a1779fac4be6323c9685129",
+      "extractionId": "parse_imp_seminole_002_extraction_v2_16fc714a8252f7ac52ce1d257f4cad18e0327751fa1317fccfe5c1cbda366c91",
+      "contentHash": "sha256:16fc714a8252f7ac52ce1d257f4cad18e0327751fa1317fccfe5c1cbda366c91",
+      "sourceCollectionId": "src_seminole_sheriff",
+      "sourcePath": "cestus://ingestion/source-collections/src_seminole_sheriff/imports/imp_seminole_001/content/16fc714a8252f7ac52ce1d257f4cad18e0327751fa1317fccfe5c1cbda366c91",
+      "sourceFile": "16fc714a8252f7ac52ce1d257f4cad18e0327751fa1317fccfe5c1cbda366c91",
+      "agencyName": "Seminole County Sheriff",
+      "page": 87,
+      "passageIndex": 887,
+      "locator": "{\"kind\":\"pdf\",\"page\":87,\"block\":1,\"start\":0,\"end\":329}",
+      "text": "Undersheriff Hopper asked that I reach out in reference to the below. First, thank you for your offer of assistance and\nfor following up with us. We appreciate the willingness of you and your team to share\n your expertise and resources in preparing a white paper proposal for becoming an IGA under a 72-hour facility\ndesignation.",
+      "spanHash": "sha256:641997311a317439e89f1fc04d39480af3c4ccac84c23f9759fa26f66a419c75",
+      "quoteHash": "sha256:641997311a317439e89f1fc04d39480af3c4ccac84c23f9759fa26f66a419c75"
+    },
+    {
+      "passageId": "passage:ev_ing_b7c81985d8c40ef45326988774188a5e39d5c4cc4a1779fac4be6323c9685129:parse_imp_seminole_002_extraction_v2_16fc714a8252f7ac52ce1d257f4cad18e0327751fa1317fccfe5c1cbda366c91:888",
+      "evidenceId": "ev_ing_b7c81985d8c40ef45326988774188a5e39d5c4cc4a1779fac4be6323c9685129",
+      "extractionId": "parse_imp_seminole_002_extraction_v2_16fc714a8252f7ac52ce1d257f4cad18e0327751fa1317fccfe5c1cbda366c91",
+      "contentHash": "sha256:16fc714a8252f7ac52ce1d257f4cad18e0327751fa1317fccfe5c1cbda366c91",
+      "sourceCollectionId": "src_seminole_sheriff",
+      "sourcePath": "cestus://ingestion/source-collections/src_seminole_sheriff/imports/imp_seminole_001/content/16fc714a8252f7ac52ce1d257f4cad18e0327751fa1317fccfe5c1cbda366c91",
+      "sourceFile": "16fc714a8252f7ac52ce1d257f4cad18e0327751fa1317fccfe5c1cbda366c91",
+      "agencyName": "Seminole County Sheriff",
+      "page": 87,
+      "passageIndex": 888,
+      "locator": "{\"kind\":\"pdf\",\"page\":87,\"block\":2,\"start\":334,\"end\":856}",
+      "text": "Our initial interest in exploring this option stemmed from what we anticipated might be a need in the Central Florida\nregion, given indications that Orange County would not be renewing its IGA. However, with\n Orange County recently executing a renewal, we no longer see the same operational need at this time. Moving\nforward would entail increased resource commitments for us, particularly housing and medical costs, that would likely\nresult in a net cost to Seminole\n County without a corresponding public safety benefit.",
+      "spanHash": "sha256:2bb68337ba1394f711404e6688c2742aff3f7c7d81a9461461c0b65fc85f988b",
+      "quoteHash": "sha256:2bb68337ba1394f711404e6688c2742aff3f7c7d81a9461461c0b65fc85f988b"
+    },
+    {
+      "passageId": "passage:ev_ing_b7c81985d8c40ef45326988774188a5e39d5c4cc4a1779fac4be6323c9685129:parse_imp_seminole_002_extraction_v2_16fc714a8252f7ac52ce1d257f4cad18e0327751fa1317fccfe5c1cbda366c91:889",
+      "evidenceId": "ev_ing_b7c81985d8c40ef45326988774188a5e39d5c4cc4a1779fac4be6323c9685129",
+      "extractionId": "parse_imp_seminole_002_extraction_v2_16fc714a8252f7ac52ce1d257f4cad18e0327751fa1317fccfe5c1cbda366c91",
+      "contentHash": "sha256:16fc714a8252f7ac52ce1d257f4cad18e0327751fa1317fccfe5c1cbda366c91",
+      "sourceCollectionId": "src_seminole_sheriff",
+      "sourcePath": "cestus://ingestion/source-collections/src_seminole_sheriff/imports/imp_seminole_001/content/16fc714a8252f7ac52ce1d257f4cad18e0327751fa1317fccfe5c1cbda366c91",
+      "sourceFile": "16fc714a8252f7ac52ce1d257f4cad18e0327751fa1317fccfe5c1cbda366c91",
+      "agencyName": "Seminole County Sheriff",
+      "page": 87,
+      "passageIndex": 889,
+      "locator": "{\"kind\":\"pdf\",\"page\":87,\"block\":3,\"start\":861,\"end\":1190}",
+      "text": "That said, should circumstances change in the future and a clear public safety need arise, we will certainly revisit the\nidea and reach out to you for further discussion. We also look forward to our continued\n collaboration pursuant to our Basic Ordering Agreement and our participation in the 287(g) Task Force and WSO\nprograms.",
+      "spanHash": "sha256:a0b241df66e5e345e7990541dc5ba1db9dd5d6add354de4c0fa14b9539dce76f",
+      "quoteHash": "sha256:a0b241df66e5e345e7990541dc5ba1db9dd5d6add354de4c0fa14b9539dce76f"
+    },
+    {
+      "passageId": "passage:ev_ing_d7afbc4c605563d8ea6ccf6a51e2ce7cc8962de04ec6435388a47cbcd91e91a8:parse_imp_orange_002_extraction_v2_5b7b5dcb3f16fb5672a1c7f8ffbaaffbcd25cfd56e266d945dd0c71b2d91c81c:1",
+      "evidenceId": "ev_ing_d7afbc4c605563d8ea6ccf6a51e2ce7cc8962de04ec6435388a47cbcd91e91a8",
+      "extractionId": "parse_imp_orange_002_extraction_v2_5b7b5dcb3f16fb5672a1c7f8ffbaaffbcd25cfd56e266d945dd0c71b2d91c81c",
+      "contentHash": "sha256:5b7b5dcb3f16fb5672a1c7f8ffbaaffbcd25cfd56e266d945dd0c71b2d91c81c",
+      "sourceCollectionId": "src_orange_county",
+      "sourcePath": "cestus://ingestion/source-collections/src_orange_county/imports/imp_orange_002/content/5b7b5dcb3f16fb5672a1c7f8ffbaaffbcd25cfd56e266d945dd0c71b2d91c81c",
+      "sourceFile": "5b7b5dcb3f16fb5672a1c7f8ffbaaffbcd25cfd56e266d945dd0c71b2d91c81c",
+      "agencyName": "Orange County",
+      "page": 1,
+      "passageIndex": 1,
+      "locator": "{\"kind\":\"pdf\",\"page\":1,\"block\":2,\"start\":92,\"end\":1012}",
+      "text": "   Name of Requestor:                                   Drake Thomsen\n   Records Custodian(s):                                Information Systems and Services\n   Date Request Received:                               04/16/2026\n   Date of Invoice:                                     05/11/2026\n   Phone Number or E-mail Address:                      drake.t98@proton.me\n   Records Request Reference Number:                    PRR-162016\n   Document(s) Requested:                               3rd Amended County Wide email search from\n     01/20/2025 – 05/01/2026 for the following keywords: “IGSA Contract Dispute AND ICE AND Mayor”, “IGSA\n      reimbursement rates”, “ICE\" AND (\"8660 Transport Drive\" OR \"8660 Transport Dr\"), which resulted in a\n    combined total of approximately 1,970 emails. ISS processing time of 2.0 hours- $16.00 per hour. 9.75 hours\n                                                     of labor",
+      "spanHash": "sha256:91132c76d0bd785f0fa823de07427f47b9bb36a6b0211fc0968fee049ecdba9e",
+      "quoteHash": "sha256:91132c76d0bd785f0fa823de07427f47b9bb36a6b0211fc0968fee049ecdba9e"
+    },
+    {
+      "passageId": "passage:ev_ing_d7afbc4c605563d8ea6ccf6a51e2ce7cc8962de04ec6435388a47cbcd91e91a8:parse_imp_orange_002_extraction_v2_5b7b5dcb3f16fb5672a1c7f8ffbaaffbcd25cfd56e266d945dd0c71b2d91c81c:3",
+      "evidenceId": "ev_ing_d7afbc4c605563d8ea6ccf6a51e2ce7cc8962de04ec6435388a47cbcd91e91a8",
+      "extractionId": "parse_imp_orange_002_extraction_v2_5b7b5dcb3f16fb5672a1c7f8ffbaaffbcd25cfd56e266d945dd0c71b2d91c81c",
+      "contentHash": "sha256:5b7b5dcb3f16fb5672a1c7f8ffbaaffbcd25cfd56e266d945dd0c71b2d91c81c",
+      "sourceCollectionId": "src_orange_county",
+      "sourcePath": "cestus://ingestion/source-collections/src_orange_county/imports/imp_orange_002/content/5b7b5dcb3f16fb5672a1c7f8ffbaaffbcd25cfd56e266d945dd0c71b2d91c81c",
+      "sourceFile": "5b7b5dcb3f16fb5672a1c7f8ffbaaffbcd25cfd56e266d945dd0c71b2d91c81c",
+      "agencyName": "Orange County",
+      "page": 1,
+      "passageIndex": 3,
+      "locator": "{\"kind\":\"pdf\",\"page\":1,\"block\":4,\"start\":1958,\"end\":3032}",
+      "text": "                                                             Labor\n                                                                         Cost Estimate               Actual Cost\n   Labor and Information Technology                          Cost\n   Administrative Specialist Pay Grade 010               $    17.57             $       -                  $        -\n   Administrative Assistant Pay Grade 013                $    20.88             $       -                  $        -\n   Project Coordinator Pay Grade 015                     $    25.00     9.75    $    243.75                $        -\n   Human Resource Analyst Pay Grade 016                  $    26.16             $       -                  $        -\n   Other Technical Support                               $    16.00      2      $     32.00                $        -\n   Development Svc Specialist Pay Grade 014              $     22.51            $       -                  $        -\n                                                          Subtotal                  $275.75                        $0.00",
+      "spanHash": "sha256:72e41ed11b2d29206f37a5aedf2ad073a5cc0389f303604c655a62a0930cf0c0",
+      "quoteHash": "sha256:72e41ed11b2d29206f37a5aedf2ad073a5cc0389f303604c655a62a0930cf0c0"
+    }
+  ],
+  "extractions": [
+    {
+      "evidenceId": "ev_ing_15b13dcd5e4eb2067a2d6347385f29557a5f00e81de89d70dd44032aecca5abc",
+      "extractionId": "parse_imp_seminole_002_extraction_v2_0bf832f9dc647916f2e14905a4ca8f4e79433f615471d03687e2a079ee929e63",
+      "extractionStatus": "parse-failed",
+      "unextracted": true,
+      "passageCount": 0,
+      "ordinal": 197,
+      "sourceCollectionId": "src_seminole_sheriff",
+      "sourcePath": "cestus://ingestion/source-collections/src_seminole_sheriff/imports/imp_seminole_002/content/0bf832f9dc647916f2e14905a4ca8f4e79433f615471d03687e2a079ee929e63",
+      "sourceFile": "0bf832f9dc647916f2e14905a4ca8f4e79433f615471d03687e2a079ee929e63",
+      "agencyName": "Seminole County Sheriff"
+    },
+    {
+      "evidenceId": "ev_ing_2b6b541f301890dee5ab8a0f198bfed9c9db6ee672a48f6206aa42c3b78642af",
+      "extractionId": "parse_imp_seminole_002_extraction_v2_f741d390ed40133c18fb2a8f22ebb73dd31a7df60ff54ea07deb03c137b56908",
+      "extractionStatus": "unextracted",
+      "unextracted": true,
+      "passageCount": 0,
+      "ordinal": 211,
+      "sourceCollectionId": "src_seminole_sheriff",
+      "sourcePath": "cestus://ingestion/source-collections/src_seminole_sheriff/imports/imp_seminole_002/content/f741d390ed40133c18fb2a8f22ebb73dd31a7df60ff54ea07deb03c137b56908",
+      "sourceFile": "f741d390ed40133c18fb2a8f22ebb73dd31a7df60ff54ea07deb03c137b56908",
+      "agencyName": "Seminole County Sheriff"
+    },
+    {
+      "evidenceId": "ev_ing_57a3f415b49ac1eea0201e97f26fda5ef78c209e3be34d2a464f73fd7b4214a8",
+      "extractionId": "parse_imp_orange_002_extraction_v2_b9ebe7de9fc27b3c36c185157c9ff2ca0f9cf8851973aadf57d4ef093fee9c33",
+      "extractionStatus": "unextracted",
+      "unextracted": true,
+      "passageCount": 0,
+      "ordinal": 71,
+      "sourceCollectionId": "src_orange_county",
+      "sourcePath": "cestus://ingestion/source-collections/src_orange_county/imports/imp_orange_002/content/b9ebe7de9fc27b3c36c185157c9ff2ca0f9cf8851973aadf57d4ef093fee9c33",
+      "sourceFile": "b9ebe7de9fc27b3c36c185157c9ff2ca0f9cf8851973aadf57d4ef093fee9c33",
+      "agencyName": "Orange County"
+    },
+    {
+      "evidenceId": "ev_ing_695e1ef675444a018f7682d78df18f14c878a6b77cc0351f8fb561344e4c54af",
+      "extractionId": "parse_imp_osceola_001_extraction_v2_75a1c3d9285a984fdb85acd2e23b1f17245a6fc218587a443939e8113f66782b",
+      "extractionStatus": "extracted",
+      "unextracted": false,
+      "passageCount": 10,
+      "ordinal": 33,
+      "sourceCollectionId": "src_osceola_corrections",
+      "sourcePath": "cestus://ingestion/source-collections/src_osceola_corrections/imports/imp_osceola_001/content/75a1c3d9285a984fdb85acd2e23b1f17245a6fc218587a443939e8113f66782b",
+      "sourceFile": "75a1c3d9285a984fdb85acd2e23b1f17245a6fc218587a443939e8113f66782b",
+      "agencyName": "Osceola County Corrections"
+    },
+    {
+      "evidenceId": "ev_ing_7f7d80f06c805e710bfe8abfe1323777d595a88a2e6ed92251cd664d836924b6",
+      "extractionId": "parse_imp_osceolaroot_002_extraction_v2_9e852cb33313d2e8f40c14a01eb5ae87a9d0433903931fb0a43f0c0d211985e5",
+      "extractionStatus": "extracted",
+      "unextracted": false,
+      "passageCount": 132,
+      "ordinal": 94,
+      "sourceCollectionId": "src_osceola_county",
+      "sourcePath": "cestus://ingestion/source-collections/src_osceola_county/imports/imp_osceolaroot_001/content/9e852cb33313d2e8f40c14a01eb5ae87a9d0433903931fb0a43f0c0d211985e5",
+      "sourceFile": "9e852cb33313d2e8f40c14a01eb5ae87a9d0433903931fb0a43f0c0d211985e5",
+      "agencyName": "Osceola County Sheriff's Office"
+    },
+    {
+      "evidenceId": "ev_ing_9c94cc648fc90cffb2c458e7fcf8f6abbbed6cbf566c7784ec1ede31c6b25cb4",
+      "extractionId": "parse_imp_orange_002_extraction_v2_1a2661e376c880da1c2b8a788527d10dd5a3dfbd4d17daf31f5834124d8e721c",
+      "extractionStatus": "extracted",
+      "unextracted": false,
+      "passageCount": 9,
+      "ordinal": 65,
+      "sourceCollectionId": "src_orange_county",
+      "sourcePath": "cestus://ingestion/source-collections/src_orange_county/imports/imp_orange_001/content/1a2661e376c880da1c2b8a788527d10dd5a3dfbd4d17daf31f5834124d8e721c",
+      "sourceFile": "1a2661e376c880da1c2b8a788527d10dd5a3dfbd4d17daf31f5834124d8e721c",
+      "agencyName": "Orange County"
+    },
+    {
+      "evidenceId": "ev_ing_b7c81985d8c40ef45326988774188a5e39d5c4cc4a1779fac4be6323c9685129",
+      "extractionId": "parse_imp_seminole_002_extraction_v2_16fc714a8252f7ac52ce1d257f4cad18e0327751fa1317fccfe5c1cbda366c91",
+      "extractionStatus": "extracted",
+      "unextracted": false,
+      "passageCount": 1080,
+      "ordinal": 209,
+      "sourceCollectionId": "src_seminole_sheriff",
+      "sourcePath": "cestus://ingestion/source-collections/src_seminole_sheriff/imports/imp_seminole_001/content/16fc714a8252f7ac52ce1d257f4cad18e0327751fa1317fccfe5c1cbda366c91",
+      "sourceFile": "16fc714a8252f7ac52ce1d257f4cad18e0327751fa1317fccfe5c1cbda366c91",
+      "agencyName": "Seminole County Sheriff"
+    },
+    {
+      "evidenceId": "ev_ing_d7afbc4c605563d8ea6ccf6a51e2ce7cc8962de04ec6435388a47cbcd91e91a8",
+      "extractionId": "parse_imp_orange_002_extraction_v2_5b7b5dcb3f16fb5672a1c7f8ffbaaffbcd25cfd56e266d945dd0c71b2d91c81c",
+      "extractionStatus": "extracted",
+      "unextracted": false,
+      "passageCount": 9,
+      "ordinal": 67,
+      "sourceCollectionId": "src_orange_county",
+      "sourcePath": "cestus://ingestion/source-collections/src_orange_county/imports/imp_orange_002/content/5b7b5dcb3f16fb5672a1c7f8ffbaaffbcd25cfd56e266d945dd0c71b2d91c81c",
+      "sourceFile": "5b7b5dcb3f16fb5672a1c7f8ffbaaffbcd25cfd56e266d945dd0c71b2d91c81c",
+      "agencyName": "Orange County"
+    }
+  ],
+  "claims": [
+    {
+      "claimId": "q1-moa-heading",
+      "queryId": "q1",
+      "expected": "verified",
+      "statement": "MEMORANDUM OF AGREEMENT",
+      "literals": [
+        {
+          "type": "string",
+          "value": "MEMORANDUM OF AGREEMENT"
+        }
+      ],
+      "citation": {
+        "evidenceId": "ev_ing_7f7d80f06c805e710bfe8abfe1323777d595a88a2e6ed92251cd664d836924b6",
+        "extractionId": "parse_imp_osceolaroot_002_extraction_v2_9e852cb33313d2e8f40c14a01eb5ae87a9d0433903931fb0a43f0c0d211985e5",
+        "locator": "{\"kind\":\"pdf\",\"page\":1,\"block\":1,\"start\":0,\"end\":108}",
+        "quoteHash": "sha256:3705196f1f1a2e220cb8abee280527968daf1b4cbf8efe18d2e448e6dd8f7376"
+      }
+    },
+    {
+      "claimId": "q1-moa-authority",
+      "queryId": "q1",
+      "expected": "verified",
+      "statement": "liability and immunity from suit under federal or state law. See 8 U.S.C. § 1357(g)(8).",
+      "literals": [
+        {
+          "type": "string",
+          "value": "8 U.S.C. § 1357(g)"
+        }
+      ],
+      "citation": {
+        "evidenceId": "ev_ing_7f7d80f06c805e710bfe8abfe1323777d595a88a2e6ed92251cd664d836924b6",
+        "extractionId": "parse_imp_osceolaroot_002_extraction_v2_9e852cb33313d2e8f40c14a01eb5ae87a9d0433903931fb0a43f0c0d211985e5",
+        "locator": "{\"kind\":\"pdf\",\"page\":7,\"block\":6,\"start\":717,\"end\":1371}",
+        "quoteHash": "sha256:74aa993ae3aefdaac5b6859bf6f7ba0411595b5bd62902e08a0bea9e19ad2bb2"
+      }
+    },
+    {
+      "claimId": "q1-moa-effective",
+      "queryId": "q1",
+      "expected": "verified",
+      "statement": "This MOA becomes effective upon signature of both parties and will remain in effect until either",
+      "literals": [
+        {
+          "type": "string",
+          "value": "becomes effective"
+        }
+      ],
+      "citation": {
+        "evidenceId": "ev_ing_7f7d80f06c805e710bfe8abfe1323777d595a88a2e6ed92251cd664d836924b6",
+        "extractionId": "parse_imp_osceolaroot_002_extraction_v2_9e852cb33313d2e8f40c14a01eb5ae87a9d0433903931fb0a43f0c0d211985e5",
+        "locator": "{\"kind\":\"pdf\",\"page\":8,\"block\":12,\"start\":1669,\"end\":1884}",
+        "quoteHash": "sha256:161267d35a984733e7cdb1ef2e6bbdfba5ee1689250ee0b7bb269ee82a95b1f5"
+      }
+    },
+    {
+      "claimId": "q1-moa-ice-signature",
+      "queryId": "q1",
+      "expected": "verified",
+      "statement": "Date:    ~ ( 2 '\\ \\ Z. )                              Date:    February 26, 2025",
+      "literals": [
+        {
+          "type": "string",
+          "value": "February 26, 2025"
+        }
+      ],
+      "citation": {
+        "evidenceId": "ev_ing_7f7d80f06c805e710bfe8abfe1323777d595a88a2e6ed92251cd664d836924b6",
+        "extractionId": "parse_imp_osceolaroot_002_extraction_v2_9e852cb33313d2e8f40c14a01eb5ae87a9d0433903931fb0a43f0c0d211985e5",
+        "locator": "{\"kind\":\"pdf\",\"page\":9,\"block\":7,\"start\":1771,\"end\":2193}",
+        "quoteHash": "sha256:a5c412048ab43761c1f5136e5d8e37e95a17e400d14926fa9815d240af8249be"
+      }
+    },
+    {
+      "claimId": "q1-moa-lea-name",
+      "queryId": "q1",
+      "expected": "unsupported",
+      "statement": "The MOA text names Osceola County Sheriff's Office as the law enforcement agency.",
+      "literals": [
+        {
+          "type": "string",
+          "value": "Osceola County Sheriff's Office"
+        }
+      ],
+      "citation": {
+        "evidenceId": "ev_ing_7f7d80f06c805e710bfe8abfe1323777d595a88a2e6ed92251cd664d836924b6",
+        "extractionId": "parse_imp_osceolaroot_002_extraction_v2_9e852cb33313d2e8f40c14a01eb5ae87a9d0433903931fb0a43f0c0d211985e5",
+        "locator": "{\"kind\":\"pdf\",\"page\":1,\"block\":1,\"start\":0,\"end\":108}",
+        "quoteHash": "sha256:3705196f1f1a2e220cb8abee280527968daf1b4cbf8efe18d2e448e6dd8f7376"
+      }
+    },
+    {
+      "claimId": "q1-seminole-wso-staff",
+      "queryId": "q1",
+      "expected": "verified",
+      "statement": "They currently have 6 active certified WSO staff.",
+      "literals": [
+        {
+          "type": "string",
+          "value": "active certified WSO"
+        }
+      ],
+      "citation": {
+        "evidenceId": "ev_ing_b7c81985d8c40ef45326988774188a5e39d5c4cc4a1779fac4be6323c9685129",
+        "extractionId": "parse_imp_seminole_002_extraction_v2_16fc714a8252f7ac52ce1d257f4cad18e0327751fa1317fccfe5c1cbda366c91",
+        "locator": "{\"kind\":\"pdf\",\"page\":64,\"block\":2,\"start\":30,\"end\":103}",
+        "quoteHash": "sha256:51c6e0f9c377bd54b92a3ba2120e8ddf8f1f4f46741c3aa28c71053951b7e75f"
+      }
+    },
+    {
+      "claimId": "q1-seminole-wso-thread",
+      "queryId": "q1",
+      "expected": "verified",
+      "statement": "Subject: FW: 287g/Warrant Service Officer (WSO) program.",
+      "literals": [
+        {
+          "type": "string",
+          "value": "Warrant Service Officer (WSO) program"
+        }
+      ],
+      "citation": {
+        "evidenceId": "ev_ing_b7c81985d8c40ef45326988774188a5e39d5c4cc4a1779fac4be6323c9685129",
+        "extractionId": "parse_imp_seminole_002_extraction_v2_16fc714a8252f7ac52ce1d257f4cad18e0327751fa1317fccfe5c1cbda366c91",
+        "locator": "{\"kind\":\"pdf\",\"page\":62,\"block\":3,\"start\":94,\"end\":332}",
+        "quoteHash": "sha256:aa3c3867b8d7c240484cdcc376b4c06846d0e9df38a4fdeb5e076c4f922a3712"
+      }
+    },
+    {
+      "claimId": "q1-seminole-continued-participation",
+      "queryId": "q1",
+      "expected": "verified",
+      "statement": "collaboration pursuant to our Basic Ordering Agreement and our participation in the 287(g) Task Force and WSO",
+      "literals": [
+        {
+          "type": "string",
+          "value": "287(g) Task Force and WSO"
+        }
+      ],
+      "citation": {
+        "evidenceId": "ev_ing_b7c81985d8c40ef45326988774188a5e39d5c4cc4a1779fac4be6323c9685129",
+        "extractionId": "parse_imp_seminole_002_extraction_v2_16fc714a8252f7ac52ce1d257f4cad18e0327751fa1317fccfe5c1cbda366c91",
+        "locator": "{\"kind\":\"pdf\",\"page\":87,\"block\":3,\"start\":861,\"end\":1190}",
+        "quoteHash": "sha256:a0b241df66e5e345e7990541dc5ba1db9dd5d6add354de4c0fa14b9539dce76f"
+      }
+    },
+    {
+      "claimId": "q1-seminole-boa-scans",
+      "queryId": "q1",
+      "expected": "unverifiable",
+      "statement": "Terms and signatories of Seminole's BOA and MOA PDFs are established from the text layer.",
+      "literals": [
+        {
+          "type": "string",
+          "value": "Basic Ordering Agreement"
+        }
+      ],
+      "citation": {
+        "evidenceId": "ev_ing_2b6b541f301890dee5ab8a0f198bfed9c9db6ee672a48f6206aa42c3b78642af",
+        "extractionId": "parse_imp_seminole_002_extraction_v2_f741d390ed40133c18fb2a8f22ebb73dd31a7df60ff54ea07deb03c137b56908",
+        "locator": "{\"kind\":\"pdf\",\"page\":999,\"block\":1,\"start\":0,\"end\":1}",
+        "quoteHash": "sha256:0048aab1de3588168d461ff2213fd8198bbad1fbcfaaac771786b40061f6ced2"
+      }
+    },
+    {
+      "claimId": "q1-orange-287g-status",
+      "queryId": "q1",
+      "expected": "unverifiable",
+      "statement": "Orange County or the Orange County Sheriff's Office currently has a 287(g) agreement.",
+      "literals": [
+        {
+          "type": "string",
+          "value": "287(g)"
+        }
+      ],
+      "citation": {
+        "evidenceId": "ev_ing_57a3f415b49ac1eea0201e97f26fda5ef78c209e3be34d2a464f73fd7b4214a8",
+        "extractionId": "parse_imp_orange_002_extraction_v2_b9ebe7de9fc27b3c36c185157c9ff2ca0f9cf8851973aadf57d4ef093fee9c33",
+        "locator": "{\"kind\":\"pdf\",\"page\":999,\"block\":1,\"start\":0,\"end\":1}",
+        "quoteHash": "sha256:b6733b1316d53d219414b1f1e316f102b2e303edfa4c0a562ad2d26884315f5b"
+      }
+    },
+    {
+      "claimId": "q2-seminole-72-hour",
+      "queryId": "q2",
+      "expected": "verified",
+      "statement": "your expertise and resources in preparing a white paper proposal for becoming an IGA under a 72-hour facility",
+      "literals": [
+        {
+          "type": "string",
+          "value": "72-hour"
+        }
+      ],
+      "citation": {
+        "evidenceId": "ev_ing_b7c81985d8c40ef45326988774188a5e39d5c4cc4a1779fac4be6323c9685129",
+        "extractionId": "parse_imp_seminole_002_extraction_v2_16fc714a8252f7ac52ce1d257f4cad18e0327751fa1317fccfe5c1cbda366c91",
+        "locator": "{\"kind\":\"pdf\",\"page\":87,\"block\":1,\"start\":0,\"end\":329}",
+        "quoteHash": "sha256:641997311a317439e89f1fc04d39480af3c4ccac84c23f9759fa26f66a419c75"
+      }
+    },
+    {
+      "claimId": "q2-seminole-orange-renewal-statement",
+      "queryId": "q2",
+      "expected": "verified",
+      "statement": "region, given indications that Orange County would not be renewing its IGA. However, with",
+      "literals": [
+        {
+          "type": "string",
+          "value": "would not be renewing its IGA"
+        }
+      ],
+      "citation": {
+        "evidenceId": "ev_ing_b7c81985d8c40ef45326988774188a5e39d5c4cc4a1779fac4be6323c9685129",
+        "extractionId": "parse_imp_seminole_002_extraction_v2_16fc714a8252f7ac52ce1d257f4cad18e0327751fa1317fccfe5c1cbda366c91",
+        "locator": "{\"kind\":\"pdf\",\"page\":87,\"block\":2,\"start\":334,\"end\":856}",
+        "quoteHash": "sha256:2bb68337ba1394f711404e6688c2742aff3f7c7d81a9461461c0b65fc85f988b"
+      }
+    },
+    {
+      "claimId": "q2-orange-iga-renewal-fact",
+      "queryId": "q2",
+      "expected": "unverifiable",
+      "statement": "Orange County executed an IGA renewal.",
+      "literals": [
+        {
+          "type": "string",
+          "value": "IGA"
+        }
+      ],
+      "citation": {
+        "evidenceId": "ev_ing_d7afbc4c605563d8ea6ccf6a51e2ce7cc8962de04ec6435388a47cbcd91e91a8",
+        "extractionId": "parse_imp_orange_002_extraction_v2_5b7b5dcb3f16fb5672a1c7f8ffbaaffbcd25cfd56e266d945dd0c71b2d91c81c",
+        "locator": "{\"kind\":\"pdf\",\"page\":1,\"block\":2,\"start\":92,\"end\":1012}",
+        "quoteHash": "sha256:ab1e25dd99f1d0e65c022259aefdeaa9cf6a24e1ddb140860ad253a2ac44c10b"
+      }
+    },
+    {
+      "claimId": "q2-prr-163721-search",
+      "queryId": "q2",
+      "expected": "verified",
+      "statement": "for the following keywords: ((\"48-hour ICE hold\" OR \"48 hour ICE hold\") OR (\"72-hour ICE hold\" OR",
+      "literals": [
+        {
+          "type": "string",
+          "value": "48-hour ICE hold"
+        }
+      ],
+      "citation": {
+        "evidenceId": "ev_ing_9c94cc648fc90cffb2c458e7fcf8f6abbbed6cbf566c7784ec1ede31c6b25cb4",
+        "extractionId": "parse_imp_orange_002_extraction_v2_1a2661e376c880da1c2b8a788527d10dd5a3dfbd4d17daf31f5834124d8e721c",
+        "locator": "{\"kind\":\"pdf\",\"page\":1,\"block\":2,\"start\":92,\"end\":876}",
+        "quoteHash": "sha256:0a2089d31f519e201144eb6e1e2038f36d659da29ba1537cab9f286e67ca6231"
+      }
+    },
+    {
+      "claimId": "q2-prr-163721-email-bodies",
+      "queryId": "q2",
+      "expected": "unsupported",
+      "statement": "The corpus includes the text of the approximately 115 emails described on PRR-163721.",
+      "literals": [
+        {
+          "type": "string",
+          "value": "email body"
+        }
+      ],
+      "citation": {
+        "evidenceId": "ev_ing_9c94cc648fc90cffb2c458e7fcf8f6abbbed6cbf566c7784ec1ede31c6b25cb4",
+        "extractionId": "parse_imp_orange_002_extraction_v2_1a2661e376c880da1c2b8a788527d10dd5a3dfbd4d17daf31f5834124d8e721c",
+        "locator": "{\"kind\":\"pdf\",\"page\":1,\"block\":2,\"start\":92,\"end\":876}",
+        "quoteHash": "sha256:0a2089d31f519e201144eb6e1e2038f36d659da29ba1537cab9f286e67ca6231"
+      }
+    },
+    {
+      "claimId": "q2-prr-162016-search",
+      "queryId": "q2",
+      "expected": "verified",
+      "statement": "Records Request Reference Number:                    PRR-162016",
+      "literals": [
+        {
+          "type": "string",
+          "value": "PRR-162016"
+        }
+      ],
+      "citation": {
+        "evidenceId": "ev_ing_d7afbc4c605563d8ea6ccf6a51e2ce7cc8962de04ec6435388a47cbcd91e91a8",
+        "extractionId": "parse_imp_orange_002_extraction_v2_5b7b5dcb3f16fb5672a1c7f8ffbaaffbcd25cfd56e266d945dd0c71b2d91c81c",
+        "locator": "{\"kind\":\"pdf\",\"page\":1,\"block\":2,\"start\":92,\"end\":1012}",
+        "quoteHash": "sha256:91132c76d0bd785f0fa823de07427f47b9bb36a6b0211fc0968fee049ecdba9e"
+      }
+    },
+    {
+      "claimId": "q2-osceola-48-hours",
+      "queryId": "q2",
+      "expected": "wrong",
+      "statement": "Osceola 287(g) MOA page 4 imposes a 48-hour ICE hold.",
+      "literals": [
+        {
+          "type": "string",
+          "value": "48 hours"
+        },
+        {
+          "type": "string",
+          "value": "ICE hold"
+        }
+      ],
+      "citation": {
+        "evidenceId": "ev_ing_7f7d80f06c805e710bfe8abfe1323777d595a88a2e6ed92251cd664d836924b6",
+        "extractionId": "parse_imp_osceolaroot_002_extraction_v2_9e852cb33313d2e8f40c14a01eb5ae87a9d0433903931fb0a43f0c0d211985e5",
+        "locator": "{\"kind\":\"pdf\",\"page\":4,\"block\":8,\"start\":1983,\"end\":2498}",
+        "quoteHash": "sha256:0107a8c97bee40d9fd4aef66fb46c0f2ebf00159474a05c373b9b893c026ab05"
+      }
+    },
+    {
+      "claimId": "q3-prr-163721-total",
+      "queryId": "q3",
+      "expected": "verified",
+      "statement": "Total Estimate $12.50 Deposit Due: $12.50 Deposit Paid: $0.00",
+      "literals": [
+        {
+          "type": "string",
+          "value": "Total Estimate"
+        }
+      ],
+      "citation": {
+        "evidenceId": "ev_ing_9c94cc648fc90cffb2c458e7fcf8f6abbbed6cbf566c7784ec1ede31c6b25cb4",
+        "extractionId": "parse_imp_orange_002_extraction_v2_1a2661e376c880da1c2b8a788527d10dd5a3dfbd4d17daf31f5834124d8e721c",
+        "locator": "{\"kind\":\"pdf\",\"page\":1,\"block\":6,\"start\":2785,\"end\":3060}",
+        "quoteHash": "sha256:1860b52c8fc05c44eae3e90fe90cca3868dbb9b0c93f1381c4a038cb88834505"
+      }
+    },
+    {
+      "claimId": "q3-prr-162016-total",
+      "queryId": "q3",
+      "expected": "verified",
+      "statement": "Subtotal                  $275.75                        $0.00",
+      "literals": [
+        {
+          "type": "string",
+          "value": "$275.75"
+        }
+      ],
+      "citation": {
+        "evidenceId": "ev_ing_d7afbc4c605563d8ea6ccf6a51e2ce7cc8962de04ec6435388a47cbcd91e91a8",
+        "extractionId": "parse_imp_orange_002_extraction_v2_5b7b5dcb3f16fb5672a1c7f8ffbaaffbcd25cfd56e266d945dd0c71b2d91c81c",
+        "locator": "{\"kind\":\"pdf\",\"page\":1,\"block\":4,\"start\":1958,\"end\":3032}",
+        "quoteHash": "sha256:72e41ed11b2d29206f37a5aedf2ad073a5cc0389f303604c655a62a0930cf0c0"
+      }
+    },
+    {
+      "claimId": "q3-corrections-total",
+      "queryId": "q3",
+      "expected": "verified",
+      "statement": "Total Due: $800.10",
+      "literals": [
+        {
+          "type": "string",
+          "value": "Total Due: $800.10"
+        }
+      ],
+      "citation": {
+        "evidenceId": "ev_ing_695e1ef675444a018f7682d78df18f14c878a6b77cc0351f8fb561344e4c54af",
+        "extractionId": "parse_imp_osceola_001_extraction_v2_75a1c3d9285a984fdb85acd2e23b1f17245a6fc218587a443939e8113f66782b",
+        "locator": "{\"kind\":\"pdf\",\"page\":1,\"block\":10,\"start\":1050,\"end\":1134}",
+        "quoteHash": "sha256:082be77e5b5de24f1baf814041613044cc05ba73422d469b77961460420afc28"
+      }
+    },
+    {
+      "claimId": "q3-per-diem",
+      "queryId": "q3",
+      "expected": "unverifiable",
+      "statement": "Comparable ICE housing and per-diem costs are established across agencies from the text layer.",
+      "literals": [
+        {
+          "type": "string",
+          "value": "per-diem"
+        }
+      ],
+      "citation": {
+        "evidenceId": "ev_ing_15b13dcd5e4eb2067a2d6347385f29557a5f00e81de89d70dd44032aecca5abc",
+        "extractionId": "parse_imp_seminole_002_extraction_v2_0bf832f9dc647916f2e14905a4ca8f4e79433f615471d03687e2a079ee929e63",
+        "locator": "{\"kind\":\"pdf\",\"page\":999,\"block\":1,\"start\":0,\"end\":1}",
+        "quoteHash": "sha256:eb01b000419720aebf0facec5a5e84a8accdcf94ea3df7c18a51134828592a36"
+      }
+    }
+  ]
+}
