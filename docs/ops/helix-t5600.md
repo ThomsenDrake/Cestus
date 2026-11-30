@@ -495,8 +495,8 @@ Re-score the file without the T5600 after it has been generated:
 npm run helix:harness-eval -- --fixture packages/agent/fixtures/i4-live-t5600.pinned.json
 ```
 
-Commit that file when you want CI to score the live pin. Until the file exists,
-CI keeps scoring the derived fixture.
+When that file is present, `npm run helix:harness-eval` and `npm run verify` score it.
+Without the file, those commands score the derived fixture and print `fixture-not-live-data`.
 
 ---
 
