@@ -5,10 +5,12 @@ import { afterEach, describe, expect, it } from "vitest";
 import { InMemoryHelixGraphTransport, WATERMARK_NODE_LABEL, sha256ContentHash } from "../../helix-contrib/src/index.js";
 import { createFixtureHelixReadClient } from "../fixtures/fixture-helix-read-client.js";
 import "../../../scripts/helix/repin-harness-fixture.js";
+import { selectHarnessEval } from "../../../scripts/helix/harness-eval.js";
 import { isExactNormalizedSpan } from "../src/investigation-harness.js";
 import {
   assembleRepinCorpus,
   buildPinnedFixture,
+  DEFAULT_PINNED_FIXTURE_PATH,
   expectedPinnedCounts,
   parsePinnedFixture,
   publicSourcePath,
@@ -182,6 +184,18 @@ describe("eval:repin", () => {
     ).rejects.toThrow(/does not match the ledger derivative/);
     expect(derivativeReads).toBeGreaterThan(0);
     expect(readFileSync(synthetic.ledgerPath).equals(before)).toBe(true);
+  });
+
+  it("scores the committed T5600 pin and selects it for the default eval", async () => {
+    const result = await scorePinnedFixtureFile(DEFAULT_PINNED_FIXTURE_PATH);
+    expect(result.failures).toEqual([]);
+    expect(result.ok).toBe(true);
+    expect(result.counts).toEqual({ verified: 14, wrong: 1, unverifiable: 4, unsupported: 2 });
+    expect(result.lines).toContain("live-t5600-pinned");
+    expect(result.lines.some((line) => line.startsWith("watermark revision="))).toBe(true);
+    expect(selectHarnessEval([], true)).toEqual({ kind: "pinned", path: DEFAULT_PINNED_FIXTURE_PATH });
+    expect(selectHarnessEval(["--fixture", "other.json"], true)).toEqual({ kind: "pinned", path: "other.json" });
+    expect(selectHarnessEval([], false)).toEqual({ kind: "derived" });
   });
 
   it("refuses a stale watermark before reading derivatives", async () => {
