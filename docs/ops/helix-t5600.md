@@ -455,6 +455,51 @@ the requested cap.
 
 ---
 
+## Pin the harness eval to live ledger passages
+
+`npm run helix:harness-eval` (and `npm run verify`) scores the derived fixture
+checked into the repo. That fixture is labeled `fixture-not-live-data`. Its
+sentences are hand quotations, so the exact-span harness reports 0 verified.
+
+The live score is a separate file, labeled `live-t5600-pinned`. Generate it on
+the T5600, where the ledger and loopback Helix are local. This command is
+read-only: it does not write the ledger, the blob store, the derivative store,
+or Helix. It reads extraction derivatives as the passage text, checks that
+Helix carries the same passage id, locator, text, and span hash, and writes
+only the fixture file. If a case cannot be filled from a real passage, the
+command stops and does not invent text.
+
+From the Cestus repo on the T5600:
+
+```bash
+pnpm eval:repin -- --workspace /srv/cestus/i4-workspace
+```
+
+`npm run eval:repin -- --workspace /srv/cestus/i4-workspace` is the same script.
+Helix defaults to `CESTUS_HELIX_URL` or `http://127.0.0.1:6969`. The fixture
+is written to `packages/agent/fixtures/i4-live-t5600.pinned.json` unless you
+pass `--out`. `--dry-run` prints the score and does not write the file.
+
+The file records `live-t5600-pinned`, the ledger watermark (`revision`,
+`lastEventId`, `logDigest`; Helix stores that id as `lastAuthorityId`), and the passage id, span hash, and quote hash
+for each cited passage. Verified statements are exact spans of those passages.
+The Osceola page 4 claim stays the 48-hour row and is scored out of context
+when that page contains `48 hours` and does not contain `ICE hold`. Passages
+are copied from the ledger derivatives only. Credential-shaped text is refused.
+Absolute paths and home-directory paths are reduced to a file name before they
+are written.
+
+Re-score the file without the T5600 after it has been generated:
+
+```bash
+npm run helix:harness-eval -- --fixture packages/agent/fixtures/i4-live-t5600.pinned.json
+```
+
+Commit that file when you want CI to score the live pin. Until the file exists,
+CI keeps scoring the derived fixture.
+
+---
+
 ## PDF and image parse engine
 
 New workspaces record `ingestion.parse-engine.configured` with engine

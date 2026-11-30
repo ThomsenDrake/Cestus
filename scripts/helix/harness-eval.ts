@@ -3,6 +3,7 @@ import { HelixProjectionLagError } from "../../packages/ontology/src/helix-water
 import { executeInvestigationHarness } from "../../packages/agent/src/investigation-harness.js";
 import type { InvestigationHarnessAnswer } from "../../packages/agent/src/investigation-harness.js";
 import { createFixtureHelixReadClient } from "../../packages/agent/fixtures/fixture-helix-read-client.js";
+import { scorePinnedFixtureFile } from "../../packages/agent/src/repin-harness-fixture.js";
 import {
   I4_BASELINE_DATABASE,
   I4_BASELINE_QUESTIONS,
@@ -200,7 +201,9 @@ export async function runI4HarnessEval(): Promise<I4HarnessEvalResult> {
 const entrypoint = process.argv[1] === undefined ? undefined : pathToFileURL(process.argv[1]).href;
 
 if (import.meta.url === entrypoint) {
-  const result = await runI4HarnessEval();
+  const fixtureFlag = process.argv.indexOf("--fixture");
+  const result =
+    fixtureFlag === -1 ? await runI4HarnessEval() : await scorePinnedFixtureFile(process.argv[fixtureFlag + 1] ?? "");
   for (const line of result.lines) {
     process.stdout.write(`${line}\n`);
   }
