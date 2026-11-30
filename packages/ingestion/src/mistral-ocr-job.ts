@@ -163,8 +163,8 @@ export async function runApprovedMistralOcr(dependencies: MistralOcrJobDependenc
   const parser = new LocalParseService({ ledger: dependencies.ledger, derivativeStore: dependencies.derivativeStore, actor: parserActor });
   const current = buildIngestionProjection(await dependencies.ledger.readAll()).parseJobs.get(parseJobId);
   if (current?.state === "failed" && current.retryable === false) return { ok: false, error: "invalid" };
-  if ((input.workspaceApproval ?? perFile)?.payload.modelAlias !== mistralOcrModel) return { ok: false, error: "blocked" };
   if (current?.state === "succeeded") return { ok: true, job: current, networkCalls: 0, eventIds: [] };
+  if ((input.workspaceApproval ?? perFile)?.payload.modelAlias !== mistralOcrModel) return { ok: false, error: "blocked" };
   const windows = plan.windows.map((window) => ({ window, windowId: windowIdFor(window), pages: pagesInWindow(window) }));
   const prepared: Array<{ readonly windowId: string; readonly validated: ValidatedOcrWindow }> = [];
   for (const window of windows) {

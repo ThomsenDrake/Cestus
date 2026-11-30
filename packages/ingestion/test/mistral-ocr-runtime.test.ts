@@ -3,12 +3,14 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { InMemoryHelixGraphTransport, prepareTextSpanNode } from "../../helix-contrib/src/index.js";
 import { planHelixReplayFromLedger, rebuildHelixFromLedger } from "../../ontology/src/helix-adapter.js";
-import { extractionArtifactSchema } from "../../ontology/src/extraction-contracts.js";
+import { extractionArtifactSchema, mistralOcrParserIdentity } from "../../ontology/src/extraction-contracts.js";
 import { sha256ContentHash } from "../../helix-contrib/src/provenance.js";
 import { createIngestionRuntime } from "../src/runtime.js";
 import { extractionFailureMessages } from "../src/extraction.js";
 import { buildIngestionProjection } from "../src/projection.js";
-import type { MistralOcrCall } from "../src/mistral-ocr.js";
+import { composeMistralOcrArtifact, validateMistralOcrResponse, type MistralOcrCall } from "../src/mistral-ocr.js";
+import { mistralOcrParseJobId } from "../src/mistral-ocr-job.js";
+import { LocalParseService } from "../src/parser.js";
 import { syntheticPdf } from "./fixtures/synthetic-pdf.js";
 import { createFakeMountedWorkspace } from "./runtime-test-helpers.js";
 import { readFileSync } from "node:fs";
@@ -170,6 +172,25 @@ describe("approved Mistral OCR", () => {
       .toMatchObject({ ok: false, error: { code: "INGESTION_OCR_SEND_BLOCKED" } });
     expect(client.recognize).not.toHaveBeenCalled();
     expect(await workspace.ledger.readAll()).toEqual(before);
+
+    const parseJobId = mistralOcrParseJobId(evidence.evidenceId, legacy.id);
+    const parser = new LocalParseService({ ledger: workspace.ledger, derivativeStore: workspace.derivativeStore, actor });
+    const job = { parseJobId, sourceCollectionId: "src_test", importBatchId: "imp_one", evidenceId: evidence.evidenceId, parser: mistralOcrParserIdentity };
+    await parser.createLocalParseJob(job);
+    await parser.startParseJob(job);
+    const completed = await parser.completeExtraction(job, composeMistralOcrArtifact({
+      evidenceId: evidence.evidenceId,
+      extractionId: parseJobId,
+      sourceContentHash: evidence.contentHash,
+      kind: "pdf",
+      invocationId: parseJobId,
+      windows: [{ windowId: "win_0_0", validated: validateMistralOcrResponse(recorded, [0]) }]
+    }));
+    const after = await workspace.ledger.readAll();
+    expect(await runtime.runMistralOcr({ evidenceId: evidence.evidenceId, approvalEventId: legacy.id, acknowledgedCallCount: 1 }))
+      .toMatchObject({ ok: true, networkCalls: 0, job: { parseJobId, outputHash: completed.payload.outputHash } });
+    expect(client.recognize).not.toHaveBeenCalled();
+    expect(await workspace.ledger.readAll()).toEqual(after);
   });
 
   it("resends a rejected window only after a new exact-file approval", async () => {
