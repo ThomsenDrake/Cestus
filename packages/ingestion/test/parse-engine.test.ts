@@ -142,22 +142,30 @@ describe("workspace parse engine", () => {
     expect(client.recognize).not.toHaveBeenCalled();
   });
 
-  it("refreshes an unchanged workspace approval after its OCR response is rejected", async () => {
+  it("keeps the workspace configuration and recovers a rejected file with a per-file approval", async () => {
     const { workspace, runtime, client } = await workspaceWith("label.png", png);
+    const evidence = [...buildIngestionProjection(await workspace.ledger.readAll()).evidenceById.values()][0]!;
     const command = { engine: "mistral-ocr" as const, approvedBy: actor.id, regionRetention: disclosure };
     const first = await runtime.configureParseEngine(command);
     if (!first.ok) throw new Error(first.error.message);
+    const approval = { evidenceId: evidence.evidenceId, contentHash: evidence.contentHash, approvedBy: actor.id, regionRetention: disclosure };
+    const early = await runtime.approveMistralOcr(approval);
+    if (!early.ok) throw new Error(early.error.message);
     const invalid = { ...recorded, document_annotation: "unexpected" };
     client.recognize.mockResolvedValueOnce(invalid);
     expect(await runtime.runParseJobs({})).toMatchObject({ ok: true });
     expect((await workspace.ledger.readAll()).some((event) => event.type === "ingestion.ocr.window.stored")).toBe(false);
-    const refreshed = await runtime.configureParseEngine(command);
-    if (!refreshed.ok) throw new Error(refreshed.error.message);
-    expect(refreshed.eventIds[0]).not.toBe(first.eventIds[0]);
-    expect(await runtime.configureParseEngine(command)).toMatchObject({ ok: true, eventIds: refreshed.eventIds });
+    expect(await runtime.configureParseEngine(command)).toMatchObject({ ok: true, eventIds: first.eventIds });
     expect(await runtime.runParseJobs({})).toMatchObject({ ok: true });
+    expect(client.recognize).toHaveBeenCalledTimes(1);
+
+    const refreshed = await runtime.approveMistralOcr(approval);
+    if (!refreshed.ok) throw new Error(refreshed.error.message);
+    expect(refreshed.eventIds[0]).not.toBe(early.eventIds[0]);
+    expect(await runtime.runMistralOcr({ evidenceId: evidence.evidenceId, approvalEventId: refreshed.eventIds[0]!, acknowledgedCallCount: 1 }))
+      .toMatchObject({ ok: true, networkCalls: 1 });
     expect(client.recognize).toHaveBeenCalledTimes(2);
-    expect((await workspace.ledger.readAll()).some((event) => event.type === "ingestion.ocr.window.stored")).toBe(true);
+    expect((await workspace.ledger.readAll()).filter((event) => event.type === "ingestion.parse-engine.configured")).toHaveLength(1);
   });
 
   it("does not send when the default mistral-ocr event has no region sentence", async () => {
