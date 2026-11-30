@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { documentProcessingPreviewedSchema, documentProcessingApprovedSchema, documentProcessingStateChangedSchema } from "./document-processing-contracts.js";
+import { mistralOcrModel, mistralOcrModelAlias } from "./extraction-contracts.js";
 import { knowledgePayloadSchemas, type KnowledgeV2Type } from "./knowledge-contracts.js";
 import { validateGovernancePolicy } from "./governance-policy.js";
 
@@ -2837,7 +2838,7 @@ const ingestionOcrApprovedPayloadSchema = z.object({
   approvedBy: secretSafeStringSchema.min(3),
   approvedAt: z.string().datetime(),
   endpoint: z.literal("https://api.mistral.ai/v1/ocr"),
-  modelAlias: z.literal("mistral-ocr-latest"),
+  modelAlias: z.enum([mistralOcrModelAlias, mistralOcrModel]),
   regionRetention: secretSafeTextSchema.max(2_000),
   mediaType: z.enum(["application/pdf", "image/png", "image/jpeg", "image/webp", "image/tiff"]),
   byteCount: z.number().int().positive().max(50_000_000),
@@ -2876,7 +2877,7 @@ const ingestionParseEngineConfiguredPayloadSchema = z.object({
   configuredAt: z.string().datetime(),
   regionRetention: secretSafeTextSchema.max(2_000).optional(),
   endpoint: z.literal("https://api.mistral.ai/v1/ocr").optional(),
-  modelAlias: z.literal("mistral-ocr-latest").optional()
+  modelAlias: z.enum([mistralOcrModelAlias, mistralOcrModel]).optional()
 }).strict().superRefine((payload, ctx) => {
   const approvalFields = [payload.regionRetention, payload.endpoint, payload.modelAlias].filter((value) => value !== undefined).length;
   if (payload.engine === "poppler-with-approval") {

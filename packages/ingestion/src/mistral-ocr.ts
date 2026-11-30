@@ -6,6 +6,7 @@ import { z } from "zod";
 import {
   extractionArtifactSchema,
   mistralOcrEndpoint,
+  mistralOcrModel,
   mistralOcrModelAlias,
   mistralOcrParserIdentity,
   type ExtractionArtifact
@@ -115,14 +116,14 @@ export function buildMistralOcrRequestBody(call: MistralOcrCall): string {
   if (call.mediaType === "application/pdf") {
     if (call.pages === undefined || call.pages.length < 1 || call.pages.length > mistralOcrLimits.windowPages) throw new Error("PDF OCR requires a page window of at most 50.");
     return JSON.stringify({
-      model: mistralOcrModelAlias,
+      model: mistralOcrModel,
       document: { type: "document_url", document_url: `data:application/pdf;base64,${encoded}` },
       pages: [...call.pages],
       ...shared
     });
   }
   return JSON.stringify({
-    model: mistralOcrModelAlias,
+    model: mistralOcrModel,
     document: { type: "image_url", image_url: { url: `data:${call.mediaType};base64,${encoded}` } },
     ...shared
   });
@@ -187,6 +188,7 @@ export interface ValidatedOcrWindow {
 
 const providerResponseSchema = z.object({
   model: z.string().min(1).max(200),
+  document_annotation: z.null().optional(),
   pages: z.array(z.object({
     index: z.number().int().nonnegative(),
     markdown: z.string(),

@@ -64,6 +64,8 @@ describe("workspace parse engine", () => {
     const { workspace, runtime, client } = await workspaceWith("label.png", png);
     const configured = await runtime.configureParseEngine({ engine: "mistral-ocr", approvedBy: actor.id, regionRetention: disclosure });
     expect(configured).toMatchObject({ ok: true, engine: "mistral-ocr", approved: true });
+    expect((await workspace.ledger.readAll()).find((event) => event.type === "ingestion.parse-engine.configured"))
+      .toMatchObject({ payload: { modelAlias: "mistral-ocr-2512" } });
     expect(await runtime.runParseJobs({})).toMatchObject({ ok: true });
     expect(client.recognize).toHaveBeenCalledTimes(1);
     expect(client.calls[0]?.mediaType).toBe("image/png");
@@ -107,6 +109,28 @@ describe("workspace parse engine", () => {
     const artifact = extractionArtifactSchema.parse(JSON.parse((await workspace.derivativeStore.get(ran.job.outputHash as `sha256:${string}`)).toString("utf8")));
     expect(artifact.passages[0]?.locator).toMatchObject({ kind: "pdf", page: 1 });
     expect(artifact.pageConfidence).toEqual([{ page: 1, confidence: 0.91 }]);
+  });
+
+  it("requires a new workspace configuration before an old model alias can send bytes", async () => {
+    const { workspace, runtime, client } = await workspaceWith("label.png", png);
+    const command = { engine: "mistral-ocr" as const, approvedBy: actor.id, regionRetention: disclosure };
+    const configured = await runtime.configureParseEngine(command);
+    if (!configured.ok) throw new Error(configured.error.message);
+    const event = (await workspace.ledger.readAll()).find((candidate) => candidate.id === configured.eventIds[0]);
+    if (event?.type !== "ingestion.parse-engine.configured") throw new Error("Missing parse engine configuration");
+    await workspace.ledger.append({
+      type: event.type,
+      version: event.version,
+      streamId: event.streamId,
+      context: event.context,
+      payload: { ...event.payload, modelAlias: "mistral-ocr-latest" }
+    });
+    expect(await runtime.runParseJobs({})).toMatchObject({ ok: true });
+    expect(client.recognize).not.toHaveBeenCalled();
+    const replacement = await runtime.configureParseEngine(command);
+    expect(replacement).toMatchObject({ ok: true, approved: true });
+    expect(await runtime.runParseJobs({})).toMatchObject({ ok: true });
+    expect(client.recognize).toHaveBeenCalledTimes(1);
   });
 
   it("fails a PDF clearly when the workspace engine is Mistral and the environment variable is unset", async () => {
