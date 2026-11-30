@@ -17,6 +17,7 @@
     "helix:load-doc": "NODE_NO_WARNINGS=1 tsx scripts/helix/load-document.ts",
     "helix:query": "NODE_NO_WARNINGS=1 tsx scripts/helix/query.ts",
     "helix:harness-eval": "NODE_NO_WARNINGS=1 tsx scripts/helix/harness-eval.ts",
+    "eval:repin": "NODE_NO_WARNINGS=1 tsx scripts/helix/repin-harness-fixture.ts",
     "verify": "npm run typecheck && npm test && npm run test:assurance && npm run helix:harness-eval && echo 'tests passed' && npm run ui:build",
     "local:runtime": "tsx packages/local-runtime/src/cli.ts serve",
     "local:runtime:configure": "tsx packages/local-runtime/src/cli.ts configure",
