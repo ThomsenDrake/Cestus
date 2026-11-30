@@ -350,11 +350,19 @@ function sameApproval(existing: KnowledgeEventOf<"ingestion.ocr.approved">["payl
 
 async function readStoredWindow(dependencies: MistralOcrJobDependencies, contentHash: string, windowId: string, pages: readonly number[], approvalId: string): Promise<ValidatedOcrWindow | "pending" | "uncertain"> {
   const events = await dependencies.ledger.readAll();
-  const stored = [...events].reverse().find((event): event is KnowledgeEventOf<"ingestion.ocr.window.stored"> =>
+  const storedIndex = events.findLastIndex((event) =>
     event.type === "ingestion.ocr.window.stored" && event.payload.contentHash === contentHash && event.payload.windowId === windowId);
-  if (stored !== undefined) {
+  const stored = events[storedIndex];
+  if (stored?.type === "ingestion.ocr.window.stored") {
     const bytes = await dependencies.derivativeStore.get(stored.payload.responseHash as ContentHash);
-    return validateMistralOcrResponse(JSON.parse(bytes.toString("utf8")) as unknown, pages);
+    try {
+      const validated = validateMistralOcrResponse(JSON.parse(bytes.toString("utf8")) as unknown, pages);
+      if (validated.model === mistralOcrModel) return validated;
+    } catch (error) {
+      const wasRejected = events.slice(storedIndex + 1).some((event) =>
+        event.type === "ingestion.parse.failed" && event.payload.parseJobId === stored.payload.parseJobId && event.payload.message === extractionFailureMessages.ocrInvalid);
+      if (!wasRejected) throw error;
+    }
   }
   const approvalIndex = events.findIndex((event) => event.id === approvalId);
   const rejectedJobs = new Set<string>();

@@ -524,7 +524,7 @@ A dispatched window with no stored response is not sent again unless its job
 recorded a response-validation failure and a human approved a new job after
 that failure. Rerunning the failed job does not resend, and a dispatch with an
 uncertain outcome or no recorded failure still blocks resends. Switching the
-engine and switching back reuses stored windows.
+engine and switching back reuses validated windows from the pinned model.
 
 `poppler-with-approval` is the previous path. Poppler parses PDFs. Mistral runs
 only after `approve-mistral-ocr` for that file's exact bytes. Images have no

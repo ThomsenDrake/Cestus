@@ -28,7 +28,7 @@ function clientFor(ready: boolean | (() => boolean) = true) {
     ready: () => (typeof ready === "function" ? ready() : ready),
     recognize: vi.fn(async (call: MistralOcrCall) => {
       calls.push(call);
-      return structuredClone(recorded);
+      return { ...structuredClone(recorded), model: "mistral-ocr-2512" };
     })
   };
 }
@@ -75,7 +75,7 @@ describe("workspace parse engine", () => {
     const ocr = jobs.find((job) => job.parser.name === "mistral-ocr")!;
     const artifact = extractionArtifactSchema.parse(JSON.parse((await workspace.derivativeStore.get(ocr.outputHash as `sha256:${string}`)).toString("utf8")));
     expect(artifact.format).toBe("image");
-    expect(artifact.extractor).toMatchObject({ engine: "mistral-ocr-2505", engineVersion: "mistral-ocr-2505" });
+    expect(artifact.extractor).toMatchObject({ engine: "mistral-ocr-2512", engineVersion: "mistral-ocr-2512" });
     expect(artifact.pageConfidence).toEqual([{ page: 1, confidence: 0.91 }]);
     expect(artifact.passages[0]?.locator).toMatchObject({ kind: "pdf", page: 1 });
     expect(artifact.ocrBlocks?.[0]).toMatchObject({ page: 0, blockType: "text" });
