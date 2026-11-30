@@ -1,8 +1,10 @@
+import { existsSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { HelixProjectionLagError } from "../../packages/ontology/src/helix-watermark.js";
 import { executeInvestigationHarness } from "../../packages/agent/src/investigation-harness.js";
 import type { InvestigationHarnessAnswer } from "../../packages/agent/src/investigation-harness.js";
 import { createFixtureHelixReadClient } from "../../packages/agent/fixtures/fixture-helix-read-client.js";
+import { DEFAULT_PINNED_FIXTURE_PATH, scorePinnedFixtureFile } from "../../packages/agent/src/repin-harness-fixture.js";
 import {
   I4_BASELINE_DATABASE,
   I4_BASELINE_QUESTIONS,
@@ -199,8 +201,25 @@ export async function runI4HarnessEval(): Promise<I4HarnessEvalResult> {
 
 const entrypoint = process.argv[1] === undefined ? undefined : pathToFileURL(process.argv[1]).href;
 
+export type HarnessEvalSelection =
+  | { readonly kind: "derived" }
+  | { readonly kind: "pinned"; readonly path: string };
+
+/** The live pin wins when it is present. `--fixture` overrides that path. */
+export function selectHarnessEval(argv: readonly string[], pinnedFileExists: boolean): HarnessEvalSelection {
+  const fixtureFlag = argv.indexOf("--fixture");
+  if (fixtureFlag !== -1) {
+    return { kind: "pinned", path: argv[fixtureFlag + 1] ?? "" };
+  }
+  if (pinnedFileExists) {
+    return { kind: "pinned", path: DEFAULT_PINNED_FIXTURE_PATH };
+  }
+  return { kind: "derived" };
+}
+
 if (import.meta.url === entrypoint) {
-  const result = await runI4HarnessEval();
+  const selection = selectHarnessEval(process.argv, existsSync(DEFAULT_PINNED_FIXTURE_PATH));
+  const result = selection.kind === "derived" ? await runI4HarnessEval() : await scorePinnedFixtureFile(selection.path);
   for (const line of result.lines) {
     process.stdout.write(`${line}\n`);
   }
