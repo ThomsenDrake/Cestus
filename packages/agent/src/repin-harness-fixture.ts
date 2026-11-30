@@ -1,9 +1,10 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { dirname, resolve, sep } from "node:path";
 import { HelixClient, readNodesByLabel, sha256ContentHash, type ContentHash, type HelixReadClient } from "../../helix-contrib/src/index.js";
 import { FileBlobStore } from "../../ontology/src/blob-store.js";
 import type { KnowledgeEvent } from "../../ontology/src/contracts.js";
 import { extractionArtifactSchema, extractionMediaType, type EvidenceLocator } from "../../ontology/src/extraction-contracts.js";
+import { restrictedExportTags } from "../../ontology/src/governance-policy.js";
 import { buildGovernanceProjection } from "../../ontology/src/governance-projection.js";
 import { helixPassageStableKey } from "../../ontology/src/helix-knowledge-replay.js";
 import { readHelixExtractionRecords, readHelixPassageTexts } from "../../ontology/src/helix-text-query.js";
@@ -159,6 +160,8 @@ export interface RepinCorpus {
   readonly ledgerEventIds: readonly string[];
   readonly passages: readonly CorpusPassage[];
   readonly extractions: readonly CorpusExtraction[];
+  /** Evidence with an active restricted-export tag. Its text is not copied. */
+  readonly blockedEvidenceIds: readonly string[];
 }
 
 export interface RepinDerivativeStore {
@@ -470,9 +473,13 @@ export async function assembleRepinCorpus(input: {
   assertHelixWatermarkCurrent(input.databaseName, ledgerWatermark, helixWatermark);
 
   const hidden = new Set<string>();
+  const exportBlocked = new Set<string>();
   for (const [evidenceId, state] of buildGovernanceProjection(input.events).evidenceGovernance) {
     if (state.tombstoned || state.quarantined) {
       hidden.add(evidenceId);
+    }
+    if (restrictedExportTags.some((tag) => state.currentTags.get(tag)?.status === "active")) {
+      exportBlocked.add(evidenceId);
     }
   }
 
@@ -536,11 +543,20 @@ export async function assembleRepinCorpus(input: {
   const passages: CorpusPassage[] = [];
   const extractions: CorpusExtraction[] = [];
   const seenPassageIds = new Set<string>();
+  const currentExtractionByEvidence = new Map<string, string>();
 
   for (const evidenceId of [...ingested.keys()].sort((left, right) => left.localeCompare(right))) {
     if (hidden.has(evidenceId)) {
       if (helixPassages.some((passage) => passage.evidenceId === evidenceId)) {
         throw new HarnessRepinError(`Helix still has passages for hidden evidence ${evidenceId}.`);
+      }
+      continue;
+    }
+    if (exportBlocked.has(evidenceId)) {
+      for (const passage of helixPassages) {
+        if (passage.evidenceId === evidenceId) {
+          seenPassageIds.add(passage.passageId);
+        }
       }
       continue;
     }
@@ -641,6 +657,7 @@ export async function assembleRepinCorpus(input: {
       );
     }
 
+    currentExtractionByEvidence.set(evidenceId, extractionId);
     const shared = {
       evidenceId,
       extractionId,
@@ -699,10 +716,24 @@ export async function assembleRepinCorpus(input: {
     }
   }
 
-  for (const helixPassage of helixPassages) {
-    if (!seenPassageIds.has(helixPassage.passageId)) {
-      throw new HarnessRepinError(`Helix passage ${helixPassage.passageId} has no ledger derivative passage.`);
+  const historicalExtractions = new Set<string>();
+  for (const [evidenceId, jobIds] of jobIdsByEvidence) {
+    const current = currentExtractionByEvidence.get(evidenceId);
+    for (const jobId of jobIds) {
+      if (jobId !== current) {
+        historicalExtractions.add(`${evidenceId}\u0000${jobId}`);
+      }
     }
+  }
+  for (const helixPassage of helixPassages) {
+    if (seenPassageIds.has(helixPassage.passageId)) {
+      continue;
+    }
+    const historicalKey = `${helixPassage.evidenceId ?? ""}\u0000${helixPassage.extractionId ?? ""}`;
+    if (helixPassage.evidenceId !== null && helixPassage.extractionId !== null && historicalExtractions.has(historicalKey)) {
+      continue;
+    }
+    throw new HarnessRepinError(`Helix passage ${helixPassage.passageId} has no ledger derivative passage.`);
   }
 
   return {
@@ -710,7 +741,8 @@ export async function assembleRepinCorpus(input: {
     ledgerWatermark,
     ledgerEventIds: input.events.map((event) => event.id),
     passages,
-    extractions
+    extractions,
+    blockedEvidenceIds: [...exportBlocked].sort((left, right) => left.localeCompare(right))
   };
 }
 
@@ -734,10 +766,24 @@ export async function buildPinnedFixture(
   }
 
   for (const passage of selectedPassages.values()) {
+    if (corpus.blockedEvidenceIds.includes(passage.evidenceId)) {
+      throw new HarnessRepinError(`Refusing to copy export-restricted evidence ${passage.evidenceId} into the fixture.`);
+    }
     refuseCredentialText(passage.text, passage.passageId);
+    refuseCredentialText(passage.agencyName, passage.passageId);
+    refuseCredentialText(passage.sourcePath, passage.passageId);
+    refuseCredentialText(passage.sourceFile, passage.passageId);
     if (passage.spanHash !== sha256ContentHash(passage.text) || passage.quoteHash !== passage.spanHash) {
       throw new HarnessRepinError(`Passage ${passage.passageId} span hash does not match its text.`);
     }
+  }
+  for (const extraction of selectedExtractions.values()) {
+    if (corpus.blockedEvidenceIds.includes(extraction.evidenceId)) {
+      throw new HarnessRepinError(`Refusing to copy export-restricted evidence ${extraction.evidenceId} into the fixture.`);
+    }
+    refuseCredentialText(extraction.agencyName, extraction.evidenceId);
+    refuseCredentialText(extraction.sourcePath, extraction.evidenceId);
+    refuseCredentialText(extraction.sourceFile, extraction.evidenceId);
   }
 
   const fixture: PinnedHarnessFixture = {
@@ -1087,6 +1133,8 @@ export function parseRepinArgs(
       index += 1;
     } else if (arg === "--dry-run") {
       dryRun = true;
+    } else if (arg === "--") {
+      continue;
     } else {
       return { kind: "error", message: `Unknown argument ${arg}.` };
     }
@@ -1676,9 +1724,21 @@ function sampleSources(corpus: RepinCorpus): string {
   return `${shown.join(", ")}${extra}`;
 }
 
+function canonicalPath(path: string): string {
+  const resolved = resolve(path);
+  if (existsSync(resolved)) {
+    return realpathSync(resolved);
+  }
+  const parent = dirname(resolved);
+  if (parent === resolved) {
+    return resolved;
+  }
+  return `${canonicalPath(parent)}${sep}${basename(resolved)}`;
+}
+
 function assertSafeOutput(outPath: string, workspace: string): void {
-  const resolvedOut = resolve(outPath);
-  const roots = ["ledger", "derivatives", "blobs", "jobs"].map((name) => resolve(workspace, name));
+  const resolvedOut = canonicalPath(outPath);
+  const roots = ["ledger", "derivatives", "blobs", "jobs"].map((name) => canonicalPath(resolve(workspace, name)));
   if (roots.some((root) => resolvedOut === root || resolvedOut.startsWith(`${root}${sep}`))) {
     throw new HarnessRepinError("Refusing to write the pinned fixture into the ledger, blob, derivative, or job store.");
   }

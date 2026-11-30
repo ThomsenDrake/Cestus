@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -13,6 +13,7 @@ import {
   DEFAULT_PINNED_FIXTURE_PATH,
   expectedPinnedCounts,
   parsePinnedFixture,
+  parseRepinArgs,
   publicSourcePath,
   readLedgerEventsReadOnly,
   runRepinFromArgv,
@@ -24,7 +25,7 @@ import { FileBlobStore } from "../../ontology/src/blob-store.js";
 import type { AppendableKnowledgeEvent } from "../../ontology/src/contracts.js";
 import { InMemoryEventLedger } from "../../ontology/src/event-ledger.js";
 import { extractionMediaType, localExtractorIdentity } from "../../ontology/src/extraction-contracts.js";
-import { rebuildHelixFromLedger } from "../../ontology/src/helix-adapter.js";
+import { rebuildHelixFromLedger, syncLedgerToHelix } from "../../ontology/src/helix-adapter.js";
 import { HelixProjectionLagError, ledgerWatermarkFromEvents } from "../../ontology/src/helix-watermark.js";
 import { SQLiteEventLedger } from "../../ontology/src/sqlite-event-ledger.js";
 import { createPortableWorkspace } from "../../workspace/src/index.js";
@@ -144,6 +145,16 @@ describe("eval:repin", () => {
       })
     };
     await expect(buildPinnedFixture(missingHours)).rejects.toThrow(/q2-osceola-48-hours/);
+
+    const labeled = {
+      ...corpus,
+      passages: corpus.passages.map((passage) =>
+        passage.evidenceId === "ev_osceola_moa" ? { ...passage, agencyName: "api_key=supersecretvalue" } : passage
+      )
+    };
+    await expect(buildPinnedFixture(labeled)).rejects.toThrow(/credential-shaped text/);
+    const restricted = { ...corpus, blockedEvidenceIds: [...corpus.blockedEvidenceIds, "ev_osceola_moa"] };
+    await expect(buildPinnedFixture(restricted)).rejects.toThrow(/export-restricted evidence ev_osceola_moa/);
 
     let derivativeReads = 0;
     const drifting = {
@@ -283,6 +294,139 @@ describe("eval:repin", () => {
     ).toBe(1);
     expect(refused.join("")).toContain("Refusing to write");
     expect(readFileSync(ledgerPath, "utf8")).toBe("leave-this-byte-for-byte");
+    const alias = join(root, "ledger-alias");
+    symlinkSync(ledgerPath, alias);
+    const aliased: string[] = [];
+    expect(
+      await runRepinFromArgv(["--workspace", root, "--out", alias], {}, { stderr: (line) => aliased.push(line) })
+    ).toBe(1);
+    expect(aliased.join("")).toContain("Refusing to write");
+    expect(readFileSync(ledgerPath, "utf8")).toBe("leave-this-byte-for-byte");
+  });
+
+  it("accepts the documented separator and a superseded extraction", async () => {
+    expect(parseRepinArgs(["--", "--workspace", "/srv/cestus/i4-workspace", "--dry-run"])).toMatchObject({
+      kind: "ok",
+      options: { workspace: "/srv/cestus/i4-workspace", dryRun: true }
+    });
+
+    const dir = mkdtempSync(join(tmpdir(), "cestus-repin-history-"));
+    tempDirs.push(dir);
+    const ledger = new InMemoryEventLedger();
+    const blobStore = new FileBlobStore(join(dir, "blobs"));
+    const derivativeStore = new FileBlobStore(join(dir, "derivatives"));
+    const transport = new InMemoryHelixGraphTransport();
+    await ledger.append({
+      type: "ingestion.source.registered",
+      version: 1,
+      streamId: "ingestion_source_src_orange_county",
+      context: context("corr_hist_src"),
+      payload: {
+        sourceCollectionId: "src_orange_county",
+        label: "Orange County",
+        mode: "read-only",
+        adapter: { name: "local-filesystem", version: "1.0.0" },
+        rootUri: "file:///productions/orange",
+        workspaceUri: "file:///synthetic/workspace"
+      }
+    } as AppendableKnowledgeEvent<"ingestion.source.registered">);
+    const evidenceId = "ev_hist_invoice";
+    const storedBlob = await blobStore.put(Buffer.from("%PDF-1.4\nhistory\n%%EOF\n", "utf8"));
+    const ingested = await ledger.append({
+      type: "evidence.ingested",
+      version: 1,
+      streamId: `evidence_${evidenceId}`,
+      context: context("corr_hist_ev"),
+      payload: {
+        evidenceId,
+        source: { kind: "file", label: "PRR-163721.pdf", uri: "Orange/PRR-163721.pdf" },
+        contentHash: storedBlob.contentHash,
+        mediaType: "application/pdf",
+        sizeBytes: storedBlob.sizeBytes
+      }
+    } as AppendableKnowledgeEvent<"evidence.ingested">);
+    await ledger.append({
+      type: "ingestion.evidence.linked",
+      version: 1,
+      streamId: "ingestion_import_imp_hist_ev_hist_invoice",
+      context: context("corr_hist_link"),
+      payload: {
+        sourceCollectionId: "src_orange_county",
+        importBatchId: "imp_hist",
+        evidenceId,
+        contentHash: storedBlob.contentHash,
+        occurrenceIds: ["occ_hist_invoice"]
+      }
+    } as AppendableKnowledgeEvent<"ingestion.evidence.linked">);
+    await completeParse(ledger, derivativeStore, {
+      evidenceId,
+      parseJobId: "parse_hist_a",
+      contentHash: storedBlob.contentHash,
+      text: "Batch A invoice Total Estimate $12.50"
+    });
+    await syncLedgerToHelix({
+      transport,
+      databaseName,
+      events: await ledger.readAll(),
+      blobStore,
+      derivativeStore
+    });
+    await completeParse(ledger, derivativeStore, {
+      evidenceId,
+      parseJobId: "parse_hist_b",
+      contentHash: storedBlob.contentHash,
+      text: "Batch B invoice Total Estimate $12.50"
+    });
+    await syncLedgerToHelix({
+      transport,
+      databaseName,
+      events: await ledger.readAll(),
+      blobStore,
+      derivativeStore
+    });
+    const corpus = await assembleRepinCorpus({
+      databaseName,
+      events: await ledger.readAll(),
+      derivativeStore,
+      client: transport
+    });
+    expect(corpus.passages.map((passage) => passage.text)).toEqual(["Batch B invoice Total Estimate $12.50"]);
+    expect(corpus.passages.some((passage) => passage.text.includes("Batch A"))).toBe(false);
+
+    await ledger.append({
+      type: "evidence.governance.classified",
+      version: 1,
+      streamId: `evidence_${evidenceId}`,
+      context: { ...context("corr_hist_gov"), causationId: ingested.id },
+      payload: {
+        evidenceId,
+        evidenceEventId: ingested.id,
+        contentHash: storedBlob.contentHash,
+        policy: { policyId: "gov_policy_default", version: "0.1.0" },
+        classifier: {
+          actorId: "actor_ai_classifier",
+          kind: "ai",
+          label: "Cestus governance classifier",
+          model: "local-fixture-model"
+        },
+        tags: [{ tag: "export_restricted", confidence: 0.99, rationale: "Export of this file is restricted." }]
+      }
+    } as AppendableKnowledgeEvent<"evidence.governance.classified">);
+    await syncLedgerToHelix({
+      transport,
+      databaseName,
+      events: await ledger.readAll(),
+      blobStore,
+      derivativeStore
+    });
+    const blocked = await assembleRepinCorpus({
+      databaseName,
+      events: await ledger.readAll(),
+      derivativeStore,
+      client: transport
+    });
+    expect(blocked.blockedEvidenceIds).toEqual([evidenceId]);
+    expect(blocked.passages).toEqual([]);
   });
 
   it("does not call Helix writes or derivative puts", () => {
@@ -292,6 +436,51 @@ describe("eval:repin", () => {
     expect(source).not.toContain("ledger.append");
   });
 });
+
+async function completeParse(
+  ledger: InMemoryEventLedger,
+  derivativeStore: FileBlobStore,
+  input: { readonly evidenceId: string; readonly parseJobId: string; readonly contentHash: `sha256:${string}`; readonly text: string }
+): Promise<void> {
+  const artifact = {
+    schemaVersion: "evidence-extraction.v1" as const,
+    extractionId: input.parseJobId,
+    evidenceId: input.evidenceId,
+    sourceContentHash: input.contentHash,
+    extractor: { ...localExtractorIdentity, engine: "poppler-pdftotext", engineVersion: "24.02.0" },
+    format: "pdf" as const,
+    text: input.text,
+    pdfCoverage: {
+      status: "complete" as const,
+      pages: [{ page: 1, status: "text-extracted" as const }]
+    },
+    passages: [
+      {
+        locator: { kind: "pdf" as const, page: 1, block: 1, start: 0, end: input.text.length },
+        text: input.text
+      }
+    ]
+  };
+  const stored = await derivativeStore.put(Buffer.from(JSON.stringify(artifact), "utf8"));
+  await ledger.append({
+    type: "ingestion.parse.completed",
+    version: 1,
+    streamId: `ingestion_parse_${input.parseJobId}`,
+    context: context(`corr_${input.parseJobId}`),
+    payload: {
+      parseJobId: input.parseJobId,
+      sourceCollectionId: "src_orange_county",
+      importBatchId: "imp_hist",
+      evidenceId: input.evidenceId,
+      lane: "local",
+      parser: { ...localExtractorIdentity },
+      outputHash: stored.contentHash,
+      outputMediaType: extractionMediaType,
+      coverageStatus: "complete",
+      completedAt: "2026-11-28T00:01:00.000Z"
+    }
+  } as AppendableKnowledgeEvent<"ingestion.parse.completed">);
+}
 
 function context(correlationId: string) {
   return {

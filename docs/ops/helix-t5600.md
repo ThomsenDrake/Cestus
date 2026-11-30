@@ -467,7 +467,9 @@ read-only: it does not write the ledger, the blob store, the derivative store,
 or Helix. It reads extraction derivatives as the passage text, checks that
 Helix carries the same passage id, locator, text, and span hash, and writes
 only the fixture file. If a case cannot be filled from a real passage, the
-command stops and does not invent text.
+command stops and does not invent text. Passages left in Helix by an older
+parse of the same evidence are history: the pin uses the latest completed
+extraction. Evidence with an active restricted-export tag is not copied.
 
 From the Cestus repo on the T5600:
 
