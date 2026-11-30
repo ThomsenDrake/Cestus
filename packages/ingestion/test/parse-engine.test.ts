@@ -142,6 +142,24 @@ describe("workspace parse engine", () => {
     expect(client.recognize).not.toHaveBeenCalled();
   });
 
+  it("refreshes an unchanged workspace approval after its OCR response is rejected", async () => {
+    const { workspace, runtime, client } = await workspaceWith("label.png", png);
+    const command = { engine: "mistral-ocr" as const, approvedBy: actor.id, regionRetention: disclosure };
+    const first = await runtime.configureParseEngine(command);
+    if (!first.ok) throw new Error(first.error.message);
+    const invalid = { ...recorded, document_annotation: "unexpected" };
+    client.recognize.mockResolvedValueOnce(invalid);
+    expect(await runtime.runParseJobs({})).toMatchObject({ ok: true });
+    expect((await workspace.ledger.readAll()).some((event) => event.type === "ingestion.ocr.window.stored")).toBe(false);
+    const refreshed = await runtime.configureParseEngine(command);
+    if (!refreshed.ok) throw new Error(refreshed.error.message);
+    expect(refreshed.eventIds[0]).not.toBe(first.eventIds[0]);
+    expect(await runtime.configureParseEngine(command)).toMatchObject({ ok: true, eventIds: refreshed.eventIds });
+    expect(await runtime.runParseJobs({})).toMatchObject({ ok: true });
+    expect(client.recognize).toHaveBeenCalledTimes(2);
+    expect((await workspace.ledger.readAll()).some((event) => event.type === "ingestion.ocr.window.stored")).toBe(true);
+  });
+
   it("does not send when the default mistral-ocr event has no region sentence", async () => {
     const { workspace, runtime, client } = await workspaceWith("label.png", png);
     await recordDefaultParseEngine(workspace.ledger, workspace.workspaceId, "2026-11-29T00:00:00.000Z");
