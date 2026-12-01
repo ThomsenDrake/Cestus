@@ -28,6 +28,7 @@ import {
   type WakeSupervisorRuntimeInput
 } from "../src/wake-supervisor-runtime.js";
 import { resolveLocalRuntimeConfig } from "../src/config.js";
+import { createLocalRuntimeHttpHandler } from "../src/http-handler.js";
 import { createSqlitePrrRuntime, type LocalRuntimeHandle } from "../src/runtime-factory.js";
 
 type BindResidentLoopCapabilitiesForFactoryTransition = (
@@ -1412,6 +1413,78 @@ describe("wake supervisor runtime", () => {
       .toEqual(["agent.task.orchestration.claimed"]);
   });
 
+  it("records an authenticated cockpit decision for an exact released graph review", async () => {
+    const released = await seededResidentPrefix("reclaim-cockpit-approved", 4, "approval-required");
+    const checkpoint = released.checkpoint.payload.residentLoopSuspension!;
+    const request = (await released.handle.ledger.readAll()).find(
+      (event) => event.id === checkpoint.requestEventId
+    );
+    if (request?.type !== "agent.resident-domain.requested.v1") throw new Error("Missing graph request");
+    const actor = { id: "actor_wake_resident", kind: "human" as const, label: "Wake resident authority" };
+    const token = "disposable-graph-approval-test-token";
+    const decisionAt = "2026-07-16T00:00:00.001Z";
+    const config = released.handle.config;
+    const handler = createLocalRuntimeHttpHandler({
+      config: { ...config, http: { ...config.http, authRequired: true, authToken: token } },
+      actor,
+      now: () => decisionAt
+    });
+    const headers = { authorization: `Bearer ${token}` };
+    const toolRequestId = request.payload.logicalLocator.toolRequestId;
+    const url = `/api/agent/approvals/${toolRequestId}/approve`;
+    const rationale = "The cited evidence supports the proposed assertion.";
+    const body = JSON.stringify({ approvedPreviewHash: request.payload.previewHash, rationale });
+    try {
+      expect((await handler({ method: "POST", url, body })).status).toBe(401);
+      const cockpit = await handler({ method: "GET", url: "/api/agent/approvals", headers });
+      expect(JSON.parse(cockpit.body)).toMatchObject({
+        queue: { pending: [expect.objectContaining({
+          toolRequestId, taskId: released.taskId, previewHash: request.payload.previewHash
+        })] }
+      });
+      const before = await released.handle.ledger.readAll();
+      expect((await handler({
+        method: "POST", url, headers,
+        body: JSON.stringify({ approvedPreviewHash: residentHash("0"), rationale })
+      })).status).toBe(409);
+      expect((await handler({ method: "POST", url, headers, body })).status).toBe(200);
+      expect((await handler({ method: "POST", url, headers, body })).status).toBe(409);
+      expect((await released.handle.ledger.readAll()).slice(before.length)).toEqual([
+        expect.objectContaining({
+          type: "agent.resident-domain.human-approved.v1",
+          context: expect.objectContaining({ actor, causationId: request.id }),
+          payload: expect.objectContaining({
+            requestEventId: request.id, approvedBy: actor.id,
+            approvedPreviewHash: request.payload.previewHash, rationale
+          })
+        })
+      ]);
+      released.setNow(decisionAt);
+      const reclaimed = await released.capabilities.mountedAuthority.reclaimAndReverify(released.locator);
+      if (reclaimed === undefined) throw new Error("Graph approval could not be reclaimed");
+      const gateway = released.capabilities.gateway as {
+        executeFreshAuthorized(value: unknown): Promise<unknown>;
+      };
+      await expect(released.capabilities.mountedAuthority.reauthorizeAcceptedGraphApproval(
+        { ...released.locator, runId: "run_other" }, reclaimed
+      )).rejects.toThrow(/current mounted authority/);
+      const stage = await released.capabilities.mountedAuthority.reauthorizeAcceptedGraphApproval(released.locator, reclaimed);
+      const duplicateStage = await released.capabilities.mountedAuthority.reauthorizeAcceptedGraphApproval(released.locator, reclaimed);
+      const result = await gateway.executeFreshAuthorized(stage);
+      expect(result).toMatchObject({ stage: "completed", requestEventId: request.id });
+      await expect(gateway.executeFreshAuthorized(stage)).rejects.toThrow(/freshly issued/);
+      await expect(gateway.executeFreshAuthorized(duplicateStage)).rejects.toThrow();
+      await expect(released.capabilities.mountedAuthority.reauthorizeAcceptedGraphApproval(released.locator, reclaimed))
+        .rejects.toThrow();
+      const completedEvents = (await released.handle.ledger.readAll()).slice(before.length);
+      expect(completedEvents.filter((event) => event.type === "assertion.accepted")).toHaveLength(1);
+      expect(completedEvents.filter((event) => event.type === "agent.resident-domain.execution-claimed.v1"))
+        .toHaveLength(1);
+    } finally {
+      await handler.close();
+    }
+  });
+
   it("reclaims unknown outcome only from the exact reread-only nonexecutable claimed stage", async () => {
     const released = await seededResidentPrefix(
       "reclaim-effect-unknown",
@@ -1727,6 +1800,7 @@ async function residentFixture(
     policyDigest: `sha256:${"a".repeat(64)}` as const,
     lockStateDigest: `sha256:${"b".repeat(64)}` as const
   });
+  let observedAt = "2026-07-16T00:00:00.000Z";
   const compositionInput = Object.freeze({
     runtimeHandle: handle,
     actor: Object.freeze({
@@ -1736,7 +1810,7 @@ async function residentFixture(
     }),
     supervisorEpoch: `epoch_wake_resident_${suffix}`,
     policy,
-    now: () => "2026-07-16T00:00:00.000Z",
+    now: () => observedAt,
     createSafeId: (kind: "lease" | "diagnostic" | "reconciliation") =>
       `${kind}_wake_resident_${suffix}`
   });
@@ -1807,7 +1881,8 @@ async function residentFixture(
     runId,
     runType,
     claim,
-    ledgerProbe
+    ledgerProbe,
+    setNow: (value: string) => { observedAt = value; }
   });
 }
 

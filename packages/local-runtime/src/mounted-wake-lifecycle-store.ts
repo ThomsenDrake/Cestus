@@ -171,6 +171,10 @@ export interface ResidentLoopMountedAuthorityPort {
   reclaimAndReverify(
     anchor: unknown
   ): Promise<OpaqueResidentLoopCurrentnessToken | undefined>;
+  reauthorizeAcceptedGraphApproval(
+    anchor: unknown,
+    token: OpaqueResidentLoopCurrentnessToken
+  ): Promise<unknown>;
 }
 
 export interface MountedResidentLoopCapabilities {
@@ -877,7 +881,9 @@ export async function bindMountedResidentLoopAuthorityForFactory(
     recoverSuspensionPrefix: async (locator: ExactResidentLoopSuspensionLocator) =>
       await recoverResidentSuspensionPrefix(ownerShell, locator),
     reclaimAndReverify: async (anchor: unknown) =>
-      await reclaimResidentSuspension(ownerShell, anchor)
+      await reclaimResidentSuspension(ownerShell, anchor),
+    reauthorizeAcceptedGraphApproval: async (anchor: unknown, token: OpaqueResidentLoopCurrentnessToken) =>
+      await reauthorizeAcceptedGraphApproval(ownerShell, anchor, token)
   });
   const handoffReader = createMountedResidentHandoffReader(ownerShell);
   return Object.freeze({
@@ -1502,6 +1508,62 @@ async function reclaimResidentSuspension(
     return undefined;
   }
   return issueCurrentness(owner, afterClaim);
+}
+
+async function reauthorizeAcceptedGraphApproval(
+  owner: ResidentLoopBoundState,
+  anchor: unknown,
+  token: OpaqueResidentLoopCurrentnessToken
+): Promise<unknown> {
+  const issued = issuedResidentCurrentness.get(token);
+  const locator = normalizeResidentSuspensionLocator(anchor);
+  const snapshot = await owner.mounted.readSnapshot();
+  if (issued?.owner !== owner || !sameResidentCurrentness(issued, snapshot) ||
+    locator.taskId !== owner.binding.handoff.taskId ||
+    locator.attemptId !== owner.binding.handoff.attemptId ||
+    locator.runId !== owner.binding.handoff.runId) {
+    throw new Error("Resident graph approval recovery requires current mounted authority.");
+  }
+  const checkpoint = await readResidentCheckpointByLocator(owner, locator);
+  assertResidentCheckpointBinding(owner, checkpoint.payload, snapshot);
+  const instruction = checkpoint.payload.residentLoopSuspension;
+  if (instruction?.suspensionCategory !== "approval-required" ||
+    !await residentReclaimIsEligible(owner, checkpoint, snapshot)) {
+    throw new Error("Resident graph approval recovery requires an eligible released approval wait.");
+  }
+  const release = snapshot.events.find((event) =>
+    event.type === "agent.task.orchestration.released" &&
+    event.streamId === checkpoint.streamId &&
+    event.payload.checkpointEventId === checkpoint.id &&
+    event.payload.releaseReason === "resident-loop-suspended" &&
+    event.payload.claimEventId === instruction.orchestrationClaimEventId
+  );
+  const reclaim = snapshot.events.findLast((event) =>
+    event.type === "agent.task.orchestration.claimed" && event.streamId === checkpoint.streamId
+  );
+  const request = snapshot.events.find((event) =>
+    event.id === instruction.requestEventId && event.type === "agent.resident-domain.requested.v1"
+  );
+  const approval = snapshot.events.find((event) =>
+    event.type === "agent.resident-domain.human-approved.v1" && event.streamId === request?.streamId
+  );
+  if (
+    release === undefined || reclaim?.type !== "agent.task.orchestration.claimed" ||
+    reclaim.context.causationId !== release.id ||
+    reclaim.payload.workerId !== owner.mounted.input.actor.id ||
+    reclaim.payload.leaseClaimGeneration !== instruction.leaseClaimGeneration + 1 ||
+    Date.parse(reclaim.payload.leaseExpiresAt) <= Date.parse(owner.mounted.input.now()) ||
+    Date.parse(instruction.resumptionDeadlineAt) <= Date.parse(owner.mounted.input.now()) ||
+    request?.type !== "agent.resident-domain.requested.v1" || approval === undefined
+  ) {
+    throw new Error("Resident graph approval recovery lacks its exact live reclaim and decision.");
+  }
+  owner.refreshGatewayCurrentness(snapshot);
+  const operation = Reflect.get(owner.gateway, "reauthorizeAcceptedGraphApproval");
+  if (typeof operation !== "function") {
+    throw new Error("Resident graph recovery gateway is unavailable.");
+  }
+  return await Reflect.apply(operation, owner.gateway, [request.payload.logicalLocator, request.id, approval.id]);
 }
 
 function residentWorkIsIneligible(

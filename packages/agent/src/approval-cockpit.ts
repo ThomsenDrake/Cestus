@@ -323,6 +323,7 @@ export interface BuildAgentApprovalCockpitInput {
   readonly status: AgentStatusDto;
   readonly generatedAt?: string;
   readonly currentPreviewHashes?: Readonly<Record<string, string>>;
+  readonly additionalTaskIdsByRunId?: ReadonlyMap<string, string>;
 }
 
 export interface AgentApprovalDecisionResultDto {
@@ -352,7 +353,8 @@ export function buildAgentApprovalCockpit(input: BuildAgentApprovalCockpitInput)
   assertAgentSecretSafeText(generatedAt, "approval cockpit generatedAt");
 
   const approvalToolRequests = input.status.toolRequests.filter(requestBelongsInApprovalCockpit);
-  const taskIdsByRunId = new Map(input.status.runs.map((run) => [run.runId, run.taskId]));
+  const taskIdsByRunId = new Map<string, string | undefined>(input.additionalTaskIdsByRunId);
+  for (const run of input.status.runs) taskIdsByRunId.set(run.runId, run.taskId);
   const requests = approvalToolRequests.map((request) => projectRequestForQueue(request, taskIdsByRunId.get(request.runId)));
   const reviewInputsById = new Map(approvalToolRequests.map((request) => [
     request.toolRequestId,
