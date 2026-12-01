@@ -16,6 +16,7 @@ export const byokModelProviders = Object.freeze({
   nebius: { label: "Nebius", endpoint: "https://api.tokenfactory.nebius.com/v1/chat/completions", kind: "openai-compatible-api" },
   nous_portal: { label: "Nous Portal", endpoint: "https://inference-api.nousresearch.com/v1/chat/completions", kind: "openai-compatible-api" }
 } as const);
+for (const profile of Object.values(byokModelProviders)) Object.freeze(profile);
 
 export type ByokModelProviderName = keyof typeof byokModelProviders;
 
@@ -81,17 +82,18 @@ export function createByokModelProvider(options: ByokModelProviderOptions): Mode
     }
     const body = JSON.stringify(provider === "anthropic" ? anthropicBody(request) : chatBody(provider, request));
     if (Buffer.byteLength(body) > maxModelTurnBytes) throw new Error("Model turn request is too large.");
-    request.signal?.throwIfAborted();
+    const timeout = AbortSignal.timeout(120_000);
+    const signal = request.signal ? AbortSignal.any([request.signal, timeout]) : timeout;
+    signal.throwIfAborted();
     const secret = await secretStore.resolve(credentialRefId);
     if (secret === undefined) throw new Error("Credential binding is missing.");
     await request.beforeTransfer();
-    request.signal?.throwIfAborted();
+    signal.throwIfAborted();
 
     let response: Response;
     try {
       response = await fetchImpl(selected.endpoint, {
-        method: "POST", redirect: "error", body,
-        ...(request.signal === undefined ? {} : { signal: request.signal }),
+        method: "POST", redirect: "error", body, signal,
         headers: {
           "content-type": "application/json",
           ...(provider === "anthropic"

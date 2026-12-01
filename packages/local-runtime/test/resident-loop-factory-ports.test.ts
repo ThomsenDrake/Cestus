@@ -13,6 +13,9 @@ import { join } from "node:path";
 import { types } from "node:util";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import dispatcherDefault from "../../agent/src/domain-execution-dispatcher.js";
+import { advanceModelDrivenResidentPlan } from "../../agent/src/model-driven-resident-plan.js";
+import type { ModelTurnRequest, ModelTurnResult } from "../../agent/src/model-turn.js";
+import { FakeModelProvider } from "../../agent/src/provider.js";
 import {
   buildAuthorityBoundSpecialistHandoffManifest,
   buildSpecialistHandoffMaterial,
@@ -226,6 +229,56 @@ describe("resident loop factory ports", () => {
       }))).toThrow(/factory ports/i);
     }
     expect(credentialProxyCalls).toBe(0);
+  });
+
+  it("feeds an ontology proposal through the mounted gateway and sends the recorded result to a separately approved second turn", async () => {
+    const fixture = await mountedFactoryFixture("record29-model-plan", { completeHandoff: true, abstractAutomaticLegacy: true });
+    const factory = await boundedFactory();
+    const issued = await factory(fixture.factoryInput);
+    const order: string[] = [];
+    const invokeTurn = vi.fn(async (turn: ModelTurnRequest): Promise<ModelTurnResult> => {
+      await turn.beforeTransfer?.();
+      if (turn.messages.length === 2) {
+        order.push("first inference");
+        return {
+          message: { role: "assistant", content: "", toolCalls: [{
+            id: "plan_1", name: "propose_resident_plan", argumentsJson: '{"candidateId":"stage_assertion"}'
+          }] }, usage: null
+        };
+      }
+      order.push("second inference");
+      const observation = turn.messages.at(-1);
+      expect(observation).toMatchObject({ role: "tool", callId: "plan_1" });
+      expect(JSON.parse(observation!.content)).toMatchObject({
+        type: "agent.resident-loop.result.recorded.v2", outcome: "completed", resultHash: fixture.handoffManifestHash
+      });
+      return { message: { role: "assistant", content: "Staged an ontology assertion for review.", toolCalls: [] }, usage: null };
+    });
+    const fake = new FakeModelProvider({ providerId: "provider_fake_local", modelFamilies: ["fixture"], responseText: "unused" });
+    try {
+      const result = await advanceModelDrivenResidentPlan({
+        provider: { describe: () => fake.describe(), invoke: request => fake.invoke(request), invokeTurn },
+        loop: issued.loop,
+        choices: [{ id: "stage_assertion", description: "Stage the prepared ontology assertion.", candidate: fixture.initialCandidate }],
+        request: {
+          invocationId: "inv_stage_ontology", runId: issued.metadata.run.runId, modelFamily: "fixture",
+          credentialRef: { providerId: "provider_fake_local", credentialRefId: "agent_credref_fake", kind: "local-no-secret" },
+          messages: [{ role: "user", content: "Stage the prepared ontology assertion for review." }]
+        },
+        authorizeTransfer: async turn => {
+          order.push("transfer approval");
+          expect(turn.inputArtifactHash).toMatch(/^sha256:/);
+          if (turn.messages.length > 2) {
+            expect((await fixture.handle.ledger.readAll()).filter(event => event.type === "assertion.proposed" &&
+              event.payload.object === fixture.legacyCandidateId)).toHaveLength(1);
+          }
+        }
+      });
+      expect(result).toMatchObject({ status: "completed", followUp: { message: { content: "Staged an ontology assertion for review." } } });
+      expect(order).toEqual(["transfer approval", "first inference", "transfer approval", "second inference"]);
+    } finally {
+      await issued.stop();
+    }
   });
 
   it("runs createResidentBoundedAgentLoopFactory against the real mounted fixture", async () => {

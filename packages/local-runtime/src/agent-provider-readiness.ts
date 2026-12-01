@@ -3,22 +3,27 @@ import {
   SecretMaterial,
   StaticSecretStore,
   buildProviderReadiness,
+  byokModelProviders,
+  createByokModelProvider,
   createCredentialReference,
   createNousPortalProvider,
   createProviderRegistry,
   providerDescriptorToCapabilityDescriptor,
   type AgentCredentialReference,
   type ModelProviderAdapter,
+  type ModelTurnProvider,
   type ProviderCapabilityRegistry,
   type ProviderReadinessDto,
   type SecretStore
 } from "../../agent/src/index.js";
 import { loadLocalAgentEnv } from "./agent-env.js";
+import { createAgentSubscriptionProvider } from "./agent-subscription-provider.js";
 
 const nousCredentialRefId = "agent_credref_nous_portal";
 
 export interface LocalAgentProviderConfiguration {
   readonly providers: readonly ModelProviderAdapter[];
+  readonly turnProviders: readonly ModelTurnProvider[];
   readonly readinessRegistry: ProviderCapabilityRegistry;
   readonly credentialReferences: readonly AgentCredentialReference[];
   readonly secretStore: SecretStore;
@@ -34,7 +39,32 @@ export function createLocalAgentProviderConfiguration(input: {
     ...(input.env === undefined ? {} : { env: input.env })
   });
   const fakeLocalProvider = createFakeLocalProvider();
-  const secretStore = createNousSecretStore(localEnv.nousApiKey, input.now);
+  const subscriptions = localEnv.subscriptions.map(({ name, model }) =>
+    createAgentSubscriptionProvider({ provider: name, model, env: localEnv.cliEnv })
+  );
+  const materials: Record<string, SecretMaterial> = {};
+  if (localEnv.nousApiKey !== undefined) materials[nousCredentialRefId] = SecretMaterial.fromRuntimeValue(localEnv.nousApiKey);
+  for (const { name, apiKey } of localEnv.byok) {
+    if (apiKey !== undefined) materials[`agent_credref_${name}`] = SecretMaterial.fromRuntimeValue(apiKey);
+  }
+  const apiKeys = new StaticSecretStore(materials, { now: input.now });
+  const subscriptionByRef = new Map(subscriptions.map(adapter => [
+    adapter.describe().providerId.replace(/^provider_/, "agent_credref_"), adapter
+  ]));
+  const secretStore: SecretStore = Object.freeze({
+    resolve: (ref: string) => apiKeys.resolve(ref),
+    async health(ref: string) {
+      const subscription = subscriptionByRef.get(ref);
+      if (!subscription) return apiKeys.health(ref);
+      const checkedAt = input.now();
+      try {
+        await subscription.checkSubscription();
+        return { credentialRefId: ref, status: "healthy" as const, checkedAt, safeMessage: "Local subscription sign-in is available." };
+      } catch {
+        return { credentialRefId: ref, status: "missing-binding" as const, checkedAt, safeMessage: "Qualified local subscription sign-in is unavailable." };
+      }
+    }
+  });
   const nousProvider = createNousPortalProvider({
     secretStore,
     ...(localEnv.nousEndpoint === undefined ? {} : { endpointUrl: localEnv.nousEndpoint }),
@@ -43,22 +73,53 @@ export function createLocalAgentProviderConfiguration(input: {
 
   const readinessRegistry = createProviderRegistry();
   readinessRegistry.register(providerDescriptorToCapabilityDescriptor(fakeLocalProvider.describe()));
-  readinessRegistry.register(providerDescriptorToCapabilityDescriptor(nousProvider.describe()));
+  const boundNous = !localEnv.byok.some(entry => entry.name === "nous_portal");
+  if (boundNous) readinessRegistry.register(providerDescriptorToCapabilityDescriptor(nousProvider.describe()));
 
-  const credentialReferences = [
+  const credentialReferences = boundNous ? [
     createNousCredentialReference(localEnv.nousApiKey === undefined ? "missing-binding" : "linked")
-  ];
+  ] : [];
 
-  const providers = localEnv.nousApiKey === undefined
-    ? [fakeLocalProvider]
-    : [fakeLocalProvider, nousProvider];
+  const providers = [fakeLocalProvider, ...(boundNous && localEnv.nousApiKey !== undefined ? [nousProvider] : [])];
+  const turnProviders: ModelTurnProvider[] = [];
+  for (const { name, model, apiKey } of localEnv.byok) {
+    const adapter = createByokModelProvider({ provider: name, model, secretStore });
+    registerTurnProvider(adapter, byokModelProviders[name].label, apiKey !== undefined, false);
+  }
+  for (const adapter of subscriptions) registerTurnProvider(adapter, adapter.describe().label, true, true);
 
   return Object.freeze({
     providers: Object.freeze(providers),
+    turnProviders: Object.freeze(turnProviders),
     readinessRegistry,
     credentialReferences: Object.freeze(credentialReferences),
     secretStore
   });
+
+  function registerTurnProvider(adapter: ModelTurnProvider, label: string, bound: boolean, subscription: boolean) {
+    const descriptor = adapter.describe();
+    const capability = providerDescriptorToCapabilityDescriptor(descriptor);
+    readinessRegistry.register({
+      ...capability,
+      costPolicy: subscription ? "subscription-entitlement" : "metered-api"
+    });
+    credentialReferences.push(createCredentialReference({
+      credentialRefId: descriptor.providerId.replace(/^provider_/, "agent_credref_"),
+      providerId: descriptor.providerId,
+      credentialKind: descriptor.credentialKinds[0]!,
+      scopeKind: "machine",
+      capabilityScopes: ["model-inference", "provider-health"],
+      safeLabel: `${label} local binding`,
+      authorizedBy: "actor_local_operator",
+      authorizedAt: input.now(),
+      policyVersion: "agent-provider-auth.v1",
+      status: bound ? "linked" : "missing-binding"
+    }));
+    if (bound) {
+      providers.push(adapter);
+      turnProviders.push(adapter);
+    }
+  }
 }
 
 export async function buildLocalAgentProviderReadiness(input: {
@@ -109,18 +170,6 @@ function deterministicLocalSpecialistResponse(request: {
     requestQuarantineReview: false,
     requestAssertionProposalReview: false
   });
-}
-
-function createNousSecretStore(
-  apiKey: string | undefined,
-  now: () => string
-): SecretStore {
-  if (apiKey === undefined) {
-    return new StaticSecretStore({}, { now });
-  }
-  return new StaticSecretStore({
-    [nousCredentialRefId]: SecretMaterial.fromRuntimeValue(apiKey)
-  }, { now });
 }
 
 function createNousCredentialReference(

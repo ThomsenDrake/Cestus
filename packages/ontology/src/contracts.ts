@@ -186,6 +186,7 @@ const agentSpecialistRunTypeSchema = z.enum([
 ]);
 const agentCredentialKindSchema = z.enum([
   "api-key-bearer",
+  "api-key-header",
   "workload-identity-token",
   "subscription-oauth",
   "device-code-oauth",
