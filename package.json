@@ -4,9 +4,9 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "vite --host 0.0.0.0",
+    "dev": "vite",
     "ui:build": "vite build",
-    "preview": "vite preview --host 0.0.0.0",
+    "preview": "vite preview",
     "test": "vitest run",
     "test:assurance": "node --test scripts/resident-agent/assurance/task137-terminal-gate.test.mjs",
     "typecheck": "tsc --noEmit && echo 'typecheck passed'",
@@ -51,7 +51,7 @@
     "tailwindcss": "^4.3.2",
     "tsx": "^4.23.0",
     "typescript": "^5.9.0",
-    "vite": "^8.1.3",
+    "vite": "^8.4.0",
     "vitest": "^4.0.0"
   }
 }
