@@ -23,6 +23,7 @@ import {
   inspectMountedArtifactAuthorityOperationForPortableMountedAgentArtifactStores,
   type MountedArtifactAuthorityOperation
 } from "./mounted-artifact-authority-operation.js";
+import { readExactResidentGraphReclaim } from "./resident-graph-reclaim.js";
 
 export interface BindPortableMountedAgentHandoffInput {
   readonly taskId: string;
@@ -663,11 +664,15 @@ async function inspectCursor(cursor: CursorState): Promise<void> {
   if (cursor.burned) throw authorityError();
   try {
     assertOriginCurrent(cursor);
-    const events = normalizeLedgerEvents(await cursor.origin.ledger.readAll());
+    const rawEvents = await cursor.origin.ledger.readAll();
+    const events = normalizeLedgerEvents(rawEvents);
     assertOriginCurrent(cursor);
     const encoded = encodeEvents(events);
     if (cursor.accepted === undefined) {
-      const initial = deriveInitialState(events, cursor.binding);
+      const recovered = readExactResidentGraphReclaim(rawEvents, {
+        ...cursor.binding, runId: cursor.binding.approvedRunId
+      }, cursor.origin.snapshot.highWaterMark);
+      const initial = deriveInitialState(events, cursor.binding, recovered);
       cursor.phase = initial.phase;
       cursor.canonical = initial.canonical;
       cursor.modelInvocation = initial.modelInvocation;
@@ -813,7 +818,11 @@ function artifactStoreOperationError(): Error {
   return new Error("Mounted handoff artifact store operation failed.");
 }
 
-function deriveInitialState(events: readonly NormalizedJson[], binding: RunBinding): {
+function deriveInitialState(
+  events: readonly NormalizedJson[],
+  binding: RunBinding,
+  recovered?: ReturnType<typeof readExactResidentGraphReclaim>
+): {
   readonly phase: CursorPhase;
   readonly canonical: CanonicalHandoffBinding | undefined;
   readonly modelInvocation: ModelInvocationCursor | undefined;
@@ -828,6 +837,19 @@ function deriveInitialState(events: readonly NormalizedJson[], binding: RunBindi
   let lastRelevantEventId: string | undefined;
   const handoffEventIds: string[] = [];
   for (const event of events) {
+    const id = normalizedOwnDataRecord(event).id;
+    if (typeof id === "string" && recovered?.residentEventIds.has(id)) continue;
+    if (recovered !== undefined && id === recovered.reclaim.id) {
+      if (prelude.claimEventId !== recovered.original.id) throw authorityError();
+      prelude = Object.freeze({
+        ...prelude,
+        claimEventId: recovered.reclaim.id,
+        claimSequence: recovered.reclaim.sequence,
+        leaseClaimGeneration: recovered.reclaim.payload.leaseClaimGeneration,
+        checkpointEventId: recovered.checkpoint.id
+      });
+      continue;
+    }
     const nextPrelude = advanceDispatchPrelude(phase, prelude, event, binding, lastRelevantEventId);
     if (nextPrelude !== undefined) {
       prelude = nextPrelude;

@@ -36,6 +36,7 @@ import {
   inspectFactoryAuthenticatedMountedWakeCapabilityForMountedWakeLifecycleStore,
   type FactoryAuthenticatedMountedWakeCapability
 } from "./mounted-artifact-authority-operation.js";
+import { readExactResidentGraphReclaim } from "./resident-graph-reclaim.js";
 
 interface PortableWorkspaceMountedFacts {
   readonly schemaVersion: "portable-workspace-mounted-facts.v1";
@@ -2430,27 +2431,33 @@ function assertResidentFactoryBindingCurrent(
     event.payload.retryGeneration === binding.handoff.retryGeneration &&
     event.payload.runType === binding.handoff.runType
   );
+  const sourceTail = snapshot.events.slice(binding.provider.highWaterOrdinal)
+    .filter((event) => !wakeLifecycleTypes.has(event.type as MountedWakeLifecycleEventType));
+  const recovered = claims.length === 2 && sourceTail.length === 0
+    ? readExactResidentGraphReclaim(snapshot.events, binding.handoff, binding.provider.highWaterMark)
+    : undefined;
+  const recoveredAt = recovered === undefined ? NaN : Date.parse(mounted.input.now());
   if (
     anchor?.type !== "agent.task.orchestration.claimed" ||
     anchor.id !== binding.provider.highWaterMark ||
-    claims.length !== 1 ||
-    claims[0]?.id !== anchor.id ||
     anchor.streamId !== orchestrationStreamId(
       binding.handoff.taskId,
       binding.handoff.runType
     ) ||
     !hasExactResidentFactoryAuthorityAgreement(binding, snapshot) ||
-    !hasExactCompletedHandoffSourceEnvelope(
-      snapshot.events
-        .slice(binding.provider.highWaterOrdinal)
-        .filter((event) =>
-          !wakeLifecycleTypes.has(
-            event.type as MountedWakeLifecycleEventType
-          )
-        ),
-      anchor,
-      binding
-    )
+    !(recovered === undefined
+      ? claims.length === 1 && claims[0]?.id === anchor.id &&
+        hasExactCompletedHandoffSourceEnvelope(sourceTail, anchor, binding)
+      : recovered.reclaim.id === anchor.id && claims[0]?.id === recovered.original.id &&
+        claims[1]?.id === anchor.id && isDeepStrictEqual(recovered.worker, mounted.input.actor) &&
+        Date.parse(anchor.payload.claimedAt) <= recoveredAt &&
+        Date.parse(anchor.payload.leaseExpiresAt) > recoveredAt &&
+        Date.parse(recovered.deadline) > recoveredAt &&
+        recovered.plan.payload.workspaceId === binding.provider.workspaceId &&
+        recovered.plan.payload.policy.policyVersion === binding.provider.policyVersion &&
+        isDeepStrictEqual(recovered.plan.payload.authority, {
+          ...binding.handoff.authorityBinding, ledgerHighWaterEventId: recovered.original.id
+        }))
   ) {
     throw new Error("resident factory authority binding requires one exact mounted orchestration claim");
   }
