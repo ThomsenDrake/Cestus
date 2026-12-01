@@ -52,7 +52,14 @@ const assertionProposedPayloadSchema = z.object({
   predicate: z.string().min(1),
   object: z.union([z.string(), z.number(), z.boolean(), z.null()]),
   confidence: z.number().min(0).max(1),
-  reviewState: z.literal("proposed")
+  reviewState: z.literal("proposed"),
+  modelProvenance: z.object({
+    runId: z.string().regex(/^run_[a-zA-Z0-9_-]+$/),
+    invocationId: z.string().regex(/^inv_[a-zA-Z0-9_-]+$/),
+    completedInvocationEventId: z.string().regex(/^evt_[a-zA-Z0-9_-]+$/),
+    providerId: z.string().regex(/^provider_[a-zA-Z0-9_-]+$/),
+    modelFamily: secretSafeStringSchema.min(1)
+  }).strict().optional()
 }).strict();
 
 const assertionAcceptedPayloadSchema = z.object({
