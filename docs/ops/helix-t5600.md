@@ -500,6 +500,32 @@ npm run helix:harness-eval -- --fixture packages/agent/fixtures/i4-live-t5600.pi
 When that file is present, `npm run helix:harness-eval` and `npm run verify` score it.
 Without the file, those commands score the derived fixture and print `fixture-not-live-data`.
 
+### Orange County IGA renewal evidence (live ledger revision 292)
+
+`q2-seminole-orange-renewal-statement` verifies what Seminole reported, not
+whether Orange County executed the renewal. The August 13, 2025 email
+(`5_Emails_ICE.pdf`, pp. 86–87) says Orange County had recently executed one
+but does not identify the renewal instrument.
+
+- The October 10, 2022 Orange County memo
+  (`US_Marshall_Agreement___Documents___2022.pdf`, pp. 1–2) requests approval
+  and signature of an amendment to USMS agreement 18-04-0023. It does not
+  establish the renewal reported in the email.
+- Legistar 26-0649 (pp. 1–3) documents a later replacement of the existing
+  USMS agreement. The scanned form shows Board approval and the county
+  administrator's signature dated June 2, 2026; its federal signature and
+  effective-date fields are blank. The memo calls for sending the
+  county-signed agreement to USMS for countersignature. Even the county
+  signature on this copy postdates the Seminole email.
+
+To verify `q2-orange-iga-renewal-fact`, pin a ledger passage from the signed
+renewal in place by August 13, 2025, or a contemporaneous Orange County or
+USMS record identifying that specific renewal and attesting to its execution.
+Do not substitute the later replacement or the Seminole report. The current
+repin intentionally exercises a quote mismatch against PRR-162016 and leaves
+the fact unverifiable; both live eval commands scored revision 292 at
+15 verified, 1 wrong, 3 unverifiable, and 2 unsupported.
+
 ---
 
 ## PDF and image parse engine
