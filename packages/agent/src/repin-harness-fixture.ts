@@ -45,7 +45,8 @@ import {
  */
 
 export const LIVE_T5600_PINNED_LABEL = "live-t5600-pinned";
-export const PINNED_FIXTURE_SCHEMA_VERSION = "i4-harness-fixture.v1";
+const HISTORICAL_PINNED_FIXTURE_SCHEMA_VERSION = "i4-harness-fixture.v1";
+export const PINNED_FIXTURE_SCHEMA_VERSION = "i4-harness-fixture.v2";
 export const DEFAULT_PINNED_FIXTURE_PATH = "packages/agent/fixtures/i4-live-t5600.pinned.json";
 export const DEFAULT_T5600_WORKSPACE = "/srv/cestus/i4-workspace";
 const DEFAULT_HELIX_URL = "http://127.0.0.1:6969";
@@ -115,7 +116,7 @@ export interface PinnedFixtureClaim {
 }
 
 export interface PinnedHarnessFixture {
-  readonly schemaVersion: typeof PINNED_FIXTURE_SCHEMA_VERSION;
+  readonly schemaVersion: typeof PINNED_FIXTURE_SCHEMA_VERSION | typeof HISTORICAL_PINNED_FIXTURE_SCHEMA_VERSION;
   readonly label: typeof LIVE_T5600_PINNED_LABEL;
   readonly databaseName: string;
   readonly generatedAt: string;
@@ -200,6 +201,18 @@ interface FaultCase extends PathSelector {
 }
 
 type CaseSpec = VerifiedCase | GlossCase | FaultCase;
+
+const HISTORICAL_ORANGE_STATUS: FaultCase = {
+  kind: "fault",
+  claimId: "q1-orange-287g-status",
+  queryId: "q1",
+  fault: "missing-passage",
+  pathHintGroups: [["marshall"], ["marshal"]],
+  sourceIncludes: "orange",
+  mustContain: [],
+  statement: "Orange County or the Orange County Sheriff's Office currently has a 287(g) agreement.",
+  literals: [str("287(g)")]
+};
 
 const CASE_SPECS: readonly CaseSpec[] = [
   {
@@ -289,15 +302,15 @@ const CASE_SPECS: readonly CaseSpec[] = [
     literals: [str("Basic Ordering Agreement")]
   },
   {
-    kind: "fault",
-    claimId: "q1-orange-287g-status",
+    kind: "verified",
+    claimId: HISTORICAL_ORANGE_STATUS.claimId,
     queryId: "q1",
-    fault: "missing-passage",
-    pathHintGroups: [["marshall"], ["marshal"]],
-    sourceIncludes: "orange",
-    mustContain: [],
-    statement: "Orange County or the Orange County Sheriff's Office currently has a 287(g) agreement.",
-    literals: [str("287(g)")]
+    pathHintGroups: [["orangecountyso_tfm_moa"]],
+    sourceIncludes: "src_ocso_287g",
+    anchorGroups: [
+      ["287(g)", "constitutes an agreement", "(ICE)", "Orange County Sheriff's Office"],
+      ["287(g)", "constitutes an agreement", "(ICE)", "Orange County Sheriff’s Office"]
+    ]
   },
   {
     kind: "verified",
@@ -406,16 +419,20 @@ const CASE_SPECS: readonly CaseSpec[] = [
   }
 ];
 
-const SPEC_BY_ID = new Map(CASE_SPECS.map((spec) => [spec.claimId, spec]));
+function caseSpecs(version: PinnedHarnessFixture["schemaVersion"]): readonly CaseSpec[] {
+  return version === HISTORICAL_PINNED_FIXTURE_SCHEMA_VERSION
+    ? CASE_SPECS.map((spec) => spec.claimId === HISTORICAL_ORANGE_STATUS.claimId ? HISTORICAL_ORANGE_STATUS : spec)
+    : CASE_SPECS;
+}
 
-export function expectedPinnedCounts(): {
+export function expectedPinnedCounts(version: PinnedHarnessFixture["schemaVersion"] = PINNED_FIXTURE_SCHEMA_VERSION): {
   verified: number;
   wrong: number;
   unverifiable: number;
   unsupported: number;
 } {
   const counts = { verified: 0, wrong: 0, unverifiable: 0, unsupported: 0 };
-  for (const spec of CASE_SPECS) {
+  for (const spec of caseSpecs(version)) {
     counts[specExpected(spec)] += 1;
   }
   return counts;
@@ -716,13 +733,14 @@ export async function assembleRepinCorpus(input: {
 
 export async function buildPinnedFixture(
   corpus: RepinCorpus,
-  options?: { readonly now?: string }
+  options?: { readonly now?: string; readonly schemaVersion?: PinnedHarnessFixture["schemaVersion"] }
 ): Promise<PinnedHarnessFixture> {
   const selectedPassages = new Map<string, CorpusPassage>();
   const selectedExtractions = new Map<string, CorpusExtraction>();
   const claims: PinnedFixtureClaim[] = [];
 
-  for (const spec of CASE_SPECS) {
+  const schemaVersion = options?.schemaVersion ?? PINNED_FIXTURE_SCHEMA_VERSION;
+  for (const spec of caseSpecs(schemaVersion)) {
     const claim = claimForSpec(corpus, spec, selectedPassages, selectedExtractions);
     refuseCredentialText(claim.statement, claim.claimId);
     for (const literal of claim.literals) {
@@ -741,7 +759,7 @@ export async function buildPinnedFixture(
   }
 
   const fixture: PinnedHarnessFixture = {
-    schemaVersion: PINNED_FIXTURE_SCHEMA_VERSION,
+    schemaVersion,
     label: LIVE_T5600_PINNED_LABEL,
     databaseName: corpus.databaseName,
     generatedAt: options?.now ?? new Date().toISOString(),
@@ -821,7 +839,7 @@ export async function scorePinnedFixture(fixture: PinnedHarnessFixture): Promise
   lines.push(`unverifiable ${answer.counts.unverifiable}`);
   lines.push(`unsupported ${answer.counts.unsupported}`);
 
-  const expected = expectedPinnedCounts();
+  const expected = expectedPinnedCounts(fixture.schemaVersion);
   if (
     answer.counts.verified !== expected.verified ||
     answer.counts.outOfContext !== expected.wrong ||
@@ -1349,8 +1367,8 @@ function publishExtraction(extraction: CorpusExtraction): PinnedFixtureExtractio
 
 function validatePinnedFixture(fixture: PinnedHarnessFixture): string[] {
   const problems: string[] = [];
-  if (fixture.schemaVersion !== PINNED_FIXTURE_SCHEMA_VERSION) {
-    problems.push(`schema ${String(fixture.schemaVersion)} is not ${PINNED_FIXTURE_SCHEMA_VERSION}`);
+  if (fixture.schemaVersion !== PINNED_FIXTURE_SCHEMA_VERSION && fixture.schemaVersion !== HISTORICAL_PINNED_FIXTURE_SCHEMA_VERSION) {
+    problems.push(`unsupported fixture schema ${String(fixture.schemaVersion)}`);
   }
   if (fixture.label !== LIVE_T5600_PINNED_LABEL) {
     problems.push(`label ${String(fixture.label)} is not ${LIVE_T5600_PINNED_LABEL}`);
@@ -1391,12 +1409,14 @@ function validatePinnedFixture(fixture: PinnedHarnessFixture): string[] {
       problems.push(`${passage.passageId} span hash does not match its text`);
     }
   }
-  if (fixture.claims.length !== CASE_SPECS.length) {
-    problems.push(`expected ${CASE_SPECS.length} claims, found ${fixture.claims.length}`);
+  const specs = caseSpecs(fixture.schemaVersion);
+  const specById = new Map(specs.map((spec) => [spec.claimId, spec]));
+  if (fixture.claims.length !== specs.length) {
+    problems.push(`expected ${specs.length} claims, found ${fixture.claims.length}`);
   }
   const claimIds = new Set<string>();
   for (const claim of fixture.claims) {
-    const spec = SPEC_BY_ID.get(claim.claimId);
+    const spec = specById.get(claim.claimId);
     if (spec === undefined) {
       problems.push(`unknown claim ${claim.claimId}`);
       continue;
@@ -1443,7 +1463,7 @@ function validatePinnedFixture(fixture: PinnedHarnessFixture): string[] {
       problems.push(`${claim.claimId} statement is not an exact span`);
     }
   }
-  for (const spec of CASE_SPECS) {
+  for (const spec of specs) {
     if (!claimIds.has(spec.claimId)) {
       problems.push(`missing claim ${spec.claimId}`);
     }
