@@ -116,6 +116,21 @@ describe("local agent provider readiness", () => {
       expect.objectContaining({ providerId: "provider_openai", state: "requires-byte-transfer-approval" })
     ]));
   });
+
+  it("ignores an invalid legacy Nous endpoint when explicit Nous Portal is configured", () => {
+    const configured = createLocalAgentProviderConfiguration({
+      cwd: tempDir(),
+      env: {
+        CESTUS_AGENT_NOUS_ENDPOINT: "invalid-legacy-endpoint",
+        CESTUS_AGENT_NOUS_PORTAL_MODEL: "nous-model",
+        CESTUS_AGENT_NOUS_PORTAL_API_KEY: "fixture-key"
+      },
+      now: () => "2026-07-08T12:10:00.000Z"
+    });
+    expect(configured.turnProviders.map(provider => provider.describe())).toEqual([
+      expect.objectContaining({ providerId: "provider_nous_portal", modelFamilies: ["nous-model"] })
+    ]);
+  });
 });
 
 function tempDir(): string {

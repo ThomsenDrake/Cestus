@@ -44,6 +44,7 @@ export function createLocalAgentProviderConfiguration(input: {
     ...(input.env === undefined ? {} : { env: input.env })
   });
   const fakeLocalProvider = createFakeLocalProvider();
+  const useLegacyNous = !localEnv.byok.some(entry => entry.name === "nous_portal");
   const unsupportedChatGptModel = localEnv.subscriptions.some(({ name, model }) =>
     name === "chatgpt" && model !== chatGptAgentModel
   );
@@ -53,7 +54,9 @@ export function createLocalAgentProviderConfiguration(input: {
       : [createAgentSubscriptionProvider({ provider: name, model, env: localEnv.cliEnv })]
   );
   const materials: Record<string, SecretMaterial> = {};
-  if (localEnv.nousApiKey !== undefined) materials[nousCredentialRefId] = SecretMaterial.fromRuntimeValue(localEnv.nousApiKey);
+  if (useLegacyNous && localEnv.nousApiKey !== undefined) {
+    materials[nousCredentialRefId] = SecretMaterial.fromRuntimeValue(localEnv.nousApiKey);
+  }
   for (const { name, apiKey } of localEnv.byok) {
     if (apiKey !== undefined) materials[`agent_credref_${name}`] = SecretMaterial.fromRuntimeValue(apiKey);
   }
@@ -75,22 +78,22 @@ export function createLocalAgentProviderConfiguration(input: {
       }
     }
   });
-  const nousProvider = createNousPortalProvider({
-    secretStore,
-    ...(localEnv.nousEndpoint === undefined ? {} : { endpointUrl: localEnv.nousEndpoint }),
-    ...(localEnv.nousModel === undefined ? {} : { modelId: localEnv.nousModel })
-  });
-
   const readinessRegistry = createProviderRegistry();
   readinessRegistry.register(providerDescriptorToCapabilityDescriptor(fakeLocalProvider.describe()));
-  const boundNous = !localEnv.byok.some(entry => entry.name === "nous_portal");
-  if (boundNous) readinessRegistry.register(providerDescriptorToCapabilityDescriptor(nousProvider.describe()));
-
-  const credentialReferences = boundNous ? [
-    createNousCredentialReference(localEnv.nousApiKey === undefined ? "missing-binding" : "linked")
-  ] : [];
-
-  const providers = [fakeLocalProvider, ...(boundNous && localEnv.nousApiKey !== undefined ? [nousProvider] : [])];
+  const credentialReferences: AgentCredentialReference[] = [];
+  const providers: ModelProviderAdapter[] = [fakeLocalProvider];
+  if (useLegacyNous) {
+    const nousProvider = createNousPortalProvider({
+      secretStore,
+      ...(localEnv.nousEndpoint === undefined ? {} : { endpointUrl: localEnv.nousEndpoint }),
+      ...(localEnv.nousModel === undefined ? {} : { modelId: localEnv.nousModel })
+    });
+    readinessRegistry.register(providerDescriptorToCapabilityDescriptor(nousProvider.describe()));
+    credentialReferences.push(createNousCredentialReference(
+      localEnv.nousApiKey === undefined ? "missing-binding" : "linked"
+    ));
+    if (localEnv.nousApiKey !== undefined) providers.push(nousProvider);
+  }
   const turnProviders: ModelTurnProvider[] = [];
   for (const { name, model, apiKey } of localEnv.byok) {
     const adapter = createByokModelProvider({ provider: name, model, secretStore });
