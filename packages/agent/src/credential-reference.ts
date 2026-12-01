@@ -36,6 +36,7 @@ const sourceEventIdSchema = z.string()
 
 export const credentialKindSchema = z.enum([
   "api-key-bearer",
+  "api-key-header",
   "workload-identity-token",
   "subscription-oauth",
   "device-code-oauth",

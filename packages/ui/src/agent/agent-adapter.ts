@@ -4,7 +4,9 @@ import {
   agentSupervisionCockpitDtoSchema as canonicalAgentSupervisionCockpitDtoSchema,
   buildAgentCockpit
 } from "../../../agent/src/cockpit.js";
+import { credentialKindSchema } from "../../../agent/src/credential-reference.js";
 import { providerReadinessDtoSchema } from "../../../agent/src/provider-readiness.js";
+import { providerBackendKindSchema } from "../../../agent/src/provider-registry.js";
 import type {
   AgentCockpitDto,
   AgentApprovalCockpitDto,
@@ -123,17 +125,9 @@ const providerSchema = z.object({
   providerId: z.string().min(1),
   label: z.string().min(1),
   adapterVersion: z.string().min(1),
-  endpointKind: z.enum(["openai-api", "openai-compatible-api", "local-engine", "enterprise-gateway", "custom-adapter"]),
+  endpointKind: providerBackendKindSchema,
   modelFamilies: z.array(z.string().min(1)).min(1),
-  credentialKinds: z.array(z.enum([
-    "api-key-bearer",
-    "workload-identity-token",
-    "subscription-oauth",
-    "device-code-oauth",
-    "local-no-secret",
-    "mtls-certificate",
-    "enterprise-gateway"
-  ])).min(1),
+  credentialKinds: z.array(credentialKindSchema).min(1),
   supportsStructuredOutput: z.boolean(),
   supportsToolCalling: z.boolean(),
   safeDataNotes: z.string().min(1)

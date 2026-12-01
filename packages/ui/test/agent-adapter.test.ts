@@ -84,6 +84,20 @@ describe("agent UI adapter", () => {
     );
   });
 
+  it("loads status with native Anthropic and Mistral providers", async () => {
+    const status = agentStatus();
+    const [local] = status.providers;
+    const payload = agentStatus({ providers: [
+      { ...local!, providerId: "provider_anthropic", endpointKind: "anthropic-api", credentialKinds: ["api-key-header"] },
+      { ...local!, providerId: "provider_mistral", endpointKind: "mistral-api", credentialKinds: ["api-key-bearer"] }
+    ] });
+    const adapter = createHttpAgentAdapter({
+      baseUrl: "http://127.0.0.1:8787",
+      fetcher: async () => Response.json(payload)
+    });
+    await expect(adapter.loadStatus()).resolves.toEqual(payload);
+  });
+
   it("parses provider readiness in agent status without leaking unsafe runtime fields", () => {
     const status = agentStatusFromJson(agentStatus({
       providerReadiness: {

@@ -1,0 +1,101 @@
+import { describe, expect, it, vi } from "vitest";
+import { byokModelProviders, createByokModelProvider, type ByokModelProviderName } from "../src/byok-model-provider.js";
+import type { ModelTurnRequest } from "../src/model-turn.js";
+import { SecretMaterial, StaticSecretStore } from "../src/secret-store.js";
+
+const cases = [
+  ["openai", "https://api.openai.com/v1/chat/completions"],
+  ["anthropic", "https://api.anthropic.com/v1/messages"],
+  ["google", "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"],
+  ["mistral", "https://api.mistral.ai/v1/chat/completions"],
+  ["openrouter", "https://openrouter.ai/api/v1/chat/completions"],
+  ["fireworks", "https://api.fireworks.ai/inference/v1/chat/completions"],
+  ["baseten", "https://inference.baseten.co/v1/chat/completions"],
+  ["nebius", "https://api.tokenfactory.nebius.com/v1/chat/completions"],
+  ["nous_portal", "https://inference-api.nousresearch.com/v1/chat/completions"]
+] as const;
+
+function requestFor(name: ByokModelProviderName): ModelTurnRequest {
+  return {
+    invocationId: "inv_turn", runId: "run_turn", inputArtifactHash: `sha256:${"a".repeat(64)}`, modelFamily: "example",
+    credentialRef: {
+      providerId: `provider_${name}`, credentialRefId: `agent_credref_${name}`,
+      kind: name === "anthropic" ? "api-key-header" : "api-key-bearer"
+    },
+    messages: [{ role: "system", content: "Use approved evidence." }, { role: "user", content: "Find the contract." }],
+    tools: [{ name: "evidence_lookup", description: "Look up evidence.", parametersJson: '{"type":"object"}' }],
+    beforeTransfer: vi.fn(async () => undefined)
+  };
+}
+
+const callId = "abcd12345";
+const chatUsage = { prompt_tokens: 20, completion_tokens: 10 };
+const anthropicUsage = { input_tokens: 20, output_tokens: 10 };
+
+describe("BYOK model providers", () => {
+  it.each(cases)("runs a two-turn tool exchange using %s", async (name, endpoint) => {
+    const first = name === "anthropic"
+      ? { stop_reason: "tool_use", content: [{ type: "tool_use", id: callId, name: "evidence_lookup", input: { term: "contract" } }], usage: anthropicUsage }
+      : { choices: [{ finish_reason: "tool_calls", message: { content: null, tool_calls: [{
+        type: "function", id: callId, function: { name: "evidence_lookup", arguments: '{"term":"contract"}' },
+        ...(name === "google" ? { extra_content: { google: { thought_signature: "YWJjZA==" } } } : {})
+      }] } }], usage: chatUsage };
+    const second = name === "anthropic"
+      ? { stop_reason: "end_turn", content: [{ type: "text", text: "Found the contract." }], usage: anthropicUsage }
+      : { choices: [{ finish_reason: "stop", message: {
+        content: name === "mistral" ? [{ type: "text", text: "Found the contract." }] : "Found the contract."
+      } }], usage: chatUsage };
+    const transport = vi.fn<(url: string, init: RequestInit) => Promise<Response>>()
+      .mockResolvedValueOnce(Response.json(first)).mockResolvedValueOnce(Response.json(second));
+    const request = requestFor(name);
+    const provider = createByokModelProvider({
+      provider: name, model: "example", fetch: transport,
+      secretStore: new StaticSecretStore({ [request.credentialRef.credentialRefId]: SecretMaterial.fromTestValue("fixture-value") })
+    });
+    const result = await provider.invokeTurn(request);
+    const completed = await provider.invokeTurn({
+      ...request,
+      messages: [...request.messages, result.message, { role: "tool", callId, content: "Contract evidence." }]
+    });
+    expect(completed.message.content).toBe("Found the contract.");
+    expect(completed.usage).toEqual({ inputUnits: 20, outputUnits: 10 });
+    expect(byokModelProviders[name].endpoint).toBe(endpoint);
+    expect(transport.mock.calls[0]?.[0]).toBe(endpoint);
+    expect(transport.mock.calls[0]?.[1].redirect).toBe("error");
+    expect(request.beforeTransfer).toHaveBeenCalledTimes(2);
+    const headers = new Headers(transport.mock.calls[0]?.[1].headers);
+    const body: unknown = JSON.parse(String(transport.mock.calls[1]?.[1].body));
+    if (name === "anthropic") {
+      expect(headers.get("x-api-key")).toBe("fixture-value");
+      expect(headers.get("anthropic-version")).toBe("2023-06-01");
+      expect(body).toMatchObject({ system: "Use approved evidence.", messages: [
+        { role: "user" },
+        { role: "assistant", content: [{ type: "tool_use", id: callId, input: { term: "contract" } }] },
+        { role: "user", content: [{ type: "tool_result", tool_use_id: callId, content: "Contract evidence." }] }
+      ] });
+    } else {
+      expect(headers.get("authorization")).toBe("Bearer fixture-value");
+      expect(body).toMatchObject({ messages: [
+        { role: "system" }, { role: "user" },
+        { role: "assistant", tool_calls: [{ id: callId, ...(name === "google"
+          ? { extra_content: { google: { thought_signature: "YWJjZA==" } } } : {}) }] },
+        { role: "tool", tool_call_id: callId, content: "Contract evidence." }
+      ] });
+      if (name === "nous_portal") expect(body).toMatchObject({ tags: expect.arrayContaining(["product=cestus"]) });
+    }
+  });
+
+  it("rechecks approval before fetching, and never exposes errors from the upstream transport", async () => {
+    const fetch = vi.fn(async () => { throw new Error("upstream diagnostics"); });
+    const request = requestFor("openai");
+    const provider = createByokModelProvider({
+      provider: "openai", model: "example", fetch,
+      secretStore: new StaticSecretStore({ [request.credentialRef.credentialRefId]: SecretMaterial.fromTestValue("fixture-value") })
+    });
+    await expect(provider.invokeTurn({ ...request, beforeTransfer: async () => { throw new Error("stale approval"); } }))
+      .rejects.toThrow("stale approval");
+    expect(fetch).not.toHaveBeenCalled();
+    await expect(provider.invokeTurn(request)).rejects.toThrow("Provider completion is unknown.");
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+});

@@ -1,10 +1,15 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { byokModelProviders, type ByokModelProviderName } from "../../agent/src/byok-model-provider.js";
+import { type SubscriptionModelProviderName } from "./agent-subscription-provider.js";
 
 export interface LocalAgentEnv {
   readonly nousApiKey?: string;
   readonly nousEndpoint?: string;
   readonly nousModel?: string;
+  readonly byok: readonly { readonly name: ByokModelProviderName; readonly model: string; readonly apiKey: string | undefined }[];
+  readonly subscriptions: readonly { readonly name: SubscriptionModelProviderName; readonly model: string }[];
+  readonly cliEnv: NodeJS.ProcessEnv;
 }
 
 export function loadLocalAgentEnv(input: {
@@ -19,8 +24,27 @@ export function loadLocalAgentEnv(input: {
   const nousApiKey = normalizeOptional(merged.CESTUS_AGENT_NOUS_API_KEY);
   const nousEndpoint = normalizeOptional(merged.CESTUS_AGENT_NOUS_ENDPOINT);
   const nousModel = normalizeOptional(merged.CESTUS_AGENT_NOUS_MODEL);
+  const byok = (Object.keys(byokModelProviders) as ByokModelProviderName[]).flatMap(name => {
+    const prefix = `CESTUS_AGENT_${name.toUpperCase()}`;
+    const model = normalizeOptional(merged[`${prefix}_MODEL`]);
+    return model === undefined ? [] : [{ name, model, apiKey: normalizeOptional(merged[`${prefix}_API_KEY`]) }];
+  });
+  const subscriptions = (["chatgpt", "claude"] as const).flatMap(name => {
+    const model = normalizeOptional(merged[`CESTUS_AGENT_${name.toUpperCase()}_MODEL`]);
+    return model === undefined ? [] : [{ name, model }];
+  });
 
   return Object.freeze({
+    byok,
+    subscriptions,
+    cliEnv: {
+      HOME: (input.env ?? process.env).HOME,
+      PATH: (input.env ?? process.env).PATH,
+      CESTUS_AGENT_CHATGPT_BIN: normalizeOptional(merged.CESTUS_AGENT_CHATGPT_BIN),
+      CESTUS_AGENT_CHATGPT_AUTH_HOME: normalizeOptional(merged.CESTUS_AGENT_CHATGPT_AUTH_HOME),
+      CESTUS_AGENT_CLAUDE_BIN: normalizeOptional(merged.CESTUS_AGENT_CLAUDE_BIN),
+      CESTUS_AGENT_CLAUDE_AUTH_HOME: normalizeOptional(merged.CESTUS_AGENT_CLAUDE_AUTH_HOME)
+    },
     ...(nousApiKey === undefined ? {} : { nousApiKey }),
     ...(nousEndpoint === undefined ? {} : { nousEndpoint }),
     ...(nousModel === undefined ? {} : { nousModel })
