@@ -1,8 +1,7 @@
-import { randomUUID } from "node:crypto";
 import type { AgentStatusDto } from "../../agent/src/index.js";
-import type { ActorRef, AppendableKnowledgeEvent, KnowledgeEvent, KnowledgeEventOf } from "../../ontology/src/contracts.js";
+import type { ActorRef, KnowledgeEvent, KnowledgeEventOf } from "../../ontology/src/contracts.js";
 import type { EventLedger } from "../../ontology/src/event-ledger.js";
-import { hasPrecommitGuardedAppend } from "../../ontology/src/sqlite-event-ledger.js";
+import { hasPrecommitGuardedAppend, type PrecommitGuardedEventLedger } from "../../ontology/src/sqlite-event-ledger.js";
 
 type GraphRequest = KnowledgeEventOf<"agent.resident-domain.requested.v1">;
 
@@ -186,7 +185,7 @@ export async function decideResidentGraphApproval(input: {
     authorizationKind: "human-approval" as const,
     requestEventId: request.id
   };
-  const event: AppendableKnowledgeEvent = input.decision.kind === "deny" ? {
+  const event: Parameters<PrecommitGuardedEventLedger["appendWithPrecommitGuard"]>[0] = input.decision.kind === "deny" ? {
     type: "agent.resident-domain.denied.v1",
     version: 1,
     streamId: request.streamId,
@@ -205,7 +204,6 @@ export async function decideResidentGraphApproval(input: {
     payload: {
       ...binding,
       schemaVersion: "resident-domain-human-approved.v1",
-      decisionEventId: `evt_${randomUUID().replaceAll("-", "")}`,
       approvedBy: input.actor.id,
       approvedPreviewHash: request.payload.previewHash,
       rationale: input.decision.rationale

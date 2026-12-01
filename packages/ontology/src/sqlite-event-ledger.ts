@@ -12,9 +12,14 @@ import {
   type EventLedger
 } from "./event-ledger.js";
 
+type ResidentApprovalDraft = Omit<AppendableKnowledgeEvent<"agent.resident-domain.human-approved.v1">, "payload"> & {
+  readonly payload: Omit<AppendableKnowledgeEvent<"agent.resident-domain.human-approved.v1">["payload"], "decisionEventId">;
+};
+type GuardedAppendEvent = AppendableKnowledgeEvent | ResidentApprovalDraft;
+
 export interface PrecommitGuardedEventLedger extends EventLedger {
   appendWithPrecommitGuard(
-    event: AppendableKnowledgeEvent,
+    event: GuardedAppendEvent,
     options: AppendOptions,
     guard: () => void
   ): Promise<KnowledgeEvent>;
@@ -148,7 +153,7 @@ export class SQLiteEventLedger implements PrecommitGuardedEventLedger {
   }
 
   async appendWithPrecommitGuard(
-    event: AppendableKnowledgeEvent,
+    event: GuardedAppendEvent,
     options: AppendOptions,
     guard: () => void
   ): Promise<KnowledgeEvent> {
@@ -156,7 +161,7 @@ export class SQLiteEventLedger implements PrecommitGuardedEventLedger {
   }
 
   private async appendInTransaction(
-    event: AppendableKnowledgeEvent,
+    event: GuardedAppendEvent,
     options: AppendOptions,
     precommitGuard?: (() => void) | undefined
   ): Promise<KnowledgeEvent> {
@@ -181,10 +186,15 @@ export class SQLiteEventLedger implements PrecommitGuardedEventLedger {
         );
       }
 
+      const draft = cloneSnapshot(event);
+      const id = eventId();
       const candidate = {
-        ...cloneSnapshot(event),
-        id: eventId(),
-        sequence: nextSequence
+        ...draft,
+        id,
+        sequence: nextSequence,
+        ...(precommitGuard !== undefined && draft.type === "agent.resident-domain.human-approved.v1"
+          ? { payload: { ...draft.payload, decisionEventId: id } }
+          : {})
       };
       const result = validateKnowledgeEvent(candidate);
 
