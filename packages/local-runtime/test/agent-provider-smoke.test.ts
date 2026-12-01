@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   agentProviderSmokeResultSchema,
   runLiveNousProviderSmoke,
@@ -6,7 +6,32 @@ import {
   smokeResultFromProviderOutput
 } from "../src/agent-provider-smoke.js";
 
+afterEach(() => vi.unstubAllGlobals());
+
 describe("agent provider smoke result", () => {
+  it("sends only the fixed smoke prompt through the explicit Nous Portal adapter", async () => {
+    const fetch = vi.fn(async (_url: string, _init: RequestInit) => Response.json({
+      choices: [{ message: { content: "cestus-live-provider-ok" }, finish_reason: "stop" }],
+      usage: { prompt_tokens: 4, completion_tokens: 2 }
+    }));
+    vi.stubGlobal("fetch", fetch);
+    const result = await runLiveNousProviderSmoke({
+      cwd: "/tmp/cestus-provider-smoke-explicit",
+      env: {
+        CESTUS_AGENT_NOUS_PORTAL_API_KEY: "fixture-key",
+        CESTUS_AGENT_NOUS_PORTAL_MODEL: "nous-model"
+      }
+    });
+    expect(result).toMatchObject({ ok: true, modelId: "nous-model" });
+    expect(fetch).toHaveBeenCalledOnce();
+    const [url, init] = fetch.mock.calls[0]!;
+    expect(url).toBe("https://inference-api.nousresearch.com/v1/chat/completions");
+    expect(JSON.parse(String(init.body))).toMatchObject({
+      model: "nous-model",
+      messages: [{ role: "user", content: "Reply with exactly cestus-live-provider-ok and no other text." }]
+    });
+  });
+
   it("returns only safe metadata for a successful constrained marker", () => {
     const result = smokeResultFromProviderOutput({
       providerId: "provider_nous_portal",
