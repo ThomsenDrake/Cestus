@@ -1461,8 +1461,14 @@ describe("wake supervisor runtime", () => {
         })
       ]);
       released.setNow(decisionAt);
-      const reclaimed = await released.capabilities.mountedAuthority.reclaimAndReverify(released.locator);
+      const authority = released.capabilities.mountedAuthority;
+      await expect(authority.reclaimAndReverify(released.locator))
+        .resolves.toMatchObject({ schemaVersion: "resident-loop-currentness-token.v1" });
+      const afterReclaim = await released.handle.ledger.readAll();
+      await expect(authority.recoverSuspensionPrefix(released.locator)).resolves.toEqual(released.readback);
+      const reclaimed = await authority.reclaimAndReverify(released.locator);
       if (reclaimed === undefined) throw new Error("Graph approval could not be reclaimed");
+      expect(await released.handle.ledger.readAll()).toEqual(afterReclaim);
       const gateway = released.capabilities.gateway as {
         executeFreshAuthorized(value: unknown): Promise<unknown>;
       };

@@ -1531,16 +1531,13 @@ async function reauthorizeAcceptedGraphApproval(
     !await residentReclaimIsEligible(owner, checkpoint, snapshot)) {
     throw new Error("Resident graph approval recovery requires an eligible released approval wait.");
   }
-  const release = snapshot.events.find((event) =>
-    event.type === "agent.task.orchestration.released" &&
-    event.streamId === checkpoint.streamId &&
-    event.payload.checkpointEventId === checkpoint.id &&
-    event.payload.releaseReason === "resident-loop-suspended" &&
-    event.payload.claimEventId === instruction.orchestrationClaimEventId
+  const original = snapshot.events.find((event): event is ResidentClaimEvent =>
+    event.type === "agent.task.orchestration.claimed" && event.id === instruction.orchestrationClaimEventId
   );
-  const reclaim = snapshot.events.findLast((event) =>
-    event.type === "agent.task.orchestration.claimed" && event.streamId === checkpoint.streamId
+  const tail = snapshot.events.filter((event) =>
+    event.streamId === checkpoint.streamId && event.sequence > checkpoint.sequence
   );
+  const [release, reclaim] = tail;
   const request = snapshot.events.find((event) =>
     event.id === instruction.requestEventId && event.type === "agent.resident-domain.requested.v1"
   );
@@ -1548,10 +1545,9 @@ async function reauthorizeAcceptedGraphApproval(
     event.type === "agent.resident-domain.human-approved.v1" && event.streamId === request?.streamId
   );
   if (
-    release === undefined || reclaim?.type !== "agent.task.orchestration.claimed" ||
-    reclaim.context.causationId !== release.id ||
-    reclaim.payload.workerId !== owner.mounted.input.actor.id ||
-    reclaim.payload.leaseClaimGeneration !== instruction.leaseClaimGeneration + 1 ||
+    tail.length !== 2 || original === undefined ||
+    release?.type !== "agent.task.orchestration.released" || reclaim?.type !== "agent.task.orchestration.claimed" ||
+    !matchesResidentGraphReclaim(owner, checkpoint, original, release, reclaim) ||
     Date.parse(reclaim.payload.leaseExpiresAt) <= Date.parse(owner.mounted.input.now()) ||
     Date.parse(instruction.resumptionDeadlineAt) <= Date.parse(owner.mounted.input.now()) ||
     request?.type !== "agent.resident-domain.requested.v1" || approval === undefined
@@ -1564,6 +1560,38 @@ async function reauthorizeAcceptedGraphApproval(
     throw new Error("Resident graph recovery gateway is unavailable.");
   }
   return await Reflect.apply(operation, owner.gateway, [request.payload.logicalLocator, request.id, approval.id]);
+}
+
+function matchesResidentGraphReclaim(
+  owner: ResidentLoopBoundState,
+  checkpoint: ResidentCheckpointEvent,
+  original: ResidentClaimEvent,
+  release: ResidentReleaseEvent,
+  reclaim: ResidentClaimEvent
+): boolean {
+  const originalClaim = original.payload;
+  const nextClaim = reclaim.payload;
+  const instruction = checkpoint.payload.residentLoopSuspension;
+  const worker = owner.mounted.input.actor;
+  return instruction?.suspensionCategory === "approval-required" &&
+    worker.kind === "agent" &&
+    release.streamId === checkpoint.streamId && release.sequence === checkpoint.sequence + 1 &&
+    release.payload.releaseReason === "resident-loop-suspended" &&
+    release.payload.checkpointEventId === checkpoint.id && release.payload.claimEventId === original.id &&
+    release.payload.releasedBy === worker.id && isDeepStrictEqual(release.context.actor, worker) &&
+    reclaim.streamId === checkpoint.streamId && reclaim.sequence === release.sequence + 1 &&
+    nextClaim.taskId === originalClaim.taskId && nextClaim.runType === originalClaim.runType &&
+    nextClaim.attemptId === originalClaim.attemptId && nextClaim.retryGeneration === originalClaim.retryGeneration &&
+    nextClaim.leaseClaimGeneration === originalClaim.leaseClaimGeneration + 1 &&
+    nextClaim.workerId === worker.id && isDeepStrictEqual(reclaim.context.actor, worker) &&
+    nextClaim.causationEventId === release.id && reclaim.context.causationId === release.id &&
+    reclaim.context.correlationId === checkpoint.context.correlationId &&
+    nextClaim.claimedAt === reclaim.context.occurredAt &&
+    Date.parse(nextClaim.claimedAt) >= Date.parse(release.payload.releasedAt) &&
+    Date.parse(nextClaim.leaseExpiresAt) === Date.parse(nextClaim.claimedAt) + maximumWakeSupervisorLeaseDurationMs &&
+    nextClaim.idempotencyKey === `resident-loop-reclaim:${originalClaim.taskId}:${originalClaim.attemptId}:${nextClaim.leaseClaimGeneration}` &&
+    isDeepStrictEqual(nextClaim.selectedOrderingPosition, originalClaim.selectedOrderingPosition) &&
+    isDeepStrictEqual(nextClaim.activeBudgetSnapshot, originalClaim.activeBudgetSnapshot);
 }
 
 function residentWorkIsIneligible(
@@ -2123,18 +2151,30 @@ async function assertResidentSuspensionPrefix(
 
   const residentTail = residentStream.slice(observationIndex + 1);
   const orchestrationTail = orchestration.slice(checkpointIndex + 1);
+  const [releaseEvent, reclaimEvent] = orchestrationTail;
+  const original = orchestration.find((event): event is ResidentClaimEvent =>
+    event.type === "agent.task.orchestration.claimed" && event.id === instruction.orchestrationClaimEventId
+  );
+  const hasGraphReclaim = orchestrationTail.length === 2 &&
+    releaseEvent?.type === "agent.task.orchestration.released" &&
+    reclaimEvent?.type === "agent.task.orchestration.claimed" &&
+    original !== undefined &&
+    matchesResidentGraphReclaim(owner, checkpoint, original, releaseEvent, reclaimEvent) &&
+    (await owner.mounted.ledger.readAll()).some((event) =>
+      event.id === instruction.requestEventId && event.type === "agent.resident-domain.requested.v1" &&
+      event.payload.logicalLocator.toolId === "ontology.assertion.accept" &&
+      event.payload.logicalLocator.toolVersion === "0.1.0"
+    );
   if (
     residentTail.length > 2 ||
-    orchestrationTail.length > 1 ||
+    (orchestrationTail.length > 1 && !hasGraphReclaim) ||
     residentTail.some((event, index) =>
       index === 0
         ? event.type !== "agent.resident-loop.suspended.v2"
         : event.type !== "agent.resident-loop.result.recorded.v2"
     ) ||
-    orchestrationTail.some((event) =>
-      event.type !== "agent.task.orchestration.released"
-    ) ||
-    (orchestrationTail.length === 1 && residentTail.length !== 2)
+    (releaseEvent !== undefined && releaseEvent.type !== "agent.task.orchestration.released") ||
+    (releaseEvent !== undefined && residentTail.length !== 2)
   ) {
     throw new Error("resident-loop target prefix has an invalid order or extra suffix");
   }
