@@ -37,6 +37,8 @@ const diagnosticCodeSchema = z.string()
 
 export const providerBackendKindSchema = z.enum([
   "openai-api",
+  "anthropic-api",
+  "mistral-api",
   "openai-codex-harness",
   "xai-api",
   "xai-harness",

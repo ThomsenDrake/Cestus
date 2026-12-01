@@ -329,7 +329,7 @@ function freezeProviderDescriptor(descriptor: ProviderDescriptor): ProviderDescr
   }) as ProviderDescriptor;
 }
 
-async function readBoundedResponse(
+export async function readBoundedResponse(
   response: Pick<Response, "json"> & Partial<Pick<Response, "body">>,
   maximumBytes: number
 ): Promise<unknown> {
