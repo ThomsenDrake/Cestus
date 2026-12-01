@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
-import type { ModelProviderAdapter } from "../../agent/src/index.js";
+import type { ModelInvocationRequest, ModelProviderAdapter } from "../../agent/src/index.js";
 import { createLocalAgentProviderConfiguration } from "./agent-provider-readiness.js";
 
 const smokeProviderId = "provider_nous_portal";
@@ -69,19 +69,28 @@ export async function runLiveNousProviderSmoke(input: {
   }
 
   try {
-    const result = await provider.invoke({
+    const request: ModelInvocationRequest = Object.freeze({
       invocationId: "inv_nous_provider_smoke",
       runId: "run_nous_provider_smoke",
       modelFamily: modelId,
       inputArtifactHash: smokeInputArtifactHash,
       inputText: smokePrompt,
-      credentialRef: {
+      credentialRef: Object.freeze({
         credentialRefId: smokeCredentialRefId,
         providerId: smokeProviderId,
-        kind: "api-key-bearer",
+        kind: "api-key-bearer" as const,
         safeLabel: "Nous Portal local binding"
+      }),
+      async beforeTransfer() {
+        const descriptor = provider.describe();
+        if (descriptor.providerId !== smokeProviderId || !descriptor.modelFamilies.includes(modelId) ||
+          request.inputText !== smokePrompt ||
+          `sha256:${createHash("sha256").update(request.inputText).digest("hex")}` !== request.inputArtifactHash) {
+          throw new Error("The fixed Nous smoke transfer no longer matches its requested provider and prompt.");
+        }
       }
     });
+    const result = await provider.invoke(request);
     return smokeResultFromProviderOutput({
       providerId: smokeProviderId,
       modelId,

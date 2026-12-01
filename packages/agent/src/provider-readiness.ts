@@ -144,6 +144,7 @@ const allowedSchemaLiteralText = new Set<string>([
 export interface BuildProviderReadinessInput {
   readonly registry: ProviderCapabilityRegistry;
   readonly credentialReferences: readonly CredentialReference[];
+  readonly unavailableProviderIds?: readonly string[];
   readonly secretStore: SecretStore;
   readonly now: () => string;
 }
@@ -164,12 +165,9 @@ export async function buildProviderReadiness(
 
   for (const descriptor of input.registry.list()) {
     const credentialReferences = credentialReferencesByProviderId.get(descriptor.providerId) ?? [];
-    const evaluation = await evaluateProviderReadiness(
-      descriptor,
-      credentialReferences,
-      input.secretStore,
-      rawGeneratedAt
-    );
+    const evaluation: ProviderReadinessEvaluation = input.unavailableProviderIds?.includes(descriptor.providerId)
+      ? { state: "provider-unavailable" }
+      : await evaluateProviderReadiness(descriptor, credentialReferences, input.secretStore, rawGeneratedAt);
     const safeActionIds = safeActionIdsForState(evaluation.state);
     const card = providerSetupCardSchema.parse({
       providerId: descriptor.providerId,
@@ -488,7 +486,7 @@ function stateForSecretStoreHealth(
 }
 
 function missingCredentialStateFor(credentialKind: CredentialKind): ProviderReadinessState {
-  if (credentialKind === "api-key-bearer") {
+  if (credentialKind === "api-key-bearer" || credentialKind === "api-key-header") {
     return "needs-api-key";
   }
   if (credentialKind === "workload-identity-token") {

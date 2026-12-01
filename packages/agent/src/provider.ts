@@ -25,6 +25,7 @@ const agentSecretSafeTextSchema = z.string().min(1).refine(isAgentSecretSafeText
 
 export const credentialKindSchema = z.enum([
   "api-key-bearer",
+  "api-key-header",
   "workload-identity-token",
   "subscription-oauth",
   "device-code-oauth",
@@ -37,7 +38,7 @@ export const providerDescriptorSchema = z.object({
   providerId: providerIdSchema,
   label: agentSecretSafeTextSchema,
   adapterVersion: agentSecretSafeTextSchema,
-  endpointKind: z.enum(["openai-api", "openai-compatible-api", "local-engine", "enterprise-gateway", "custom-adapter"]),
+  endpointKind: z.enum(["openai-api", "openai-compatible-api", "anthropic-api", "mistral-api", "local-engine", "enterprise-gateway", "custom-adapter"]),
   modelFamilies: z.array(agentSecretSafeTextSchema).min(1),
   credentialKinds: z.array(credentialKindSchema).min(1),
   supportsStructuredOutput: z.boolean(),
@@ -247,6 +248,8 @@ function costPolicyForEndpointKind(endpointKind: ProviderDescriptor["endpointKin
       return "unknown-until-configured";
     case "openai-api":
     case "openai-compatible-api":
+    case "anthropic-api":
+    case "mistral-api":
       return "metered-api";
   }
 }

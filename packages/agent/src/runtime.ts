@@ -15,7 +15,7 @@ import type {
   ModelProviderAdapter,
   ProviderDescriptor
 } from "./provider.js";
-import { assertCredentialReferenceIsSafe, providerDescriptorSchema } from "./provider.js";
+import { assertCredentialReferenceIsSafe, ProviderInvocationError, providerDescriptorSchema } from "./provider.js";
 import {
   assertPromptArtifactCanTransferToRemoteProvider,
   promptArtifactAuditMetadata,
@@ -730,15 +730,25 @@ export function createAgentRuntime(input: CreateAgentRuntimeInput) {
           modelFamily: command.modelFamily,
           inputArtifactHash: command.inputArtifactHash,
           credentialRef: command.credentialRef,
-          ...optionalValue("inputText", providerInputText)
+          ...optionalValue("inputText", providerInputText),
+          ...(providerInputText === undefined || command.promptArtifact === undefined ? {} : {
+            beforeTransfer: async () => {
+              assertPromptArtifactCanTransferToRemoteProvider(command.promptArtifact!);
+              const current = auditPromptArtifact(command.promptArtifact);
+              if (!current.ok || current.metadata.inputArtifactHash !== command.inputArtifactHash ||
+                command.promptArtifact!.text !== providerInputText) {
+                throw new Error("Approved prompt changed before transfer.");
+              }
+            }
+          })
         };
         providerResult = await provider.adapter.invoke(providerRequest);
-      } catch {
+      } catch (error) {
         return await failModelInvocation(input.ledger, input, command, requested, {
           diagnosticCategory: "provider",
           eventCategory: "external-effect-failed",
           message: "Provider invocation failed.",
-          retryable: true,
+          retryable: !(error instanceof ProviderInvocationError),
           allowedActions: ["inspect provider setup before retrying"]
         });
       }
