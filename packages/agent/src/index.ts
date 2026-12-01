@@ -54,6 +54,8 @@ export * from "./projection.js";
 export * from "./projection-types.js";
 export * from "./task-orchestrator-projection.js";
 export * from "./provider.js";
+export * from "./model-turn.js";
+export * from "./byok-model-provider.js";
 export * from "./openai-compatible-provider.js";
 export * from "./ontology-bootstrap-nous.js";
 export * from "./ontology-bootstrap-workflow.js";

@@ -488,7 +488,7 @@ function stateForSecretStoreHealth(
 }
 
 function missingCredentialStateFor(credentialKind: CredentialKind): ProviderReadinessState {
-  if (credentialKind === "api-key-bearer") {
+  if (credentialKind === "api-key-bearer" || credentialKind === "api-key-header") {
     return "needs-api-key";
   }
   if (credentialKind === "workload-identity-token") {
