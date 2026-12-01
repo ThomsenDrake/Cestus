@@ -467,7 +467,9 @@ read-only: it does not write the ledger, the blob store, the derivative store,
 or Helix. It reads extraction derivatives as the passage text, checks that
 Helix carries the same passage id, locator, text, and span hash, and writes
 only the fixture file. If a case cannot be filled from a real passage, the
-command stops and does not invent text.
+command stops and does not invent text. The missing-passage test case can pin
+an extraction without a matching passage, but repin refuses if a real passage
+in that extraction contains one of the case's literals.
 
 From the Cestus repo on the T5600:
 
