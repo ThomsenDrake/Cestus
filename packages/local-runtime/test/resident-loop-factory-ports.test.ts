@@ -258,7 +258,7 @@ describe("resident loop factory ports", () => {
     try {
       const result = await advanceModelDrivenResidentPlan({
         provider: { describe: () => fake.describe(), invoke: request => fake.invoke(request), invokeTurn },
-        loop: issued.loop,
+        loop: { advance: async candidate => await issued.loop.advance(candidate) },
         choices: [{ id: "stage_assertion", description: "Stage the prepared ontology assertion.", candidate: fixture.initialCandidate }],
         request: {
           invocationId: "inv_stage_ontology", runId: issued.metadata.run.runId, modelFamily: "fixture",
