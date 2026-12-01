@@ -1449,13 +1449,14 @@ describe("wake supervisor runtime", () => {
       })).status).toBe(409);
       expect((await handler({ method: "POST", url, headers, body })).status).toBe(200);
       expect((await handler({ method: "POST", url, headers, body })).status).toBe(409);
-      expect((await released.handle.ledger.readAll()).slice(before.length)).toEqual([
+      const decisions = (await released.handle.ledger.readAll()).slice(before.length);
+      expect(decisions).toEqual([
         expect.objectContaining({
           type: "agent.resident-domain.human-approved.v1",
           context: expect.objectContaining({ actor, causationId: request.id }),
           payload: expect.objectContaining({
             requestEventId: request.id, approvedBy: actor.id,
-            approvedPreviewHash: request.payload.previewHash, rationale
+            approvedPreviewHash: request.payload.previewHash, rationale, decisionEventId: decisions[0]?.id
           })
         })
       ]);

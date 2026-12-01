@@ -591,6 +591,7 @@ function createResidentDomainGateway(input: ResidentLoopToolGatewayInput): objec
       request.id !== requestEventId ||
       approval === undefined ||
       approval.id !== approvalEventId ||
+      approval.payload.decisionEventId !== approval.id ||
       request.payload.requiredApprovalClass !== "ledger-review" ||
       request.payload.sideEffectClass !== "ledger-review" ||
       portPreview.descriptor.requiredApprovalClass !== request.payload.requiredApprovalClass ||
