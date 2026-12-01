@@ -57,12 +57,24 @@ describe("eval:repin", () => {
     const scored = await scorePinnedFixture(fixture);
     expect(scored.failures).toEqual([]);
     expect(scored.ok).toBe(true);
-    expect(expectedPinnedCounts()).toEqual({ verified: 14, wrong: 1, unverifiable: 4, unsupported: 2 });
-    expect(scored.counts).toEqual({ verified: 14, wrong: 1, unverifiable: 4, unsupported: 2 });
+    expect(expectedPinnedCounts()).toEqual({ verified: 15, wrong: 1, unverifiable: 3, unsupported: 2 });
+    expect(scored.counts).toEqual({ verified: 15, wrong: 1, unverifiable: 3, unsupported: 2 });
     expect(scored.lines).toContain("live-t5600-pinned");
     expect(scored.lines).toContain("ledger-events unchanged");
     expect(scored.lines).toContain("stale-watermark refused");
     expect(scored.lines.some((line) => line.startsWith("watermark revision="))).toBe(true);
+    expect(scored.lines).toContain("q1-orange-287g-status verified");
+    expect(fixture.claims.find((claim) => claim.claimId === "q1-orange-287g-status")).toMatchObject({
+      expected: "verified",
+      statement: `${ocsoMoaHeading.replace("\n", " ")} ${ocsoMoaIntro}`,
+      literals: [
+        { type: "string", value: "287(g)" },
+        { type: "string", value: "constitutes an agreement" },
+        { type: "string", value: "(ICE)" },
+        { type: "string", value: "Orange County Sheriff's Office" }
+      ],
+      citation: { evidenceId: "ev_ocso_moa" }
+    });
 
     const heading = fixture.claims.find((claim) => claim.claimId === "q1-moa-heading");
     const headingPassage = fixture.passages.find((passage) => passage.passageId.endsWith(":0") && passage.evidenceId === "ev_osceola_moa");
@@ -186,6 +198,38 @@ describe("eval:repin", () => {
     expect(readFileSync(synthetic.ledgerPath).equals(before)).toBe(true);
   });
 
+  it.each([
+    { name: "missing", pages: [] },
+    { name: "split into separate passages", pages: [{ page: 1, text: ocsoMoaHeading }, { page: 1, text: ocsoMoaIntro }] }
+  ])("refuses to repin when the OCSO MOA passage is $name", async ({ pages }) => {
+    const synthetic = await buildSyntheticLedger([], pages);
+    const corpus = await assembleRepinCorpus({ databaseName, events: synthetic.events, derivativeStore: synthetic.derivativeStore, client: synthetic.transport });
+    await expect(buildPinnedFixture(corpus)).rejects.toThrow(/q1-orange-287g-status found no ledger passage.*orangecountyso_tfm_moa/);
+  });
+
+  it.each([{ page: 1, status: "extracted" }, { page: 2, status: "partial" }])(
+    "pins a missing passage against a $status extraction with no literal match",
+    async ({ page, status }) => {
+      const synthetic = await buildSyntheticLedger([{ page, text: "United States Marshals Service detention agreement." }]);
+      const corpus = await assembleRepinCorpus({ databaseName, events: synthetic.events, derivativeStore: synthetic.derivativeStore, client: synthetic.transport });
+      const fixture = await buildPinnedFixture(corpus, { schemaVersion: "i4-harness-fixture.v1" });
+      const extraction = fixture.extractions.find((candidate) => candidate.evidenceId === "ev_orange_marshal");
+      expect(extraction).toMatchObject({ extractionStatus: status, passageCount: 1, unextracted: false });
+      const claim = fixture.claims.find((candidate) => candidate.claimId === "q1-orange-287g-status");
+      expect(claim).toMatchObject({ expected: "unverifiable", citation: { evidenceId: "ev_orange_marshal", extractionId: extraction?.extractionId } });
+      expect(JSON.parse(claim!.citation.locator)).toMatchObject({ page: 999 });
+      const scored = await scorePinnedFixture(fixture);
+      expect(scored.ok).toBe(true);
+      expect(scored.lines).toContain("q1-orange-287g-status unverifiable");
+    }
+  );
+
+  it("refuses to pin a missing passage when the matching extraction contains the literal", async () => {
+    const synthetic = await buildSyntheticLedger([{ page: 1, text: "The 287(g) agreement is attached." }]);
+    const corpus = await assembleRepinCorpus({ databaseName, events: synthetic.events, derivativeStore: synthetic.derivativeStore, client: synthetic.transport });
+    await expect(buildPinnedFixture(corpus, { schemaVersion: "i4-harness-fixture.v1" })).rejects.toThrow(/q1-orange-287g-status.*real passage contains a claim literal/);
+  });
+
   it("scores the committed T5600 pin and selects it for the default eval", async () => {
     const result = await scorePinnedFixtureFile(DEFAULT_PINNED_FIXTURE_PATH);
     expect(result.failures).toEqual([]);
@@ -303,7 +347,13 @@ function context(correlationId: string) {
   };
 }
 
-async function buildSyntheticLedger(): Promise<{
+const ocsoMoaHeading = "MEMORANDUM OF AGREEMENT\n287(g) Task Force Model";
+const ocsoMoaIntro = "This Memorandum of Agreement (MOA) constitutes an agreement between United States Immigration and Customs Enforcement (ICE) and the Orange County Sheriff's Office (OCSO).";
+
+async function buildSyntheticLedger(
+  marshalPages: readonly { page: number; text: string }[] = [],
+  ocsoMoaPages: readonly { page: number; text: string }[] = [{ page: 1, text: `${ocsoMoaHeading}\n\n${ocsoMoaIntro}` }]
+): Promise<{
   readonly dir: string;
   readonly ledgerPath: string;
   readonly derivativeStore: FileBlobStore;
@@ -320,6 +370,7 @@ async function buildSyntheticLedger(): Promise<{
     ["src_osceola_county", "Osceola County Sheriff's Office"],
     ["src_seminole_sheriff", "Seminole County Sheriff"],
     ["src_orange_county", "Orange County"],
+    ["src_ocso_287g", "OCSO Task Force Model MOA"],
     ["src_osceola_corrections", "Osceola County Corrections"],
     ["src_operator_notes", "Operator Notes"]
   ] as const;
@@ -417,8 +468,18 @@ async function buildSyntheticLedger(): Promise<{
     importBatchId: "imp_orange",
     label: "US_Marshall_Agreement___Documents___2022.pdf",
     uri: "Orange/US_Marshall_Agreement___Documents___2022.pdf",
-    pages: []
+    pages: marshalPages
   });
+  if (ocsoMoaPages.length > 0) {
+    await addPdf(ledger, blobStore, derivativeStore, {
+      evidenceId: "ev_ocso_moa",
+      sourceCollectionId: "src_ocso_287g",
+      importBatchId: "imp_ocso_287g",
+      label: "OrangeCountySO_TFM_MOA.pdf",
+      occurrencePath: "OrangeCountySO_TFM_MOA.pdf",
+      pages: ocsoMoaPages
+    });
+  }
   await addPdf(ledger, blobStore, derivativeStore, {
     evidenceId: "ev_corrections",
     sourceCollectionId: "src_osceola_corrections",
