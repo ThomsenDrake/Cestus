@@ -106,6 +106,7 @@ export const localExtractorIdentity = { name: "cestus-local-extraction", version
 export const mistralOcrParserIdentity = { name: "mistral-ocr", version: "1.0.0" } as const;
 export const mistralOcrEndpoint = "https://api.mistral.ai/v1/ocr" as const;
 export const mistralOcrModelAlias = "mistral-ocr-latest" as const;
+export const mistralOcrModel = "mistral-ocr-2512" as const;
 
 /** Workspace-wide references deliberately carry no case-owned identity. */
 export const boundedEvidenceReferenceSchema = z.object({
