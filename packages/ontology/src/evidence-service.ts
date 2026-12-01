@@ -108,7 +108,8 @@ export class EvidenceReviewService {
   constructor(private readonly dependencies: EvidenceReviewServiceDependencies) {}
 
   async prepareAssertionCandidate(
-    input: EvidenceAssertionCandidateInput
+    input: EvidenceAssertionCandidateInput,
+    options: { readonly expectedGlobalEventCount?: number } = {}
   ): Promise<PreparedEvidenceAssertionCandidate> {
     if ([
       input.assertionId,
@@ -124,6 +125,9 @@ export class EvidenceReviewService {
     }
     const actor = actorRefSchema.parse(input.actor);
     const events = await this.dependencies.ledger.readAll();
+    if (options.expectedGlobalEventCount !== undefined && events.length !== options.expectedGlobalEventCount) {
+      throw new Error("Evidence changed before assertion preparation.");
+    }
     const eligibility = evaluateEvidenceProposalEligibility(events, input.evidenceId);
     const evidence = eligibility.evidence;
 
