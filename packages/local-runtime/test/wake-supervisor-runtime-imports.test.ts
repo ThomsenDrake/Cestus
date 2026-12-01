@@ -247,6 +247,28 @@ function productionTypeScriptFiles(root: string): readonly string[] {
   return files.sort();
 }
 
+let productionSources: readonly ResidentFactoryIssuerSource[] | undefined;
+let productionProgram: ts.Program | undefined;
+
+function productionAuthoritySources(): readonly ResidentFactoryIssuerSource[] {
+  return productionSources ??= (() => {
+    const packagesRoot = fileURLToPath(new URL("../../", import.meta.url));
+    return productionTypeScriptFiles(packagesRoot).map((file) => {
+      const label = sourceLabel(packagesRoot, file);
+      return {
+        label,
+        sourceFile: ts.createSourceFile(
+          label,
+          readFileSync(file, "utf8"),
+          ts.ScriptTarget.ES2022,
+          true,
+          ts.ScriptKind.TS
+        )
+      };
+    });
+  })();
+}
+
 function sourceLabel(packagesRoot: string, path: string): string {
   return `packages/${relative(packagesRoot, path).replaceAll("\\", "/")}`;
 }
@@ -503,6 +525,7 @@ function mountedBinderOwnershipAnalysis(
         function visit(node: ts.Node): void {
           if (
             ts.isIdentifier(node) &&
+            node.text === mountedBinderName &&
             node !== exactImport.element.name &&
             checker.getSymbolAtLocation(node) === symbol
           ) {
@@ -2202,7 +2225,8 @@ function mountedBinderControlAnalysis(
     noLib: true,
     noResolve: true,
     skipLibCheck: true,
-    target: ts.ScriptTarget.ES2022
+    target: ts.ScriptTarget.ES2022,
+    types: []
   };
   const host = ts.createCompilerHost(options);
   const getSourceFile = host.getSourceFile.bind(host);
@@ -2723,7 +2747,7 @@ interface ResidentFactoryIssuerAnalysisOptions {
   readonly mode?: "topology" | "private-escape-corpus";
 }
 
-function residentFactoryIssuerProgram(
+function authorityAnalysisProgram(
   sources: readonly ResidentFactoryIssuerSource[]
 ): ts.Program {
   const options: ts.CompilerOptions = {
@@ -2731,7 +2755,8 @@ function residentFactoryIssuerProgram(
     noLib: true,
     noResolve: true,
     skipLibCheck: true,
-    target: ts.ScriptTarget.ES2022
+    target: ts.ScriptTarget.ES2022,
+    types: []
   };
   const sourceFiles = new Map(
     sources.map((source) => [source.label, source.sourceFile] as const)
@@ -2762,10 +2787,10 @@ function residentFactoryIssuerProgram(
 
 function residentFactoryIssuerAnalysis(
   sources: readonly ResidentFactoryIssuerSource[],
-  options: ResidentFactoryIssuerAnalysisOptions = {}
+  options: ResidentFactoryIssuerAnalysisOptions = {},
+  program = authorityAnalysisProgram(sources)
 ): ResidentFactoryIssuerAnalysis {
   const mode = options.mode ?? "topology";
-  const program = residentFactoryIssuerProgram(sources);
   const checker = program.getTypeChecker();
   const checkedSources = sources.map((source) => {
     const sourceFile = program.getSourceFile(source.label);
@@ -8370,22 +8395,11 @@ describe("wake supervisor runtime import boundary", () => {
     });
 
     it("enforces resident factory governance across production", () => {
-      const packagesRoot = fileURLToPath(new URL("../../", import.meta.url));
-      const productionFiles = productionTypeScriptFiles(packagesRoot);
+      const sources = productionAuthoritySources();
       const productionAnalysis = residentFactoryIssuerAnalysis(
-        productionFiles.map((file) => {
-          const label = sourceLabel(packagesRoot, file);
-          return {
-            label,
-            sourceFile: ts.createSourceFile(
-              label,
-              readFileSync(file, "utf8"),
-              ts.ScriptTarget.Latest,
-              true,
-              ts.ScriptKind.TS
-            )
-          };
-        })
+        sources,
+        {},
+        productionProgram ??= authorityAnalysisProgram(sources)
       );
       expect(productionAnalysis).toEqual({
         registrarDeclarationCount: 0,
@@ -11057,26 +11071,10 @@ describe("wake supervisor runtime import boundary", () => {
     });
 
     it("enforces mounted-binder ownership across production", () => {
-      const packagesRoot = fileURLToPath(new URL("../../", import.meta.url));
-      const productionFiles = productionTypeScriptFiles(packagesRoot);
-      const productionProgram = ts.createProgram(productionFiles, {
-        module: ts.ModuleKind.ESNext,
-        noLib: true,
-        noResolve: true,
-        skipLibCheck: true,
-        target: ts.ScriptTarget.ES2022
-      });
+      const sources = productionAuthoritySources();
       const binderOwnership = mountedBinderOwnershipAnalysis(
-        productionProgram,
-        productionFiles.flatMap((file) => {
-          const sourceFile = productionProgram.getSourceFile(file);
-          return sourceFile === undefined
-            ? []
-            : [{
-                sourceFile,
-                label: sourceLabel(packagesRoot, file)
-              }];
-        })
+        productionProgram ??= authorityAnalysisProgram(sources),
+        sources
       );
 
       const productAnalysis = {
