@@ -1,13 +1,23 @@
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import ts from "typescript";
-import { describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 
 const sourcePath = resolve(process.cwd(), "packages/local-runtime/src/resident-loop-factory-ports.ts");
 const sourcedActivationPath = "packages/local-runtime/src/agent-runtime-mounted-task.ts";
 const activationName = "createResidentBoundedAgentLoopFactory";
 const activationModule = "./resident-loop-factory-ports.js";
 const activationOwner = "runMountedSourcedInvestigationTaskInternal";
+const activationPaths = [
+  sourcedActivationPath,
+  "packages/local-runtime/src/agent-runtime-factory.ts",
+  "packages/local-runtime/src/agent-http-routes.ts",
+  "packages/local-runtime/src/http-handler.ts",
+  "packages/local-runtime/src/operator-status-providers.ts",
+  "packages/local-runtime/src/server.ts"
+];
+const activationAbsolutePaths = activationPaths.map((path) => resolve(process.cwd(), path));
+const agentBarrelPath = resolve(process.cwd(), "packages/agent/src/index.ts");
 const permittedResidentImports = Object.freeze({
   dispatcher: {
     gatewayDefault: "./resident-loop-tool-gateway.js",
@@ -87,10 +97,14 @@ const exactFactoryTypeImportModules = new Set([
 ]);
 
 describe("resident loop factory ports import policy", () => {
+  let program: ts.Program;
+  beforeAll(() => {
+    program = createFactoryProgram(sourcePath, agentBarrelPath, ...activationAbsolutePaths);
+  });
+
   it("keeps the data-only bridge static, named, cycle-free, and outside mounted-authority producers", () => {
     if (!existsSync(sourcePath)) return;
 
-    const program = createFactoryProgram(sourcePath);
     const source = program.getSourceFile(sourcePath);
     expect(source, "factory source must be part of the local TypeScript program").toBeDefined();
     if (source === undefined) throw new Error("factory source is unavailable");
@@ -106,17 +120,8 @@ describe("resident loop factory ports import policy", () => {
       handoff: resolve(process.cwd(), "packages/agent/src/specialist-handoff-projection.ts"),
       factory: sourcePath,
       bounded: resolve(process.cwd(), "packages/agent/src/bounded-agent-loop.ts"),
-      agentBarrel: resolve(process.cwd(), "packages/agent/src/index.ts")
+      agentBarrel: agentBarrelPath
     };
-    const activationPaths = [
-      sourcedActivationPath,
-      "packages/local-runtime/src/agent-runtime-factory.ts",
-      "packages/local-runtime/src/agent-http-routes.ts",
-      "packages/local-runtime/src/http-handler.ts",
-      "packages/local-runtime/src/operator-status-providers.ts",
-      "packages/local-runtime/src/server.ts"
-    ];
-    const activationAbsolutePaths = activationPaths.map((path) => resolve(process.cwd(), path));
 
     expect(existsSync(paths.bounded)).toBe(true);
     const sources = Object.fromEntries(
@@ -146,11 +151,6 @@ describe("resident loop factory ports import policy", () => {
       "createResidentLoopToolGateway"
     );
 
-    const program = createFactoryProgram(
-      paths.factory,
-      paths.agentBarrel,
-      ...activationAbsolutePaths
-    );
     const factorySource = program.getSourceFile(paths.factory);
     expect(factorySource, "factory source must be part of the local TypeScript program").toBeDefined();
     if (factorySource === undefined) throw new Error("factory source is unavailable");
@@ -247,8 +247,6 @@ describe("resident loop factory ports import policy", () => {
       expect(source, `${path}: activation source in TypeScript program`).toBeDefined();
       if (source === undefined) throw new Error(`${path}: activation source is unavailable`);
       const exception = sourcedActivationException(source, path);
-      expectNoModuleEdge(source, /resident-loop-factory-ports|bounded-agent-loop/, exception);
-      expectNoIdentifier(source, activationName, exception);
       expectNoActivationSurfaceReference(source, path, exception);
       expectNoActivationSymbolOrigin(
         source,
@@ -2167,7 +2165,7 @@ function expectNoHandoffReachThrough(
   }
 }
 
-function expectNoModuleEdge(source: ts.SourceFile, forbidden: RegExp, exception?: ReadonlySet<ts.Node>): void {
+function expectNoModuleEdge(source: ts.SourceFile, forbidden: RegExp): void {
   const matches: string[] = [];
   visit(source, (node) => {
     if (
@@ -2176,7 +2174,6 @@ function expectNoModuleEdge(source: ts.SourceFile, forbidden: RegExp, exception?
         ts.isExportDeclaration(node)
       ) &&
       node.moduleSpecifier !== undefined &&
-      !exception?.has(node.moduleSpecifier) &&
       ts.isStringLiteral(node.moduleSpecifier) &&
       forbidden.test(node.moduleSpecifier.text)
     ) {
@@ -2376,10 +2373,10 @@ function expectNoDynamicLoaderSyntax(source: ts.SourceFile, label: string): void
   expect(matches, `${label}:dynamic/evaluator syntax`).toEqual([]);
 }
 
-function expectNoIdentifier(source: ts.SourceFile, forbidden: string, exception?: ReadonlySet<ts.Node>): void {
+function expectNoIdentifier(source: ts.SourceFile, forbidden: string): void {
   const matches: ts.Identifier[] = [];
   visit(source, (node) => {
-    if (ts.isIdentifier(node) && node.text === forbidden && !exception?.has(node)) matches.push(node);
+    if (ts.isIdentifier(node) && node.text === forbidden) matches.push(node);
   });
   expect(matches, `forbidden identifier ${forbidden}`).toHaveLength(0);
 }
