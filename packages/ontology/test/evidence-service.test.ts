@@ -108,6 +108,61 @@ describe("EvidenceService", () => {
     })).rejects.toThrow(/already exists with different proposal content/);
   });
 
+  it("keeps a model-authored proposal unaccepted and binds it to its exact completed turn", async () => {
+    const ledger = new InMemoryEventLedger();
+    const evidence = evidenceIngestedEvent();
+    await seedEvents(ledger, [...goldenIngestionLedgerEvents, evidence]);
+    const service = new EvidenceReviewService({ ledger });
+    const actor = { id: "agent_default", kind: "agent", label: "Resident agent" } as const;
+    const audit = { invocationId: "inv_graph_review", runId: "run_graph_review", providerId: "provider_test", modelFamily: "test-model" };
+    const streamId = "agent_model_invocation_inv_graph_review";
+    const artifactHash = `sha256:${"a".repeat(64)}` as const;
+    const context = { ...evidence.context, actor };
+    const requested = await ledger.append({
+      type: "agent.model-invocation.requested",
+      version: 1,
+      streamId,
+      context,
+      payload: { ...audit, inputArtifactHash: artifactHash, safetyClass: "provider-approved" }
+    });
+    const input = {
+      assertionId: "as_model_review",
+      evidenceId: "ev_ing_001",
+      predicate: "agency.name",
+      object: "Example Agency",
+      confidence: 0.9,
+      actor,
+      modelInvocation: { runId: audit.runId, invocationId: audit.invocationId, completedEventId: requested.id }
+    };
+    await expect(service.prepareAssertionCandidate(input)).rejects.toThrow("exact completed model invocation");
+    const completed = await ledger.append({
+      type: "agent.model-invocation.completed",
+      version: 1,
+      streamId,
+      context: { ...context, causationId: requested.id },
+      payload: { ...audit, outputArtifactHash: artifactHash, completedAt: context.occurredAt }
+    });
+    input.modelInvocation.completedEventId = completed.id;
+    await expect(service.prepareAssertionCandidate({
+      ...input,
+      modelInvocation: { ...input.modelInvocation, runId: "run_foreign" }
+    })).rejects.toThrow("exact completed model invocation");
+    await expect(service.prepareAssertionCandidate({
+      ...input,
+      actor: { ...actor, id: "agent_foreign" }
+    })).rejects.toThrow("exact completed model invocation");
+
+    const proposed = await service.prepareAssertionCandidate(input);
+    expect(await service.prepareAssertionCandidate(input)).toEqual(proposed);
+    expect(await ledger.readStream(proposed.event.streamId)).toEqual([proposed.event]);
+    const [ingested] = await ledger.readStream(evidence.streamId);
+    expect(proposed.event.context.causationId).toBe(ingested?.id);
+    expect(proposed.event.payload).toMatchObject({
+      reviewState: "proposed",
+      modelProvenance: { ...audit, completedInvocationEventId: completed.id }
+    });
+  });
+
   it("fails closed before proposing from quarantined or provenance-incomplete evidence", async () => {
     const quarantinedLedger = new InMemoryEventLedger();
     await seedEvents(quarantinedLedger, [
