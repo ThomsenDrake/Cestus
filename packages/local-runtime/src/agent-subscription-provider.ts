@@ -31,6 +31,15 @@ const maxResponseBytes = 65_536;
 export type SubscriptionModelProviderName = "chatgpt" | "claude";
 export const chatGptAgentModel = "gpt-6-astra";
 
+export function describeAgentSubscriptionProvider(provider: SubscriptionModelProviderName, model: string) {
+  return providerDescriptorSchema.parse({
+    providerId: `provider_${provider}`, label: provider === "chatgpt" ? "ChatGPT Subscription" : "Claude Subscription",
+    endpointKind: "custom-adapter", adapterVersion: "subscription-model-turn.v1", modelFamilies: [model],
+    credentialKinds: ["subscription-oauth"], supportsToolCalling: true, supportsStructuredOutput: false,
+    safeDataNotes: "Approved text leaves this workspace using the locally signed-in subscription CLI."
+  });
+}
+
 export function createAgentSubscriptionProvider(input: {
   readonly provider: SubscriptionModelProviderName;
   readonly model: string;
@@ -40,12 +49,7 @@ export function createAgentSubscriptionProvider(input: {
   const providerId = `provider_${provider}`;
   const credentialRefId = `agent_credref_${provider}`;
   if (provider === "chatgpt" && model !== chatGptAgentModel) throw new Error("Unsupported ChatGPT subscription model.");
-  const descriptor = providerDescriptorSchema.parse({
-    providerId, label: provider === "chatgpt" ? "ChatGPT Subscription" : "Claude Subscription",
-    endpointKind: "custom-adapter", adapterVersion: "subscription-model-turn.v1", modelFamilies: [model],
-    credentialKinds: ["subscription-oauth"], supportsToolCalling: true, supportsStructuredOutput: false,
-    safeDataNotes: "Approved text leaves this workspace using the locally signed-in subscription CLI."
-  });
+  const descriptor = describeAgentSubscriptionProvider(provider, model);
   const codex = provider === "chatgpt" ? new CodexDocumentProvider({
     env: {
       PATH: env.PATH,

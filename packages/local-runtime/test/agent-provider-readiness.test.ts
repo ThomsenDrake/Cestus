@@ -95,6 +95,27 @@ describe("local agent provider readiness", () => {
     ]));
     expect(JSON.stringify(readiness)).not.toContain("anthropic-fixture-material");
   });
+
+  it("keeps other providers available when the configured ChatGPT model is unsupported", async () => {
+    const input = {
+      cwd: tempDir(),
+      env: {
+        CESTUS_AGENT_CHATGPT_MODEL: "unsupported-model",
+        CESTUS_AGENT_OPENAI_MODEL: "example-model",
+        CESTUS_AGENT_OPENAI_API_KEY: "fixture-key"
+      },
+      now: () => "2026-07-08T12:10:00.000Z"
+    };
+    const configured = createLocalAgentProviderConfiguration(input);
+    expect(configured.providers.map(provider => provider.describe().providerId)).toEqual([
+      "provider_fake_local", "provider_openai"
+    ]);
+    const readiness = await buildLocalAgentProviderReadiness(input);
+    expect(readiness.cards).toEqual(expect.arrayContaining([
+      expect.objectContaining({ providerId: "provider_chatgpt", state: "provider-unavailable" }),
+      expect.objectContaining({ providerId: "provider_openai", state: "requires-byte-transfer-approval" })
+    ]));
+  });
 });
 
 function tempDir(): string {

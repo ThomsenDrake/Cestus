@@ -17,7 +17,11 @@ import {
   type SecretStore
 } from "../../agent/src/index.js";
 import { loadLocalAgentEnv } from "./agent-env.js";
-import { createAgentSubscriptionProvider } from "./agent-subscription-provider.js";
+import {
+  chatGptAgentModel,
+  createAgentSubscriptionProvider,
+  describeAgentSubscriptionProvider
+} from "./agent-subscription-provider.js";
 
 const nousCredentialRefId = "agent_credref_nous_portal";
 
@@ -26,6 +30,7 @@ export interface LocalAgentProviderConfiguration {
   readonly turnProviders: readonly ModelTurnProvider[];
   readonly readinessRegistry: ProviderCapabilityRegistry;
   readonly credentialReferences: readonly AgentCredentialReference[];
+  readonly unavailableProviderIds: readonly string[];
   readonly secretStore: SecretStore;
 }
 
@@ -39,8 +44,13 @@ export function createLocalAgentProviderConfiguration(input: {
     ...(input.env === undefined ? {} : { env: input.env })
   });
   const fakeLocalProvider = createFakeLocalProvider();
-  const subscriptions = localEnv.subscriptions.map(({ name, model }) =>
-    createAgentSubscriptionProvider({ provider: name, model, env: localEnv.cliEnv })
+  const unsupportedChatGptModel = localEnv.subscriptions.some(({ name, model }) =>
+    name === "chatgpt" && model !== chatGptAgentModel
+  );
+  const subscriptions = localEnv.subscriptions.flatMap(({ name, model }) =>
+    name === "chatgpt" && unsupportedChatGptModel
+      ? []
+      : [createAgentSubscriptionProvider({ provider: name, model, env: localEnv.cliEnv })]
   );
   const materials: Record<string, SecretMaterial> = {};
   if (localEnv.nousApiKey !== undefined) materials[nousCredentialRefId] = SecretMaterial.fromRuntimeValue(localEnv.nousApiKey);
@@ -87,12 +97,22 @@ export function createLocalAgentProviderConfiguration(input: {
     registerTurnProvider(adapter, byokModelProviders[name].label, apiKey !== undefined, false);
   }
   for (const adapter of subscriptions) registerTurnProvider(adapter, adapter.describe().label, true, true);
+  const unavailableProviderIds: string[] = [];
+  if (unsupportedChatGptModel) {
+    const descriptor = describeAgentSubscriptionProvider("chatgpt", chatGptAgentModel);
+    readinessRegistry.register({
+      ...providerDescriptorToCapabilityDescriptor(descriptor),
+      costPolicy: "subscription-entitlement"
+    });
+    unavailableProviderIds.push(descriptor.providerId);
+  }
 
   return Object.freeze({
     providers: Object.freeze(providers),
     turnProviders: Object.freeze(turnProviders),
     readinessRegistry,
     credentialReferences: Object.freeze(credentialReferences),
+    unavailableProviderIds: Object.freeze(unavailableProviderIds),
     secretStore
   });
 
@@ -136,6 +156,7 @@ export async function buildLocalAgentProviderReadiness(input: {
   return buildProviderReadiness({
     registry: configured.readinessRegistry,
     credentialReferences: configured.credentialReferences,
+    unavailableProviderIds: configured.unavailableProviderIds,
     secretStore: configured.secretStore,
     now: input.now
   });
