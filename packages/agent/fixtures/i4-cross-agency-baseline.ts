@@ -575,6 +575,7 @@ export const I4_BASELINE_ROWS: readonly BaselineRow[] = [
   {
     claimId: "q1-orange-287g-status",
     queryId: "q1",
+    // The OCSO Task Force Model MOA is only in the newer live corpus.
     expected: "unverifiable",
     statement: "Orange County or the Orange County Sheriff's Office currently has a 287(g) agreement.",
     literals: [str("287(g)")],
