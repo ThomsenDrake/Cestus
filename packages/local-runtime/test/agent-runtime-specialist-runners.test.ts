@@ -83,6 +83,7 @@ import {
   type PortableWorkspaceLifecyclePorts
 } from "../src/portable-workspace-lifecycle.js";
 import { createSqlitePrrRuntime, type LocalRuntimeHandle } from "../src/runtime-factory.js";
+import { createLocalRuntimeHttpHandler } from "../src/http-handler.js";
 import {
   createResidentSupervisionRuntime,
   type ResidentBackgroundExecutionPort,
@@ -109,6 +110,45 @@ afterEach(async () => {
 });
 
 describe("untrusted specialist runner", () => {
+  it("uses a service wake lease and preserves the authenticated operator on the sourced-investigation HTTP path", async () => {
+    const fixture = await mountedSourcedResidentFactoryFixture();
+    const actor = { id: "actor_sourced_operator", kind: "human" as const, label: "Sourced operator" };
+    const token = "disposable-sourced-operator-test-token";
+    const config = fixture.handle.config;
+    const handler = createLocalRuntimeHttpHandler({
+      config: { ...config, http: { ...config.http, authRequired: true, authToken: token } },
+      actor,
+      now: fixture.now,
+      seedEvents: []
+    });
+    const headers = { authorization: `Bearer ${token}` };
+    try {
+      const response = await handler({
+        method: "POST",
+        url: `/api/agent/tasks/${fixture.timelineTaskId}/sourced-investigation`,
+        headers,
+        body: JSON.stringify({
+          runId: fixture.timelineRunId, runType: "timeline-builder", evidenceIds: [fixture.evidenceId]
+        })
+      });
+      expect(response.status, response.body).toBe(200);
+      const lease = (await fixture.handle.ledger.readAll()).find((event) =>
+        event.type === "agent.wake.supervisor.lease.claimed.v1"
+      );
+      expect(lease?.context.actor).toMatchObject({ id: "agent_wake_resident", kind: "agent" });
+      expect((await handler({
+        method: "POST", url: `/api/agent/tasks/${fixture.contradictionTaskId}/cancel`, headers
+      })).status).toBe(200);
+      const canceled = (await fixture.handle.ledger.readAll()).find((event) =>
+        event.type === "agent.task.status.changed" && event.payload.taskId === fixture.contradictionTaskId &&
+        event.payload.status === "canceled"
+      );
+      expect(canceled?.context.actor).toEqual(actor);
+    } finally {
+      await handler.close();
+    }
+  });
+
   it("reaches both sourced run types through the production mounted resident HTTP caller", async () => {
     const fixture = await mountedSourcedResidentFactoryFixture();
     type SourcedRequest = {

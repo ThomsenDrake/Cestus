@@ -132,7 +132,7 @@ export function createLocalRuntimeHttpHandler(
   const runtimeNow = localRuntimeNow(input.now);
   const residentSupervision = createResidentSupervisionRuntime({
     runtimeHandle: handle,
-    actor: input.actor,
+    actor: Object.freeze({ id: "agent_wake_resident", kind: "agent", label: "Cestus Resident Wake Service" }),
     now: runtimeNow,
     issueMountedEvidenceTriageHandoff: async (wakeRuntime, task) =>
       await acquireMountedEvidenceTriageHandoffForLocalAgentRuntimeFactory({
