@@ -1,6 +1,6 @@
 import {
   mistralOcrEndpoint,
-  mistralOcrModelAlias
+  mistralOcrModel
 } from "../../ontology/src/extraction-contracts.js";
 import type { AppendableKnowledgeEvent, KnowledgeEvent, KnowledgeEventOf } from "../../ontology/src/contracts.js";
 import type { EventLedger } from "../../ontology/src/event-ledger.js";
@@ -23,6 +23,7 @@ export function latestParseEngine(events: readonly KnowledgeEvent[], workspaceId
     candidate.type === "ingestion.parse-engine.configured" && candidate.payload.workspaceId === workspaceId);
   if (event === undefined) return { mode: "poppler-with-approval", approved: false };
   const approved = event.payload.engine === "mistral-ocr"
+    && event.payload.modelAlias === mistralOcrModel
     && event.payload.regionRetention !== undefined
     && event.payload.regionRetention.trim().length > 0
     && event.context.actor.kind === "human";
@@ -70,7 +71,7 @@ export async function configureParseEngine(input: {
     configuredBy: input.human.id,
     configuredAt: now,
     ...(input.engine === "mistral-ocr"
-      ? { regionRetention: input.regionRetention!, endpoint: mistralOcrEndpoint, modelAlias: mistralOcrModelAlias }
+      ? { regionRetention: input.regionRetention!, endpoint: mistralOcrEndpoint, modelAlias: mistralOcrModel }
       : {})
   };
   const streamId = parseEngineStreamId(input.workspaceId);

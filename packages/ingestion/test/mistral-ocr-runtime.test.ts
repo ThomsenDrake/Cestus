@@ -3,11 +3,14 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { InMemoryHelixGraphTransport, prepareTextSpanNode } from "../../helix-contrib/src/index.js";
 import { planHelixReplayFromLedger, rebuildHelixFromLedger } from "../../ontology/src/helix-adapter.js";
-import { extractionArtifactSchema } from "../../ontology/src/extraction-contracts.js";
+import { extractionArtifactSchema, mistralOcrParserIdentity } from "../../ontology/src/extraction-contracts.js";
 import { sha256ContentHash } from "../../helix-contrib/src/provenance.js";
 import { createIngestionRuntime } from "../src/runtime.js";
+import { extractionFailureMessages } from "../src/extraction.js";
 import { buildIngestionProjection } from "../src/projection.js";
-import type { MistralOcrCall } from "../src/mistral-ocr.js";
+import { composeMistralOcrArtifact, validateMistralOcrResponse, type MistralOcrCall } from "../src/mistral-ocr.js";
+import { mistralOcrParseJobId } from "../src/ocr-approval.js";
+import { LocalParseService } from "../src/parser.js";
 import { syntheticPdf } from "./fixtures/synthetic-pdf.js";
 import { createFakeMountedWorkspace } from "./runtime-test-helpers.js";
 import { readFileSync } from "node:fs";
@@ -31,7 +34,7 @@ function transport() {
       calls.push({ ...call, bytes: Buffer.from(call.bytes) });
       if (call.pages === undefined) return structuredClone(recorded);
       return {
-        model: "mistral-ocr-2505",
+        model: "mistral-ocr-2512",
         usage_info: { pages_processed: call.pages.length, doc_size_bytes: null },
         pages: call.pages.map((index) => ({
           ...structuredClone(recorded.pages[0]),
@@ -90,7 +93,7 @@ describe("approved Mistral OCR", () => {
     expect(client.calls[0]?.pages).toEqual([0]);
     expect(JSON.stringify(client.calls)).not.toContain("MISTRAL_API_KEY");
     const artifact = extractionArtifactSchema.parse(JSON.parse((await workspace.derivativeStore.get(first.job.outputHash as `sha256:${string}`)).toString("utf8")));
-    expect(artifact.extractor).toMatchObject({ engine: "mistral-ocr-2505", engineVersion: "mistral-ocr-2505" });
+    expect(artifact.extractor).toMatchObject({ engine: "mistral-ocr-2512", engineVersion: "mistral-ocr-2512" });
     expect(artifact.pageConfidence).toEqual([{ page: 1, confidence: 0.8 }]);
     expect(artifact.ocrBlocks?.[0]?.page).toBe(0);
     expect(artifact.passages[0]?.locator).toMatchObject({ kind: "pdf", page: 1 });
@@ -147,6 +150,150 @@ describe("approved Mistral OCR", () => {
     expect(await runtimeOverCap.approveMistralOcr({ evidenceId: evidence.evidenceId, contentHash: evidence.contentHash, approvedBy: actor.id, regionRetention: disclosure })).toMatchObject({ ok: false, error: { code: "INGESTION_OCR_SEND_BLOCKED" } });
     expect(client.recognize).not.toHaveBeenCalled();
     expect((await workspace.ledger.readAll()).some((event) => event.type === "ingestion.ocr.approved" || event.type === "ingestion.provider.approved")).toBe(false);
+  });
+
+  it("keeps a legacy alias approval readable but does not let it send bytes", async () => {
+    const { workspace, runtime, client } = await imported("scan.pdf", syntheticPdf([{ imageOnly: true }]));
+    const evidence = [...buildIngestionProjection(await workspace.ledger.readAll()).evidenceById.values()][0]!;
+    const approved = await runtime.approveMistralOcr({ evidenceId: evidence.evidenceId, contentHash: evidence.contentHash, approvedBy: actor.id, regionRetention: disclosure });
+    if (!approved.ok) throw new Error(approved.error.message);
+    const event = (await workspace.ledger.readAll()).find((candidate) => candidate.id === approved.eventIds[0]);
+    if (event?.type !== "ingestion.ocr.approved") throw new Error("Missing approval");
+    expect(event.payload.modelAlias).toBe("mistral-ocr-2512");
+    const legacy = await workspace.ledger.append({
+      type: event.type,
+      version: event.version,
+      streamId: event.streamId,
+      context: event.context,
+      payload: { ...event.payload, modelAlias: "mistral-ocr-latest" }
+    });
+    const before = await workspace.ledger.readAll();
+    expect(await runtime.runMistralOcr({ evidenceId: evidence.evidenceId, approvalEventId: legacy.id, acknowledgedCallCount: 1 }))
+      .toMatchObject({ ok: false, error: { code: "INGESTION_OCR_SEND_BLOCKED" } });
+    expect(client.recognize).not.toHaveBeenCalled();
+    expect(await workspace.ledger.readAll()).toEqual(before);
+
+    const parseJobId = mistralOcrParseJobId(evidence.evidenceId, legacy.id);
+    const parser = new LocalParseService({ ledger: workspace.ledger, derivativeStore: workspace.derivativeStore, actor });
+    const job = { parseJobId, sourceCollectionId: "src_test", importBatchId: "imp_one", evidenceId: evidence.evidenceId, parser: mistralOcrParserIdentity };
+    await parser.createLocalParseJob(job);
+    await parser.startParseJob(job);
+    const completed = await parser.completeExtraction(job, composeMistralOcrArtifact({
+      evidenceId: evidence.evidenceId,
+      extractionId: parseJobId,
+      sourceContentHash: evidence.contentHash,
+      kind: "pdf",
+      invocationId: parseJobId,
+      windows: [{ windowId: "win_0_0", validated: validateMistralOcrResponse(recorded, [0]) }]
+    }));
+    const after = await workspace.ledger.readAll();
+    expect(await runtime.runMistralOcr({ evidenceId: evidence.evidenceId, approvalEventId: legacy.id, acknowledgedCallCount: 1 }))
+      .toMatchObject({ ok: true, networkCalls: 0, job: { parseJobId, outputHash: completed.payload.outputHash } });
+    expect(client.recognize).not.toHaveBeenCalled();
+    expect(await workspace.ledger.readAll()).toEqual(after);
+  });
+
+  it("resends a rejected window only after a new exact-file approval", async () => {
+    const { workspace, runtime, client } = await imported("scan.pdf", syntheticPdf([{ imageOnly: true }]));
+    const evidence = [...buildIngestionProjection(await workspace.ledger.readAll()).evidenceById.values()][0]!;
+    const approval = { evidenceId: evidence.evidenceId, contentHash: evidence.contentHash, approvedBy: actor.id, regionRetention: disclosure };
+    const command = { evidenceId: evidence.evidenceId, acknowledgedCallCount: 1 };
+    const first = await runtime.approveMistralOcr(approval);
+    if (!first.ok) throw new Error(first.error.message);
+    const earlierApproval = { ...approval, regionRetention: `${disclosure} The operator reviewed the terms twice.` };
+    const earlier = await runtime.approveMistralOcr(earlierApproval);
+    if (!earlier.ok) throw new Error(earlier.error.message);
+    const invalid = { ...recorded, document_annotation: "unexpected" };
+    client.recognize.mockResolvedValueOnce(invalid);
+    const firstRun = { ...command, approvalEventId: first.eventIds[0]! };
+    expect(await runtime.runMistralOcr(firstRun)).toMatchObject({ ok: false, error: { message: extractionFailureMessages.ocrInvalid } });
+    expect(await runtime.runMistralOcr({ ...command, approvalEventId: earlier.eventIds[0]! }))
+      .toMatchObject({ ok: false, error: { message: extractionFailureMessages.ocrUncertain } });
+    expect(await runtime.runMistralOcr(firstRun)).toMatchObject({ ok: false, error: { message: extractionFailureMessages.ocrInvalid } });
+    expect(client.recognize).toHaveBeenCalledTimes(1);
+    expect((await workspace.ledger.readAll()).some((event) => event.type === "ingestion.ocr.window.stored")).toBe(false);
+
+    const refreshed = await runtime.approveMistralOcr(earlierApproval);
+    if (!refreshed.ok) throw new Error(refreshed.error.message);
+    expect(refreshed.eventIds[0]).not.toBe(earlier.eventIds[0]);
+    const recovery = await runtime.approveMistralOcr(approval);
+    if (!recovery.ok) throw new Error(recovery.error.message);
+    expect(recovery.eventIds[0]).not.toBe(first.eventIds[0]);
+    expect(await runtime.approveMistralOcr(approval)).toMatchObject({ ok: true, eventIds: recovery.eventIds });
+    expect(await runtime.runMistralOcr({ ...command, approvalEventId: recovery.eventIds[0]! })).toMatchObject({ ok: true, networkCalls: 1 });
+    expect(client.recognize).toHaveBeenCalledTimes(2);
+    const dispatches = (await workspace.ledger.readAll()).flatMap((event) => event.type === "ingestion.ocr.window.dispatched" ? [event.payload] : []);
+    expect(dispatches.map((event) => event.windowId)).toEqual(["win_0_0", "win_0_0"]);
+    expect(dispatches[0]?.parseJobId).not.toBe(dispatches[1]?.parseJobId);
+  });
+
+  it.each(["transport failure", "dispatch-only crash"])("does not resend an uncertain window after a %s", async (scenario) => {
+    const { workspace, runtime, client } = await imported("scan.pdf", syntheticPdf([{ imageOnly: true }]));
+    const evidence = [...buildIngestionProjection(await workspace.ledger.readAll()).evidenceById.values()][0]!;
+    const approval = { evidenceId: evidence.evidenceId, contentHash: evidence.contentHash, approvedBy: actor.id, regionRetention: disclosure };
+    const command = { evidenceId: evidence.evidenceId, acknowledgedCallCount: 1 };
+    const first = await runtime.approveMistralOcr(approval);
+    if (!first.ok) throw new Error(first.error.message);
+    if (scenario === "transport failure") client.recognize.mockRejectedValueOnce(new Error("interrupted"));
+    else vi.spyOn(workspace.derivativeStore, "put").mockRejectedValueOnce(new Error("interrupted before storing the response"));
+    expect(await runtime.runMistralOcr({ ...command, approvalEventId: first.eventIds[0]! })).toMatchObject({ ok: false });
+    const events = await workspace.ledger.readAll();
+    expect(events.filter((event) => event.type === "ingestion.ocr.window.dispatched")).toHaveLength(1);
+    expect(events.some((event) => event.type === "ingestion.ocr.window.stored")).toBe(false);
+    const failures = events.flatMap((event) => event.type === "ingestion.parse.failed" ? [event.payload.message] : []);
+    expect(failures).toEqual(scenario === "transport failure" ? [extractionFailureMessages.ocrUncertain] : []);
+
+    const recovery = await runtime.approveMistralOcr({ ...approval, regionRetention: `${disclosure} The operator rechecked the terms.` });
+    if (!recovery.ok) throw new Error(recovery.error.message);
+    expect(recovery.eventIds[0]).not.toBe(first.eventIds[0]);
+    expect(await runtime.runMistralOcr({ ...command, approvalEventId: recovery.eventIds[0]! }))
+      .toMatchObject({ ok: false, error: { message: extractionFailureMessages.ocrUncertain } });
+    expect(client.recognize).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["different model", "invalid response"])("replaces a stored window with a %s after its job was rejected", async (scenario) => {
+    const pdf = syntheticPdf(Array.from({ length: 51 }, () => ({ imageOnly: true })));
+    const { workspace, runtime, client } = await imported("scan.pdf", pdf);
+    const evidence = [...buildIngestionProjection(await workspace.ledger.readAll()).evidenceById.values()][0]!;
+    const approval = { evidenceId: evidence.evidenceId, contentHash: evidence.contentHash, approvedBy: actor.id, regionRetention: disclosure };
+    const first = await runtime.approveMistralOcr(approval);
+    if (!first.ok) throw new Error(first.error.message);
+    const recognize = client.recognize.getMockImplementation()!;
+    if (scenario === "different model") {
+      client.recognize.mockImplementationOnce(async (call) => ({ ...await recognize(call), model: "mistral-ocr-2505" }));
+    } else {
+      client.recognize.mockImplementationOnce(recognize);
+    }
+    client.recognize.mockResolvedValueOnce({ pages: [] });
+    const command = { evidenceId: evidence.evidenceId, acknowledgedCallCount: 2 };
+    expect(await runtime.runMistralOcr({ ...command, approvalEventId: first.eventIds[0]! }))
+      .toMatchObject({ ok: false, error: { message: extractionFailureMessages.ocrInvalid } });
+    expect((await workspace.ledger.readAll()).filter((event) => event.type === "ingestion.ocr.window.stored")).toHaveLength(1);
+    if (scenario === "invalid response") {
+      vi.spyOn(workspace.derivativeStore, "get").mockResolvedValueOnce(Buffer.from('{"pages":[]}'));
+    }
+
+    const refreshed = await runtime.approveMistralOcr(approval);
+    if (!refreshed.ok) throw new Error(refreshed.error.message);
+    const result = await runtime.runMistralOcr({ ...command, approvalEventId: refreshed.eventIds[0]! });
+    expect(result).toMatchObject({ ok: true, networkCalls: 2 });
+    expect(client.recognize).toHaveBeenCalledTimes(4);
+  });
+
+  it("still rejects an invalid stored response without a recorded response rejection for its job", async () => {
+    const { workspace, runtime, client } = await imported("scan.pdf", syntheticPdf([{ imageOnly: true }]));
+    const evidence = [...buildIngestionProjection(await workspace.ledger.readAll()).evidenceById.values()][0]!;
+    const approval = { evidenceId: evidence.evidenceId, contentHash: evidence.contentHash, approvedBy: actor.id, regionRetention: disclosure };
+    const first = await runtime.approveMistralOcr(approval);
+    if (!first.ok) throw new Error(first.error.message);
+    const command = { evidenceId: evidence.evidenceId, acknowledgedCallCount: 1 };
+    expect(await runtime.runMistralOcr({ ...command, approvalEventId: first.eventIds[0]! })).toMatchObject({ ok: true });
+    const next = await runtime.approveMistralOcr({ ...approval, regionRetention: `${disclosure} The operator rechecked the terms.` });
+    if (!next.ok) throw new Error(next.error.message);
+    vi.spyOn(workspace.derivativeStore, "get").mockResolvedValueOnce(Buffer.from('{"pages":[]}'));
+    expect(await runtime.runMistralOcr({ ...command, approvalEventId: next.eventIds[0]! }))
+      .toMatchObject({ ok: false, error: { message: extractionFailureMessages.ocrInvalid } });
+    expect(client.recognize).toHaveBeenCalledTimes(1);
   });
 
   it("keeps a text-bearing PDF on Poppler and reads an xlsx workbook locally", async () => {

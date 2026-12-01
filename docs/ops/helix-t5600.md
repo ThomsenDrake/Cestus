@@ -515,9 +515,17 @@ one page: the passage locator is page 1, and the derivative still stores the
 concrete model, confidence, and zero-based blocks. PDFs stay in windows of at
 most 50 pages, repeating the original bytes, inside 50 MiB and 1,000 pages.
 Images must be 20 MiB or smaller. A missing environment variable or a file
-outside those caps fails that file and does not fall back to Poppler. A
-dispatched window with no stored response is not sent again. Switching the
-engine and switching back reuses stored windows.
+outside those caps fails that file and does not fall back to Poppler. New
+approvals and requests pin `mistral-ocr-2512`; historical
+`mistral-ocr-latest` approvals remain in the ledger but cannot authorize
+another send. Reconfigure the workspace or approve the exact file again.
+
+A dispatched window with no stored response is not sent again unless its job
+recorded a response-validation failure and a human approved a new job after
+that failure. Rerunning the failed job does not resend, and a dispatch with an
+uncertain outcome or no recorded failure still blocks resends. Switching the
+engine and switching back reuses validated windows from the pinned model.
+To recover a rejected file in workspace Mistral mode, use a new per-file approval.
 
 `poppler-with-approval` is the previous path. Poppler parses PDFs. Mistral runs
 only after `approve-mistral-ocr` for that file's exact bytes. Images have no

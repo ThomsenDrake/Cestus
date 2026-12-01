@@ -26,9 +26,9 @@ function clientFor(ready: boolean | (() => boolean) = true) {
   return {
     calls,
     ready: () => (typeof ready === "function" ? ready() : ready),
-    recognize: vi.fn(async (call: MistralOcrCall) => {
+    recognize: vi.fn(async (call: MistralOcrCall): Promise<unknown> => {
       calls.push(call);
-      return structuredClone(recorded);
+      return { ...structuredClone(recorded), model: "mistral-ocr-2512" };
     })
   };
 }
@@ -64,6 +64,8 @@ describe("workspace parse engine", () => {
     const { workspace, runtime, client } = await workspaceWith("label.png", png);
     const configured = await runtime.configureParseEngine({ engine: "mistral-ocr", approvedBy: actor.id, regionRetention: disclosure });
     expect(configured).toMatchObject({ ok: true, engine: "mistral-ocr", approved: true });
+    expect((await workspace.ledger.readAll()).find((event) => event.type === "ingestion.parse-engine.configured"))
+      .toMatchObject({ payload: { modelAlias: "mistral-ocr-2512" } });
     expect(await runtime.runParseJobs({})).toMatchObject({ ok: true });
     expect(client.recognize).toHaveBeenCalledTimes(1);
     expect(client.calls[0]?.mediaType).toBe("image/png");
@@ -73,7 +75,7 @@ describe("workspace parse engine", () => {
     const ocr = jobs.find((job) => job.parser.name === "mistral-ocr")!;
     const artifact = extractionArtifactSchema.parse(JSON.parse((await workspace.derivativeStore.get(ocr.outputHash as `sha256:${string}`)).toString("utf8")));
     expect(artifact.format).toBe("image");
-    expect(artifact.extractor).toMatchObject({ engine: "mistral-ocr-2505", engineVersion: "mistral-ocr-2505" });
+    expect(artifact.extractor).toMatchObject({ engine: "mistral-ocr-2512", engineVersion: "mistral-ocr-2512" });
     expect(artifact.pageConfidence).toEqual([{ page: 1, confidence: 0.91 }]);
     expect(artifact.passages[0]?.locator).toMatchObject({ kind: "pdf", page: 1 });
     expect(artifact.ocrBlocks?.[0]).toMatchObject({ page: 0, blockType: "text" });
@@ -109,6 +111,28 @@ describe("workspace parse engine", () => {
     expect(artifact.pageConfidence).toEqual([{ page: 1, confidence: 0.91 }]);
   });
 
+  it("requires a new workspace configuration before an old model alias can send bytes", async () => {
+    const { workspace, runtime, client } = await workspaceWith("label.png", png);
+    const command = { engine: "mistral-ocr" as const, approvedBy: actor.id, regionRetention: disclosure };
+    const configured = await runtime.configureParseEngine(command);
+    if (!configured.ok) throw new Error(configured.error.message);
+    const event = (await workspace.ledger.readAll()).find((candidate) => candidate.id === configured.eventIds[0]);
+    if (event?.type !== "ingestion.parse-engine.configured") throw new Error("Missing parse engine configuration");
+    await workspace.ledger.append({
+      type: event.type,
+      version: event.version,
+      streamId: event.streamId,
+      context: event.context,
+      payload: { ...event.payload, modelAlias: "mistral-ocr-latest" }
+    });
+    expect(await runtime.runParseJobs({})).toMatchObject({ ok: true });
+    expect(client.recognize).not.toHaveBeenCalled();
+    const replacement = await runtime.configureParseEngine(command);
+    expect(replacement).toMatchObject({ ok: true, approved: true });
+    expect(await runtime.runParseJobs({})).toMatchObject({ ok: true });
+    expect(client.recognize).toHaveBeenCalledTimes(1);
+  });
+
   it("fails a PDF clearly when the workspace engine is Mistral and the environment variable is unset", async () => {
     const { workspace, runtime, client } = await workspaceWith("scan.pdf", Buffer.from("%PDF-1.4\n%%EOF\n"), false);
     await runtime.configureParseEngine({ engine: "mistral-ocr", approvedBy: actor.id, regionRetention: disclosure });
@@ -116,6 +140,32 @@ describe("workspace parse engine", () => {
     const failed = [...buildIngestionProjection(await workspace.ledger.readAll()).parseJobs.values()][0]!;
     expect(failed).toMatchObject({ state: "failed", retryable: true, message: expect.stringContaining("environment variable is unset") });
     expect(client.recognize).not.toHaveBeenCalled();
+  });
+
+  it("keeps the workspace configuration and recovers a rejected file with a per-file approval", async () => {
+    const { workspace, runtime, client } = await workspaceWith("label.png", png);
+    const evidence = [...buildIngestionProjection(await workspace.ledger.readAll()).evidenceById.values()][0]!;
+    const command = { engine: "mistral-ocr" as const, approvedBy: actor.id, regionRetention: disclosure };
+    const first = await runtime.configureParseEngine(command);
+    if (!first.ok) throw new Error(first.error.message);
+    const approval = { evidenceId: evidence.evidenceId, contentHash: evidence.contentHash, approvedBy: actor.id, regionRetention: disclosure };
+    const early = await runtime.approveMistralOcr(approval);
+    if (!early.ok) throw new Error(early.error.message);
+    const invalid = { ...recorded, document_annotation: "unexpected" };
+    client.recognize.mockResolvedValueOnce(invalid);
+    expect(await runtime.runParseJobs({})).toMatchObject({ ok: true });
+    expect((await workspace.ledger.readAll()).some((event) => event.type === "ingestion.ocr.window.stored")).toBe(false);
+    expect(await runtime.configureParseEngine(command)).toMatchObject({ ok: true, eventIds: first.eventIds });
+    expect(await runtime.runParseJobs({})).toMatchObject({ ok: true });
+    expect(client.recognize).toHaveBeenCalledTimes(1);
+
+    const refreshed = await runtime.approveMistralOcr(approval);
+    if (!refreshed.ok) throw new Error(refreshed.error.message);
+    expect(refreshed.eventIds[0]).not.toBe(early.eventIds[0]);
+    expect(await runtime.runMistralOcr({ evidenceId: evidence.evidenceId, approvalEventId: refreshed.eventIds[0]!, acknowledgedCallCount: 1 }))
+      .toMatchObject({ ok: true, networkCalls: 1 });
+    expect(client.recognize).toHaveBeenCalledTimes(2);
+    expect((await workspace.ledger.readAll()).filter((event) => event.type === "ingestion.parse-engine.configured")).toHaveLength(1);
   });
 
   it("does not send when the default mistral-ocr event has no region sentence", async () => {
