@@ -186,6 +186,29 @@ describe("eval:repin", () => {
     expect(readFileSync(synthetic.ledgerPath).equals(before)).toBe(true);
   });
 
+  it.each([{ page: 1, status: "extracted" }, { page: 2, status: "partial" }])(
+    "pins a missing passage against a $status extraction with no literal match",
+    async ({ page, status }) => {
+      const synthetic = await buildSyntheticLedger([{ page, text: "United States Marshals Service detention agreement." }]);
+      const corpus = await assembleRepinCorpus({ databaseName, events: synthetic.events, derivativeStore: synthetic.derivativeStore, client: synthetic.transport });
+      const fixture = await buildPinnedFixture(corpus);
+      const extraction = fixture.extractions.find((candidate) => candidate.evidenceId === "ev_orange_marshal");
+      expect(extraction).toMatchObject({ extractionStatus: status, passageCount: 1, unextracted: false });
+      const claim = fixture.claims.find((candidate) => candidate.claimId === "q1-orange-287g-status");
+      expect(claim).toMatchObject({ expected: "unverifiable", citation: { evidenceId: "ev_orange_marshal", extractionId: extraction?.extractionId } });
+      expect(JSON.parse(claim!.citation.locator)).toMatchObject({ page: 999 });
+      const scored = await scorePinnedFixture(fixture);
+      expect(scored.ok).toBe(true);
+      expect(scored.lines).toContain("q1-orange-287g-status unverifiable");
+    }
+  );
+
+  it("refuses to pin a missing passage when the matching extraction contains the literal", async () => {
+    const synthetic = await buildSyntheticLedger([{ page: 1, text: "The 287(g) agreement is attached." }]);
+    const corpus = await assembleRepinCorpus({ databaseName, events: synthetic.events, derivativeStore: synthetic.derivativeStore, client: synthetic.transport });
+    await expect(buildPinnedFixture(corpus)).rejects.toThrow(/q1-orange-287g-status.*real passage contains a claim literal/);
+  });
+
   it("scores the committed T5600 pin and selects it for the default eval", async () => {
     const result = await scorePinnedFixtureFile(DEFAULT_PINNED_FIXTURE_PATH);
     expect(result.failures).toEqual([]);
@@ -303,7 +326,7 @@ function context(correlationId: string) {
   };
 }
 
-async function buildSyntheticLedger(): Promise<{
+async function buildSyntheticLedger(marshalPages: readonly { page: number; text: string }[] = []): Promise<{
   readonly dir: string;
   readonly ledgerPath: string;
   readonly derivativeStore: FileBlobStore;
@@ -417,7 +440,7 @@ async function buildSyntheticLedger(): Promise<{
     importBatchId: "imp_orange",
     label: "US_Marshall_Agreement___Documents___2022.pdf",
     uri: "Orange/US_Marshall_Agreement___Documents___2022.pdf",
-    pages: []
+    pages: marshalPages
   });
   await addPdf(ledger, blobStore, derivativeStore, {
     evidenceId: "ev_corrections",

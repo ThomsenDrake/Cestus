@@ -1212,18 +1212,27 @@ function selectGlossPassage(corpus: RepinCorpus, spec: GlossCase | FaultCase): C
 }
 
 function selectExtraction(corpus: RepinCorpus, spec: FaultCase): CorpusExtraction {
+  const missingPassage = spec.fault === "missing-passage";
   const wanted = spec.fault === "parse-failed" ? "parse-failed" : "unextracted";
   const hits = corpus.extractions.filter(
     (extraction) =>
-      extraction.extractionStatus === wanted &&
+      (missingPassage ? extraction.extractionStatus !== "parse-failed" : extraction.extractionStatus === wanted) &&
       matchesSelector(extraction.matchText, extraction.sourceCollectionId, spec) &&
-      (spec.page === undefined || extractionHasNoTextPage(corpus, extraction))
+      (missingPassage || spec.page === undefined || extractionHasNoTextPage(corpus, extraction))
   );
   const extraction = [...hits].sort((left, right) => left.sourcePath.localeCompare(right.sourcePath) || left.evidenceId.localeCompare(right.evidenceId))[0];
   if (extraction === undefined) {
     throw new HarnessRepinError(
-      `${spec.claimId} found no ${wanted} ledger extraction for ${describeSelector(spec)}. Known sources: ${sampleSources(corpus)}.`
+      `${spec.claimId} found no ${missingPassage ? "matching" : wanted} ledger extraction for ${describeSelector(spec)}. Known sources: ${sampleSources(corpus)}.`
     );
+  }
+  if (missingPassage && corpus.passages.some(
+    (passage) => passage.evidenceId === extraction.evidenceId &&
+      passage.extractionId === extraction.extractionId &&
+      (spec.page === undefined || passage.page === spec.page) &&
+      spec.literals.some((literal) => isKnowledgeValueGrounded(literal, passage.text))
+  )) {
+    throw new HarnessRepinError(`${spec.claimId} cannot pin a missing passage: a real passage contains a claim literal for ${describeSelector(spec)}.`);
   }
   return extraction;
 }
