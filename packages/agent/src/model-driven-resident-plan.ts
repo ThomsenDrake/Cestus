@@ -13,7 +13,7 @@ type ResidentPlanTurn = Omit<ModelTurnRequest, "tools" | "beforeTransfer" | "inp
 
 export async function advanceModelDrivenResidentPlan(input: {
   readonly provider: ModelTurnProvider;
-  readonly loop: ResidentBoundedAgentLoop;
+  readonly loop: Pick<ResidentBoundedAgentLoop, "advance">;
   readonly request: ResidentPlanTurn;
   readonly choices: readonly { readonly id: string; readonly description: string; readonly candidate: unknown }[];
   readonly authorizeTransfer: (turn: Readonly<Omit<ModelTurnRequest, "beforeTransfer">>) => Promise<void>;
@@ -56,9 +56,10 @@ export async function advanceModelDrivenResidentPlan(input: {
       tools: approved.tools,
       inputArtifactHash: hash(JSON.stringify(approved))
     };
+    const { signal: _signal, ...transfer } = request;
     const checked = {
       ...request,
-      beforeTransfer: async () => { await input.authorizeTransfer(structuredClone({ ...request, signal: undefined })); }
+      beforeTransfer: async () => { await input.authorizeTransfer(structuredClone(transfer)); }
     };
     validateModelTurnRequest(checked);
     return parseModelTurnResult(await input.provider.invokeTurn(checked), checked);
