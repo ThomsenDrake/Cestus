@@ -4,6 +4,10 @@ import ts from "typescript";
 import { describe, expect, it } from "vitest";
 
 const sourcePath = resolve(process.cwd(), "packages/local-runtime/src/resident-loop-factory-ports.ts");
+const sourcedActivationPath = "packages/local-runtime/src/agent-runtime-mounted-task.ts";
+const activationName = "createResidentBoundedAgentLoopFactory";
+const activationModule = "./resident-loop-factory-ports.js";
+const activationOwner = "runMountedSourcedInvestigationTaskInternal";
 const permittedResidentImports = Object.freeze({
   dispatcher: {
     gatewayDefault: "./resident-loop-tool-gateway.js",
@@ -93,7 +97,7 @@ describe("resident loop factory ports import policy", () => {
     expectDataOnlyBridgeIsolation(source, program.getTypeChecker());
   });
 
-  it("enforces the exact dispatcher G W H R static import graph with no runtime activation", () => {
+  it("enforces the exact dispatcher G W H R static import graph with only the sourced activation exception", () => {
     expectFactoryOracleControls();
     const paths = {
       dispatcher: resolve(process.cwd(), "packages/agent/src/domain-execution-dispatcher.ts"),
@@ -105,6 +109,7 @@ describe("resident loop factory ports import policy", () => {
       agentBarrel: resolve(process.cwd(), "packages/agent/src/index.ts")
     };
     const activationPaths = [
+      sourcedActivationPath,
       "packages/local-runtime/src/agent-runtime-factory.ts",
       "packages/local-runtime/src/agent-http-routes.ts",
       "packages/local-runtime/src/http-handler.ts",
@@ -241,17 +246,35 @@ describe("resident loop factory ports import policy", () => {
       const source = program.getSourceFile(absolute);
       expect(source, `${path}: activation source in TypeScript program`).toBeDefined();
       if (source === undefined) throw new Error(`${path}: activation source is unavailable`);
-      expectNoModuleEdge(source, /resident-loop-factory-ports|bounded-agent-loop/);
-      expectNoIdentifier(source, "createResidentBoundedAgentLoopFactory");
-      expectNoActivationSurfaceReference(source, path);
+      const exception = sourcedActivationException(source, path);
+      expectNoModuleEdge(source, /resident-loop-factory-ports|bounded-agent-loop/, exception);
+      expectNoIdentifier(source, activationName, exception);
+      expectNoActivationSurfaceReference(source, path, exception);
       expectNoActivationSymbolOrigin(
         source,
         checker,
         [paths.factory, paths.bounded],
-        path
+        path,
+        exception
       );
       expectNoDynamicLoaderSyntax(source, path);
     }
+  });
+
+  it("permits one direct sourced-investigation call but rejects evidence-triage activation in the same module", () => {
+    const imports = `import { ${activationName} } from "${activationModule}";`;
+    const call = `await ${activationName}(input);`;
+    const sourced = `async function ${activationOwner}(input: unknown) { ${call} }`;
+    const evidence = `async function runMountedEvidenceTriageTask(input: unknown) { ${call} }`;
+    const check = (body: string, path = sourcedActivationPath) => {
+      const source = ts.createSourceFile(path, `${imports}\n${body}`, ts.ScriptTarget.Latest, true);
+      expectNoActivationSurfaceReference(source, path, sourcedActivationException(source, path));
+    };
+    expect(() => check(sourced)).not.toThrow();
+    expect(() => check(evidence)).toThrow(/forbidden bounded-factory surface/);
+    expect(() => check(`${sourced}\n${evidence}`)).toThrow(/forbidden bounded-factory surface/);
+    expect(() => check(sourced, "packages/local-runtime/src/agent-http-routes.ts"))
+      .toThrow(/forbidden bounded-factory surface/);
   });
 });
 
@@ -2144,7 +2167,7 @@ function expectNoHandoffReachThrough(
   }
 }
 
-function expectNoModuleEdge(source: ts.SourceFile, forbidden: RegExp): void {
+function expectNoModuleEdge(source: ts.SourceFile, forbidden: RegExp, exception?: ReadonlySet<ts.Node>): void {
   const matches: string[] = [];
   visit(source, (node) => {
     if (
@@ -2153,6 +2176,7 @@ function expectNoModuleEdge(source: ts.SourceFile, forbidden: RegExp): void {
         ts.isExportDeclaration(node)
       ) &&
       node.moduleSpecifier !== undefined &&
+      !exception?.has(node.moduleSpecifier) &&
       ts.isStringLiteral(node.moduleSpecifier) &&
       forbidden.test(node.moduleSpecifier.text)
     ) {
@@ -2234,13 +2258,51 @@ function resolveAliasSymbol(symbol: ts.Symbol, checker: ts.TypeChecker): ts.Symb
   return current;
 }
 
+function sourcedActivationException(source: ts.SourceFile, path: string): ReadonlySet<ts.Node> {
+  const allowed = new Set<ts.Node>();
+  if (path !== sourcedActivationPath) return allowed;
+  const imports = source.statements.filter((statement): statement is ts.ImportDeclaration =>
+    ts.isImportDeclaration(statement) && ts.isStringLiteral(statement.moduleSpecifier) &&
+    statement.moduleSpecifier.text === activationModule
+  );
+  const declaration = imports[0];
+  const clause = declaration?.importClause;
+  const bindings = clause?.namedBindings;
+  if (imports.length !== 1 || declaration === undefined || declaration.attributes !== undefined ||
+    clause === undefined || clause.isTypeOnly || clause.name !== undefined ||
+    bindings === undefined || !ts.isNamedImports(bindings) || bindings.elements.length !== 1) return allowed;
+  const specifier = bindings.elements[0]!;
+  if (specifier.propertyName !== undefined || specifier.isTypeOnly || specifier.name.text !== activationName) {
+    return allowed;
+  }
+  const uses: ts.Identifier[] = [];
+  visit(source, (node) => {
+    if (ts.isIdentifier(node) && node.text === activationName && node !== specifier.name) uses.push(node);
+  });
+  const name = uses[0];
+  if (uses.length !== 1 || name === undefined || !ts.isCallExpression(name.parent) ||
+    name.parent.expression !== name || name.parent.questionDotToken !== undefined ||
+    name.parent.arguments.length !== 1 || name.parent.arguments.some(ts.isSpreadElement) ||
+    !ts.isAwaitExpression(name.parent.parent)) return allowed;
+  let owner: ts.Node | undefined = name.parent;
+  while (owner !== undefined && !ts.isFunctionLike(owner)) owner = owner.parent;
+  if (owner === undefined || !ts.isFunctionDeclaration(owner) || owner.parent !== source ||
+    owner.name?.text !== activationOwner) return allowed;
+  allowed.add(declaration.moduleSpecifier);
+  allowed.add(specifier.name);
+  allowed.add(name);
+  return allowed;
+}
+
 function expectNoActivationSurfaceReference(
   source: ts.SourceFile,
-  label: string
+  label: string,
+  exception: ReadonlySet<ts.Node>
 ): void {
   const forbidden = /resident-loop-factory-ports|bounded-agent-loop|createResidentBoundedAgentLoopFactory/;
   const matches: string[] = [];
   visit(source, (node) => {
+    if (exception.has(node)) return;
     if (
       (
         ts.isIdentifier(node) ||
@@ -2266,12 +2328,13 @@ function expectNoActivationSymbolOrigin(
   source: ts.SourceFile,
   checker: ts.TypeChecker,
   forbiddenSourcePaths: readonly string[],
-  label: string
+  label: string,
+  exception: ReadonlySet<ts.Node>
 ): void {
   const forbidden = new Set(forbiddenSourcePaths.map((path) => resolve(path)));
   const matches = new Set<string>();
   visit(source, (node) => {
-    if (!ts.isIdentifier(node)) return;
+    if (!ts.isIdentifier(node) || exception.has(node)) return;
     const symbol = checker.getSymbolAtLocation(node);
     if (symbol === undefined) return;
     const target = resolveAliasSymbol(symbol, checker);
@@ -2313,10 +2376,10 @@ function expectNoDynamicLoaderSyntax(source: ts.SourceFile, label: string): void
   expect(matches, `${label}:dynamic/evaluator syntax`).toEqual([]);
 }
 
-function expectNoIdentifier(source: ts.SourceFile, forbidden: string): void {
+function expectNoIdentifier(source: ts.SourceFile, forbidden: string, exception?: ReadonlySet<ts.Node>): void {
   const matches: ts.Identifier[] = [];
   visit(source, (node) => {
-    if (ts.isIdentifier(node) && node.text === forbidden) matches.push(node);
+    if (ts.isIdentifier(node) && node.text === forbidden && !exception?.has(node)) matches.push(node);
   });
   expect(matches, `forbidden identifier ${forbidden}`).toHaveLength(0);
 }
