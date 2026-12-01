@@ -57,13 +57,24 @@ describe("eval:repin", () => {
     const scored = await scorePinnedFixture(fixture);
     expect(scored.failures).toEqual([]);
     expect(scored.ok).toBe(true);
-    expect(expectedPinnedCounts()).toEqual({ verified: 15, wrong: 1, unverifiable: 3, unsupported: 2 });
-    expect(scored.counts).toEqual({ verified: 15, wrong: 1, unverifiable: 3, unsupported: 2 });
+    expect(expectedPinnedCounts()).toEqual({ verified: 16, wrong: 1, unverifiable: 3, unsupported: 1 });
+    expect(scored.counts).toEqual({ verified: 16, wrong: 1, unverifiable: 3, unsupported: 1 });
     expect(scored.lines).toContain("live-t5600-pinned");
     expect(scored.lines).toContain("ledger-events unchanged");
     expect(scored.lines).toContain("stale-watermark refused");
     expect(scored.lines.some((line) => line.startsWith("watermark revision="))).toBe(true);
     expect(scored.lines).toContain("q1-orange-287g-status verified");
+    expect(scored.lines).toContain("q2-prr-163721-email-bodies verified");
+    expect(fixture.claims.find((claim) => claim.claimId === "q2-prr-163721-email-bodies")).toMatchObject({
+      expected: "verified",
+      statement: prr163721EmailBody,
+      literals: [
+        { type: "string", value: "IGSA" },
+        { type: "string", value: "BOA" },
+        { type: "string", value: "June 2, 2026" }
+      ],
+      citation: { evidenceId: "ev_orange_prr_163721_emails" }
+    });
     expect(fixture.claims.find((claim) => claim.claimId === "q1-orange-287g-status")).toMatchObject({
       expected: "verified",
       statement: `${ocsoMoaHeading.replace("\n", " ")} ${ocsoMoaIntro}`,
@@ -230,11 +241,22 @@ describe("eval:repin", () => {
     await expect(buildPinnedFixture(corpus, { schemaVersion: "i4-harness-fixture.v1" })).rejects.toThrow(/q1-orange-287g-status.*real passage contains a claim literal/);
   });
 
+  it("supports historical v2 fixtures with q2-prr-163721-email-bodies unsupported and refuses v3 repin when email bodies are missing", async () => {
+    const synthetic = await buildSyntheticLedger([], undefined, null);
+    const corpus = await assembleRepinCorpus({ databaseName, events: synthetic.events, derivativeStore: synthetic.derivativeStore, client: synthetic.transport });
+    await expect(buildPinnedFixture(corpus)).rejects.toThrow(/q2-prr-163721-email-bodies found no ledger passage.*src_orange_prr_163721_emails/);
+    const v2Fixture = await buildPinnedFixture(corpus, { schemaVersion: "i4-harness-fixture.v2" });
+    const scored = await scorePinnedFixture(v2Fixture);
+    expect(scored.ok).toBe(true);
+    expect(scored.counts).toEqual({ verified: 15, wrong: 1, unverifiable: 3, unsupported: 2 });
+    expect(scored.lines).toContain("q2-prr-163721-email-bodies unsupported");
+  });
+
   it("scores the committed T5600 pin and selects it for the default eval", async () => {
     const result = await scorePinnedFixtureFile(DEFAULT_PINNED_FIXTURE_PATH);
     expect(result.failures).toEqual([]);
     expect(result.ok).toBe(true);
-    expect(result.counts).toEqual({ verified: 14, wrong: 1, unverifiable: 4, unsupported: 2 });
+    expect(result.counts).toEqual({ verified: 16, wrong: 1, unverifiable: 3, unsupported: 1 });
     expect(result.lines).toContain("live-t5600-pinned");
     expect(result.lines.some((line) => line.startsWith("watermark revision="))).toBe(true);
     expect(selectHarnessEval([], true)).toEqual({ kind: "pinned", path: DEFAULT_PINNED_FIXTURE_PATH });
@@ -349,10 +371,12 @@ function context(correlationId: string) {
 
 const ocsoMoaHeading = "MEMORANDUM OF AGREEMENT\n287(g) Task Force Model";
 const ocsoMoaIntro = "This Memorandum of Agreement (MOA) constitutes an agreement between United States Immigration and Customs Enforcement (ICE) and the Orange County Sheriff's Office (OCSO).";
+const prr163721EmailBody = "We plan to place both the IGSA and BOA agreements on the consent agenda for the June 2, 2026 BCC meeting.";
 
 async function buildSyntheticLedger(
   marshalPages: readonly { page: number; text: string }[] = [],
-  ocsoMoaPages: readonly { page: number; text: string }[] = [{ page: 1, text: `${ocsoMoaHeading}\n\n${ocsoMoaIntro}` }]
+  ocsoMoaPages: readonly { page: number; text: string }[] = [{ page: 1, text: `${ocsoMoaHeading}\n\n${ocsoMoaIntro}` }],
+  prr163721EmailText: string | null = prr163721EmailBody
 ): Promise<{
   readonly dir: string;
   readonly ledgerPath: string;
@@ -478,6 +502,16 @@ async function buildSyntheticLedger(
       label: "OrangeCountySO_TFM_MOA.pdf",
       occurrencePath: "OrangeCountySO_TFM_MOA.pdf",
       pages: ocsoMoaPages
+    });
+  }
+  if (prr163721EmailText !== null) {
+    await addText(ledger, blobStore, derivativeStore, {
+      evidenceId: "ev_orange_prr_163721_emails",
+      sourceCollectionId: "src_orange_prr_163721_emails",
+      importBatchId: "imp_orange_prr163721_001",
+      label: "PRR-163721_Communication_emails.txt",
+      uri: "PRR-163721_Communication_emails.txt",
+      text: prr163721EmailText
     });
   }
   await addPdf(ledger, blobStore, derivativeStore, {
