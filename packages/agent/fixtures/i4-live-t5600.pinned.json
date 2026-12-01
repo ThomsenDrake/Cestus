@@ -1,12 +1,12 @@
 {
-  "schemaVersion": "i4-harness-fixture.v1",
+  "schemaVersion": "i4-harness-fixture.v3",
   "label": "live-t5600-pinned",
   "databaseName": "ws_i4_corridor",
-  "generatedAt": "2026-11-30T00:29:44.332Z",
+  "generatedAt": "2026-12-01T19:10:20.823Z",
   "ledgerWatermark": {
-    "revision": 240,
-    "lastEventId": "evt_e851461524ab4d6ab17b7fba25d7b662",
-    "logDigest": "sha256:65f8804d567ebda21262aa501e97f50ed413aa6298964660fad56080ff7c5076"
+    "revision": 321,
+    "lastEventId": "evt_b2d4470927c945a1b333a717bf8922f2",
+    "logDigest": "sha256:13448b4404632d7e73dc58ba8cdf3f16cbab9c150eb18e12069aeac9b3f45fc8"
   },
   "ledgerEventIds": [
     "evt_be4f01ebad544dca9f5f28b961200a82",
@@ -248,7 +248,88 @@
     "evt_6005033a62b8429f85cac6d064d9f2c5",
     "evt_1e1b5fe65b0f4481b265d8b68875e3b6",
     "evt_0c83f2f0dec94f96bdd79bc3156b635f",
-    "evt_e851461524ab4d6ab17b7fba25d7b662"
+    "evt_e851461524ab4d6ab17b7fba25d7b662",
+    "evt_bac930adb83a425aa248cc387fd6fc9c",
+    "evt_8bf9f1f266804cb7b026a1db5f3671a9",
+    "evt_a02eeada73ac4fc08f04c836428dc214",
+    "evt_f878ec991aca48f7a16f5778e5cb7ebe",
+    "evt_2c0a61f26c4d4dc49cbe211dc145ce34",
+    "evt_6a3a0863a47f4aaa8490d5a43e65e528",
+    "evt_b46bfa51f2334f469a426bfd28834a8c",
+    "evt_1bc19d3dfa1747b0b6f4852d7e9b5c4f",
+    "evt_d7cc438980bb48ddba82cca143609c5d",
+    "evt_5fef955d0188440699c06a3e331bd0b3",
+    "evt_9aa4e66ac3e04224809dde320d3965ab",
+    "evt_0ef151bfe5904c3fa30fa1b849842faa",
+    "evt_f6f307dc74e44c7a9b7741a740358399",
+    "evt_15ec59c658c64cd6b3b4da2f5bdc454a",
+    "evt_f2fc7f9be629409cb6fda8773a207f39",
+    "evt_4932b42c8a494e1796a5e7734a3657da",
+    "evt_12f3186717e042baa8dbee1898e802b4",
+    "evt_0cc5c94c2401454b8632c938955eda76",
+    "evt_3a49397c022945099ae4f5dcfd8e50e5",
+    "evt_90913fb98d004c8e96e62c91af0b2bf3",
+    "evt_e250ecae9bd645988954c7207d018502",
+    "evt_d9bd8136fc5f4862b9feec6808c884ae",
+    "evt_b68ca01906884e55ab37e34060773993",
+    "evt_5a358665380c4d168965dd6e962fa4db",
+    "evt_0f339f79cbb2415d817967744fca54e6",
+    "evt_d497de07459347f1ac2775daa2ba2e27",
+    "evt_e653de66457b4e78b4ce52c15a449102",
+    "evt_0affa24c1e1943dc8fe00fc65e120630",
+    "evt_a6d816d52ddf4a6f9be67d7d9c7a3717",
+    "evt_38d2bd63d4bc4035a1b00e4aab8d765d",
+    "evt_6ff686f7419447c59e23ef29304c5f45",
+    "evt_4d584c31e8824a84be2b74cc648ad3c3",
+    "evt_a46fe737b5c941b6acc19cef1349f5ce",
+    "evt_fd15838aa4c146659f12ee3b8166773c",
+    "evt_77602d39d3d84b65beb0db06bafbdd7f",
+    "evt_ae49592b009046a1bd2a02b3bb0d880d",
+    "evt_93de81c9df2946eda31292bbcd8c5a5e",
+    "evt_9761c68de8284b9180bdfac9ffc72f87",
+    "evt_2794d9439cfb4c0c89a54d2f5bc7f7f7",
+    "evt_1ac0b6e534f444bd9aceaefd699384f3",
+    "evt_e805b2d3520e4cae8453bdc50427b4fa",
+    "evt_8ec0db1a72ce4f6094f95dc6c1d9d021",
+    "evt_2db528f1e2304d0b9f8e93779b982ffc",
+    "evt_ead42abe8aa142de8be7e4ea5fd465c8",
+    "evt_418764a91f994b1bba2e3ebba47cd195",
+    "evt_bd4c772e19224fdf9501a5b9ac00bbdf",
+    "evt_7f7b1eacced74c9ca8b84119e4d8de7a",
+    "evt_c72442eab4684709bf79027425e5aaa6",
+    "evt_e3c5f681f7c54f9692e08978b78fe9c5",
+    "evt_1a1ca021d8e948bca99d6bc65e8b7f30",
+    "evt_f77427727e4f48a5a921936d1148dddb",
+    "evt_a8d9dc34512d4caa92c164e966786170",
+    "evt_f4175bac14a34578832bb6f45505b442",
+    "evt_3a8481636b664f9b8f70d9b301b71f58",
+    "evt_3f65fd3c84324b1fa48ee7af39b683f3",
+    "evt_4da6c232adbb41108ee3079514b5c3b5",
+    "evt_8c11058490004e5cbd5491b4bb1f3dcc",
+    "evt_aafc7e843652448da815b830950be6f7",
+    "evt_7ee1e80385164ff29d416e462452c474",
+    "evt_2c4fa7bdfe4a41c197c9e6adae9bce3e",
+    "evt_9fdcf6c6aa1d46d6b7b2a5b7565fd439",
+    "evt_ef49fd4d110e4f98958f2492f1e7dd9b",
+    "evt_aa5d47158afc40a6b16820932dee655e",
+    "evt_06cff66f44ae4e37b057c2939e54e52f",
+    "evt_e11f0fb6e0494fe8a1052a56c769040f",
+    "evt_0a7f9d662c0749faa4f0b2c14e14c47c",
+    "evt_38eeb2cc4cce4e8bbd94fcd4a64eb52e",
+    "evt_f1004fa2f2a14d3f901ca66d2c6b8aad",
+    "evt_b795ae0039bb4c7293f1fce1fc801b12",
+    "evt_4c4da83ee65f49ebb6898a653cbc2562",
+    "evt_11dd202276ba477d98f3069f7647caf3",
+    "evt_4a9d6d29dc674e3c9dba7f7c05fa3e33",
+    "evt_da71ef8827654439abef044bd91ce9f5",
+    "evt_200b58dfc07a48d4a03238e9d206b1fd",
+    "evt_85c21b09d2ec400fb876b0eef6b874b7",
+    "evt_74423a4b67974f028c1057325bfc5089",
+    "evt_e49b2f1276f04f53a275a2644b4cda12",
+    "evt_278e2e4a1aa44389add13c78b27d55e6",
+    "evt_186810327be243c3a467efdbede11975",
+    "evt_a7b7d43f01594defa995d40ec621196f",
+    "evt_b2d4470927c945a1b333a717bf8922f2"
   ],
   "questions": [
     "Which agencies in the loaded corpus have text-layer evidence of a 287(g) agreement or related program (WSO / Task Force), and what model or program type is described?",
@@ -307,6 +388,22 @@
       "text": "                                                                  Total Due: $800.10",
       "spanHash": "sha256:082be77e5b5de24f1baf814041613044cc05ba73422d469b77961460420afc28",
       "quoteHash": "sha256:082be77e5b5de24f1baf814041613044cc05ba73422d469b77961460420afc28"
+    },
+    {
+      "passageId": "passage:ev_ing_6ddac2dd859442e4d21fd85aa5e73410acd607e409b15c83a6545bbcd5ff3898:parse_imp_orange_prr163721_001_extraction_v2_48e74838e1dff4287d88a011643a5fbccc21166d3769d97c4bbc6425eee9de2b:1",
+      "evidenceId": "ev_ing_6ddac2dd859442e4d21fd85aa5e73410acd607e409b15c83a6545bbcd5ff3898",
+      "extractionId": "parse_imp_orange_prr163721_001_extraction_v2_48e74838e1dff4287d88a011643a5fbccc21166d3769d97c4bbc6425eee9de2b",
+      "contentHash": "sha256:48e74838e1dff4287d88a011643a5fbccc21166d3769d97c4bbc6425eee9de2b",
+      "sourceCollectionId": "src_orange_prr_163721_emails",
+      "sourcePath": "cestus://ingestion/source-collections/src_orange_prr_163721_emails/imports/imp_orange_prr163721_001/content/48e74838e1dff4287d88a011643a5fbccc21166d3769d97c4bbc6425eee9de2b",
+      "sourceFile": "48e74838e1dff4287d88a011643a5fbccc21166d3769d97c4bbc6425eee9de2b",
+      "agencyName": "Orange County PRR-163721 Emails",
+      "page": null,
+      "passageIndex": 1,
+      "locator": "{\"kind\":\"text\",\"block\":2,\"start\":317,\"end\":6749}",
+      "text": "--- Email 1 of 2 (PST occurrences: 4) ---\nDate: Tue, 12 May 2026 17:40:42 +0000\nFrom: \"Holmes, Georgiana\" <Georgiana.Holmes@ocfl.net>\nTo: PIO <PIO@ocfl.net>, \"Shevenell, Scott D\" <Scott.Shevenell@ocfl.net>\nSubject: RE: IGSA to BOA\nEzzy,\nAt this time, there is no litigation being pursued by Orange County.\nFrom:\nPIO <PIO@ocfl.net>\nSent:\nTuesday, May 12, 2026 11:51 AM\nTo:\nHolmes, Georgiana <Georgiana.Holmes@ocfl.net>; Shevenell, Scott D <Scott.Shevenell@ocfl.net>\nCc:\nPIO <PIO@ocfl.net>\nSubject:\nFW: IGSA to BOA\nHi Georgiana and Scott,\nWe have a reporter asking if there�s any legal action that�s being pursued to clarify the county�s legal obligation to support ICE detentions.\nI know we don�t comment on pending litigation, but I wanted to double check with you all about this.\nThanks!\nEzzy Castro Nemzin\nSenior Public Information Officer\nOrange County Mayor�s Office\nOffice of Communications\n201 S. Rosalind Avenue\nOrlando, Florida 32801\no: 407-836-6143\n|\nc: 407-236-4239\ne:\nezzy.castro@ocfl.net\nocfl.net\n|\nNewsroom\nFrom:\nBanks, Danny <\nDanny.Banks@ocfl.net\n>\nSent:\nTuesday, May 12, 2026 11:25 AM\nTo:\nPIO <\nPIO@ocfl.net\n>\nCc:\nBetancourt, Farling <\nFarling.Betancourt@ocfl.net\n>; Quinones Jr, Louis A <\nLouis.QuinonesJr@ocfl.net\n>\nSubject:\nRE: IGSA to BOA\nYes. We are currently status quo. Your projection for the upcoming BCC endorsement is accurate. But I will be HARD PRESSED to accept any date beyond the June 2 timeline I�ve set. Chief Q is gonna get us there.\nDanny Banks\nDeputy County Administrator | Public Safety Director\nOrange County Government\n201 S. Rosalind Avenue, 5\nth\nFloor\nOrlando, Florida 32802\n(\n(\n407) 836-5381\nFrom:\nPIO <\nPIO@ocfl.net\n>\nSent:\nTuesday, May 12, 2026 10:59 AM\nTo:\nBanks, Danny <\nDanny.Banks@ocfl.net\n>; PIO <\nPIO@ocfl.net\n>\nCc:\nBetancourt, Farling <\nFarling.Betancourt@ocfl.net\n>; Quinones Jr, Louis A <\nLouis.QuinonesJr@ocfl.net\n>\nSubject:\nRE: IGSA to BOA\nThanks Danny.\nSo, is the county still under status quo under the current IGSA agreement?\nBecause this is tentative, I don�t want to give reporters the June 2 date but rather tell them we plan to place the agreement on the consent agenda for a future BCC meeting in the summer.\nEzzy Castro Nemzin\nSenior Public Information Officer\nOrange County Mayor�s Office\nOffice of Communications\n201 S. Rosalind Avenue\nOrlando, Florida 32801\no: 407-836-6143\n|\nc: 407-236-4239\ne:\nezzy.castro@ocfl.net\nocfl.net\n|\nNewsroom\nFrom:\nBanks, Danny <\nDanny.Banks@ocfl.net\n>\nSent:\nTuesday, May 12, 2026 10:56 AM\nTo:\nPIO <\nPIO@ocfl.net\n>\nCc:\nBetancourt, Farling <\nFarling.Betancourt@ocfl.net\n>; Quinones Jr, Louis A <\nLouis.QuinonesJr@ocfl.net\n>\nSubject:\nRE: IGSA to BOA\nGood morning, Ezzy. Corrections will be taking over the task of moving the item forward to BCC agenda. Tentatively, we are planning to place both the IGSA and BOA agreements on the consent agenda for the June 2, 2026 BCC meeting.\nDanny Banks\nDeputy County Administrator | Public Safety Director\nOrange County Government\n201 S. Rosalind Avenue, 5\nth\nFloor\nOrlando, Florida 32802\n(\n(\n407) 836-5381\nFrom:\nPIO <\nPIO@ocfl.net\n>\nSent:\nTuesday, May 12, 2026 10:49 AM\nTo:\nPIO <\nPIO@ocfl.net\n>; Banks, Danny <\nDanny.Banks@ocfl.net\n>; Holmes, Georgiana <\nGeorgiana.Holmes@ocfl.net\n>; Shevenell, Scott D <\nScott.Shevenell@ocfl.net\n>\nCc:\nBetancourt, Farling <\nFarling.Betancourt@ocfl.net\n>; Quinones Jr, Louis A <\nLouis.QuinonesJr@ocfl.net\n>\nSubject:\nRE: IGSA to BOA\nGood morning team,\nJust wanted to circle back on this inquiry.\nThank you.\nEzzy Castro Nemzin\nSenior Public Information Officer\nOrange County Mayor�s Office\nOffice of Communications\n201 S. Rosalind Avenue\nOrlando, Florida 32801\no: 407-836-6143\n|\nc: 407-236-4239\ne:\nezzy.castro@ocfl.net\nocfl.net\n|\nNewsroom\nFrom:\nPIO <\nPIO@ocfl.net\n>\nSent:\nMonday, May 11, 2026 3:46 PM\nTo:\nBanks, Danny <\nDanny.Banks@ocfl.net\n>; PIO <\nPIO@ocfl.net\n>; Holmes, Georgiana <\nGeorgiana.Holmes@ocfl.net\n>; Shevenell, Scott D <\nScott.Shevenell@ocfl.net\n>\nCc:\nBetancourt, Farling <\nFarling.Betancourt@ocfl.net\n>; Quinones Jr, Louis A <\nLouis.QuinonesJr@ocfl.net\n>\nSubject:\nRE: IGSA to BOA\nThank you, Danny!\nEzzy Castro Nemzin\nSenior Public Information Officer\nOrange County Mayor�s Office\nOffice of Communications\n201 S. Rosalind Avenue\nOrlando, Florida 32801\no: 407-836-6143\n|\nc: 407-236-4239\ne:\nezzy.castro@ocfl.net\nocfl.net\n|\nNewsroom\nFrom:\nBanks, Danny <\nDanny.Banks@ocfl.net\n>\nSent:\nMonday, May 11, 2026 2:27 PM\nTo:\nPIO <\nPIO@ocfl.net\n>; Holmes, Georgiana <\nGeorgiana.Holmes@ocfl.net\n>; Shevenell, Scott D <\nScott.Shevenell@ocfl.net\n>\nCc:\nBetancourt, Farling <\nFarling.Betancourt@ocfl.net\n>; Quinones Jr, Louis A <\nLouis.QuinonesJr@ocfl.net\n>\nSubject:\nRE: IGSA to BOA\nEzzy.\nI have cc�d the County Attorney�s office to solicit their response. They are preparing the formal agreements (IGSA and BOA) for the BCC�s consideration.\nGeorgiana: Do you have a timeline for placing the new agreement�s on the BCC agenda?\nThanks\nDB\nDanny Banks\nDeputy County Administrator | Public Safety Director\nOrange County Government\n201 S. Rosalind Avenue, 5\nth\nFloor\nOrlando, Florida 32802\n(\n(\n407) 836-5381\nFrom:\nPIO <\nPIO@ocfl.net\n>\nSent:\nMonday, May 11, 2026 11:39 AM\nTo:\nBanks, Danny <\nDanny.Banks@ocfl.net\n>\nCc:\nPIO <\nPIO@ocfl.net\n>\nSubject:\nFW: IGSA to BOA\nHi Danny,\nBelow is a question from the Sentinel asking about the IGSA to BOA transition.\nI remember we explained this to some reporters last month when they asked about transition:\nBoth the new IGSA and the BOA will need to be formally brought to the BCC for approval at a future BCC meeting\n. So until that occurs, we will remain as status quo under the current IGSA agreement.\nWould this still be accurate unless we have an update?\nThanks for your help!\nEzzy Castro Nemzin\nSenior Public Information Officer\nOrange County Mayor�s Office\nOffice of Communications\n201 S. Rosalind Avenue\nOrlando, Florida 32801\no: 407-836-6143\n|\nc: 407-236-4239\ne:\nezzy.castro@ocfl.net\nocfl.net\n|\nNewsroom\nFrom:\nGillespie, Ryan <\nrygillespie@orlandosentinel.com\n>\nSent:\nMonday, May 11, 2026 11:23 AM\nTo:\nPIO <\nPIO@ocfl.net\n>\nSubject:\nIGSA to BOA\nCAUTION: This email originated from outside of the organization. Do not click links or open attachments unless you recognize the sender and know the content is safe.\nHello,\nWhat is the status of the county's transition from the IGSA to BOA? Is there a timeline of when that transition will happen?\nThanks.\n--\nRyan Gillespie\nReporter\nOrlandoSentinel.com\na Tribune Online Content company.",
+      "spanHash": "sha256:329ad032bd4596616374d3099e06d59f545801c23a938ac2dad2be74b743f0b3",
+      "quoteHash": "sha256:329ad032bd4596616374d3099e06d59f545801c23a938ac2dad2be74b743f0b3"
     },
     {
       "passageId": "passage:ev_ing_7f7d80f06c805e710bfe8abfe1323777d595a88a2e6ed92251cd664d836924b6:parse_imp_osceolaroot_002_extraction_v2_9e852cb33313d2e8f40c14a01eb5ae87a9d0433903931fb0a43f0c0d211985e5:0",
@@ -387,6 +484,22 @@
       "text": "Date:    ~ ( 2 '\\ \\ Z. )                              Date:    February 26, 2025\n                                                                __ ~ ----------~\n                                                      Signa-tu_ re:::_                  -~\n                                                                               ~-- ~- - ,.:::::::::::::___\nSignature~            /(_, - --\n                     _---==---",
       "spanHash": "sha256:a5c412048ab43761c1f5136e5d8e37e95a17e400d14926fa9815d240af8249be",
       "quoteHash": "sha256:a5c412048ab43761c1f5136e5d8e37e95a17e400d14926fa9815d240af8249be"
+    },
+    {
+      "passageId": "passage:ev_ing_8e325373fd8130e1f5ac4716d2a225fb05467b8b13ca487909923a8245832a0e:parse_ocr_1380ee07f6791b1756d6257c26e9aff2:0",
+      "evidenceId": "ev_ing_8e325373fd8130e1f5ac4716d2a225fb05467b8b13ca487909923a8245832a0e",
+      "extractionId": "parse_ocr_1380ee07f6791b1756d6257c26e9aff2",
+      "contentHash": "sha256:243b42fbf535d31ef97950c217b3b1779b6fe3ec139502855f24bf59362e668f",
+      "sourceCollectionId": "src_ocso_287g",
+      "sourcePath": "cestus://ingestion/source-collections/src_ocso_287g/imports/imp_ocso_287g_001/content/243b42fbf535d31ef97950c217b3b1779b6fe3ec139502855f24bf59362e668f",
+      "sourceFile": "243b42fbf535d31ef97950c217b3b1779b6fe3ec139502855f24bf59362e668f",
+      "agencyName": "Orange County Sheriff's Office 287(g) MOA",
+      "page": 1,
+      "passageIndex": 0,
+      "locator": "{\"kind\":\"pdf\",\"page\":1,\"block\":1,\"start\":0,\"end\":3052}",
+      "text": "# MEMORANDUM OF AGREEMENT\n## 287(g) Task Force Model\n\nThis Memorandum of Agreement (MOA) constitutes an agreement between United States Immigration and Customs Enforcement (ICE), a component of the Department of Homeland Security (DHS), and the Orange County Sheriff's Office (OCSO), pursuant to which ICE delegates to nominated, trained, and certified officers or employees of the OCSO (hereinafter interchangeably referred to as “Law Enforcement Agency” (LEA)), the authority to perform certain immigration enforcement functions as specified herein. The LEA represents Orange County, FL in the implementation and administration of this MOA. The LEA and ICE enter into this MOA in good faith and agree to abide by the terms and conditions contained herein. The ICE and LEA points of contact for purposes of this MOA are identified in Appendix A.\n\n## I. PURPOSE\n\nThe purpose of this MOA is to set forth the terms and conditions pursuant to which selected LEA personnel (participating LEA personnel) will be nominated, trained, and thereafter be approved by ICE to perform certain functions of an immigration officer under the direction and supervision of ICE within the LEA’s jurisdiction. This MOA sets forth the scope of the immigration officer functions that DHS is authorizing the participating LEA personnel to perform. Nothing contained herein shall otherwise limit the jurisdiction and powers normally possessed by participating LEA personnel as members of the LEA. However, the exercise of the immigration enforcement authority granted under this MOA to participating LEA personnel shall occur only as provided in this MOA. This MOA also describes the complaint procedures available to members of the public regarding immigration enforcement actions taken pursuant to this agreement by participating LEA personnel.\n\n## II. AUTHORITY\n\nSection 287(g) of the Immigration and Nationality Act (INA), codified at 8 U.S.C. § 1357(g), as amended by the Homeland Security Act of 2002, Public Law 107-276, authorizes the Secretary of Homeland Security, or her designee, to enter into written agreements with a State or any political subdivision of a State so that qualified officers and employees can perform certain functions of an immigration officer. This MOA constitutes such a written agreement.\n\n## III. POLICY\n\nThis MOA sets forth the scope of the immigration officer functions that DHS is authorizing the participating LEA personnel to perform. It sets forth with specificity the duration of the authority conveyed and the specific lines of authority, including the requirement that participating LEA personnel be subject to ICE direction and supervision while performing delegated immigration officer functions pursuant to this MOA. For the purposes of this MOA, ICE officers will provide direction and supervision for participating LEA personnel only as to immigration enforcement functions as authorized in this MOA. The LEA retains supervision of all other aspects of the employment and performance of duties of participating LEA personnel.\n\n",
+      "spanHash": "sha256:43530409dbfee567029f304885e4c4312f68e557cad5f5e822941c2de9ee3f87",
+      "quoteHash": "sha256:43530409dbfee567029f304885e4c4312f68e557cad5f5e822941c2de9ee3f87"
     },
     {
       "passageId": "passage:ev_ing_9c94cc648fc90cffb2c458e7fcf8f6abbbed6cbf566c7784ec1ede31c6b25cb4:parse_imp_orange_002_extraction_v2_1a2661e376c880da1c2b8a788527d10dd5a3dfbd4d17daf31f5834124d8e721c:1",
@@ -559,18 +672,6 @@
       "agencyName": "Seminole County Sheriff"
     },
     {
-      "evidenceId": "ev_ing_57a3f415b49ac1eea0201e97f26fda5ef78c209e3be34d2a464f73fd7b4214a8",
-      "extractionId": "parse_imp_orange_002_extraction_v2_b9ebe7de9fc27b3c36c185157c9ff2ca0f9cf8851973aadf57d4ef093fee9c33",
-      "extractionStatus": "unextracted",
-      "unextracted": true,
-      "passageCount": 0,
-      "ordinal": 71,
-      "sourceCollectionId": "src_orange_county",
-      "sourcePath": "cestus://ingestion/source-collections/src_orange_county/imports/imp_orange_002/content/b9ebe7de9fc27b3c36c185157c9ff2ca0f9cf8851973aadf57d4ef093fee9c33",
-      "sourceFile": "b9ebe7de9fc27b3c36c185157c9ff2ca0f9cf8851973aadf57d4ef093fee9c33",
-      "agencyName": "Orange County"
-    },
-    {
       "evidenceId": "ev_ing_695e1ef675444a018f7682d78df18f14c878a6b77cc0351f8fb561344e4c54af",
       "extractionId": "parse_imp_osceola_001_extraction_v2_75a1c3d9285a984fdb85acd2e23b1f17245a6fc218587a443939e8113f66782b",
       "extractionStatus": "extracted",
@@ -583,6 +684,18 @@
       "agencyName": "Osceola County Corrections"
     },
     {
+      "evidenceId": "ev_ing_6ddac2dd859442e4d21fd85aa5e73410acd607e409b15c83a6545bbcd5ff3898",
+      "extractionId": "parse_imp_orange_prr163721_001_extraction_v2_48e74838e1dff4287d88a011643a5fbccc21166d3769d97c4bbc6425eee9de2b",
+      "extractionStatus": "extracted",
+      "unextracted": false,
+      "passageCount": 3,
+      "ordinal": 318,
+      "sourceCollectionId": "src_orange_prr_163721_emails",
+      "sourcePath": "cestus://ingestion/source-collections/src_orange_prr_163721_emails/imports/imp_orange_prr163721_001/content/48e74838e1dff4287d88a011643a5fbccc21166d3769d97c4bbc6425eee9de2b",
+      "sourceFile": "48e74838e1dff4287d88a011643a5fbccc21166d3769d97c4bbc6425eee9de2b",
+      "agencyName": "Orange County PRR-163721 Emails"
+    },
+    {
       "evidenceId": "ev_ing_7f7d80f06c805e710bfe8abfe1323777d595a88a2e6ed92251cd664d836924b6",
       "extractionId": "parse_imp_osceolaroot_002_extraction_v2_9e852cb33313d2e8f40c14a01eb5ae87a9d0433903931fb0a43f0c0d211985e5",
       "extractionStatus": "extracted",
@@ -593,6 +706,18 @@
       "sourcePath": "cestus://ingestion/source-collections/src_osceola_county/imports/imp_osceolaroot_001/content/9e852cb33313d2e8f40c14a01eb5ae87a9d0433903931fb0a43f0c0d211985e5",
       "sourceFile": "9e852cb33313d2e8f40c14a01eb5ae87a9d0433903931fb0a43f0c0d211985e5",
       "agencyName": "Osceola County Sheriff's Office"
+    },
+    {
+      "evidenceId": "ev_ing_8e325373fd8130e1f5ac4716d2a225fb05467b8b13ca487909923a8245832a0e",
+      "extractionId": "parse_ocr_1380ee07f6791b1756d6257c26e9aff2",
+      "extractionStatus": "extracted",
+      "unextracted": false,
+      "passageCount": 28,
+      "ordinal": 291,
+      "sourceCollectionId": "src_ocso_287g",
+      "sourcePath": "cestus://ingestion/source-collections/src_ocso_287g/imports/imp_ocso_287g_001/content/243b42fbf535d31ef97950c217b3b1779b6fe3ec139502855f24bf59362e668f",
+      "sourceFile": "243b42fbf535d31ef97950c217b3b1779b6fe3ec139502855f24bf59362e668f",
+      "agencyName": "Orange County Sheriff's Office 287(g) MOA"
     },
     {
       "evidenceId": "ev_ing_9c94cc648fc90cffb2c458e7fcf8f6abbbed6cbf566c7784ec1ede31c6b25cb4",
@@ -797,19 +922,31 @@
     {
       "claimId": "q1-orange-287g-status",
       "queryId": "q1",
-      "expected": "unverifiable",
-      "statement": "Orange County or the Orange County Sheriff's Office currently has a 287(g) agreement.",
+      "expected": "verified",
+      "statement": "# MEMORANDUM OF AGREEMENT ## 287(g) Task Force Model This Memorandum of Agreement (MOA) constitutes an agreement between United States Immigration and Customs Enforcement (ICE), a component of the Department of Homeland Security (DHS), and the Orange County Sheriff's Office (OCSO), pursuant to which ICE delegates to nominated, trained, and certified officers or employees of the OCSO (hereinafter interchangeably referred to as “Law Enforcement Agency” (LEA)), the authority to perform certain immigration enforcement functions as specified herein.",
       "literals": [
         {
           "type": "string",
           "value": "287(g)"
+        },
+        {
+          "type": "string",
+          "value": "constitutes an agreement"
+        },
+        {
+          "type": "string",
+          "value": "(ICE)"
+        },
+        {
+          "type": "string",
+          "value": "Orange County Sheriff's Office"
         }
       ],
       "citation": {
-        "evidenceId": "ev_ing_57a3f415b49ac1eea0201e97f26fda5ef78c209e3be34d2a464f73fd7b4214a8",
-        "extractionId": "parse_imp_orange_002_extraction_v2_b9ebe7de9fc27b3c36c185157c9ff2ca0f9cf8851973aadf57d4ef093fee9c33",
-        "locator": "{\"kind\":\"pdf\",\"page\":999,\"block\":1,\"start\":0,\"end\":1}",
-        "quoteHash": "sha256:b6733b1316d53d219414b1f1e316f102b2e303edfa4c0a562ad2d26884315f5b"
+        "evidenceId": "ev_ing_8e325373fd8130e1f5ac4716d2a225fb05467b8b13ca487909923a8245832a0e",
+        "extractionId": "parse_ocr_1380ee07f6791b1756d6257c26e9aff2",
+        "locator": "{\"kind\":\"pdf\",\"page\":1,\"block\":1,\"start\":0,\"end\":3052}",
+        "quoteHash": "sha256:43530409dbfee567029f304885e4c4312f68e557cad5f5e822941c2de9ee3f87"
       }
     },
     {
@@ -887,19 +1024,27 @@
     {
       "claimId": "q2-prr-163721-email-bodies",
       "queryId": "q2",
-      "expected": "unsupported",
-      "statement": "The corpus includes the text of the approximately 115 emails described on PRR-163721.",
+      "expected": "verified",
+      "statement": "Tentatively, we are planning to place both the IGSA and BOA agreements on the consent agenda for the June 2, 2026 BCC meeting.",
       "literals": [
         {
           "type": "string",
-          "value": "email body"
+          "value": "IGSA"
+        },
+        {
+          "type": "string",
+          "value": "BOA"
+        },
+        {
+          "type": "string",
+          "value": "June 2, 2026"
         }
       ],
       "citation": {
-        "evidenceId": "ev_ing_9c94cc648fc90cffb2c458e7fcf8f6abbbed6cbf566c7784ec1ede31c6b25cb4",
-        "extractionId": "parse_imp_orange_002_extraction_v2_1a2661e376c880da1c2b8a788527d10dd5a3dfbd4d17daf31f5834124d8e721c",
-        "locator": "{\"kind\":\"pdf\",\"page\":1,\"block\":2,\"start\":92,\"end\":876}",
-        "quoteHash": "sha256:0a2089d31f519e201144eb6e1e2038f36d659da29ba1537cab9f286e67ca6231"
+        "evidenceId": "ev_ing_6ddac2dd859442e4d21fd85aa5e73410acd607e409b15c83a6545bbcd5ff3898",
+        "extractionId": "parse_imp_orange_prr163721_001_extraction_v2_48e74838e1dff4287d88a011643a5fbccc21166d3769d97c4bbc6425eee9de2b",
+        "locator": "{\"kind\":\"text\",\"block\":2,\"start\":317,\"end\":6749}",
+        "quoteHash": "sha256:329ad032bd4596616374d3099e06d59f545801c23a938ac2dad2be74b743f0b3"
       }
     },
     {
