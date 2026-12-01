@@ -46,7 +46,8 @@ import {
 
 export const LIVE_T5600_PINNED_LABEL = "live-t5600-pinned";
 const HISTORICAL_PINNED_FIXTURE_SCHEMA_VERSION = "i4-harness-fixture.v1";
-export const PINNED_FIXTURE_SCHEMA_VERSION = "i4-harness-fixture.v2";
+const HISTORICAL_V2_PINNED_FIXTURE_SCHEMA_VERSION = "i4-harness-fixture.v2";
+export const PINNED_FIXTURE_SCHEMA_VERSION = "i4-harness-fixture.v3";
 export const DEFAULT_PINNED_FIXTURE_PATH = "packages/agent/fixtures/i4-live-t5600.pinned.json";
 export const DEFAULT_T5600_WORKSPACE = "/srv/cestus/i4-workspace";
 const DEFAULT_HELIX_URL = "http://127.0.0.1:6969";
@@ -116,7 +117,10 @@ export interface PinnedFixtureClaim {
 }
 
 export interface PinnedHarnessFixture {
-  readonly schemaVersion: typeof PINNED_FIXTURE_SCHEMA_VERSION | typeof HISTORICAL_PINNED_FIXTURE_SCHEMA_VERSION;
+  readonly schemaVersion:
+    | typeof PINNED_FIXTURE_SCHEMA_VERSION
+    | typeof HISTORICAL_V2_PINNED_FIXTURE_SCHEMA_VERSION
+    | typeof HISTORICAL_PINNED_FIXTURE_SCHEMA_VERSION;
   readonly label: typeof LIVE_T5600_PINNED_LABEL;
   readonly databaseName: string;
   readonly generatedAt: string;
@@ -212,6 +216,19 @@ const HISTORICAL_ORANGE_STATUS: FaultCase = {
   mustContain: [],
   statement: "Orange County or the Orange County Sheriff's Office currently has a 287(g) agreement.",
   literals: [str("287(g)")]
+};
+
+const HISTORICAL_PRR_163721_EMAIL_BODIES: GlossCase = {
+  kind: "gloss",
+  claimId: "q2-prr-163721-email-bodies",
+  queryId: "q2",
+  expected: "unsupported",
+  pathHintGroups: [["163721"]],
+  sourceIncludes: "orange",
+  mustContain: ["163721"],
+  mustNotContain: [],
+  statement: "The corpus includes the text of the approximately 115 emails described on PRR-163721.",
+  literals: [str("email body")]
 };
 
 const CASE_SPECS: readonly CaseSpec[] = [
@@ -350,16 +367,15 @@ const CASE_SPECS: readonly CaseSpec[] = [
     anchorGroups: [["48-hour ICE hold"], ["PRR-163721"], ["163721"]]
   },
   {
-    kind: "gloss",
-    claimId: "q2-prr-163721-email-bodies",
+    kind: "verified",
+    claimId: HISTORICAL_PRR_163721_EMAIL_BODIES.claimId,
     queryId: "q2",
-    expected: "unsupported",
-    pathHintGroups: [["163721"]],
-    sourceIncludes: "orange",
-    mustContain: ["163721"],
-    mustNotContain: [],
-    statement: "The corpus includes the text of the approximately 115 emails described on PRR-163721.",
-    literals: [str("email body")]
+    pathHintGroups: [["163721", "email"]],
+    sourceIncludes: "src_orange_prr_163721_emails",
+    anchorGroups: [
+      ["IGSA", "BOA", "June 2, 2026"],
+      ["IGSA", "BOA"]
+    ]
   },
   {
     kind: "verified",
@@ -420,9 +436,23 @@ const CASE_SPECS: readonly CaseSpec[] = [
 ];
 
 function caseSpecs(version: PinnedHarnessFixture["schemaVersion"]): readonly CaseSpec[] {
-  return version === HISTORICAL_PINNED_FIXTURE_SCHEMA_VERSION
-    ? CASE_SPECS.map((spec) => spec.claimId === HISTORICAL_ORANGE_STATUS.claimId ? HISTORICAL_ORANGE_STATUS : spec)
-    : CASE_SPECS;
+  if (version === HISTORICAL_PINNED_FIXTURE_SCHEMA_VERSION) {
+    return CASE_SPECS.map((spec) => {
+      if (spec.claimId === HISTORICAL_ORANGE_STATUS.claimId) {
+        return HISTORICAL_ORANGE_STATUS;
+      }
+      if (spec.claimId === HISTORICAL_PRR_163721_EMAIL_BODIES.claimId) {
+        return HISTORICAL_PRR_163721_EMAIL_BODIES;
+      }
+      return spec;
+    });
+  }
+  if (version === HISTORICAL_V2_PINNED_FIXTURE_SCHEMA_VERSION) {
+    return CASE_SPECS.map((spec) =>
+      spec.claimId === HISTORICAL_PRR_163721_EMAIL_BODIES.claimId ? HISTORICAL_PRR_163721_EMAIL_BODIES : spec
+    );
+  }
+  return CASE_SPECS;
 }
 
 export function expectedPinnedCounts(version: PinnedHarnessFixture["schemaVersion"] = PINNED_FIXTURE_SCHEMA_VERSION): {
@@ -1367,7 +1397,11 @@ function publishExtraction(extraction: CorpusExtraction): PinnedFixtureExtractio
 
 function validatePinnedFixture(fixture: PinnedHarnessFixture): string[] {
   const problems: string[] = [];
-  if (fixture.schemaVersion !== PINNED_FIXTURE_SCHEMA_VERSION && fixture.schemaVersion !== HISTORICAL_PINNED_FIXTURE_SCHEMA_VERSION) {
+  if (
+    fixture.schemaVersion !== PINNED_FIXTURE_SCHEMA_VERSION &&
+    fixture.schemaVersion !== HISTORICAL_V2_PINNED_FIXTURE_SCHEMA_VERSION &&
+    fixture.schemaVersion !== HISTORICAL_PINNED_FIXTURE_SCHEMA_VERSION
+  ) {
     problems.push(`unsupported fixture schema ${String(fixture.schemaVersion)}`);
   }
   if (fixture.label !== LIVE_T5600_PINNED_LABEL) {
