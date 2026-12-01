@@ -1,0 +1,209 @@
+import { createHash } from "node:crypto";
+import type { ActorRef, KnowledgeEvent, KnowledgeEventOf } from "../../ontology/src/contracts.js";
+import type { FileBlobStore } from "../../ontology/src/blob-store.js";
+import type { EventLedger } from "../../ontology/src/event-ledger.js";
+import type { PrecommitGuardedEventLedger } from "../../ontology/src/sqlite-event-ledger.js";
+import { parseModelTurnResult, validateModelTurnRequest, type ModelTurnProvider, type ModelTurnRequest } from "./model-turn.js";
+import { createAgentToolGateway, hashAgentToolPreview } from "./tool-gateway.js";
+import { isAgentSecretSafeText } from "./secret-safety.js";
+import { buildAgentProjection } from "./projection.js";
+
+type Turn = Omit<ModelTurnRequest, "beforeTransfer" | "signal">;
+type Request = KnowledgeEventOf<"agent.tool.requested">;
+type Approval = KnowledgeEventOf<"agent.tool.approved">;
+type Hash = `sha256:${string}`;
+const toolId = "agent.provider-byte-transfer.turn";
+const version = "1.0.0";
+
+export function createSourcedInvestigationTurnTransfer(input: {
+  readonly ledger: PrecommitGuardedEventLedger;
+  readonly artifacts: Pick<FileBlobStore, "put" | "get">;
+  readonly provider: ModelTurnProvider;
+  readonly actor: ActorRef;
+  readonly operatorId: string;
+  readonly workspaceId: string;
+  readonly runId: string;
+  readonly taskId: string;
+  readonly destination: string;
+  readonly sourceEventIds: readonly string[];
+  readonly assertCurrent: () => void;
+  readonly now: () => string;
+}) {
+  const { ledger, artifacts, provider, operatorId, workspaceId, runId, taskId, destination, assertCurrent, now } = input;
+  const actor = Object.freeze({ ...input.actor });
+  const sourceEventIds = Object.freeze([...input.sourceEventIds]);
+  const descriptor = provider.describe();
+  const providerBinding = sha256(Buffer.from(JSON.stringify({ descriptor, destination })));
+  if (actor.kind !== "agent" || actor.id !== "agent_default" || actor.id === operatorId ||
+    sourceEventIds.length === 0 || new Set(sourceEventIds).size !== sourceEventIds.length ||
+    !destination || !isAgentSecretSafeText(destination)) throw unavailable();
+  const guardedLedger: EventLedger = {
+    append: (event, options = {}) => ledger.appendWithPrecommitGuard(event, options, assertCurrent),
+    readAll: () => ledger.readAll(),
+    readStream: (stream) => ledger.readStream(stream)
+  };
+  const gateway = createAgentToolGateway({ ledger: guardedLedger, actor, now });
+  const binding = Object.freeze({ workspaceId, taskId, operatorId, providerBinding, sourceEventIds });
+
+  function assertCurrentSnapshot(events: readonly KnowledgeEvent[]) {
+    assertCurrent();
+    const projection = buildAgentProjection(events);
+    const task = projection.tasks.get(taskId);
+    if (projection.identity?.workspaceId !== workspaceId || projection.identity.residentAgentId !== actor.id ||
+      task?.residentAgentId !== actor.id || !["queued", "running", "waiting-for-approval"].includes(task.status) ||
+      (task.runId !== undefined && task.runId !== runId) ||
+      [...projection.locks.values()].some((lock) => lock.state === "active") ||
+      !sourceEventIds.every((id) => events.some((event) => event.id === id))) throw unavailable();
+  }
+
+  function prepare(turn: Turn) {
+    validateModelTurnRequest(turn);
+    if (turn.runId !== runId || turn.credentialRef.providerId !== descriptor.providerId ||
+      !descriptor.modelFamilies.includes(turn.modelFamily) || !descriptor.credentialKinds.includes(turn.credentialRef.kind) ||
+      turn.inputArtifactHash !== sha256(Buffer.from(JSON.stringify({ messages: turn.messages, tools: turn.tools })))) throw unavailable();
+    const { invocationId, modelFamily, inputArtifactHash, credentialRef, messages, tools } = turn;
+    const normalized = { invocationId, runId, modelFamily, inputArtifactHash, credentialRef, messages, tools };
+    const bytes = Buffer.from(JSON.stringify({ binding, turn: normalized }));
+    const packetHash = sha256(bytes);
+    const toolRequestId = `toolreq_turn_${sha256(Buffer.from(JSON.stringify([runId, invocationId]))).slice(7)}`;
+    const preview = {
+      summary: "Approve the exact sourced-investigation model turn.",
+      scope: `Send one model turn to ${destination} using ${modelFamily}.`,
+      relatedEventIds: sourceEventIds,
+      artifactHashes: [packetHash],
+      workspaceId,
+      taskId,
+      runId,
+      invocationId,
+      providerBinding,
+      estimatedEffect: "One external model request; no ontology acceptance."
+    };
+    return { normalized, bytes, packetHash, toolRequestId, preview, previewHash: hashAgentToolPreview(preview) };
+  }
+
+  function assertRequest(event: KnowledgeEvent | undefined, prepared: ReturnType<typeof prepare>): asserts event is Request {
+    if (event?.type !== "agent.tool.requested" || event.sequence !== 1 || event.context.actor.id !== actor.id ||
+      event.context.actor.kind !== "agent" || event.payload.requestedBy !== actor.id ||
+      event.payload.toolId !== toolId || event.payload.toolVersion !== version ||
+      event.payload.runId !== runId || event.payload.toolRequestId !== prepared.toolRequestId ||
+      event.payload.requiredApprovalClass !== "provider-byte-transfer" || event.payload.sideEffectClass !== "external-byte-transfer" ||
+      event.payload.previewHash !== prepared.previewHash ||
+      JSON.stringify(event.payload.inputArtifactHashes) !== JSON.stringify([prepared.packetHash]) ||
+      JSON.stringify(event.payload.sourceEventIds) !== JSON.stringify(sourceEventIds)) throw unavailable();
+  }
+
+  function validApproval(approval: KnowledgeEvent | undefined, request: Request): approval is Approval {
+    return approval?.type === "agent.tool.approved" && approval.sequence === 2 &&
+      approval.context.causationId === request.id &&
+      approval.context.actor.kind === "human" && approval.context.actor.id === operatorId &&
+      approval.payload.approvedBy === operatorId && approval.payload.approvedPreviewHash === request.payload.previewHash &&
+      approval.payload.toolRequestId === request.payload.toolRequestId && approval.payload.approvalClass === "provider-byte-transfer";
+  }
+
+  return Object.freeze({
+    async suspend(turn: Turn) {
+      const prepared = prepare(structuredClone(turn));
+      assertCurrentSnapshot(await ledger.readAll());
+      const sealed = await artifacts.put(prepared.bytes);
+      if (sealed.contentHash !== prepared.packetHash) throw unavailable();
+      assertCurrent();
+      const stream = await ledger.readStream(`agent_tool_request_${prepared.toolRequestId}`);
+      const checkpoint = stream[0] ?? await gateway.requestTool({
+        toolRequestId: prepared.toolRequestId, runId, taskId, residentAgentId: actor.id,
+        toolId, toolVersion: version, sideEffectClass: "external-byte-transfer",
+        requiredApprovalClass: "provider-byte-transfer", preview: prepared.preview
+      });
+      assertRequest(checkpoint, prepared);
+      return { status: "waiting-for-approval" as const, checkpointEventId: checkpoint.id, toolRequestId: prepared.toolRequestId, previewHash: prepared.previewHash };
+    },
+
+    async resume(toolRequestId: string) {
+      if (!/^toolreq_turn_[a-f0-9]{64}$/.test(toolRequestId)) throw unavailable();
+      assertCurrent();
+      const streamId = `agent_tool_request_${toolRequestId}`;
+      const events = await ledger.readAll();
+      assertCurrentSnapshot(events);
+      const stream = events.filter((event) => event.streamId === streamId);
+      const [request, decision] = stream;
+      const packetHash = request?.type === "agent.tool.requested" ? request.payload.inputArtifactHashes?.[0] : undefined;
+      if (packetHash === undefined || !/^sha256:[a-f0-9]{64}$/.test(packetHash)) throw unavailable();
+      const packet = await artifacts.get(packetHash as Hash);
+      if (sha256(packet) !== packetHash) throw unavailable();
+      let prepared: ReturnType<typeof prepare>;
+      try {
+        prepared = prepare((JSON.parse(packet.toString("utf8")) as { turn: Turn }).turn);
+      } catch {
+        throw unavailable();
+      }
+      if (!packet.equals(prepared.bytes) || prepared.toolRequestId !== toolRequestId) throw unavailable();
+      assertRequest(request, prepared);
+      if (stream.length === 1) return { status: "waiting-for-approval" as const };
+      if (stream.length === 2 && decision?.type === "agent.tool.denied" && decision.context.actor.kind === "human" &&
+        decision.context.actor.id === operatorId && decision.context.causationId === request.id) return { status: "denied" as const };
+      if (stream.length !== 2 || !validApproval(decision, request)) throw unavailable();
+
+      const turn = prepared.normalized;
+      const invocationStream = `agent_model_invocation_${turn.invocationId}`;
+      const invocations = events.filter((event) => event.streamId === invocationStream);
+      const [started, finished] = invocations;
+      const invocation = {
+        invocationId: turn.invocationId, runId, providerId: descriptor.providerId, modelFamily: turn.modelFamily
+      };
+      const eventContext = (causationId: string) => ({
+        actor, occurredAt: now(), causationId, correlationId: `corr_${turn.invocationId}`,
+        coreVersion: "0.1.0", packVersions: { core: "0.1.0", agent: "0.1.0" }
+      });
+      assertCurrent();
+      if (started !== undefined) {
+        if (started.type !== "agent.model-invocation.requested" || started.context.causationId !== decision.id ||
+          started.context.actor.id !== actor.id || started.payload.inputArtifactHash !== turn.inputArtifactHash ||
+          started.payload.runId !== runId || started.payload.providerId !== invocation.providerId ||
+          started.payload.modelFamily !== invocation.modelFamily) throw unavailable();
+        if (invocations.length === 1) return { status: "outcome-unknown" as const };
+        if (invocations.length !== 2 || finished?.type !== "agent.model-invocation.completed" ||
+          finished.context.causationId !== started.id || finished.context.actor.id !== actor.id ||
+          finished.payload.runId !== runId || finished.payload.providerId !== invocation.providerId ||
+          finished.payload.modelFamily !== invocation.modelFamily) throw unavailable();
+        const raw = await artifacts.get(finished.payload.outputArtifactHash as Hash);
+        if (sha256(raw) !== finished.payload.outputArtifactHash) throw unavailable();
+        assertCurrent();
+        return { status: "completed" as const, turn: parseModelTurnResult(JSON.parse(raw.toString("utf8")), turn), completedEventId: finished.id };
+      }
+
+      const claim = await ledger.appendWithPrecommitGuard({
+        type: "agent.model-invocation.requested", version: 1, streamId: invocationStream, context: eventContext(decision.id),
+        payload: { ...invocation, inputArtifactHash: turn.inputArtifactHash, safetyClass: "provider-approved",
+          transferApprovalClass: "provider-byte-transfer", credentialRefId: turn.credentialRef.credentialRefId, credentialKind: turn.credentialRef.kind }
+      }, { expectedNextSequence: 1, expectedGlobalEventCount: events.length }, assertCurrent);
+      const beforeTransfer = async () => {
+        assertCurrent();
+        const snapshot = await ledger.readAll();
+        assertCurrentSnapshot(snapshot);
+        const latest = snapshot.filter((event) => event.streamId === streamId);
+        if (latest.length !== 2 || latest[0]?.id !== request.id || latest[1]?.id !== decision.id ||
+          !validApproval(latest[1], request)) throw unavailable();
+        assertCurrent();
+      };
+      await beforeTransfer();
+      const result = parseModelTurnResult(await provider.invokeTurn({ ...turn, beforeTransfer }), turn);
+      assertCurrent();
+      const output = Buffer.from(JSON.stringify(result));
+      const outputHash = sha256(output);
+      if ((await artifacts.put(output)).contentHash !== outputHash) throw unavailable();
+      const terminal = await ledger.appendWithPrecommitGuard({
+        type: "agent.model-invocation.completed", version: 1, streamId: invocationStream, context: eventContext(claim.id),
+        payload: { ...invocation, outputArtifactHash: outputHash, completedAt: now(),
+          ...(result.usage === null ? {} : { usage: { inputTokens: result.usage.inputUnits, outputTokens: result.usage.outputUnits } }) }
+      }, { expectedNextSequence: 2 }, assertCurrent);
+      return { status: "completed" as const, turn: result, completedEventId: terminal.id };
+    }
+  });
+}
+
+function sha256(bytes: Buffer): Hash {
+  return `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
+}
+
+function unavailable() {
+  return new Error("Sourced model turn transfer is not current.");
+}

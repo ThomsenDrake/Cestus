@@ -38,6 +38,7 @@ import {
 import { buildSpecialistHandoffProjection } from "../../agent/src/specialist-handoff-projection.js";
 import { createAgentRuntime } from "../../agent/src/runtime.js";
 import { FakeModelProvider } from "../../agent/src/provider.js";
+import { createSourcedInvestigationTurnTransfer } from "../../agent/src/sourced-investigation-turn-transfer.js";
 import type { PrrNegotiationFollowUpApprovalPreviewInput } from "../../agent/src/prr-negotiation-workflow.js";
 import type { ProviderReadinessDto } from "../../agent/src/provider-readiness.js";
 import { buildTaskAttemptId, taskOrchestrationStreamId } from "../../agent/src/task-orchestrator-events.js";
@@ -50,7 +51,7 @@ import type {
 import { FileBlobStore } from "../../ontology/src/blob-store.js";
 import type { AppendableKnowledgeEvent, KnowledgeEvent, KnowledgeEventOf } from "../../ontology/src/contracts.js";
 import type { EventLedger } from "../../ontology/src/event-ledger.js";
-import { SQLiteEventLedger } from "../../ontology/src/sqlite-event-ledger.js";
+import { hasPrecommitGuardedAppend, SQLiteEventLedger } from "../../ontology/src/sqlite-event-ledger.js";
 import { createPortableWorkspace } from "../../workspace/src/index.js";
 import {
   consumeMountedSourcedInvestigationDispatch,
@@ -110,6 +111,89 @@ afterEach(async () => {
 });
 
 describe("untrusted specialist runner", () => {
+  it.each(["approve", "deny"] as const)("reopens an exact sourced transfer after an HTTP %s decision", async (action) => {
+    const fixture = await mountedSourcedResidentFactoryFixture();
+    const actor = { id: "actor_turn_operator", kind: "human" as const, label: "Turn operator" };
+    const authToken = "disposable-turn-operator-test-token";
+    const base = fixture.handle.config;
+    const config = { ...base, http: { ...base.http, authRequired: true, authToken } };
+    const openHandler = () => createLocalRuntimeHttpHandler({
+      config, actor, now: fixture.now, seedEvents: [],
+      residentIdentityBootstrapForTest: async ({ workspaceId }) => ({
+        schemaVersion: "resident-identity-lifecycle.v1", state: "ready", residentAgentId: "agent_default",
+        workspaceId, initialized: true, eventIds: [],
+        safeMessage: "Resident identity is ready.", allowedRepairActions: []
+      })
+    });
+    const headers = { authorization: `Bearer ${authToken}` };
+    const { ledger, mountedWorkspace } = fixture.handle;
+    if (!hasPrecommitGuardedAppend(ledger) || mountedWorkspace === undefined) throw new Error("Mounted ledger required.");
+    const evidence = (await ledger.readAll()).find((event) =>
+      event.type === "evidence.ingested" && event.payload.evidenceId === fixture.evidenceId);
+    if (evidence === undefined) throw new Error("Mounted evidence required.");
+    const fake = new FakeModelProvider({ providerId: "provider_turn_test", modelFamilies: ["test-model"], responseText: "unused" });
+    const invoke = vi.fn();
+    const openTransfer = () => createSourcedInvestigationTurnTransfer({
+      ledger, now: fixture.now, assertCurrent: () => undefined,
+      artifacts: new FileBlobStore(join(mountedWorkspace.paths.derivativeRoot, "test-model-turns")),
+      actor: { id: "agent_default", kind: "agent", label: "Resident Agent" },
+      operatorId: actor.id,
+      workspaceId: mountedWorkspace.workspaceId,
+      runId: fixture.timelineRunId,
+      taskId: fixture.timelineTaskId,
+      destination: "test provider",
+      sourceEventIds: [evidence.id],
+      provider: {
+        describe: () => fake.describe(),
+        invoke: (input) => fake.invoke(input),
+        async invokeTurn(input) {
+          await input.beforeTransfer?.();
+          invoke();
+          return { message: { role: "assistant", content: "Reviewed.", toolCalls: [] }, usage: null };
+        }
+      }
+    });
+    const body = { messages: [{ role: "user" as const, content: "Review the selected evidence." }], tools: [] };
+    const checkpoint = await openTransfer().suspend({
+      ...body,
+      invocationId: "inv_sourced_transfer_test",
+      runId: fixture.timelineRunId,
+      modelFamily: "test-model",
+      credentialRef: { providerId: "provider_turn_test", credentialRefId: "agent_credref_turn_test", kind: "local-no-secret" },
+      inputArtifactHash: `sha256:${createHash("sha256").update(JSON.stringify(body)).digest("hex")}`
+    });
+    expect(await openTransfer().resume(checkpoint.toolRequestId)).toEqual({ status: "waiting-for-approval" });
+    expect(invoke).not.toHaveBeenCalled();
+
+    const decide = {
+      method: "POST" as const,
+      url: `/api/agent/approvals/${checkpoint.toolRequestId}/${action}`,
+      headers,
+      body: JSON.stringify({
+        rationale: "Decision for the exact model transfer.",
+        ...(action === "approve" ? { approvedPreviewHash: checkpoint.previewHash } : {})
+      })
+    };
+    const handler = openHandler();
+    try {
+      const response = await handler(decide);
+      expect(response.status, response.body).toBe(200);
+      expect(invoke).not.toHaveBeenCalled();
+    } finally {
+      await handler.close();
+    }
+    const restarted = openHandler();
+    try {
+      expect((await restarted(decide)).status).toBe(action === "approve" ? 409 : 400);
+      const first = await openTransfer().resume(checkpoint.toolRequestId);
+      expect(first.status).toBe(action === "approve" ? "completed" : "denied");
+      expect(await openTransfer().resume(checkpoint.toolRequestId)).toEqual(first);
+      expect(invoke).toHaveBeenCalledTimes(action === "approve" ? 1 : 0);
+    } finally {
+      await restarted.close();
+    }
+  });
+
   it("uses a service wake lease and preserves the authenticated operator on the sourced-investigation HTTP path", async () => {
     const fixture = await mountedSourcedResidentFactoryFixture();
     const actor = { id: "actor_sourced_operator", kind: "human" as const, label: "Sourced operator" };
