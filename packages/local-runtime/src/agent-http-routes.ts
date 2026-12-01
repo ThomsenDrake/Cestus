@@ -46,6 +46,7 @@ import {
 } from "./agent-runtime-mounted-task.js";
 import type { LocalRuntimeHandle } from "./runtime-factory.js";
 import { serializeMountedTaskArtifactEffect } from "./mounted-task-effect-coordination.js";
+import { decideResidentGraphApproval, residentGraphApprovalCockpitInput } from "./resident-graph-approval.js";
 import {
   inspectPortableWorkspaceCurrentness,
   ResidentSourcedInvestigationLeaseUnavailableError,
@@ -393,13 +394,13 @@ export async function handleAgentHttpRoute(
     }
 
     if (input.request.method === "GET" && path === "/api/agent/approvals") {
-      return json(200, await approvalCockpit(runtime));
+      return json(200, await approvalCockpit(runtime, input));
     }
 
     const approvalRoute = matchApprovalRoute(path);
     if (approvalRoute !== undefined) {
       if (input.request.method === "GET" && approvalRoute.kind === "detail") {
-        const cockpit = await approvalCockpit(runtime);
+        const cockpit = await approvalCockpit(runtime, input);
         const item = approvalItemById(cockpit, approvalRoute.toolRequestId);
         if (item === undefined) {
           return json(404, missingApprovalDiagnostic());
@@ -457,7 +458,15 @@ export async function handleAgentHttpRoute(
               actor: localApprovalGatewayActor,
               now: input.now
             });
-            const event = await gateway.approveTool({
+            const event = await decideResidentGraphApproval({
+              ledger: input.handle.ledger,
+              events: snapshotEvents,
+              toolRequestId: approvalRoute.toolRequestId,
+              actor: input.actor,
+              decision: { kind: "approve", rationale: decision.rationale, previewHash: decision.approvedPreviewHash },
+              now: input.now,
+              assertMounted: () => requirePortableWorkspaceCurrent(input.handle)
+            }) ?? await gateway.approveTool({
               toolRequestId: approvalRoute.toolRequestId,
               approvedPreviewHash: decision.approvedPreviewHash,
               actor: input.actor,
@@ -468,7 +477,7 @@ export async function handleAgentHttpRoute(
               ok: true,
               schemaVersion: "agent-approval-decision-result.v1",
               eventIds: [event.id],
-              approvalCockpit: await approvalCockpit(runtime)
+              approvalCockpit: await approvalCockpit(runtime, input)
             });
             return json(200, result);
           } catch (error) {
@@ -500,7 +509,15 @@ export async function handleAgentHttpRoute(
             actor: localApprovalGatewayActor,
             now: input.now
           });
-          const event = await gateway.denyTool({
+          const event = await decideResidentGraphApproval({
+            ledger: input.handle.ledger,
+            events: snapshotEvents,
+            toolRequestId: approvalRoute.toolRequestId,
+            actor: input.actor,
+            decision: { kind: "deny", rationale: denial.rationale },
+            now: input.now,
+            assertMounted: () => requirePortableWorkspaceCurrent(input.handle)
+          }) ?? await gateway.denyTool({
             toolRequestId: approvalRoute.toolRequestId,
             actor: input.actor,
             rationale: denial.rationale
@@ -509,7 +526,7 @@ export async function handleAgentHttpRoute(
             ok: true,
             schemaVersion: "agent-approval-decision-result.v1",
             eventIds: [event.id],
-            approvalCockpit: await approvalCockpit(runtime)
+            approvalCockpit: await approvalCockpit(runtime, input)
           });
           return json(200, result);
         } catch (error) {
@@ -1712,8 +1729,10 @@ function memoryStateFilter(value: string | null): AgentMemoryState | "all" | und
   return value === "all" || isMemoryState(value) ? value : undefined;
 }
 
-async function approvalCockpit(runtime: LocalAgentRuntime) {
-  return buildAgentApprovalCockpit({ status: await runtime.status() });
+async function approvalCockpit(runtime: LocalAgentRuntime, input: HandleAgentHttpRouteInput) {
+  const status = await runtime.status();
+  const events = await input.handle.ledger.readAll();
+  return buildAgentApprovalCockpit(residentGraphApprovalCockpitInput(events, status));
 }
 
 function approvalCockpitFromEvents(
@@ -1722,8 +1741,8 @@ function approvalCockpitFromEvents(
   identityLifecycle: ResidentIdentityLifecycleDto
 ) {
   const projection = buildAgentProjection(events);
-  return buildAgentApprovalCockpit({
-    status: {
+  return buildAgentApprovalCockpit(
+    residentGraphApprovalCockpitInput(events, {
       schemaVersion: "agent-status.v1",
       generatedAt: now(),
       ...projection.toDto(),
@@ -1733,8 +1752,8 @@ function approvalCockpitFromEvents(
       pendingApprovalCount: [...projection.toolRequests.values()].filter((request) => request.state === "requested").length,
       activeLockCount: [...projection.locks.values()].filter((lock) => lock.state === "active").length,
       diagnostics: []
-    }
-  });
+    })
+  );
 }
 
 function approvalItemById(

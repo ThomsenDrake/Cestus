@@ -1900,7 +1900,8 @@ const agentResidentDomainHumanApprovedPayloadSchema = residentDomainEventBinding
   requestEventId: eventIdSchema,
   decisionEventId: eventIdSchema,
   approvedBy: actorIdSchema,
-  approvedPreviewHash: contentHashSchema
+  approvedPreviewHash: contentHashSchema,
+  rationale: secretSafeTextSchema.optional()
 }).strict();
 
 const agentResidentDomainExecutionClaimedPayloadSchema = residentDomainEventBindingSchema.extend({

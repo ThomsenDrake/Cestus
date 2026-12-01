@@ -563,6 +563,48 @@ function createResidentDomainGateway(input: ResidentLoopToolGatewayInput): objec
     });
   }
 
+  async function reauthorizeAcceptedGraphApproval(
+    value: unknown,
+    requestEventId: string,
+    approvalEventId: string
+  ): Promise<object> {
+    const locator = copyResidentLogicalLocator(value);
+    if (locator.toolId !== "ontology.assertion.accept" || locator.toolVersion !== "0.1.0") {
+      throw new Error("Resident approval recovery requires an accepted graph review.");
+    }
+    const plan = await awaitResidentCurrent(beforeEffect, afterEffect, () =>
+      requireResidentPlan(ledger, locator)
+    );
+    const portPreview = await awaitResidentCurrent(beforeEffect, afterEffect, () =>
+      requireResidentPortPreview(port, locator)
+    );
+    const stream = await awaitResidentCurrent(beforeEffect, afterEffect, () =>
+      ledger.readStream(residentGatewayDomainStreamId(locator))
+    );
+    const trustedCurrentTime = input.now();
+    const { request, approval } = validateResidentRecoveryPrefix(
+      stream, locator, plan, portPreview.catalogOrdinal, portPreview.implementationRevision,
+      undefined, portPreview, trustedCurrentTime
+    );
+    if (
+      stream.length !== 2 ||
+      request.id !== requestEventId ||
+      approval === undefined ||
+      approval.id !== approvalEventId ||
+      request.payload.requiredApprovalClass !== "ledger-review" ||
+      request.payload.sideEffectClass !== "ledger-review" ||
+      portPreview.descriptor.requiredApprovalClass !== request.payload.requiredApprovalClass ||
+      portPreview.descriptor.sideEffectClass !== request.payload.sideEffectClass ||
+      portPreview.executionCapabilityHash !== locator.executionCapabilityHash ||
+      request.payload.previewHash !== hashAgentToolPreview(portPreview.currentPreview.preview) ||
+      !sameStrings(request.payload.inputArtifactHashes, portPreview.currentPreview.inputArtifactHashes)
+    ) {
+      throw new Error("Resident approval recovery requires the exact current unclaimed approval.");
+    }
+    assertResidentLiveApprovalDeadline(request, plan, trustedCurrentTime);
+    return issueResidentLiveStage({ owner, stage: "human-approved", locator, plan, request, approval, portPreview });
+  }
+
   async function executeFreshAuthorized(value: unknown): Promise<object> {
     const live = requireResidentLiveStage(value, owner);
     const automatic =
@@ -955,6 +997,7 @@ function createResidentDomainGateway(input: ResidentLoopToolGatewayInput): objec
     preparePlannedStepBindings,
     requestFreshAuthorized,
     readFreshHumanDecision,
+    reauthorizeAcceptedGraphApproval,
     executeFreshAuthorized,
     rereadAndIssueFromLedger,
     readCanonicalToolStepMaterial
