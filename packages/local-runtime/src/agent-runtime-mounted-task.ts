@@ -84,6 +84,7 @@ import { createMountedPromptArtifactStore } from "./mounted-prompt-artifact-stor
 import {
   assertMountedResidentTaskRuntimeBinding,
   bindMountedEvidenceTriageHandoffForLocalAgentRuntimeFactory,
+  bindMountedSourcedTurnAuthorities,
   mountedResidentTaskLocalAgentRuntimeFactory,
   type LocalAgentRuntimeFactory,
   type LocalAgentRuntimeFactoryInput
@@ -114,10 +115,7 @@ import {
 import { registerLocalRuntimeSelectedPrrContextPacks } from "./agent-prr-context-packs.js";
 import { serializeMountedTaskArtifactEffect } from "./mounted-task-effect-coordination.js";
 import { createLocalAgentProviderConfiguration } from "./agent-provider-readiness.js";
-import { issueMountedArtifactAuthorityOperationForFactory } from "./mounted-artifact-authority-operation.js";
-import { issueMountedProviderAuthority } from "./mounted-provider-authority.js";
 import { readOrRecordMountedSourcedProviderAuthorization } from "./mounted-sourced-provider-authorization.js";
-import { createPortableMountedAgentArtifactStoreProducer } from "./portable-mounted-agent-artifact-stores.js";
 import { createResidentLoopFactoryComposition } from "./resident-loop-factory-composition.js";
 import { createResidentBoundedAgentLoopFactory } from "./resident-loop-factory-ports.js";
 import { createResidentLoopProviderPosture } from "./resident-loop-provider-posture.js";
@@ -1098,10 +1096,9 @@ async function runMountedSourcedInvestigationTaskInternal(
     }));
     try {
       await composition.start();
-      const operation = issueMountedArtifactAuthorityOperationForFactory(composition.wakeRuntime);
-      const providerAuthority = issueMountedProviderAuthority(Object.freeze({ operation }));
-      const handoff = await createPortableMountedAgentArtifactStoreProducer(operation).bind({
-        taskId: input.taskId, attemptId, approvedRunId: input.runId, runType: input.runType, retryGeneration
+      const { providerAuthority, handoff } = await bindMountedSourcedTurnAuthorities({
+        wakeRuntime: composition.wakeRuntime, taskId: input.taskId, attemptId,
+        approvedRunId: input.runId, runType: input.runType, retryGeneration
       });
       const authorityReadback = await composition.bind(Object.freeze({
         providerAuthority, handoffAuthorityWitness: handoff.binding.authorityWitness
