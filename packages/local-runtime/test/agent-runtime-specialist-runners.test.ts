@@ -436,6 +436,11 @@ describe("untrusted specialist runner", () => {
     const modelFetch = vi.fn(async (_url: unknown, options: RequestInit) => {
       const body = JSON.parse(String(options.body));
       const packet = JSON.parse(body.messages.find((message: { role: string }) => message.role === "user").content);
+      if (packet.graphReview !== undefined) {
+        return new Response(JSON.stringify({ choices: [{ message: {
+          role: "assistant", content: "The operator accepted one sourced assertion."
+        } }] }));
+      }
       const [choice] = packet.choices;
       return new Response(JSON.stringify({ choices: [{ message: {
         role: "assistant", content: "Please review this source.",
@@ -720,6 +725,27 @@ describe("untrusted specialist runner", () => {
       const extra = { ...graph, id: "evt_unexpected_graph_request" };
       await expect(readExactResidentGraphReclaim([...trace.slice(0, -1), extra, reclaim], binding, reclaim.id, scope))
         .resolves.toBeUndefined();
+      const second = approvedEvents.find(event => event.type === "agent.tool.requested" &&
+        event.payload.runId === runId && event.context.causationId === approvedEvents.find(event =>
+          event.type === "agent.resident-domain.completed.v1")?.id);
+      if (second?.type !== "agent.tool.requested") throw new Error("Expected a separately approved second turn.");
+      expect(second.payload.toolRequestId).not.toBe(awaiting.toolRequestId);
+      await approvalHandler.close();
+      approvalHandler = open();
+      const secondApproval = {
+        method: "POST" as const, url: `/api/agent/approvals/${second.payload.toolRequestId}/approve`, headers,
+        body: JSON.stringify({ approvedPreviewHash: second.payload.previewHash, rationale: "Send the reviewed graph result." })
+      };
+      expect((await foreignHandler(secondApproval)).status).toBe(409);
+      const secondResponse = await approvalHandler(secondApproval);
+      expect(secondResponse.status, secondResponse.body).toBe(200);
+      expect((await approvalHandler(secondApproval)).status).toBe(409);
+      expect(modelFetch).toHaveBeenCalledTimes(2);
+      const finalEvents = await fixture.handle.ledger.readAll();
+      expect(finalEvents.filter(event => event.type === "agent.provider.mounted-authorized.v1" &&
+        event.payload.runId === runId)).toHaveLength(1);
+      expect(finalEvents.filter(event => event.type === "agent.model-invocation.completed" &&
+        event.payload.runId === runId)).toHaveLength(2);
     } finally {
       await firstHandler.close();
       await foreignHandler?.close();
