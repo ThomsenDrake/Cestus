@@ -23,6 +23,8 @@ const argsSchema = z.object({
   }).strict().optional()
 }).strict();
 
+export class InvalidSourcedClaimError extends Error {}
+
 export const sourcedGraphReviewTool = Object.freeze({
   name: "select_graph_review_target",
   description: "Select one offered assertion for human review. Supply assertion fields only for a propose choice.",
@@ -182,10 +184,10 @@ export async function prepareSourcedInvestigationOntologyActions(input: {
       const passage = passages?.length === 1 ? passages[0]!.passage : undefined;
       const startUtf16 = passage?.indexOf(grounding.quote) ?? -1;
       if (passage === undefined || startUtf16 < 0 || passage.indexOf(grounding.quote, startUtf16 + 1) !== -1) {
-        throw new Error("The supporting quote must occur verbatim and uniquely in the selected passage.");
+        throw new InvalidSourcedClaimError("The supporting quote must occur verbatim and uniquely in the selected passage.");
       }
       if (grounding.claimKind === "reported-statement" && (!grounding.sourceActor?.trim() || grounding.asOfDate === null)) {
-        throw new Error("A reported statement requires a source actor and statement date.");
+        throw new InvalidSourcedClaimError("A reported statement requires a source actor and statement date.");
       }
       const prepared = await new EvidenceReviewService({ ledger, now }).prepareAssertionCandidate({
         ...assertion,
@@ -207,10 +209,10 @@ function readActionArguments(json: string): z.infer<typeof argsSchema> {
   try {
     value = JSON.parse(json);
   } catch {
-    throw new Error("The sourced ontology action arguments are invalid.");
+    throw new InvalidSourcedClaimError("The sourced ontology action arguments are invalid.");
   }
   const parsed = argsSchema.safeParse(value);
-  if (!parsed.success) throw new Error("The sourced ontology action arguments are invalid.");
+  if (!parsed.success) throw new InvalidSourcedClaimError("The sourced ontology action arguments are invalid.");
   return parsed.data;
 }
 

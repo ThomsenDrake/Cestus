@@ -64,7 +64,7 @@ import { byokModelProviders, type ByokModelProviderName } from "../../agent/src/
 import dispatcherDefault from "../../agent/src/domain-execution-dispatcher.js";
 import { acceptedGraphAssertionReviewDescriptor } from "../../agent/src/adapters/accepted-graph-review.js";
 import { createResidentPlanCandidateProvider } from "../../agent/src/resident-plan-candidate-provider.js";
-import { prepareSourcedInvestigationOntologyActions, readSourcedClaimPassages, sourcedClaimPassage, sourcedClaimTurnPacket } from "../../agent/src/sourced-investigation-ontology-gateway.js";
+import { InvalidSourcedClaimError, prepareSourcedInvestigationOntologyActions, readSourcedClaimPassages, sourcedClaimPassage, sourcedClaimTurnPacket } from "../../agent/src/sourced-investigation-ontology-gateway.js";
 import { assertSourcedTurnCredentialSafe, createSourcedInvestigationTurnTransfer, sourcedTurnTransferToolId } from "../../agent/src/sourced-investigation-turn-transfer.js";
 import { taskOrchestrationStreamId } from "../../agent/src/task-orchestrator-events.js";
 import type { TaskOrchestratorRunnerDispatchInput } from "../../agent/src/task-orchestrator.js";
@@ -1411,7 +1411,17 @@ async function runMountedSourcedInvestigationTaskInternal(
       });
       const result = await transfer.resume(toolRequestId, authorityReadback.provider.durableLedgerEventCount);
       if (result.status !== "completed") return result;
-      if (result.turn.message.toolCalls.length === 0) {
+      const selection = result.turn.message.toolCalls.length === 0
+        ? { status: "invalid" as const, reason: "The sourced model returned no action for graph review." }
+        : await actions.select({
+          turn: result.turn,
+          invocationId: authorized.approved.invocationId,
+          completedEventId: result.completedEventId
+        }).then(target => ({ status: "selected" as const, target }), (error: unknown) => {
+          if (!(error instanceof InvalidSourcedClaimError)) throw error;
+          return { status: "invalid" as const, reason: error.message };
+        });
+      if (selection.status === "invalid") {
         if (!(ledger instanceof SQLiteEventLedger)) throw mountedConflict("The sourced completion boundary is unavailable.");
         const events = await ledger.readAll();
         const completed = events.find(event => event.id === result.completedEventId);
@@ -1423,9 +1433,9 @@ async function runMountedSourcedInvestigationTaskInternal(
           completed.payload.invocationId !== authorized.approved.invocationId ||
           claim?.type !== "agent.task.orchestration.claimed" || claim.id !== execution.request.context.causationId ||
           currentTask?.status !== "queued" || currentTask.runId !== undefined) {
-          throw mountedConflict("The sourced no-action outcome does not match the current attempt.");
+          throw mountedConflict("The sourced model outcome does not match the current attempt.");
         }
-        const reason = "The sourced model returned no action for graph review.";
+        const { reason } = selection;
         const failedAt = input.now();
         const context = { ...claim.context, actor: residentActor, occurredAt: failedAt, causationId: completed.id };
         await ledger.appendBatchWithPrecommitGuard([
@@ -1450,11 +1460,7 @@ async function runMountedSourcedInvestigationTaskInternal(
         }, assertCurrent);
         return result;
       }
-      const target = await actions.select({
-        turn: result.turn,
-        invocationId: authorized.approved.invocationId,
-        completedEventId: result.completedEventId
-      });
+      const { target } = selection;
       const { toolId, toolVersion, sideEffectClass, requiredApprovalClass } = acceptedGraphAssertionReviewDescriptor;
       const step = {
         toolId, toolVersion,
