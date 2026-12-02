@@ -1,3 +1,5 @@
+import type { OntologyAssertionReadDto } from "../../../ontology/src/ontology-workspace-read.js";
+
 export interface OntologyPackVersionDto {
   readonly name: string;
   readonly version: string;
@@ -11,6 +13,7 @@ export interface OntologyAssertionDto {
   readonly confidence: number;
   readonly object?: string | number | boolean | null;
   readonly citationScope?: "whole-document" | "passage";
+  readonly grounding?: OntologyAssertionReadDto["grounding"];
   readonly evidenceId: string;
   readonly eventIds: readonly string[];
   readonly packVersions: readonly OntologyPackVersionDto[];

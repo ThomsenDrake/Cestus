@@ -18,6 +18,7 @@ export interface OntologyAssertionReadDto {
   readonly confidence: number;
   readonly object?: string | number | boolean | null;
   readonly citationScope?: "whole-document" | "passage";
+  readonly grounding?: NonNullable<KnowledgeEventOf<"assertion.proposed">["payload"]["grounding"]>;
   readonly evidenceId: string;
   readonly eventIds: readonly string[];
   readonly packVersions: readonly OntologyPackVersionDto[];
@@ -220,7 +221,8 @@ export function buildOntologyWorkspaceReadDto(
         predicate: proposal.payload.predicate,
         confidence: proposal.payload.confidence,
         object: proposal.payload.object,
-        citationScope: "whole-document",
+        citationScope: proposal.payload.grounding === undefined ? "whole-document" : "passage",
+        ...(proposal.payload.grounding === undefined ? {} : { grounding: proposal.payload.grounding }),
         evidenceId: proposal.payload.evidenceId,
         eventIds: sortedUnique(relatedEvents.map((event) => event.id)),
         packVersions: packVersionsFor(relatedEvents),

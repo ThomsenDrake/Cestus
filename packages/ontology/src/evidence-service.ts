@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import type { z } from "zod";
 import {
   actorRefSchema,
@@ -35,6 +36,7 @@ export interface EvidenceAssertionCandidateInput {
   predicate: string;
   object: AssertionObject;
   confidence: number;
+  grounding?: KnowledgeEventOf<"assertion.proposed">["payload"]["grounding"];
   actor: ActorRef;
   modelInvocation?: {
     readonly runId: string;
@@ -116,11 +118,13 @@ export class EvidenceReviewService {
       input.evidenceId,
       input.subjectRef,
       input.predicate,
+      input.grounding?.sourceActor ?? undefined,
       typeof input.object === "string" ? input.object : undefined,
       input.actor.id,
       input.actor.label
     ]
-      .some((value) => value !== undefined && containsCredentialShapedEvidenceText(value))) {
+      .some((value) => value !== undefined && containsCredentialShapedEvidenceText(value)) ||
+      (input.grounding !== undefined && containsCredentialShapedQuote(input.grounding.quote))) {
       throw new Error("Assertion candidate contains credential-shaped material.");
     }
     const actor = actorRefSchema.parse(input.actor);
@@ -173,6 +177,7 @@ export class EvidenceReviewService {
         object: input.object,
         confidence: input.confidence,
         reviewState: "proposed",
+        ...(input.grounding === undefined ? {} : { grounding: input.grounding }),
         ...(modelProvenance === undefined ? {} : { modelProvenance })
       }
     };
@@ -364,6 +369,13 @@ export function evaluateEvidenceProposalEligibility(
 
 const canonicalCredentialShapedPattern = /api[\s._-]*key|authorization|bearer|token|secret|password|oauth|credential|(?:^|[\s;])(?:(?:(?:x|set)-)?cookie\s*:|session\s*=\s*\S+)/i;
 const commonSecretValuePattern = /(?:^|[^a-z0-9])(?:sk[_-](?:live|test|proj)[_-]?|gh[pousr]_|github[_-]?pat[_-]|glpat[_-]|xox[baprs]?[_-]|AKIA|ASIA|AIza|ya29|eyJ|hf[_-]|rk[_-]live|pk[_-]live|sg[._-])[a-z0-9._-]{3,}/i;
+const standaloneProseSecretPattern = /(?<![\w.-])secret(?![\w.-]|["']?\s*[:=])/gi;
+
+function containsCredentialShapedQuote(quote: string): boolean {
+  return commonSecretValuePattern.test(quote) ||
+    /-----BEGIN [A-Z ]*PRIVATE KEY-----/i.test(quote) ||
+    canonicalCredentialShapedPattern.test(quote.replace(standaloneProseSecretPattern, " "));
+}
 
 export function containsCredentialShapedEvidenceText(value: string): boolean {
   return canonicalCredentialShapedPattern.test(value) || commonSecretValuePattern.test(value);
@@ -381,7 +393,8 @@ function sameAssertionProposal(
     event.payload.subjectRef === input.subjectRef &&
     event.payload.predicate === input.predicate &&
     Object.is(event.payload.object, input.object) &&
-    event.payload.confidence === input.confidence;
+    event.payload.confidence === input.confidence &&
+    isDeepStrictEqual(event.payload.grounding, input.grounding);
 }
 
 function preparedCandidate(

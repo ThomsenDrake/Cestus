@@ -146,7 +146,7 @@ export function createByokModelProvider(options: ByokModelProviderOptions): Mode
   });
 }
 
-function chatBody(provider: ByokModelProviderName, request: ModelTurnRequest): unknown {
+export function chatBody(provider: ByokModelProviderName, request: Pick<ModelTurnRequest, "modelFamily" | "messages" | "tools">): unknown {
   const tools = request.tools.map(tool => ({
     type: "function",
     function: { name: tool.name, description: tool.description, parameters: JSON.parse(tool.parametersJson) as unknown }

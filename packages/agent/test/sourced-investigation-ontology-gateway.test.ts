@@ -5,7 +5,7 @@ import { InMemoryEventLedger } from "../../ontology/src/event-ledger.js";
 import { selectModelDrivenSourcedInvestigationGraphTarget } from "../src/model-driven-resident-plan.js";
 import type { ModelTurnRequest, ModelTurnResult } from "../src/model-turn.js";
 import { FakeModelProvider } from "../src/provider.js";
-import { prepareSourcedInvestigationOntologyActions } from "../src/sourced-investigation-ontology-gateway.js";
+import { prepareSourcedInvestigationOntologyActions, sourcedClaimPassage } from "../src/sourced-investigation-ontology-gateway.js";
 
 const actor = { id: "agent_default", kind: "agent", label: "Resident Agent" } as const;
 const context = {
@@ -22,9 +22,40 @@ const model = {
 };
 const providerId = "provider_test";
 const contentHash = `sha256:${"1".repeat(64)}` as const;
-const assertion = { predicate: "agency.name", object: "Example Agency", confidence: 0.92 };
+const quote = "The footbridge will reopen next week.";
+const passage = `From: Morgan Vale\nDate: 2026-03-14\nSubject: X\n${quote}`;
+const grounding = { claimKind: "reported-statement", sourceActor: "Morgan Vale", asOfDate: "2026-03-14", quote } as const;
+const assertion = { predicate: "stated", object: quote, confidence: 0.92, grounding };
+const persistedGrounding = { ...grounding, startUtf16: 46, endUtf16: 46 + quote.length };
 
 describe("sourced investigation ontology gateway", () => {
+  it("persists attribution and the exact supporting quote span from the selected passage", async () => {
+    const f = await fixture();
+    const gateway = await f.gateway();
+    expect(sourcedClaimPassage("ev_ing_001", passage).document).toEqual({ author: "Morgan Vale", date: "2026-03-14" });
+    const result = await f.run(gateway, { choiceId: gateway.choices[0]!.id, assertion });
+    expect(result).toMatchObject({ status: "review-target", target: { proposal: { payload: {
+      grounding: persistedGrounding
+    } } } });
+  });
+
+  it("does not persist an invented supporting quote", async () => {
+    const f = await fixture();
+    const gateway = await f.gateway();
+    await expect(f.run(gateway, { choiceId: gateway.choices[0]!.id, assertion: { ...assertion, grounding: {
+      claimKind: "reported-statement", sourceActor: "Morgan Vale", asOfDate: "2026-03-14",
+      quote: "The footbridge is open today."
+    } } })).rejects.toThrow("supporting quote");
+    expect((await f.ledger.readAll()).filter(event => event.type === "assertion.proposed")).toEqual([]);
+  });
+
+  it("rejects an ambiguous quote instead of picking an occurrence", async () => {
+    const f = await fixture(`${passage}\n${quote}`);
+    const gateway = await f.gateway();
+    await expect(f.run(gateway, { choiceId: gateway.choices[0]!.id, assertion })).rejects.toThrow("verbatim and uniquely");
+    expect((await f.ledger.readAll()).filter(event => event.type === "assertion.proposed")).toEqual([]);
+  });
+
   it("lets the model propose an unaccepted assertion only for the chosen evidence", async () => {
     const f = await fixture();
     const gateway = await f.gateway();
@@ -43,7 +74,7 @@ describe("sourced investigation ontology gateway", () => {
     expect(await f.ledger.readStream(result.target.proposal.streamId)).toEqual([result.target.proposal]);
     expect((await f.gateway()).choices).toEqual([
       { id: expect.any(String), evidenceId: "ev_ing_001", action: "review", assertionId: result.target.proposal.payload.assertionId,
-        assertion: { predicate: assertion.predicate, object: assertion.object } }
+        assertion: { predicate: assertion.predicate, object: assertion.object, grounding: persistedGrounding } }
     ]);
   });
 
@@ -64,7 +95,11 @@ describe("sourced investigation ontology gateway", () => {
     ["a foreign choice", { choiceId: "choice_foreign", assertion }, false, /unavailable sourced ontology action/],
     ["a replacement for a pending choice", { assertion }, true, /unavailable sourced ontology action/],
     ["an extra acceptance action", { assertion, accept: true }, false, /action arguments are invalid/],
-    ["a model-authored evidence ID", { assertion: { ...assertion, evidenceId: "ev_foreign" } }, false, /action arguments are invalid/]
+    ["a model-authored evidence ID", { assertion: { ...assertion, evidenceId: "ev_foreign" } }, false, /action arguments are invalid/],
+    ["missing grounding", { assertion: { ...assertion, grounding: undefined } }, false, /action arguments are invalid/],
+    ["missing quote", { assertion: { ...assertion, grounding: { ...grounding, quote: undefined } } }, false, /action arguments are invalid/],
+    ["a reported statement without a speaker", { assertion: { ...assertion, grounding: { ...grounding, sourceActor: null } } }, false, /requires a source actor and statement date/],
+    ["a reported statement without a date", { assertion: { ...assertion, grounding: { ...grounding, asOfDate: null } } }, false, /requires a source actor and statement date/]
   ] as const)("rejects %s", async (_name, args, pending, message) => {
     const f = await fixture();
     if (pending) await f.appendPending();
@@ -98,7 +133,7 @@ describe("sourced investigation ontology gateway", () => {
   });
 });
 
-async function fixture() {
+async function fixture(sourcePassage = passage) {
   const ledger = new InMemoryEventLedger();
   for (const { id: _id, sequence: _sequence, ...event } of goldenIngestionLedgerEvents) {
     await ledger.append(event as AppendableKnowledgeEvent);
@@ -119,14 +154,15 @@ async function fixture() {
   const gateway = () => prepareSourcedInvestigationOntologyActions({
     actor, ledger, runId: model.runId, now: () => context.occurredAt,
     assertCurrent: () => undefined,
-    evidence: [{ evidenceId: "ev_ing_001", evidenceEventId: evidence.id, contentHash }]
+    evidence: [{ evidenceId: "ev_ing_001", evidenceEventId: evidence.id, contentHash }],
+    passages: [sourcedClaimPassage("ev_ing_001", sourcePassage)]
   });
   const appendPending = () => ledger.append({
     type: "assertion.proposed",
     version: 1,
     streamId: "assertion_as_pending",
     context: { ...context, causationId: evidence.id },
-    payload: { ...assertion, evidenceId: "ev_ing_001", assertionId: "as_pending", reviewState: "proposed" }
+    payload: { ...assertion, grounding: persistedGrounding, evidenceId: "ev_ing_001", assertionId: "as_pending", reviewState: "proposed" }
   });
   async function run(
     gateway: Awaited<ReturnType<typeof prepareSourcedInvestigationOntologyActions>>,

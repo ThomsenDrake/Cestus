@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { assertionGroundingSchema } from "../../../ontology/src/assertion-grounding.js";
 import type { OntologyWorkspaceDto } from "./ontology-types.js";
 
 const diagnosticTextSchema = z.string().min(1).refine(
@@ -19,6 +20,7 @@ const assertionSchema = z.object({
   confidence: z.number().min(0).max(1),
   object: z.union([z.string(), z.number(), z.boolean(), z.null()]).optional(),
   citationScope: z.enum(["whole-document", "passage"]).optional(),
+  grounding: assertionGroundingSchema.optional(),
   evidenceId: z.string().regex(/^ev_[a-zA-Z0-9_-]+$/),
   eventIds: z.array(z.string().regex(/^evt_[a-zA-Z0-9_-]+$/)),
   packVersions: z.array(packVersionSchema)
