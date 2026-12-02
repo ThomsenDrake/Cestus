@@ -41,7 +41,7 @@ const chatResponse = z.object({
         id: z.string(),
         function: z.object({ name: z.string(), arguments: z.string() }),
         extra_content: z.object({ google: z.object({ thought_signature: z.string().optional() }).optional() }).optional()
-      })).optional()
+      })).nullish()
     })
   })).length(1),
   usage: z.object({
@@ -117,7 +117,14 @@ export function createByokModelProvider(options: ByokModelProviderOptions): Mode
     } catch (error) {
       throw new ProviderInvocationError(error instanceof SyntaxError ? "invalid-response" : "completion-unknown");
     }
-    return parseModelTurnResult(provider === "anthropic" ? fromAnthropic(payload) : fromChat(provider, payload), request);
+    try {
+      return parseModelTurnResult(provider === "anthropic" ? fromAnthropic(payload) : fromChat(provider, payload), request);
+    } catch (error) {
+      if (provider === "mistral" && error instanceof ProviderInvocationError && error.outcome === "invalid-response") {
+        console.warn("[cestus] Mistral response rejected", mistralResponseShape(payload));
+      }
+      throw error;
+    }
   }
 
   return Object.freeze({
@@ -199,7 +206,8 @@ function anthropicBody(request: ModelTurnRequest): unknown {
 function fromChat(provider: ByokModelProviderName, payload: unknown): ModelTurnResult {
   const parsed = chatResponse.safeParse(payload);
   const choice = parsed.success ? parsed.data.choices[0] : undefined;
-  if (!parsed.success || !choice || (Array.isArray(choice.message.content) && provider !== "mistral")) {
+  if (!parsed.success || !choice || (provider !== "mistral" &&
+    (Array.isArray(choice.message.content) || choice.message.tool_calls === null))) {
     throw new ProviderInvocationError("invalid-response");
   }
   const { content, tool_calls: toolCalls } = choice.message;
@@ -214,6 +222,29 @@ function fromChat(provider: ByokModelProviderName, payload: unknown): ModelTurnR
       })
     },
     usage: parsed.data.usage ? { inputUnits: parsed.data.usage.prompt_tokens, outputUnits: parsed.data.usage.completion_tokens } : null
+  };
+}
+
+function mistralResponseShape(payload: unknown) {
+  const record = (value: unknown): Record<string, unknown> | undefined =>
+    value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+  const kind = (value: unknown) => value === null ? "null" : Array.isArray(value) ? "array" : typeof value;
+  const choices = record(payload)?.choices;
+  const choice = Array.isArray(choices) ? record(choices[0]) : undefined;
+  const finish = choice?.finish_reason;
+  const message = record(choice?.message);
+  const content = message?.content;
+  const blocks = Array.isArray(content) ? new Set(content.map(part => {
+    const type = record(part)?.type;
+    return type === "text" || type === "thinking" ? type : "other";
+  })) : undefined;
+  return {
+    choices: Array.isArray(choices) ? choices.length : kind(choices),
+    finishReason: finish === "stop" || finish === "tool_calls" || finish === "function_call" ||
+      finish === "length" || finish === "content_filter" ? finish : kind(finish),
+    content: blocks === undefined ? kind(content) : [...blocks].sort().join("+") || "empty-array",
+    toolCalls: kind(message?.tool_calls),
+    hasReasoningContent: message !== undefined && Object.hasOwn(message, "reasoning_content")
   };
 }
 
