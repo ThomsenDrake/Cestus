@@ -16,17 +16,25 @@ export const sourcedTurnTransferToolId = "agent.provider-byte-transfer.turn";
 const version = "1.0.0";
 const maxReviewedTurnBytes = 16_384;
 
+export function assertSourcedTurnCredentialSafe(text: string): void {
+  if (!isAgentSecretSafeText(text) ||
+    /(?<![\w-])eyJ[\w-]{5,}\.[\w-]+\.[\w-]*(?![\w-])/.test(text) ||
+    /(?<![\da-f])0x[\da-f]{64}(?![\da-f])/i.test(text) ||
+    /(?<![\w-])(?:sk|rk)_(?:live|test)_[A-Za-z0-9]+\b/.test(text) ||
+    /\bsk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{20,}\b/.test(text)) {
+    throw new Error("The sourced model packet contains possible credential material and cannot be approved.");
+  }
+}
+
 export function assertSourcedTurnReviewable(turn: Pick<Turn, "messages" | "tools">): string {
   const text = JSON.stringify({ messages: turn.messages, tools: turn.tools });
   if (Buffer.byteLength(text) > maxReviewedTurnBytes) {
     throw new Error("The sourced model packet exceeds the approval preview limit.");
   }
-  if (!isAgentSecretSafeText(text) ||
-    /(?<![\w-])eyJ[\w-]{5,}\.[\w-]+\.[\w-]*(?![\w-])/.test(text) ||
-    /(?<![\da-f])0x[\da-f]{64}(?![\da-f])/i.test(text) ||
-    /\bsk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{20,}\b/.test(text)) {
-    throw new Error("The sourced model packet contains possible credential material and cannot be approved.");
+  for (const message of turn.messages) {
+    if (typeof message.content === "string") assertSourcedTurnCredentialSafe(message.content);
   }
+  assertSourcedTurnCredentialSafe(text);
   return text;
 }
 

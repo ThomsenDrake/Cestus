@@ -412,13 +412,16 @@ describe("untrusted specialist runner", () => {
     { liveLease: false, reversed: false, interleaved: false, mediaType: "text/markdown" },
     { liveLease: false, reversed: false, interleaved: false, mediaType: "text/csv" },
     { liveLease: false, reversed: false, interleaved: false, mediaType: "text/csv", encoding: "utf16" },
-    { liveLease: false, reversed: false, interleaved: false, mediaType: "text/csv", encoding: "invalid" }
-  ])("binds the private mounted factory before dispatching the first approved sourced HTTP turn (live lease: $liveLease; reversed evidence: $reversed; interleaved: $interleaved; deny: $deny; same task: $touchRun; media: $mediaType; encoding: $encoding)", async ({ liveLease, reversed, interleaved, deny, touchRun, mediaType, encoding, failPacketWrite }) => {
+    { liveLease: false, reversed: false, interleaved: false, mediaType: "text/csv", encoding: "invalid" },
+    { liveLease: false, reversed: false, interleaved: false, mediaType: "text/plain", credential: true }
+  ])("binds the private mounted factory before dispatching the first approved sourced HTTP turn (live lease: $liveLease; reversed evidence: $reversed; interleaved: $interleaved; deny: $deny; same task: $touchRun; media: $mediaType; encoding: $encoding; credential: $credential)", async ({ liveLease, reversed, interleaved, deny, touchRun, mediaType, encoding, failPacketWrite, credential }) => {
     const evidenceText = "mounted resident sourced evidence bytes; ArrayBuffer.prototype.resizable; Private key rotation completed";
+    const fakeKey = ["sk", "live", "fictional0000000000000000"].join("_");
     const fixture = await mountedSourcedResidentFactoryFixture({
       ontologyReviewEvidence: true, mediaType,
       ...(encoding === "utf16" ? { sourceBytes: Buffer.from(`\ufeff${evidenceText}`, "utf16le") } : {}),
       ...(encoding === "invalid" ? { sourceBytes: Buffer.from([0xc3, 0x28]) } : {}),
+      ...(credential ? { sourceBytes: Buffer.from(`${fakeKey} ${evidenceText}`) } : {}),
       ...(reversed ? { secondEvidence: "undated", contradictionIncludesSecondEvidence: true } : {})
     });
     const taskId = reversed ? fixture.contradictionTaskId : fixture.timelineTaskId;
@@ -476,9 +479,12 @@ describe("untrusted specialist runner", () => {
           evidenceIds: reversed ? [fixture.secondEvidenceId!, fixture.evidenceId] : [fixture.evidenceId]
         })
       });
-      if (encoding === "invalid") {
+      if (encoding === "invalid" || credential) {
         expect(started.status, started.body).toBe(409);
-        expect(started.body).toContain("requires valid UTF-8 or BOM-marked UTF-16");
+        expect(started.body).toContain(credential
+          ? "contains possible credential material"
+          : "requires valid UTF-8 or BOM-marked UTF-16");
+        expect(started.body).not.toContain(fakeKey);
         expect((await fixture.handle.ledger.readAll()).some(event =>
           event.type === "agent.task.orchestration.claimed" && event.payload.taskId === taskId
         )).toBe(false);
