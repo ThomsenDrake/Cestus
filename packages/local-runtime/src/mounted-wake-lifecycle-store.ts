@@ -37,6 +37,7 @@ import {
   type FactoryAuthenticatedMountedWakeCapability
 } from "./mounted-artifact-authority-operation.js";
 import { readExactResidentGraphReclaim } from "./resident-graph-reclaim.js";
+import { exactMountedSourcedTurnAppendIds, mountedSourcedTurnAuthorization } from "./mounted-sourced-turn-currentness.js";
 
 interface PortableWorkspaceMountedFacts {
   readonly schemaVersion: "portable-workspace-mounted-facts.v1";
@@ -179,6 +180,7 @@ export interface ResidentLoopMountedAuthorityPort {
 }
 
 export interface MountedResidentLoopCapabilities {
+  readonly providerAuthorization?: KnowledgeEventOf<"agent.provider.mounted-authorized.v1">;
   readonly planObservation: ResidentPlanObservationStoreV2;
   readonly gateway: object;
   readonly mountedAuthority: ResidentLoopMountedAuthorityPort;
@@ -887,7 +889,9 @@ export async function bindMountedResidentLoopAuthorityForFactory(
       await reauthorizeAcceptedGraphApproval(ownerShell, anchor, token)
   });
   const handoffReader = createMountedResidentHandoffReader(ownerShell);
+  const providerAuthorization = mountedSourcedTurnAuthorization(turnScope(snapshot.events, binding));
   return Object.freeze({
+    ...(providerAuthorization === undefined ? {} : { providerAuthorization }),
     planObservation,
     gateway,
     mountedAuthority,
@@ -938,7 +942,7 @@ async function reverifyCurrentness(
   } catch {
     return Object.freeze({ kind: "unavailable" as const });
   }
-  if (sameResidentCurrentness(issued, current)) {
+  if (await sameResidentCurrentness(issued, current)) {
     return Object.freeze({
       kind: "current" as const,
       token: issueCurrentness(issued.owner, current)
@@ -950,10 +954,10 @@ async function reverifyCurrentness(
   });
 }
 
-function sameResidentCurrentness(
+async function sameResidentCurrentness(
   prior: CurrentnessState,
   current: ResidentAuthoritySnapshot
-): boolean {
+): Promise<boolean> {
   const before = prior.snapshot;
   const binding = prior.owner.binding;
   return current.facts.workspaceId === before.facts.workspaceId &&
@@ -967,7 +971,19 @@ function sameResidentCurrentness(
     current.facts.policyDigest === before.facts.policyDigest &&
     current.facts.lockStateDigest === before.facts.lockStateDigest &&
     current.activeLockIds.length === 0 &&
-    isPermittedResidentLedgerAdvance(before.events, current.events, binding);
+    await isPermittedResidentLedgerAdvance(
+      before.events,
+      current.events,
+      binding,
+      prior.owner.mounted.binding.derivativeRoot,
+      async () => {
+        try {
+          return isDeepStrictEqual(await prior.owner.mounted.readSnapshot(), current);
+        } catch {
+          return false;
+        }
+      }
+    );
 }
 
 function sameResidentMountedIdentity(
@@ -991,11 +1007,13 @@ function sameResidentMountedIdentity(
     prior.snapshot.events.every((event, index) => isDeepStrictEqual(current.events[index], event));
 }
 
-function isPermittedResidentLedgerAdvance(
+async function isPermittedResidentLedgerAdvance(
   prior: readonly KnowledgeEvent[],
   current: readonly KnowledgeEvent[],
-  binding: ResidentLoopFactoryBinding
-): boolean {
+  binding: ResidentLoopFactoryBinding,
+  derivativeRoot: string,
+  snapshotIsStillCurrent: () => Promise<boolean>
+): Promise<boolean> {
   if (current.length < prior.length) return false;
   for (let index = 0; index < prior.length; index += 1) {
     if (!isDeepStrictEqual(prior[index], current[index])) return false;
@@ -1007,8 +1025,15 @@ function isPermittedResidentLedgerAdvance(
     binding
   );
   if (catalogMemberIds === undefined) return false;
+  const transferArtifacts = new FileBlobStore(join(derivativeRoot, "mounted-sourced-turns"));
+  const turnEventIds = await exactMountedSourcedTurnAppendIds({
+    ...turnScope(current, binding),
+    beforeCount: prior.length,
+    readPacket: (hash) => transferArtifacts.get(hash)
+  });
+  if (turnEventIds === undefined || (turnEventIds.size > 0 && !await snapshotIsStillCurrent())) return false;
   return appended.every((event) => {
-    if (catalogMemberIds.has(event.id)) return true;
+    if (catalogMemberIds.has(event.id) || turnEventIds.has(event.id)) return true;
     const payload = event.payload as Record<string, unknown>;
     if (event.type === "agent.resident-loop.result.recorded.v2") {
       return isExactBoundResidentResult(event, current, binding);
@@ -1027,6 +1052,18 @@ function isPermittedResidentLedgerAdvance(
     }
     return false;
   });
+}
+
+function turnScope(events: readonly KnowledgeEvent[], binding: ResidentLoopFactoryBinding) {
+  return {
+    events,
+    workspaceId: binding.provider.workspaceId,
+    taskId: binding.handoff.taskId,
+    runId: binding.handoff.runId,
+    policyVersion: binding.provider.policyVersion,
+    policyDigest: binding.provider.policyDigest,
+    claimOrdinal: binding.provider.highWaterOrdinal
+  };
 }
 
 function isExactResidentIdentity(
@@ -1424,7 +1461,7 @@ async function suspendAndReleaseResidentPrefix(
     return unavailableResidentLoop(owner);
   }
   const currentEnough = consumed.kind === "current"
-    ? sameResidentCurrentness(consumed.state, snapshot)
+    ? await sameResidentCurrentness(consumed.state, snapshot)
     : sameResidentMountedIdentity(
         { owner: consumed.state.owner, snapshot: consumed.state.snapshot },
         snapshot
@@ -1519,7 +1556,7 @@ async function reauthorizeAcceptedGraphApproval(
   const issued = issuedResidentCurrentness.get(token);
   const locator = normalizeResidentSuspensionLocator(anchor);
   const snapshot = await owner.mounted.readSnapshot();
-  if (issued?.owner !== owner || !sameResidentCurrentness(issued, snapshot) ||
+  if (issued?.owner !== owner || !await sameResidentCurrentness(issued, snapshot) ||
     locator.taskId !== owner.binding.handoff.taskId ||
     locator.attemptId !== owner.binding.handoff.attemptId ||
     locator.runId !== owner.binding.handoff.runId) {

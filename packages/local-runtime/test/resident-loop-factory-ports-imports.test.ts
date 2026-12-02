@@ -1218,6 +1218,12 @@ function expectExactFactoryCallProvenance(
     ["prepared-input normalization", normalizationCall, false],
     ["W factory binder", calls.binderCall, true],
     ["metadata projection", calls.portsCall, false],
+    ["mounted provider posture check", expectSingleLocalNamedCallWithin(
+      source,
+      checker,
+      factoryBody,
+      "assertMountedProviderPosture"
+    ), false],
     ["stateless C construction", calls.candidateCall, false],
     ["internal H construction", calls.handoffCall, false],
     ["bounded issuer", calls.issuerCall, false]
@@ -1268,6 +1274,10 @@ function expectExactFactoryCallProvenance(
   const candidateBinding = assignedIdentifier(calls.candidateCall);
   const handoffBinding = assignedIdentifier(calls.handoffCall);
   const mountedBinding = assignedIdentifier(calls.binderCall);
+  const postureCheck = orderedCalls[3][1];
+  expect(postureCheck.arguments).toHaveLength(2);
+  expectExpressionPath(postureCheck.arguments[0], `${mountedBinding}.providerAuthorization`, "mounted authorization");
+  expectExpressionPath(postureCheck.arguments[1], `${preparedBinding}.providerPosture`, "mounted provider posture");
   expectExactObjectArgument(calls.handoffCall, {
     ledger: `${preparedBinding}.runtimeHandle.ledger`,
     handoffReader: `${mountedBinding}.handoffReader`
@@ -1328,6 +1338,7 @@ function expectExactFactoryCallProvenance(
   expectExpressionPath(returnedProperties.get("loop"), `${issuerBinding}.loop`, "returned issued loop");
   expectExactFactoryStopTail(
     factoryBody,
+    orderedCalls.length,
     returnedProperties.get("stop"),
     checker
   );
@@ -1346,10 +1357,11 @@ function expectExactFactoryCallProvenance(
 
 function expectExactFactoryStopTail(
   factoryBody: ts.Block,
+  tailStart: number,
   returnedStop: ts.Expression | undefined,
   checker: ts.TypeChecker
 ): void {
-  const tail = factoryBody.statements.slice(6);
+  const tail = factoryBody.statements.slice(tailStart);
   expect(
     [2, 3].includes(tail.length),
     "after R, factory permits only stop memoization state, optional stop callable, and return"
