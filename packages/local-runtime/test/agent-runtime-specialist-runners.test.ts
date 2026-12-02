@@ -185,8 +185,10 @@ describe("untrusted specialist runner", () => {
       expect(response?.status, response?.body).toBe(200);
     }
     try {
+      const header = Buffer.from(JSON.stringify({ alg: "none" })).toString("base64url");
+      const payload = Buffer.from(JSON.stringify({ sub: "fiction" })).toString("base64url");
       await expect(open("approved-model").request("inv_sourced_unlabeled_token",
-        ["eyJhbGciOiJub25lIn0", "eyJzdWIiOiJmaWN0aW9uIn0", "dGVzdHNpZ25hdHVyZQ"].join(".")))
+        `${header}.${payload}.`))
         .rejects.toThrow("contains possible credential material");
       const client = open("approved-model");
       const first = await client.request("inv_mounted_auth_first", "Review available evidence.");
