@@ -68,6 +68,21 @@ describe("sourced investigation ontology gateway", () => {
     expect(result.status).toBe("review-target");
   });
 
+  it.each(["has stated", "WAS_quoted-asSaying"])("allows a speech-act predicate with a leading auxiliary: %s", async predicate => {
+    const f = await fixture();
+    const gateway = await f.gateway();
+    const result = await f.run(gateway, { choiceId: gateway.choices[0]!.id, assertion: { ...assertion, predicate } });
+    expect(result.status).toBe("review-target");
+  });
+
+  it.each(["is pursuing construction", "is open, as reported"])("rejects an underlying fact despite an auxiliary or speech word: %s", async predicate => {
+    const f = await fixture();
+    const gateway = await f.gateway();
+    await expect(f.run(gateway, { choiceId: gateway.choices[0]!.id, assertion: {
+      ...assertion, subjectRef: "Footbridge", predicate
+    } })).rejects.toThrow("speaker as its subject or a speech-act predicate");
+  });
+
   it("rejects an ambiguous quote instead of picking an occurrence", async () => {
     const f = await fixture(`${passage}\n${quote}`);
     const gateway = await f.gateway();
