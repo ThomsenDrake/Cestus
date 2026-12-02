@@ -1,3 +1,11 @@
+const readableTextMediaTypes = new Set([
+  "application/json", "application/yaml", "text/csv", "text/html", "text/markdown", "text/plain"
+]);
+
+export function isReadableIngestionTextMediaType(mediaType: string | undefined): boolean {
+  return readableTextMediaTypes.has(mediaType?.split(";")[0]?.trim().toLowerCase() ?? "");
+}
+
 export function ingestionMediaTypeForPath(sourcePath: string): string {
   const lowerPath = sourcePath.toLowerCase();
 

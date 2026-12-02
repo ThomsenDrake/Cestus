@@ -67,6 +67,7 @@ import { assertSourcedTurnReviewable, createSourcedInvestigationTurnTransfer, so
 import { taskOrchestrationStreamId } from "../../agent/src/task-orchestrator-events.js";
 import type { TaskOrchestratorRunnerDispatchInput } from "../../agent/src/task-orchestrator.js";
 import { FileBlobStore } from "../../ontology/src/blob-store.js";
+import { isReadableIngestionTextMediaType } from "../../ingestion/src/media-type.js";
 import { resolveJurisdictionPack } from "../../prr/src/draft-events.js";
 import { buildGovernanceProjection } from "../../ontology/src/governance-projection.js";
 import { defaultGovernancePolicy } from "../../ontology/src/governance-policy.js";
@@ -1065,8 +1066,8 @@ async function runMountedSourcedInvestigationTaskInternal(
       const byEvidence = new Map(evidence.map(binding => [binding.evidenceId, binding]));
       const passages = await Promise.all([...new Set(actions.choices.map(choice => choice.evidenceId))].map(async evidenceId => {
         const binding = byEvidence.get(evidenceId);
-        if (binding === undefined || binding.mediaType?.split(";")[0] !== "text/plain") {
-          throw mountedConflict("Sourced model review requires selected evidence with readable plain text.");
+        if (binding === undefined || !isReadableIngestionTextMediaType(binding.mediaType)) {
+          throw mountedConflict("Sourced model review requires selected evidence in a readable text format.");
         }
         const bytes = await authority.readSourceArtifact(binding.contentHash);
         const passage = new TextDecoder().decode(bytes).slice(0, 2048);
