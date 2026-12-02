@@ -11,6 +11,7 @@ import {
   type AgentContextPackJsonValue
 } from "../../agent/src/context-packs.js";
 import { buildAgentCockpit } from "../../agent/src/cockpit.js";
+import { byokModelProviders, createByokModelProvider } from "../../agent/src/byok-model-provider.js";
 import {
   buildSelectionManifestHash,
   investigativeRegistrationIdentity,
@@ -38,6 +39,7 @@ import {
 import { buildSpecialistHandoffProjection } from "../../agent/src/specialist-handoff-projection.js";
 import { createAgentRuntime } from "../../agent/src/runtime.js";
 import { FakeModelProvider } from "../../agent/src/provider.js";
+import { SecretMaterial, StaticSecretStore } from "../../agent/src/secret-store.js";
 import { createSourcedInvestigationTurnTransfer } from "../../agent/src/sourced-investigation-turn-transfer.js";
 import type { PrrNegotiationFollowUpApprovalPreviewInput } from "../../agent/src/prr-negotiation-workflow.js";
 import type { ProviderReadinessDto } from "../../agent/src/provider-readiness.js";
@@ -53,6 +55,8 @@ import type { AppendableKnowledgeEvent, KnowledgeEvent, KnowledgeEventOf } from 
 import type { EventLedger } from "../../ontology/src/event-ledger.js";
 import { hasPrecommitGuardedAppend, SQLiteEventLedger } from "../../ontology/src/sqlite-event-ledger.js";
 import { createPortableWorkspace } from "../../workspace/src/index.js";
+import { readOrRecordMountedSourcedProviderAuthorization } from "../src/mounted-sourced-provider-authorization.js";
+import { exactMountedSourcedTurnAppendIds } from "../src/mounted-sourced-turn-currentness.js";
 import {
   consumeMountedSourcedInvestigationDispatch,
   createMountedPrrNegotiationSpecialistRunner,
@@ -111,6 +115,168 @@ afterEach(async () => {
 });
 
 describe("untrusted specialist runner", () => {
+  it("records mounted provider provenance from the first approved turn without reusing its byte approval", async () => {
+    const fixture = await mountedSourcedResidentFactoryFixture();
+    const { ledger, mountedWorkspace } = fixture.handle;
+    if (!hasPrecommitGuardedAppend(ledger) || mountedWorkspace === undefined) throw new Error("Mounted ledger required.");
+    const events = await ledger.readAll();
+    const evidence = events.find((event) =>
+      event.type === "evidence.ingested" && event.payload.evidenceId === fixture.evidenceId);
+    if (evidence === undefined) throw new Error("Mounted evidence required.");
+    const actor = { id: "actor_turn_operator", kind: "human" as const, label: "Turn operator" };
+    const token = "disposable-mounted-provider-test-token";
+    const base = fixture.handle.config;
+    const handler = createLocalRuntimeHttpHandler({
+      config: { ...base, http: { ...base.http, authRequired: true, authToken: token } },
+      actor, now: fixture.now, seedEvents: [],
+      residentIdentityBootstrapForTest: async ({ workspaceId }) => ({
+        schemaVersion: "resident-identity-lifecycle.v1", state: "ready", residentAgentId: "agent_default",
+        workspaceId, initialized: true, eventIds: [],
+        safeMessage: "Resident identity is ready.", allowedRepairActions: []
+      })
+    });
+    const secretStore = new StaticSecretStore({
+      agent_credref_openrouter: SecretMaterial.fromRuntimeValue("placeholder-binding")
+    }, { now: fixture.now });
+    const artifacts = new FileBlobStore(join(mountedWorkspace.paths.derivativeRoot, "mounted-sourced-turns"));
+    const modelFetch = vi.fn(async () => new Response(JSON.stringify({
+      choices: [{ message: { content: "Reviewed." } }]
+    }), { status: 200 }));
+    const policy = { version: "agent-identity-policy-initialized.v1", digest: `sha256:${"1".repeat(64)}` as const };
+    const open = (model: string) => {
+      const provider = createByokModelProvider({ provider: "openrouter", model, secretStore, fetch: modelFetch });
+      const transfer = createSourcedInvestigationTurnTransfer({
+        ledger, provider, now: fixture.now, assertCurrent: () => undefined,
+        artifacts,
+        actor: { id: "agent_default", kind: "agent", label: "Resident Agent" },
+        operatorId: actor.id,
+        workspaceId: mountedWorkspace.workspaceId,
+        runId: fixture.timelineRunId,
+        taskId: fixture.timelineTaskId,
+        destination: byokModelProviders.openrouter.endpoint,
+        sourceEventIds: [evidence.id]
+      });
+      return {
+        resume: transfer.resume,
+        request(invocationId: string, content: string) {
+          const body = { messages: [{ role: "user" as const, content }], tools: [] };
+          return transfer.suspend({
+            ...body, invocationId, runId: fixture.timelineRunId, modelFamily: model,
+            credentialRef: { providerId: "provider_openrouter", credentialRefId: "agent_credref_openrouter", kind: "api-key-bearer" },
+            inputArtifactHash: `sha256:${createHash("sha256").update(JSON.stringify(body)).digest("hex")}`
+          });
+        },
+        read(toolRequestId: string) {
+          return readOrRecordMountedSourcedProviderAuthorization({
+            ledger, transfer, toolRequestId, secretStore, assertCurrent: () => undefined, now: fixture.now,
+            policy
+          });
+        }
+      };
+    };
+    async function approve(request: { readonly toolRequestId: string; readonly previewHash: string }) {
+      const response = await handler({
+        method: "POST", url: `/api/agent/approvals/${request.toolRequestId}/approve`,
+        headers: { authorization: `Bearer ${token}` },
+        body: JSON.stringify({ rationale: "Approve this exact transfer.", approvedPreviewHash: request.previewHash })
+      });
+      expect(response?.status, response?.body).toBe(200);
+    }
+    try {
+      const client = open("approved-model");
+      const first = await client.request("inv_mounted_auth_first", "Review available evidence.");
+      await expect(client.read(first.toolRequestId)).rejects.toThrow("not current");
+      await approve(first);
+      const authorized = await client.read(first.toolRequestId);
+      expect(authorized.configuration.feasibility[0]?.sourceEventIds).toEqual([
+        first.checkpointEventId, authorized.approved.decision.id, authorized.authorizationEventId
+      ].sort());
+      expect(authorized.configuration.endpointPolicies[0]?.sourceEventIds).toEqual([authorized.authorizationEventId]);
+      await appendMountedAttemptBinding(ledger, {
+        taskId: fixture.timelineTaskId, runId: fixture.timelineRunId,
+        attemptId: buildTaskAttemptId({ taskId: fixture.timelineTaskId, runType: "timeline-builder", retryGeneration: 0 }),
+        actor: { id: "agent_default", kind: "agent", label: "Resident Agent" }
+      });
+      const bindEvents = await ledger.readAll();
+      expect(modelFetch).not.toHaveBeenCalled();
+      expect((await client.resume(first.toolRequestId)).status).toBe("completed");
+      const baseline = await ledger.readAll();
+      const checkAppends = (
+        events: readonly KnowledgeEvent[],
+        policyDigest: string = policy.digest,
+        before = baseline
+      ) => exactMountedSourcedTurnAppendIds({
+        events,
+        beforeCount: before.length,
+        workspaceId: mountedWorkspace.workspaceId,
+        taskId: fixture.timelineTaskId,
+        runId: fixture.timelineRunId,
+        policyVersion: policy.version,
+        policyDigest,
+        claimOrdinal: before.findLastIndex((event) => event.type === "agent.task.orchestration.claimed") + 1,
+        readPacket: (hash) => artifacts.get(hash)
+      });
+      const firstInvocation = baseline.slice(bindEvents.length);
+      expect(firstInvocation.map((event) => event.type)).toEqual([
+        "agent.model-invocation.requested", "agent.model-invocation.completed"
+      ]);
+      await expect(checkAppends(baseline, policy.digest, bindEvents))
+        .resolves.toEqual(new Set(firstInvocation.map((event) => event.id)));
+      const second = await client.request("inv_mounted_auth_second", "Review a different question.");
+      const secondRequested = await ledger.readAll();
+      await expect(checkAppends([...bindEvents, secondRequested.at(-1)!], policy.digest, bindEvents))
+        .resolves.toBeUndefined();
+      await expect(client.read(second.toolRequestId)).rejects.toThrow("not current");
+      await approve(second);
+      const reused = await open("approved-model").read(second.toolRequestId);
+      expect(reused.authorizationEventId).toBe(authorized.authorizationEventId);
+      expect(reused.approved.inputArtifactHash).not.toBe(authorized.approved.inputArtifactHash);
+      expect(modelFetch).toHaveBeenCalledTimes(1);
+      expect((await client.resume(second.toolRequestId)).status).toBe("completed");
+      const invocationEvents = await ledger.readAll();
+      const appended = invocationEvents.slice(baseline.length);
+      expect(appended.map((event) => event.type)).toEqual([
+        "agent.tool.requested", "agent.tool.approved", "agent.model-invocation.requested", "agent.model-invocation.completed"
+      ]);
+      await expect(checkAppends(invocationEvents)).resolves.toEqual(new Set(appended.map((event) => event.id)));
+      const acceptedRequest = [...baseline, appended[0]!];
+      await expect(checkAppends(invocationEvents, policy.digest, acceptedRequest))
+        .resolves.toEqual(new Set(appended.slice(1).map((event) => event.id)));
+      await expect(checkAppends(invocationEvents, `sha256:${"2".repeat(64)}`)).resolves.toBeUndefined();
+      await expect(checkAppends(invocationEvents.map((event) => event.type === "agent.model-invocation.requested"
+        ? { ...event, payload: { ...event.payload, runId: "run_foreign_turn" } }
+        : event))).resolves.toBeUndefined();
+      await expect(checkAppends(invocationEvents.map((event) => event.type === "agent.tool.approved" && event.id === reused.approved.decision.id
+        ? { ...event, context: { ...event.context, actor: { ...event.context.actor, id: "actor_foreign_turn" } } }
+        : event))).resolves.toBeUndefined();
+      await expect(checkAppends([...baseline, appended[0]!, appended[2]!, appended[1]!, appended[3]!])).resolves.toBeUndefined();
+      const claimIndex = baseline.findLastIndex((event) => event.type === "agent.task.orchestration.claimed");
+      const staleBaseline = [
+        ...baseline.slice(0, claimIndex),
+        ...appended.slice(0, 2),
+        ...baseline.slice(claimIndex)
+      ];
+      await expect(checkAppends(
+        [...staleBaseline, ...appended.slice(2)], policy.digest, staleBaseline
+      )).resolves.toBeUndefined();
+      const changed = open("changed-model");
+      const overlapping = await client.request("inv_mounted_auth_overlap", "Review another question.");
+      const overlapEvent = (await ledger.readAll()).find((event) => event.id === overlapping.checkpointEventId)!;
+      await expect(checkAppends([...baseline, appended[0]!, overlapEvent, ...appended.slice(1)]))
+        .resolves.toBeUndefined();
+      await expect(changed.read(first.toolRequestId)).rejects.toThrow("not current");
+      const third = await changed.request("inv_mounted_auth_third", "Review available evidence.");
+      await expect(changed.read(third.toolRequestId)).rejects.toThrow("not current");
+      await approve(third);
+      const fresh = await changed.read(third.toolRequestId);
+      expect(fresh.authorizationEventId).not.toBe(authorized.authorizationEventId);
+      expect((await ledger.readAll()).filter((event) => event.type === "agent.provider.mounted-authorized.v1")).toHaveLength(2);
+      expect(modelFetch).toHaveBeenCalledTimes(2);
+    } finally {
+      await handler.close();
+    }
+  });
+
   it.each(["approve", "deny"] as const)("reopens an exact sourced transfer after an HTTP %s decision", async (action) => {
     const fixture = await mountedSourcedResidentFactoryFixture();
     const actor = { id: "actor_turn_operator", kind: "human" as const, label: "Turn operator" };

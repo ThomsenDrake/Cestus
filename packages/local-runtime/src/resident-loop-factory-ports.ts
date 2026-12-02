@@ -36,7 +36,7 @@ const localhostPattern = /\blocalhost\b/i;
 const dnsHostTokenPattern = /(?:^|[^\p{L}\p{N}\p{M}_-])((?:[\p{L}\p{N}\p{M}-]+\.)+[\p{L}\p{N}\p{M}-]+)(?=$|[^\p{L}\p{N}\p{M}_-])/gu;
 const idnaDotEquivalentPattern = /[\u3002\uFF0E\uFF61]/gu;
 const idnaDotEquivalentInOriginalPattern = /[\u3002\uFF0E\uFF61]/u;
-const releasedVersionPattern = /^(?:resident-loop-provider-posture|agent-provider-capability|agent-provider-auth|policy|adapter)\.v[12]$/;
+const releasedVersionPattern = /^(?:(?:resident-loop-provider-posture|agent-provider-capability|agent-provider-auth|policy|adapter)\.v[12]|(?:byok-model-turn|agent-identity-policy-initialized|agent-identity-policy-update)\.v1)$/;
 
 export interface ResidentLoopFactoryPortsInput {
   readonly authorityReadback: ResidentLoopFactoryAuthorityReadback;
@@ -134,6 +134,7 @@ interface ProviderPosture extends WorkspaceBinding, RunBinding {
     readonly providerId: string;
     readonly modelId: string;
     readonly adapterVersion: string;
+    readonly endpointPolicyId: string;
   };
   readonly capability: {
     readonly capabilityId: string;
@@ -194,7 +195,11 @@ export function createResidentLoopFactoryPorts(input: unknown): ResidentLoopFact
       runId: posture.runId
     }),
     providerPosture: Object.freeze({
-      selection: Object.freeze({ ...posture.selection }),
+      selection: Object.freeze({
+        providerId: posture.selection.providerId,
+        modelId: posture.selection.modelId,
+        adapterVersion: posture.selection.adapterVersion
+      }),
       capability: Object.freeze({
         capabilityId: posture.capability.capabilityId,
         capabilityVersion: posture.capability.capabilityVersion,
@@ -228,6 +233,7 @@ export async function createResidentBoundedAgentLoopFactory(
     authorityReadback: prepared.authorityReadback,
     providerPosture: prepared.providerPosture
   });
+  assertMountedProviderPosture(mounted.providerAuthorization, prepared.providerPosture);
   const candidateProvider = createResidentPlanCandidateProvider();
   const handoffProjection = createInternalSpecialistHandoffProjectionPort({
     ledger: prepared.runtimeHandle.ledger,
@@ -249,6 +255,46 @@ export async function createResidentBoundedAgentLoopFactory(
     loop: issued.loop,
     stop: () => (stopPromise ??= prepared.wakeRuntime.stop())
   });
+}
+
+function assertMountedProviderPosture(
+  authorization: {
+    readonly id: string;
+    readonly payload: {
+      readonly providerId: string;
+      readonly modelId: string;
+      readonly adapterVersion: string;
+      readonly endpointPolicyId: string;
+      readonly capabilityHash: string;
+      readonly requestEventId: string;
+      readonly credentialRefId: string;
+      readonly credentialKind: string;
+      readonly approvalEventId: string;
+      readonly turnInputHash: string;
+      readonly approvalPreviewHash: string;
+      readonly feasibilityId: string;
+    };
+  } | undefined,
+  providerPosture: unknown
+): void {
+  if (authorization !== undefined) {
+    const { payload } = authorization;
+    const posture = normalizeProviderPosture(providerPosture);
+    if (payload.providerId !== posture.selection.providerId ||
+      payload.modelId !== posture.selection.modelId ||
+      payload.adapterVersion !== posture.selection.adapterVersion ||
+      payload.endpointPolicyId !== posture.selection.endpointPolicyId ||
+      payload.capabilityHash !== posture.capability.capabilityHash ||
+      payload.requestEventId !== posture.capability.capabilitySourceEventId ||
+      payload.credentialRefId !== posture.credentialReference.credentialRefId ||
+      payload.credentialKind !== posture.credentialReference.credentialKind ||
+      payload.turnInputHash !== posture.binding.promptArtifactHash ||
+      payload.approvalPreviewHash !== posture.binding.approvalPreviewHash ||
+      posture.credentialReference.sourceEventIds.length !== 1 ||
+      posture.credentialReference.sourceEventIds[0] !== payload.approvalEventId ||
+      payload.feasibilityId !== posture.feasibility.feasibilityId ||
+      !posture.feasibility.sourceEventIds.includes(authorization.id)) throw unavailable();
+  }
 }
 
 function normalizeAuthorityReadback(value: unknown): AuthorityReadback {
@@ -319,7 +365,7 @@ function normalizeProviderPosture(value: unknown): ProviderPosture {
   const modelId = requiredSafeText(selection, "modelId");
   const adapterVersion = requiredSafeText(selection, "adapterVersion");
   const selectionPolicyVersion = requiredSafeText(selection, "selectionPolicyVersion");
-  requiredPattern(selection, "endpointPolicyId", endpointPolicyIdPattern);
+  const endpointPolicyId = requiredPattern(selection, "endpointPolicyId", endpointPolicyIdPattern);
   const capabilityId = requiredPattern(capability, "capabilityId", providerIdPattern);
   const capabilitySourceEventId = requiredPattern(capability, "capabilitySourceEventId", eventIdPattern);
   const credentialSourceEventIds = exactFrozenEventIds(credentialReference, "sourceEventIds");
@@ -349,7 +395,8 @@ function normalizeProviderPosture(value: unknown): ProviderPosture {
     selection: Object.freeze({
       providerId,
       modelId,
-      adapterVersion
+      adapterVersion,
+      endpointPolicyId
     }),
     capability: Object.freeze({
       capabilityId,
