@@ -13,6 +13,11 @@ import {
 import { isAgentSecretSafeText } from "../../agent/src/secret-safety.js";
 
 const configurationVersion = "agent-provider-configuration.v1";
+
+export function supportsMountedByokBackend(providerId: string, backendKind: string): boolean {
+  return backendKind === "openai-compatible-api" ||
+    (providerId === "provider_mistral" && backendKind === "mistral-api");
+}
 const hashPattern = /^sha256:[a-f0-9]{64}$/;
 const eventIdPattern = /^evt_[a-zA-Z0-9_-]+$/;
 const capabilityIdPattern = /^provider_[a-zA-Z0-9_-]+$/;
@@ -348,7 +353,7 @@ function validateLane(
 
   if (
     record.lane !== "byok" || record.officialEvidence !== undefined ||
-    capability.backendKind !== "openai-compatible-api" ||
+    !supportsMountedByokBackend(capability.providerId, capability.backendKind) ||
     reference.credentialKind !== "api-key-bearer" ||
     !hasExactStringList(reference.capabilityScopes, ["model-inference"]) ||
     capability.costPolicy !== "metered-api" || capability.approvalProfile !== "remote-byte-transfer-gated" ||

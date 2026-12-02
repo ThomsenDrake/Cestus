@@ -423,7 +423,8 @@ describe("untrusted specialist runner", () => {
   ];
   async function runSourcedHttpCase({
     liveLease, reversed, interleaved, deny, denyGraph, touchRun, mediaType, encoding, failPacketWrite, credential, textOnly
-  }: typeof sourcedHttpCases[number], followup?: "planner" | "live-lease" | "crash" | "canceled" | "expired" | "post-acceptance-crash") {
+  }: typeof sourcedHttpCases[number], followup?: "planner" | "live-lease" | "crash" | "canceled" | "expired" | "post-acceptance-crash" | "advancing-clock" | "null-tool-calls",
+  providerName: "openrouter" | "mistral" = "openrouter", model = "approved-model") {
     const evidenceText = "mounted resident sourced evidence bytes; ArrayBuffer.prototype.resizable; Private key rotation completed";
     const fakeKey = ["sk", "live", "fictional0000000000000000"].join("_");
     const fixture = await mountedSourcedResidentFactoryFixture({
@@ -438,16 +439,26 @@ describe("untrusted specialist runner", () => {
     const operator = { id: "actor_sourced_operator", kind: "human" as const, label: "Sourced operator" };
     const token = "disposable-sourced-transfer-operator-token";
     const config = fixture.handle.config;
-    vi.stubEnv("CESTUS_AGENT_OPENROUTER_MODEL", "approved-model");
-    vi.stubEnv("CESTUS_AGENT_OPENROUTER_API_KEY", "disposable-source-model-key");
+    vi.stubEnv(`CESTUS_AGENT_${providerName.toUpperCase()}_MODEL`, model);
+    vi.stubEnv(`CESTUS_AGENT_${providerName.toUpperCase()}_API_KEY`, "disposable-source-model-key");
     const modelFetch = vi.fn(async (_url: unknown, options: RequestInit) => {
       const body = JSON.parse(String(options.body));
       const packet = JSON.parse(body.messages.find((message: { role: string }) => message.role === "user").content);
+      if (packet.graphReview !== undefined && followup === "null-tool-calls") {
+        expect(body).not.toHaveProperty("tools");
+        return Response.json({ choices: [{ finish_reason: "stop", message: {
+          role: "assistant", tool_calls: null, content: [
+            { type: "thinking", thinking: [{ type: "text", text: "Private fixture reasoning." }] },
+            { type: "text", text: "The operator accepted one sourced assertion." }
+          ]
+        } }] });
+      }
       if (textOnly || packet.graphReview !== undefined) {
         return new Response(JSON.stringify({ choices: [{ message: {
           role: "assistant", content: "The operator accepted one sourced assertion."
         } }] }));
       }
+      if (followup === "advancing-clock") fixture.advanceClock(1_000);
       const [choice] = packet.choices;
       return new Response(JSON.stringify({ choices: [{ message: {
         role: "assistant", content: "Please review this source.",
@@ -624,6 +635,8 @@ describe("untrusted specialist runner", () => {
       expect((await approvalHandler(approval)).status).toBe(409);
       expect(modelFetch).toHaveBeenCalledTimes(1);
       const providerBody = JSON.parse(String(modelFetch.mock.calls[0]?.[1].body));
+      expect(modelFetch.mock.calls[0]?.[0]).toBe(byokModelProviders[providerName].endpoint);
+      expect(providerBody.model).toBe(model);
       expect(providerBody.messages.find((message: { role: string }) => message.role === "user").content)
         .toContain("mounted resident sourced evidence bytes");
       const events = await fixture.handle.ledger.readAll();
@@ -694,6 +707,15 @@ describe("untrusted specialist runner", () => {
         event.payload.runId === runId)).toMatchObject([
         { payload: { residentLoopSuspension: { suspensionCategory: "approval-required" } } }
       ]);
+      if (followup === "advancing-clock") {
+        const checkpoint = events.find(event => event.type === "agent.task.orchestration.checkpointed" &&
+          event.payload.runId === runId);
+        if (checkpoint?.type !== "agent.task.orchestration.checkpointed") throw new Error("Missing graph checkpoint.");
+        const observation = events.find(event => event.id === checkpoint.payload.residentLoopSuspension?.finalObservationEventId);
+        if (observation?.type !== "agent.resident-observation.recorded.v2") throw new Error("Missing checkpoint observation.");
+        expect(Date.parse(observation.context.occurredAt)).toBeGreaterThan(Date.parse(authorization.context.occurredAt));
+        expect(Date.parse(checkpoint.context.occurredAt)).toBeGreaterThanOrEqual(Date.parse(observation.context.occurredAt));
+      }
       expect(events.some(event => event.type === "assertion.accepted")).toBe(false);
       if (!interleaved && !denyGraph) return;
       const graph = events.find(event => event.type === "agent.resident-domain.requested.v1" &&
@@ -906,9 +928,26 @@ describe("untrusted specialist runner", () => {
     await runSourcedHttpCase(testCase);
   });
 
+  it.each(["mistral-large-4", "deepseek-v4-1-flash-1017", "zai-glm-5-3", "zai-glm-5-3-flash"])(
+    "uses the configured Mistral model %s for the mounted sourced approval flow",
+    async (model) => {
+      await runSourcedHttpCase({ liveLease: false, reversed: false, interleaved: false, mediaType: "text/plain" }, undefined, "mistral", model);
+    }
+  );
+
   it("plans after completing a model-backed sourced graph investigation", async () => {
     await runSourcedHttpCase({ liveLease: false, reversed: false, interleaved: true, mediaType: "text/plain" }, "planner");
   }, mountedSourcedMultiWorkflowTimeoutMs);
+
+  it("resumes a sourced graph checkpoint when the clock advances during the first model turn", async () => {
+    await runSourcedHttpCase({ liveLease: false, reversed: false, interleaved: true, mediaType: "text/plain" },
+      "advancing-clock", "mistral", "deepseek-v4-1-flash-1017");
+  });
+
+  it("records the no-tools Mistral summary handoff when tool_calls is null", async () => {
+    await runSourcedHttpCase({ liveLease: false, reversed: false, interleaved: true, mediaType: "text/plain" },
+      "null-tool-calls", "mistral", "zai-glm-5-3");
+  });
 
   it("continues graph review after retried admission", async () => {
     await runSourcedHttpCase({

@@ -11,6 +11,12 @@ credentials, or providers. Older `CESTUS_AGENT_NOUS_*` settings continue to
 serve the legacy one-shot Nous path unless an explicit `NOUS_PORTAL` model
 is configured.
 
+For a mounted sourced investigation on Mistral, configure only the Mistral
+turn provider in that runtime. To compare models, run each investigation in a
+separate runtime configured with its exact `CESTUS_AGENT_MISTRAL_MODEL`.
+Keep the same model configuration when resuming a run: its approvals bind to
+that model and endpoint, and do not carry over to another model.
+
 - ChatGPT: sign in with the official Codex CLI. Set
   `CESTUS_AGENT_CHATGPT_MODEL=gpt-6-astra`. The agent currently shares the
   qualified Codex app-server boundary (Codex CLI 0.153.4). If necessary, set

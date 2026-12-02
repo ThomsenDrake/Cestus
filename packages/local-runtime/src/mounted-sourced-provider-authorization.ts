@@ -6,7 +6,7 @@ import type { createSourcedInvestigationTurnTransfer } from "../../agent/src/sou
 import { hashCanonicalSpecialistHandoffJson } from "../../agent/src/specialist-handoff-manifest.js";
 import type { AppendableKnowledgeEvent } from "../../ontology/src/contracts.js";
 import type { PrecommitGuardedEventLedger } from "../../ontology/src/sqlite-event-ledger.js";
-import { createAgentProviderConfiguration } from "./agent-provider-configuration.js";
+import { createAgentProviderConfiguration, supportsMountedByokBackend } from "./agent-provider-configuration.js";
 
 type Transfer = ReturnType<typeof createSourcedInvestigationTurnTransfer>;
 type Authorization = AppendableKnowledgeEvent<"agent.provider.mounted-authorized.v1">;
@@ -28,7 +28,7 @@ export async function readOrRecordMountedSourcedProviderAuthorization(input: {
   const name = providerId.replace(/^provider_/, "") as ByokModelProviderName;
   const ref = approved.credentialRef;
   if (providerId !== `provider_${name}` || !Object.hasOwn(byokModelProviders, name) ||
-    byokModelProviders[name].kind !== "openai-compatible-api" ||
+    !supportsMountedByokBackend(providerId, byokModelProviders[name].kind) ||
     approved.descriptor.endpointKind !== byokModelProviders[name].kind ||
     approved.destination !== byokModelProviders[name].endpoint ||
     ref.kind !== "api-key-bearer" || ref.credentialRefId !== `agent_credref_${name}` ||
