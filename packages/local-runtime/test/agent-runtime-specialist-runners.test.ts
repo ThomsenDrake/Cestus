@@ -423,7 +423,8 @@ describe("untrusted specialist runner", () => {
   ];
   async function runSourcedHttpCase({
     liveLease, reversed, interleaved, deny, denyGraph, touchRun, mediaType, encoding, failPacketWrite, credential, textOnly
-  }: typeof sourcedHttpCases[number], followup?: "planner" | "live-lease" | "crash" | "canceled" | "expired" | "post-acceptance-crash") {
+  }: typeof sourcedHttpCases[number], followup?: "planner" | "live-lease" | "crash" | "canceled" | "expired" | "post-acceptance-crash",
+  providerName: "openrouter" | "mistral" = "openrouter", model = "approved-model") {
     const evidenceText = "mounted resident sourced evidence bytes; ArrayBuffer.prototype.resizable; Private key rotation completed";
     const fakeKey = ["sk", "live", "fictional0000000000000000"].join("_");
     const fixture = await mountedSourcedResidentFactoryFixture({
@@ -438,8 +439,8 @@ describe("untrusted specialist runner", () => {
     const operator = { id: "actor_sourced_operator", kind: "human" as const, label: "Sourced operator" };
     const token = "disposable-sourced-transfer-operator-token";
     const config = fixture.handle.config;
-    vi.stubEnv("CESTUS_AGENT_OPENROUTER_MODEL", "approved-model");
-    vi.stubEnv("CESTUS_AGENT_OPENROUTER_API_KEY", "disposable-source-model-key");
+    vi.stubEnv(`CESTUS_AGENT_${providerName.toUpperCase()}_MODEL`, model);
+    vi.stubEnv(`CESTUS_AGENT_${providerName.toUpperCase()}_API_KEY`, "disposable-source-model-key");
     const modelFetch = vi.fn(async (_url: unknown, options: RequestInit) => {
       const body = JSON.parse(String(options.body));
       const packet = JSON.parse(body.messages.find((message: { role: string }) => message.role === "user").content);
@@ -624,6 +625,8 @@ describe("untrusted specialist runner", () => {
       expect((await approvalHandler(approval)).status).toBe(409);
       expect(modelFetch).toHaveBeenCalledTimes(1);
       const providerBody = JSON.parse(String(modelFetch.mock.calls[0]?.[1].body));
+      expect(modelFetch.mock.calls[0]?.[0]).toBe(byokModelProviders[providerName].endpoint);
+      expect(providerBody.model).toBe(model);
       expect(providerBody.messages.find((message: { role: string }) => message.role === "user").content)
         .toContain("mounted resident sourced evidence bytes");
       const events = await fixture.handle.ledger.readAll();
@@ -905,6 +908,13 @@ describe("untrusted specialist runner", () => {
   it.each(sourcedHttpCases)("binds the private mounted factory before dispatching the first approved sourced HTTP turn (live lease: $liveLease; reversed evidence: $reversed; interleaved: $interleaved; deny: $deny; graph denial: $denyGraph; same task: $touchRun; media: $mediaType; encoding: $encoding; credential: $credential; text only: $textOnly)", async (testCase) => {
     await runSourcedHttpCase(testCase);
   });
+
+  it.each(["mistral-large-4", "deepseek-v4-1-flash-1017", "zai-glm-5-3", "zai-glm-5-3-flash"])(
+    "uses the configured Mistral model %s for the mounted sourced approval flow",
+    async (model) => {
+      await runSourcedHttpCase({ liveLease: false, reversed: false, interleaved: false, mediaType: "text/plain" }, undefined, "mistral", model);
+    }
+  );
 
   it("plans after completing a model-backed sourced graph investigation", async () => {
     await runSourcedHttpCase({ liveLease: false, reversed: false, interleaved: true, mediaType: "text/plain" }, "planner");
