@@ -84,8 +84,8 @@ describe("sourced investigation ontology gateway", () => {
   });
 
   it.each([
-    ["Vale, Morgan Ellis", "MORGAN ELLIS VALE (Town Office)"],
-    ["Morgan C. Vale (Town Office)", "Vale, Morgan C"]
+    ["Vale, Morgan Ellis", "MORGAN ELLIS VALE"],
+    ["Morgan C. Vale (Town Office)", "Vale, Morgan C (Town Office)"]
   ])("matches speaker name %s to subject %s after normalization", async (sourceActor, subjectRef) => {
     const f = await fixture();
     const gateway = await f.gateway();
@@ -101,6 +101,15 @@ describe("sourced investigation ontology gateway", () => {
     await expect(f.run(gateway, { choiceId: gateway.choices[0]!.id, assertion: {
       ...assertion, subjectRef: "Morgan Vale (Town Office)", predicate: "expects_reopening",
       grounding: { ...grounding, sourceActor: "Morgan Ellis Vale" }
+    } })).rejects.toThrow("speaker as its subject or a speech-act predicate");
+  });
+
+  it("does not conflate similarly named organizations with different qualifiers", async () => {
+    const f = await fixture();
+    const gateway = await f.gateway();
+    await expect(f.run(gateway, { choiceId: gateway.choices[0]!.id, assertion: {
+      ...assertion, subjectRef: "Parks Board (West)", predicate: "expects_reopening",
+      grounding: { ...grounding, sourceActor: "Parks Board (East)" }
     } })).rejects.toThrow("speaker as its subject or a speech-act predicate");
   });
 
