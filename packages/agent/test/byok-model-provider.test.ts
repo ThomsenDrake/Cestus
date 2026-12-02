@@ -85,6 +85,36 @@ describe("BYOK model providers", () => {
     }
   });
 
+  it.each([
+    { content: [], expected: "" },
+    { content: [{ type: "text", text: "Found " }, { type: "text", text: "the contract." }], expected: "Found the contract." }
+  ])("discards Mistral thinking blocks while preserving text and tool calls ($expected)", async ({ content, expected }) => {
+    const request = requestFor("mistral");
+    const provider = createByokModelProvider({
+      provider: "mistral", model: "example",
+      secretStore: new StaticSecretStore({ agent_credref_mistral: SecretMaterial.fromTestValue("fixture-value") }),
+      fetch: async () => Response.json({
+        choices: [{ finish_reason: "tool_calls", message: {
+          content: [
+            ...content.slice(0, 1),
+            { type: "thinking", thinking: [{ type: "text", text: "Private reasoning must not be retained." }] },
+            ...content.slice(1)
+          ],
+          tool_calls: [{
+            type: "function", id: callId, function: { name: "evidence_lookup", arguments: '{"term":"contract"}' }
+          }]
+        } }],
+        usage: chatUsage
+      })
+    });
+    await expect(provider.invokeTurn(request)).resolves.toEqual({
+      message: { role: "assistant", content: expected, toolCalls: [
+        { id: callId, name: "evidence_lookup", argumentsJson: '{"term":"contract"}' }
+      ] },
+      usage: { inputUnits: 20, outputUnits: 10 }
+    });
+  });
+
   it("rechecks approval before fetching, and never exposes errors from the upstream transport", async () => {
     const fetch = vi.fn(async () => { throw new Error("upstream diagnostics"); });
     const request = requestFor("openai");
@@ -97,5 +127,55 @@ describe("BYOK model providers", () => {
     expect(fetch).not.toHaveBeenCalled();
     await expect(provider.invokeTurn(request)).rejects.toThrow("Provider completion is unknown.");
     expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  const summary = "The operator accepted one sourced assertion.";
+  const thinking = { type: "thinking", thinking: [{ type: "text", text: "Private fixture reasoning." }] };
+  const text = { type: "text", text: summary };
+  it.each([
+    { shape: "plain string", message: { content: summary } },
+    { shape: "text and thinking", message: { content: [thinking, text] } },
+    { shape: "reasoning_content", message: { content: summary, reasoning_content: "Private fixture reasoning." } },
+    { shape: "null tool_calls", message: { content: [thinking, text], tool_calls: null } }
+  ])("reads a Mistral no-tools summary with $shape", async ({ message }) => {
+    const request = { ...requestFor("mistral"), tools: [] };
+    const fetch = vi.fn(async (_url: string, init: RequestInit) => {
+      expect(JSON.parse(String(init.body))).not.toHaveProperty("tools");
+      return Response.json({ choices: [{ finish_reason: "stop", message }], usage: chatUsage });
+    });
+    const provider = createByokModelProvider({
+      provider: "mistral", model: "example", fetch,
+      secretStore: new StaticSecretStore({ agent_credref_mistral: SecretMaterial.fromTestValue("fixture-value") })
+    });
+    await expect(provider.invokeTurn(request)).resolves.toMatchObject({
+      message: { role: "assistant", content: summary, toolCalls: [] }
+    });
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { finish: "stop", message: { content: [thinking], reasoning_content: "Private fixture reasoning." }, shape: "thinking" },
+    { finish: "length", message: { content: summary }, shape: "string" },
+    { finish: "content_filter", message: { content: null }, shape: "null" },
+    { finish: "tool_calls", message: { content: null, tool_calls: [{
+      type: "function", id: callId, function: { name: "evidence_lookup", arguments: "{}" }
+    }] }, shape: "null" }
+  ])("fails closed and logs only response shape for a Mistral no-tools summary ending in $finish", async ({ finish, message, shape }) => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      const provider = createByokModelProvider({
+        provider: "mistral", model: "example",
+        secretStore: new StaticSecretStore({ agent_credref_mistral: SecretMaterial.fromTestValue("fixture-value") }),
+        fetch: async () => Response.json({ choices: [{ finish_reason: finish, message }], usage: chatUsage })
+      });
+      await expect(provider.invokeTurn({ ...requestFor("mistral"), tools: [] })).rejects.toMatchObject({ outcome: "invalid-response" });
+      expect(warn).toHaveBeenCalledWith("[cestus] Mistral response rejected", expect.objectContaining({
+        finishReason: finish, content: shape
+      }));
+      expect(JSON.stringify(warn.mock.calls)).not.toContain("Private fixture reasoning.");
+      expect(JSON.stringify(warn.mock.calls)).not.toContain(summary);
+    } finally {
+      warn.mockRestore();
+    }
   });
 });

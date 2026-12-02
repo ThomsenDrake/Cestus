@@ -122,6 +122,7 @@ import { createLocalAgentProviderConfiguration } from "./agent-provider-readines
 import { liveMountedSupervisorLeases } from "./mounted-wake-lifecycle-store.js";
 import { readOrRecordMountedSourcedProviderAuthorization } from "./mounted-sourced-provider-authorization.js";
 import { createResidentLoopFactoryComposition } from "./resident-loop-factory-composition.js";
+import { supportsMountedByokBackend } from "./agent-provider-configuration.js";
 import { createResidentBoundedAgentLoopFactory } from "./resident-loop-factory-ports.js";
 import { createResidentLoopProviderPosture } from "./resident-loop-provider-posture.js";
 import { claimSourcedGraphReview } from "./resident-graph-reclaim.js";
@@ -1067,7 +1068,7 @@ function configuredSourcedTurn(handle: LocalRuntimeHandle, now: () => string, op
     const descriptor = provider.describe();
     const name = descriptor.providerId.replace(/^provider_/, "") as ByokModelProviderName;
     if (descriptor.providerId !== `provider_${name}` || !Object.hasOwn(byokModelProviders, name) ||
-      byokModelProviders[name].kind !== "openai-compatible-api") continue;
+      !supportsMountedByokBackend(descriptor.providerId, byokModelProviders[name].kind)) continue;
     const modelFamily = descriptor.modelFamilies[0];
     const credential = configuration.credentialReferences.find(ref =>
       ref.providerId === descriptor.providerId && ref.credentialKind === "api-key-bearer" && ref.status === "linked");

@@ -1,7 +1,7 @@
 import { isIP } from "node:net";
 import { types } from "node:util";
 import { isAgentSecretSafeText } from "../../agent/src/secret-safety.js";
-import { createAgentProviderConfiguration } from "./agent-provider-configuration.js";
+import { createAgentProviderConfiguration, supportsMountedByokBackend } from "./agent-provider-configuration.js";
 import { inspectMountedProviderAuthority } from "./mounted-provider-authority.js";
 
 const configurationVersion = "agent-provider-configuration.v1";
@@ -206,7 +206,7 @@ function normalizeConfiguration(value: unknown): ProviderConfigurationSnapshot {
   const adapterVersion = capability.adapterVersion;
   const modelId = exactOne(capability.modelFamilies);
   if (
-    capability.backendKind !== "openai-compatible-api" ||
+    !supportsMountedByokBackend(providerId, capability.backendKind) ||
     capability.approvalProfile !== remoteApprovalProfile ||
     capability.costPolicy !== "metered-api" ||
     capability.fakeSupport !== false ||
