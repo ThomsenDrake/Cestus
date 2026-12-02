@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
+import { assertionGroundingSchema } from "./assertion-grounding.js";
 import { documentProcessingPreviewedSchema, documentProcessingApprovedSchema, documentProcessingStateChangedSchema } from "./document-processing-contracts.js";
 import { mistralOcrModel, mistralOcrModelAlias } from "./extraction-contracts.js";
 import { knowledgePayloadSchemas, type KnowledgeV2Type } from "./knowledge-contracts.js";
@@ -53,6 +54,7 @@ const assertionProposedPayloadSchema = z.object({
   object: z.union([z.string(), z.number(), z.boolean(), z.null()]),
   confidence: z.number().min(0).max(1),
   reviewState: z.literal("proposed"),
+  grounding: assertionGroundingSchema.optional(),
   modelProvenance: z.object({
     runId: z.string().regex(/^run_[a-zA-Z0-9_-]+$/),
     invocationId: z.string().regex(/^inv_[a-zA-Z0-9_-]+$/),

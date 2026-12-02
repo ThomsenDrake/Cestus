@@ -52,6 +52,7 @@ import type {
 } from "../../agent/src/wake-supervisor.js";
 import { FileBlobStore } from "../../ontology/src/blob-store.js";
 import type { AppendableKnowledgeEvent, KnowledgeEvent, KnowledgeEventOf } from "../../ontology/src/contracts.js";
+import { buildOntologyWorkspaceReadDto } from "../../ontology/src/ontology-workspace-read.js";
 import type { EventLedger } from "../../ontology/src/event-ledger.js";
 import { hasPrecommitGuardedAppend, SQLiteEventLedger } from "../../ontology/src/sqlite-event-ledger.js";
 import { createPortableWorkspace } from "../../workspace/src/index.js";
@@ -419,19 +420,21 @@ describe("untrusted specialist runner", () => {
     { liveLease: false, reversed: false, interleaved: false, mediaType: "text/csv", encoding: "utf16" },
     { liveLease: false, reversed: false, interleaved: false, mediaType: "text/csv", encoding: "invalid" },
     { liveLease: false, reversed: false, interleaved: false, mediaType: "text/plain", credential: true },
-    { liveLease: false, reversed: false, interleaved: false, mediaType: "text/plain", textOnly: true }
+    { liveLease: false, reversed: false, interleaved: false, mediaType: "text/plain", textOnly: true },
+    { liveLease: false, reversed: false, interleaved: false, mediaType: "text/plain", invalidQuote: true }
   ];
   async function runSourcedHttpCase({
-    liveLease, reversed, interleaved, deny, denyGraph, touchRun, mediaType, encoding, failPacketWrite, credential, textOnly
-  }: typeof sourcedHttpCases[number], followup?: "planner" | "live-lease" | "crash" | "canceled" | "expired" | "post-acceptance-crash" | "advancing-clock" | "null-tool-calls",
+    liveLease, reversed, interleaved, deny, denyGraph, touchRun, mediaType, encoding, failPacketWrite, credential, textOnly, invalidQuote
+  }: typeof sourcedHttpCases[number], followup?: "planner" | "live-lease" | "crash" | "canceled" | "expired" | "post-acceptance-crash" | "advancing-clock" | "null-tool-calls" | "credential-review",
   providerName: "openrouter" | "mistral" = "openrouter", model = "approved-model") {
-    const evidenceText = "mounted resident sourced evidence bytes; ArrayBuffer.prototype.resizable; Private key rotation completed";
+    const evidenceText = "From: Parker Reed\nDate: 2026-04-02\n\nmounted resident sourced evidence bytes; ArrayBuffer.prototype.resizable; Private key rotation completed";
     const fakeKey = ["sk", "live", "fictional0000000000000000"].join("_");
     const fixture = await mountedSourcedResidentFactoryFixture({
       ontologyReviewEvidence: true, mediaType,
       ...(encoding === "utf16" ? { sourceBytes: Buffer.from(`\ufeff${evidenceText}`, "utf16le") } : {}),
       ...(encoding === "invalid" ? { sourceBytes: Buffer.from([0xc3, 0x28]) } : {}),
       ...(credential ? { sourceBytes: Buffer.from(`${fakeKey} ${evidenceText}`) } : {}),
+      ...(encoding === undefined && !credential ? { sourceBytes: Buffer.from(evidenceText, "utf8") } : {}),
       ...(reversed ? { secondEvidence: "undated", contradictionIncludesSecondEvidence: true } : {})
     });
     const taskId = reversed ? fixture.contradictionTaskId : fixture.timelineTaskId;
@@ -465,7 +468,13 @@ describe("untrusted specialist runner", () => {
         tool_calls: [{ id: "call_sourced_review", type: "function", function: {
           name: "select_graph_review_target",
           arguments: JSON.stringify({ choiceId: choice.id, ...(choice.action === "propose" ? {
-            assertion: { predicate: "has-reviewed-record", object: true, confidence: 0.8 }
+            assertion: { predicate: "has-reviewed-record", object: true, confidence: 0.8, grounding: {
+              ...(choice.evidenceId === fixture.evidenceId
+                ? { claimKind: "reported-statement", sourceActor: "Parker Reed", asOfDate: "2026-04-02" }
+                : { claimKind: "documented-fact", sourceActor: null, asOfDate: null }),
+              quote: invalidQuote ? "The footbridge is closed." : choice.evidenceId === fixture.evidenceId
+                ? "mounted resident sourced evidence bytes" : "mounted resident second sourced evidence bytes"
+            } }
           } : {}) })
         } }]
       } }] }));
@@ -552,6 +561,12 @@ describe("untrusted specialist runner", () => {
         item.toolRequestId === awaiting.toolRequestId).sourcedTurnPacket;
       expect(Buffer.byteLength(reviewed.text)).toBe(reviewed.sizeBytes);
       expect(`sha256:${createHash("sha256").update(reviewed.text).digest("hex")}`).toBe(reviewed.packetHash);
+      const stagedMessages = JSON.parse(reviewed.text).turn.messages;
+      expect(stagedMessages[0].content).toContain("as a reported statement");
+      expect(JSON.parse(stagedMessages[1].content).passages.find((entry: { evidenceId: string }) =>
+        entry.evidenceId === fixture.evidenceId).document).toEqual({
+        author: "Parker Reed", date: "2026-04-02"
+      });
       expect(preview.headers["cache-control"]).toBe("no-store");
       const detailUrl = `/api/agent/approvals/${awaiting.toolRequestId}`;
       const detail = await firstHandler({ method: "GET", url: detailUrl, headers });
@@ -640,16 +655,17 @@ describe("untrusted specialist runner", () => {
       expect(providerBody.messages.find((message: { role: string }) => message.role === "user").content)
         .toContain("mounted resident sourced evidence bytes");
       const events = await fixture.handle.ledger.readAll();
-      if (textOnly) {
+      if (textOnly || invalidQuote) {
         expect(events.filter(event => event.type === "agent.model-invocation.completed" &&
           event.payload.runId === runId)).toHaveLength(1);
         expect(events.filter(event => event.type === "agent.task.orchestration.failed" &&
           event.payload.runId === runId)).toMatchObject([{
-          payload: { category: "model-output-invalid", retryable: false, message: expect.stringContaining("no action") }
+          payload: { category: "model-output-invalid", retryable: false, message: expect.stringContaining(invalidQuote ? "supporting quote" : "no action") }
         }]);
         expect((await fixture.handle.ledger.readStream(`agent_task_${taskId}`)).at(-1))
           .toMatchObject({ type: "agent.task.status.changed", payload: { status: "failed" } });
-        expect(events.some(event => event.type === "agent.resident-domain.requested.v1" ||
+        expect(events.some(event => (event.type === "assertion.proposed" && event.context.actor.kind === "agent") ||
+          event.type === "agent.resident-domain.requested.v1" ||
           event.type === "assertion.accepted")).toBe(false);
         return;
       }
@@ -724,6 +740,48 @@ describe("untrusted specialist runner", () => {
         event.payload.claimEventId === claim.id);
       if (graph?.type !== "agent.resident-domain.requested.v1" ||
         release?.type !== "agent.task.orchestration.released") throw new Error("Missing graph approval wait.");
+      const proposal = events.find(event => event.type === "assertion.proposed" && graph.payload.sourceEventIds.includes(event.id));
+      if (proposal?.type !== "assertion.proposed" || proposal.payload.grounding === undefined) {
+        throw new Error("Missing grounded proposal.");
+      }
+      const graphPreview = await approvalHandler({
+        method: "GET", url: `/api/agent/approvals/${graph.payload.logicalLocator.toolRequestId}`, headers
+      });
+      expect(graphPreview.status, graphPreview.body).toBe(200);
+      expect(JSON.parse(graphPreview.body).item.sourcedGraphGrounding).toMatchObject({
+        predicate: proposal.payload.predicate, object: proposal.payload.object,
+        assertionId: proposal.payload.assertionId, evidenceId: proposal.payload.evidenceId, grounding: proposal.payload.grounding
+      });
+      expect(buildOntologyWorkspaceReadDto(events).assertions).toContainEqual(expect.objectContaining({
+        assertionId: proposal.payload.assertionId, citationScope: "passage", grounding: proposal.payload.grounding
+      }));
+      if (followup === "credential-review") {
+        const classification = await approvalHandler({
+          method: "POST", url: "/api/evidence/initial-classification", headers,
+          body: JSON.stringify({ evidenceRef: proposal.payload.evidenceId, tag: "public_safe", rationale: "Synthetic initial classification." })
+        });
+        expect(classification.status, classification.body).toBe(201);
+        const review = await approvalHandler({
+          method: "POST", url: "/api/evidence/governance-reviews", headers,
+          body: JSON.stringify({ evidenceRef: proposal.payload.evidenceId, tag: "credential_risk", action: "add", rationale: "Synthetic source restriction." })
+        });
+        expect(review.status, review.body).toBe(201);
+        const source = await approvalHandler({ method: "GET", url: `/api/evidence/${proposal.payload.evidenceId}/content`, headers });
+        expect(source.status, source.body).toBe(403);
+        const restricted = await approvalHandler({ method: "GET", url: "/api/agent/approvals", headers });
+        expect(restricted.status, restricted.body).toBe(200);
+        const graphItem = Object.values(JSON.parse(restricted.body).queue).flat().find(item =>
+          (item as { toolRequestId?: string })?.toolRequestId === graph.payload.logicalLocator.toolRequestId);
+        expect(graphItem).toBeDefined();
+        expect(graphItem).not.toHaveProperty("sourcedGraphGrounding");
+        const restrictedDetail = await approvalHandler({
+          method: "GET", url: `/api/agent/approvals/${graph.payload.logicalLocator.toolRequestId}`, headers
+        });
+        expect(restrictedDetail.status, restrictedDetail.body).toBe(200);
+        expect(restrictedDetail.body).not.toContain(proposal.payload.grounding.quote);
+        expect(modelFetch).toHaveBeenCalledTimes(1);
+        return;
+      }
       const advanceToGraphDeadline = (offset = 0) => {
         const checkpoint = events.find(event => event.type === "agent.task.orchestration.checkpointed" &&
           event.payload.residentLoopSuspension?.requestEventId === graph.id);
@@ -826,8 +884,18 @@ describe("untrusted specialist runner", () => {
         event.context.causationId === release.id);
       if (reclaim === undefined) throw new Error("Expected a durable graph reclaim.");
       expect(approvedEvents.filter(event => event.type === "assertion.accepted")).toHaveLength(1);
+      expect(buildOntologyWorkspaceReadDto(approvedEvents).assertions).toContainEqual(expect.objectContaining({
+        assertionId: proposal.payload.assertionId, reviewState: "accepted", grounding: proposal.payload.grounding
+      }));
       expect(approvedEvents.filter(event => event.type === "agent.resident-domain.human-approved.v1")).toHaveLength(1);
       expect(approvedEvents.filter(event => event.type === "agent.resident-domain.completed.v1")).toHaveLength(1);
+      if (followup === "planner") {
+        const completedPreview = await approvalHandler({
+          method: "GET", url: `/api/agent/approvals/${graph.payload.logicalLocator.toolRequestId}`, headers
+        });
+        expect(completedPreview.status, completedPreview.body).toBe(200);
+        expect(JSON.parse(completedPreview.body).item).not.toHaveProperty("sourcedGraphGrounding");
+      }
       expect(approvedEvents.some(event => event.type === "agent.specialist-handoff.recorded" &&
         event.payload.runId === runId)).toBe(false);
       expect(approvedEvents.some(event => event.type === "agent.task.orchestration.completed" &&
@@ -938,6 +1006,10 @@ describe("untrusted specialist runner", () => {
   it("plans after completing a model-backed sourced graph investigation", async () => {
     await runSourcedHttpCase({ liveLease: false, reversed: false, interleaved: true, mediaType: "text/plain" }, "planner");
   }, mountedSourcedMultiWorkflowTimeoutMs);
+
+  it("withholds graph grounding after evidence access is revoked", async () => {
+    await runSourcedHttpCase({ liveLease: false, reversed: false, interleaved: true, mediaType: "text/plain" }, "credential-review");
+  });
 
   it("resumes a sourced graph checkpoint when the clock advances during the first model turn", async () => {
     await runSourcedHttpCase({ liveLease: false, reversed: false, interleaved: true, mediaType: "text/plain" },

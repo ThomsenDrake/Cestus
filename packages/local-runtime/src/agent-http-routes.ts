@@ -25,6 +25,7 @@ import {
 import { buildResidentPlanObservationProjectionV2 } from "../../agent/src/plan-observation-projection.js";
 import { sourcedTurnTransferToolId } from "../../agent/src/sourced-investigation-turn-transfer.js";
 import { sourcedTurnPacketPreviewSchema } from "../../agent/src/approval-cockpit.js";
+import { sourcedGraphGroundingPreviewSchema } from "../../agent/src/sourced-graph-grounding-preview.js";
 import type { ActorRef, AppendableKnowledgeEvent, KnowledgeEvent } from "../../ontology/src/contracts.js";
 import { FileBlobStore } from "../../ontology/src/blob-store.js";
 import { mountedWorkspaceCapabilities, type MountedWorkspace } from "../../ingestion/src/mount-contract.js";
@@ -48,7 +49,8 @@ import {
 } from "./agent-runtime-mounted-task.js";
 import type { LocalRuntimeHandle } from "./runtime-factory.js";
 import { serializeMountedTaskArtifactEffect } from "./mounted-task-effect-coordination.js";
-import { decideResidentGraphApproval, readResumableSourcedGraphApproval, residentGraphApprovalCockpitInput } from "./resident-graph-approval.js";
+import { decideResidentGraphApproval, readResidentGraphGrounding, readResumableSourcedGraphApproval, residentGraphApprovalCockpitInput } from "./resident-graph-approval.js";
+import { evidenceAccess } from "./evidence-content.js";
 import {
   inspectPortableWorkspaceCurrentness,
   ResidentSourcedInvestigationLeaseUnavailableError,
@@ -1773,8 +1775,9 @@ async function approvalCockpit(runtime: LocalAgentRuntime, input: HandleAgentHtt
   const cockpit = buildAgentApprovalCockpit(residentGraphApprovalCockpitInput(events, status));
   if (!includePacket) return cockpit;
   const pending = await Promise.all(cockpit.queue.pending.map(async item => {
-    if (item.toolId !== sourcedTurnTransferToolId || input.actor.kind !== "human" ||
+    if (input.actor.kind !== "human" ||
       (typeof includePacket === "string" && item.toolRequestId !== includePacket)) return item;
+    if (item.toolId !== sourcedTurnTransferToolId) return item;
     const request = events.find(event => event.type === "agent.tool.requested" &&
       event.payload.toolRequestId === item.toolRequestId);
     if (request?.type !== "agent.tool.requested") return item;
@@ -1787,7 +1790,23 @@ async function approvalCockpit(runtime: LocalAgentRuntime, input: HandleAgentHtt
       return item;
     }
   }));
-  return { ...cockpit, queue: { ...cockpit.queue, pending } };
+  const needsGrounding = (item: typeof pending[number]) =>
+    input.actor.kind === "human" && item.toolId === "ontology.assertion.accept" &&
+    (typeof includePacket !== "string" || item.toolRequestId === includePacket);
+  if (!pending.some(needsGrounding)) return { ...cockpit, queue: { ...cockpit.queue, pending } };
+
+  const groundingEvents = await input.handle.ledger.readAll();
+  let access: ReturnType<typeof evidenceAccess> | undefined;
+  const authorizedContentHash = (evidenceId: string) =>
+    (access ??= evidenceAccess(groundingEvents)).authorize(evidenceId, input.actor).contentHash;
+  const withGrounding = pending.map(item => {
+    if (!needsGrounding(item)) return item;
+    const grounding = sourcedGraphGroundingPreviewSchema.safeParse(
+      readResidentGraphGrounding(groundingEvents, item.toolRequestId, item.previewHash, authorizedContentHash)
+    );
+    return grounding.success ? { ...item, sourcedGraphGrounding: grounding.data } : item;
+  });
+  return { ...cockpit, queue: { ...cockpit.queue, pending: withGrounding } };
 }
 
 function approvalCockpitFromEvents(

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { sourcedGraphGroundingPreviewSchema } from "./sourced-graph-grounding-preview.js";
 import {
   agentApprovalQueueClassValues,
   buildAgentApprovalQueue,
@@ -161,6 +162,7 @@ export const sourcedTurnPacketPreviewSchema = z.object({
 
 const cockpitItemSchema = z.object({
   sourcedTurnPacket: sourcedTurnPacketPreviewSchema.optional(),
+  sourcedGraphGrounding: sourcedGraphGroundingPreviewSchema.optional(),
   toolRequestId: secretSafeIdentifierSchema("approval cockpit tool request id"),
   runId: secretSafeIdentifierSchema("approval cockpit run id"),
   taskId: secretSafeIdentifierSchema("approval cockpit task id"),
@@ -300,6 +302,7 @@ export interface AgentApprovalCockpitQueueDto {
 
 export interface AgentApprovalCockpitItemDto extends AgentApprovalQueueItemDto {
   readonly sourcedTurnPacket?: z.infer<typeof sourcedTurnPacketPreviewSchema> | undefined;
+  readonly sourcedGraphGrounding?: z.infer<typeof sourcedGraphGroundingPreviewSchema> | undefined;
   readonly requiredApprovalClass: AgentApprovalQueueApprovalClass;
   readonly providerByteTransferNote?: string | undefined;
   readonly staleness: {
