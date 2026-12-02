@@ -1788,11 +1788,12 @@ async function approvalCockpit(runtime: LocalAgentRuntime, input: HandleAgentHtt
       return item;
     }
   }));
+  const groundingEvents = await input.handle.ledger.readAll();
   const withGrounding = (items: typeof cockpit.queue.pending) => items.map(item => {
     if (input.actor.kind !== "human" || item.toolId !== "ontology.assertion.accept" ||
       (typeof includePacket === "string" && item.toolRequestId !== includePacket)) return item;
     const grounding = sourcedGraphGroundingPreviewSchema.safeParse(
-      readResidentGraphGrounding(events, item.toolRequestId, item.previewHash)
+      readResidentGraphGrounding(groundingEvents, input.actor, item.toolRequestId, item.previewHash)
     );
     return grounding.success ? { ...item, sourcedGraphGrounding: grounding.data } : item;
   });
