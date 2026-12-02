@@ -1188,7 +1188,7 @@ export function agentCockpitFromJson(value: unknown): AgentCockpitDto {
 }
 
 export function agentApprovalCockpitFromJson(value: unknown): AgentApprovalCockpitDto {
-  return deepFreeze(agentApprovalCockpitDtoSchema.parse(sanitizeAgentValue(value, true, "queue.*")) as AgentApprovalCockpitDto);
+  return deepFreeze(agentApprovalCockpitDtoSchema.parse(sanitizeAgentValue(value, true, "queue.pending")) as AgentApprovalCockpitDto);
 }
 
 export function agentTaskCreateResultFromJson(value: unknown): AgentTaskCreateResultDto {
@@ -1622,7 +1622,7 @@ function safeAgentObject(value: Record<string, unknown>, redactStrings: boolean,
       (key === "sourcedGraphGrounding" && descriptors.toolId?.value === "ontology.assertion.accept")
     );
     result[safeAgentText(key)] = sanitizeAgentValue(
-      descriptor.value, redactStrings && !exactPreview, key === segment || segment === "*" ? rest.join(".") : undefined
+      descriptor.value, redactStrings && !exactPreview, key === segment ? rest.join(".") : undefined
     );
   }
 

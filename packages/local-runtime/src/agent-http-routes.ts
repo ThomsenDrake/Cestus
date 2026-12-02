@@ -50,6 +50,7 @@ import {
 import type { LocalRuntimeHandle } from "./runtime-factory.js";
 import { serializeMountedTaskArtifactEffect } from "./mounted-task-effect-coordination.js";
 import { decideResidentGraphApproval, readResidentGraphGrounding, readResumableSourcedGraphApproval, residentGraphApprovalCockpitInput } from "./resident-graph-approval.js";
+import { evidenceAccess } from "./evidence-content.js";
 import {
   inspectPortableWorkspaceCurrentness,
   ResidentSourcedInvestigationLeaseUnavailableError,
@@ -1789,21 +1790,23 @@ async function approvalCockpit(runtime: LocalAgentRuntime, input: HandleAgentHtt
       return item;
     }
   }));
+  const needsGrounding = (item: typeof pending[number]) =>
+    input.actor.kind === "human" && item.toolId === "ontology.assertion.accept" &&
+    (typeof includePacket !== "string" || item.toolRequestId === includePacket);
+  if (!pending.some(needsGrounding)) return { ...cockpit, queue: { ...cockpit.queue, pending } };
+
   const groundingEvents = await input.handle.ledger.readAll();
-  const withGrounding = (items: typeof cockpit.queue.pending) => items.map(item => {
-    if (input.actor.kind !== "human" || item.toolId !== "ontology.assertion.accept" ||
-      (typeof includePacket === "string" && item.toolRequestId !== includePacket)) return item;
+  let access: ReturnType<typeof evidenceAccess> | undefined;
+  const authorizedContentHash = (evidenceId: string) =>
+    (access ??= evidenceAccess(groundingEvents)).authorize(evidenceId, input.actor).contentHash;
+  const withGrounding = pending.map(item => {
+    if (!needsGrounding(item)) return item;
     const grounding = sourcedGraphGroundingPreviewSchema.safeParse(
-      readResidentGraphGrounding(groundingEvents, input.actor, item.toolRequestId, item.previewHash)
+      readResidentGraphGrounding(groundingEvents, item.toolRequestId, item.previewHash, authorizedContentHash)
     );
     return grounding.success ? { ...item, sourcedGraphGrounding: grounding.data } : item;
   });
-  const { queue } = cockpit;
-  return { ...cockpit, queue: {
-    ...queue, pending: withGrounding(pending), blocked: withGrounding(queue.blocked),
-    resumable: withGrounding(queue.resumable), stale: withGrounding(queue.stale),
-    denied: withGrounding(queue.denied), completed: withGrounding(queue.completed), failed: withGrounding(queue.failed)
-  } };
+  return { ...cockpit, queue: { ...cockpit.queue, pending: withGrounding } };
 }
 
 function approvalCockpitFromEvents(

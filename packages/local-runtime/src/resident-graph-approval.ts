@@ -3,7 +3,7 @@ import { assertSourcedTurnCredentialSafe } from "../../agent/src/sourced-investi
 import type { ActorRef, KnowledgeEvent, KnowledgeEventOf } from "../../ontology/src/contracts.js";
 import type { EventLedger } from "../../ontology/src/event-ledger.js";
 import { hasPrecommitGuardedAppend, SQLiteEventLedger, type PrecommitGuardedEventLedger } from "../../ontology/src/sqlite-event-ledger.js";
-import { authorizeEvidence, EvidenceContentError } from "./evidence-content.js";
+import { EvidenceContentError } from "./evidence-content.js";
 
 type GraphRequest = KnowledgeEventOf<"agent.resident-domain.requested.v1">;
 
@@ -16,7 +16,12 @@ function isGraphRequest(event: KnowledgeEvent): event is GraphRequest {
     event.payload.logicalLocator.toolVersion === "0.1.0";
 }
 
-export function readResidentGraphGrounding(events: readonly KnowledgeEvent[], actor: ActorRef, toolRequestId: string, previewHash: string) {
+export function readResidentGraphGrounding(
+  events: readonly KnowledgeEvent[],
+  toolRequestId: string,
+  previewHash: string,
+  authorizedContentHash: (evidenceId: string) => string | undefined
+) {
   const requests = events.filter((event): event is GraphRequest =>
     isGraphRequest(event) && event.payload.logicalLocator.toolRequestId === toolRequestId &&
     event.payload.previewHash === previewHash);
@@ -35,7 +40,7 @@ export function readResidentGraphGrounding(events: readonly KnowledgeEvent[], ac
   const { assertionId, evidenceId, subjectRef, predicate, object, grounding } = proposal.payload;
   if (grounding === undefined) return undefined;
   try {
-    if (authorizeEvidence(events, evidenceId, actor).contentHash !== evidence.payload.contentHash) return undefined;
+    if (authorizedContentHash(evidenceId) !== evidence.payload.contentHash) return undefined;
   } catch (error) {
     if (!(error instanceof EvidenceContentError)) throw error;
     return undefined;

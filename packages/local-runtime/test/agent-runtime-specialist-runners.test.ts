@@ -889,6 +889,13 @@ describe("untrusted specialist runner", () => {
       }));
       expect(approvedEvents.filter(event => event.type === "agent.resident-domain.human-approved.v1")).toHaveLength(1);
       expect(approvedEvents.filter(event => event.type === "agent.resident-domain.completed.v1")).toHaveLength(1);
+      if (followup === "planner") {
+        const completedPreview = await approvalHandler({
+          method: "GET", url: `/api/agent/approvals/${graph.payload.logicalLocator.toolRequestId}`, headers
+        });
+        expect(completedPreview.status, completedPreview.body).toBe(200);
+        expect(JSON.parse(completedPreview.body).item).not.toHaveProperty("sourcedGraphGrounding");
+      }
       expect(approvedEvents.some(event => event.type === "agent.specialist-handoff.recorded" &&
         event.payload.runId === runId)).toBe(false);
       expect(approvedEvents.some(event => event.type === "agent.task.orchestration.completed" &&
