@@ -85,6 +85,11 @@ export function AgentApprovalCockpit({
       (artifactRef) => artifactRef.kind === ref.kind && artifactRef.id === ref.id
     ));
   const rationaleMissing = rationale.trim().length === 0;
+  const needsSourcedPacket = selectedItem?.toolId === "agent.provider-byte-transfer.turn";
+  const sourcedPacket = selectedItem?.sourcedTurnPacket;
+  const hasSourcedPacket = sourcedPacket !== undefined &&
+    sourcedPacket.previewHash === selectedItem?.previewHash &&
+    selectedItem.review.artifactRefs.some(ref => ref.hash === sourcedPacket.packetHash);
   const approvalDisabled = selectedItem === undefined
     || !isPendingBucket
     || isTerminal
@@ -94,6 +99,7 @@ export function AgentApprovalCockpit({
     || selectedItem.staleness.approvable === false
     || hasActiveLocks
     || hasBlockingReasons
+    || (needsSourcedPacket && !hasSourcedPacket)
     || rationaleMissing
     || onApprove === undefined
     || decisionState === "submitting";
@@ -160,6 +166,11 @@ export function AgentApprovalCockpit({
                 <div className="space-y-4">
                   <DetailSection title="Review facts">
                     <DetailRow label="What" value={selectedItem.review.what} />
+                    {needsSourcedPacket && (hasSourcedPacket ? (
+                      <pre aria-label="Exact model packet" className="whitespace-pre-wrap break-all">{sourcedPacket.text}</pre>
+                    ) : isPendingBucket ? (
+                      <p>The exact model packet is unavailable. Approval is blocked.</p>
+                    ) : null)}
                     <DetailRow label="Why" value={selectedItem.review.why} />
                     <DetailRow label="What data leaves or changes" value={selectedItem.review.dataLeavesOrChanges} />
                     <DetailRow label="Risk and lock status" value={selectedItem.review.riskAndLockStatus} />

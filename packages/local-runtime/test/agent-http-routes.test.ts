@@ -1709,7 +1709,7 @@ describe("agent HTTP routes", () => {
     expect(created.status, created.body).toBe(200);
 
     const disconnectedManifestPath = `${workspace.manifestPath}.precommit-disconnected`;
-    const disconnectBeforeCommit = (event: Parameters<SQLiteEventLedger["append"]>[0]) => {
+    const disconnectBeforeCommit = (event: Parameters<SQLiteEventLedger["appendWithPrecommitGuard"]>[0]) => {
       if (
         event.type === "agent.task.status.changed" &&
         event.payload.taskId === "task_control_precommit_disconnect" &&

@@ -23,6 +23,8 @@ import {
   inspectMountedArtifactAuthorityOperationForPortableMountedAgentArtifactStores,
   type MountedArtifactAuthorityOperation
 } from "./mounted-artifact-authority-operation.js";
+import { readExactResidentGraphReclaim } from "./resident-graph-reclaim.js";
+import { verifyMountedSourcedTurnBootstrap } from "./mounted-sourced-turn-currentness.js";
 
 export interface BindPortableMountedAgentHandoffInput {
   readonly taskId: string;
@@ -154,6 +156,7 @@ interface DispatchPreludeCursor {
   readonly claimSequence?: number;
   readonly leaseClaimGeneration?: number;
   readonly checkpointEventId?: string;
+  readonly admissionReleaseSequence?: number;
 }
 
 type NormalizedJson =
@@ -630,7 +633,13 @@ async function revalidateIssuedPortableWitness(cursor: CursorState): Promise<voi
       || !phaseHasExpectedPredecessor
       || cursor.canonical !== undefined
       || cursor.modelInvocation !== undefined
-      || Object.keys(cursor.prelude).length !== 0
+      || (Object.keys(cursor.prelude).length !== 0 && (
+        (cursor.binding.runType !== "timeline-builder" && cursor.binding.runType !== "contradiction-finder" &&
+          cursor.binding.runType !== "report-builder") ||
+        cursor.prelude.claimEventId === undefined ||
+        cursor.prelude.checkpointEventId !== undefined ||
+        cursor.prelude.admissionReleaseSequence !== undefined
+      ))
       || cursor.handoffEventIds.length !== 0
       || cursor.accepted === undefined
     ) {
@@ -663,11 +672,40 @@ async function inspectCursor(cursor: CursorState): Promise<void> {
   if (cursor.burned) throw authorityError();
   try {
     assertOriginCurrent(cursor);
-    const events = normalizeLedgerEvents(await cursor.origin.ledger.readAll());
+    const rawEvents = await cursor.origin.ledger.readAll();
+    const events = normalizeLedgerEvents(rawEvents);
     assertOriginCurrent(cursor);
     const encoded = encodeEvents(events);
     if (cursor.accepted === undefined) {
-      const initial = deriveInitialState(events, cursor.binding);
+      const { snapshot, mounted } = cursor.origin;
+      const artifacts = new FileBlobStore(join(mounted.derivativeRoot, "mounted-sourced-turns"));
+      const recovered = await readExactResidentGraphReclaim(rawEvents, {
+        ...cursor.binding, runId: cursor.binding.approvedRunId
+      }, snapshot.highWaterMark, {
+        workspaceId: snapshot.workspaceId, policyVersion: snapshot.policyVersion, policyDigest: snapshot.policyDigest,
+        readPacket: hash => artifacts.get(hash)
+      });
+      assertOriginCurrent(cursor);
+      const bootstrapEvents = new Set<string>();
+      if (rawEvents[snapshot.highWaterOrdinal - 1]?.type === "agent.provider.mounted-authorized.v1") {
+        const bootstrap = await verifyMountedSourcedTurnBootstrap({
+          events: rawEvents,
+          workspaceId: snapshot.workspaceId,
+          taskId: cursor.binding.taskId,
+          runId: cursor.binding.approvedRunId,
+          policyVersion: snapshot.policyVersion,
+          policyDigest: snapshot.policyDigest,
+          authorizationOrdinal: snapshot.highWaterOrdinal,
+          readPacket: hash => artifacts.get(hash)
+        });
+        if (bootstrap?.authorization.id !== snapshot.highWaterMark ||
+          bootstrap.claim.payload.attemptId !== cursor.binding.attemptId ||
+          bootstrap.claim.payload.runType !== cursor.binding.runType ||
+          bootstrap.claim.payload.retryGeneration !== cursor.binding.retryGeneration) throw authorityError();
+        for (const event of [bootstrap.request, bootstrap.decision, bootstrap.authorization]) bootstrapEvents.add(event.id);
+        assertOriginCurrent(cursor);
+      }
+      const initial = deriveInitialState(events, cursor.binding, recovered, bootstrapEvents);
       cursor.phase = initial.phase;
       cursor.canonical = initial.canonical;
       cursor.modelInvocation = initial.modelInvocation;
@@ -813,7 +851,12 @@ function artifactStoreOperationError(): Error {
   return new Error("Mounted handoff artifact store operation failed.");
 }
 
-function deriveInitialState(events: readonly NormalizedJson[], binding: RunBinding): {
+function deriveInitialState(
+  events: readonly NormalizedJson[],
+  binding: RunBinding,
+  recovered?: Awaited<ReturnType<typeof readExactResidentGraphReclaim>>,
+  bootstrapEvents: ReadonlySet<string> = new Set()
+): {
   readonly phase: CursorPhase;
   readonly canonical: CanonicalHandoffBinding | undefined;
   readonly modelInvocation: ModelInvocationCursor | undefined;
@@ -828,6 +871,19 @@ function deriveInitialState(events: readonly NormalizedJson[], binding: RunBindi
   let lastRelevantEventId: string | undefined;
   const handoffEventIds: string[] = [];
   for (const event of events) {
+    const id = normalizedOwnDataRecord(event).id;
+    if (typeof id === "string" && (recovered?.residentEventIds.has(id) || bootstrapEvents.has(id))) continue;
+    if (recovered !== undefined && id === recovered.reclaim.id) {
+      if (prelude.claimEventId !== recovered.original.id) throw authorityError();
+      prelude = Object.freeze({
+        ...prelude,
+        claimEventId: recovered.reclaim.id,
+        claimSequence: recovered.reclaim.sequence,
+        leaseClaimGeneration: recovered.reclaim.payload.leaseClaimGeneration,
+        checkpointEventId: recovered.checkpoint.id
+      });
+      continue;
+    }
     const nextPrelude = advanceDispatchPrelude(phase, prelude, event, binding, lastRelevantEventId);
     if (nextPrelude !== undefined) {
       prelude = nextPrelude;
@@ -1258,7 +1314,8 @@ function advanceDispatchPrelude(
   }
   if (
     record.type !== "agent.task.orchestration.claimed" &&
-    record.type !== "agent.task.orchestration.checkpointed"
+    record.type !== "agent.task.orchestration.checkpointed" &&
+    record.type !== "agent.task.orchestration.released"
   ) {
     return undefined;
   }
@@ -1291,9 +1348,25 @@ function advanceDispatchPrelude(
   ) {
     throw authorityError();
   }
+  if (record.type === "agent.task.orchestration.released") {
+    if (prior.claimEventId === undefined || prior.checkpointEventId !== undefined ||
+      prior.admissionReleaseSequence !== undefined ||
+      record.sequence !== prior.claimSequence! + 1 ||
+      payload.leaseClaimGeneration !== prior.leaseClaimGeneration ||
+      (payload.releaseReason !== "wake-admission-failed" && payload.releaseReason !== "transfer-suspension-failed") ||
+      payload.checkpointEventId !== undefined || payload.releasedBy !== "agent_default" ||
+      payload.claimEventId !== prior.claimEventId || context.causationId !== prior.claimEventId) {
+      throw authorityError();
+    }
+    return Object.freeze({ ...prior, admissionReleaseSequence: record.sequence });
+  }
   if (record.type === "agent.task.orchestration.claimed") {
     if (
-      prior.claimEventId !== undefined
+      (prior.claimEventId !== undefined && (
+        prior.admissionReleaseSequence === undefined ||
+        record.sequence !== prior.admissionReleaseSequence + 1 ||
+        payload.leaseClaimGeneration !== prior.leaseClaimGeneration! + 1
+      ))
       || prior.checkpointEventId !== undefined
       || predecessor === undefined
       || context.causationId !== predecessor
@@ -1313,6 +1386,7 @@ function advanceDispatchPrelude(
   }
   if (
     prior.claimEventId === undefined
+    || prior.admissionReleaseSequence !== undefined
     || prior.checkpointEventId !== undefined
     || record.sequence !== prior.claimSequence! + 1
     || payload.runId !== binding.approvedRunId

@@ -326,6 +326,18 @@ const replanCandidate = deepFreeze({
 });
 
 describe("resident plan candidate provider", () => {
+  it("accepts a canonically sorted sourced plan with an authority anchor inside its sources", async () => {
+    const module = await candidateApi();
+    const proposedPlan = { ...initialPlan, runMode: "timeline-builder", sourceEventIds: ["evt_source_002", "evt_source_003"] };
+    expect(() => parseCandidate(module, deepFreeze({ ...initialCandidate, proposedPlan }))).not.toThrow();
+    expect(() => parseCandidate(module, deepFreeze({
+      ...initialCandidate, proposedPlan: { ...proposedPlan, sourceEventIds: ["evt_source_003"] }
+    }))).toThrow(/candidate/i);
+    expect(() => parseCandidate(module, deepFreeze({
+      ...initialCandidate, proposedPlan: { ...proposedPlan, runMode: "evidence-triage" }
+    }))).toThrow(/candidate/i);
+  });
+
   it("returns deeply frozen exact initial and replan candidates through the sole parser boundary", async () => {
     const priorValidation = validateKnowledgeEvent(priorPlan);
     const observationValidation = validateKnowledgeEvent(observation);

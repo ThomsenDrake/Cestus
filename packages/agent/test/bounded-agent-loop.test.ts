@@ -75,6 +75,7 @@ type IssuedLoop = {
   readonly loop: {
     readonly advance: (candidate: unknown) => Promise<unknown>;
     readonly resume: (input: unknown) => Promise<unknown>;
+    readonly resumeApprovedGraph: (input: unknown) => Promise<unknown>;
   };
 };
 
@@ -142,6 +143,8 @@ interface HarnessOptions {
   readonly budgetField?: BudgetField;
   readonly overBudget?: boolean;
   readonly approvalRereadStage?: ApprovalRereadStage;
+  readonly graphReview?: boolean;
+  readonly reclaimedPreviewHash?: string;
 }
 
 interface IssuedCapabilityHarness {
@@ -149,6 +152,7 @@ interface IssuedCapabilityHarness {
   readonly binding: Readonly<Record<string, unknown>>;
   readonly initialCandidate: Readonly<Record<string, unknown>>;
   readonly resumeInput: Readonly<Record<string, unknown>>;
+  readonly graphResumeInput: Readonly<Record<string, unknown>>;
   readonly expectedResult: Readonly<Record<string, unknown>>;
   readonly releasedCheckpointReadback: Readonly<Record<string, unknown>>;
   readonly effects: BoundaryEffects;
@@ -163,6 +167,37 @@ interface IssuedCapabilityHarness {
 }
 
 describe("bounded resident agent loop", () => {
+  it.each(["exact", "request mismatch", "preview mismatch", "approval mismatch"] as const)(
+    "resumes the original graph request only with its exact approval (%s)",
+    async (scenario) => {
+      const harness = createIssuedCapabilityHarness({
+        branch: "approval-required",
+        graphReview: true,
+        ...(scenario === "approval mismatch" ? { reclaimedPreviewHash: hash("5") } : {})
+      });
+      const { loop } = await issueLoop(await boundedLoopApi(), harness);
+      await loop.advance(harness.initialCandidate);
+      const result = loop.resumeApprovedGraph(deepFreeze({
+        ...harness.graphResumeInput,
+        ...(scenario === "request mismatch" ? { requestEventId: "evt_other_request" } : {}),
+        ...(scenario === "preview mismatch" ? { previewHash: hash("5") } : {})
+      }));
+      if (scenario === "exact") {
+        await expect(result).resolves.toMatchObject({
+          stage: "completed",
+          requestEventId: harness.graphResumeInput.requestEventId,
+          approvedPreviewHash: harness.graphResumeInput.previewHash
+        });
+      } else {
+        await expect(result).rejects.toThrow("bounded resident agent loop is unavailable");
+      }
+      expect(harness.effects.gatewayInvocation).toBe(scenario === "exact" ? 1 : 0);
+      expect(harness.trace.filter((entry) => entry === "G.requestFreshAuthorized")).toHaveLength(1);
+      expect(harness.trace).not.toContain("C.createReplanCandidate");
+      harness.assertSettled();
+    }
+  );
+
   it("completes only from exact H full readback under all ten replayed budgets", async () => {
     const preflight = createIssuedCapabilityHarness();
     await preflight.exercisePositiveControl();
@@ -520,7 +555,7 @@ async function issueLoop(
   expect(loop).toBeTypeOf("object");
   expect(loop).not.toBeNull();
   if (loop === null || typeof loop !== "object") throw new Error("bounded loop control is unavailable");
-  expectExactFrozenDataSurface(loop, ["advance", "resume"], "loop controls");
+  expectExactFrozenDataSurface(loop, ["advance", "resume", "resumeApprovedGraph"], "loop controls");
   expect(Reflect.get(loop, "advance")).toBeTypeOf("function");
   expect(Reflect.get(loop, "resume")).toBeTypeOf("function");
   return raw as IssuedLoop;
@@ -739,7 +774,7 @@ function createIssuedCapabilityHarness(
     branch === "approval-required" ||
     branch === "effect-outcome-unknown-human";
   const plannedTool = deepFreeze({
-    toolId: humanBranch ? "legacy.staging.approve" : "legacy.staging.execute",
+    toolId: options.graphReview ? "ontology.assertion.accept" : humanBranch ? "legacy.staging.approve" : "legacy.staging.execute",
     toolVersion: "0.1.0",
     allowlistEntryHash: hash("8"),
     sideEffectClass: humanBranch ? "ledger-review" as const : "ledger-proposal" as const,
@@ -1398,6 +1433,10 @@ function createIssuedCapabilityHarness(
     approvedPreviewHash: gatewayPreviewHash
   });
   const approvedReread = deepFreeze({ ...approved });
+  const reclaimedApproval = deepFreeze({
+    ...approved,
+    approvedPreviewHash: options.reclaimedPreviewHash ?? gatewayPreviewHash
+  });
   const replanRequested = deepFreeze({
     authorizationKind: "automatic-policy",
     stage: "requested",
@@ -1542,11 +1581,12 @@ function createIssuedCapabilityHarness(
     async executeFreshAuthorized(this: unknown, authorized: unknown) {
       beginBoundary("G.executeFreshAuthorized", this, gateway);
       const resumedExecution = authorized === replanRequested;
+      const graphExecution = options.graphReview && authorized === reclaimedApproval;
       const allowedInitialAuthorization =
         branch === "effect-outcome-unknown-human"
           ? authorized === approved
           : branch === "effect-outcome-unknown-automatic" && authorized === requested;
-      if (freshExecutionUsed || (!resumedExecution && !allowedInitialAuthorization)) {
+      if (freshExecutionUsed || (!resumedExecution && !allowedInitialAuthorization && !graphExecution)) {
         throw new Error("gateway execution requires the exact fresh authorization");
       }
       freshExecutionUsed = true;
@@ -1563,6 +1603,10 @@ function createIssuedCapabilityHarness(
       const authorization = resumedExecution ? replanRequested : requested;
       const unknown = !resumedExecution && branch.startsWith("effect-outcome-unknown");
       effects.ledgerAppend += unknown ? 1 : 3;
+      if (graphExecution) {
+        issuedToolMaterials.set(completedReread, approvalRereadToolMaterials.completed!);
+        return await finishBoundary(completedReread);
+      }
       if (unknown) {
         unknownExecutionClaimed = true;
         await Promise.resolve();
@@ -1753,6 +1797,13 @@ function createIssuedCapabilityHarness(
         resultEventId: currentReplayEvents.at(-1)?.id,
         releaseEventId: "evt_orchestration_release"
       });
+    },
+    async reauthorizeAcceptedGraphApproval(this: unknown, anchor: unknown, token: unknown) {
+      beginBoundary("W.reauthorizeAcceptedGraphApproval", this, mountedAuthority);
+      if (!options.graphReview || !sameResumeLocator(anchor, binding) || token !== activeToken) {
+        throw new Error("W graph approval requires an exact reclaim token");
+      }
+      return await finishBoundary(reclaimedApproval);
     },
     async reclaimAndReverify(this: unknown, anchor: unknown) {
       beginBoundary("W.reclaimAndReverify", this, mountedAuthority);
@@ -2065,6 +2116,11 @@ function createIssuedCapabilityHarness(
     binding,
     initialCandidate,
     resumeInput,
+    graphResumeInput: deepFreeze({
+      ...resumeLocator,
+      requestEventId: requested.requestEventId,
+      previewHash: gatewayPreviewHash
+    }),
     get expectedResult() {
       return expectedResult;
     },

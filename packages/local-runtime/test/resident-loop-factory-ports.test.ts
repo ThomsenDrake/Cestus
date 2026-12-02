@@ -281,6 +281,50 @@ describe("resident loop factory ports", () => {
     }
   });
 
+  it("binds the mounted graph-review capability before a proposal is selected", async () => {
+    const fixture = await mountedFactoryFixture("sourced-target-free", { sourced: true });
+    const events = await fixture.handle.ledger.readAll();
+    const evidence = events.find((event) => event.type === "evidence.ingested")!;
+    const { taskId, attemptId, runId } = fixture.providerPosture.run;
+    const domainExecution = await dispatcherDefault.createPackageOwnedResidentDomainExecutionCapability(
+      Object.freeze({
+        kind: "accepted-graph-review",
+        workspaceId: fixture.providerPosture.workspace.workspaceId,
+        residentAgentId: "agent_default",
+        taskId,
+        context: Object.freeze({
+          ledger: fixture.handle.ledger,
+          attemptId,
+          runId,
+          reviewer: Object.freeze({ id: "actor_factory_ports", kind: "human", label: "Factory ports" }),
+          reviewerRationaleDraft: "Review the proposed assertion against the selected evidence.",
+          selectedEvidence: Object.freeze([Object.freeze({
+            evidenceId: evidence.payload.evidenceId,
+            evidenceEventId: evidence.id,
+            contentHash: evidence.payload.contentHash
+          })])
+        })
+      })
+    );
+    expect(events.some((event) => event.type === "assertion.proposed")).toBe(false);
+    expect(events.find((event) => event.id === fixture.authorityReadback.provider.highWaterMark)?.type)
+      .toBe("agent.task.orchestration.claimed");
+
+    const factory = await boundedFactory();
+    const input = Object.freeze({ ...fixture.factoryInput, domainExecution });
+    await expect(factory(Object.freeze({
+      ...input, authorityReadback: Object.freeze({ ...fixture.authorityReadback })
+    }))).rejects.toThrow(/exact unconsumed Core authority/);
+
+    const issued = await factory(input);
+    try {
+      expect(issued.metadata.run).toEqual({ taskId, attemptId, runId });
+      expect(issued.metadata.workspace.highWaterMark).toBe(fixture.authorityReadback.provider.highWaterMark);
+    } finally {
+      await issued.stop();
+    }
+  });
+
   it("runs createResidentBoundedAgentLoopFactory against the real mounted fixture", async () => {
     const fixture = await mountedFactoryFixture(
       "record29-real-mounted",
@@ -308,11 +352,12 @@ describe("resident loop factory ports", () => {
       const issued = await factory(fixture.factoryInput);
 
       assertExactFrozenOwnDataSurface(issued, ["loop", "metadata", "stop"]);
-      assertExactFrozenOwnDataSurface(issued.loop, ["advance", "resume"]);
+      assertExactFrozenOwnDataSurface(issued.loop, ["advance", "resume", "resumeApprovedGraph"]);
       for (const operation of [
         issued.stop,
         issued.loop.advance,
-        issued.loop.resume
+        issued.loop.resume,
+        issued.loop.resumeApprovedGraph
       ]) {
         expect(typeof operation).toBe("function");
         expect(types.isProxy(operation)).toBe(false);
@@ -663,6 +708,7 @@ type FactoryProduct = {
   readonly loop: {
     readonly advance: (...args: unknown[]) => unknown;
     readonly resume: (...args: unknown[]) => unknown;
+    readonly resumeApprovedGraph: (...args: unknown[]) => unknown;
   };
   readonly stop: () => Promise<void>;
 };
@@ -676,6 +722,7 @@ type MountedFactoryOptions = Readonly<{
   exactStopFailure?: Error;
   completeHandoff?: boolean;
   abstractAutomaticLegacy?: boolean;
+  sourced?: boolean;
 }>;
 type MountedFactoryFixture = {
   readonly handle: LocalRuntimeHandle;
@@ -739,7 +786,7 @@ async function mountedFactoryFixture(
   const taskId = "task_factory_ports";
   const attemptId = `attempt_${"a".repeat(64)}`;
   const runId = "run_factory_ports";
-  const runType = "evidence-triage" as const;
+  const runType = options.sourced === true ? "timeline-builder" : "evidence-triage";
   const handoffLifecycle = Object.freeze({
     taskId,
     attemptId,
@@ -798,7 +845,7 @@ async function mountedFactoryFixture(
     runType,
     retryGeneration: 0
   });
-  const completedHandoff = options.completeHandoff === true
+  const completedHandoff = options.completeHandoff === true && runType === "evidence-triage"
     ? await appendExactCompletedFactoryHandoff({
       handle,
       operation,
@@ -924,7 +971,7 @@ async function seedMountedFactoryClaim(
     readonly taskId: string;
     readonly attemptId: string;
     readonly runId: string;
-    readonly runType: "evidence-triage";
+    readonly runType: "evidence-triage" | "timeline-builder";
   }>
 ): Promise<KnowledgeEvent> {
   const { taskId, attemptId, runType } = binding;

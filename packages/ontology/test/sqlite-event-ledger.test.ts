@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import { ConcurrencyConflictError, isConcurrencyConflict } from "../src/event-ledger.js";
-import { openReadOnlyEventLedger, SQLiteEventLedger } from "../src/sqlite-event-ledger.js";
+import { guardedDecisionEventId, openReadOnlyEventLedger, SQLiteEventLedger } from "../src/sqlite-event-ledger.js";
 import { describeEventLedgerContract, evidenceEvent } from "./ledger-contract.test-helper.js";
 
 const dirs: string[] = [];
@@ -137,6 +137,56 @@ describe("SQLiteEventLedger", () => {
     });
     expect(committed.sequence).toBe(1);
     ledger.close();
+  });
+
+  it("rolls back all guarded batch events and their decision receipt when the guard fails", async () => {
+    const ledger = new SQLiteEventLedger(dbPath());
+    try {
+      const events = [evidenceEvent("ev_guarded_batch_first"), evidenceEvent("ev_guarded_batch_second")];
+      const options = { decisionId: "guarded_batch", expectedGlobalEventCount: 0 };
+      const guardFailure = new Error("mounted workspace is no longer current");
+      await expect(ledger.appendBatchWithPrecommitGuard(events, options, () => {
+        throw guardFailure;
+      })).rejects.toBe(guardFailure);
+      expect(await ledger.readAll()).toEqual([]);
+
+      const committed = await ledger.appendBatchWithPrecommitGuard(events, options, () => undefined);
+      expect(committed).toHaveLength(2);
+      await expect(ledger.appendBatchWithPrecommitGuard(events, options, () => {
+        throw new Error("replay must not attempt a second commit");
+      })).resolves.toEqual(committed);
+      expect(await ledger.readAll()).toEqual(committed);
+    } finally {
+      ledger.close();
+    }
+  });
+
+  it("replays a linked guarded decision after reopening without another write", async () => {
+    const path = dbPath();
+    const options = { decisionId: "linked_guarded_batch", expectedGlobalEventCount: 0 };
+    const first = evidenceEvent("ev_linked_first");
+    const second = evidenceEvent("ev_linked_second");
+    const eventId = guardedDecisionEventId(options.decisionId, 0);
+    const events = [first, { ...second, context: { ...second.context, causationId: eventId } }];
+    const ledger = new SQLiteEventLedger(path);
+    const stale = () => { throw new Error("stale mount"); };
+    const committed = await (async () => {
+      await expect(ledger.appendLinkedBatchWithPrecommitGuard(events, options, stale)).rejects.toThrow("stale mount");
+      expect(await ledger.readAll()).toEqual([]);
+      return await ledger.appendLinkedBatchWithPrecommitGuard(events, options, () => undefined);
+    })().finally(() => ledger.close());
+    expect(committed[0]?.id).toBe(eventId);
+    expect(committed[1]?.context.causationId).toBe(eventId);
+    const reopened = new SQLiteEventLedger(path);
+    try {
+      await expect(reopened.appendLinkedBatchWithPrecommitGuard(events, options, stale)).resolves.toEqual(committed);
+      await expect(reopened.appendLinkedBatchWithPrecommitGuard([first], options, stale)).rejects.toThrow(
+        "decision identity already has different content"
+      );
+      expect(await reopened.readAll()).toEqual(committed);
+    } finally {
+      reopened.close();
+    }
   });
 
   it("commits a guarded append through the canonical event path after its guard succeeds", async () => {

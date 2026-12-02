@@ -182,11 +182,16 @@ export class KnowledgeService {
       );
     const denied = new Set<string>();
     const allowedAssertions = new Set<string>();
+    const resolvedCitations = new Set<string>();
     for (const event of events) {
       if (event.type === "knowledge.proposed") {
         try {
-          for (const citation of event.payload.evidence)
+          for (const citation of event.payload.evidence) {
+            const key = JSON.stringify(citation);
+            if (resolvedCitations.has(key)) continue;
             await this.options.resolveCitation(citation, actor);
+            resolvedCitations.add(key);
+          }
           allowedAssertions.add(event.payload.assertionId);
         } catch {
           event.payload.evidence.forEach((e) => denied.add(e.evidenceId));

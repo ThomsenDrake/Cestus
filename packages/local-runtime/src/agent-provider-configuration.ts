@@ -31,7 +31,7 @@ const localhostPattern = /\blocalhost\b/i;
 const dnsHostTokenPattern = /(?:^|[^\p{L}\p{N}\p{M}_-])((?:[\p{L}\p{N}\p{M}-]+\.)+[\p{L}\p{N}\p{M}-]+)(?=$|[^\p{L}\p{N}\p{M}_-])/gu;
 const idnaDotEquivalentPattern = /[\u3002\uFF0E\uFF61]/gu;
 const idnaDotEquivalentInOriginalPattern = /[\u3002\uFF0E\uFF61]/u;
-const releasedVersionPattern = /^(?:agent-provider-auth|policy|adapter)\.v1$/;
+const releasedVersionPattern = /^(?:agent-provider-auth|policy|adapter|byok-model-turn|agent-identity-policy-initialized|agent-identity-policy-update)\.v1$/;
 
 export type ProviderConfigurationLane = "byok" | "local-engine" | "official-harness";
 
