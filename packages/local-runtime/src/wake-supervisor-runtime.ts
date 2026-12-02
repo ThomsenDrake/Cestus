@@ -121,7 +121,7 @@ export type ResidentSourcedInvestigationTask = ResidentAdmittedLocalTask & (
 export interface ResidentSourcedInvestigationExecutionPort {
   execute(
     task: ResidentSourcedInvestigationTask,
-    handoff: FactoryPortableMountedAgentHandoffProducerResultV1
+    acquireHandoff: () => Promise<FactoryPortableMountedAgentHandoffProducerResultV1>
   ): Promise<unknown>;
 }
 
@@ -397,24 +397,27 @@ export function createResidentSupervisionRuntime(
           }
           const operationTimestamp = input.now();
           const operationNow = () => operationTimestamp;
-          const issued = wakeRuntime ?? await issueWakeRuntime(`sourced_${task.runId}`, operationNow);
-          if (wakeStatus === undefined) {
-            const started = await issued.supervision.start();
-            wakeStatus = started.status;
-            if (started.outcome !== "accepted") {
-              await issued.stop().catch(() => undefined);
-              wakeStatus = undefined;
-              forgetWakeRuntime(issued);
-              throw new Error("Resident supervision lease is unavailable for sourced investigation.");
-            }
-          }
           activeCycle = true;
           activeTaskId = task.taskId;
-          const cycle = (async () => {
+          const cycle = execution.execute(task, async () => {
+            const issued = wakeRuntime ?? await issueWakeRuntime(`sourced_${task.runId}`, operationNow);
+            if (wakeStatus === undefined) {
+              try {
+                const started = await issued.supervision.start();
+                if (started.outcome !== "accepted") {
+                  throw new Error("Resident supervision lease is unavailable for sourced investigation.");
+                }
+                wakeStatus = started.status;
+              } catch (error) {
+                await issued.stop().catch(() => undefined);
+                forgetWakeRuntime(issued);
+                throw error;
+              }
+            }
             const handoff = await issuer(issued, task);
             sourcedHandoffWakeRuntime = issued;
-            return await execution.execute(task, handoff);
-          })();
+            return handoff;
+          });
           const trackedCycle = Object.freeze({ taskId: task.taskId, promise: cycle });
           sourcedExecutionCycle = trackedCycle;
           try {

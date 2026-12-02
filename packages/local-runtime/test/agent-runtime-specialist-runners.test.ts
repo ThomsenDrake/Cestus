@@ -1811,14 +1811,28 @@ describe("untrusted specialist runner", () => {
     await expect(contender.executeSourcedInvestigation(task)).rejects.toThrow(
       "Resident supervision lease is unavailable for sourced investigation."
     );
+    const blocked = await fixture.handle.ledger.readAll();
+    const claim = blocked.find(event => event.type === "agent.task.orchestration.claimed" &&
+      event.payload.taskId === task.taskId);
+    expect(claim).toBeDefined();
+    expect(blocked.at(-1)).toMatchObject({
+      type: "agent.task.orchestration.released",
+      context: { causationId: claim?.id },
+      payload: { claimEventId: claim?.id, releaseReason: "wake-admission-failed", leaseClaimGeneration: 1 }
+    });
 
     fixture.advancePastLeaseExpiry();
     await expect(contender.executeSourcedInvestigation(task)).resolves.toMatchObject({
       replay: { state: "task-completed", diagnostics: [] }
     });
-    expect((await fixture.handle.ledger.readAll()).filter((event) =>
+    const completed = await fixture.handle.ledger.readAll();
+    expect(completed.filter((event) =>
       event.type === "agent.wake.supervisor.lease.claimed.v1"
     )).toHaveLength(2);
+    const retry = completed.findIndex(event => event.type === "agent.task.orchestration.claimed" &&
+      event.payload.taskId === task.taskId && event.payload.leaseClaimGeneration === 2);
+    expect(retry).toBeGreaterThan(blocked.length - 1);
+    expect(retry).toBeLessThan(completed.findLastIndex(event => event.type === "agent.wake.supervisor.lease.claimed.v1"));
   });
 
   it("uses a fresh one-shot authority after the normal lease poll replaces the consumed wake", async () => {

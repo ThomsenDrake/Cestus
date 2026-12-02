@@ -878,6 +878,7 @@ const agentMountedProviderAuthorizedPayloadSchema = z.object({
 }).strict();
 
 const agentTaskOrchestrationReleaseReasonSchema = z.enum([
+  "wake-admission-failed",
   "approval-suspended",
   "resident-loop-suspended",
   "stale-recovered",

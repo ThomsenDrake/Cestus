@@ -841,7 +841,7 @@ export function createMountedSourcedInvestigationExecutionPort(input: {
   return Object.freeze({
     async execute(
       task: ResidentSourcedInvestigationTask,
-      handoff: FactoryPortableMountedAgentHandoffProducerResultV1
+      acquireHandoff: () => Promise<FactoryPortableMountedAgentHandoffProducerResultV1>
     ) {
       if (task.runType === "investigation-planner") {
         return await runMountedAdvisoryTaskInternal({
@@ -854,7 +854,7 @@ export function createMountedSourcedInvestigationExecutionPort(input: {
           ...(input.beforePromptArtifactWriteForTest === undefined ? {} : {
             beforePromptArtifactWriteForTest: input.beforePromptArtifactWriteForTest
           })
-        }, Object.freeze({ handoff }));
+        }, Object.freeze({ handoff: await acquireHandoff() }));
       }
       if (task.runType === "prr-negotiation") {
         return await runMountedAdvisoryTaskInternal({
@@ -869,7 +869,7 @@ export function createMountedSourcedInvestigationExecutionPort(input: {
           ...(input.beforePromptArtifactWriteForTest === undefined ? {} : {
             beforePromptArtifactWriteForTest: input.beforePromptArtifactWriteForTest
           })
-        }, Object.freeze({ handoff }));
+        }, Object.freeze({ handoff: await acquireHandoff() }));
       }
       return await runMountedSourcedInvestigationTaskInternal({
         handle: input.handle,
@@ -882,16 +882,14 @@ export function createMountedSourcedInvestigationExecutionPort(input: {
         ...(input.beforePromptArtifactWriteForTest === undefined ? {} : {
           beforePromptArtifactWriteForTest: input.beforePromptArtifactWriteForTest
         })
-      }, Object.freeze({ handoff }));
+      }, acquireHandoff);
     }
   });
 }
 
 async function runMountedSourcedInvestigationTaskInternal(
   input: RunMountedSourcedInvestigationTaskInput,
-  factoryIssued: {
-    readonly handoff: FactoryPortableMountedAgentHandoffProducerResultV1;
-  }
+  acquireHandoff: () => Promise<FactoryPortableMountedAgentHandoffProducerResultV1>
 ) {
   if ((input.runType !== "timeline-builder" && input.runType !== "contradiction-finder" &&
       input.runType !== "report-builder") ||
@@ -924,10 +922,8 @@ async function runMountedSourcedInvestigationTaskInternal(
   }
   const evidence = exactEvidenceBindings(eventsBeforeRun, input.evidenceIds);
   const priorTaskRuns = [...projectionBeforeRun.runs.values()].filter((run) => run.taskId === input.taskId);
-  const priorTaskAttempts = [...projectionBeforeRun.taskOrchestrator.attempts.values()]
-    .filter((attempt) => attempt.taskId === input.taskId);
   if (task.status !== "queued" || task.runId !== undefined || priorTaskRuns.length !== 0 ||
-    priorTaskAttempts.length !== 0 || projectionBeforeRun.runs.has(input.runId)) {
+    projectionBeforeRun.runs.has(input.runId)) {
     throw mountedConflict("Mounted resident task is not an untouched queued sourced-investigation task.");
   }
   await verifyMountedEvidenceSourceBytes(authority, evidence);
@@ -944,9 +940,21 @@ async function runMountedSourcedInvestigationTaskInternal(
     attemptId,
     approvedRunId: input.runId
   });
-  const issued = factoryIssued;
   let primaryError: unknown;
   try {
+    const claim = await appendMountedSourcedInvestigationClaim({
+      handle: input.handle, authority, now: operationNow, dispatch
+    });
+    let handoff: FactoryPortableMountedAgentHandoffProducerResultV1;
+    try {
+      handoff = await acquireHandoff();
+    } catch (error) {
+      await releaseMountedSourcedInvestigationClaim({
+        handle: input.handle, authority, now: input.now, claim
+      });
+      throw error;
+    }
+    const issued = { handoff };
     await preflightPortableMountedAgentHandoffBinding({
       binding: issued.handoff.binding,
       controller: issued.handoff.controller,
@@ -957,11 +965,12 @@ async function runMountedSourcedInvestigationTaskInternal(
       retryGeneration
     });
     await authority.revalidate();
-    await appendMountedSourcedInvestigationAttemptBinding({
+    await appendMountedSourcedInvestigationDispatchCheckpoint({
       handle: input.handle,
       authority,
       now: operationNow,
-      dispatch
+      dispatch,
+      claim
     });
     await startMountedResidentSpecialistRun({
       handle: input.handle,
@@ -1306,11 +1315,15 @@ async function runMountedAdvisoryTaskInternal(
   const issued = factoryIssued.handoff;
   const prepareCommonResolution = async () => {
     await authority.revalidate();
-    await appendMountedSourcedInvestigationAttemptBinding({
+    const claim = await appendMountedSourcedInvestigationClaim({
+      handle: input.handle, authority, now: operationNow, dispatch
+    });
+    await appendMountedSourcedInvestigationDispatchCheckpoint({
     handle: input.handle,
     authority,
     now: operationNow,
-    dispatch
+    dispatch,
+    claim
   });
   await startMountedResidentSpecialistRun({
     handle: input.handle,
@@ -1994,37 +2007,61 @@ async function verifyMountedEvidenceSourceBytes(
   }
 }
 
-async function appendMountedSourcedInvestigationAttemptBinding(input: {
+async function appendMountedSourcedInvestigationClaim(input: {
   readonly handle: LocalRuntimeHandle;
   readonly authority: MountedTaskAuthority;
   readonly now: () => string;
   readonly dispatch: TaskOrchestratorRunnerDispatchInput;
-}): Promise<void> {
+}): Promise<KnowledgeEventOf<"agent.task.orchestration.claimed">> {
   return await serializeMountedTaskArtifactEffect({
     handle: input.handle,
     taskId: input.dispatch.taskId,
     effect: async () => {
       await input.authority.revalidate();
-      await assertMountedTaskPreRunEffectAllowed(
+      const events = await assertMountedTaskPreRunEffectAllowed(
         input.handle,
         input.dispatch.taskId,
         input.dispatch.approvedRunId
       );
       const retryGeneration = 0;
-      const leaseClaimGeneration = 1;
       const ledger = revalidatingMountedLedger(input.handle, input.authority);
-      const taskStream = await ledger.readStream(`agent_task_${input.dispatch.taskId}`);
+      const taskStream = events.filter(event => event.streamId === `agent_task_${input.dispatch.taskId}`);
       const causationEventId = taskStream.at(-1)?.id;
       if (causationEventId === undefined) {
         throw mountedConflict("Mounted sourced-investigation task provenance is unavailable.");
       }
       const streamId = taskOrchestrationStreamId(input.dispatch.taskId, input.dispatch.runType);
-      const orchestrationStream = await ledger.readStream(streamId);
-      if (orchestrationStream.length !== 0) {
-        throw mountedConflict("Mounted sourced-investigation orchestration is not untouched.");
+      const orchestration = events.filter(event => event.streamId === streamId);
+      if (events.some(event => event.streamId !== streamId &&
+        (event.type === "agent.task.orchestration.claimed" ||
+          event.type === "agent.task.orchestration.checkpointed" ||
+          event.type === "agent.task.orchestration.released" ||
+          event.type === "agent.task.orchestration.completed" ||
+          event.type === "agent.task.orchestration.failed") &&
+        event.payload.taskId === input.dispatch.taskId)) {
+        throw mountedConflict("Mounted sourced-investigation task has a foreign orchestration attempt.");
       }
+      for (let index = 0; index < orchestration.length; index += 2) {
+        const claim = orchestration[index];
+        const release = orchestration[index + 1];
+        const generation = index / 2 + 1;
+        if (claim?.type !== "agent.task.orchestration.claimed" ||
+          release?.type !== "agent.task.orchestration.released" ||
+          claim.payload.attemptId !== input.dispatch.attemptId ||
+          release.payload.attemptId !== input.dispatch.attemptId ||
+          claim.payload.leaseClaimGeneration !== generation ||
+          release.payload.leaseClaimGeneration !== generation ||
+          claim.payload.causationEventId !== causationEventId ||
+          claim.context.actor.id !== residentAgentId || claim.payload.workerId !== residentAgentId ||
+          release.payload.releaseReason !== "wake-admission-failed" || release.payload.checkpointEventId !== undefined ||
+          release.payload.claimEventId !== claim.id || release.context.causationId !== claim.id ||
+          release.context.actor.id !== residentAgentId || release.payload.releasedBy !== residentAgentId) {
+          throw mountedConflict("Mounted sourced-investigation orchestration is not available for admission.");
+        }
+      }
+      const leaseClaimGeneration = orchestration.length / 2 + 1;
       const claimedAt = input.now();
-      const claim = await ledger.append({
+      return await ledger.append({
         type: "agent.task.orchestration.claimed",
         version: 1,
         streamId,
@@ -2038,7 +2075,7 @@ async function appendMountedSourcedInvestigationAttemptBinding(input: {
           workerId: residentAgentId,
           claimedAt,
           leaseExpiresAt: new Date(Date.parse(claimedAt) + 60 * 60 * 1_000).toISOString(),
-          idempotencyKey: `task-orchestrator:${input.dispatch.taskId}:${input.dispatch.runType}:0:${input.dispatch.attemptId}:claim`,
+          idempotencyKey: `task-orchestrator:${input.dispatch.taskId}:${input.dispatch.runType}:0:${input.dispatch.attemptId}:claim:${leaseClaimGeneration}`,
           selectedOrderingPosition: {
             priorityRank: 0,
             queuedAt: claimedAt,
@@ -2057,12 +2094,65 @@ async function appendMountedSourcedInvestigationAttemptBinding(input: {
           causationEventId
         }
       } satisfies AppendableKnowledgeEvent<"agent.task.orchestration.claimed">, {
-        expectedNextSequence: 1
-      });
+        expectedNextSequence: orchestration.length + 1,
+        expectedGlobalEventCount: events.length
+      }) as KnowledgeEventOf<"agent.task.orchestration.claimed">;
+    }
+  });
+}
+
+async function releaseMountedSourcedInvestigationClaim(input: {
+  readonly handle: LocalRuntimeHandle;
+  readonly authority: MountedTaskAuthority;
+  readonly now: () => string;
+  readonly claim: KnowledgeEventOf<"agent.task.orchestration.claimed">;
+}): Promise<void> {
+  const { claim } = input;
+  await serializeMountedTaskArtifactEffect({
+    handle: input.handle,
+    taskId: claim.payload.taskId,
+    effect: async () => {
+      const { taskId, runType, attemptId, retryGeneration, leaseClaimGeneration } = claim.payload;
+      const timestamp = input.now();
+      await revalidatingMountedLedger(input.handle, input.authority).append({
+        type: "agent.task.orchestration.released",
+        version: 1,
+        streamId: claim.streamId,
+        context: agentEventContext(() => timestamp, claim.context.correlationId, claim.id),
+        payload: {
+          taskId, runType, attemptId, retryGeneration, leaseClaimGeneration,
+          releasedBy: residentAgentId,
+          releasedAt: timestamp,
+          releaseReason: "wake-admission-failed",
+          claimEventId: claim.id,
+          safeNextActions: ["retry sourced investigation when resident wake admission is available"]
+        }
+      }, { expectedNextSequence: claim.sequence + 1 });
+    }
+  });
+}
+
+async function appendMountedSourcedInvestigationDispatchCheckpoint(input: {
+  readonly handle: LocalRuntimeHandle;
+  readonly authority: MountedTaskAuthority;
+  readonly now: () => string;
+  readonly dispatch: TaskOrchestratorRunnerDispatchInput;
+  readonly claim: KnowledgeEventOf<"agent.task.orchestration.claimed">;
+}): Promise<void> {
+  await serializeMountedTaskArtifactEffect({
+    handle: input.handle,
+    taskId: input.dispatch.taskId,
+    effect: async () => {
+      const { claim } = input;
+      const events = await assertMountedTaskPreRunEffectAllowed(
+        input.handle, input.dispatch.taskId, input.dispatch.approvedRunId
+      );
+      const { retryGeneration, leaseClaimGeneration } = claim.payload;
+      const ledger = revalidatingMountedLedger(input.handle, input.authority);
       await ledger.append({
         type: "agent.task.orchestration.checkpointed",
         version: 1,
-        streamId,
+        streamId: claim.streamId,
         context: agentEventContext(input.now, `corr_${input.dispatch.taskId}`, claim.id),
         payload: {
           taskId: input.dispatch.taskId,
@@ -2078,7 +2168,8 @@ async function appendMountedSourcedInvestigationAttemptBinding(input: {
           safeNextActions: ["wait for durable specialist handoff readback"]
         }
       } satisfies AppendableKnowledgeEvent<"agent.task.orchestration.checkpointed">, {
-        expectedNextSequence: 2
+        expectedNextSequence: claim.sequence + 1,
+        expectedGlobalEventCount: events.length
       });
       await assertMountedTaskPreRunEffectAllowed(
         input.handle,

@@ -155,6 +155,7 @@ interface DispatchPreludeCursor {
   readonly claimSequence?: number;
   readonly leaseClaimGeneration?: number;
   readonly checkpointEventId?: string;
+  readonly admissionReleaseSequence?: number;
 }
 
 type NormalizedJson =
@@ -631,7 +632,13 @@ async function revalidateIssuedPortableWitness(cursor: CursorState): Promise<voi
       || !phaseHasExpectedPredecessor
       || cursor.canonical !== undefined
       || cursor.modelInvocation !== undefined
-      || Object.keys(cursor.prelude).length !== 0
+      || (Object.keys(cursor.prelude).length !== 0 && (
+        (cursor.binding.runType !== "timeline-builder" && cursor.binding.runType !== "contradiction-finder" &&
+          cursor.binding.runType !== "report-builder") ||
+        cursor.prelude.claimEventId === undefined ||
+        cursor.prelude.checkpointEventId !== undefined ||
+        cursor.prelude.admissionReleaseSequence !== undefined
+      ))
       || cursor.handoffEventIds.length !== 0
       || cursor.accepted === undefined
     ) {
@@ -1280,7 +1287,8 @@ function advanceDispatchPrelude(
   }
   if (
     record.type !== "agent.task.orchestration.claimed" &&
-    record.type !== "agent.task.orchestration.checkpointed"
+    record.type !== "agent.task.orchestration.checkpointed" &&
+    record.type !== "agent.task.orchestration.released"
   ) {
     return undefined;
   }
@@ -1313,9 +1321,25 @@ function advanceDispatchPrelude(
   ) {
     throw authorityError();
   }
+  if (record.type === "agent.task.orchestration.released") {
+    if (prior.claimEventId === undefined || prior.checkpointEventId !== undefined ||
+      prior.admissionReleaseSequence !== undefined ||
+      record.sequence !== prior.claimSequence! + 1 ||
+      payload.leaseClaimGeneration !== prior.leaseClaimGeneration ||
+      payload.releaseReason !== "wake-admission-failed" ||
+      payload.checkpointEventId !== undefined || payload.releasedBy !== "agent_default" ||
+      payload.claimEventId !== prior.claimEventId || context.causationId !== prior.claimEventId) {
+      throw authorityError();
+    }
+    return Object.freeze({ ...prior, admissionReleaseSequence: record.sequence });
+  }
   if (record.type === "agent.task.orchestration.claimed") {
     if (
-      prior.claimEventId !== undefined
+      (prior.claimEventId !== undefined && (
+        prior.admissionReleaseSequence === undefined ||
+        record.sequence !== prior.admissionReleaseSequence + 1 ||
+        payload.leaseClaimGeneration !== prior.leaseClaimGeneration! + 1
+      ))
       || prior.checkpointEventId !== undefined
       || predecessor === undefined
       || context.causationId !== predecessor
@@ -1335,6 +1359,7 @@ function advanceDispatchPrelude(
   }
   if (
     prior.claimEventId === undefined
+    || prior.admissionReleaseSequence !== undefined
     || prior.checkpointEventId !== undefined
     || record.sequence !== prior.claimSequence! + 1
     || payload.runId !== binding.approvedRunId
