@@ -39,6 +39,7 @@ interface ResidentMountedAuthorityPort {
   suspendAndRelease(input: unknown, token: unknown): Promise<unknown>;
   recoverSuspensionPrefix(input: unknown): Promise<unknown>;
   reclaimAndReverify(input: unknown): Promise<unknown>;
+  reauthorizeAcceptedGraphApproval(input: unknown, token: unknown): Promise<unknown>;
 }
 
 interface ResidentHandoffProjectionPort {
@@ -121,6 +122,7 @@ const eventIdPattern = /^evt_[a-zA-Z0-9_-]+$/;
 export interface ResidentBoundedAgentLoop {
   readonly advance: (candidate: unknown) => Promise<unknown>;
   readonly resume: (input: unknown) => Promise<unknown>;
+  readonly resumeApprovedGraph: (input: unknown) => Promise<unknown>;
 }
 
 export interface IssuedResidentBoundedAgentLoop {
@@ -170,7 +172,8 @@ export function createResidentBoundedAgentLoopFromIssuedCapabilities(
       "reverifyAfterAwait",
       "suspendAndRelease",
       "recoverSuspensionPrefix",
-      "reclaimAndReverify"
+      "reclaimAndReverify",
+      "reauthorizeAcceptedGraphApproval"
     ]
   );
   const handoffProjection = requireCapability<ResidentHandoffProjectionPort>(
@@ -208,6 +211,10 @@ export function createResidentBoundedAgentLoopFromIssuedCapabilities(
     resume: async (input: unknown): Promise<unknown> =>
       await withExclusiveLoop(state, async () =>
         await resumeResidentLoop(context, input)
+      ),
+    resumeApprovedGraph: async (input: unknown): Promise<unknown> =>
+      await withExclusiveLoop(state, async () =>
+        await resumeApprovedGraphReview(context, input)
       )
   });
   return Object.freeze({ metadata, loop });
@@ -372,6 +379,75 @@ async function advanceResidentLoop(
   if (token === undefined) throw unavailable();
   context.state.token = undefined;
   return await context.mountedAuthority.suspendAndRelease(checkpoint, token);
+}
+
+async function resumeApprovedGraphReview(
+  context: LoopContext,
+  inputValue: unknown
+): Promise<unknown> {
+  const input = requiredNormalizedRecord(inputValue, [
+    "taskId", "attemptId", "runId", "checkpointSemanticKey", "requestEventId", "previewHash"
+  ]);
+  const locator = freezeOwnedData({
+    taskId: requirePattern(input, "taskId", taskIdPattern),
+    attemptId: requirePattern(input, "attemptId", attemptIdPattern),
+    runId: requirePattern(input, "runId", runIdPattern),
+    checkpointSemanticKey: requiredText(input, "checkpointSemanticKey")
+  });
+  const requestEventId = requirePattern(input, "requestEventId", eventIdPattern);
+  const previewHash = requireHash(input, "previewHash");
+  if (!locator.checkpointSemanticKey.startsWith("resident-suspension-")) throw unavailable();
+  validateResumeMetadata(context.metadata, locator);
+  context.state.token = undefined;
+  await context.mountedAuthority.recoverSuspensionPrefix(locator);
+  const token = await context.mountedAuthority.reclaimAndReverify(locator);
+  if (token === null || typeof token !== "object" || types.isProxy(token)) throw unavailable();
+  context.state.token = token;
+
+  const identity = identityFromResume(context.metadata, locator);
+  const rawReplay = await context.planObservation.readReplay(identity);
+  await reverify(context);
+  const replay = normalizeReplay(rawReplay, identity);
+  const { suspension } = validateSuspendedReplay(replay);
+  const payload = eventPayload(suspension);
+  const checkpoint = requiredRecord(payload, "checkpoint");
+  const plan = eventPayload(replay.plans[0]!);
+  const step = requiredRecordValue(requiredArray(plan, "steps")[0]);
+  const binding = logicalLocatorFor(plan, freezeOwnedData({ ...plan, ...step }));
+  const tool = eventPayload(replay.toolSteps[0]!);
+  const readbacks = requiredRecord(tool, "gatewayReadbacks");
+  if (
+    requiredText(payload, "suspensionCategory") !== "approval-required" ||
+    requiredText(checkpoint, "requestEventId") !== requestEventId ||
+    requiredText(readbacks, "requestEventId") !== requestEventId ||
+    requiredText(tool, "previewHash") !== previewHash ||
+    requiredText(binding, "toolId") !== "ontology.assertion.accept" ||
+    requiredText(binding, "toolVersion") !== "0.1.0"
+  ) throw unavailable();
+
+  const approved = await issuedBoundary(context,
+    context.mountedAuthority.reauthorizeAcceptedGraphApproval(locator, context.state.token)
+  );
+  requireIssuedStage(approved, "human-approved");
+  if (
+    requiredText(approved.normalized, "authorizationKind") !== "human-approval" ||
+    requiredText(approved.normalized, "requestEventId") !== requestEventId ||
+    requiredText(approved.normalized, "approvedPreviewHash") !== previewHash ||
+    requiredText(approved.normalized, "executionCapabilityHash") !== requiredText(binding, "executionCapabilityHash") ||
+    !sameCanonical(requiredRecord(approved.normalized, "logicalLocator"), binding)
+  ) throw unavailable();
+
+  const completed = await issuedBoundary(context, context.gateway.executeFreshAuthorized(approved.raw));
+  requireIssuedStage(completed, "completed");
+  const completedMaterial = readCanonicalMaterial(context, completed);
+  validateCanonicalMaterial(completedMaterial, completed.normalized, binding);
+  if (
+    requiredText(completed.normalized, "requestEventId") !== requestEventId ||
+    requiredText(completed.normalized, "decisionEventId") !== requiredText(approved.normalized, "decisionEventId") ||
+    requiredText(completed.normalized, "approvedPreviewHash") !== previewHash ||
+    requiredText(completedMaterial, "previewHash") !== previewHash
+  ) throw unavailable();
+  return completed.normalized;
 }
 
 async function resumeResidentLoop(
