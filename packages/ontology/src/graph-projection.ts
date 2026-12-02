@@ -1,4 +1,4 @@
-import type { KnowledgeEvent } from "./contracts.js";
+import type { KnowledgeEvent, KnowledgeEventOf } from "./contracts.js";
 import {
   applyKnowledgeEvents,
   type KnowledgeWorkspaceDto,
@@ -13,6 +13,7 @@ export interface ProjectedAssertion {
   predicate: string;
   object: AssertionObject;
   confidence: number;
+  grounding?: NonNullable<KnowledgeEventOf<"assertion.proposed">["payload"]["grounding"]>;
   proposedByEventId: string;
   acceptedByEventId?: string;
 }
@@ -73,6 +74,7 @@ export function buildGraphProjection(
           predicate: event.payload.predicate,
           object: event.payload.object,
           confidence: event.payload.confidence,
+          ...(event.payload.grounding === undefined ? {} : { grounding: event.payload.grounding }),
           proposedByEventId: event.id,
         });
         break;

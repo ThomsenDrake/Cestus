@@ -425,13 +425,14 @@ describe("untrusted specialist runner", () => {
     liveLease, reversed, interleaved, deny, denyGraph, touchRun, mediaType, encoding, failPacketWrite, credential, textOnly
   }: typeof sourcedHttpCases[number], followup?: "planner" | "live-lease" | "crash" | "canceled" | "expired" | "post-acceptance-crash" | "advancing-clock" | "null-tool-calls",
   providerName: "openrouter" | "mistral" = "openrouter", model = "approved-model") {
-    const evidenceText = "mounted resident sourced evidence bytes; ArrayBuffer.prototype.resizable; Private key rotation completed";
+    const evidenceText = "From: Parker Reed\nDate: 2026-04-02\n\nmounted resident sourced evidence bytes; ArrayBuffer.prototype.resizable; Private key rotation completed";
     const fakeKey = ["sk", "live", "fictional0000000000000000"].join("_");
     const fixture = await mountedSourcedResidentFactoryFixture({
       ontologyReviewEvidence: true, mediaType,
       ...(encoding === "utf16" ? { sourceBytes: Buffer.from(`\ufeff${evidenceText}`, "utf16le") } : {}),
       ...(encoding === "invalid" ? { sourceBytes: Buffer.from([0xc3, 0x28]) } : {}),
       ...(credential ? { sourceBytes: Buffer.from(`${fakeKey} ${evidenceText}`) } : {}),
+      ...(encoding === undefined && !credential ? { sourceBytes: Buffer.from(evidenceText, "utf8") } : {}),
       ...(reversed ? { secondEvidence: "undated", contradictionIncludesSecondEvidence: true } : {})
     });
     const taskId = reversed ? fixture.contradictionTaskId : fixture.timelineTaskId;
@@ -465,7 +466,11 @@ describe("untrusted specialist runner", () => {
         tool_calls: [{ id: "call_sourced_review", type: "function", function: {
           name: "select_graph_review_target",
           arguments: JSON.stringify({ choiceId: choice.id, ...(choice.action === "propose" ? {
-            assertion: { predicate: "has-reviewed-record", object: true, confidence: 0.8 }
+            assertion: { predicate: "has-reviewed-record", object: true, confidence: 0.8, grounding: {
+              claimKind: "documented-fact", sourceActor: null, asOfDate: null,
+              quote: choice.evidenceId === fixture.evidenceId
+                ? "mounted resident sourced evidence bytes" : "mounted resident second sourced evidence bytes"
+            } }
           } : {}) })
         } }]
       } }] }));
@@ -552,6 +557,12 @@ describe("untrusted specialist runner", () => {
         item.toolRequestId === awaiting.toolRequestId).sourcedTurnPacket;
       expect(Buffer.byteLength(reviewed.text)).toBe(reviewed.sizeBytes);
       expect(`sha256:${createHash("sha256").update(reviewed.text).digest("hex")}`).toBe(reviewed.packetHash);
+      const stagedMessages = JSON.parse(reviewed.text).turn.messages;
+      expect(stagedMessages[0].content).toContain("as a reported statement");
+      expect(JSON.parse(stagedMessages[1].content).passages.find((entry: { evidenceId: string }) =>
+        entry.evidenceId === fixture.evidenceId).document).toEqual({
+        author: "Parker Reed", date: "2026-04-02"
+      });
       expect(preview.headers["cache-control"]).toBe("no-store");
       const detailUrl = `/api/agent/approvals/${awaiting.toolRequestId}`;
       const detail = await firstHandler({ method: "GET", url: detailUrl, headers });
