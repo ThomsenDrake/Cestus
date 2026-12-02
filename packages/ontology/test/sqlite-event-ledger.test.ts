@@ -139,6 +139,28 @@ describe("SQLiteEventLedger", () => {
     ledger.close();
   });
 
+  it("rolls back all guarded batch events and their decision receipt when the guard fails", async () => {
+    const ledger = new SQLiteEventLedger(dbPath());
+    try {
+      const events = [evidenceEvent("ev_guarded_batch_first"), evidenceEvent("ev_guarded_batch_second")];
+      const options = { decisionId: "guarded_batch", expectedGlobalEventCount: 0 };
+      const guardFailure = new Error("mounted workspace is no longer current");
+      await expect(ledger.appendBatchWithPrecommitGuard(events, options, () => {
+        throw guardFailure;
+      })).rejects.toBe(guardFailure);
+      expect(await ledger.readAll()).toEqual([]);
+
+      const committed = await ledger.appendBatchWithPrecommitGuard(events, options, () => undefined);
+      expect(committed).toHaveLength(2);
+      await expect(ledger.appendBatchWithPrecommitGuard(events, options, () => {
+        throw new Error("replay must not attempt a second commit");
+      })).resolves.toEqual(committed);
+      expect(await ledger.readAll()).toEqual(committed);
+    } finally {
+      ledger.close();
+    }
+  });
+
   it("commits a guarded append through the canonical event path after its guard succeeds", async () => {
     const ledger = new SQLiteEventLedger(dbPath());
     let guardCalls = 0;
