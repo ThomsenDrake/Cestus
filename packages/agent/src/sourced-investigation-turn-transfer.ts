@@ -210,6 +210,10 @@ export function createSourcedInvestigationTurnTransfer(input: {
   }
 
   return Object.freeze({
+    validate(turn: Turn) {
+      hashAgentToolPreview(prepare(turn).preview);
+    },
+
     async suspend(turn: Turn, causationId?: string) {
       const prepared = prepare(structuredClone(turn));
       assertCurrentSnapshot(await ledger.readAll());
