@@ -2300,6 +2300,34 @@ function sourcedActivationException(source: ts.SourceFile, path: string): Readon
   allowed.add(declaration.moduleSpecifier);
   allowed.add(specifier.name);
   allowed.add(name);
+  const factoryBinding = name.parent.parent.parent;
+  if (ts.isVariableDeclaration(factoryBinding) && ts.isIdentifier(factoryBinding.name)) {
+    const factoryName = factoryBinding.name.text;
+    const references: ts.Identifier[] = [];
+    visit(owner, (node) => {
+      if (ts.isIdentifier(node) && node.text === factoryName && node !== factoryBinding.name) references.push(node);
+    });
+    const [receiver] = references;
+    if (references.length === 1 && receiver !== undefined && ts.isPropertyAccessExpression(receiver.parent) &&
+      receiver.parent.expression === receiver && receiver.parent.name.text === "loop" &&
+      receiver.parent.questionDotToken === undefined) {
+      const method = receiver.parent.parent;
+      if (ts.isPropertyAccessExpression(method) && method.expression === receiver.parent &&
+        method.name.text === "advance" && method.questionDotToken === undefined &&
+        ts.isCallExpression(method.parent) && method.parent.expression === method &&
+        method.parent.questionDotToken === undefined &&
+        ts.isAwaitExpression(method.parent.parent)) {
+        let continuationOwner: ts.Node | undefined = method;
+        while (continuationOwner !== undefined && !ts.isFunctionLike(continuationOwner)) {
+          continuationOwner = continuationOwner.parent;
+        }
+        if (continuationOwner === owner) {
+          allowed.add(receiver.parent.name);
+          allowed.add(method.name);
+        }
+      }
+    }
+  }
   return allowed;
 }
 

@@ -62,6 +62,8 @@ import {
 import { registerContextPackPayloadParserAuthority } from "../../agent/src/context-packs.js";
 import { byokModelProviders, type ByokModelProviderName } from "../../agent/src/byok-model-provider.js";
 import dispatcherDefault from "../../agent/src/domain-execution-dispatcher.js";
+import { acceptedGraphAssertionReviewDescriptor } from "../../agent/src/adapters/accepted-graph-review.js";
+import { createResidentPlanCandidateProvider } from "../../agent/src/resident-plan-candidate-provider.js";
 import { prepareSourcedInvestigationOntologyActions } from "../../agent/src/sourced-investigation-ontology-gateway.js";
 import { assertSourcedTurnCredentialSafe, createSourcedInvestigationTurnTransfer, sourcedTurnTransferToolId } from "../../agent/src/sourced-investigation-turn-transfer.js";
 import { taskOrchestrationStreamId } from "../../agent/src/task-orchestrator-events.js";
@@ -1039,6 +1041,14 @@ function configuredSourcedTurn(handle: LocalRuntimeHandle, now: () => string, op
 
 type ConfiguredSourcedTurn = NonNullable<ReturnType<typeof configuredSourcedTurn>>;
 
+function freezeSourcedPlan<T>(value: T): T {
+  if (value !== null && typeof value === "object" && !Object.isFrozen(value)) {
+    for (const child of Object.values(value)) freezeSourcedPlan(child);
+    Object.freeze(value);
+  }
+  return value;
+}
+
 function mountedSourcedTurnTransfer(
   input: RunMountedSourcedInvestigationTaskInput,
   model: ConfiguredSourcedTurn,
@@ -1226,12 +1236,60 @@ async function runMountedSourcedInvestigationTaskInternal(
           })))
         })
       }));
-      await createResidentBoundedAgentLoopFactory(Object.freeze({
+      const factory = await createResidentBoundedAgentLoopFactory(Object.freeze({
         runtimeHandle: input.handle, wakeRuntime: composition.wakeRuntime,
         authorityReadback, providerPosture, domainExecution, nowMonotonicMs: () => performance.now()
       }));
       await authority.revalidate();
-      return await transfer.resume(toolRequestId, authorityReadback.provider.durableLedgerEventCount);
+      const actions = await prepareSourcedInvestigationOntologyActions({
+        ledger: revalidatingMountedLedger(input.handle, authority),
+        actor: residentActor, runId: input.runId, evidence, now: input.now, assertCurrent: authority.revalidate
+      });
+      const result = await transfer.resume(toolRequestId, authorityReadback.provider.durableLedgerEventCount);
+      if (result.status !== "completed") return result;
+      const target = await actions.select({
+        turn: result.turn,
+        invocationId: authorized.approved.invocationId,
+        completedEventId: result.completedEventId
+      });
+      const { toolId, toolVersion, sideEffectClass, requiredApprovalClass } = acceptedGraphAssertionReviewDescriptor;
+      const step = {
+        toolId, toolVersion,
+        allowlistEntryHash: hashCanonicalSpecialistHandoffJson(acceptedGraphAssertionReviewDescriptor),
+        expectedSafeOutputClass: "observation",
+        prerequisiteStepOrdinals: []
+      };
+      const workflow = { workflowDescriptorId: "workflow_sourced_graph_review", workflowDescriptorVersion: "v1" };
+      const ceilings = {
+        planRevisions: 3, observationRecords: 16, toolSteps: 12, providerInvocations: 3,
+        providerRequestBytes: 1_048_576, providerResponseBytes: 1_048_576, contextBytes: 1_048_576,
+        derivativeArtifactBytes: 16_777_216, activeExecutionMs: 900_000, approvalSuspensionMs: 86_400_000
+      };
+      const consumed = Object.fromEntries(Object.keys(ceilings).map(key => [key, key === "providerInvocations" ? 1 : 0]));
+      const remaining = Object.fromEntries(Object.entries(ceilings).map(([key, limit]) => [key, limit - consumed[key]!]));
+      const candidate = await createResidentPlanCandidateProvider().createInitialCandidate(freezeSourcedPlan({
+        proposedPlan: {
+          schemaVersion: "resident-plan-record.v2", residentAgentId, workspaceId, taskId: input.taskId,
+          attemptId, runId: input.runId, runMode: input.runType,
+          workflowDescriptor: { ...workflow, workflowDescriptorHash: hashCanonicalSpecialistHandoffJson(workflow) },
+          policy: { policyId: authority.policyId, policyVersion, policyHash: policyDigest },
+          authority: authorityReadback.handoff.authorityBinding,
+          sourceEventIds: [...new Set([...sourceEventIdsFor(evidence), highWaterMark, result.completedEventId, target.proposal.id])]
+            .sort((left, right) => left.localeCompare(right)),
+          contextPackRefs: [{ contextPackId: "context_pack_sourced_turn", contentHash: authorized.approved.packetHash }],
+          budget: { ceilings, consumed, remaining, actionConsumption: consumed },
+          causationId: result.completedEventId, correlationId: `corr_${input.taskId}`,
+          planId: `plan_sourced_${attemptId}_0`, planRevision: 0, priorPlanReadback: null, replanObservationReadback: null,
+          steps: [{ ...step, ordinal: 1, purpose: "Review one proposed assertion against selected evidence." }]
+        },
+        providerPosture,
+        policyConstraints: {
+          toolAllowlist: [{ ...step, sideEffectClass, requiredApprovalClass }],
+          permittedAutomaticActionClasses: [],
+          requiredApprovalClasses: ["ledger-review", "provider-byte-transfer"]
+        }
+      }));
+      return await factory.loop.advance(candidate);
     } finally {
       await composition.stop();
     }

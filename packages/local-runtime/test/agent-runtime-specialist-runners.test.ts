@@ -431,9 +431,20 @@ describe("untrusted specialist runner", () => {
     const config = fixture.handle.config;
     vi.stubEnv("CESTUS_AGENT_OPENROUTER_MODEL", "approved-model");
     vi.stubEnv("CESTUS_AGENT_OPENROUTER_API_KEY", "disposable-source-model-key");
-    const modelFetch = vi.fn(async (_url: unknown, _options: RequestInit) => new Response(JSON.stringify({
-      choices: [{ message: { role: "assistant", content: "Please review this source.", tool_calls: [] } }]
-    })));
+    const modelFetch = vi.fn(async (_url: unknown, options: RequestInit) => {
+      const body = JSON.parse(String(options.body));
+      const packet = JSON.parse(body.messages.find((message: { role: string }) => message.role === "user").content);
+      const [choice] = packet.choices;
+      return new Response(JSON.stringify({ choices: [{ message: {
+        role: "assistant", content: "Please review this source.",
+        tool_calls: [{ id: "call_sourced_review", type: "function", function: {
+          name: "select_graph_review_target",
+          arguments: JSON.stringify({ choiceId: choice.id, ...(choice.action === "propose" ? {
+            assertion: { predicate: "has-reviewed-record", object: true, confidence: 0.8 }
+          } : {}) })
+        } }]
+      } }] }));
+    });
     vi.stubGlobal("fetch", modelFetch);
     const open = (actor = operator) => createLocalRuntimeHttpHandler({
       config: { ...config, http: { ...config.http, authRequired: true, authToken: token } },
@@ -648,6 +659,14 @@ describe("untrusted specialist runner", () => {
       })).resolves.toBeUndefined();
       expect(events.filter(event => event.type === "agent.model-invocation.completed" &&
         event.payload.runId === runId)).toHaveLength(1);
+      expect(events.filter(event => event.type === "agent.resident-domain.requested.v1" &&
+        event.payload.logicalLocator.runId === runId)).toMatchObject([
+        { payload: { requiredApprovalClass: "ledger-review" } }
+      ]);
+      expect(events.filter(event => event.type === "agent.task.orchestration.checkpointed" &&
+        event.payload.runId === runId)).toMatchObject([
+        { payload: { residentLoopSuspension: { suspensionCategory: "approval-required" } } }
+      ]);
       expect(events.some(event => event.type === "assertion.accepted")).toBe(false);
     } finally {
       await firstHandler.close();
