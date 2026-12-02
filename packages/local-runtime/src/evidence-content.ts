@@ -19,7 +19,7 @@ const hash = (value: string) => `sha256:${createHash("sha256").update(value).dig
 
 // Request-scoped projection only. A snapshot never survives a request or grants
 // authority after an awaited storage read without a fresh ledger check.
-function evidenceAccess(events: readonly KnowledgeEvent[]) {
+export function evidenceAccess(events: readonly KnowledgeEvent[]) {
   const items = new Map(buildEvidenceWorkspaceDto(events).items.map(item => [item.evidenceId, item]));
   const redacted = new Set(events.filter(event => event.type === "evidence.redaction.applied").map(event => event.payload.evidenceId));
   return { items, authorize(evidenceId: string, actor: ActorRef): EvidenceItemDto {
