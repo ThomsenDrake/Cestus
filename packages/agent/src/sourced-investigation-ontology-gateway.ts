@@ -23,7 +23,7 @@ const argsSchema = z.object({
     grounding: assertionGroundingInputSchema
   }).strict().optional()
 }).strict();
-const speechAct = /^(?:say|says|said|state|states|stated|report|reports|reported|quote|quotes|quoted|tell|tells|told|write|writes|wrote|testify|testifies|testified|assert|asserts|asserted|claim|claims|claimed|announce|announces|announced|declare|declares|declared|explain|explains|explained|note|notes|noted|confirm|confirms|confirmed|deny|denies|denied|acknowledge|acknowledges|acknowledged)$/;
+const speechAct = /^(?:says|said|stated|reported|quoted|told|wrote|testified|asserted|claimed|announced|declared|explained|noted|confirmed|denied|acknowledged)$/;
 const auxiliary = /^(?:am|are|is|was|were|be|been|being|have|has|had|do|does|did|can|could|may|might|must|shall|should|will|would)$/;
 
 function speakerName(value: string): string {
