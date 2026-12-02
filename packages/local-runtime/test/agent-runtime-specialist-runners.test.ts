@@ -183,6 +183,9 @@ describe("untrusted specialist runner", () => {
       expect(response?.status, response?.body).toBe(200);
     }
     try {
+      await expect(open("approved-model").request("inv_sourced_unlabeled_token",
+        ["eyJhbGciOiJub25lIn0", "eyJzdWIiOiJmaWN0aW9uIn0", "dGVzdHNpZ25hdHVyZQ"].join(".")))
+        .rejects.toThrow("contains possible credential material");
       const client = open("approved-model");
       const first = await client.request("inv_mounted_auth_first", "Review available evidence.");
       await expect(client.read(first.toolRequestId)).rejects.toThrow("not current");
@@ -447,6 +450,10 @@ describe("untrusted specialist runner", () => {
       expect(started.status, started.body).toBe(200);
       const awaiting = JSON.parse(started.body);
       expect(awaiting).toMatchObject({ status: "waiting-for-approval" });
+      expect((await fixture.handle.ledger.readAll()).find(event => event.type === "agent.tool.requested" &&
+        event.payload.toolRequestId === awaiting.toolRequestId)?.payload).toMatchObject({
+        scope: expect.stringContaining("mounted resident sourced evidence bytes")
+      });
       expect(modelFetch).not.toHaveBeenCalled();
       await firstHandler.close();
       const approval = {

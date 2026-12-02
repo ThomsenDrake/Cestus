@@ -14,6 +14,27 @@ type Approval = KnowledgeEventOf<"agent.tool.approved">;
 type Hash = `sha256:${string}`;
 export const sourcedTurnTransferToolId = "agent.provider-byte-transfer.turn";
 const version = "1.0.0";
+const maxReviewedTurnBytes = 16_384;
+
+export function assertSourcedTurnReviewable(turn: Pick<Turn, "messages" | "tools">): string {
+  const text = JSON.stringify({ messages: turn.messages, tools: turn.tools });
+  if (Buffer.byteLength(text) > maxReviewedTurnBytes) {
+    throw new Error("The sourced model packet exceeds the approval preview limit.");
+  }
+  if (/(?:^|[^\w-])[\w-]{8,}\.[\w-]{8,}\.[\w-]{8,}(?![\w-])/.test(text) ||
+    (text.match(/[A-Za-z0-9_+/=-]{32,}/g) ?? []).some(candidate => {
+      if (!/[A-Z]/.test(candidate) || !/[a-z]/.test(candidate) || !/[0-9]/.test(candidate)) return false;
+      const counts = new Map<string, number>();
+      for (const char of candidate) counts.set(char, (counts.get(char) ?? 0) + 1);
+      return [...counts.values()].reduce((entropy, count) => {
+        const fraction = count / candidate.length;
+        return entropy - fraction * Math.log2(fraction);
+      }, 0) >= 4;
+    })) {
+    throw new Error("The sourced model packet contains possible credential material and cannot be approved.");
+  }
+  return text;
+}
 
 type TurnBinding = {
   readonly workspaceId: string;
@@ -26,7 +47,7 @@ type TurnBinding = {
 function transferPreview(binding: TurnBinding, turn: Turn, packetHash: Hash, destination: string) {
   return {
     summary: "Approve the exact sourced-investigation model turn.",
-    scope: `Send one model turn to ${destination} using ${turn.modelFamily}.`,
+    scope: `Send one model turn to ${destination} using ${turn.modelFamily}. Model packet: ${assertSourcedTurnReviewable(turn)}`,
     relatedEventIds: binding.sourceEventIds,
     artifactHashes: [packetHash],
     workspaceId: binding.workspaceId,
