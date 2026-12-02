@@ -431,6 +431,12 @@ const approvalReviewSchema = z.object({
 }).strict();
 
 const agentApprovalQueueItemSchema = z.object({
+  sourcedTurnPacket: z.object({
+    text: z.string().min(1).max(32_768),
+    previewHash: z.string().regex(/^sha256:[a-f0-9]{64}$/),
+    packetHash: z.string().regex(/^sha256:[a-f0-9]{64}$/),
+    sizeBytes: z.number().int().positive()
+  }).strict().optional(),
   toolRequestId: z.string().min(1),
   runId: z.string().min(1),
   taskId: z.string().min(1),
@@ -1180,7 +1186,7 @@ export function agentCockpitFromJson(value: unknown): AgentCockpitDto {
 }
 
 export function agentApprovalCockpitFromJson(value: unknown): AgentApprovalCockpitDto {
-  return deepFreeze(agentApprovalCockpitDtoSchema.parse(safeAgentValue(value)) as AgentApprovalCockpitDto);
+  return deepFreeze(agentApprovalCockpitDtoSchema.parse(sanitizeAgentValue(value, true, "queue.pending")) as AgentApprovalCockpitDto);
 }
 
 export function agentTaskCreateResultFromJson(value: unknown): AgentTaskCreateResultDto {
@@ -1545,23 +1551,23 @@ function safeAgentValueForCockpit(value: unknown): unknown {
   return sanitizeAgentValue(value, false);
 }
 
-function sanitizeAgentValue(value: unknown, redactStrings: boolean): unknown {
+function sanitizeAgentValue(value: unknown, redactStrings: boolean, packetPath?: string): unknown {
   if (typeof value === "string") {
     return redactStrings ? safeAgentText(value) : value;
   }
 
   if (Array.isArray(value)) {
-    return safeAgentArray(value, redactStrings);
+    return safeAgentArray(value, redactStrings, packetPath);
   }
 
   if (!isJsonObject(value)) {
     return value;
   }
 
-  return safeAgentObject(value, redactStrings);
+  return safeAgentObject(value, redactStrings, packetPath);
 }
 
-function safeAgentArray(value: readonly unknown[], redactStrings: boolean): unknown[] {
+function safeAgentArray(value: readonly unknown[], redactStrings: boolean, packetPath?: string): unknown[] {
   if (Object.getPrototypeOf(value) !== Array.prototype) {
     throw invalidBrowserDtoError("Browser DTO input must use plain array prototypes.");
   }
@@ -1584,13 +1590,13 @@ function safeAgentArray(value: readonly unknown[], redactStrings: boolean): unkn
       throw invalidBrowserDtoError("Browser DTO arrays must use numeric item keys only.");
     }
 
-    result[index] = sanitizeAgentValue(descriptor.value, redactStrings);
+    result[index] = sanitizeAgentValue(descriptor.value, redactStrings, packetPath);
   }
 
   return result;
 }
 
-function safeAgentObject(value: Record<string, unknown>, redactStrings: boolean): Record<string, unknown> {
+function safeAgentObject(value: Record<string, unknown>, redactStrings: boolean, packetPath?: string): Record<string, unknown> {
   const prototype = Object.getPrototypeOf(value);
   if (prototype !== Object.prototype && prototype !== null) {
     throw invalidBrowserDtoError("Browser DTO input must use plain object prototypes.");
@@ -1608,7 +1614,12 @@ function safeAgentObject(value: Record<string, unknown>, redactStrings: boolean)
       continue;
     }
 
-    result[safeAgentText(key)] = sanitizeAgentValue(descriptor.value, redactStrings);
+    const [segment, ...rest] = packetPath?.split(".") ?? [];
+    const exactPacket = packetPath === "" && key === "sourcedTurnPacket" &&
+      descriptors.toolId?.value === "agent.provider-byte-transfer.turn";
+    result[safeAgentText(key)] = sanitizeAgentValue(
+      descriptor.value, redactStrings && !exactPacket, key === segment ? rest.join(".") : undefined
+    );
   }
 
   return result;

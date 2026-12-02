@@ -879,6 +879,7 @@ const agentMountedProviderAuthorizedPayloadSchema = z.object({
 
 const agentTaskOrchestrationReleaseReasonSchema = z.enum([
   "wake-admission-failed",
+  "transfer-suspension-failed",
   "approval-suspended",
   "resident-loop-suspended",
   "stale-recovered",
@@ -2501,6 +2502,7 @@ const agentToolRequestedPayloadSchema = z.object({
   estimatedEffect: secretSafeTextSchema,
   sourceEventIds: agentSourceEventIdsSchema.optional(),
   inputArtifactHashes: agentArtifactHashesSchema.optional(),
+  inputArtifactSizeBytes: z.number().int().positive().optional(),
   residentSourceBoundary: z.object({
     workflowId: secretSafeStringSchema.min(3),
     workspaceId: secretSafeStringSchema.min(3),

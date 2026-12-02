@@ -403,15 +403,20 @@ describe("untrusted specialist runner", () => {
   });
 
   it.each([
-    { liveLease: false, reversed: false, interleaved: false, mediaType: "text/plain" },
+    { liveLease: false, reversed: false, interleaved: false, mediaType: "text/plain", failPacketWrite: true },
     { liveLease: true, reversed: false, interleaved: false, mediaType: "text/plain" },
     { liveLease: false, reversed: true, interleaved: false, mediaType: "text/plain" },
     { liveLease: false, reversed: false, interleaved: true, mediaType: "text/plain" },
     { liveLease: false, reversed: false, interleaved: false, mediaType: "text/markdown" },
-    { liveLease: false, reversed: false, interleaved: false, mediaType: "text/csv" }
-  ])("binds the private mounted factory before dispatching the first approved sourced HTTP turn (live lease: $liveLease; reversed evidence: $reversed; interleaved: $interleaved; media: $mediaType)", async ({ liveLease, reversed, interleaved, mediaType }) => {
+    { liveLease: false, reversed: false, interleaved: false, mediaType: "text/csv" },
+    { liveLease: false, reversed: false, interleaved: false, mediaType: "text/csv", encoding: "utf16" },
+    { liveLease: false, reversed: false, interleaved: false, mediaType: "text/csv", encoding: "invalid" }
+  ])("binds the private mounted factory before dispatching the first approved sourced HTTP turn (live lease: $liveLease; reversed evidence: $reversed; interleaved: $interleaved; media: $mediaType; encoding: $encoding)", async ({ liveLease, reversed, interleaved, mediaType, encoding, failPacketWrite }) => {
+    const evidenceText = "mounted resident sourced evidence bytes; ArrayBuffer.prototype.resizable; Private key rotation completed";
     const fixture = await mountedSourcedResidentFactoryFixture({
       ontologyReviewEvidence: true, mediaType,
+      ...(encoding === "utf16" ? { sourceBytes: Buffer.from(`\ufeff${evidenceText}`, "utf16le") } : {}),
+      ...(encoding === "invalid" ? { sourceBytes: Buffer.from([0xc3, 0x28]) } : {}),
       ...(reversed ? { secondEvidence: "undated", contradictionIncludesSecondEvidence: true } : {})
     });
     const taskId = reversed ? fixture.contradictionTaskId : fixture.timelineTaskId;
@@ -439,6 +444,25 @@ describe("untrusted specialist runner", () => {
     let approvalHandler: ReturnType<typeof open> | undefined;
     let foreignHandler: ReturnType<typeof open> | undefined;
     try {
+      if (failPacketWrite) {
+        const originalPut = FileBlobStore.prototype.put;
+        const put = vi.spyOn(FileBlobStore.prototype, "put").mockImplementation(async function (this: FileBlobStore, bytes) {
+          if (Buffer.from(bytes).toString("utf8").startsWith('{"binding":')) throw new Error("Packet write failed.");
+          return originalPut.call(this, bytes);
+        });
+        try {
+          const failed = await firstHandler({
+            method: "POST", url: `/api/agent/tasks/${taskId}/sourced-investigation`, headers,
+            body: JSON.stringify({ runId, runType: "timeline-builder", evidenceIds: [fixture.evidenceId] })
+          });
+          expect(failed.status).toBeGreaterThanOrEqual(400);
+          expect((await fixture.handle.ledger.readAll()).find(event =>
+            event.type === "agent.task.orchestration.released" && event.payload.taskId === taskId
+          )?.payload).toMatchObject({ releaseReason: "transfer-suspension-failed" });
+        } finally {
+          put.mockRestore();
+        }
+      }
       if (liveLease) {
         const wake = await firstHandler({ method: "POST", url: "/api/agent/supervision/resume", headers });
         expect(wake.status, wake.body).toBe(200);
@@ -450,13 +474,54 @@ describe("untrusted specialist runner", () => {
           evidenceIds: reversed ? [fixture.secondEvidenceId!, fixture.evidenceId] : [fixture.evidenceId]
         })
       });
+      if (encoding === "invalid") {
+        expect(started.status, started.body).toBe(409);
+        expect(started.body).toContain("requires valid UTF-8 or BOM-marked UTF-16");
+        expect((await fixture.handle.ledger.readAll()).some(event =>
+          event.type === "agent.task.orchestration.claimed" && event.payload.taskId === taskId
+        )).toBe(false);
+        return;
+      }
       expect(started.status, started.body).toBe(200);
       const awaiting = JSON.parse(started.body);
       expect(awaiting).toMatchObject({ status: "waiting-for-approval" });
       expect((await fixture.handle.ledger.readAll()).find(event => event.type === "agent.tool.requested" &&
         event.payload.toolRequestId === awaiting.toolRequestId)?.payload).toMatchObject({
-        scope: expect.stringContaining("mounted resident sourced evidence bytes")
+        scope: expect.not.stringContaining("mounted resident sourced evidence bytes"),
+        inputArtifactSizeBytes: expect.any(Number)
       });
+      const preview = await firstHandler({
+        method: "GET", url: "/api/agent/approvals", headers
+      });
+      expect(preview.status, preview.body).toBe(200);
+      const pending = JSON.parse(preview.body).queue.pending;
+      expect(pending).toEqual(expect.arrayContaining([
+        expect.objectContaining({
+          toolRequestId: awaiting.toolRequestId,
+          sourcedTurnPacket: expect.objectContaining({
+            text: expect.stringContaining("mounted resident sourced evidence bytes"),
+            previewHash: awaiting.previewHash
+          })
+        })
+      ]));
+      const reviewed = pending.find((item: { toolRequestId: string }) =>
+        item.toolRequestId === awaiting.toolRequestId).sourcedTurnPacket;
+      expect(Buffer.byteLength(reviewed.text)).toBe(reviewed.sizeBytes);
+      expect(`sha256:${createHash("sha256").update(reviewed.text).digest("hex")}`).toBe(reviewed.packetHash);
+      expect(preview.headers["cache-control"]).toBe("no-store");
+      if (failPacketWrite) {
+        const originalGet = FileBlobStore.prototype.get;
+        const get = vi.spyOn(FileBlobStore.prototype, "get").mockImplementation(function (this: FileBlobStore, hash) {
+          return hash === reviewed.packetHash ? Promise.resolve(Buffer.from("incorrect bytes")) : originalGet.call(this, hash);
+        });
+        try {
+          const damaged = await firstHandler({ method: "GET", url: "/api/agent/approvals", headers });
+          expect(damaged.status, damaged.body).toBe(200);
+          expect(damaged.body).not.toContain("sourcedTurnPacket");
+        } finally {
+          get.mockRestore();
+        }
+      }
       expect(modelFetch).not.toHaveBeenCalled();
       await firstHandler.close();
       const approval = {
@@ -500,7 +565,7 @@ describe("untrusted specialist runner", () => {
       expect(providerBody.messages.find((message: { role: string }) => message.role === "user").content)
         .toContain("mounted resident sourced evidence bytes");
       const events = await fixture.handle.ledger.readAll();
-      const claimIndex = events.findIndex(event => event.type === "agent.task.orchestration.claimed" &&
+      const claimIndex = events.findLastIndex(event => event.type === "agent.task.orchestration.claimed" &&
         event.payload.taskId === taskId);
       expect(claimIndex).toBeGreaterThan(-1);
       expect(events.slice(claimIndex, claimIndex + 5).map(event => event.type)).toEqual([
@@ -2667,6 +2732,7 @@ async function waitForMountedLedgerEvent(
 async function mountedSourcedResidentFactoryFixture(options: {
   readonly ontologyReviewEvidence?: boolean;
   readonly mediaType?: string;
+  readonly sourceBytes?: Buffer;
   readonly canonicalDatedFacts?: boolean;
   readonly canonicalAssertionObject?: string | number | boolean | null;
   readonly secondEvidence?: "undated" | "accepted-assertion" | "conflicting-assertion";
@@ -2742,7 +2808,7 @@ async function mountedSourcedResidentFactoryFixture(options: {
   const mounted = handle.mountedWorkspace;
   if (mounted === undefined) throw new Error("sourced resident factory fixture is not mounted");
   const source = await new FileBlobStore(mounted.paths.blobRoot).put(
-    Buffer.from("mounted resident sourced evidence bytes", "utf8")
+    options.sourceBytes ?? Buffer.from("mounted resident sourced evidence bytes", "utf8")
   );
   const evidenceId = "ev_sourced_factory_001";
   const ingested = await handle.ledger.append({
