@@ -405,7 +405,7 @@ export async function handleAgentHttpRoute(
     const approvalRoute = matchApprovalRoute(path);
     if (approvalRoute !== undefined) {
       if (input.request.method === "GET" && approvalRoute.kind === "detail") {
-        const cockpit = await approvalCockpit(runtime, input);
+        const cockpit = await approvalCockpit(runtime, input, approvalRoute.toolRequestId);
         const item = approvalItemById(cockpit, approvalRoute.toolRequestId);
         if (item === undefined) {
           return json(404, missingApprovalDiagnostic());
@@ -416,7 +416,7 @@ export async function handleAgentHttpRoute(
           schemaVersion: approvalDetailSchemaVersion,
           generatedAt: cockpit.generatedAt,
           item
-        });
+        }, true);
       }
 
       if (
@@ -1742,13 +1742,14 @@ function memoryStateFilter(value: string | null): AgentMemoryState | "all" | und
   return value === "all" || isMemoryState(value) ? value : undefined;
 }
 
-async function approvalCockpit(runtime: LocalAgentRuntime, input: HandleAgentHttpRouteInput, includePacket = false) {
+async function approvalCockpit(runtime: LocalAgentRuntime, input: HandleAgentHttpRouteInput, includePacket: boolean | string = false) {
   const status = await runtime.status();
   const events = await input.handle.ledger.readAll();
   const cockpit = buildAgentApprovalCockpit(residentGraphApprovalCockpitInput(events, status));
   if (!includePacket) return cockpit;
   const pending = await Promise.all(cockpit.queue.pending.map(async item => {
-    if (item.toolId !== sourcedTurnTransferToolId || input.actor.kind !== "human") return item;
+    if (item.toolId !== sourcedTurnTransferToolId || input.actor.kind !== "human" ||
+      (typeof includePacket === "string" && item.toolRequestId !== includePacket)) return item;
     const request = events.find(event => event.type === "agent.tool.requested" &&
       event.payload.toolRequestId === item.toolRequestId);
     if (request?.type !== "agent.tool.requested") return item;

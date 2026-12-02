@@ -517,6 +517,11 @@ describe("untrusted specialist runner", () => {
       expect(Buffer.byteLength(reviewed.text)).toBe(reviewed.sizeBytes);
       expect(`sha256:${createHash("sha256").update(reviewed.text).digest("hex")}`).toBe(reviewed.packetHash);
       expect(preview.headers["cache-control"]).toBe("no-store");
+      const detailUrl = `/api/agent/approvals/${awaiting.toolRequestId}`;
+      const detail = await firstHandler({ method: "GET", url: detailUrl, headers });
+      expect(detail.status, detail.body).toBe(200);
+      expect(JSON.parse(detail.body).item.sourcedTurnPacket).toEqual(reviewed);
+      expect(detail.headers["cache-control"]).toBe("no-store");
       if (failPacketWrite) {
         const originalGet = FileBlobStore.prototype.get;
         const get = vi.spyOn(FileBlobStore.prototype, "get").mockImplementation(function (this: FileBlobStore, hash) {
@@ -526,6 +531,9 @@ describe("untrusted specialist runner", () => {
           const damaged = await firstHandler({ method: "GET", url: "/api/agent/approvals", headers });
           expect(damaged.status, damaged.body).toBe(200);
           expect(damaged.body).not.toContain("sourcedTurnPacket");
+          const damagedDetail = await firstHandler({ method: "GET", url: detailUrl, headers });
+          expect(damagedDetail.status, damagedDetail.body).toBe(200);
+          expect(damagedDetail.body).not.toContain("sourcedTurnPacket");
         } finally {
           get.mockRestore();
         }
