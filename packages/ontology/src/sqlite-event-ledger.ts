@@ -45,6 +45,12 @@ function cloneSnapshot<T>(value: T): T {
   return structuredClone(value);
 }
 
+function assertSynchronousPrecommitGuard(guard: (() => void) | undefined): void {
+  if (guard !== undefined && guard() !== undefined) {
+    throw new Error("SQLite event precommit guard must complete synchronously.");
+  }
+}
+
 function eventId(): string {
   return `evt_${randomUUID().replaceAll("-", "")}`;
 }
@@ -90,6 +96,22 @@ export class SQLiteEventLedger implements PrecommitGuardedEventLedger {
   }
 
   async appendBatch(events: AppendableKnowledgeEvent[], options: AppendBatchOptions): Promise<KnowledgeEvent[]> {
+    return await this.appendBatchInTransaction(events, options);
+  }
+
+  async appendBatchWithPrecommitGuard(
+    events: AppendableKnowledgeEvent[],
+    options: AppendBatchOptions,
+    guard: () => void
+  ): Promise<KnowledgeEvent[]> {
+    return await this.appendBatchInTransaction(events, options, guard);
+  }
+
+  private async appendBatchInTransaction(
+    events: AppendableKnowledgeEvent[],
+    options: AppendBatchOptions,
+    precommitGuard?: () => void
+  ): Promise<KnowledgeEvent[]> {
     const prepared = prepareAppendBatch(events, options);
     let transactionOpen = false;
     try {
@@ -136,6 +158,7 @@ export class SQLiteEventLedger implements PrecommitGuardedEventLedger {
       });
       this.db.prepare(`INSERT INTO ontology_decisions (decision_id, content_fingerprint, event_ids_json)
         VALUES (?, ?, ?)`).run(options.decisionId, prepared.fingerprint, JSON.stringify(committed.map((event) => event.id)));
+      assertSynchronousPrecommitGuard(precommitGuard);
       this.db.exec("COMMIT");
       transactionOpen = false;
       return cloneSnapshot(committed);
@@ -228,12 +251,7 @@ export class SQLiteEventLedger implements PrecommitGuardedEventLedger {
         throw error;
       }
 
-      if (precommitGuard !== undefined) {
-        const guardResult = precommitGuard();
-        if (guardResult !== undefined) {
-          throw new Error("SQLite event precommit guard must complete synchronously.");
-        }
-      }
+      assertSynchronousPrecommitGuard(precommitGuard);
 
       this.db.exec("COMMIT");
       transactionOpen = false;
