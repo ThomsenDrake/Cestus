@@ -708,6 +708,7 @@ type FactoryProduct = {
   readonly loop: {
     readonly advance: (...args: unknown[]) => unknown;
     readonly resume: (...args: unknown[]) => unknown;
+    readonly resumeApprovedGraph: (...args: unknown[]) => unknown;
   };
   readonly stop: () => Promise<void>;
 };

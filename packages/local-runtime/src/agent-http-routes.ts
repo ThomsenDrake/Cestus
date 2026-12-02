@@ -82,6 +82,9 @@ export interface HandleAgentHttpRouteInput {
   readonly sourcedTurnApproval?: (
     request: Extract<KnowledgeEvent, { type: "agent.tool.requested" }>, actor: ActorRef, decision: "approve" | "deny" | "preview"
   ) => Promise<(() => Promise<unknown>) | undefined>;
+  readonly sourcedGraphApproval?: (
+    approval: Extract<KnowledgeEvent, { type: "agent.resident-domain.human-approved.v1" }>
+  ) => Promise<void>;
   readonly agentRuntimeFactory?: LocalAgentRuntimeFactory;
   readonly mountedTaskAdmissionPrecommitForTest?: (() => void) | undefined;
 }
@@ -483,6 +486,7 @@ export async function handleAgentHttpRoute(
               expectedGlobalEventCount: snapshotEvents.length
             });
             if (resumeSourcedTurn !== undefined) await resumeSourcedTurn();
+            if (event.type === "agent.resident-domain.human-approved.v1") await input.sourcedGraphApproval?.(event);
             const result = agentApprovalDecisionResultDtoSchema.parse({
               ok: true,
               schemaVersion: "agent-approval-decision-result.v1",

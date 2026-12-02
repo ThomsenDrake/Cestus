@@ -1014,6 +1014,9 @@ async function isPermittedResidentLedgerAdvance(
     if (!isDeepStrictEqual(prior[index], current[index])) return false;
   }
   const appended = current.slice(prior.length);
+  if (appended.some(event => event.type === "assertion.accepted")) {
+    return isExactResidentGraphExecution(appended, prior, binding) && await snapshotIsStillCurrent();
+  }
   const turnScopeInput = turnScope(current, binding);
   const authorization = mountedSourcedTurnAuthorization(turnScopeInput);
   const sourcedProposals = appended.filter((event) => event.type === "assertion.proposed" &&
@@ -1067,6 +1070,57 @@ async function isPermittedResidentLedgerAdvance(
     }
     return false;
   });
+}
+
+function isExactResidentGraphExecution(
+  appended: readonly KnowledgeEvent[],
+  prior: readonly KnowledgeEvent[],
+  binding: ResidentLoopFactoryBinding
+): boolean {
+  const [claim, accepted, receipt, completed] = appended;
+  if (appended.length !== 4 ||
+    claim?.type !== "agent.resident-domain.execution-claimed.v1" ||
+    accepted?.type !== "assertion.accepted" ||
+    receipt?.type !== "agent.resident-domain.outcome-observed.v1" ||
+    completed?.type !== "agent.resident-domain.completed.v1") return false;
+  const request = prior.find(event => event.id === claim.payload.requestEventId);
+  const decision = prior.find(event => event.id === claim.context.causationId);
+  if (request?.type !== "agent.resident-domain.requested.v1" ||
+    decision?.type !== "agent.resident-domain.human-approved.v1") return false;
+  const locator = request.payload.logicalLocator;
+  const proposal = prior.find(event => event.id === accepted.context.causationId);
+  const authorization = {
+    authorizationKind: "human-approval",
+    decisionEventId: decision.id,
+    approvedBy: decision.payload.approvedBy,
+    approvedPreviewHash: request.payload.previewHash
+  };
+  return isExactResidentLocatorIdentity(locator, binding) &&
+    locator.toolId === "ontology.assertion.accept" && locator.toolVersion === "0.1.0" &&
+    request.payload.requiredApprovalClass === "ledger-review" &&
+    request.payload.sideEffectClass === "ledger-review" &&
+    decision.payload.decisionEventId === decision.id && decision.payload.requestEventId === request.id &&
+    decision.payload.approvedPreviewHash === request.payload.previewHash &&
+    decision.context.causationId === request.id && decision.streamId === request.streamId &&
+    isDeepStrictEqual(decision.payload.logicalLocator, locator) &&
+    proposal?.type === "assertion.proposed" && request.payload.sourceEventIds.includes(proposal.id) &&
+    accepted.streamId === proposal.streamId && accepted.sequence === proposal.sequence + 1 &&
+    accepted.payload.assertionId === proposal.payload.assertionId &&
+    accepted.payload.acceptedBy === decision.payload.approvedBy &&
+    isDeepStrictEqual(accepted.context.actor, decision.context.actor) &&
+    [claim, receipt, completed].every((event, index) =>
+      event.streamId === request.streamId && event.sequence === decision.sequence + index + 1 &&
+      event.payload.requestEventId === request.id &&
+      isDeepStrictEqual(event.payload.logicalLocator, locator) &&
+      isDeepStrictEqual(event.payload.authorization, authorization)
+    ) &&
+    receipt.context.causationId === claim.id && receipt.payload.executionClaimEventId === claim.id &&
+    receipt.payload.catalogOrdinal === 4 &&
+    receipt.payload.implementationRevision === "accepted-graph-assertion-review.adapter.v1" &&
+    receipt.payload.evidenceMode === "new-ledger-events" && receipt.payload.outcomeDisposition === "completed" &&
+    isDeepStrictEqual(receipt.payload.domainEventIds, [accepted.id]) &&
+    completed.context.causationId === receipt.id && completed.payload.executionClaimEventId === claim.id &&
+    completed.payload.outcomeReceiptEventId === receipt.id;
 }
 
 function turnScope(events: readonly KnowledgeEvent[], binding: ResidentLoopFactoryBinding) {

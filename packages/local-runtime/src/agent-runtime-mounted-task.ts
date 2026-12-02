@@ -124,6 +124,7 @@ import { readOrRecordMountedSourcedProviderAuthorization } from "./mounted-sourc
 import { createResidentLoopFactoryComposition } from "./resident-loop-factory-composition.js";
 import { createResidentBoundedAgentLoopFactory } from "./resident-loop-factory-ports.js";
 import { createResidentLoopProviderPosture } from "./resident-loop-provider-posture.js";
+import { claimSourcedGraphReview } from "./resident-graph-reclaim.js";
 
 const mountedTaskSchemaVersion = "agent-mounted-task-result.v1" as const;
 const mountedTaskAdmissionSchemaVersion = "agent-mounted-task-admission.v1" as const;
@@ -855,6 +856,7 @@ export function createMountedSourcedInvestigationExecutionPort(input: {
   readonly operator?: ActorRef;
 }): ResidentSourcedInvestigationExecutionPort & {
   sourcedTurnApproval(request: KnowledgeEventOf<"agent.tool.requested">, actor: ActorRef, decision: "approve" | "deny" | "preview"): Promise<(() => Promise<unknown>) | undefined>;
+  sourcedGraphApproval(approval: KnowledgeEventOf<"agent.resident-domain.human-approved.v1">): Promise<void>;
 } {
   return Object.freeze({
     async execute(
@@ -902,6 +904,31 @@ export function createMountedSourcedInvestigationExecutionPort(input: {
           beforePromptArtifactWriteForTest: input.beforePromptArtifactWriteForTest
         })
       }, { acquireHandoff, model });
+    },
+
+    async sourcedGraphApproval(approval: KnowledgeEventOf<"agent.resident-domain.human-approved.v1">) {
+      const events = await input.handle.ledger.readAll();
+      const { taskId, runId } = approval.payload.logicalLocator;
+      const graph = events.find(event => event.id === approval.payload.requestEventId);
+      if (graph?.type !== "agent.resident-domain.requested.v1") throw mountedConflict("The approved graph request is missing.");
+      const authorization = events.find(event => event.id === graph.payload.authority.ledgerHighWaterEventId);
+      if (authorization?.type !== "agent.provider.mounted-authorized.v1") return;
+      const request = events.find(event => event.id === authorization.payload.requestEventId);
+      const claim = events.find(event => event.id === request?.context.causationId);
+      const model = configuredSourcedTurn(input.handle, input.now, input.operator);
+      if (model === undefined || approval.context.actor.id !== model.operator.id ||
+        request?.type !== "agent.tool.requested" || claim?.type !== "agent.task.orchestration.claimed" ||
+        !isMountedSourcedRunType(claim.payload.runType) || claim.payload.taskId !== taskId) {
+        throw mountedConflict("The sourced graph approval is not current for this operator and provider.");
+      }
+      const sources = new Map(events.map(event => [event.id, event]));
+      const evidenceIds = (request.payload.sourceEventIds ?? []).flatMap(id => {
+        const event = sources.get(id);
+        return event?.type === "evidence.ingested" ? [event.payload.evidenceId] : [];
+      });
+      await runMountedSourcedInvestigationTaskInternal({
+        handle: input.handle, now: input.now, taskId, runId, runType: claim.payload.runType, evidenceIds
+      }, { model, request, graphApproval: approval });
     },
 
     async sourcedTurnApproval(request: KnowledgeEventOf<"agent.tool.requested">, actor: ActorRef, decision: "approve" | "deny" | "preview") {
@@ -1074,7 +1101,8 @@ async function runMountedSourcedInvestigationTaskInternal(
   input: RunMountedSourcedInvestigationTaskInput,
   execution: { readonly acquireHandoff: () => Promise<FactoryPortableMountedAgentHandoffProducerResultV1>;
     readonly model: ConfiguredSourcedTurn | undefined } |
-    { readonly model: ConfiguredSourcedTurn; readonly request: KnowledgeEventOf<"agent.tool.requested"> }
+    { readonly model: ConfiguredSourcedTurn; readonly request: KnowledgeEventOf<"agent.tool.requested">;
+      readonly graphApproval?: KnowledgeEventOf<"agent.resident-domain.human-approved.v1"> }
 ) {
   if ((input.runType !== "timeline-builder" && input.runType !== "contradiction-finder" &&
       input.runType !== "report-builder") ||
@@ -1197,15 +1225,24 @@ async function runMountedSourcedInvestigationTaskInternal(
       ledger, transfer, toolRequestId, secretStore: model.secretStore, assertCurrent, now: input.now,
       policy: { version: authority.policyVersion, digest: authority.policyHash }
     });
+    const worker = Object.freeze({ id: "agent_wake_resident", kind: "agent", label: "Cestus Resident Wake Service" } as const);
+    const resumeGraph = execution.graphApproval === undefined ? undefined : await claimSourcedGraphReview({
+      ledger, approval: execution.graphApproval, actor: worker, runType: input.runType, now: input.now, assertCurrent,
+      mounted: {
+        workspaceId: authority.workspaceId, policyVersion: authority.policyVersion, policyDigest: authority.policyHash,
+        readPacket: hash => new FileBlobStore(join(workspace.paths.derivativeRoot, "mounted-sourced-turns")).get(hash)
+      }
+    });
+    const leaseIdentity = execution.graphApproval?.id ?? authorized.authorizationEventId;
     const composition = createResidentLoopFactoryComposition(Object.freeze({
       runtimeHandle: input.handle,
-      actor: Object.freeze({ id: "agent_wake_resident", kind: "agent", label: "Cestus Resident Wake Service" }),
-      supervisorEpoch: `epoch_sourced_${authorized.authorizationEventId}`,
+      actor: worker,
+      supervisorEpoch: `epoch_sourced_${leaseIdentity}`,
       policy: Object.freeze({
         policyVersion: authority.policyVersion, policyDigest: authority.policyHash, lockStateDigest: authority.activeLocksHash
       }),
       now: input.now,
-      createSafeId: (kind: string) => `${kind}_sourced_${authorized.authorizationEventId}`
+      createSafeId: (kind: string) => `${kind}_sourced_${leaseIdentity}`
     }));
     try {
       await composition.start();
@@ -1241,6 +1278,7 @@ async function runMountedSourcedInvestigationTaskInternal(
         authorityReadback, providerPosture, domainExecution, nowMonotonicMs: () => performance.now()
       }));
       await authority.revalidate();
+      if (resumeGraph !== undefined) return await factory.loop.resumeApprovedGraph(resumeGraph);
       const actions = await prepareSourcedInvestigationOntologyActions({
         ledger: revalidatingMountedLedger(input.handle, authority),
         actor: residentActor, runId: input.runId, evidence, now: input.now, assertCurrent: authority.revalidate
