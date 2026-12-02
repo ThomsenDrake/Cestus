@@ -85,6 +85,36 @@ describe("BYOK model providers", () => {
     }
   });
 
+  it.each([
+    { content: [], expected: "" },
+    { content: [{ type: "text", text: "Found " }, { type: "text", text: "the contract." }], expected: "Found the contract." }
+  ])("discards Mistral thinking blocks while preserving text and tool calls ($expected)", async ({ content, expected }) => {
+    const request = requestFor("mistral");
+    const provider = createByokModelProvider({
+      provider: "mistral", model: "example",
+      secretStore: new StaticSecretStore({ agent_credref_mistral: SecretMaterial.fromTestValue("fixture-value") }),
+      fetch: async () => Response.json({
+        choices: [{ finish_reason: "tool_calls", message: {
+          content: [
+            ...content.slice(0, 1),
+            { type: "thinking", thinking: [{ type: "text", text: "Private reasoning must not be retained." }] },
+            ...content.slice(1)
+          ],
+          tool_calls: [{
+            type: "function", id: callId, function: { name: "evidence_lookup", arguments: '{"term":"contract"}' }
+          }]
+        } }],
+        usage: chatUsage
+      })
+    });
+    await expect(provider.invokeTurn(request)).resolves.toEqual({
+      message: { role: "assistant", content: expected, toolCalls: [
+        { id: callId, name: "evidence_lookup", argumentsJson: '{"term":"contract"}' }
+      ] },
+      usage: { inputUnits: 20, outputUnits: 10 }
+    });
+  });
+
   it("rechecks approval before fetching, and never exposes errors from the upstream transport", async () => {
     const fetch = vi.fn(async () => { throw new Error("upstream diagnostics"); });
     const request = requestFor("openai");
