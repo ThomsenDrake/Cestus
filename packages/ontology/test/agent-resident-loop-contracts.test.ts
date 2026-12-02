@@ -852,6 +852,21 @@ describe("resident loop ontology contracts", () => {
 });
 
 describe("resident loop ontology contracts v2", () => {
+  it("allows sourced evidence and proposals to sort after the mounted high water", () => {
+    const [plan] = terminalV2Replay();
+    const payload = { ...plan!.payload, runMode: "timeline-builder", sourceEventIds: ["evt_source_002", "evt_source_003"] };
+    expect(validateKnowledgeEvent({ ...plan, payload }).success).toBe(true);
+    expect(validateKnowledgeEvent({
+      ...plan, payload: { ...payload, sourceEventIds: ["evt_source_003"] }
+    }).success).toBe(false);
+    expect(validateKnowledgeEvent({
+      ...plan, payload: { ...payload, sourceEventIds: ["evt_source_003", "evt_source_002"] }
+    }).success).toBe(false);
+    expect(validateKnowledgeEvent({
+      ...plan, payload: { ...payload, runMode: "evidence-triage" }
+    }).success).toBe(false);
+  });
+
   it("preserves accepted v1 replay while requiring strict v2 terminal and resumable families", () => {
     for (const candidate of fixtureEvents()) {
       expectValid(candidate);

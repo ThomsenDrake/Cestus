@@ -1,6 +1,7 @@
 import { isIP } from "node:net";
 import { types } from "node:util";
 import {
+  residentLoopSourcesIncludeAuthority,
   validateKnowledgeEvent,
   validateResidentLoopEventSequence,
   type KnowledgeEvent
@@ -222,7 +223,9 @@ function validateUnboundPlan(plan: NormalizedRecord): void {
   validateAuthority(requireRecord(plan, "authority"), plan);
   validateSources(requireArray(plan, "sourceEventIds"), requireArray(plan, "contextPackRefs"));
   const sourceIds = requireArray(plan, "sourceEventIds");
-  if (string(requireRecord(plan, "authority"), "ledgerHighWaterEventId") !== sourceIds[sourceIds.length - 1]) throw unavailable();
+  if (!residentLoopSourcesIncludeAuthority(
+    string(plan, "runMode"), sourceIds, string(requireRecord(plan, "authority"), "ledgerHighWaterEventId")
+  )) throw unavailable();
   validateBudget(requireRecord(plan, "budget"));
   validateUnboundSteps(requireArray(plan, "steps"));
 }
