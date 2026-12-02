@@ -702,10 +702,12 @@ describe("untrusted specialist runner", () => {
         expect(modelFetch).toHaveBeenCalledTimes(1);
         return;
       }
-      const graphApproval = await approvalHandler({
-        method: "POST", url: `/api/agent/approvals/${graph.payload.logicalLocator.toolRequestId}/approve`, headers,
+      const graphDecision = {
+        method: "POST" as const, url: `/api/agent/approvals/${graph.payload.logicalLocator.toolRequestId}/approve`, headers,
         body: JSON.stringify({ approvedPreviewHash: graph.payload.previewHash, rationale: "Reviewed the selected source." })
-      });
+      };
+      expect((await foreignHandler(graphDecision)).status).toBe(409);
+      const graphApproval = await approvalHandler(graphDecision);
       expect(graphApproval.status, graphApproval.body).toBe(200);
       const approvedEvents = await fixture.handle.ledger.readAll();
       const reclaim = approvedEvents.find(event => event.type === "agent.task.orchestration.claimed" &&
@@ -713,6 +715,10 @@ describe("untrusted specialist runner", () => {
       if (reclaim === undefined) throw new Error("Expected a durable graph reclaim.");
       expect(approvedEvents.filter(event => event.type === "assertion.accepted")).toHaveLength(1);
       expect(approvedEvents.filter(event => event.type === "agent.resident-domain.completed.v1")).toHaveLength(1);
+      expect(approvedEvents.some(event => event.type === "agent.specialist-handoff.recorded" &&
+        event.payload.runId === runId)).toBe(false);
+      expect(approvedEvents.some(event => event.type === "agent.task.orchestration.completed" &&
+        event.payload.runId === runId)).toBe(false);
       expect(modelFetch).toHaveBeenCalledTimes(1);
       const binding = { ...claim.payload, runId };
       const trace = approvedEvents.slice(0, approvedEvents.indexOf(reclaim) + 1);
@@ -732,6 +738,15 @@ describe("untrusted specialist runner", () => {
       expect(second.payload.toolRequestId).not.toBe(awaiting.toolRequestId);
       await approvalHandler.close();
       approvalHandler = open();
+      expect((await approvalHandler(graphDecision)).status).toBe(409);
+      const secondPreview = await approvalHandler({
+        method: "GET", url: `/api/agent/approvals/${second.payload.toolRequestId}`, headers
+      });
+      expect(secondPreview.status, secondPreview.body).toBe(200);
+      expect(JSON.parse(secondPreview.body).item.sourcedTurnPacket).toMatchObject({
+        text: expect.stringContaining("graphReview"), previewHash: second.payload.previewHash
+      });
+      expect(modelFetch).toHaveBeenCalledTimes(1);
       const secondApproval = {
         method: "POST" as const, url: `/api/agent/approvals/${second.payload.toolRequestId}/approve`, headers,
         body: JSON.stringify({ approvedPreviewHash: second.payload.previewHash, rationale: "Send the reviewed graph result." })
@@ -739,6 +754,8 @@ describe("untrusted specialist runner", () => {
       expect((await foreignHandler(secondApproval)).status).toBe(409);
       const secondResponse = await approvalHandler(secondApproval);
       expect(secondResponse.status, secondResponse.body).toBe(200);
+      await approvalHandler.close();
+      approvalHandler = open();
       expect((await approvalHandler(secondApproval)).status).toBe(409);
       expect(modelFetch).toHaveBeenCalledTimes(2);
       const finalEvents = await fixture.handle.ledger.readAll();
@@ -746,6 +763,33 @@ describe("untrusted specialist runner", () => {
         event.payload.runId === runId)).toHaveLength(1);
       expect(finalEvents.filter(event => event.type === "agent.model-invocation.completed" &&
         event.payload.runId === runId)).toHaveLength(2);
+      expect(finalEvents.filter(event => event.type === "agent.resident-domain.requested.v1" &&
+        event.payload.logicalLocator.runId === runId)).toEqual([graph]);
+      const handoffs = finalEvents.filter(event => event.type === "agent.specialist-handoff.recorded" &&
+        event.payload.runId === runId);
+      expect(handoffs).toHaveLength(1);
+      expect(finalEvents.filter(event => event.type === "agent.specialist-run.completed" &&
+        event.payload.runId === runId)).toMatchObject([{ context: { causationId: handoffs[0]?.id } }]);
+      expect(finalEvents.filter(event => event.type === "agent.task.orchestration.completed" &&
+        event.payload.runId === runId)).toMatchObject([{ payload: { handoffRecordedEventId: handoffs[0]?.id } }]);
+      expect((await fixture.handle.ledger.readStream(`agent_task_${taskId}`)).at(-1))
+        .toMatchObject({ type: "agent.task.status.changed", payload: { status: "completed", runId } });
+      const mounted = fixture.handle.mountedWorkspace;
+      if (mounted === undefined) throw new Error("Expected the sourced workspace.");
+      const replay = await buildSpecialistHandoffProjection({
+        events: finalEvents, runId, taskId,
+        manifestReader: new FileBlobStore(join(mounted.paths.derivativeRoot, "specialist-handoff-manifest"))
+      });
+      expect(replay).toMatchObject({
+        state: "task-completed", diagnostics: [],
+        selectedHandoff: { status: "ready-for-review" },
+        selectedReadback: { recordedEventId: handoffs[0]?.id }
+      });
+      const [draft] = replay.selectedHandoff?.outputArtifacts ?? [];
+      if (draft === undefined) throw new Error("Expected the sourced model draft.");
+      expect(await readMountedSourcedOutputArtifact(fixture.handle, draft.artifactHash)).toMatchObject({
+        message: { content: "The operator accepted one sourced assertion." }
+      });
     } finally {
       await firstHandler.close();
       await foreignHandler?.close();
