@@ -1400,6 +1400,45 @@ async function runMountedSourcedInvestigationTaskInternal(
       });
       const result = await transfer.resume(toolRequestId, authorityReadback.provider.durableLedgerEventCount);
       if (result.status !== "completed") return result;
+      if (result.turn.message.toolCalls.length === 0) {
+        if (!(ledger instanceof SQLiteEventLedger)) throw mountedConflict("The sourced completion boundary is unavailable.");
+        const events = await ledger.readAll();
+        const completed = events.find(event => event.id === result.completedEventId);
+        const streamId = taskOrchestrationStreamId(input.taskId, input.runType);
+        const claim = events.findLast(event => event.streamId === streamId);
+        const taskStreamId = `agent_task_${input.taskId}`;
+        const currentTask = buildAgentProjection(events).tasks.get(input.taskId);
+        if (completed?.type !== "agent.model-invocation.completed" || completed.payload.runId !== input.runId ||
+          completed.payload.invocationId !== authorized.approved.invocationId ||
+          claim?.type !== "agent.task.orchestration.claimed" || claim.id !== execution.request.context.causationId ||
+          currentTask?.status !== "queued" || currentTask.runId !== undefined) {
+          throw mountedConflict("The sourced no-action outcome does not match the current attempt.");
+        }
+        const reason = "The sourced model returned no action for graph review.";
+        const failedAt = input.now();
+        const context = { ...claim.context, actor: residentActor, occurredAt: failedAt, causationId: completed.id };
+        await ledger.appendBatchWithPrecommitGuard([
+          {
+            type: "agent.task.orchestration.failed", version: 1, streamId, context,
+            payload: {
+              taskId: input.taskId, runType: input.runType, attemptId, retryGeneration, runId: input.runId,
+              failedAt, category: "model-output-invalid", message: reason, retryable: false,
+              allowedActions: ["inspect-model-output"], relatedEventIds: [completed.id]
+            }
+          },
+          {
+            type: "agent.task.status.changed", version: 1, streamId: taskStreamId, context,
+            payload: { taskId: input.taskId, runId: input.runId, status: "failed", changedBy: residentActor.id, reason }
+          }
+        ], {
+          decisionId: `sourced-no-action:${completed.id}`, expectedGlobalEventCount: events.length,
+          expectedNextSequences: {
+            [streamId]: claim.sequence + 1,
+            [taskStreamId]: (events.findLast(event => event.streamId === taskStreamId)?.sequence ?? 0) + 1
+          }
+        }, assertCurrent);
+        return result;
+      }
       const target = await actions.select({
         turn: result.turn,
         invocationId: authorized.approved.invocationId,
