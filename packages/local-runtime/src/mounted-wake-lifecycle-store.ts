@@ -1014,21 +1014,41 @@ async function isPermittedResidentLedgerAdvance(
     if (!isDeepStrictEqual(prior[index], current[index])) return false;
   }
   const appended = current.slice(prior.length);
+  const turnScopeInput = turnScope(current, binding);
+  const authorization = mountedSourcedTurnAuthorization(turnScopeInput);
+  const sourcedProposals = appended.filter((event) => event.type === "assertion.proposed" &&
+    event.payload.modelProvenance?.runId === binding.handoff.runId);
+  const sourcedProposal = sourcedProposals.length === 1 ? sourcedProposals[0] : undefined;
   const catalogMemberIds = exactAppendedResidentCatalogMemberIds(
-    appended,
+    appended.filter(event => event !== sourcedProposal),
     current,
     binding
   );
   if (catalogMemberIds === undefined) return false;
   const transferArtifacts = new FileBlobStore(join(derivativeRoot, "mounted-sourced-turns"));
   const turnEventIds = await exactMountedSourcedTurnAppendIds({
-    ...turnScope(current, binding),
+    ...turnScopeInput,
     beforeCount: prior.length,
     readPacket: (hash) => transferArtifacts.get(hash)
   });
   if (turnEventIds === undefined || (turnEventIds.size > 0 && !await snapshotIsStillCurrent())) return false;
+  if (sourcedProposal?.type === "assertion.proposed") {
+    const provenance = sourcedProposal.payload.modelProvenance!;
+    const completion = current.find(event => event.id === provenance.completedInvocationEventId);
+    const request = current.find(event => event.id === authorization?.payload.requestEventId);
+    const evidence = current.find(event => event.id === sourcedProposal.context.causationId);
+    if (sourcedProposal.context.actor.kind !== "agent" || sourcedProposal.context.actor.id !== "agent_default" ||
+      sourcedProposal.sequence !== 1 || sourcedProposal.streamId !== `assertion_${sourcedProposal.payload.assertionId}` ||
+      completion?.type !== "agent.model-invocation.completed" || !turnEventIds.has(completion.id) ||
+      current.indexOf(completion) >= current.indexOf(sourcedProposal) ||
+      completion.payload.runId !== provenance.runId || completion.payload.invocationId !== provenance.invocationId ||
+      completion.payload.providerId !== provenance.providerId || completion.payload.modelFamily !== provenance.modelFamily ||
+      request?.type !== "agent.tool.requested" || !request.payload.sourceEventIds?.includes(evidence?.id ?? "") ||
+      evidence?.type !== "evidence.ingested" || evidence.payload.evidenceId !== sourcedProposal.payload.evidenceId ||
+      !await snapshotIsStillCurrent()) return false;
+  }
   return appended.every((event) => {
-    if (catalogMemberIds.has(event.id) || turnEventIds.has(event.id)) return true;
+    if (event === sourcedProposal || catalogMemberIds.has(event.id) || turnEventIds.has(event.id)) return true;
     const payload = event.payload as Record<string, unknown>;
     if (event.type === "agent.resident-loop.result.recorded.v2") {
       return isExactBoundResidentResult(event, current, binding);
@@ -2706,7 +2726,12 @@ function completeResidentCheckpointClaimFields(
     throw new Error("resident-loop checkpoint input lacks its exact strict instruction");
   }
   const instruction = rawInstruction as Readonly<Record<string, unknown>>;
-  const observed = snapshot.facts.observedActiveClaim;
+  const { binding } = owner;
+  const original = snapshot.events[binding.provider.highWaterOrdinal - 1];
+  const observed = original?.type === "agent.provider.mounted-authorized.v1"
+    ? activeClaimFromEvents(snapshot.events, snapshot.facts.workspaceId, owner.mounted.input.supervisorEpoch,
+      owner.mounted.input.now, snapshot.events[mountedSourcedTurnClaimOrdinal(snapshot.events, binding.provider.highWaterOrdinal) - 1]?.id)
+    : snapshot.facts.observedActiveClaim;
   if (
     observed === undefined ||
     observed.workspaceId !== owner.binding.provider.workspaceId ||
@@ -2725,13 +2750,13 @@ function completeResidentCheckpointClaimFields(
     throw new Error("resident-loop checkpoint active claim is absent or ambiguous");
   }
   const claim = matchingClaims[0];
-  const binding = owner.binding.handoff;
+  const handoff = binding.handoff;
   if (
-    claim.streamId !== orchestrationStreamId(binding.taskId, binding.runType) ||
-    claim.payload.taskId !== binding.taskId ||
-    claim.payload.attemptId !== binding.attemptId ||
-    claim.payload.runType !== binding.runType ||
-    claim.payload.retryGeneration !== binding.retryGeneration ||
+    claim.streamId !== orchestrationStreamId(handoff.taskId, handoff.runType) ||
+    claim.payload.taskId !== handoff.taskId ||
+    claim.payload.attemptId !== handoff.attemptId ||
+    claim.payload.runType !== handoff.runType ||
+    claim.payload.retryGeneration !== handoff.retryGeneration ||
     claim.payload.workerId !== snapshot.facts.residentId ||
     observed.claimId !== claim.payload.taskId ||
     observed.attemptId !== claim.payload.attemptId ||
@@ -3563,10 +3588,11 @@ function activeClaimFromEvents(
   events: readonly KnowledgeEvent[],
   workspaceId: string,
   supervisorEpoch: string,
-  now: () => string
+  now: () => string,
+  claimEventId?: string
 ): RevalidatedActiveClaimEvidence | undefined {
   const claims = events.filter((event): event is KnowledgeEventOf<"agent.task.orchestration.claimed"> =>
-    event.type === "agent.task.orchestration.claimed"
+    event.type === "agent.task.orchestration.claimed" && (claimEventId === undefined || event.id === claimEventId)
   );
   if (claims.length === 0) return undefined;
   const observedAt = normalizedWakeInstant(now(), "active claim consumption").milliseconds;
