@@ -914,9 +914,11 @@ export function createMountedSourcedInvestigationExecutionPort(input: {
       }
       const model = configuredSourcedTurn(input.handle, input.now, input.operator);
       if (model === undefined) throw mountedConflict("The sourced turn provider is unavailable.");
-      const sources = new Set(request.payload.sourceEventIds);
-      const evidenceIds = events.flatMap(event =>
-        event.type === "evidence.ingested" && sources.has(event.id) ? [event.payload.evidenceId] : []);
+      const sources = new Map(events.map(event => [event.id, event]));
+      const evidenceIds = (request.payload.sourceEventIds ?? []).flatMap(id => {
+        const event = sources.get(id);
+        return event?.type === "evidence.ingested" ? [event.payload.evidenceId] : [];
+      });
       const command = {
         handle: input.handle, now: input.now, taskId: claim.payload.taskId, runType: claim.payload.runType,
         runId: request.payload.runId, evidenceIds
