@@ -48,7 +48,7 @@ import {
 } from "./agent-runtime-mounted-task.js";
 import type { LocalRuntimeHandle } from "./runtime-factory.js";
 import { serializeMountedTaskArtifactEffect } from "./mounted-task-effect-coordination.js";
-import { decideResidentGraphApproval, residentGraphApprovalCockpitInput } from "./resident-graph-approval.js";
+import { decideResidentGraphApproval, readResumableSourcedGraphApproval, residentGraphApprovalCockpitInput } from "./resident-graph-approval.js";
 import {
   inspectPortableWorkspaceCurrentness,
   ResidentSourcedInvestigationLeaseUnavailableError,
@@ -327,6 +327,22 @@ export async function handleAgentHttpRoute(
       if (input.supervision === undefined) {
         return json(503, supervisionUnavailableDiagnostic());
       }
+      if (path.endsWith("/resume") && input.sourcedGraphApproval !== undefined) {
+        const events = await input.handle.ledger.readAll();
+        for (const event of events) {
+          if (event.type !== "agent.resident-domain.human-approved.v1" || event.payload.approvedBy !== input.actor.id) continue;
+          const approval = readResumableSourcedGraphApproval(
+            events, event.payload.logicalLocator.toolRequestId, input.actor, event.payload.approvedPreviewHash
+          );
+          if (approval?.id === event.id) {
+            try {
+              await input.sourcedGraphApproval(approval);
+            } catch (error) {
+              return approvalDecisionErrorResponse(error);
+            }
+          }
+        }
+      }
       const snapshot = path.endsWith("/pause")
         ? await input.supervision.pause()
         : await input.supervision.resume();
@@ -455,7 +471,10 @@ export async function handleAgentHttpRoute(
           if (approvalItem === undefined) {
             return json(404, missingApprovalDiagnostic());
           }
-          if (!approvalItemIsCurrentlyApprovable(cockpit, approvalItem)) {
+          const committed = input.sourcedGraphApproval === undefined ? undefined : readResumableSourcedGraphApproval(
+            snapshotEvents, approvalRoute.toolRequestId, input.actor, decision.approvedPreviewHash
+          );
+          if (committed === undefined && !approvalItemIsCurrentlyApprovable(cockpit, approvalItem)) {
             return json(409, blockedApprovalDiagnostic());
           }
 
@@ -470,7 +489,7 @@ export async function handleAgentHttpRoute(
               actor: localApprovalGatewayActor,
               now: input.now
             });
-            const event = await decideResidentGraphApproval({
+            const event = committed ?? await decideResidentGraphApproval({
               ledger: input.handle.ledger,
               events: snapshotEvents,
               toolRequestId: approvalRoute.toolRequestId,

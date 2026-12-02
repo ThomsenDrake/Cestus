@@ -36,7 +36,7 @@ import {
   inspectFactoryAuthenticatedMountedWakeCapabilityForMountedWakeLifecycleStore,
   type FactoryAuthenticatedMountedWakeCapability
 } from "./mounted-artifact-authority-operation.js";
-import { readExactResidentGraphReclaim } from "./resident-graph-reclaim.js";
+import { hasExactSourcedTransferAdmission, readExactResidentGraphReclaim } from "./resident-graph-reclaim.js";
 import { exactMountedSourcedTurnAppendIds, mountedSourcedTurnAuthorization, mountedSourcedTurnClaimOrdinal, verifyMountedSourcedTurnBootstrap } from "./mounted-sourced-turn-currentness.js";
 
 interface PortableWorkspaceMountedFacts {
@@ -2510,35 +2510,6 @@ function normalizeResidentFactoryBinding(value: unknown): ResidentLoopFactoryBin
   });
 }
 
-function hasExactSourcedTransferAdmission(
-  events: readonly KnowledgeEvent[],
-  claims: readonly KnowledgeEventOf<"agent.task.orchestration.claimed">[],
-  claim: KnowledgeEventOf<"agent.task.orchestration.claimed">
-): boolean {
-  const prefix = events.slice(0, events.indexOf(claim));
-  const stream = prefix.filter(event => event.streamId === claim.streamId);
-  return claims.at(-1) === claim && claim.sequence === stream.length + 1 &&
-    stream.length === (claim.payload.leaseClaimGeneration - 1) * 2 &&
-    claims.length === claim.payload.leaseClaimGeneration &&
-    claims.slice(0, -1).every((prior, index) => {
-      const release = stream[index * 2 + 1];
-      return stream[index * 2] === prior &&
-        prior.payload.leaseClaimGeneration === index + 1 &&
-        prior.payload.workerId === "agent_default" &&
-        prior.payload.causationEventId === claim.payload.causationEventId &&
-        prior.context.actor.id === "agent_default" && prior.context.actor.kind === "agent" &&
-        release?.type === "agent.task.orchestration.released" &&
-        (release.payload.releaseReason === "transfer-suspension-failed" || release.payload.releaseReason === "wake-admission-failed") &&
-        release.payload.checkpointEventId === undefined &&
-        release.payload.taskId === prior.payload.taskId && release.payload.runType === prior.payload.runType &&
-        release.payload.attemptId === prior.payload.attemptId && release.payload.retryGeneration === prior.payload.retryGeneration &&
-        release.payload.leaseClaimGeneration === index + 1 && release.payload.claimEventId === prior.id &&
-        release.context.causationId === prior.id && release.payload.releasedBy === "agent_default" &&
-        release.context.actor.id === "agent_default" && release.context.actor.kind === "agent" &&
-        !prefix.some(event => event.type === "agent.tool.requested" && event.context.causationId === prior.id);
-    });
-}
-
 async function assertResidentFactoryBindingCurrent(
   binding: ResidentLoopFactoryBinding,
   snapshot: ResidentAuthoritySnapshot,
@@ -2580,13 +2551,14 @@ async function assertResidentFactoryBindingCurrent(
     if (bootstrap?.authorization === anchor && sourceTail.length === 0 &&
       anchor.id === binding.provider.highWaterMark &&
       bootstrap.claim.streamId === orchestrationStreamId(binding.handoff.taskId, binding.handoff.runType) &&
-      hasExactSourcedTransferAdmission(snapshot.events, claims, bootstrap.claim) &&
+      claims.at(-1) === bootstrap.claim && claims.length === bootstrap.claim.payload.leaseClaimGeneration &&
+      hasExactSourcedTransferAdmission(snapshot.events, bootstrap.claim) &&
       Date.parse(bootstrap.claim.payload.claimedAt) <= now && Date.parse(bootstrap.claim.payload.leaseExpiresAt) > now &&
       hasExactResidentFactoryAuthorityAgreement(binding, snapshot) &&
       isDeepStrictEqual(await mounted.readSnapshot(), snapshot)) return;
     throw new Error("resident factory authority binding requires an exact mounted first-turn authorization");
   }
-  const recovered = claims.length === 2 && sourceTail.length === 0
+  const recovered = claims.length >= 2 && sourceTail.length === 0
     ? await readExactResidentGraphReclaim(snapshot.events, binding.handoff, binding.provider.highWaterMark, {
       ...turnScope(snapshot.events, binding), readPacket: hash => artifacts.get(hash)
     })
@@ -2603,8 +2575,9 @@ async function assertResidentFactoryBindingCurrent(
     !(recovered === undefined
       ? claims.length === 1 && claims[0]?.id === anchor.id &&
         hasExactCompletedHandoffSourceEnvelope(sourceTail, anchor, binding)
-      : recovered.reclaim.id === anchor.id && claims[0]?.id === recovered.original.id &&
-        claims[1]?.id === anchor.id && isDeepStrictEqual(recovered.worker, mounted.input.actor) &&
+      : recovered.reclaim.id === anchor.id && claims.at(-2)?.id === recovered.original.id &&
+        claims.at(-1)?.id === anchor.id && claims.length === recovered.reclaim.payload.leaseClaimGeneration &&
+        isDeepStrictEqual(recovered.worker, mounted.input.actor) &&
         Date.parse(anchor.payload.claimedAt) <= recoveredAt &&
         Date.parse(anchor.payload.leaseExpiresAt) > recoveredAt &&
         Date.parse(recovered.deadline) > recoveredAt &&

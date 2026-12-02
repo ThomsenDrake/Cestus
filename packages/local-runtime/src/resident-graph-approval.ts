@@ -121,6 +121,28 @@ export function residentGraphApprovalCockpitInput(
   };
 }
 
+export function readResumableSourcedGraphApproval(
+  events: readonly KnowledgeEvent[],
+  toolRequestId: string,
+  actor: ActorRef,
+  previewHash: string
+): KnowledgeEventOf<"agent.resident-domain.human-approved.v1"> | undefined {
+  const request = events.find((event): event is GraphRequest =>
+    isGraphRequest(event) && event.payload.logicalLocator.toolRequestId === toolRequestId);
+  if (request === undefined || actor.kind !== "human" || request.payload.previewHash !== previewHash ||
+    !events.some(event => event.type === "agent.provider.mounted-authorized.v1" &&
+      event.id === request.payload.authority.ledgerHighWaterEventId)) return undefined;
+  const approval = events.find(event => event.type === "agent.resident-domain.human-approved.v1" &&
+    event.streamId === request.streamId && event.payload.requestEventId === request.id);
+  if (approval?.type !== "agent.resident-domain.human-approved.v1" || approval.context.actor.id !== actor.id ||
+    approval.payload.approvedBy !== actor.id || approval.payload.approvedPreviewHash !== previewHash) return undefined;
+  const completed = events.find(event => event.type === "agent.resident-domain.completed.v1" &&
+    event.streamId === request.streamId && event.payload.requestEventId === request.id);
+  if (completed !== undefined && events.some(event =>
+    event.type === "agent.tool.requested" && event.context.causationId === completed.id)) return undefined;
+  return approval;
+}
+
 export async function decideResidentGraphApproval(input: {
   readonly ledger: EventLedger;
   readonly events: readonly KnowledgeEvent[];
