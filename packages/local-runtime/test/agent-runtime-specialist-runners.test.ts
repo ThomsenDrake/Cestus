@@ -57,6 +57,7 @@ import { hasPrecommitGuardedAppend, SQLiteEventLedger } from "../../ontology/src
 import { createPortableWorkspace } from "../../workspace/src/index.js";
 import { readOrRecordMountedSourcedProviderAuthorization } from "../src/mounted-sourced-provider-authorization.js";
 import { exactMountedSourcedTurnAppendIds, mountedSourcedTurnAuthorization, verifyMountedSourcedTurnBootstrap } from "../src/mounted-sourced-turn-currentness.js";
+import { readExactResidentGraphReclaim } from "../src/resident-graph-reclaim.js";
 import {
   consumeMountedSourcedInvestigationDispatch,
   createMountedPrrNegotiationSpecialistRunner,
@@ -668,6 +669,41 @@ describe("untrusted specialist runner", () => {
         { payload: { residentLoopSuspension: { suspensionCategory: "approval-required" } } }
       ]);
       expect(events.some(event => event.type === "assertion.accepted")).toBe(false);
+      if (!interleaved) return;
+      const graph = events.find(event => event.type === "agent.resident-domain.requested.v1" &&
+        event.payload.logicalLocator.runId === runId);
+      const release = events.find(event => event.type === "agent.task.orchestration.released" &&
+        event.payload.claimEventId === claim.id);
+      if (graph?.type !== "agent.resident-domain.requested.v1" ||
+        release?.type !== "agent.task.orchestration.released") throw new Error("Missing graph approval wait.");
+      fixture.advancePastLeaseExpiry();
+      const graphApproval = await approvalHandler({
+        method: "POST", url: `/api/agent/approvals/${graph.payload.logicalLocator.toolRequestId}/approve`, headers,
+        body: JSON.stringify({ approvedPreviewHash: graph.payload.previewHash, rationale: "Reviewed the selected source." })
+      });
+      expect(graphApproval.status, graphApproval.body).toBe(200);
+      const approvedEvents = await fixture.handle.ledger.readAll();
+      const reclaim = {
+        ...claim, id: "evt_sourced_test_reclaim", sequence: release.sequence + 1,
+        context: { ...release.context, causationId: release.id, occurredAt: fixture.now() },
+        payload: {
+          ...claim.payload, leaseClaimGeneration: claim.payload.leaseClaimGeneration + 1,
+          workerId: release.context.actor.id, claimedAt: fixture.now(), causationEventId: release.id,
+          leaseExpiresAt: new Date(Date.parse(fixture.now()) + 300_000).toISOString(),
+          idempotencyKey: `resident-loop-reclaim:${taskId}:${claim.payload.attemptId}:${claim.payload.leaseClaimGeneration + 1}`
+        }
+      } satisfies KnowledgeEventOf<"agent.task.orchestration.claimed">;
+      const binding = { ...claim.payload, runId };
+      const trace = [...approvedEvents, reclaim];
+      await expect(readExactResidentGraphReclaim(trace, binding, reclaim.id, scope)).resolves.toMatchObject({
+        authorityAnchor: authorization.id
+      });
+      await expect(readExactResidentGraphReclaim(trace, binding, reclaim.id, {
+        ...scope, readPacket: async () => Buffer.from("tampered packet")
+      })).resolves.toBeUndefined();
+      const extra = { ...graph, id: "evt_unexpected_graph_request" };
+      await expect(readExactResidentGraphReclaim([...approvedEvents, extra, reclaim], binding, reclaim.id, scope))
+        .resolves.toBeUndefined();
     } finally {
       await firstHandler.close();
       await foreignHandler?.close();

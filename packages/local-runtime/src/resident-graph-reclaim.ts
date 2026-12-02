@@ -2,13 +2,20 @@ import { isDeepStrictEqual } from "node:util";
 import { validateResidentLoopEventSequence, type KnowledgeEvent, type KnowledgeEventOf } from "../../ontology/src/contracts.js";
 import { residentLoopStreamId } from "../../agent/src/plan-observation-contracts.js";
 import { taskOrchestrationStreamId } from "../../agent/src/task-orchestrator-events.js";
+import { exactMountedSourcedTurnAppendIds, verifyMountedSourcedTurnBootstrap } from "./mounted-sourced-turn-currentness.js";
 
 type Claim = KnowledgeEventOf<"agent.task.orchestration.claimed">;
 
-export function readExactResidentGraphReclaim(
+export async function readExactResidentGraphReclaim(
   events: readonly KnowledgeEvent[],
   binding: { readonly taskId: string; readonly attemptId: string; readonly runId: string; readonly runType: string; readonly retryGeneration: number },
-  highWaterId: string
+  highWaterId: string,
+  mounted: {
+    readonly workspaceId: string;
+    readonly policyVersion: string;
+    readonly policyDigest: string;
+    readonly readPacket: (hash: `sha256:${string}`) => Promise<Buffer>;
+  }
 ) {
   if (binding.runType !== "timeline-builder" && binding.runType !== "contradiction-finder" &&
     binding.runType !== "report-builder") return undefined;
@@ -61,7 +68,53 @@ export function readExactResidentGraphReclaim(
     !isDeepStrictEqual(claim.selectedOrderingPosition, original.payload.selectedOrderingPosition) ||
     !isDeepStrictEqual(claim.activeBudgetSnapshot, original.payload.activeBudgetSnapshot)) return undefined;
 
-  const envelope = events.slice(events.indexOf(original) + 1, highWaterIndex)
+  const originalIndex = events.indexOf(original);
+  const authorizationOrdinal = events.findIndex(event =>
+    event.type === "agent.provider.mounted-authorized.v1" && event.payload.runId === binding.runId &&
+    event.payload.taskId === binding.taskId) + 1;
+  const bootstrapIds = new Set<string>();
+  let authorityAnchor = original.id;
+  let envelopeStart = originalIndex + 1;
+  if (authorizationOrdinal !== 0) {
+    if (dispatch !== undefined || authorizationOrdinal <= envelopeStart || authorizationOrdinal > highWaterIndex ||
+      worker.id !== "agent_wake_resident") return undefined;
+    const scope = { ...mounted, events, taskId: binding.taskId, runId: binding.runId };
+    const bootstrap = await verifyMountedSourcedTurnBootstrap({ ...scope, authorizationOrdinal });
+    if (bootstrap?.claim !== original) return undefined;
+    const invocationEvents = events.slice(authorizationOrdinal, highWaterIndex);
+    const [invoked, finished, ...afterTurn] = invocationEvents.filter(event =>
+      event.type !== "agent.wake.supervisor.lease.claimed.v1");
+    if (invoked?.type !== "agent.model-invocation.requested" ||
+      finished?.type !== "agent.model-invocation.completed") return undefined;
+    const turnEvents = await exactMountedSourcedTurnAppendIds({
+      ...scope, events: events.slice(0, events.indexOf(finished) + 1),
+      claimOrdinal: originalIndex + 1, beforeCount: authorizationOrdinal
+    });
+    if (turnEvents?.size !== 2 || !turnEvents.has(invoked.id) || !turnEvents.has(finished.id)) return undefined;
+    for (const event of [bootstrap.request, bootstrap.decision, bootstrap.authorization, invoked, finished]) {
+      bootstrapIds.add(event.id);
+    }
+    const proposal = afterTurn[0];
+    if (proposal?.type === "assertion.proposed") {
+      const provenance = proposal.payload.modelProvenance;
+      const evidence = events.find(event => event.id === proposal.context.causationId);
+      if (proposal.context.actor.kind !== "agent" || proposal.context.actor.id !== "agent_default" ||
+        proposal.sequence !== 1 || proposal.streamId !== `assertion_${proposal.payload.assertionId}` ||
+        provenance?.completedInvocationEventId !== finished.id || provenance.runId !== binding.runId ||
+        provenance.invocationId !== finished.payload.invocationId || provenance.providerId !== finished.payload.providerId ||
+        provenance.modelFamily !== finished.payload.modelFamily ||
+        evidence?.type !== "evidence.ingested" || evidence.payload.evidenceId !== proposal.payload.evidenceId ||
+        !bootstrap.request.payload.sourceEventIds?.includes(evidence.id)) return undefined;
+      bootstrapIds.add(proposal.id);
+    }
+    const nextPlan = afterTurn[proposal?.type === "assertion.proposed" ? 1 : 0];
+    if (nextPlan?.type !== "agent.resident-plan.recorded.v2" ||
+      nextPlan.payload.causationId !== finished.id || nextPlan.context.causationId !== finished.id ||
+      (proposal?.type === "assertion.proposed" && !nextPlan.payload.sourceEventIds.includes(proposal.id))) return undefined;
+    authorityAnchor = bootstrap.authorization.id;
+    envelopeStart = events.indexOf(nextPlan);
+  }
+  const envelope = events.slice(envelopeStart, highWaterIndex)
     .filter(event => event.type !== "agent.wake.supervisor.lease.claimed.v1");
   if (dispatch !== undefined) {
     const [dispatchEvent, started, running] = envelope.splice(0, 3);
@@ -104,7 +157,7 @@ export function readExactResidentGraphReclaim(
     plan.streamId !== residentLoopStreamId(binding) ||
     plan.payload.taskId !== binding.taskId || plan.payload.attemptId !== binding.attemptId ||
     plan.payload.runId !== binding.runId || plan.payload.runMode !== binding.runType ||
-    plan.payload.authority.ledgerHighWaterEventId !== original.id || plan.payload.steps.length !== 1 ||
+    plan.payload.authority.ledgerHighWaterEventId !== authorityAnchor || plan.payload.steps.length !== 1 ||
     request.sequence !== 1 || request.context.actor.kind !== "agent" || request.context.actor.id !== "agent_default" ||
     request.context.correlationId !== correlationId || request.context.causationId !== plan.id ||
     request.payload.planRecordEventId !== plan.id || instruction.planRecordEventId !== plan.id ||
@@ -132,7 +185,7 @@ export function readExactResidentGraphReclaim(
     approval.payload.executionCapabilityHash !== request.payload.executionCapabilityHash ||
     !isDeepStrictEqual(approval.payload.logicalLocator, locator)) return undefined;
 
-  return { original, reclaim, checkpoint, worker, plan, deadline: instruction.resumptionDeadlineAt, residentEventIds: new Set([
-    ...residentEvents.map(event => event.id), request.id, checkpoint.id, release.id, approval.id
+  return { original, reclaim, checkpoint, worker, plan, authorityAnchor, deadline: instruction.resumptionDeadlineAt, residentEventIds: new Set([
+    ...bootstrapIds, ...residentEvents.map(event => event.id), request.id, checkpoint.id, release.id, approval.id
   ]) };
 }
