@@ -298,6 +298,10 @@ function AssertionRow({ assertion }: { readonly assertion: OntologyAssertionDto 
       </p>
       {assertion.object !== undefined && <p className="mt-1 break-words text-base">{String(assertion.object)}</p>}
       {assertion.citationScope && <p className="text-sm text-[var(--muted-amber)]">{assertion.citationScope} citation</p>}
+      {assertion.grounding && <>
+        <p className="text-sm">{assertion.grounding.claimKind} · {assertion.grounding.sourceActor ?? "Actor not recorded"} · {assertion.grounding.asOfDate ?? "Date not recorded"}</p>
+        <blockquote className="whitespace-pre-wrap break-words text-sm">{assertion.grounding.quote}</blockquote>
+      </>}
     </li>
   );
 }

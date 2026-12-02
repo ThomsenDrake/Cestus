@@ -1,4 +1,5 @@
 import { buildAgentProjection, type AgentStatusDto } from "../../agent/src/index.js";
+import { assertSourcedTurnCredentialSafe } from "../../agent/src/sourced-investigation-turn-transfer.js";
 import type { ActorRef, KnowledgeEvent, KnowledgeEventOf } from "../../ontology/src/contracts.js";
 import type { EventLedger } from "../../ontology/src/event-ledger.js";
 import { hasPrecommitGuardedAppend, SQLiteEventLedger, type PrecommitGuardedEventLedger } from "../../ontology/src/sqlite-event-ledger.js";
@@ -12,6 +13,31 @@ function isGraphRequest(event: KnowledgeEvent): event is GraphRequest {
     event.payload.requiredApprovalClass === "ledger-review" &&
     event.payload.logicalLocator.toolId === "ontology.assertion.accept" &&
     event.payload.logicalLocator.toolVersion === "0.1.0";
+}
+
+export function readResidentGraphGrounding(events: readonly KnowledgeEvent[], toolRequestId: string, previewHash: string) {
+  const requests = events.filter((event): event is GraphRequest =>
+    isGraphRequest(event) && event.payload.logicalLocator.toolRequestId === toolRequestId &&
+    event.payload.previewHash === previewHash);
+  if (requests.length !== 1) return undefined;
+  const request = requests[0]!;
+  const sources = new Set(request.payload.sourceEventIds);
+  const proposals = events.filter(event => event.type === "assertion.proposed" && sources.has(event.id));
+  const records = events.filter(event => event.type === "evidence.ingested" && sources.has(event.id));
+  const proposal = proposals.length === 1 ? proposals[0] : undefined;
+  const evidence = records.length === 1 ? records[0] : undefined;
+  if (proposal === undefined || evidence === undefined ||
+    proposal.context.causationId !== evidence.id || proposal.payload.evidenceId !== evidence.payload.evidenceId ||
+    !request.payload.inputArtifactHashes.includes(evidence.payload.contentHash)) return undefined;
+  const { assertionId, evidenceId, subjectRef, predicate, object, grounding } = proposal.payload;
+  if (grounding === undefined) return undefined;
+  const preview = { assertionId, evidenceId, ...(subjectRef === undefined ? {} : { subjectRef }), predicate, object, grounding };
+  try {
+    assertSourcedTurnCredentialSafe(JSON.stringify(preview));
+  } catch {
+    return undefined;
+  }
+  return preview;
 }
 
 function approvalWait(events: readonly KnowledgeEvent[], request: GraphRequest) {
