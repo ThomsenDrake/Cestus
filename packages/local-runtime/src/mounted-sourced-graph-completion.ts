@@ -12,6 +12,9 @@ import {
 } from "../../agent/src/specialist-handoff-manifest.js";
 import { assertSourcedTurnCredentialSafe } from "../../agent/src/sourced-investigation-turn-transfer.js";
 
+export const sourcedGraphReviewDraftKind = "sourced-graph-review-draft";
+export const sourcedGraphReviewDraftSchema = "model-turn-result.v1";
+
 export async function completeMountedSourcedGraphInvestigation(input: {
   readonly ledger: SQLiteEventLedger;
   readonly events: readonly KnowledgeEvent[];
@@ -74,8 +77,8 @@ export async function completeMountedSourcedGraphInvestigation(input: {
     status: "ready-for-review" as const, safeSummary,
     contextPackRefs: [],
     outputArtifacts: [{
-      artifactId: `artifact_${runId}_graph_review`, artifactKind: "sourced-graph-review-draft",
-      schemaId: "model-turn-result.v1", artifactHash: outputHash, safeSummary
+      artifactId: `artifact_${runId}_graph_review`, artifactKind: sourcedGraphReviewDraftKind,
+      schemaId: sourcedGraphReviewDraftSchema, artifactHash: outputHash, safeSummary
     }],
     toolRequestIds: [firstTransfer.payload.toolRequestId, secondTransfer.payload.toolRequestId],
     approvalRequirements: [], nextSafeActions: [],
