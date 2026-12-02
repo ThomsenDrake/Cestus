@@ -408,6 +408,7 @@ describe("untrusted specialist runner", () => {
     { liveLease: true, reversed: false, interleaved: false, mediaType: "text/plain" },
     { liveLease: false, reversed: true, interleaved: false, mediaType: "text/plain" },
     { liveLease: false, reversed: false, interleaved: true, mediaType: "text/plain" },
+    { liveLease: false, reversed: false, interleaved: false, denyGraph: true, mediaType: "text/plain" },
     { liveLease: false, reversed: false, interleaved: true, deny: true, mediaType: "text/plain" },
     { liveLease: false, reversed: false, interleaved: false, touchRun: true, mediaType: "text/plain" },
     { liveLease: false, reversed: false, interleaved: false, mediaType: "text/markdown" },
@@ -415,7 +416,7 @@ describe("untrusted specialist runner", () => {
     { liveLease: false, reversed: false, interleaved: false, mediaType: "text/csv", encoding: "utf16" },
     { liveLease: false, reversed: false, interleaved: false, mediaType: "text/csv", encoding: "invalid" },
     { liveLease: false, reversed: false, interleaved: false, mediaType: "text/plain", credential: true }
-  ])("binds the private mounted factory before dispatching the first approved sourced HTTP turn (live lease: $liveLease; reversed evidence: $reversed; interleaved: $interleaved; deny: $deny; same task: $touchRun; media: $mediaType; encoding: $encoding; credential: $credential)", async ({ liveLease, reversed, interleaved, deny, touchRun, mediaType, encoding, failPacketWrite, credential }) => {
+  ])("binds the private mounted factory before dispatching the first approved sourced HTTP turn (live lease: $liveLease; reversed evidence: $reversed; interleaved: $interleaved; deny: $deny; graph denial: $denyGraph; same task: $touchRun; media: $mediaType; encoding: $encoding; credential: $credential)", async ({ liveLease, reversed, interleaved, deny, denyGraph, touchRun, mediaType, encoding, failPacketWrite, credential }) => {
     const evidenceText = "mounted resident sourced evidence bytes; ArrayBuffer.prototype.resizable; Private key rotation completed";
     const fakeKey = ["sk", "live", "fictional0000000000000000"].join("_");
     const fixture = await mountedSourcedResidentFactoryFixture({
@@ -669,7 +670,7 @@ describe("untrusted specialist runner", () => {
         { payload: { residentLoopSuspension: { suspensionCategory: "approval-required" } } }
       ]);
       expect(events.some(event => event.type === "assertion.accepted")).toBe(false);
-      if (!interleaved) return;
+      if (!interleaved && !denyGraph) return;
       const graph = events.find(event => event.type === "agent.resident-domain.requested.v1" &&
         event.payload.logicalLocator.runId === runId);
       const release = events.find(event => event.type === "agent.task.orchestration.released" &&
@@ -677,6 +678,25 @@ describe("untrusted specialist runner", () => {
       if (graph?.type !== "agent.resident-domain.requested.v1" ||
         release?.type !== "agent.task.orchestration.released") throw new Error("Missing graph approval wait.");
       fixture.advancePastLeaseExpiry();
+      if (denyGraph) {
+        const denial = {
+          method: "POST" as const, url: `/api/agent/approvals/${graph.payload.logicalLocator.toolRequestId}/deny`, headers,
+          body: JSON.stringify({ rationale: "Do not accept this assertion." })
+        };
+        expect((await foreignHandler(denial)).status).toBe(409);
+        const denied = await approvalHandler(denial);
+        expect(denied.status, denied.body).toBe(200);
+        expect((await approvalHandler(denial)).status).toBe(409);
+        const deniedEvents = await fixture.handle.ledger.readAll();
+        expect(deniedEvents.filter(event => event.type === "agent.resident-domain.denied.v1")).toHaveLength(1);
+        expect(deniedEvents.filter(event => event.type === "agent.task.orchestration.failed" &&
+          event.payload.runId === runId)).toMatchObject([{ payload: { category: "approval-denied", retryable: false } }]);
+        expect((await fixture.handle.ledger.readStream(`agent_task_${taskId}`)).at(-1))
+          .toMatchObject({ type: "agent.task.status.changed", payload: { status: "failed" } });
+        expect(deniedEvents.some(event => event.type === "assertion.accepted")).toBe(false);
+        expect(modelFetch).toHaveBeenCalledTimes(1);
+        return;
+      }
       const graphApproval = await approvalHandler({
         method: "POST", url: `/api/agent/approvals/${graph.payload.logicalLocator.toolRequestId}/approve`, headers,
         body: JSON.stringify({ approvedPreviewHash: graph.payload.previewHash, rationale: "Reviewed the selected source." })
