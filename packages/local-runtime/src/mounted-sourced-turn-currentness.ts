@@ -35,9 +35,72 @@ export function mountedSourcedTurnAuthorization(input: MountedTurnScope): Author
     latest.payload.policyDigest === input.policyDigest ? latest : undefined;
 }
 
+export function mountedSourcedTurnClaimOrdinal(events: readonly KnowledgeEvent[], authorizationOrdinal: number): number {
+  const authorization = events[authorizationOrdinal - 1];
+  if (authorization?.type !== "agent.provider.mounted-authorized.v1") return 0;
+  const request = events.slice(0, authorizationOrdinal - 1).find(event => event.id === authorization.payload.requestEventId);
+  if (request?.type !== "agent.tool.requested") return 0;
+  return events.findIndex(event => event.type === "agent.task.orchestration.claimed" &&
+    event.id === request.context.causationId) + 1;
+}
+
+export function hasOnlyForeignSourcedTurnInterleavings(
+  events: readonly KnowledgeEvent[],
+  claim: KnowledgeEventOf<"agent.task.orchestration.claimed">,
+  request: Request,
+  decision?: KnowledgeEventOf<"agent.tool.approved">,
+  authorization?: Authorization
+): boolean {
+  const claimIndex = events.indexOf(claim);
+  const requestIndex = events.indexOf(request);
+  const decisionIndex = decision === undefined ? events.length : events.indexOf(decision);
+  const end = authorization === undefined ? events.length : events.indexOf(authorization);
+  if (claimIndex < 0 || claimIndex >= requestIndex || requestIndex >= decisionIndex ||
+    (authorization !== undefined && decisionIndex >= end)) return false;
+  const protectedRefs = new Set([
+    claim.id, claim.streamId, claim.context.correlationId, claim.payload.taskId, claim.payload.attemptId,
+    request.id, request.streamId, request.context.correlationId, request.payload.runId, request.payload.toolRequestId,
+    `agent_run_${request.payload.runId}`, `agent_task_${claim.payload.taskId}`,
+    request.payload.previewHash, ...(request.payload.inputArtifactHashes ?? []),
+    ...(decision === undefined ? [] : [decision.id]),
+    ...(authorization === undefined ? [] : [authorization.id, authorization.streamId,
+      authorization.payload.endpointPolicyId, authorization.payload.feasibilityId])
+  ]);
+  const touches = (value: unknown): boolean => typeof value === "string" ? protectedRefs.has(value)
+    : value !== null && typeof value === "object" && Object.values(value).some(touches);
+  const foreignRequests = new Map<string, Request>();
+  for (const event of events.slice(0, claimIndex)) {
+    if (event.type === "agent.tool.requested" && !touches(event.payload) && !touches(event.context) &&
+      !touches(event.streamId)) foreignRequests.set(event.id, event);
+  }
+  for (const event of events.slice(claimIndex + 1, end)) {
+    if (event === request || event === decision) continue;
+    if (touches(event.streamId) || touches(event.context) || touches(event.payload)) return false;
+    const payload = event.payload as Record<string, unknown>;
+    if (typeof payload.taskId === "string" || typeof payload.runId === "string") {
+      if (event.type === "agent.tool.requested") foreignRequests.set(event.id, event);
+      continue;
+    }
+    if ((event.type === "agent.tool.approved" || event.type === "agent.tool.denied") &&
+      event.context.causationId !== undefined) {
+      const foreign = foreignRequests.get(event.context.causationId);
+      if (foreign !== undefined && event.streamId === foreign.streamId &&
+        event.payload.toolRequestId === foreign.payload.toolRequestId) continue;
+    }
+    return false;
+  }
+  return true;
+}
+
 function readMountedSourcedTurnBootstrap(input: MountedTurnScope) {
   const { events, claimOrdinal } = input;
-  const [claim, request, decision, authorization] = events.slice(claimOrdinal - 1, claimOrdinal + 3);
+  const claim = events[claimOrdinal - 1];
+  const tail = events.slice(claimOrdinal);
+  const request = tail.find(event => event.type === "agent.tool.requested" &&
+    event.payload.runId === input.runId && event.context.causationId === claim?.id);
+  const decision = tail.find(event => event.type === "agent.tool.approved" && event.context.causationId === request?.id);
+  const authorization = tail.find(event => event.type === "agent.provider.mounted-authorized.v1" &&
+    event.context.causationId === decision?.id);
   if (claim?.type !== "agent.task.orchestration.claimed" ||
     !["timeline-builder", "contradiction-finder", "report-builder"].includes(claim.payload.runType) ||
     claim.payload.taskId !== input.taskId || !isResident(claim) || claim.payload.workerId !== "agent_default" ||
@@ -56,7 +119,8 @@ function readMountedSourcedTurnBootstrap(input: MountedTurnScope) {
     events.slice(0, claimOrdinal).some(event => event.streamId === request.streamId ||
       (event.type === "agent.provider.mounted-authorized.v1" &&
         event.payload.taskId === input.taskId && event.payload.runId === input.runId)) ||
-    !request.payload.sourceEventIds?.every(id => events.slice(0, claimOrdinal - 1).some(event => event.id === id))) {
+    !request.payload.sourceEventIds?.every(id => events.slice(0, claimOrdinal - 1).some(event => event.id === id)) ||
+    !hasOnlyForeignSourcedTurnInterleavings(events, claim, request, decision, authorization)) {
     return undefined;
   }
   return { claim, request, decision, authorization };
@@ -67,8 +131,10 @@ export async function verifyMountedSourcedTurnBootstrap(input: Omit<MountedTurnS
   readonly readPacket: (hash: `sha256:${string}`) => Promise<Buffer>;
 }) {
   if (input.authorizationOrdinal < 4) return undefined;
-  const bootstrap = readMountedSourcedTurnBootstrap({ ...input, claimOrdinal: input.authorizationOrdinal - 3 });
-  if (bootstrap === undefined) return undefined;
+  const bootstrap = readMountedSourcedTurnBootstrap({
+    ...input, claimOrdinal: mountedSourcedTurnClaimOrdinal(input.events, input.authorizationOrdinal)
+  });
+  if (bootstrap === undefined || bootstrap.authorization !== input.events[input.authorizationOrdinal - 1]) return undefined;
   const { request, decision, authorization } = bootstrap;
   const scope = authorization.payload;
   const destination = mountedSourcedTurnDestination(scope.providerId);
@@ -97,7 +163,7 @@ export async function exactMountedSourcedTurnAppendIds(input: MountedTurnScope &
   const { events, beforeCount, claimOrdinal } = input;
   if (!events.slice(beforeCount).some(isTurnAppend)) return new Set();
   const bootstrap = readMountedSourcedTurnBootstrap(input);
-  const turnStart = bootstrap === undefined ? claimOrdinal : claimOrdinal + 3;
+  const turnStart = bootstrap === undefined ? claimOrdinal : events.indexOf(bootstrap.authorization) + 1;
   const baseline = events.slice(0, bootstrap === undefined ? claimOrdinal - 1 : turnStart);
   const authorization = mountedSourcedTurnAuthorization(input);
   if (authorization === undefined ||

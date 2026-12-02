@@ -82,6 +82,7 @@ import type { AppendOptions, EventLedger } from "../../ontology/src/event-ledger
 import { hasPrecommitGuardedAppend } from "../../ontology/src/sqlite-event-ledger.js";
 import { mountPortableWorkspace, type MountedPortableWorkspace } from "../../workspace/src/index.js";
 import { createMountedPromptArtifactStore } from "./mounted-prompt-artifact-store.js";
+import { hasOnlyForeignSourcedTurnInterleavings } from "./mounted-sourced-turn-currentness.js";
 import {
   assertMountedResidentTaskRuntimeBinding,
   bindMountedEvidenceTriageHandoffForLocalAgentRuntimeFactory,
@@ -905,9 +906,11 @@ export function createMountedSourcedInvestigationExecutionPort(input: {
       if (request.payload.toolId !== sourcedTurnTransferToolId || input.operator === undefined) return undefined;
       const events = await input.handle.ledger.readAll();
       const index = events.findIndex(event => event.id === request.id);
-      const claim = events[index - 1];
+      const durableRequest = events[index];
+      const claim = events.slice(0, index).find(event => event.id === request.context.causationId);
       if (request.context.causationId === undefined) return undefined;
-      if (claim?.type !== "agent.task.orchestration.claimed" || request.context.causationId !== claim.id ||
+      if (durableRequest?.type !== "agent.tool.requested" ||
+        claim?.type !== "agent.task.orchestration.claimed" || request.context.causationId !== claim.id ||
         !isMountedSourcedRunType(claim.payload.runType)) throw mountedConflict("The sourced turn claim is not current.");
       if (actor.kind !== "human" || actor.id !== input.operator.id) {
         throw mountedConflict("The sourced turn approval is not current for this operator.");
@@ -933,8 +936,8 @@ export function createMountedSourcedInvestigationExecutionPort(input: {
         throw mountedConflict("The sourced transfer packet does not match its configured operator and provider.");
       }
       if (decision === "deny") return undefined;
-      if (index !== events.length - 1) {
-        throw mountedConflict("The first sourced turn cannot bind after another ledger event. Deny this transfer without sending it.");
+      if (!hasOnlyForeignSourcedTurnInterleavings(events, claim, durableRequest)) {
+        throw mountedConflict("The first sourced turn cannot bind across an event touching this investigation or without foreign provenance.");
       }
       if (liveMountedSupervisorLeases(events, workspace.workspaceId, input.now()).length > 0) {
         throw mountedConflict("A resident wake lease still holds the workspace. Retry after it expires without starting another wake.");
