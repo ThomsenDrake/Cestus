@@ -37,7 +37,7 @@ import {
   type FactoryAuthenticatedMountedWakeCapability
 } from "./mounted-artifact-authority-operation.js";
 import { readExactResidentGraphReclaim } from "./resident-graph-reclaim.js";
-import { exactMountedSourcedTurnAppendIds, mountedSourcedTurnAuthorization } from "./mounted-sourced-turn-currentness.js";
+import { exactMountedSourcedTurnAppendIds, mountedSourcedTurnAuthorization, verifyMountedSourcedTurnBootstrap } from "./mounted-sourced-turn-currentness.js";
 
 interface PortableWorkspaceMountedFacts {
   readonly schemaVersion: "portable-workspace-mounted-facts.v1";
@@ -788,7 +788,7 @@ export async function bindMountedResidentLoopAuthorityForFactory(
   }
   const binding = normalizeResidentFactoryBinding(rawBinding);
   const snapshot = await mounted.readSnapshot();
-  assertResidentFactoryBindingCurrent(binding, snapshot, mounted);
+  await assertResidentFactoryBindingCurrent(binding, snapshot, mounted);
 
   const domainPort = dispatcherDefault.bindPackageOwnedResidentDomainExecutionPort({
     capability: domainExecution,
@@ -1062,7 +1062,8 @@ function turnScope(events: readonly KnowledgeEvent[], binding: ResidentLoopFacto
     runId: binding.handoff.runId,
     policyVersion: binding.provider.policyVersion,
     policyDigest: binding.provider.policyDigest,
-    claimOrdinal: binding.provider.highWaterOrdinal
+    claimOrdinal: events[binding.provider.highWaterOrdinal - 1]?.type === "agent.provider.mounted-authorized.v1"
+      ? binding.provider.highWaterOrdinal - 3 : binding.provider.highWaterOrdinal
   };
 }
 
@@ -2440,11 +2441,11 @@ function normalizeResidentFactoryBinding(value: unknown): ResidentLoopFactoryBin
   });
 }
 
-function assertResidentFactoryBindingCurrent(
+async function assertResidentFactoryBindingCurrent(
   binding: ResidentLoopFactoryBinding,
   snapshot: ResidentAuthoritySnapshot,
   mounted: MountedResidentStoreState
-): void {
+): Promise<void> {
   const facts = snapshot.facts;
   if (
     snapshot.activeLockIds.length > 0 ||
@@ -2470,6 +2471,23 @@ function assertResidentFactoryBindingCurrent(
   );
   const sourceTail = snapshot.events.slice(binding.provider.highWaterOrdinal)
     .filter((event) => !wakeLifecycleTypes.has(event.type as MountedWakeLifecycleEventType));
+  if (anchor?.type === "agent.provider.mounted-authorized.v1") {
+    const artifacts = new FileBlobStore(join(mounted.binding.derivativeRoot, "mounted-sourced-turns"));
+    const bootstrap = await verifyMountedSourcedTurnBootstrap({
+      ...turnScope(snapshot.events, binding),
+      authorizationOrdinal: binding.provider.highWaterOrdinal,
+      readPacket: hash => artifacts.get(hash)
+    });
+    const now = Date.parse(mounted.input.now());
+    if (bootstrap?.authorization === anchor && sourceTail.length === 0 &&
+      anchor.id === binding.provider.highWaterMark &&
+      bootstrap.claim.streamId === orchestrationStreamId(binding.handoff.taskId, binding.handoff.runType) &&
+      claims.length === 1 && claims[0] === bootstrap.claim &&
+      Date.parse(bootstrap.claim.payload.claimedAt) <= now && Date.parse(bootstrap.claim.payload.leaseExpiresAt) > now &&
+      hasExactResidentFactoryAuthorityAgreement(binding, snapshot) &&
+      isDeepStrictEqual(await mounted.readSnapshot(), snapshot)) return;
+    throw new Error("resident factory authority binding requires an exact mounted first-turn authorization");
+  }
   const recovered = claims.length === 2 && sourceTail.length === 0
     ? readExactResidentGraphReclaim(snapshot.events, binding.handoff, binding.provider.highWaterMark)
     : undefined;

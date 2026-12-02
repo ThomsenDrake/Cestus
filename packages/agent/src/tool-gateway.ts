@@ -43,6 +43,7 @@ export interface AgentToolPreview {
 }
 
 export interface RequestAgentToolInput {
+  readonly causationId?: string;
   readonly toolRequestId: string;
   readonly residentAgentId: string;
   readonly taskId: string;
@@ -185,7 +186,7 @@ export function createAgentToolGateway(input: CreateAgentToolGatewayInput) {
         type: "agent.tool.requested",
         version: 1,
         streamId: toolRequestStreamId(command.toolRequestId),
-        context: agentContext(input, `corr_${command.toolRequestId}`),
+        context: agentContext(input, `corr_${command.toolRequestId}`, input.actor, command.causationId),
         payload: {
           toolRequestId: command.toolRequestId,
           runId: command.runId,

@@ -130,6 +130,9 @@ export function createLocalRuntimeHttpHandler(
   }).catch(() => undefined);
   const seedEvents = input.seedEvents ?? prrWorkspaceSeedEvents;
   const runtimeNow = localRuntimeNow(input.now);
+  const sourcedInvestigationExecution = createMountedSourcedInvestigationExecutionPort({
+    handle, now: runtimeNow, operator: input.actor
+  });
   const residentSupervision = createResidentSupervisionRuntime({
     runtimeHandle: handle,
     actor: Object.freeze({ id: "agent_wake_resident", kind: "agent", label: "Cestus Resident Wake Service" }),
@@ -166,10 +169,7 @@ export function createLocalRuntimeHttpHandler(
         ...(task.investigationId === undefined ? {} : { investigationId: task.investigationId })
       });
     },
-    sourcedInvestigationExecution: createMountedSourcedInvestigationExecutionPort({
-      handle,
-      now: runtimeNow
-    }),
+    sourcedInvestigationExecution,
     backgroundExecution: input.residentBackgroundExecutionForTest ??
       createMountedEvidenceTriageBackgroundExecutionPort({
         handle,
@@ -293,6 +293,7 @@ export function createLocalRuntimeHttpHandler(
         actor: input.actor,
         now: localRuntimeNow(input.now),
         supervision: residentSupervision,
+        sourcedTurnApproval: sourcedInvestigationExecution.sourcedTurnApproval,
         agentRuntimeFactory: input.agentRuntimeFactory ?? contextFreeLocalAgentRuntimeFactory,
         ...(input.mountedTaskAdmissionPrecommitForTest === undefined
           ? {}
