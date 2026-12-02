@@ -403,13 +403,16 @@ describe("untrusted specialist runner", () => {
   });
 
   it.each([
-    { liveLease: false, reversed: false, interleaved: false },
-    { liveLease: true, reversed: false, interleaved: false },
-    { liveLease: false, reversed: true, interleaved: false },
-    { liveLease: false, reversed: false, interleaved: true }
-  ])("binds the private mounted factory before dispatching the first approved sourced HTTP turn (live lease: $liveLease; reversed evidence: $reversed; interleaved: $interleaved)", async ({ liveLease, reversed, interleaved }) => {
+    { liveLease: false, reversed: false, interleaved: false, mediaType: "text/plain" },
+    { liveLease: true, reversed: false, interleaved: false, mediaType: "text/plain" },
+    { liveLease: false, reversed: true, interleaved: false, mediaType: "text/plain" },
+    { liveLease: false, reversed: false, interleaved: true, mediaType: "text/plain" },
+    { liveLease: false, reversed: false, interleaved: false, mediaType: "text/markdown" },
+    { liveLease: false, reversed: false, interleaved: false, mediaType: "text/csv" }
+  ])("binds the private mounted factory before dispatching the first approved sourced HTTP turn (live lease: $liveLease; reversed evidence: $reversed; interleaved: $interleaved; media: $mediaType)", async ({ liveLease, reversed, interleaved, mediaType }) => {
     const fixture = await mountedSourcedResidentFactoryFixture({
-      ontologyReviewEvidence: true, ...(reversed ? { secondEvidence: "undated", contradictionIncludesSecondEvidence: true } : {})
+      ontologyReviewEvidence: true, mediaType,
+      ...(reversed ? { secondEvidence: "undated", contradictionIncludesSecondEvidence: true } : {})
     });
     const taskId = reversed ? fixture.contradictionTaskId : fixture.timelineTaskId;
     const runId = reversed ? fixture.contradictionRunId : fixture.timelineRunId;
@@ -2663,6 +2666,7 @@ async function waitForMountedLedgerEvent(
 
 async function mountedSourcedResidentFactoryFixture(options: {
   readonly ontologyReviewEvidence?: boolean;
+  readonly mediaType?: string;
   readonly canonicalDatedFacts?: boolean;
   readonly canonicalAssertionObject?: string | number | boolean | null;
   readonly secondEvidence?: "undated" | "accepted-assertion" | "conflicting-assertion";
@@ -2756,7 +2760,7 @@ async function mountedSourcedResidentFactoryFixture(options: {
       evidenceId,
       source: { kind: "file", label: "sourced-factory.txt" },
       contentHash: source.contentHash,
-      mediaType: "text/plain",
+      mediaType: options.mediaType ?? "text/plain",
       sizeBytes: source.sizeBytes
     }
   } satisfies AppendableKnowledgeEvent<"evidence.ingested">);
