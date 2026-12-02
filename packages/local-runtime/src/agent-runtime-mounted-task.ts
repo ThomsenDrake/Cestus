@@ -125,6 +125,7 @@ import { createResidentLoopFactoryComposition } from "./resident-loop-factory-co
 import { createResidentBoundedAgentLoopFactory } from "./resident-loop-factory-ports.js";
 import { createResidentLoopProviderPosture } from "./resident-loop-provider-posture.js";
 import { claimSourcedGraphReview } from "./resident-graph-reclaim.js";
+import { completeMountedSourcedGraphInvestigation } from "./mounted-sourced-graph-completion.js";
 
 const mountedTaskSchemaVersion = "agent-mounted-task-result.v1" as const;
 const mountedTaskAdmissionSchemaVersion = "agent-mounted-task-admission.v1" as const;
@@ -1269,6 +1270,7 @@ async function runMountedSourcedInvestigationTaskInternal(
     }
     const toolRequestId = execution.request.payload.toolRequestId;
     if (execution.completedGraph !== undefined) {
+      if (!(ledger instanceof SQLiteEventLedger)) throw mountedConflict("The sourced completion boundary is unavailable.");
       const graph = readSourcedGraphTurn(await ledger.readAll(), execution.completedGraph);
       if (graph === undefined || graph.approval.payload.approvedBy !== model.operator.id ||
         execution.request.context.causationId !== graph.completed.id) {
@@ -1281,7 +1283,23 @@ async function runMountedSourcedInvestigationTaskInternal(
       if (authorized.authorizationEventId !== graph.authorization.id) {
         throw mountedConflict("The second sourced turn does not match its graph review's provider authority.");
       }
-      return await transfer.resume(toolRequestId, authorized.approved.ledgerEventCount);
+      const result = await transfer.resume(toolRequestId, authorized.approved.ledgerEventCount);
+      if (result.status !== "completed") return result;
+      const events = await ledger.readAll();
+      const modelCompleted = events.find(event => event.id === result.completedEventId);
+      const firstTransfer = events.find(event => event.id === graph.authorization.payload.requestEventId);
+      if (modelCompleted?.type !== "agent.model-invocation.completed" || firstTransfer?.type !== "agent.tool.requested") {
+        throw mountedConflict("The sourced completion lost its exact transfer provenance.");
+      }
+      await completeMountedSourcedGraphInvestigation({
+        ledger, events, assertCurrent,
+        manifestStore: new FileBlobStore(join(workspace.paths.derivativeRoot, "specialist-handoff-manifest")),
+        materialStore: new FileBlobStore(join(workspace.paths.derivativeRoot, "specialist-handoff-material")),
+        modelStore: new FileBlobStore(join(workspace.paths.derivativeRoot, "mounted-sourced-turns")),
+        graphRequest: graph.request, graphCompleted: graph.completed, acceptance: graph.acceptance,
+        reclaim: graph.reclaim, firstTransfer, secondTransfer: execution.request, modelCompleted
+      });
+      return result;
     }
     const authorized = await readOrRecordMountedSourcedProviderAuthorization({
       ledger, transfer, toolRequestId, secretStore: model.secretStore, assertCurrent, now: input.now,
