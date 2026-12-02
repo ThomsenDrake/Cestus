@@ -677,13 +677,17 @@ async function inspectCursor(cursor: CursorState): Promise<void> {
     assertOriginCurrent(cursor);
     const encoded = encodeEvents(events);
     if (cursor.accepted === undefined) {
-      const recovered = readExactResidentGraphReclaim(rawEvents, {
-        ...cursor.binding, runId: cursor.binding.approvedRunId
-      }, cursor.origin.snapshot.highWaterMark);
       const { snapshot, mounted } = cursor.origin;
+      const artifacts = new FileBlobStore(join(mounted.derivativeRoot, "mounted-sourced-turns"));
+      const recovered = await readExactResidentGraphReclaim(rawEvents, {
+        ...cursor.binding, runId: cursor.binding.approvedRunId
+      }, snapshot.highWaterMark, {
+        workspaceId: snapshot.workspaceId, policyVersion: snapshot.policyVersion, policyDigest: snapshot.policyDigest,
+        readPacket: hash => artifacts.get(hash)
+      });
+      assertOriginCurrent(cursor);
       const bootstrapEvents = new Set<string>();
       if (rawEvents[snapshot.highWaterOrdinal - 1]?.type === "agent.provider.mounted-authorized.v1") {
-        const artifacts = new FileBlobStore(join(mounted.derivativeRoot, "mounted-sourced-turns"));
         const bootstrap = await verifyMountedSourcedTurnBootstrap({
           events: rawEvents,
           workspaceId: snapshot.workspaceId,
@@ -850,7 +854,7 @@ function artifactStoreOperationError(): Error {
 function deriveInitialState(
   events: readonly NormalizedJson[],
   binding: RunBinding,
-  recovered?: ReturnType<typeof readExactResidentGraphReclaim>,
+  recovered?: Awaited<ReturnType<typeof readExactResidentGraphReclaim>>,
   bootstrapEvents: ReadonlySet<string> = new Set()
 ): {
   readonly phase: CursorPhase;

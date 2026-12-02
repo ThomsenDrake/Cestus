@@ -2515,8 +2515,8 @@ async function assertResidentFactoryBindingCurrent(
   );
   const sourceTail = snapshot.events.slice(binding.provider.highWaterOrdinal)
     .filter((event) => !wakeLifecycleTypes.has(event.type as MountedWakeLifecycleEventType));
+  const artifacts = new FileBlobStore(join(mounted.binding.derivativeRoot, "mounted-sourced-turns"));
   if (anchor?.type === "agent.provider.mounted-authorized.v1") {
-    const artifacts = new FileBlobStore(join(mounted.binding.derivativeRoot, "mounted-sourced-turns"));
     const bootstrap = await verifyMountedSourcedTurnBootstrap({
       ...turnScope(snapshot.events, binding),
       authorizationOrdinal: binding.provider.highWaterOrdinal,
@@ -2533,7 +2533,9 @@ async function assertResidentFactoryBindingCurrent(
     throw new Error("resident factory authority binding requires an exact mounted first-turn authorization");
   }
   const recovered = claims.length === 2 && sourceTail.length === 0
-    ? readExactResidentGraphReclaim(snapshot.events, binding.handoff, binding.provider.highWaterMark)
+    ? await readExactResidentGraphReclaim(snapshot.events, binding.handoff, binding.provider.highWaterMark, {
+      ...turnScope(snapshot.events, binding), readPacket: hash => artifacts.get(hash)
+    })
     : undefined;
   const recoveredAt = recovered === undefined ? NaN : Date.parse(mounted.input.now());
   if (
@@ -2555,8 +2557,8 @@ async function assertResidentFactoryBindingCurrent(
         recovered.plan.payload.workspaceId === binding.provider.workspaceId &&
         recovered.plan.payload.policy.policyVersion === binding.provider.policyVersion &&
         isDeepStrictEqual(recovered.plan.payload.authority, {
-          ...binding.handoff.authorityBinding, ledgerHighWaterEventId: recovered.original.id
-        }))
+          ...binding.handoff.authorityBinding, ledgerHighWaterEventId: recovered.authorityAnchor
+        }) && isDeepStrictEqual(await mounted.readSnapshot(), snapshot))
   ) {
     throw new Error("resident factory authority binding requires one exact mounted orchestration claim");
   }
