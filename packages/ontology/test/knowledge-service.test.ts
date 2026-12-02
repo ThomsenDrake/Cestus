@@ -55,6 +55,29 @@ async function command(
   );
 }
 describe("shared knowledge decisions", () => {
+  it("validates each identical citation once per read and rechecks it on the next read", async () => {
+    const { ledger, service } = setup();
+    await command(service, { action: "propose", proposals: [
+      entity("as_one", "m_one"),
+      entity("as_two", "m_two")
+    ] });
+    let allowed = true;
+    let resolutions = 0;
+    const reader = new KnowledgeService({
+      ledger,
+      workspaceId: "ws_test",
+      resolveCitation: async () => {
+        resolutions++;
+        if (!allowed) throw new Error("Evidence is no longer readable.");
+      }
+    });
+    expect((await reader.read(actor)).proposals).toHaveLength(2);
+    expect(resolutions).toBe(1);
+    allowed = false;
+    expect((await reader.read(actor)).proposals).toEqual([]);
+    expect(resolutions).toBeGreaterThan(1);
+  });
+
   it("rejects stale, incompatible, duplicate and unauthenticated schema additions and retries one atomic extension", async () => {
     const { service, ledger } = setup();
     const extension = { action: "extendSchema", baseSchemaId: "investigation.v1", addition: { kind: "entityType", name: "cooperative" }, rationale: "Reviewed necessary distinction", decisionId: "schema_one", expectedRevision: 0 };
