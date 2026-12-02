@@ -79,7 +79,7 @@ import type {
   KnowledgeEventOf
 } from "../../ontology/src/contracts.js";
 import type { AppendOptions, EventLedger } from "../../ontology/src/event-ledger.js";
-import { hasPrecommitGuardedAppend } from "../../ontology/src/sqlite-event-ledger.js";
+import { hasPrecommitGuardedAppend, SQLiteEventLedger } from "../../ontology/src/sqlite-event-ledger.js";
 import { mountPortableWorkspace, type MountedPortableWorkspace } from "../../workspace/src/index.js";
 import { createMountedPromptArtifactStore } from "./mounted-prompt-artifact-store.js";
 import { hasOnlyForeignSourcedTurnInterleavings } from "./mounted-sourced-turn-currentness.js";
@@ -935,7 +935,54 @@ export function createMountedSourcedInvestigationExecutionPort(input: {
       } catch {
         throw mountedConflict("The sourced transfer packet does not match its configured operator and provider.");
       }
-      if (decision === "deny") return undefined;
+      if (decision === "deny") {
+        return async () => {
+          const ledger = input.handle.ledger;
+          if (!(ledger instanceof SQLiteEventLedger) || input.handle.mountedWorkspace !== workspace) {
+            throw mountedConflict("The mounted sourced denial boundary is unavailable.");
+          }
+          const current = await ledger.readAll();
+          const requestStream = current.filter(event => event.streamId === durableRequest.streamId);
+          const denial = requestStream[1];
+          const taskStream = current.filter(event => event.streamId === `agent_task_${command.taskId}`);
+          const claimStream = current.filter(event => event.streamId === claim.streamId);
+          const task = buildAgentProjection(current).tasks.get(command.taskId);
+          if (requestStream.length !== 2 || requestStream[0]?.id !== durableRequest.id ||
+            denial?.type !== "agent.tool.denied" || denial.context.causationId !== durableRequest.id ||
+            denial.payload.toolRequestId !== durableRequest.payload.toolRequestId ||
+            denial.context.actor.kind !== "human" || denial.context.actor.id !== actor.id ||
+            denial.payload.deniedBy !== actor.id || claimStream.at(-1)?.id !== claim.id ||
+            task?.status !== "queued" || task.runId !== undefined) {
+            throw mountedConflict("The sourced transfer denial is not current for this attempt.");
+          }
+          const occurredAt = input.now();
+          const context = agentEventContext(() => occurredAt, claim.context.correlationId, denial.id);
+          const reason = "The operator denied the sourced model transfer.";
+          await ledger.appendBatchWithPrecommitGuard([
+            {
+              type: "agent.task.orchestration.failed", version: 1, streamId: claim.streamId, context,
+              payload: {
+                taskId: command.taskId, runType: command.runType, attemptId: claim.payload.attemptId,
+                retryGeneration: claim.payload.retryGeneration, runId: command.runId,
+                failedAt: occurredAt, category: "approval-denied", message: reason, retryable: false,
+                allowedActions: ["inspect-denial"], relatedEventIds: [durableRequest.id, denial.id]
+              }
+            }, {
+              type: "agent.task.status.changed", version: 1, streamId: `agent_task_${command.taskId}`, context,
+              payload: { taskId: command.taskId, status: "failed", changedBy: residentAgentId, reason, runId: command.runId }
+            }
+          ], {
+            decisionId: `sourced-transfer-denial:${denial.id}`, expectedGlobalEventCount: current.length,
+            expectedNextSequences: {
+              [claim.streamId]: claim.sequence + 1, [`agent_task_${command.taskId}`]: taskStream.length + 1
+            }
+          }, () => {
+            if (input.handle.mountedWorkspace !== workspace || !inspectPortableWorkspaceCurrentness(input.handle).ok) {
+              throw mountedConflict("The mounted sourced denial boundary is no longer current.");
+            }
+          });
+        };
+      }
       if (!hasOnlyForeignSourcedTurnInterleavings(events, claim, durableRequest)) {
         throw mountedConflict("The first sourced turn cannot bind across an event touching this investigation or without foreign provenance.");
       }

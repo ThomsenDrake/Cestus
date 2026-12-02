@@ -516,7 +516,8 @@ export async function handleAgentHttpRoute(
           await assertBoundResidentSourceBoundaryCurrent(input.handle, snapshotEvents, approvalRoute.toolRequestId);
           const requested = snapshotEvents.find(event => event.type === "agent.tool.requested" &&
             event.payload.toolRequestId === approvalRoute.toolRequestId);
-          if (requested?.type === "agent.tool.requested") await input.sourcedTurnApproval?.(requested, input.actor, "deny");
+          const finishSourcedDenial = requested?.type === "agent.tool.requested"
+            ? await input.sourcedTurnApproval?.(requested, input.actor, "deny") : undefined;
           const gateway = createAgentToolGateway({
             ledger: input.handle.ledger,
             actor: localApprovalGatewayActor,
@@ -535,6 +536,7 @@ export async function handleAgentHttpRoute(
             actor: input.actor,
             rationale: denial.rationale
           });
+          if (finishSourcedDenial !== undefined) await finishSourcedDenial();
           const result = agentApprovalDecisionResultDtoSchema.parse({
             ok: true,
             schemaVersion: "agent-approval-decision-result.v1",

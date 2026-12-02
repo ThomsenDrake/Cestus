@@ -579,6 +579,10 @@ describe("untrusted specialist runner", () => {
         expect(denied.status, denied.body).toBe(200);
         expect((await fixture.handle.ledger.readAll()).filter(event => event.type === "agent.tool.denied" &&
           event.payload.toolRequestId === awaiting.toolRequestId)).toHaveLength(1);
+        expect((await fixture.handle.ledger.readAll()).filter(event => event.type === "agent.task.orchestration.failed" &&
+          event.payload.taskId === taskId)).toMatchObject([{ payload: { category: "approval-denied", retryable: false } }]);
+        expect((await fixture.handle.ledger.readStream(`agent_task_${taskId}`)).at(-1))
+          .toMatchObject({ type: "agent.task.status.changed", payload: { status: "failed" } });
         expect(modelFetch).not.toHaveBeenCalled();
         return;
       }
