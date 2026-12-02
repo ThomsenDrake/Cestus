@@ -415,10 +415,11 @@ describe("untrusted specialist runner", () => {
     { liveLease: false, reversed: false, interleaved: false, mediaType: "text/csv" },
     { liveLease: false, reversed: false, interleaved: false, mediaType: "text/csv", encoding: "utf16" },
     { liveLease: false, reversed: false, interleaved: false, mediaType: "text/csv", encoding: "invalid" },
-    { liveLease: false, reversed: false, interleaved: false, mediaType: "text/plain", credential: true }
+    { liveLease: false, reversed: false, interleaved: false, mediaType: "text/plain", credential: true },
+    { liveLease: false, reversed: false, interleaved: false, mediaType: "text/plain", textOnly: true }
   ];
   async function runSourcedHttpCase({
-    liveLease, reversed, interleaved, deny, denyGraph, touchRun, mediaType, encoding, failPacketWrite, credential
+    liveLease, reversed, interleaved, deny, denyGraph, touchRun, mediaType, encoding, failPacketWrite, credential, textOnly
   }: typeof sourcedHttpCases[number], planAfterCompletion = false) {
     const evidenceText = "mounted resident sourced evidence bytes; ArrayBuffer.prototype.resizable; Private key rotation completed";
     const fakeKey = ["sk", "live", "fictional0000000000000000"].join("_");
@@ -439,7 +440,7 @@ describe("untrusted specialist runner", () => {
     const modelFetch = vi.fn(async (_url: unknown, options: RequestInit) => {
       const body = JSON.parse(String(options.body));
       const packet = JSON.parse(body.messages.find((message: { role: string }) => message.role === "user").content);
-      if (packet.graphReview !== undefined) {
+      if (textOnly || packet.graphReview !== undefined) {
         return new Response(JSON.stringify({ choices: [{ message: {
           role: "assistant", content: "The operator accepted one sourced assertion."
         } }] }));
@@ -623,6 +624,19 @@ describe("untrusted specialist runner", () => {
       expect(providerBody.messages.find((message: { role: string }) => message.role === "user").content)
         .toContain("mounted resident sourced evidence bytes");
       const events = await fixture.handle.ledger.readAll();
+      if (textOnly) {
+        expect(events.filter(event => event.type === "agent.model-invocation.completed" &&
+          event.payload.runId === runId)).toHaveLength(1);
+        expect(events.filter(event => event.type === "agent.task.orchestration.failed" &&
+          event.payload.runId === runId)).toMatchObject([{
+          payload: { category: "model-output-invalid", retryable: false, message: expect.stringContaining("no action") }
+        }]);
+        expect((await fixture.handle.ledger.readStream(`agent_task_${taskId}`)).at(-1))
+          .toMatchObject({ type: "agent.task.status.changed", payload: { status: "failed" } });
+        expect(events.some(event => event.type === "agent.resident-domain.requested.v1" ||
+          event.type === "assertion.accepted")).toBe(false);
+        return;
+      }
       const claimIndex = events.findLastIndex(event => event.type === "agent.task.orchestration.claimed" &&
         event.payload.taskId === taskId);
       expect(claimIndex).toBeGreaterThan(-1);
@@ -812,7 +826,7 @@ describe("untrusted specialist runner", () => {
     }
   }
 
-  it.each(sourcedHttpCases)("binds the private mounted factory before dispatching the first approved sourced HTTP turn (live lease: $liveLease; reversed evidence: $reversed; interleaved: $interleaved; deny: $deny; graph denial: $denyGraph; same task: $touchRun; media: $mediaType; encoding: $encoding; credential: $credential)", async (testCase) => {
+  it.each(sourcedHttpCases)("binds the private mounted factory before dispatching the first approved sourced HTTP turn (live lease: $liveLease; reversed evidence: $reversed; interleaved: $interleaved; deny: $deny; graph denial: $denyGraph; same task: $touchRun; media: $mediaType; encoding: $encoding; credential: $credential; text only: $textOnly)", async (testCase) => {
     await runSourcedHttpCase(testCase);
   });
 
