@@ -1,10 +1,72 @@
 import { isDeepStrictEqual } from "node:util";
-import { validateResidentLoopEventSequence, type KnowledgeEvent, type KnowledgeEventOf } from "../../ontology/src/contracts.js";
+import { validateResidentLoopEventSequence, type ActorRef, type KnowledgeEvent, type KnowledgeEventOf } from "../../ontology/src/contracts.js";
+import type { AppendableKnowledgeEvent } from "../../ontology/src/event-ledger.js";
+import type { PrecommitGuardedEventLedger } from "../../ontology/src/sqlite-event-ledger.js";
 import { residentLoopStreamId } from "../../agent/src/plan-observation-contracts.js";
 import { taskOrchestrationStreamId } from "../../agent/src/task-orchestrator-events.js";
 import { exactMountedSourcedTurnAppendIds, verifyMountedSourcedTurnBootstrap } from "./mounted-sourced-turn-currentness.js";
 
 type Claim = KnowledgeEventOf<"agent.task.orchestration.claimed">;
+
+export async function claimSourcedGraphReview(input: {
+  readonly ledger: PrecommitGuardedEventLedger;
+  readonly approval: KnowledgeEventOf<"agent.resident-domain.human-approved.v1">;
+  readonly actor: ActorRef;
+  readonly runType: "timeline-builder" | "contradiction-finder" | "report-builder";
+  readonly mounted: Parameters<typeof readExactResidentGraphReclaim>[3];
+  readonly now: () => string;
+  readonly assertCurrent: () => void;
+}) {
+  const { approval, ledger, actor, runType } = input;
+  const { taskId, attemptId, runId } = approval.payload.logicalLocator;
+  const events = await ledger.readAll();
+  const streamId = taskOrchestrationStreamId(taskId, runType);
+  const stream = events.filter(event => event.streamId === streamId);
+  const [original, checkpoint, release, existing] = stream;
+  if (original?.type !== "agent.task.orchestration.claimed" ||
+    checkpoint?.type !== "agent.task.orchestration.checkpointed" ||
+    release?.type !== "agent.task.orchestration.released" || stream.length > 4 ||
+    !isDeepStrictEqual(events.find(event => event.id === approval.id), approval)) {
+    throw new Error("Sourced graph approval has no exact released claim.");
+  }
+  const claimedAt = input.now();
+  const leaseClaimGeneration = original.payload.leaseClaimGeneration + 1;
+  const draft: AppendableKnowledgeEvent<"agent.task.orchestration.claimed"> = {
+    type: "agent.task.orchestration.claimed",
+    version: 1,
+    streamId,
+    context: { ...release.context, actor, causationId: release.id, occurredAt: claimedAt },
+    payload: {
+      ...original.payload,
+      leaseClaimGeneration,
+      workerId: actor.id,
+      claimedAt,
+      leaseExpiresAt: new Date(Date.parse(claimedAt) + 300_000).toISOString(),
+      causationEventId: release.id,
+      idempotencyKey: `resident-loop-reclaim:${taskId}:${attemptId}:${leaseClaimGeneration}`
+    }
+  };
+  const prospective = existing ?? { ...draft, id: "evt_pending_sourced_graph_reclaim", sequence: release.sequence + 1 };
+  const scope = { taskId, attemptId, runId, runType, retryGeneration: original.payload.retryGeneration };
+  const exact = await readExactResidentGraphReclaim(
+    existing === undefined ? [...events, prospective] : events, scope, prospective.id, input.mounted
+  );
+  if (exact === undefined || exact.checkpoint.id !== checkpoint.id || !exact.residentEventIds.has(approval.id) ||
+    !isDeepStrictEqual(exact.worker, actor) || Date.parse(exact.reclaim.payload.leaseExpiresAt) <= Date.parse(claimedAt)) {
+    throw new Error("Sourced graph reclaim does not match the exact approved suspension.");
+  }
+  input.assertCurrent();
+  if (existing === undefined) await ledger.appendWithPrecommitGuard(draft, {
+    expectedNextSequence: release.sequence + 1,
+    expectedGlobalEventCount: events.length
+  }, input.assertCurrent);
+  return Object.freeze({
+    taskId, attemptId, runId,
+    checkpointSemanticKey: checkpoint.payload.resumeIdempotencyKey,
+    requestEventId: approval.payload.requestEventId,
+    previewHash: approval.payload.approvedPreviewHash
+  });
+}
 
 export async function readExactResidentGraphReclaim(
   events: readonly KnowledgeEvent[],

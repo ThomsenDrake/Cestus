@@ -294,6 +294,7 @@ export function createLocalRuntimeHttpHandler(
         now: localRuntimeNow(input.now),
         supervision: residentSupervision,
         sourcedTurnApproval: sourcedInvestigationExecution.sourcedTurnApproval,
+        sourcedGraphApproval: sourcedInvestigationExecution.sourcedGraphApproval,
         agentRuntimeFactory: input.agentRuntimeFactory ?? contextFreeLocalAgentRuntimeFactory,
         ...(input.mountedTaskAdmissionPrecommitForTest === undefined
           ? {}

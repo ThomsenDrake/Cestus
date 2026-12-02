@@ -703,18 +703,14 @@ describe("untrusted specialist runner", () => {
       });
       expect(graphApproval.status, graphApproval.body).toBe(200);
       const approvedEvents = await fixture.handle.ledger.readAll();
-      const reclaim = {
-        ...claim, id: "evt_sourced_test_reclaim", sequence: release.sequence + 1,
-        context: { ...release.context, causationId: release.id, occurredAt: fixture.now() },
-        payload: {
-          ...claim.payload, leaseClaimGeneration: claim.payload.leaseClaimGeneration + 1,
-          workerId: release.context.actor.id, claimedAt: fixture.now(), causationEventId: release.id,
-          leaseExpiresAt: new Date(Date.parse(fixture.now()) + 300_000).toISOString(),
-          idempotencyKey: `resident-loop-reclaim:${taskId}:${claim.payload.attemptId}:${claim.payload.leaseClaimGeneration + 1}`
-        }
-      } satisfies KnowledgeEventOf<"agent.task.orchestration.claimed">;
+      const reclaim = approvedEvents.find(event => event.type === "agent.task.orchestration.claimed" &&
+        event.context.causationId === release.id);
+      if (reclaim === undefined) throw new Error("Expected a durable graph reclaim.");
+      expect(approvedEvents.filter(event => event.type === "assertion.accepted")).toHaveLength(1);
+      expect(approvedEvents.filter(event => event.type === "agent.resident-domain.completed.v1")).toHaveLength(1);
+      expect(modelFetch).toHaveBeenCalledTimes(1);
       const binding = { ...claim.payload, runId };
-      const trace = [...approvedEvents, reclaim];
+      const trace = approvedEvents.slice(0, approvedEvents.indexOf(reclaim) + 1);
       await expect(readExactResidentGraphReclaim(trace, binding, reclaim.id, scope)).resolves.toMatchObject({
         authorityAnchor: authorization.id
       });
@@ -722,7 +718,7 @@ describe("untrusted specialist runner", () => {
         ...scope, readPacket: async () => Buffer.from("tampered packet")
       })).resolves.toBeUndefined();
       const extra = { ...graph, id: "evt_unexpected_graph_request" };
-      await expect(readExactResidentGraphReclaim([...approvedEvents, extra, reclaim], binding, reclaim.id, scope))
+      await expect(readExactResidentGraphReclaim([...trace.slice(0, -1), extra, reclaim], binding, reclaim.id, scope))
         .resolves.toBeUndefined();
     } finally {
       await firstHandler.close();
