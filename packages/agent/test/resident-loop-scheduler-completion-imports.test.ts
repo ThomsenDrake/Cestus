@@ -4927,6 +4927,7 @@ function dispatcherTransferViolations(
   const violations = new Set<string>();
   const task14Path =
     "packages/local-runtime/src/mounted-wake-lifecycle-store.ts";
+  const sourcedPath = "packages/local-runtime/src/agent-runtime-mounted-task.ts";
   for (const record of sources) {
     const imports: ts.ImportDeclaration[] = [];
     for (const statement of record.sourceFile.statements) {
@@ -4979,6 +4980,12 @@ function dispatcherTransferViolations(
       }
       continue;
     }
+    if (record.sourcePath === sourcedPath) {
+      const declaration = imports.length === 1 ? imports[0] : undefined;
+      if (declaration === undefined || !isExactTask14DispatcherImport(declaration) ||
+        !hasExactSourcedDispatcherCall(record, declaration)) reject(record.sourcePath);
+      continue;
+    }
     const expected = releasedDispatcherImportSignatures.get(
       record.sourcePath
     );
@@ -5001,6 +5008,29 @@ function dispatcherTransferViolations(
 function isDispatcherModuleSpecifier(specifier: string): boolean {
   return specifier === "./domain-execution-dispatcher.js" ||
     specifier.endsWith("/domain-execution-dispatcher.js");
+}
+
+function hasExactSourcedDispatcherCall(record: SourceRecord, declaration: ts.ImportDeclaration): boolean {
+  const local = declaration.importClause?.name;
+  if (local === undefined) return false;
+  const references = identifierReferences(record.sourceFile, local.text)
+    .filter(reference => reference !== local && !isNonReferencePropertyName(reference));
+  if (references.length !== 1) return false;
+  const reference = references[0]!;
+  const property = reference.parent;
+  if (!ts.isPropertyAccessExpression(property) || property.expression !== reference ||
+    property.questionDotToken !== undefined ||
+    property.name.text !== "createPackageOwnedResidentDomainExecutionCapability") return false;
+  const call = property.parent;
+  if (!ts.isCallExpression(call) || call.expression !== property || call.questionDotToken !== undefined ||
+    call.arguments.length !== 1 || ts.isSpreadElement(call.arguments[0]!) ||
+    !ts.isAwaitExpression(call.parent)) return false;
+  for (let node: ts.Node | undefined = call.parent; node !== undefined; node = node.parent) {
+    if (ts.isFunctionLike(node)) {
+      return ts.isFunctionDeclaration(node) && node.name?.text === "runMountedSourcedInvestigationTaskInternal";
+    }
+  }
+  return false;
 }
 
 function isExactTask14DispatcherImport(

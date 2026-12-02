@@ -17,6 +17,7 @@ import { createTaskOrchestratorProviderApprovalAdapter } from "../../agent/src/t
 import { createTaskOrchestratorHandoffCapability } from "../../agent/src/task-orchestrator.js";
 import { createLocalAgentProviderConfiguration } from "./agent-provider-readiness.js";
 import { issueMountedArtifactAuthorityOperationForFactory } from "./mounted-artifact-authority-operation.js";
+import { issueMountedProviderAuthority } from "./mounted-provider-authority.js";
 import { createMountedPromptArtifactStore } from "./mounted-prompt-artifact-store.js";
 import {
   consumeMountedHandoffAuthorityController,
@@ -179,6 +180,22 @@ export async function bindMountedEvidenceTriageHandoffForLocalAgentRuntimeFactor
     runType: "evidence-triage",
     retryGeneration: 0
   });
+}
+
+/** The mounted factory binds only approved local evidence-derived specialist runners. */
+export async function bindMountedSourcedTurnAuthorities(input: {
+  readonly wakeRuntime: WakeSupervisorRuntime;
+  readonly taskId: string;
+  readonly attemptId: string;
+  readonly approvedRunId: string;
+  readonly runType: "timeline-builder" | "contradiction-finder" | "report-builder";
+  readonly retryGeneration: number;
+}) {
+  const { wakeRuntime, ...handoffInput } = input;
+  const operation = issueMountedArtifactAuthorityOperationForFactory(wakeRuntime);
+  const providerAuthority = issueMountedProviderAuthority(Object.freeze({ operation }));
+  const handoff = await createPortableMountedAgentArtifactStoreProducer(operation).bind(handoffInput);
+  return { providerAuthority, handoff };
 }
 
 /** The mounted factory binds only approved local evidence-derived specialist runners. */
