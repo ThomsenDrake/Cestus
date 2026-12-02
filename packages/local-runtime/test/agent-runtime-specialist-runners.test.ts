@@ -423,7 +423,7 @@ describe("untrusted specialist runner", () => {
   ];
   async function runSourcedHttpCase({
     liveLease, reversed, interleaved, deny, denyGraph, touchRun, mediaType, encoding, failPacketWrite, credential, textOnly
-  }: typeof sourcedHttpCases[number], followup?: "planner" | "live-lease" | "crash") {
+  }: typeof sourcedHttpCases[number], followup?: "planner" | "live-lease" | "crash" | "canceled" | "expired") {
     const evidenceText = "mounted resident sourced evidence bytes; ArrayBuffer.prototype.resizable; Private key rotation completed";
     const fakeKey = ["sk", "live", "fictional0000000000000000"].join("_");
     const fixture = await mountedSourcedResidentFactoryFixture({
@@ -733,7 +733,7 @@ describe("untrusted specialist runner", () => {
       });
       expect(foreignTask.status, foreignTask.body).toBe(200);
       expect((await foreignHandler(graphDecision)).status).toBe(409);
-      if (followup === "crash") {
+      if (followup === "crash" || followup === "canceled" || followup === "expired") {
         await decideResidentGraphApproval({
           ledger: fixture.handle.ledger, events: await fixture.handle.ledger.readAll(),
           toolRequestId: graph.payload.logicalLocator.toolRequestId, actor: operator,
@@ -743,6 +743,25 @@ describe("untrusted specialist runner", () => {
         await approvalHandler.close();
         approvalHandler = open();
         expect((await foreignHandler(graphDecision)).status).toBe(409);
+        if (followup === "canceled" || followup === "expired") {
+          if (followup === "canceled") {
+            const canceled = await approvalHandler({ method: "POST", url: `/api/agent/tasks/${taskId}/cancel`, headers });
+            expect(canceled.status, canceled.body).toBe(200);
+          } else {
+            const checkpoint = events.find(event => event.type === "agent.task.orchestration.checkpointed" &&
+              event.payload.residentLoopSuspension?.requestEventId === graph.id);
+            if (checkpoint?.type !== "agent.task.orchestration.checkpointed" || checkpoint.payload.residentLoopSuspension === undefined) {
+              throw new Error("Missing graph checkpoint deadline.");
+            }
+            fixture.advanceClock(Date.parse(checkpoint.payload.residentLoopSuspension.resumptionDeadlineAt) - Date.parse(fixture.now()));
+          }
+          const resumed = await approvalHandler({ method: "POST", url: "/api/agent/supervision/resume", headers });
+          expect(resumed.status, resumed.body).toBe(200);
+          expect(JSON.parse(resumed.body).supervision.supervisorState).not.toBe("paused");
+          expect((await fixture.handle.ledger.readAll()).some(event => event.type === "assertion.accepted")).toBe(false);
+          expect(modelFetch).toHaveBeenCalledTimes(1);
+          return;
+        }
       } else if (followup === "live-lease") {
         const deferred = await approvalHandler(graphDecision);
         expect(deferred.status, deferred.body).toBe(200);
@@ -871,6 +890,12 @@ describe("untrusted specialist runner", () => {
   }, mountedSourcedMultiWorkflowTimeoutMs);
 
   it.each(["live-lease", "crash"] as const)("resumes a committed graph approval after %s", async (followup) => {
+    await runSourcedHttpCase({
+      liveLease: false, reversed: false, interleaved: true, mediaType: "text/plain"
+    }, followup);
+  }, mountedSourcedMultiWorkflowTimeoutMs);
+
+  it.each(["canceled", "expired"] as const)("resumes supervision past a graph approval that is %s", async (followup) => {
     await runSourcedHttpCase({
       liveLease: false, reversed: false, interleaved: true, mediaType: "text/plain"
     }, followup);

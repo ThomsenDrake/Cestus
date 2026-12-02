@@ -332,13 +332,13 @@ export async function handleAgentHttpRoute(
         for (const event of events) {
           if (event.type !== "agent.resident-domain.human-approved.v1" || event.payload.approvedBy !== input.actor.id) continue;
           const approval = readResumableSourcedGraphApproval(
-            events, event.payload.logicalLocator.toolRequestId, input.actor, event.payload.approvedPreviewHash
+            events, event.payload.logicalLocator.toolRequestId, input.actor, event.payload.approvedPreviewHash, input.now()
           );
           if (approval?.id === event.id) {
             try {
               await input.sourcedGraphApproval(approval);
-            } catch (error) {
-              return approvalDecisionErrorResponse(error);
+            } catch {
+              continue;
             }
           }
         }
@@ -472,7 +472,7 @@ export async function handleAgentHttpRoute(
             return json(404, missingApprovalDiagnostic());
           }
           const committed = input.sourcedGraphApproval === undefined ? undefined : readResumableSourcedGraphApproval(
-            snapshotEvents, approvalRoute.toolRequestId, input.actor, decision.approvedPreviewHash
+            snapshotEvents, approvalRoute.toolRequestId, input.actor, decision.approvedPreviewHash, input.now()
           );
           if (committed === undefined && !approvalItemIsCurrentlyApprovable(cockpit, approvalItem)) {
             return json(409, blockedApprovalDiagnostic());
