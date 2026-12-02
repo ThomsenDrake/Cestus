@@ -1,6 +1,6 @@
 import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, unlinkSync } from "node:fs";
+import { mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -1833,6 +1833,46 @@ describe("untrusted specialist runner", () => {
       event.payload.taskId === task.taskId && event.payload.leaseClaimGeneration === 2);
     expect(retry).toBeGreaterThan(blocked.length - 1);
     expect(retry).toBeLessThan(completed.findLastIndex(event => event.type === "agent.wake.supervisor.lease.claimed.v1"));
+  });
+
+  it("recovers an expired sourced claim after disconnection prevented recording its release", async () => {
+    const fixture = await mountedSourcedResidentFactoryFixture();
+    const task = {
+      taskId: fixture.timelineTaskId, runId: fixture.timelineRunId, runType: "timeline-builder" as const,
+      evidenceIds: [fixture.evidenceId]
+    };
+    const execution = createMountedSourcedInvestigationExecutionPort({ handle: fixture.handle, now: fixture.now });
+    const disconnectedRoot = `${fixture.workspaceRoot}-disconnected`;
+    try {
+      await expect(execution.execute(task, async () => {
+        renameSync(fixture.workspaceRoot, disconnectedRoot);
+        throw new Error("Workspace disconnected during wake admission.");
+      })).rejects.toThrow();
+    } finally {
+      renameSync(disconnectedRoot, fixture.workspaceRoot);
+    }
+    const claim = (await fixture.handle.ledger.readAll()).at(-1);
+    expect(claim).toMatchObject({
+      type: "agent.task.orchestration.claimed", payload: { taskId: task.taskId, leaseClaimGeneration: 1 }
+    });
+    await expect(fixture.supervision.executeSourcedInvestigation(task)).rejects.toMatchObject({
+      safeMessage: "Mounted sourced-investigation orchestration is not available for admission."
+    });
+    for (let index = 0; index < 12; index += 1) fixture.advancePastLeaseExpiry();
+    await expect(fixture.supervision.executeSourcedInvestigation(task)).resolves.toMatchObject({
+      replay: { state: "task-completed", diagnostics: [] }
+    });
+    const events = await fixture.handle.ledger.readAll();
+    expect(events.slice(events.findIndex(event => event.id === claim?.id) + 1, -1)).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        type: "agent.task.orchestration.released",
+        payload: expect.objectContaining({ claimEventId: claim?.id, releaseReason: "wake-admission-failed" })
+      }),
+      expect.objectContaining({
+        type: "agent.task.orchestration.claimed",
+        payload: expect.objectContaining({ taskId: task.taskId, leaseClaimGeneration: 2 })
+      })
+    ]));
   });
 
   it("uses a fresh one-shot authority after the normal lease poll replaces the consumed wake", async () => {
