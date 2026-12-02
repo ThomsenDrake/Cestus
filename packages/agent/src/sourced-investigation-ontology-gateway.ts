@@ -27,9 +27,11 @@ const speechAct = /^(?:says|said|stated|reported|quoted|told|wrote|testified|ass
 const auxiliary = /^(?:am|are|is|was|were|be|been|being|have|has|had|do|does|did|can|could|may|might|must|shall|should|will|would)$/;
 
 function speakerName(value: string): string {
-  const name = value.normalize("NFKC").toLowerCase().trim().replace(/\s*\([^()]*\)$/, "");
-  const parts = name.split(",");
-  return (parts.length === 2 ? parts.reverse().join(" ") : name)
+  const name = value.normalize("NFKC").toLowerCase().trim();
+  const qualifier = /\s*(\([^()]*\))$/.exec(name);
+  const base = qualifier ? name.slice(0, qualifier.index) : name;
+  const parts = base.split(",");
+  return [parts.length === 2 ? parts.reverse().join(" ") : base, qualifier?.[1]].join(" ")
     .replace(/['’]/g, "")
     .replace(/[^\p{L}\p{M}\p{N}]+/gu, " ")
     .trim();
