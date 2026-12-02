@@ -24,7 +24,8 @@ import {
 } from "../../agent/src/index.js";
 import { buildResidentPlanObservationProjectionV2 } from "../../agent/src/plan-observation-projection.js";
 import { sourcedTurnTransferToolId } from "../../agent/src/sourced-investigation-turn-transfer.js";
-import { sourcedGraphGroundingPreviewSchema, sourcedTurnPacketPreviewSchema } from "../../agent/src/approval-cockpit.js";
+import { sourcedTurnPacketPreviewSchema } from "../../agent/src/approval-cockpit.js";
+import { sourcedGraphGroundingPreviewSchema } from "../../agent/src/sourced-graph-grounding-preview.js";
 import type { ActorRef, AppendableKnowledgeEvent, KnowledgeEvent } from "../../ontology/src/contracts.js";
 import { FileBlobStore } from "../../ontology/src/blob-store.js";
 import { mountedWorkspaceCapabilities, type MountedWorkspace } from "../../ingestion/src/mount-contract.js";

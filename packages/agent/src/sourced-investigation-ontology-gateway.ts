@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
-import { assertionGroundingInputSchema, type ActorRef, type KnowledgeEvent, type KnowledgeEventOf } from "../../ontology/src/contracts.js";
+import { assertionGroundingInputSchema } from "../../ontology/src/assertion-grounding.js";
+import type { ActorRef, KnowledgeEvent, KnowledgeEventOf } from "../../ontology/src/contracts.js";
 import type { EventLedger } from "../../ontology/src/event-ledger.js";
 import { EvidenceReviewService, evaluateEvidenceProposalEligibility } from "../../ontology/src/evidence-service.js";
 import type { ModelTurnResult } from "./model-turn.js";

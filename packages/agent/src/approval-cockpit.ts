@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { assertionGroundingSchema } from "../../ontology/src/contracts.js";
+import { sourcedGraphGroundingPreviewSchema } from "./sourced-graph-grounding-preview.js";
 import {
   agentApprovalQueueClassValues,
   buildAgentApprovalQueue,
@@ -158,15 +158,6 @@ export const sourcedTurnPacketPreviewSchema = z.object({
   previewHash: z.string().regex(/^sha256:[0-9a-f]{64}$/),
   packetHash: z.string().regex(/^sha256:[0-9a-f]{64}$/),
   sizeBytes: z.number().int().positive()
-}).strict();
-
-export const sourcedGraphGroundingPreviewSchema = z.object({
-  assertionId: z.string().regex(/^as_[a-zA-Z0-9_-]+$/),
-  evidenceId: z.string().regex(/^ev_[a-zA-Z0-9_-]+$/),
-  subjectRef: z.string().optional(),
-  predicate: z.string().min(1),
-  object: z.union([z.string(), z.number(), z.boolean(), z.null()]),
-  grounding: assertionGroundingSchema
 }).strict();
 
 const cockpitItemSchema = z.object({

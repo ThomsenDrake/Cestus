@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { assertionGroundingSchema } from "../../../ontology/src/contracts.js";
+import { assertionGroundingSchema } from "../../../ontology/src/assertion-grounding.js";
 import type { OntologyWorkspaceDto } from "./ontology-types.js";
 
 const diagnosticTextSchema = z.string().min(1).refine(
