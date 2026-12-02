@@ -1,4 +1,5 @@
 import { byokModelProviders, type ByokModelProviderName } from "../../agent/src/byok-model-provider.js";
+import { supportsMountedByokBackend } from "./agent-provider-configuration.js";
 import { sourcedTurnTransferToolId, verifySourcedTurnTransferPacket } from "../../agent/src/sourced-investigation-turn-transfer.js";
 import type { KnowledgeEvent, KnowledgeEventOf } from "../../ontology/src/contracts.js";
 
@@ -153,7 +154,7 @@ export async function verifyMountedSourcedTurnBootstrap(input: Omit<MountedTurnS
 function mountedSourcedTurnDestination(providerId: string) {
   const name = providerId.replace(/^provider_/, "") as ByokModelProviderName;
   return providerId === `provider_${name}` && Object.hasOwn(byokModelProviders, name) &&
-    byokModelProviders[name].kind === "openai-compatible-api" ? byokModelProviders[name].endpoint : undefined;
+    supportsMountedByokBackend(providerId, byokModelProviders[name].kind) ? byokModelProviders[name].endpoint : undefined;
 }
 
 export async function exactMountedSourcedTurnAppendIds(input: MountedTurnScope & {
