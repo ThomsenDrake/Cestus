@@ -125,7 +125,11 @@ import { createResidentLoopFactoryComposition } from "./resident-loop-factory-co
 import { createResidentBoundedAgentLoopFactory } from "./resident-loop-factory-ports.js";
 import { createResidentLoopProviderPosture } from "./resident-loop-provider-posture.js";
 import { claimSourcedGraphReview } from "./resident-graph-reclaim.js";
-import { completeMountedSourcedGraphInvestigation } from "./mounted-sourced-graph-completion.js";
+import {
+  completeMountedSourcedGraphInvestigation,
+  sourcedGraphReviewDraftKind,
+  sourcedGraphReviewDraftSchema
+} from "./mounted-sourced-graph-completion.js";
 
 const mountedTaskSchemaVersion = "agent-mounted-task-result.v1" as const;
 const mountedTaskAdmissionSchemaVersion = "agent-mounted-task-admission.v1" as const;
@@ -3715,7 +3719,9 @@ async function seedContextProvenanceArtifacts(
     }
   }
   const referencedHashes = new Set(contextPacks.flatMap((pack) => pack.ref.artifactHashes ?? []));
+  const referencedEventIds = new Set(contextPacks.flatMap((pack) => pack.ref.sourceEventIds ?? []));
   for (const event of events) {
+    if (!referencedEventIds.has(event.id)) continue;
     const bytes = canonicalEventArtifactBytes(event);
     const contentHash = hashBytes(bytes);
     if (referencedHashes.has(contentHash)) {
@@ -3795,6 +3801,17 @@ async function readOptionalMountedContradictionDraftContext(
   });
 }
 
+function isVerifiedSourcedGraphDraft(
+  replay: Awaited<ReturnType<typeof buildSpecialistHandoffProjection>>,
+  recorded: KnowledgeEventOf<"agent.specialist-handoff.recorded">
+): boolean {
+  const artifacts = replay.selectedHandoff?.outputArtifacts;
+  const artifact = artifacts?.[0];
+  return replay.state === "task-completed" && replay.diagnostics.length === 0 &&
+    replay.selectedReadback?.recordedEventId === recorded.id && artifacts?.length === 1 &&
+    artifact?.artifactKind === sourcedGraphReviewDraftKind && artifact.schemaId === sourcedGraphReviewDraftSchema;
+}
+
 async function replayMountedContradictionDraftCandidate(input: {
   readonly reader: SpecialistHandoffManifestStore;
   readonly events: readonly KnowledgeEvent[];
@@ -3808,6 +3825,7 @@ async function replayMountedContradictionDraftCandidate(input: {
     runId: input.recorded.payload.runId,
     ...(input.recorded.payload.taskId === undefined ? {} : { taskId: input.recorded.payload.taskId })
   });
+  if (isVerifiedSourcedGraphDraft(replay, input.recorded)) return undefined;
   const outputArtifacts = replay.selectedHandoff?.outputArtifacts.filter((artifact) =>
     artifact.artifactKind === "contradiction-candidate-dossier" &&
     artifact.schemaId === "contradiction-finder-handoff.v1"
@@ -3969,6 +3987,7 @@ async function replayMountedTimelineDraftCandidate(input: {
     runId: input.recorded.payload.runId,
     ...(input.recorded.payload.taskId === undefined ? {} : { taskId: input.recorded.payload.taskId })
   });
+  if (isVerifiedSourcedGraphDraft(replay, input.recorded)) return undefined;
   const outputArtifacts = replay.selectedHandoff?.outputArtifacts.filter((artifact) =>
     artifact.artifactKind === "timeline-artifact" && artifact.schemaId === "timeline-builder-handoff.v1"
   ) ?? [];

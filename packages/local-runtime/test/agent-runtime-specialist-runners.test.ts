@@ -403,7 +403,7 @@ describe("untrusted specialist runner", () => {
     }
   });
 
-  it.each([
+  const sourcedHttpCases = [
     { liveLease: false, reversed: false, interleaved: false, mediaType: "text/plain", failPacketWrite: true },
     { liveLease: true, reversed: false, interleaved: false, mediaType: "text/plain" },
     { liveLease: false, reversed: true, interleaved: false, mediaType: "text/plain" },
@@ -416,7 +416,10 @@ describe("untrusted specialist runner", () => {
     { liveLease: false, reversed: false, interleaved: false, mediaType: "text/csv", encoding: "utf16" },
     { liveLease: false, reversed: false, interleaved: false, mediaType: "text/csv", encoding: "invalid" },
     { liveLease: false, reversed: false, interleaved: false, mediaType: "text/plain", credential: true }
-  ])("binds the private mounted factory before dispatching the first approved sourced HTTP turn (live lease: $liveLease; reversed evidence: $reversed; interleaved: $interleaved; deny: $deny; graph denial: $denyGraph; same task: $touchRun; media: $mediaType; encoding: $encoding; credential: $credential)", async ({ liveLease, reversed, interleaved, deny, denyGraph, touchRun, mediaType, encoding, failPacketWrite, credential }) => {
+  ];
+  async function runSourcedHttpCase({
+    liveLease, reversed, interleaved, deny, denyGraph, touchRun, mediaType, encoding, failPacketWrite, credential
+  }: typeof sourcedHttpCases[number], planAfterCompletion = false) {
     const evidenceText = "mounted resident sourced evidence bytes; ArrayBuffer.prototype.resizable; Private key rotation completed";
     const fakeKey = ["sk", "live", "fictional0000000000000000"].join("_");
     const fixture = await mountedSourcedResidentFactoryFixture({
@@ -790,6 +793,16 @@ describe("untrusted specialist runner", () => {
       expect(await readMountedSourcedOutputArtifact(fixture.handle, draft.artifactHash)).toMatchObject({
         message: { content: "The operator accepted one sourced assertion." }
       });
+      if (planAfterCompletion) {
+        fixture.advancePastLeaseExpiry();
+        const planner = await approvalHandler({
+          method: "POST", url: `/api/agent/tasks/${fixture.plannerTaskId}/sourced-investigation`, headers,
+          body: JSON.stringify({
+            runId: fixture.plannerRunId, runType: "investigation-planner", investigationId: "inv_sourced_factory_001"
+          })
+        });
+        expect(planner.status, planner.body).toBe(200);
+      }
     } finally {
       await firstHandler.close();
       await foreignHandler?.close();
@@ -797,7 +810,15 @@ describe("untrusted specialist runner", () => {
       vi.unstubAllGlobals();
       vi.unstubAllEnvs();
     }
+  }
+
+  it.each(sourcedHttpCases)("binds the private mounted factory before dispatching the first approved sourced HTTP turn (live lease: $liveLease; reversed evidence: $reversed; interleaved: $interleaved; deny: $deny; graph denial: $denyGraph; same task: $touchRun; media: $mediaType; encoding: $encoding; credential: $credential)", async (testCase) => {
+    await runSourcedHttpCase(testCase);
   });
+
+  it("plans after completing a model-backed sourced graph investigation", async () => {
+    await runSourcedHttpCase({ liveLease: false, reversed: false, interleaved: true, mediaType: "text/plain" }, true);
+  }, mountedSourcedMultiWorkflowTimeoutMs);
 
   it("reaches both sourced run types through the production mounted resident HTTP caller", async () => {
     const fixture = await mountedSourcedResidentFactoryFixture();
