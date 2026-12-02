@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { sourcedGraphGroundingPreviewSchema } from "../../../agent/src/approval-cockpit.js";
 import {
   agentCockpitDtoSchema as canonicalAgentCockpitDtoSchema,
   agentSupervisionCockpitDtoSchema as canonicalAgentSupervisionCockpitDtoSchema,
@@ -431,6 +432,7 @@ const approvalReviewSchema = z.object({
 }).strict();
 
 const agentApprovalQueueItemSchema = z.object({
+  sourcedGraphGrounding: sourcedGraphGroundingPreviewSchema.optional(),
   sourcedTurnPacket: z.object({
     text: z.string().min(1).max(32_768),
     previewHash: z.string().regex(/^sha256:[a-f0-9]{64}$/),
@@ -1186,7 +1188,7 @@ export function agentCockpitFromJson(value: unknown): AgentCockpitDto {
 }
 
 export function agentApprovalCockpitFromJson(value: unknown): AgentApprovalCockpitDto {
-  return deepFreeze(agentApprovalCockpitDtoSchema.parse(sanitizeAgentValue(value, true, "queue.pending")) as AgentApprovalCockpitDto);
+  return deepFreeze(agentApprovalCockpitDtoSchema.parse(sanitizeAgentValue(value, true, "queue.*")) as AgentApprovalCockpitDto);
 }
 
 export function agentTaskCreateResultFromJson(value: unknown): AgentTaskCreateResultDto {
@@ -1615,10 +1617,12 @@ function safeAgentObject(value: Record<string, unknown>, redactStrings: boolean,
     }
 
     const [segment, ...rest] = packetPath?.split(".") ?? [];
-    const exactPacket = packetPath === "" && key === "sourcedTurnPacket" &&
-      descriptors.toolId?.value === "agent.provider-byte-transfer.turn";
+    const exactPreview = packetPath === "" && (
+      (key === "sourcedTurnPacket" && descriptors.toolId?.value === "agent.provider-byte-transfer.turn") ||
+      (key === "sourcedGraphGrounding" && descriptors.toolId?.value === "ontology.assertion.accept")
+    );
     result[safeAgentText(key)] = sanitizeAgentValue(
-      descriptor.value, redactStrings && !exactPacket, key === segment ? rest.join(".") : undefined
+      descriptor.value, redactStrings && !exactPreview, key === segment || segment === "*" ? rest.join(".") : undefined
     );
   }
 

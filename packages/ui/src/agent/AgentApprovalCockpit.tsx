@@ -87,6 +87,7 @@ export function AgentApprovalCockpit({
   const rationaleMissing = rationale.trim().length === 0;
   const needsSourcedPacket = selectedItem?.toolId === "agent.provider-byte-transfer.turn";
   const sourcedPacket = selectedItem?.sourcedTurnPacket;
+  const sourcedClaim = selectedItem?.sourcedGraphGrounding;
   const hasSourcedPacket = sourcedPacket !== undefined &&
     sourcedPacket.previewHash === selectedItem?.previewHash &&
     selectedItem.review.artifactRefs.some(ref => ref.hash === sourcedPacket.packetHash);
@@ -171,6 +172,14 @@ export function AgentApprovalCockpit({
                     ) : isPendingBucket ? (
                       <p>The exact model packet is unavailable. Approval is blocked.</p>
                     ) : null)}
+                    {sourcedClaim && <>
+                      <DetailRow label="Proposed claim" value={`${sourcedClaim.subjectRef ?? sourcedClaim.evidenceId} · ${sourcedClaim.predicate} · ${String(sourcedClaim.object)}`} />
+                      <DetailRow label="Claim kind" value={sourcedClaim.grounding.claimKind} />
+                      <DetailRow label="Source actor" value={sourcedClaim.grounding.sourceActor ?? "Not recorded"} />
+                      <DetailRow label="As of" value={sourcedClaim.grounding.asOfDate ?? "Not recorded"} />
+                      <DetailRow label="Supporting quote" value={sourcedClaim.grounding.quote} />
+                      <DetailRow label="Passage range (UTF-16)" value={`[${sourcedClaim.grounding.startUtf16}, ${sourcedClaim.grounding.endUtf16})`} />
+                    </>}
                     <DetailRow label="Why" value={selectedItem.review.why} />
                     <DetailRow label="What data leaves or changes" value={selectedItem.review.dataLeavesOrChanges} />
                     <DetailRow label="Risk and lock status" value={selectedItem.review.riskAndLockStatus} />

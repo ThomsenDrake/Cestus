@@ -52,7 +52,7 @@ export const assertionGroundingInputSchema = z.object({
   quote: z.string().min(1).max(2048).refine(value => value.trim().length > 0)
 }).strict();
 
-const assertionGroundingSchema = assertionGroundingInputSchema.extend({
+export const assertionGroundingSchema = assertionGroundingInputSchema.extend({
   startUtf16: z.number().int().nonnegative(),
   endUtf16: z.number().int().positive()
 }).refine(value => value.endUtf16 - value.startUtf16 === value.quote.length &&

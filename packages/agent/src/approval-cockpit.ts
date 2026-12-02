@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { assertionGroundingSchema } from "../../ontology/src/contracts.js";
 import {
   agentApprovalQueueClassValues,
   buildAgentApprovalQueue,
@@ -159,8 +160,18 @@ export const sourcedTurnPacketPreviewSchema = z.object({
   sizeBytes: z.number().int().positive()
 }).strict();
 
+export const sourcedGraphGroundingPreviewSchema = z.object({
+  assertionId: z.string().regex(/^as_[a-zA-Z0-9_-]+$/),
+  evidenceId: z.string().regex(/^ev_[a-zA-Z0-9_-]+$/),
+  subjectRef: z.string().optional(),
+  predicate: z.string().min(1),
+  object: z.union([z.string(), z.number(), z.boolean(), z.null()]),
+  grounding: assertionGroundingSchema
+}).strict();
+
 const cockpitItemSchema = z.object({
   sourcedTurnPacket: sourcedTurnPacketPreviewSchema.optional(),
+  sourcedGraphGrounding: sourcedGraphGroundingPreviewSchema.optional(),
   toolRequestId: secretSafeIdentifierSchema("approval cockpit tool request id"),
   runId: secretSafeIdentifierSchema("approval cockpit run id"),
   taskId: secretSafeIdentifierSchema("approval cockpit task id"),
@@ -300,6 +311,7 @@ export interface AgentApprovalCockpitQueueDto {
 
 export interface AgentApprovalCockpitItemDto extends AgentApprovalQueueItemDto {
   readonly sourcedTurnPacket?: z.infer<typeof sourcedTurnPacketPreviewSchema> | undefined;
+  readonly sourcedGraphGrounding?: z.infer<typeof sourcedGraphGroundingPreviewSchema> | undefined;
   readonly requiredApprovalClass: AgentApprovalQueueApprovalClass;
   readonly providerByteTransferNote?: string | undefined;
   readonly staleness: {

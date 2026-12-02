@@ -52,6 +52,7 @@ import type {
 } from "../../agent/src/wake-supervisor.js";
 import { FileBlobStore } from "../../ontology/src/blob-store.js";
 import type { AppendableKnowledgeEvent, KnowledgeEvent, KnowledgeEventOf } from "../../ontology/src/contracts.js";
+import { buildOntologyWorkspaceReadDto } from "../../ontology/src/ontology-workspace-read.js";
 import type { EventLedger } from "../../ontology/src/event-ledger.js";
 import { hasPrecommitGuardedAppend, SQLiteEventLedger } from "../../ontology/src/sqlite-event-ledger.js";
 import { createPortableWorkspace } from "../../workspace/src/index.js";
@@ -468,7 +469,9 @@ describe("untrusted specialist runner", () => {
           name: "select_graph_review_target",
           arguments: JSON.stringify({ choiceId: choice.id, ...(choice.action === "propose" ? {
             assertion: { predicate: "has-reviewed-record", object: true, confidence: 0.8, grounding: {
-              claimKind: "documented-fact", sourceActor: null, asOfDate: null,
+              ...(choice.evidenceId === fixture.evidenceId
+                ? { claimKind: "reported-statement", sourceActor: "Parker Reed", asOfDate: "2026-04-02" }
+                : { claimKind: "documented-fact", sourceActor: null, asOfDate: null }),
               quote: invalidQuote ? "The footbridge is closed." : choice.evidenceId === fixture.evidenceId
                 ? "mounted resident sourced evidence bytes" : "mounted resident second sourced evidence bytes"
             } }
@@ -737,6 +740,21 @@ describe("untrusted specialist runner", () => {
         event.payload.claimEventId === claim.id);
       if (graph?.type !== "agent.resident-domain.requested.v1" ||
         release?.type !== "agent.task.orchestration.released") throw new Error("Missing graph approval wait.");
+      const proposal = events.find(event => event.type === "assertion.proposed" && graph.payload.sourceEventIds.includes(event.id));
+      if (proposal?.type !== "assertion.proposed" || proposal.payload.grounding === undefined) {
+        throw new Error("Missing grounded proposal.");
+      }
+      const graphPreview = await approvalHandler({
+        method: "GET", url: `/api/agent/approvals/${graph.payload.logicalLocator.toolRequestId}`, headers
+      });
+      expect(graphPreview.status, graphPreview.body).toBe(200);
+      expect(JSON.parse(graphPreview.body).item.sourcedGraphGrounding).toMatchObject({
+        predicate: proposal.payload.predicate, object: proposal.payload.object,
+        assertionId: proposal.payload.assertionId, evidenceId: proposal.payload.evidenceId, grounding: proposal.payload.grounding
+      });
+      expect(buildOntologyWorkspaceReadDto(events).assertions).toContainEqual(expect.objectContaining({
+        assertionId: proposal.payload.assertionId, citationScope: "passage", grounding: proposal.payload.grounding
+      }));
       const advanceToGraphDeadline = (offset = 0) => {
         const checkpoint = events.find(event => event.type === "agent.task.orchestration.checkpointed" &&
           event.payload.residentLoopSuspension?.requestEventId === graph.id);
@@ -839,6 +857,9 @@ describe("untrusted specialist runner", () => {
         event.context.causationId === release.id);
       if (reclaim === undefined) throw new Error("Expected a durable graph reclaim.");
       expect(approvedEvents.filter(event => event.type === "assertion.accepted")).toHaveLength(1);
+      expect(buildOntologyWorkspaceReadDto(approvedEvents).assertions).toContainEqual(expect.objectContaining({
+        assertionId: proposal.payload.assertionId, reviewState: "accepted", grounding: proposal.payload.grounding
+      }));
       expect(approvedEvents.filter(event => event.type === "agent.resident-domain.human-approved.v1")).toHaveLength(1);
       expect(approvedEvents.filter(event => event.type === "agent.resident-domain.completed.v1")).toHaveLength(1);
       expect(approvedEvents.some(event => event.type === "agent.specialist-handoff.recorded" &&
