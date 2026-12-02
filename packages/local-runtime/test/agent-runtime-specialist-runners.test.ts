@@ -399,8 +399,12 @@ describe("untrusted specialist runner", () => {
     }
   });
 
-  it("binds the private mounted factory before dispatching the first approved sourced HTTP turn", async () => {
-    const fixture = await mountedSourcedResidentFactoryFixture({ ontologyReviewEvidence: true });
+  it.each([false, true])("binds the private mounted factory before dispatching the first approved sourced HTTP turn (reversed evidence: %s)", async reversed => {
+    const fixture = await mountedSourcedResidentFactoryFixture({
+      ontologyReviewEvidence: true, ...(reversed ? { secondEvidence: "undated", contradictionIncludesSecondEvidence: true } : {})
+    });
+    const taskId = reversed ? fixture.contradictionTaskId : fixture.timelineTaskId;
+    const runId = reversed ? fixture.contradictionRunId : fixture.timelineRunId;
     const operator = { id: "actor_sourced_operator", kind: "human" as const, label: "Sourced operator" };
     const token = "disposable-sourced-transfer-operator-token";
     const config = fixture.handle.config;
@@ -425,9 +429,10 @@ describe("untrusted specialist runner", () => {
     let foreignHandler: ReturnType<typeof open> | undefined;
     try {
       const started = await firstHandler({
-        method: "POST", url: `/api/agent/tasks/${fixture.timelineTaskId}/sourced-investigation`, headers,
+        method: "POST", url: `/api/agent/tasks/${taskId}/sourced-investigation`, headers,
         body: JSON.stringify({
-          runId: fixture.timelineRunId, runType: "timeline-builder", evidenceIds: [fixture.evidenceId]
+          runId, runType: reversed ? "contradiction-finder" : "timeline-builder",
+          evidenceIds: reversed ? [fixture.secondEvidenceId!, fixture.evidenceId] : [fixture.evidenceId]
         })
       });
       expect(started.status, started.body).toBe(200);
@@ -451,7 +456,7 @@ describe("untrusted specialist runner", () => {
         .toContain("mounted resident sourced evidence bytes");
       const events = await fixture.handle.ledger.readAll();
       const claimIndex = events.findIndex(event => event.type === "agent.task.orchestration.claimed" &&
-        event.payload.taskId === fixture.timelineTaskId);
+        event.payload.taskId === taskId);
       expect(claimIndex).toBeGreaterThan(-1);
       expect(events.slice(claimIndex, claimIndex + 5).map(event => event.type)).toEqual([
         "agent.task.orchestration.claimed", "agent.tool.requested", "agent.tool.approved",
@@ -487,7 +492,7 @@ describe("untrusted specialist runner", () => {
         ...scope, readPacket: async () => Buffer.from("different bytes")
       })).resolves.toBeUndefined();
       expect(events.filter(event => event.type === "agent.model-invocation.completed" &&
-        event.payload.runId === fixture.timelineRunId)).toHaveLength(1);
+        event.payload.runId === runId)).toHaveLength(1);
       expect(events.some(event => event.type === "assertion.accepted")).toBe(false);
     } finally {
       await firstHandler.close();
@@ -2733,13 +2738,15 @@ async function mountedSourcedResidentFactoryFixture(options: {
       occurrenceIds: ["occ_sourced_factory"]
     }
   } satisfies AppendableKnowledgeEvent<"ingestion.evidence.linked">);
-  if (options.ontologyReviewEvidence) {
+  async function appendReviewProvenance(linked: KnowledgeEvent, ingested: KnowledgeEvent, suffix: string) {
+    if (!options.ontologyReviewEvidence) return;
     if (linked.type !== "ingestion.evidence.linked") throw new Error("Expected sourced evidence linkage.");
-    const batch = { sourceCollectionId: linked.payload.sourceCollectionId, scanBatchId: "scan_sourced_factory" };
+    if (ingested.type !== "evidence.ingested") throw new Error("Expected sourced evidence ingestion.");
+    const batch = { sourceCollectionId: linked.payload.sourceCollectionId, scanBatchId: `scan_sourced_factory${suffix}` };
     const imported = { ...batch, importBatchId: linked.payload.importBatchId };
     const context = linked.context;
     await handle.ledger.append({
-      type: "ingestion.source.registered", version: 1, streamId: "ingestion_source_src_sourced_factory", context,
+      type: "ingestion.source.registered", version: 1, streamId: `ingestion_source_${batch.sourceCollectionId}`, context,
       payload: {
         sourceCollectionId: batch.sourceCollectionId, label: "Sourced factory record", mode: "read-only",
         adapter: { name: "local-filesystem", version: "0.1.0" },
@@ -2747,26 +2754,27 @@ async function mountedSourcedResidentFactoryFixture(options: {
       }
     });
     await handle.ledger.append({
-      type: "ingestion.occurrence.observed", version: 1, streamId: "ingestion_scan_scan_sourced_factory", context,
+      type: "ingestion.occurrence.observed", version: 1, streamId: `ingestion_scan_${batch.scanBatchId}`, context,
       payload: {
-        ...batch, occurrenceId: "occ_sourced_factory", contentHash: source.contentHash, sizeBytes: source.sizeBytes,
-        sourcePath: "/source/sourced-factory.txt", observedAt: sourcedNow, status: "new"
+        ...batch, occurrenceId: linked.payload.occurrenceIds[0]!, contentHash: ingested.payload.contentHash,
+        sizeBytes: ingested.payload.sizeBytes!, sourcePath: `/source/sourced-factory${suffix}.txt`, observedAt: sourcedNow, status: "new"
       }
     });
     const reviewer = { id: "actor_import_reviewer", kind: "human" as const, label: "Import reviewer" };
     await handle.ledger.append({
-      type: "ingestion.import.approved", version: 1, streamId: "ingestion_import_imp_sourced_factory",
+      type: "ingestion.import.approved", version: 1, streamId: `ingestion_import_${imported.importBatchId}`,
       context: { ...context, actor: reviewer },
       payload: { ...imported, approvedBy: reviewer.id, approvedAt: sourcedNow }
     });
     await handle.ledger.append({
-      type: "ingestion.import.completed", version: 1, streamId: "ingestion_import_imp_sourced_factory", context,
+      type: "ingestion.import.completed", version: 1, streamId: `ingestion_import_${imported.importBatchId}`, context,
       payload: {
         ...imported, completedAt: sourcedNow,
         totals: { evidenceCreated: 1, occurrencesLinked: 1, duplicatesReused: 0, skipped: 0 }
       }
     });
   }
+  await appendReviewProvenance(linked, ingested, "");
   const advisoryPrrCreated = await handle.ledger.append({
     type: "prr.request.created",
     version: 1,
@@ -2953,6 +2961,7 @@ async function mountedSourcedResidentFactoryFixture(options: {
       }
     } satisfies AppendableKnowledgeEvent<"ingestion.evidence.linked">);
     secondTaskSourceEventIds.push(secondIngested.id, secondLinked.id);
+    await appendReviewProvenance(secondLinked, secondIngested, "_second");
     if (options.secondEvidence === "accepted-assertion" || options.secondEvidence === "conflicting-assertion") {
       const assertionId = "as_sourced_factory_002";
       const proposed = await handle.ledger.append({
