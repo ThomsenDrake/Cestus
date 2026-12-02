@@ -115,6 +115,7 @@ import {
 import { registerLocalRuntimeSelectedPrrContextPacks } from "./agent-prr-context-packs.js";
 import { serializeMountedTaskArtifactEffect } from "./mounted-task-effect-coordination.js";
 import { createLocalAgentProviderConfiguration } from "./agent-provider-readiness.js";
+import { liveMountedSupervisorLeases } from "./mounted-wake-lifecycle-store.js";
 import { readOrRecordMountedSourcedProviderAuthorization } from "./mounted-sourced-provider-authorization.js";
 import { createResidentLoopFactoryComposition } from "./resident-loop-factory-composition.js";
 import { createResidentBoundedAgentLoopFactory } from "./resident-loop-factory-ports.js";
@@ -849,7 +850,7 @@ export function createMountedSourcedInvestigationExecutionPort(input: {
   readonly beforePromptArtifactWriteForTest?: (() => void | Promise<void>) | undefined;
   readonly operator?: ActorRef;
 }): ResidentSourcedInvestigationExecutionPort & {
-  sourcedTurnApproval(request: KnowledgeEventOf<"agent.tool.requested">, actor: ActorRef): Promise<(() => Promise<unknown>) | undefined>;
+  sourcedTurnApproval(request: KnowledgeEventOf<"agent.tool.requested">, actor: ActorRef, decision: "approve" | "deny"): Promise<(() => Promise<unknown>) | undefined>;
 } {
   return Object.freeze({
     async execute(
@@ -899,7 +900,7 @@ export function createMountedSourcedInvestigationExecutionPort(input: {
       }, { acquireHandoff, model });
     },
 
-    async sourcedTurnApproval(request: KnowledgeEventOf<"agent.tool.requested">, actor: ActorRef) {
+    async sourcedTurnApproval(request: KnowledgeEventOf<"agent.tool.requested">, actor: ActorRef, decision: "approve" | "deny") {
       if (request.payload.toolId !== sourcedTurnTransferToolId || input.operator === undefined) return undefined;
       const events = await input.handle.ledger.readAll();
       const index = events.findIndex(event => event.id === request.id);
@@ -923,6 +924,9 @@ export function createMountedSourcedInvestigationExecutionPort(input: {
       };
       const workspace = input.handle.mountedWorkspace;
       if (workspace === undefined) throw mountedConflict("Sourced turn approval requires mounted evidence.");
+      if (decision === "approve" && liveMountedSupervisorLeases(events, workspace.workspaceId, input.now()).length > 0) {
+        throw mountedConflict("A resident wake lease still holds the workspace. Retry after it expires without starting another wake.");
+      }
       const transfer = mountedSourcedTurnTransfer(command, model, exactEvidenceBindings(events, evidenceIds), workspace);
       try {
         await transfer.assertPending(request.payload.toolRequestId);
