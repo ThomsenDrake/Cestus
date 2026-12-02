@@ -42,7 +42,8 @@ describe("sourced investigation ontology gateway", () => {
     });
     expect(await f.ledger.readStream(result.target.proposal.streamId)).toEqual([result.target.proposal]);
     expect((await f.gateway()).choices).toEqual([
-      { id: expect.any(String), evidenceId: "ev_ing_001", action: "review", assertionId: result.target.proposal.payload.assertionId }
+      { id: expect.any(String), evidenceId: "ev_ing_001", action: "review", assertionId: result.target.proposal.payload.assertionId,
+        assertion: { predicate: assertion.predicate, object: assertion.object } }
     ]);
   });
 
@@ -51,7 +52,8 @@ describe("sourced investigation ontology gateway", () => {
     const proposal = await f.appendPending();
     const gateway = await f.gateway();
     expect(gateway.choices).toEqual([
-      { id: expect.any(String), evidenceId: "ev_ing_001", action: "review", assertionId: "as_pending" }
+      { id: expect.any(String), evidenceId: "ev_ing_001", action: "review", assertionId: "as_pending",
+        assertion: expect.objectContaining({ predicate: expect.any(String), object: expect.anything() }) }
     ]);
     const result = await f.run(gateway, { choiceId: gateway.choices[0]!.id });
     expect(result).toMatchObject({ status: "review-target", target: { evidence: f.evidence, proposal } });
