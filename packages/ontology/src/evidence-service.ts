@@ -36,6 +36,11 @@ export interface EvidenceAssertionCandidateInput {
   object: AssertionObject;
   confidence: number;
   actor: ActorRef;
+  modelInvocation?: {
+    readonly runId: string;
+    readonly invocationId: string;
+    readonly completedEventId: string;
+  };
 }
 
 export interface EvidenceProposalEligibility {
@@ -103,7 +108,8 @@ export class EvidenceReviewService {
   constructor(private readonly dependencies: EvidenceReviewServiceDependencies) {}
 
   async prepareAssertionCandidate(
-    input: EvidenceAssertionCandidateInput
+    input: EvidenceAssertionCandidateInput,
+    options: { readonly expectedGlobalEventCount?: number } = {}
   ): Promise<PreparedEvidenceAssertionCandidate> {
     if ([
       input.assertionId,
@@ -119,6 +125,9 @@ export class EvidenceReviewService {
     }
     const actor = actorRefSchema.parse(input.actor);
     const events = await this.dependencies.ledger.readAll();
+    if (options.expectedGlobalEventCount !== undefined && events.length !== options.expectedGlobalEventCount) {
+      throw new Error("Evidence changed before assertion preparation.");
+    }
     const eligibility = evaluateEvidenceProposalEligibility(events, input.evidenceId);
     const evidence = eligibility.evidence;
 
@@ -126,12 +135,19 @@ export class EvidenceReviewService {
       throw new Error(eligibility.blockingReasons[0] ?? "Evidence is not eligible for assertion preparation.");
     }
 
+    const modelProvenance = input.modelInvocation === undefined
+      ? undefined
+      : readModelProvenance(events, actor, input.modelInvocation);
     const existing = events.find(
       (event): event is KnowledgeEventOf<"assertion.proposed"> =>
         event.type === "assertion.proposed" && event.payload.assertionId === input.assertionId
     );
     if (existing !== undefined) {
-      if (!sameAssertionProposal(existing, input)) {
+      if (!sameAssertionProposal(existing, input) ||
+        (modelProvenance !== undefined && (
+          existing.context.actor.id !== actor.id ||
+          existing.payload.modelProvenance?.completedInvocationEventId !== modelProvenance.completedInvocationEventId
+        ))) {
         throw new Error("Assertion candidate ID already exists with different proposal content.");
       }
       return preparedCandidate(existing, evidence, eligibility.provenanceEventIds);
@@ -156,7 +172,8 @@ export class EvidenceReviewService {
         predicate: input.predicate,
         object: input.object,
         confidence: input.confidence,
-        reviewState: "proposed"
+        reviewState: "proposed",
+        ...(modelProvenance === undefined ? {} : { modelProvenance })
       }
     };
     const appended = await this.dependencies.ledger.append(event, {
@@ -169,6 +186,38 @@ export class EvidenceReviewService {
 
     return preparedCandidate(appended, evidence, eligibility.provenanceEventIds);
   }
+}
+
+function readModelProvenance(
+  events: readonly KnowledgeEvent[],
+  actor: ActorRef,
+  identity: NonNullable<EvidenceAssertionCandidateInput["modelInvocation"]>
+): NonNullable<KnowledgeEventOf<"assertion.proposed">["payload"]["modelProvenance"]> {
+  const stream = events.filter((event) => event.streamId === `agent_model_invocation_${identity.invocationId}`);
+  const [requested, completed] = stream;
+  if (
+    actor.kind !== "agent" || stream.length !== 2 ||
+    requested?.type !== "agent.model-invocation.requested" ||
+    completed?.type !== "agent.model-invocation.completed" ||
+    requested.context.actor.kind !== "agent" || completed.context.actor.kind !== "agent" ||
+    requested.context.actor.id !== actor.id || completed.context.actor.id !== actor.id ||
+    requested.payload.runId !== identity.runId || completed.payload.runId !== identity.runId ||
+    requested.payload.invocationId !== identity.invocationId ||
+    completed.payload.invocationId !== identity.invocationId ||
+    completed.id !== identity.completedEventId || completed.context.causationId !== requested.id ||
+    requested.payload.providerId !== completed.payload.providerId ||
+    requested.payload.modelFamily !== completed.payload.modelFamily ||
+    [requested.payload.providerId, requested.payload.modelFamily].some(containsCredentialShapedEvidenceText)
+  ) {
+    throw new Error("Model assertion proposal requires an exact completed model invocation.");
+  }
+  return {
+    runId: identity.runId,
+    invocationId: identity.invocationId,
+    completedInvocationEventId: completed.id,
+    providerId: completed.payload.providerId,
+    modelFamily: completed.payload.modelFamily
+  };
 }
 
 export function evaluateEvidenceProposalEligibility(

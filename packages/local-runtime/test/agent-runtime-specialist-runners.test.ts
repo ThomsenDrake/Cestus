@@ -1,6 +1,6 @@
 import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, unlinkSync } from "node:fs";
+import { mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -11,6 +11,7 @@ import {
   type AgentContextPackJsonValue
 } from "../../agent/src/context-packs.js";
 import { buildAgentCockpit } from "../../agent/src/cockpit.js";
+import { byokModelProviders, createByokModelProvider } from "../../agent/src/byok-model-provider.js";
 import {
   buildSelectionManifestHash,
   investigativeRegistrationIdentity,
@@ -38,6 +39,8 @@ import {
 import { buildSpecialistHandoffProjection } from "../../agent/src/specialist-handoff-projection.js";
 import { createAgentRuntime } from "../../agent/src/runtime.js";
 import { FakeModelProvider } from "../../agent/src/provider.js";
+import { SecretMaterial, StaticSecretStore } from "../../agent/src/secret-store.js";
+import { createSourcedInvestigationTurnTransfer } from "../../agent/src/sourced-investigation-turn-transfer.js";
 import type { PrrNegotiationFollowUpApprovalPreviewInput } from "../../agent/src/prr-negotiation-workflow.js";
 import type { ProviderReadinessDto } from "../../agent/src/provider-readiness.js";
 import { buildTaskAttemptId, taskOrchestrationStreamId } from "../../agent/src/task-orchestrator-events.js";
@@ -50,8 +53,12 @@ import type {
 import { FileBlobStore } from "../../ontology/src/blob-store.js";
 import type { AppendableKnowledgeEvent, KnowledgeEvent, KnowledgeEventOf } from "../../ontology/src/contracts.js";
 import type { EventLedger } from "../../ontology/src/event-ledger.js";
-import { SQLiteEventLedger } from "../../ontology/src/sqlite-event-ledger.js";
+import { hasPrecommitGuardedAppend, SQLiteEventLedger } from "../../ontology/src/sqlite-event-ledger.js";
 import { createPortableWorkspace } from "../../workspace/src/index.js";
+import { readOrRecordMountedSourcedProviderAuthorization } from "../src/mounted-sourced-provider-authorization.js";
+import { exactMountedSourcedTurnAppendIds, mountedSourcedTurnAuthorization, verifyMountedSourcedTurnBootstrap } from "../src/mounted-sourced-turn-currentness.js";
+import { readExactResidentGraphReclaim } from "../src/resident-graph-reclaim.js";
+import { decideResidentGraphApproval } from "../src/resident-graph-approval.js";
 import {
   consumeMountedSourcedInvestigationDispatch,
   createMountedPrrNegotiationSpecialistRunner,
@@ -83,6 +90,7 @@ import {
   type PortableWorkspaceLifecyclePorts
 } from "../src/portable-workspace-lifecycle.js";
 import { createSqlitePrrRuntime, type LocalRuntimeHandle } from "../src/runtime-factory.js";
+import { createLocalRuntimeHttpHandler } from "../src/http-handler.js";
 import {
   createResidentSupervisionRuntime,
   type ResidentBackgroundExecutionPort,
@@ -109,6 +117,823 @@ afterEach(async () => {
 });
 
 describe("untrusted specialist runner", () => {
+  it("records mounted provider provenance from the first approved turn without reusing its byte approval", async () => {
+    const fixture = await mountedSourcedResidentFactoryFixture();
+    const { ledger, mountedWorkspace } = fixture.handle;
+    if (!hasPrecommitGuardedAppend(ledger) || mountedWorkspace === undefined) throw new Error("Mounted ledger required.");
+    const events = await ledger.readAll();
+    const evidence = events.find((event) =>
+      event.type === "evidence.ingested" && event.payload.evidenceId === fixture.evidenceId);
+    if (evidence === undefined) throw new Error("Mounted evidence required.");
+    const actor = { id: "actor_turn_operator", kind: "human" as const, label: "Turn operator" };
+    const token = "disposable-mounted-provider-test-token";
+    const base = fixture.handle.config;
+    const handler = createLocalRuntimeHttpHandler({
+      config: { ...base, http: { ...base.http, authRequired: true, authToken: token } },
+      actor, now: fixture.now, seedEvents: [],
+      residentIdentityBootstrapForTest: async ({ workspaceId }) => ({
+        schemaVersion: "resident-identity-lifecycle.v1", state: "ready", residentAgentId: "agent_default",
+        workspaceId, initialized: true, eventIds: [],
+        safeMessage: "Resident identity is ready.", allowedRepairActions: []
+      })
+    });
+    const secretStore = new StaticSecretStore({
+      agent_credref_openrouter: SecretMaterial.fromRuntimeValue("placeholder-binding")
+    }, { now: fixture.now });
+    const artifacts = new FileBlobStore(join(mountedWorkspace.paths.derivativeRoot, "mounted-sourced-turns"));
+    const modelFetch = vi.fn(async () => new Response(JSON.stringify({
+      choices: [{ message: { content: "Reviewed." } }]
+    }), { status: 200 }));
+    const policy = { version: "agent-identity-policy-initialized.v1", digest: `sha256:${"1".repeat(64)}` as const };
+    const open = (model: string) => {
+      const provider = createByokModelProvider({ provider: "openrouter", model, secretStore, fetch: modelFetch });
+      const transfer = createSourcedInvestigationTurnTransfer({
+        ledger, provider, now: fixture.now, assertCurrent: () => undefined,
+        artifacts,
+        actor: { id: "agent_default", kind: "agent", label: "Resident Agent" },
+        operatorId: actor.id,
+        workspaceId: mountedWorkspace.workspaceId,
+        runId: fixture.timelineRunId,
+        taskId: fixture.timelineTaskId,
+        destination: byokModelProviders.openrouter.endpoint,
+        sourceEventIds: [evidence.id]
+      });
+      return {
+        resume: transfer.resume,
+        request(invocationId: string, content: string) {
+          const body = { messages: [{ role: "user" as const, content }], tools: [] };
+          return transfer.suspend({
+            ...body, invocationId, runId: fixture.timelineRunId, modelFamily: model,
+            credentialRef: { providerId: "provider_openrouter", credentialRefId: "agent_credref_openrouter", kind: "api-key-bearer" },
+            inputArtifactHash: `sha256:${createHash("sha256").update(JSON.stringify(body)).digest("hex")}`
+          });
+        },
+        read(toolRequestId: string) {
+          return readOrRecordMountedSourcedProviderAuthorization({
+            ledger, transfer, toolRequestId, secretStore, assertCurrent: () => undefined, now: fixture.now,
+            policy
+          });
+        }
+      };
+    };
+    async function approve(request: { readonly toolRequestId: string; readonly previewHash: string }) {
+      const response = await handler({
+        method: "POST", url: `/api/agent/approvals/${request.toolRequestId}/approve`,
+        headers: { authorization: `Bearer ${token}` },
+        body: JSON.stringify({ rationale: "Approve this exact transfer.", approvedPreviewHash: request.previewHash })
+      });
+      expect(response?.status, response?.body).toBe(200);
+    }
+    try {
+      const header = Buffer.from(JSON.stringify({ alg: "none" })).toString("base64url");
+      const payload = Buffer.from(JSON.stringify({ sub: "fiction" })).toString("base64url");
+      await expect(open("approved-model").request("inv_sourced_unlabeled_token",
+        `${header}.${payload}.`))
+        .rejects.toThrow("contains possible credential material");
+      const client = open("approved-model");
+      const first = await client.request("inv_mounted_auth_first", "Review available evidence.");
+      await expect(client.read(first.toolRequestId)).rejects.toThrow("not current");
+      await approve(first);
+      const authorized = await client.read(first.toolRequestId);
+      expect(authorized.configuration.feasibility[0]?.sourceEventIds).toEqual([
+        first.checkpointEventId, authorized.approved.decision.id, authorized.authorizationEventId
+      ].sort());
+      expect(authorized.configuration.endpointPolicies[0]?.sourceEventIds).toEqual([authorized.authorizationEventId]);
+      await appendMountedAttemptBinding(ledger, {
+        taskId: fixture.timelineTaskId, runId: fixture.timelineRunId,
+        attemptId: buildTaskAttemptId({ taskId: fixture.timelineTaskId, runType: "timeline-builder", retryGeneration: 0 }),
+        actor: { id: "agent_default", kind: "agent", label: "Resident Agent" }
+      });
+      const bindEvents = await ledger.readAll();
+      expect(modelFetch).not.toHaveBeenCalled();
+      expect((await client.resume(first.toolRequestId)).status).toBe("completed");
+      const baseline = await ledger.readAll();
+      const checkAppends = (
+        events: readonly KnowledgeEvent[],
+        policyDigest: string = policy.digest,
+        before = baseline
+      ) => exactMountedSourcedTurnAppendIds({
+        events,
+        beforeCount: before.length,
+        workspaceId: mountedWorkspace.workspaceId,
+        taskId: fixture.timelineTaskId,
+        runId: fixture.timelineRunId,
+        policyVersion: policy.version,
+        policyDigest,
+        claimOrdinal: before.findLastIndex((event) => event.type === "agent.task.orchestration.claimed") + 1,
+        readPacket: (hash) => artifacts.get(hash)
+      });
+      const firstInvocation = baseline.slice(bindEvents.length);
+      expect(firstInvocation.map((event) => event.type)).toEqual([
+        "agent.model-invocation.requested", "agent.model-invocation.completed"
+      ]);
+      await expect(checkAppends(baseline, policy.digest, bindEvents))
+        .resolves.toEqual(new Set(firstInvocation.map((event) => event.id)));
+      const second = await client.request("inv_mounted_auth_second", "Review a different question.");
+      const secondRequested = await ledger.readAll();
+      await expect(checkAppends([...bindEvents, secondRequested.at(-1)!], policy.digest, bindEvents))
+        .resolves.toBeUndefined();
+      await expect(client.read(second.toolRequestId)).rejects.toThrow("not current");
+      await approve(second);
+      const reused = await open("approved-model").read(second.toolRequestId);
+      expect(reused.authorizationEventId).toBe(authorized.authorizationEventId);
+      expect(reused.approved.inputArtifactHash).not.toBe(authorized.approved.inputArtifactHash);
+      expect(modelFetch).toHaveBeenCalledTimes(1);
+      expect((await client.resume(second.toolRequestId)).status).toBe("completed");
+      const invocationEvents = await ledger.readAll();
+      const appended = invocationEvents.slice(baseline.length);
+      expect(appended.map((event) => event.type)).toEqual([
+        "agent.tool.requested", "agent.tool.approved", "agent.model-invocation.requested", "agent.model-invocation.completed"
+      ]);
+      await expect(checkAppends(invocationEvents)).resolves.toEqual(new Set(appended.map((event) => event.id)));
+      const acceptedRequest = [...baseline, appended[0]!];
+      await expect(checkAppends(invocationEvents, policy.digest, acceptedRequest))
+        .resolves.toEqual(new Set(appended.slice(1).map((event) => event.id)));
+      await expect(checkAppends(invocationEvents, `sha256:${"2".repeat(64)}`)).resolves.toBeUndefined();
+      await expect(checkAppends(invocationEvents.map((event) => event.type === "agent.model-invocation.requested"
+        ? { ...event, payload: { ...event.payload, runId: "run_foreign_turn" } }
+        : event))).resolves.toBeUndefined();
+      await expect(checkAppends(invocationEvents.map((event) => event.type === "agent.tool.approved" && event.id === reused.approved.decision.id
+        ? { ...event, context: { ...event.context, actor: { ...event.context.actor, id: "actor_foreign_turn" } } }
+        : event))).resolves.toBeUndefined();
+      await expect(checkAppends([...baseline, appended[0]!, appended[2]!, appended[1]!, appended[3]!])).resolves.toBeUndefined();
+      const claimIndex = baseline.findLastIndex((event) => event.type === "agent.task.orchestration.claimed");
+      const staleBaseline = [
+        ...baseline.slice(0, claimIndex),
+        ...appended.slice(0, 2),
+        ...baseline.slice(claimIndex)
+      ];
+      await expect(checkAppends(
+        [...staleBaseline, ...appended.slice(2)], policy.digest, staleBaseline
+      )).resolves.toBeUndefined();
+      const changed = open("changed-model");
+      const overlapping = await client.request("inv_mounted_auth_overlap", "Review another question.");
+      const overlapEvent = (await ledger.readAll()).find((event) => event.id === overlapping.checkpointEventId)!;
+      await expect(checkAppends([...baseline, appended[0]!, overlapEvent, ...appended.slice(1)]))
+        .resolves.toBeUndefined();
+      await expect(changed.read(first.toolRequestId)).rejects.toThrow("not current");
+      const third = await changed.request("inv_mounted_auth_third", "Review available evidence.");
+      await expect(changed.read(third.toolRequestId)).rejects.toThrow("not current");
+      await approve(third);
+      const fresh = await changed.read(third.toolRequestId);
+      expect(fresh.authorizationEventId).not.toBe(authorized.authorizationEventId);
+      expect((await ledger.readAll()).filter((event) => event.type === "agent.provider.mounted-authorized.v1")).toHaveLength(2);
+      expect(modelFetch).toHaveBeenCalledTimes(2);
+    } finally {
+      await handler.close();
+    }
+  });
+
+  it.each(["approve", "deny"] as const)("reopens an exact sourced transfer after an HTTP %s decision", async (action) => {
+    const fixture = await mountedSourcedResidentFactoryFixture();
+    const actor = { id: "actor_turn_operator", kind: "human" as const, label: "Turn operator" };
+    const authToken = "disposable-turn-operator-test-token";
+    const base = fixture.handle.config;
+    const config = { ...base, http: { ...base.http, authRequired: true, authToken } };
+    const openHandler = () => createLocalRuntimeHttpHandler({
+      config, actor, now: fixture.now, seedEvents: [],
+      residentIdentityBootstrapForTest: async ({ workspaceId }) => ({
+        schemaVersion: "resident-identity-lifecycle.v1", state: "ready", residentAgentId: "agent_default",
+        workspaceId, initialized: true, eventIds: [],
+        safeMessage: "Resident identity is ready.", allowedRepairActions: []
+      })
+    });
+    const headers = { authorization: `Bearer ${authToken}` };
+    const { ledger, mountedWorkspace } = fixture.handle;
+    if (!hasPrecommitGuardedAppend(ledger) || mountedWorkspace === undefined) throw new Error("Mounted ledger required.");
+    const evidence = (await ledger.readAll()).find((event) =>
+      event.type === "evidence.ingested" && event.payload.evidenceId === fixture.evidenceId);
+    if (evidence === undefined) throw new Error("Mounted evidence required.");
+    const fake = new FakeModelProvider({ providerId: "provider_turn_test", modelFamilies: ["test-model"], responseText: "unused" });
+    const invoke = vi.fn();
+    const openTransfer = () => createSourcedInvestigationTurnTransfer({
+      ledger, now: fixture.now, assertCurrent: () => undefined,
+      artifacts: new FileBlobStore(join(mountedWorkspace.paths.derivativeRoot, "test-model-turns")),
+      actor: { id: "agent_default", kind: "agent", label: "Resident Agent" },
+      operatorId: actor.id,
+      workspaceId: mountedWorkspace.workspaceId,
+      runId: fixture.timelineRunId,
+      taskId: fixture.timelineTaskId,
+      destination: "test provider",
+      sourceEventIds: [evidence.id],
+      provider: {
+        describe: () => fake.describe(),
+        invoke: (input) => fake.invoke(input),
+        async invokeTurn(input) {
+          await input.beforeTransfer?.();
+          invoke();
+          return { message: { role: "assistant", content: "Reviewed.", toolCalls: [] }, usage: null };
+        }
+      }
+    });
+    const body = { messages: [{ role: "user" as const, content: "Review the selected evidence." }], tools: [] };
+    const checkpoint = await openTransfer().suspend({
+      ...body,
+      invocationId: "inv_sourced_transfer_test",
+      runId: fixture.timelineRunId,
+      modelFamily: "test-model",
+      credentialRef: { providerId: "provider_turn_test", credentialRefId: "agent_credref_turn_test", kind: "local-no-secret" },
+      inputArtifactHash: `sha256:${createHash("sha256").update(JSON.stringify(body)).digest("hex")}`
+    });
+    expect(await openTransfer().resume(checkpoint.toolRequestId)).toEqual({ status: "waiting-for-approval" });
+    expect(invoke).not.toHaveBeenCalled();
+
+    const decide = {
+      method: "POST" as const,
+      url: `/api/agent/approvals/${checkpoint.toolRequestId}/${action}`,
+      headers,
+      body: JSON.stringify({
+        rationale: "Decision for the exact model transfer.",
+        ...(action === "approve" ? { approvedPreviewHash: checkpoint.previewHash } : {})
+      })
+    };
+    const handler = openHandler();
+    try {
+      const response = await handler(decide);
+      expect(response.status, response.body).toBe(200);
+      expect(invoke).not.toHaveBeenCalled();
+    } finally {
+      await handler.close();
+    }
+    const restarted = openHandler();
+    try {
+      expect((await restarted(decide)).status).toBe(action === "approve" ? 409 : 400);
+      const first = await openTransfer().resume(checkpoint.toolRequestId);
+      expect(first.status).toBe(action === "approve" ? "completed" : "denied");
+      expect(await openTransfer().resume(checkpoint.toolRequestId)).toEqual(first);
+      expect(invoke).toHaveBeenCalledTimes(action === "approve" ? 1 : 0);
+    } finally {
+      await restarted.close();
+    }
+  });
+
+  it("uses a service wake lease and preserves the authenticated operator on the sourced-investigation HTTP path", async () => {
+    const fixture = await mountedSourcedResidentFactoryFixture();
+    const actor = { id: "actor_sourced_operator", kind: "human" as const, label: "Sourced operator" };
+    const token = "disposable-sourced-operator-test-token";
+    const config = fixture.handle.config;
+    const handler = createLocalRuntimeHttpHandler({
+      config: { ...config, http: { ...config.http, authRequired: true, authToken: token } },
+      actor,
+      now: fixture.now,
+      seedEvents: []
+    });
+    const headers = { authorization: `Bearer ${token}` };
+    try {
+      const response = await handler({
+        method: "POST",
+        url: `/api/agent/tasks/${fixture.timelineTaskId}/sourced-investigation`,
+        headers,
+        body: JSON.stringify({
+          runId: fixture.timelineRunId, runType: "timeline-builder", evidenceIds: [fixture.evidenceId]
+        })
+      });
+      expect(response.status, response.body).toBe(200);
+      const lease = (await fixture.handle.ledger.readAll()).find((event) =>
+        event.type === "agent.wake.supervisor.lease.claimed.v1"
+      );
+      expect(lease?.context.actor).toMatchObject({ id: "agent_wake_resident", kind: "agent" });
+      expect((await handler({
+        method: "POST", url: `/api/agent/tasks/${fixture.contradictionTaskId}/cancel`, headers
+      })).status).toBe(200);
+      const canceled = (await fixture.handle.ledger.readAll()).find((event) =>
+        event.type === "agent.task.status.changed" && event.payload.taskId === fixture.contradictionTaskId &&
+        event.payload.status === "canceled"
+      );
+      expect(canceled?.context.actor).toEqual(actor);
+    } finally {
+      await handler.close();
+    }
+  });
+
+  const sourcedHttpCases = [
+    { liveLease: false, reversed: false, interleaved: false, mediaType: "text/plain", failPacketWrite: true },
+    { liveLease: true, reversed: false, interleaved: false, mediaType: "text/plain" },
+    { liveLease: false, reversed: true, interleaved: false, mediaType: "text/plain" },
+    { liveLease: false, reversed: false, interleaved: true, mediaType: "text/plain" },
+    { liveLease: false, reversed: false, interleaved: false, denyGraph: true, mediaType: "text/plain" },
+    { liveLease: false, reversed: false, interleaved: true, deny: true, mediaType: "text/plain" },
+    { liveLease: false, reversed: false, interleaved: false, touchRun: true, mediaType: "text/plain" },
+    { liveLease: false, reversed: false, interleaved: false, mediaType: "text/markdown" },
+    { liveLease: false, reversed: false, interleaved: false, mediaType: "text/csv" },
+    { liveLease: false, reversed: false, interleaved: false, mediaType: "text/csv", encoding: "utf16" },
+    { liveLease: false, reversed: false, interleaved: false, mediaType: "text/csv", encoding: "invalid" },
+    { liveLease: false, reversed: false, interleaved: false, mediaType: "text/plain", credential: true },
+    { liveLease: false, reversed: false, interleaved: false, mediaType: "text/plain", textOnly: true }
+  ];
+  async function runSourcedHttpCase({
+    liveLease, reversed, interleaved, deny, denyGraph, touchRun, mediaType, encoding, failPacketWrite, credential, textOnly
+  }: typeof sourcedHttpCases[number], followup?: "planner" | "live-lease" | "crash" | "canceled" | "expired" | "post-acceptance-crash") {
+    const evidenceText = "mounted resident sourced evidence bytes; ArrayBuffer.prototype.resizable; Private key rotation completed";
+    const fakeKey = ["sk", "live", "fictional0000000000000000"].join("_");
+    const fixture = await mountedSourcedResidentFactoryFixture({
+      ontologyReviewEvidence: true, mediaType,
+      ...(encoding === "utf16" ? { sourceBytes: Buffer.from(`\ufeff${evidenceText}`, "utf16le") } : {}),
+      ...(encoding === "invalid" ? { sourceBytes: Buffer.from([0xc3, 0x28]) } : {}),
+      ...(credential ? { sourceBytes: Buffer.from(`${fakeKey} ${evidenceText}`) } : {}),
+      ...(reversed ? { secondEvidence: "undated", contradictionIncludesSecondEvidence: true } : {})
+    });
+    const taskId = reversed ? fixture.contradictionTaskId : fixture.timelineTaskId;
+    const runId = reversed ? fixture.contradictionRunId : fixture.timelineRunId;
+    const operator = { id: "actor_sourced_operator", kind: "human" as const, label: "Sourced operator" };
+    const token = "disposable-sourced-transfer-operator-token";
+    const config = fixture.handle.config;
+    vi.stubEnv("CESTUS_AGENT_OPENROUTER_MODEL", "approved-model");
+    vi.stubEnv("CESTUS_AGENT_OPENROUTER_API_KEY", "disposable-source-model-key");
+    const modelFetch = vi.fn(async (_url: unknown, options: RequestInit) => {
+      const body = JSON.parse(String(options.body));
+      const packet = JSON.parse(body.messages.find((message: { role: string }) => message.role === "user").content);
+      if (textOnly || packet.graphReview !== undefined) {
+        return new Response(JSON.stringify({ choices: [{ message: {
+          role: "assistant", content: "The operator accepted one sourced assertion."
+        } }] }));
+      }
+      const [choice] = packet.choices;
+      return new Response(JSON.stringify({ choices: [{ message: {
+        role: "assistant", content: "Please review this source.",
+        tool_calls: [{ id: "call_sourced_review", type: "function", function: {
+          name: "select_graph_review_target",
+          arguments: JSON.stringify({ choiceId: choice.id, ...(choice.action === "propose" ? {
+            assertion: { predicate: "has-reviewed-record", object: true, confidence: 0.8 }
+          } : {}) })
+        } }]
+      } }] }));
+    });
+    vi.stubGlobal("fetch", modelFetch);
+    const open = (actor = operator) => createLocalRuntimeHttpHandler({
+      config: { ...config, http: { ...config.http, authRequired: true, authToken: token } },
+      actor, now: fixture.now, seedEvents: [],
+      residentIdentityBootstrapForTest: async ({ workspaceId }) => ({
+        schemaVersion: "resident-identity-lifecycle.v1", state: "ready", residentAgentId: "agent_default",
+        workspaceId, initialized: true, eventIds: [],
+        safeMessage: "Resident identity is ready.", allowedRepairActions: []
+      })
+    });
+    const headers = { authorization: `Bearer ${token}` };
+    const firstHandler = open();
+    let approvalHandler: ReturnType<typeof open> | undefined;
+    let foreignHandler: ReturnType<typeof open> | undefined;
+    try {
+      if (failPacketWrite) {
+        const originalPut = FileBlobStore.prototype.put;
+        const put = vi.spyOn(FileBlobStore.prototype, "put").mockImplementation(async function (this: FileBlobStore, bytes) {
+          if (Buffer.from(bytes).toString("utf8").startsWith('{"binding":')) throw new Error("Packet write failed.");
+          return originalPut.call(this, bytes);
+        });
+        try {
+          const failed = await firstHandler({
+            method: "POST", url: `/api/agent/tasks/${taskId}/sourced-investigation`, headers,
+            body: JSON.stringify({ runId, runType: "timeline-builder", evidenceIds: [fixture.evidenceId] })
+          });
+          expect(failed.status).toBeGreaterThanOrEqual(400);
+          expect((await fixture.handle.ledger.readAll()).find(event =>
+            event.type === "agent.task.orchestration.released" && event.payload.taskId === taskId
+          )?.payload).toMatchObject({ releaseReason: "transfer-suspension-failed" });
+        } finally {
+          put.mockRestore();
+        }
+      }
+      if (liveLease) {
+        const wake = await firstHandler({ method: "POST", url: "/api/agent/supervision/resume", headers });
+        expect(wake.status, wake.body).toBe(200);
+      }
+      const started = await firstHandler({
+        method: "POST", url: `/api/agent/tasks/${taskId}/sourced-investigation`, headers,
+        body: JSON.stringify({
+          runId, runType: reversed ? "contradiction-finder" : "timeline-builder",
+          evidenceIds: reversed ? [fixture.secondEvidenceId!, fixture.evidenceId] : [fixture.evidenceId]
+        })
+      });
+      if (encoding === "invalid" || credential) {
+        expect(started.status, started.body).toBe(409);
+        expect(started.body).toContain(credential
+          ? "contains possible credential material"
+          : "requires valid UTF-8 or BOM-marked UTF-16");
+        expect(started.body).not.toContain(fakeKey);
+        expect((await fixture.handle.ledger.readAll()).some(event =>
+          event.type === "agent.task.orchestration.claimed" && event.payload.taskId === taskId
+        )).toBe(false);
+        return;
+      }
+      expect(started.status, started.body).toBe(200);
+      const awaiting = JSON.parse(started.body);
+      expect(awaiting).toMatchObject({ status: "waiting-for-approval" });
+      expect((await fixture.handle.ledger.readAll()).find(event => event.type === "agent.tool.requested" &&
+        event.payload.toolRequestId === awaiting.toolRequestId)?.payload).toMatchObject({
+        scope: expect.not.stringContaining("mounted resident sourced evidence bytes"),
+        inputArtifactSizeBytes: expect.any(Number)
+      });
+      const preview = await firstHandler({
+        method: "GET", url: "/api/agent/approvals", headers
+      });
+      expect(preview.status, preview.body).toBe(200);
+      const pending = JSON.parse(preview.body).queue.pending;
+      expect(pending).toEqual(expect.arrayContaining([
+        expect.objectContaining({
+          toolRequestId: awaiting.toolRequestId,
+          sourcedTurnPacket: expect.objectContaining({
+            text: expect.stringContaining("mounted resident sourced evidence bytes"),
+            previewHash: awaiting.previewHash
+          })
+        })
+      ]));
+      const reviewed = pending.find((item: { toolRequestId: string }) =>
+        item.toolRequestId === awaiting.toolRequestId).sourcedTurnPacket;
+      expect(Buffer.byteLength(reviewed.text)).toBe(reviewed.sizeBytes);
+      expect(`sha256:${createHash("sha256").update(reviewed.text).digest("hex")}`).toBe(reviewed.packetHash);
+      expect(preview.headers["cache-control"]).toBe("no-store");
+      const detailUrl = `/api/agent/approvals/${awaiting.toolRequestId}`;
+      const detail = await firstHandler({ method: "GET", url: detailUrl, headers });
+      expect(detail.status, detail.body).toBe(200);
+      expect(JSON.parse(detail.body).item.sourcedTurnPacket).toEqual(reviewed);
+      expect(detail.headers["cache-control"]).toBe("no-store");
+      if (failPacketWrite) {
+        const originalGet = FileBlobStore.prototype.get;
+        const get = vi.spyOn(FileBlobStore.prototype, "get").mockImplementation(function (this: FileBlobStore, hash) {
+          return hash === reviewed.packetHash ? Promise.resolve(Buffer.from("incorrect bytes")) : originalGet.call(this, hash);
+        });
+        try {
+          const damaged = await firstHandler({ method: "GET", url: "/api/agent/approvals", headers });
+          expect(damaged.status, damaged.body).toBe(200);
+          expect(damaged.body).not.toContain("sourcedTurnPacket");
+          const damagedDetail = await firstHandler({ method: "GET", url: detailUrl, headers });
+          expect(damagedDetail.status, damagedDetail.body).toBe(200);
+          expect(damagedDetail.body).not.toContain("sourcedTurnPacket");
+        } finally {
+          get.mockRestore();
+        }
+      }
+      expect(modelFetch).not.toHaveBeenCalled();
+      await firstHandler.close();
+      const approval = {
+        method: "POST" as const, url: `/api/agent/approvals/${awaiting.toolRequestId}/approve`, headers,
+        body: JSON.stringify({ rationale: "Approve this exact sourced transfer.", approvedPreviewHash: awaiting.previewHash })
+      };
+      foreignHandler = open({ ...operator, id: "actor_foreign_operator" });
+      expect((await foreignHandler(approval)).status).toBe(409);
+      approvalHandler = open();
+      if (touchRun) {
+        const claim = (await fixture.handle.ledger.readAll()).find(event =>
+          event.type === "agent.task.orchestration.claimed" && event.payload.taskId === taskId);
+        if (claim?.type !== "agent.task.orchestration.claimed") throw new Error("Missing sourced claim.");
+        await fixture.handle.ledger.append({
+          type: claim.type, streamId: claim.streamId, version: claim.version, context: claim.context,
+          payload: { ...claim.payload, leaseClaimGeneration: 2, idempotencyKey: `${claim.payload.idempotencyKey}:second` }
+        });
+        const blocked = await approvalHandler(approval);
+        expect(blocked.status, blocked.body).toBe(409);
+        expect(blocked.body).toContain("touching this investigation");
+        expect((await fixture.handle.ledger.readAll()).some(event =>
+          event.type === "agent.tool.approved" && event.payload.toolRequestId === awaiting.toolRequestId)).toBe(false);
+        expect(modelFetch).not.toHaveBeenCalled();
+        return;
+      }
+      if (interleaved) {
+        const other = await approvalHandler({
+          method: "POST", url: `/api/agent/tasks/${fixture.contradictionTaskId}/sourced-investigation`, headers,
+          body: JSON.stringify({ runId: fixture.contradictionRunId, runType: "contradiction-finder", evidenceIds: [fixture.evidenceId] })
+        });
+        expect(other.status, other.body).toBe(200);
+        expect(JSON.parse(other.body)).toMatchObject({ status: "waiting-for-approval" });
+      }
+      if (deny) {
+        const denied = await approvalHandler({
+          method: "POST", url: `/api/agent/approvals/${awaiting.toolRequestId}/deny`, headers,
+          body: JSON.stringify({ rationale: "Do not send this sourced transfer." })
+        });
+        expect(denied.status, denied.body).toBe(200);
+        expect((await fixture.handle.ledger.readAll()).filter(event => event.type === "agent.tool.denied" &&
+          event.payload.toolRequestId === awaiting.toolRequestId)).toHaveLength(1);
+        expect((await fixture.handle.ledger.readAll()).filter(event => event.type === "agent.task.orchestration.failed" &&
+          event.payload.taskId === taskId)).toMatchObject([{ payload: { category: "approval-denied", retryable: false } }]);
+        expect((await fixture.handle.ledger.readStream(`agent_task_${taskId}`)).at(-1))
+          .toMatchObject({ type: "agent.task.status.changed", payload: { status: "failed" } });
+        expect(modelFetch).not.toHaveBeenCalled();
+        return;
+      }
+      if (liveLease) {
+        const blocked = await approvalHandler(approval);
+        expect(blocked.status, blocked.body).toBe(409);
+        expect((await fixture.handle.ledger.readAll()).some(event =>
+          event.type === "agent.tool.approved" && event.payload.toolRequestId === awaiting.toolRequestId)).toBe(false);
+        expect(modelFetch).not.toHaveBeenCalled();
+        fixture.advancePastLeaseExpiry();
+      }
+      const approved = await approvalHandler(approval);
+      expect(approved.status, approved.body).toBe(200);
+      expect((await approvalHandler(approval)).status).toBe(409);
+      expect(modelFetch).toHaveBeenCalledTimes(1);
+      const providerBody = JSON.parse(String(modelFetch.mock.calls[0]?.[1].body));
+      expect(providerBody.messages.find((message: { role: string }) => message.role === "user").content)
+        .toContain("mounted resident sourced evidence bytes");
+      const events = await fixture.handle.ledger.readAll();
+      if (textOnly) {
+        expect(events.filter(event => event.type === "agent.model-invocation.completed" &&
+          event.payload.runId === runId)).toHaveLength(1);
+        expect(events.filter(event => event.type === "agent.task.orchestration.failed" &&
+          event.payload.runId === runId)).toMatchObject([{
+          payload: { category: "model-output-invalid", retryable: false, message: expect.stringContaining("no action") }
+        }]);
+        expect((await fixture.handle.ledger.readStream(`agent_task_${taskId}`)).at(-1))
+          .toMatchObject({ type: "agent.task.status.changed", payload: { status: "failed" } });
+        expect(events.some(event => event.type === "agent.resident-domain.requested.v1" ||
+          event.type === "assertion.accepted")).toBe(false);
+        return;
+      }
+      const claimIndex = events.findLastIndex(event => event.type === "agent.task.orchestration.claimed" &&
+        event.payload.taskId === taskId);
+      expect(claimIndex).toBeGreaterThan(-1);
+      const authorizationIndex = events.findIndex(event => event.type === "agent.provider.mounted-authorized.v1" &&
+        event.payload.runId === runId);
+      const firstTurnEvents = events.slice(claimIndex, authorizationIndex + 2).filter(event =>
+        !interleaved || !("runId" in event.payload && event.payload.runId === fixture.contradictionRunId) &&
+          !("taskId" in event.payload && event.payload.taskId === fixture.contradictionTaskId));
+      expect(firstTurnEvents.map(event => event.type)).toEqual([
+        "agent.task.orchestration.claimed", "agent.tool.requested", "agent.tool.approved",
+        "agent.provider.mounted-authorized.v1", "agent.wake.supervisor.lease.claimed.v1"
+      ]);
+      const [claim, request, decision, authorization] = firstTurnEvents;
+      if (authorization?.type !== "agent.provider.mounted-authorized.v1" ||
+        claim?.type !== "agent.task.orchestration.claimed" || request?.type !== "agent.tool.requested" ||
+        decision?.type !== "agent.tool.approved" || fixture.handle.mountedWorkspace === undefined) {
+        throw new Error("Expected the exact persisted first-turn sequence.");
+      }
+      const artifacts = new FileBlobStore(join(fixture.handle.mountedWorkspace.paths.derivativeRoot, "mounted-sourced-turns"));
+      const scope = {
+        events: events.slice(0, authorizationIndex + 1),
+        ...authorization.payload,
+        claimOrdinal: claimIndex + 1, authorizationOrdinal: authorizationIndex + 1,
+        readPacket: (hash: `sha256:${string}`) => artifacts.get(hash)
+      };
+      expect(mountedSourcedTurnAuthorization(scope)?.id).toBe(authorization.id);
+      await expect(verifyMountedSourcedTurnBootstrap(scope)).resolves.toMatchObject({ authorization: { id: authorization.id } });
+      for (const changed of [
+        [...events.slice(0, claimIndex), claim, decision, request, authorization],
+        [...events.slice(0, claimIndex), claim, events[0]!, decision, authorization],
+        [...events.slice(0, claimIndex), claim, request, { ...request, id: "evt_touched_request" }, decision, authorization],
+        [...events.slice(0, claimIndex), claim, request, { ...decision, context: {
+          ...decision.context, actor: { ...operator, id: "actor_foreign_operator" }
+        }, payload: { ...decision.payload, approvedBy: "actor_foreign_operator" } }, authorization]
+      ]) {
+        await expect(verifyMountedSourcedTurnBootstrap({
+          ...scope, events: changed, authorizationOrdinal: changed.length
+        })).resolves.toBeUndefined();
+      }
+      await expect(verifyMountedSourcedTurnBootstrap({ ...scope, runId: "run_foreign" })).resolves.toBeUndefined();
+      await expect(verifyMountedSourcedTurnBootstrap({ ...scope, policyVersion: "foreign" })).resolves.toBeUndefined();
+      await expect(verifyMountedSourcedTurnBootstrap({
+        ...scope, readPacket: async () => Buffer.from("different bytes")
+      })).resolves.toBeUndefined();
+      expect(events.filter(event => event.type === "agent.model-invocation.completed" &&
+        event.payload.runId === runId)).toHaveLength(1);
+      expect(events.filter(event => event.type === "agent.resident-domain.requested.v1" &&
+        event.payload.logicalLocator.runId === runId)).toMatchObject([
+        { payload: { requiredApprovalClass: "ledger-review" } }
+      ]);
+      expect(events.filter(event => event.type === "agent.task.orchestration.checkpointed" &&
+        event.payload.runId === runId)).toMatchObject([
+        { payload: { residentLoopSuspension: { suspensionCategory: "approval-required" } } }
+      ]);
+      expect(events.some(event => event.type === "assertion.accepted")).toBe(false);
+      if (!interleaved && !denyGraph) return;
+      const graph = events.find(event => event.type === "agent.resident-domain.requested.v1" &&
+        event.payload.logicalLocator.runId === runId);
+      const release = events.find(event => event.type === "agent.task.orchestration.released" &&
+        event.payload.claimEventId === claim.id);
+      if (graph?.type !== "agent.resident-domain.requested.v1" ||
+        release?.type !== "agent.task.orchestration.released") throw new Error("Missing graph approval wait.");
+      const advanceToGraphDeadline = (offset = 0) => {
+        const checkpoint = events.find(event => event.type === "agent.task.orchestration.checkpointed" &&
+          event.payload.residentLoopSuspension?.requestEventId === graph.id);
+        if (checkpoint?.type !== "agent.task.orchestration.checkpointed" || checkpoint.payload.residentLoopSuspension === undefined) {
+          throw new Error("Missing graph checkpoint deadline.");
+        }
+        fixture.advanceClock(Date.parse(checkpoint.payload.residentLoopSuspension.resumptionDeadlineAt) - Date.parse(fixture.now()) + offset);
+      };
+      if (followup === "live-lease") fixture.advanceClock(1);
+      else fixture.advancePastLeaseExpiry();
+      if (denyGraph) {
+        const denial = {
+          method: "POST" as const, url: `/api/agent/approvals/${graph.payload.logicalLocator.toolRequestId}/deny`, headers,
+          body: JSON.stringify({ rationale: "Do not accept this assertion." })
+        };
+        expect((await foreignHandler(denial)).status).toBe(409);
+        const denied = await approvalHandler(denial);
+        expect(denied.status, denied.body).toBe(200);
+        expect((await approvalHandler(denial)).status).toBe(409);
+        const deniedEvents = await fixture.handle.ledger.readAll();
+        expect(deniedEvents.filter(event => event.type === "agent.resident-domain.denied.v1")).toHaveLength(1);
+        expect(deniedEvents.filter(event => event.type === "agent.task.orchestration.failed" &&
+          event.payload.runId === runId)).toMatchObject([{ payload: { category: "approval-denied", retryable: false } }]);
+        expect((await fixture.handle.ledger.readStream(`agent_task_${taskId}`)).at(-1))
+          .toMatchObject({ type: "agent.task.status.changed", payload: { status: "failed" } });
+        expect(deniedEvents.some(event => event.type === "assertion.accepted")).toBe(false);
+        expect(modelFetch).toHaveBeenCalledTimes(1);
+        return;
+      }
+      const graphDecision = {
+        method: "POST" as const, url: `/api/agent/approvals/${graph.payload.logicalLocator.toolRequestId}/approve`, headers,
+        body: JSON.stringify({ approvedPreviewHash: graph.payload.previewHash, rationale: "Reviewed the selected source." })
+      };
+      const foreignTask = await approvalHandler({
+        method: "POST", url: "/api/agent/tasks", headers,
+        body: JSON.stringify({ taskId: "task_graph_review_foreign", title: "An unrelated investigation" })
+      });
+      expect(foreignTask.status, foreignTask.body).toBe(200);
+      expect((await foreignHandler(graphDecision)).status).toBe(409);
+      if (followup === "crash" || followup === "canceled" || followup === "expired") {
+        await decideResidentGraphApproval({
+          ledger: fixture.handle.ledger, events: await fixture.handle.ledger.readAll(),
+          toolRequestId: graph.payload.logicalLocator.toolRequestId, actor: operator,
+          decision: { kind: "approve", previewHash: graph.payload.previewHash, rationale: "Reviewed the selected source." },
+          now: fixture.now, assertMounted: () => undefined
+        });
+        await approvalHandler.close();
+        approvalHandler = open();
+        expect((await foreignHandler(graphDecision)).status).toBe(409);
+        if (followup === "canceled" || followup === "expired") {
+          if (followup === "canceled") {
+            const canceled = await approvalHandler({ method: "POST", url: `/api/agent/tasks/${taskId}/cancel`, headers });
+            expect(canceled.status, canceled.body).toBe(200);
+          } else {
+            advanceToGraphDeadline();
+          }
+          const resumed = await approvalHandler({ method: "POST", url: "/api/agent/supervision/resume", headers });
+          expect(resumed.status, resumed.body).toBe(200);
+          expect(JSON.parse(resumed.body).supervision.supervisorState).not.toBe("paused");
+          expect((await fixture.handle.ledger.readAll()).some(event => event.type === "assertion.accepted")).toBe(false);
+          expect(modelFetch).toHaveBeenCalledTimes(1);
+          return;
+        }
+      } else if (followup === "live-lease") {
+        const deferred = await approvalHandler(graphDecision);
+        expect(deferred.status, deferred.body).toBe(200);
+        const deferredEvents = await fixture.handle.ledger.readAll();
+        expect(deferredEvents.filter(event => event.type === "agent.resident-domain.human-approved.v1")).toHaveLength(1);
+        expect(deferredEvents.some(event => event.type === "assertion.accepted")).toBe(false);
+        fixture.advancePastLeaseExpiry();
+      }
+      if (followup === "post-acceptance-crash") {
+        const originalPut = FileBlobStore.prototype.put;
+        const put = vi.spyOn(FileBlobStore.prototype, "put").mockImplementation(async function (this: FileBlobStore, bytes) {
+          if (Buffer.from(bytes).toString("utf8").includes("graphReview")) throw new Error("Interrupted before follow-up transfer.");
+          return originalPut.call(this, bytes);
+        });
+        try {
+          expect((await approvalHandler(graphDecision)).status).toBe(500);
+        } finally {
+          put.mockRestore();
+        }
+        const interrupted = await fixture.handle.ledger.readAll();
+        expect(interrupted.filter(event => event.type === "assertion.accepted")).toHaveLength(1);
+        const graphResult = interrupted.find(event => event.type === "agent.resident-domain.completed.v1" &&
+          event.payload.requestEventId === graph.id);
+        expect(graphResult).toBeDefined();
+        expect(interrupted.some(event => event.type === "agent.tool.requested" &&
+          event.context.causationId === graphResult?.id)).toBe(false);
+        await approvalHandler.close();
+        advanceToGraphDeadline(1);
+        approvalHandler = open();
+      }
+      const graphApproval = await approvalHandler(followup === "live-lease" || followup === "post-acceptance-crash"
+        ? { method: "POST", url: "/api/agent/supervision/resume", headers }
+        : graphDecision);
+      expect(graphApproval.status, graphApproval.body).toBe(200);
+      const approvedEvents = await fixture.handle.ledger.readAll();
+      const reclaim = approvedEvents.find(event => event.type === "agent.task.orchestration.claimed" &&
+        event.context.causationId === release.id);
+      if (reclaim === undefined) throw new Error("Expected a durable graph reclaim.");
+      expect(approvedEvents.filter(event => event.type === "assertion.accepted")).toHaveLength(1);
+      expect(approvedEvents.filter(event => event.type === "agent.resident-domain.human-approved.v1")).toHaveLength(1);
+      expect(approvedEvents.filter(event => event.type === "agent.resident-domain.completed.v1")).toHaveLength(1);
+      expect(approvedEvents.some(event => event.type === "agent.specialist-handoff.recorded" &&
+        event.payload.runId === runId)).toBe(false);
+      expect(approvedEvents.some(event => event.type === "agent.task.orchestration.completed" &&
+        event.payload.runId === runId)).toBe(false);
+      expect(modelFetch).toHaveBeenCalledTimes(1);
+      const binding = { ...claim.payload, runId };
+      const trace = approvedEvents.slice(0, approvedEvents.indexOf(reclaim) + 1);
+      await expect(readExactResidentGraphReclaim(trace, binding, reclaim.id, scope)).resolves.toMatchObject({
+        authorityAnchor: authorization.id
+      });
+      await expect(readExactResidentGraphReclaim(trace, binding, reclaim.id, {
+        ...scope, readPacket: async () => Buffer.from("tampered packet")
+      })).resolves.toBeUndefined();
+      const extra = { ...graph, id: "evt_unexpected_graph_request" };
+      await expect(readExactResidentGraphReclaim([...trace.slice(0, -1), extra, reclaim], binding, reclaim.id, scope))
+        .resolves.toBeUndefined();
+      const secondRequests = approvedEvents.filter(event => event.type === "agent.tool.requested" &&
+        event.payload.runId === runId && event.context.causationId === approvedEvents.find(event =>
+          event.type === "agent.resident-domain.completed.v1")?.id);
+      expect(secondRequests).toHaveLength(1);
+      const [second] = secondRequests;
+      if (second?.type !== "agent.tool.requested") throw new Error("Expected a separately approved second turn.");
+      expect(second.payload.toolRequestId).not.toBe(awaiting.toolRequestId);
+      await approvalHandler.close();
+      approvalHandler = open();
+      expect((await approvalHandler(graphDecision)).status).toBe(409);
+      const secondPreview = await approvalHandler({
+        method: "GET", url: `/api/agent/approvals/${second.payload.toolRequestId}`, headers
+      });
+      expect(secondPreview.status, secondPreview.body).toBe(200);
+      expect(JSON.parse(secondPreview.body).item.sourcedTurnPacket).toMatchObject({
+        text: expect.stringContaining("graphReview"), previewHash: second.payload.previewHash
+      });
+      expect(modelFetch).toHaveBeenCalledTimes(1);
+      const secondApproval = {
+        method: "POST" as const, url: `/api/agent/approvals/${second.payload.toolRequestId}/approve`, headers,
+        body: JSON.stringify({ approvedPreviewHash: second.payload.previewHash, rationale: "Send the reviewed graph result." })
+      };
+      expect((await foreignHandler(secondApproval)).status).toBe(409);
+      const secondResponse = await approvalHandler(secondApproval);
+      expect(secondResponse.status, secondResponse.body).toBe(200);
+      await approvalHandler.close();
+      approvalHandler = open();
+      expect((await approvalHandler(secondApproval)).status).toBe(409);
+      expect(modelFetch).toHaveBeenCalledTimes(2);
+      const finalEvents = await fixture.handle.ledger.readAll();
+      expect(finalEvents.filter(event => event.type === "agent.provider.mounted-authorized.v1" &&
+        event.payload.runId === runId)).toHaveLength(1);
+      expect(finalEvents.filter(event => event.type === "agent.model-invocation.completed" &&
+        event.payload.runId === runId)).toHaveLength(2);
+      expect(finalEvents.filter(event => event.type === "agent.resident-domain.requested.v1" &&
+        event.payload.logicalLocator.runId === runId)).toEqual([graph]);
+      const handoffs = finalEvents.filter(event => event.type === "agent.specialist-handoff.recorded" &&
+        event.payload.runId === runId);
+      expect(handoffs).toHaveLength(1);
+      expect(finalEvents.filter(event => event.type === "agent.specialist-run.completed" &&
+        event.payload.runId === runId)).toMatchObject([{ context: { causationId: handoffs[0]?.id } }]);
+      expect(finalEvents.filter(event => event.type === "agent.task.orchestration.completed" &&
+        event.payload.runId === runId)).toMatchObject([{ payload: { handoffRecordedEventId: handoffs[0]?.id } }]);
+      expect((await fixture.handle.ledger.readStream(`agent_task_${taskId}`)).at(-1))
+        .toMatchObject({ type: "agent.task.status.changed", payload: { status: "completed", runId } });
+      const mounted = fixture.handle.mountedWorkspace;
+      if (mounted === undefined) throw new Error("Expected the sourced workspace.");
+      const replay = await buildSpecialistHandoffProjection({
+        events: finalEvents, runId, taskId,
+        manifestReader: new FileBlobStore(join(mounted.paths.derivativeRoot, "specialist-handoff-manifest"))
+      });
+      expect(replay).toMatchObject({
+        state: "task-completed", diagnostics: [],
+        selectedHandoff: { status: "ready-for-review" },
+        selectedReadback: { recordedEventId: handoffs[0]?.id }
+      });
+      const [draft] = replay.selectedHandoff?.outputArtifacts ?? [];
+      if (draft === undefined) throw new Error("Expected the sourced model draft.");
+      expect(await readMountedSourcedOutputArtifact(fixture.handle, draft.artifactHash)).toMatchObject({
+        message: { content: "The operator accepted one sourced assertion." }
+      });
+      if (followup === "planner") {
+        fixture.advancePastLeaseExpiry();
+        const planner = await approvalHandler({
+          method: "POST", url: `/api/agent/tasks/${fixture.plannerTaskId}/sourced-investigation`, headers,
+          body: JSON.stringify({
+            runId: fixture.plannerRunId, runType: "investigation-planner", investigationId: "inv_sourced_factory_001"
+          })
+        });
+        expect(planner.status, planner.body).toBe(200);
+      }
+    } finally {
+      await firstHandler.close();
+      await foreignHandler?.close();
+      await approvalHandler?.close();
+      vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
+    }
+  }
+
+  it.each(sourcedHttpCases)("binds the private mounted factory before dispatching the first approved sourced HTTP turn (live lease: $liveLease; reversed evidence: $reversed; interleaved: $interleaved; deny: $deny; graph denial: $denyGraph; same task: $touchRun; media: $mediaType; encoding: $encoding; credential: $credential; text only: $textOnly)", async (testCase) => {
+    await runSourcedHttpCase(testCase);
+  });
+
+  it("plans after completing a model-backed sourced graph investigation", async () => {
+    await runSourcedHttpCase({ liveLease: false, reversed: false, interleaved: true, mediaType: "text/plain" }, "planner");
+  }, mountedSourcedMultiWorkflowTimeoutMs);
+
+  it("continues graph review after retried admission", async () => {
+    await runSourcedHttpCase({
+      liveLease: false, reversed: false, interleaved: true, mediaType: "text/plain", failPacketWrite: true
+    });
+  }, mountedSourcedMultiWorkflowTimeoutMs);
+
+  it.each(["live-lease", "crash"] as const)("resumes a committed graph approval after %s", async (followup) => {
+    await runSourcedHttpCase({
+      liveLease: false, reversed: false, interleaved: true, mediaType: "text/plain"
+    }, followup);
+  }, mountedSourcedMultiWorkflowTimeoutMs);
+
+  it.each(["canceled", "expired"] as const)("resumes supervision past a graph approval that is %s", async (followup) => {
+    await runSourcedHttpCase({
+      liveLease: false, reversed: false, interleaved: true, mediaType: "text/plain"
+    }, followup);
+  }, mountedSourcedMultiWorkflowTimeoutMs);
+
+  it("queues the second turn after restart past the completed graph review deadline", async () => {
+    await runSourcedHttpCase({
+      liveLease: false, reversed: false, interleaved: true, mediaType: "text/plain"
+    }, "post-acceptance-crash");
+  }, mountedSourcedMultiWorkflowTimeoutMs);
+
   it("reaches both sourced run types through the production mounted resident HTTP caller", async () => {
     const fixture = await mountedSourcedResidentFactoryFixture();
     type SourcedRequest = {
@@ -1521,14 +2346,68 @@ describe("untrusted specialist runner", () => {
     await expect(contender.executeSourcedInvestigation(task)).rejects.toThrow(
       "Resident supervision lease is unavailable for sourced investigation."
     );
+    const blocked = await fixture.handle.ledger.readAll();
+    const claim = blocked.find(event => event.type === "agent.task.orchestration.claimed" &&
+      event.payload.taskId === task.taskId);
+    expect(claim).toBeDefined();
+    expect(blocked.at(-1)).toMatchObject({
+      type: "agent.task.orchestration.released",
+      context: { causationId: claim?.id },
+      payload: { claimEventId: claim?.id, releaseReason: "wake-admission-failed", leaseClaimGeneration: 1 }
+    });
 
     fixture.advancePastLeaseExpiry();
     await expect(contender.executeSourcedInvestigation(task)).resolves.toMatchObject({
       replay: { state: "task-completed", diagnostics: [] }
     });
-    expect((await fixture.handle.ledger.readAll()).filter((event) =>
+    const completed = await fixture.handle.ledger.readAll();
+    expect(completed.filter((event) =>
       event.type === "agent.wake.supervisor.lease.claimed.v1"
     )).toHaveLength(2);
+    const retry = completed.findIndex(event => event.type === "agent.task.orchestration.claimed" &&
+      event.payload.taskId === task.taskId && event.payload.leaseClaimGeneration === 2);
+    expect(retry).toBeGreaterThan(blocked.length - 1);
+    expect(retry).toBeLessThan(completed.findLastIndex(event => event.type === "agent.wake.supervisor.lease.claimed.v1"));
+  });
+
+  it("recovers an expired sourced claim after disconnection prevented recording its release", async () => {
+    const fixture = await mountedSourcedResidentFactoryFixture();
+    const task = {
+      taskId: fixture.timelineTaskId, runId: fixture.timelineRunId, runType: "timeline-builder" as const,
+      evidenceIds: [fixture.evidenceId]
+    };
+    const execution = createMountedSourcedInvestigationExecutionPort({ handle: fixture.handle, now: fixture.now });
+    const disconnectedRoot = `${fixture.workspaceRoot}-disconnected`;
+    try {
+      await expect(execution.execute(task, async () => {
+        renameSync(fixture.workspaceRoot, disconnectedRoot);
+        throw new Error("Workspace disconnected during wake admission.");
+      })).rejects.toThrow();
+    } finally {
+      renameSync(disconnectedRoot, fixture.workspaceRoot);
+    }
+    const claim = (await fixture.handle.ledger.readAll()).at(-1);
+    expect(claim).toMatchObject({
+      type: "agent.task.orchestration.claimed", payload: { taskId: task.taskId, leaseClaimGeneration: 1 }
+    });
+    await expect(fixture.supervision.executeSourcedInvestigation(task)).rejects.toMatchObject({
+      safeMessage: "Mounted sourced-investigation orchestration is not available for admission."
+    });
+    for (let index = 0; index < 12; index += 1) fixture.advancePastLeaseExpiry();
+    await expect(fixture.supervision.executeSourcedInvestigation(task)).resolves.toMatchObject({
+      replay: { state: "task-completed", diagnostics: [] }
+    });
+    const events = await fixture.handle.ledger.readAll();
+    expect(events.slice(events.findIndex(event => event.id === claim?.id) + 1, -1)).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        type: "agent.task.orchestration.released",
+        payload: expect.objectContaining({ claimEventId: claim?.id, releaseReason: "wake-admission-failed" })
+      }),
+      expect.objectContaining({
+        type: "agent.task.orchestration.claimed",
+        payload: expect.objectContaining({ taskId: task.taskId, leaseClaimGeneration: 2 })
+      })
+    ]));
   });
 
   it("uses a fresh one-shot authority after the normal lease poll replaces the consumed wake", async () => {
@@ -2172,6 +3051,9 @@ async function waitForMountedLedgerEvent(
 }
 
 async function mountedSourcedResidentFactoryFixture(options: {
+  readonly ontologyReviewEvidence?: boolean;
+  readonly mediaType?: string;
+  readonly sourceBytes?: Buffer;
   readonly canonicalDatedFacts?: boolean;
   readonly canonicalAssertionObject?: string | number | boolean | null;
   readonly secondEvidence?: "undated" | "accepted-assertion" | "conflicting-assertion";
@@ -2187,6 +3069,7 @@ async function mountedSourcedResidentFactoryFixture(options: {
   readonly supervision: ResidentSupervisionRuntime;
   readonly now: () => string;
   advancePastLeaseExpiry(): void;
+  advanceClock(milliseconds: number): void;
   readonly evidenceId: string;
   readonly timelineTaskId: string;
   readonly timelineRunId: string;
@@ -2247,7 +3130,7 @@ async function mountedSourcedResidentFactoryFixture(options: {
   const mounted = handle.mountedWorkspace;
   if (mounted === undefined) throw new Error("sourced resident factory fixture is not mounted");
   const source = await new FileBlobStore(mounted.paths.blobRoot).put(
-    Buffer.from("mounted resident sourced evidence bytes", "utf8")
+    options.sourceBytes ?? Buffer.from("mounted resident sourced evidence bytes", "utf8")
   );
   const evidenceId = "ev_sourced_factory_001";
   const ingested = await handle.ledger.append({
@@ -2265,7 +3148,7 @@ async function mountedSourcedResidentFactoryFixture(options: {
       evidenceId,
       source: { kind: "file", label: "sourced-factory.txt" },
       contentHash: source.contentHash,
-      mediaType: "text/plain",
+      mediaType: options.mediaType ?? "text/plain",
       sizeBytes: source.sizeBytes
     }
   } satisfies AppendableKnowledgeEvent<"evidence.ingested">);
@@ -2289,6 +3172,43 @@ async function mountedSourcedResidentFactoryFixture(options: {
       occurrenceIds: ["occ_sourced_factory"]
     }
   } satisfies AppendableKnowledgeEvent<"ingestion.evidence.linked">);
+  async function appendReviewProvenance(linked: KnowledgeEvent, ingested: KnowledgeEvent, suffix: string) {
+    if (!options.ontologyReviewEvidence) return;
+    if (linked.type !== "ingestion.evidence.linked") throw new Error("Expected sourced evidence linkage.");
+    if (ingested.type !== "evidence.ingested") throw new Error("Expected sourced evidence ingestion.");
+    const batch = { sourceCollectionId: linked.payload.sourceCollectionId, scanBatchId: `scan_sourced_factory${suffix}` };
+    const imported = { ...batch, importBatchId: linked.payload.importBatchId };
+    const context = linked.context;
+    await handle.ledger.append({
+      type: "ingestion.source.registered", version: 1, streamId: `ingestion_source_${batch.sourceCollectionId}`, context,
+      payload: {
+        sourceCollectionId: batch.sourceCollectionId, label: "Sourced factory record", mode: "read-only",
+        adapter: { name: "local-filesystem", version: "0.1.0" },
+        rootUri: "file:///source", workspaceUri: "file:///workspace"
+      }
+    });
+    await handle.ledger.append({
+      type: "ingestion.occurrence.observed", version: 1, streamId: `ingestion_scan_${batch.scanBatchId}`, context,
+      payload: {
+        ...batch, occurrenceId: linked.payload.occurrenceIds[0]!, contentHash: ingested.payload.contentHash,
+        sizeBytes: ingested.payload.sizeBytes!, sourcePath: `/source/sourced-factory${suffix}.txt`, observedAt: sourcedNow, status: "new"
+      }
+    });
+    const reviewer = { id: "actor_import_reviewer", kind: "human" as const, label: "Import reviewer" };
+    await handle.ledger.append({
+      type: "ingestion.import.approved", version: 1, streamId: `ingestion_import_${imported.importBatchId}`,
+      context: { ...context, actor: reviewer },
+      payload: { ...imported, approvedBy: reviewer.id, approvedAt: sourcedNow }
+    });
+    await handle.ledger.append({
+      type: "ingestion.import.completed", version: 1, streamId: `ingestion_import_${imported.importBatchId}`, context,
+      payload: {
+        ...imported, completedAt: sourcedNow,
+        totals: { evidenceCreated: 1, occurrencesLinked: 1, duplicatesReused: 0, skipped: 0 }
+      }
+    });
+  }
+  await appendReviewProvenance(linked, ingested, "");
   const advisoryPrrCreated = await handle.ledger.append({
     type: "prr.request.created",
     version: 1,
@@ -2475,6 +3395,7 @@ async function mountedSourcedResidentFactoryFixture(options: {
       }
     } satisfies AppendableKnowledgeEvent<"ingestion.evidence.linked">);
     secondTaskSourceEventIds.push(secondIngested.id, secondLinked.id);
+    await appendReviewProvenance(secondLinked, secondIngested, "_second");
     if (options.secondEvidence === "accepted-assertion" || options.secondEvidence === "conflicting-assertion") {
       const assertionId = "as_sourced_factory_002";
       const proposed = await handle.ledger.append({
@@ -2632,6 +3553,9 @@ async function mountedSourcedResidentFactoryFixture(options: {
     now,
     advancePastLeaseExpiry() {
       authoritativeNow = new Date(Date.parse(authoritativeNow) + 300_001).toISOString();
+    },
+    advanceClock(milliseconds: number) {
+      authoritativeNow = new Date(Date.parse(authoritativeNow) + milliseconds).toISOString();
     },
     evidenceId,
     timelineTaskId,

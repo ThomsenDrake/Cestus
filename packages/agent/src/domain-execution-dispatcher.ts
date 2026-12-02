@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { isProxy } from "node:util/types";
-import type { ActorRef } from "../../ontology/src/contracts.js";
+import { AssertionService } from "../../ontology/src/assertion-service.js";
+import type { ActorRef, KnowledgeEventOf } from "../../ontology/src/contracts.js";
 import type { EventLedger } from "../../ontology/src/event-ledger.js";
 import {
   createProviderByteTransferAdapter,
@@ -139,7 +140,9 @@ interface ResidentCatalogEntry {
   readonly kind: ResidentFactoryKind;
   readonly implementationRevision: string;
   readonly descriptor: AgentDomainToolDescriptor;
-  readonly adapter: AgentDomainExecutionAdapter;
+  readonly resolveAdapter: (
+    locator: Readonly<Record<string, unknown>>
+  ) => AgentDomainExecutionAdapter | Promise<AgentDomainExecutionAdapter>;
 }
 
 interface ResidentCapabilityState {
@@ -296,7 +299,11 @@ async function createPackageOwnedResidentDomainExecutionCapability(input: unknow
     if (contextToolId !== undefined && contextToolId !== entry.descriptor.toolId) {
       throw new Error("Resident package capability context is cross-used for another tool.");
     }
-    return entry.constructor(context as never);
+    if (entry.kind === "accepted-graph-review" && Object.hasOwn(context, "selectedEvidence")) {
+      return createSourcedReviewAdapterResolver(context, ledger, taskId, residentAgentId);
+    }
+    const adapter = entry.constructor(context as never);
+    return () => adapter;
   });
   createAgentDomainToolRegistry(catalog.map((entry) => entry.descriptor));
   const capabilityHash = residentHash({
@@ -312,7 +319,7 @@ async function createPackageOwnedResidentDomainExecutionCapability(input: unknow
     kind: entry.kind,
     implementationRevision: entry.implementationRevision,
     descriptor: entry.descriptor,
-    adapter: adapters[index]!
+    resolveAdapter: adapters[index]!
   })));
   const capability = Object.freeze({});
   packageResidentCapabilities.set(capability, Object.freeze({
@@ -374,7 +381,8 @@ function bindPackageOwnedResidentDomainExecutionPort(input: unknown): object {
         residentString(locator.toolId, "resident tool ID"),
         residentString(locator.toolVersion, "resident tool version")
       );
-      const currentPreview = await entry.adapter.buildCurrentPreview({
+      const adapter = await entry.resolveAdapter(locator);
+      const currentPreview = await adapter.buildCurrentPreview({
         toolRequestId: residentString(locator.toolRequestId, "resident tool request ID"),
         toolId: entry.descriptor.toolId,
         toolVersion: entry.descriptor.toolVersion,
@@ -490,7 +498,8 @@ function bindPackageOwnedResidentDomainExecutionPort(input: unknown): object {
         ? "resident-automatic-policy"
         : residentString(invocation.approvedBy, "resident approver");
       const beforeEvents = await state.ledger.readAll();
-      const result = await entry.adapter.executeApproved({
+      const adapter = await entry.resolveAdapter(locator);
+      const result = await adapter.executeApproved({
         toolRequestId: residentString(locator.toolRequestId, "resident tool request ID"),
         toolId: entry.descriptor.toolId,
         toolVersion: entry.descriptor.toolVersion,
@@ -518,6 +527,102 @@ function bindPackageOwnedResidentDomainExecutionPort(input: unknown): object {
   });
   packageResidentCapabilities.delete(capability);
   return residentDomainExecutionPort;
+}
+
+function createSourcedReviewAdapterResolver(
+  rawContext: Record<string, unknown>,
+  ledger: EventLedger,
+  taskId: string,
+  residentAgentId: string
+): ResidentCatalogEntry["resolveAdapter"] {
+  const context = residentDataRecord(rawContext, "sourced graph review context");
+  rejectResidentUnknown(context, [
+    "ledger", "reviewer", "reviewerRationaleDraft",
+    "selectedEvidence", "attemptId", "runId"
+  ], "sourced graph review context");
+  const attemptId = residentString(context.attemptId, "sourced review attempt ID");
+  const runId = residentString(context.runId, "sourced review run ID");
+  const evidence = residentArray(context.selectedEvidence, "sourced review evidence").map((value) => {
+    const item = residentDataRecord(value, "sourced review evidence binding");
+    rejectResidentUnknown(item, ["evidenceId", "evidenceEventId", "contentHash"], "sourced review evidence binding");
+    return {
+      evidenceId: residentString(item.evidenceId, "sourced review evidence ID"),
+      evidenceEventId: residentString(item.evidenceEventId, "sourced review evidence event ID"),
+      contentHash: residentHashString(item.contentHash, "sourced review evidence content hash")
+    };
+  });
+  if (evidence.length === 0) {
+    throw new Error("Sourced graph review requires selected evidence.");
+  }
+  residentUniqueStrings(evidence.map((item) => item.evidenceId), "sourced review evidence IDs");
+  const reviewer = residentDataRecord(context.reviewer, "sourced graph reviewer");
+  rejectResidentUnknown(reviewer, ["id", "kind", "label"], "sourced graph reviewer");
+  if (reviewer.kind !== "human") {
+    throw new Error("Sourced graph review requires a human reviewer.");
+  }
+  const base = {
+    ledger,
+    assertionService: new AssertionService({ ledger }),
+    reviewer: Object.freeze({
+      id: residentString(reviewer.id, "sourced graph reviewer ID"),
+      kind: "human" as const,
+      label: residentString(reviewer.label, "sourced graph reviewer label")
+    }),
+    reviewerRationaleDraft: residentString(context.reviewerRationaleDraft, "sourced graph reviewer rationale"),
+    taskId,
+    residentAgentId
+  };
+
+  return async (locator) => {
+    if (locator.attemptId !== attemptId || locator.runId !== runId) {
+      throw new Error("Sourced graph review targets must belong to the bound attempt and run.");
+    }
+    const stream = await ledger.readStream(`agent_resident_loop_${taskId}_${attemptId}_${runId}`);
+    const plans = stream.filter((event): event is KnowledgeEventOf<"agent.resident-plan.recorded.v2"> =>
+      event.type === "agent.resident-plan.recorded.v2" &&
+      event.payload.workspaceId === locator.workspaceId &&
+      event.payload.residentAgentId === residentAgentId &&
+      event.payload.taskId === taskId &&
+      event.payload.attemptId === attemptId && event.payload.runId === runId &&
+      (event.payload.runMode === "timeline-builder" ||
+        event.payload.runMode === "contradiction-finder" || event.payload.runMode === "report-builder") &&
+      event.payload.planId === locator.planId && event.payload.planRevision === locator.planRevision &&
+      event.payload.steps.some((step) => step.ordinal === locator.stepOrdinal &&
+        step.toolRequestId === locator.toolRequestId && step.toolId === locator.toolId &&
+        step.toolVersion === locator.toolVersion && step.executionCapabilityHash === locator.executionCapabilityHash)
+    );
+    const plan = plans.length === 1 ? plans[0] : undefined;
+    if (plan === undefined) {
+      throw new Error("Sourced graph review requires one exact durable action plan.");
+    }
+    const sources = new Set(plan.payload.sourceEventIds);
+    const events = await ledger.readAll();
+    const proposals = events.filter((event): event is KnowledgeEventOf<"assertion.proposed"> =>
+      event.type === "assertion.proposed" && sources.has(event.id)
+    );
+    const proposal = proposals.length === 1 ? proposals[0] : undefined;
+    const selected = evidence.find((item) => item.evidenceId === proposal?.payload.evidenceId);
+    const matchingEvidence = events.filter((event): event is KnowledgeEventOf<"evidence.ingested"> =>
+      event.type === "evidence.ingested" && event.payload.evidenceId === selected?.evidenceId
+    );
+    const ingested = matchingEvidence.length === 1 ? matchingEvidence[0] : undefined;
+    if (proposal === undefined || selected === undefined ||
+      ingested?.id !== selected.evidenceEventId || ingested.payload.contentHash !== selected.contentHash ||
+      ingested.streamId !== `evidence_${selected.evidenceId}` ||
+      proposal.streamId !== `assertion_${proposal.payload.assertionId}` || proposal.sequence !== 1 ||
+      !sources.has(ingested.id) || proposal.context.causationId !== ingested.id) {
+      throw new Error("Sourced graph review target is not an exact proposal on selected evidence.");
+    }
+    return createAcceptedGraphAssertionReviewAdapter({
+      ...base,
+      assertionId: proposal.payload.assertionId,
+      proposalEventId: proposal.id,
+      evidenceId: selected.evidenceId,
+      evidenceEventId: selected.evidenceEventId,
+      evidenceContentHash: selected.contentHash,
+      ontologyPackVersions: proposal.context.packVersions
+    });
+  };
 }
 
 function residentContextsForKind(

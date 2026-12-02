@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -12,9 +12,14 @@ import {
   type EventLedger
 } from "./event-ledger.js";
 
+type ResidentApprovalDraft = Omit<AppendableKnowledgeEvent<"agent.resident-domain.human-approved.v1">, "payload"> & {
+  readonly payload: Omit<AppendableKnowledgeEvent<"agent.resident-domain.human-approved.v1">["payload"], "decisionEventId">;
+};
+type GuardedAppendEvent = AppendableKnowledgeEvent | ResidentApprovalDraft;
+
 export interface PrecommitGuardedEventLedger extends EventLedger {
   appendWithPrecommitGuard(
-    event: AppendableKnowledgeEvent,
+    event: GuardedAppendEvent,
     options: AppendOptions,
     guard: () => void
   ): Promise<KnowledgeEvent>;
@@ -38,6 +43,17 @@ interface StoredEventRow {
 
 function cloneSnapshot<T>(value: T): T {
   return structuredClone(value);
+}
+
+function assertSynchronousPrecommitGuard(guard: (() => void) | undefined): void {
+  if (guard !== undefined && guard() !== undefined) {
+    throw new Error("SQLite event precommit guard must complete synchronously.");
+  }
+}
+
+export function guardedDecisionEventId(decisionId: string, ordinal: number): string {
+  return `evt_${createHash("sha256").update("guarded-ontology-decision.v1\n").update(decisionId).update("\n")
+    .update(String(ordinal)).digest("hex")}`;
 }
 
 function eventId(): string {
@@ -85,7 +101,33 @@ export class SQLiteEventLedger implements PrecommitGuardedEventLedger {
   }
 
   async appendBatch(events: AppendableKnowledgeEvent[], options: AppendBatchOptions): Promise<KnowledgeEvent[]> {
+    return await this.appendBatchInTransaction(events, options);
+  }
+
+  async appendBatchWithPrecommitGuard(
+    events: AppendableKnowledgeEvent[],
+    options: AppendBatchOptions,
+    guard: () => void
+  ): Promise<KnowledgeEvent[]> {
+    return await this.appendBatchInTransaction(events, options, guard);
+  }
+
+  async appendLinkedBatchWithPrecommitGuard(
+    events: AppendableKnowledgeEvent[],
+    options: AppendBatchOptions,
+    guard: () => void
+  ): Promise<KnowledgeEvent[]> {
+    return await this.appendBatchInTransaction(events, options, guard, true);
+  }
+
+  private async appendBatchInTransaction(
+    events: AppendableKnowledgeEvent[],
+    options: AppendBatchOptions,
+    precommitGuard?: () => void,
+    linked = false
+  ): Promise<KnowledgeEvent[]> {
     const prepared = prepareAppendBatch(events, options);
+    const fingerprint = linked ? `linked:${prepared.fingerprint}` : prepared.fingerprint;
     let transactionOpen = false;
     try {
       this.db.exec("BEGIN IMMEDIATE");
@@ -94,7 +136,7 @@ export class SQLiteEventLedger implements PrecommitGuardedEventLedger {
         "SELECT content_fingerprint, event_ids_json FROM ontology_decisions WHERE decision_id = ?"
       ).get(options.decisionId) as { content_fingerprint: string; event_ids_json: string } | undefined;
       if (receipt) {
-        if (receipt.content_fingerprint !== prepared.fingerprint) {
+        if (receipt.content_fingerprint !== fingerprint) {
           throw new ConcurrencyConflictError("Concurrency conflict: decision identity already has different content.");
         }
         const ids: unknown = JSON.parse(receipt.event_ids_json);
@@ -119,8 +161,9 @@ export class SQLiteEventLedger implements PrecommitGuardedEventLedger {
           throw new ConcurrencyConflictError("Concurrency conflict: batch stream revision is stale.");
         }
       }
-      const committed = prepared.events.map((event) => {
-        const result = validateKnowledgeEvent({ ...event, id: eventId(), sequence: this.nextSequence(event.streamId) });
+      const committed = prepared.events.map((event, ordinal) => {
+        const id = linked ? guardedDecisionEventId(options.decisionId, ordinal) : eventId();
+        const result = validateKnowledgeEvent({ ...event, id, sequence: this.nextSequence(event.streamId) });
         if (!result.success) throw new Error(`Invalid knowledge event: ${result.error.message}`);
         const stored = cloneSnapshot(result.data);
         this.db.prepare(`INSERT INTO ontology_events
@@ -130,7 +173,8 @@ export class SQLiteEventLedger implements PrecommitGuardedEventLedger {
         return stored;
       });
       this.db.prepare(`INSERT INTO ontology_decisions (decision_id, content_fingerprint, event_ids_json)
-        VALUES (?, ?, ?)`).run(options.decisionId, prepared.fingerprint, JSON.stringify(committed.map((event) => event.id)));
+        VALUES (?, ?, ?)`).run(options.decisionId, fingerprint, JSON.stringify(committed.map((event) => event.id)));
+      assertSynchronousPrecommitGuard(precommitGuard);
       this.db.exec("COMMIT");
       transactionOpen = false;
       return cloneSnapshot(committed);
@@ -148,7 +192,7 @@ export class SQLiteEventLedger implements PrecommitGuardedEventLedger {
   }
 
   async appendWithPrecommitGuard(
-    event: AppendableKnowledgeEvent,
+    event: GuardedAppendEvent,
     options: AppendOptions,
     guard: () => void
   ): Promise<KnowledgeEvent> {
@@ -156,7 +200,7 @@ export class SQLiteEventLedger implements PrecommitGuardedEventLedger {
   }
 
   private async appendInTransaction(
-    event: AppendableKnowledgeEvent,
+    event: GuardedAppendEvent,
     options: AppendOptions,
     precommitGuard?: (() => void) | undefined
   ): Promise<KnowledgeEvent> {
@@ -181,10 +225,15 @@ export class SQLiteEventLedger implements PrecommitGuardedEventLedger {
         );
       }
 
+      const draft = cloneSnapshot(event);
+      const id = eventId();
       const candidate = {
-        ...cloneSnapshot(event),
-        id: eventId(),
-        sequence: nextSequence
+        ...draft,
+        id,
+        sequence: nextSequence,
+        ...(precommitGuard !== undefined && draft.type === "agent.resident-domain.human-approved.v1"
+          ? { payload: { ...draft.payload, decisionEventId: id } }
+          : {})
       };
       const result = validateKnowledgeEvent(candidate);
 
@@ -218,12 +267,7 @@ export class SQLiteEventLedger implements PrecommitGuardedEventLedger {
         throw error;
       }
 
-      if (precommitGuard !== undefined) {
-        const guardResult = precommitGuard();
-        if (guardResult !== undefined) {
-          throw new Error("SQLite event precommit guard must complete synchronously.");
-        }
-      }
+      assertSynchronousPrecommitGuard(precommitGuard);
 
       this.db.exec("COMMIT");
       transactionOpen = false;

@@ -349,6 +349,92 @@ describe("agent domain execution dispatcher", () => {
     })).toThrow(/approval class/i);
   });
 
+  it.each(["selected", "foreign", "stale"] as const)(
+    "binds sourced review before a proposal exists and validates the %s action target",
+    async (target) => {
+      const ledger = new InMemoryEventLedger();
+      const workspaceId = "ws_dispatcher_sourced";
+      const residentAgentId = "agent_default" as const;
+      const taskId = "task_dispatcher_sourced";
+      const runId = "run_dispatcher_sourced";
+      const attemptId = `attempt_${"b".repeat(64)}`;
+      const context = {
+        actor: schedulerActor,
+        occurredAt: fixedNow(),
+        correlationId: "corr_dispatcher_sourced",
+        coreVersion: "0.1.0",
+        packVersions: { core: "0.1.0" }
+      };
+      const ingest = async (evidenceId: string) => {
+        const event = await ledger.append({
+          type: "evidence.ingested",
+          version: 1,
+          streamId: `evidence_${evidenceId}`,
+          context,
+          payload: {
+            evidenceId, source: { kind: "file", label: "source.txt" },
+            contentHash: hash("8"), mediaType: "text/plain", sizeBytes: 128
+          }
+        });
+        if (event.type !== "evidence.ingested") throw new Error("Expected evidence ingestion.");
+        return event;
+      };
+      const selected = await ingest("ev_dispatcher_selected");
+      const assertionService = new AssertionService({ ledger });
+      const api = residentDomainApi(domainExecutionDispatcherModule);
+      const capability = await api.create({
+        kind: "accepted-graph-review", workspaceId, residentAgentId, taskId,
+        context: {
+          ledger, reviewer: humanActor, runId, attemptId,
+          reviewerRationaleDraft: "Review the assertion against the selected evidence.",
+          selectedEvidence: [{
+            evidenceId: selected.payload.evidenceId,
+            evidenceEventId: selected.id,
+            contentHash: target === "stale" ? hash("9") : selected.payload.contentHash
+          }]
+        }
+      });
+      const port = api.bind({ capability, mountedLedger: ledger, workspaceId, residentAgentId, taskId });
+      expect((await ledger.readAll()).map(({ type }) => type)).toEqual(["evidence.ingested"]);
+
+      const evidence = target === "foreign" ? await ingest("ev_dispatcher_foreign") : selected;
+      const proposal = await assertionService.propose({
+        assertionId: "as_dispatcher_sourced",
+        evidenceId: evidence.payload.evidenceId,
+        predicate: "agency.name",
+        object: "Dispatcher Fixture Agency",
+        confidence: 0.95,
+        actor: schedulerActor
+      });
+      const gateway = createResidentLoopToolGateway({
+        ledger, now: fixedNow, residentDomainExecutionPort: port,
+        reverifyBeforeEffect: async () => Object.freeze({ kind: "current" }),
+        reverifyAfterEffect: async () => Object.freeze({ kind: "current" }),
+        createTrustedToolRequestId: () => "toolreq_dispatcher_sourced"
+      } as Parameters<typeof createResidentLoopToolGateway>[0]);
+      const identity = { workspaceId, residentAgentId, taskId, attemptId, runId,
+        planId: "plan_dispatcher_sourced", planRevision: 0 };
+      const step = { ordinal: 1, toolId: "ontology.assertion.accept", toolVersion: "0.1.0" };
+      const bindings = await Reflect.apply(requiredUnknownMethod(gateway, "preparePlannedStepBindings"), gateway, [
+        { ...identity, steps: [step] }
+      ]) as readonly { toolRequestId: string; executionCapabilityHash: `sha256:${string}` }[];
+      const locator = {
+        ...identity, stepOrdinal: step.ordinal, toolId: step.toolId, toolVersion: step.toolVersion,
+        toolRequestId: bindings[0]!.toolRequestId, executionCapabilityHash: bindings[0]!.executionCapabilityHash
+      };
+      await appendResidentCatalogPlan(ledger, evidence, locator, "sourced", [proposal.id], "timeline-builder");
+      const request = Reflect.apply(requiredUnknownMethod(gateway, "requestFreshAuthorized"), gateway, [locator]);
+      if (target === "selected") {
+        await expect(request).resolves.toMatchObject({ authorizationKind: "human-approval" });
+      } else {
+        await expect(request).rejects.toThrow("not an exact proposal on selected evidence");
+      }
+      const events = await ledger.readAll();
+      expect(events.filter(({ type }) => type === "agent.resident-domain.requested.v1")).toHaveLength(target === "selected" ? 1 : 0);
+      expect(events.some(({ type }) => type === "assertion.accepted")).toBe(false);
+    }
+  );
+
   it("mints only closed-catalog package capabilities through the default API", async () => {
     const fixtures = await residentFactoryFixtures();
     expect(fixtures.map(({ kind, ordinals }) => [kind, ordinals])).toEqual([
@@ -3249,9 +3335,12 @@ async function appendResidentCatalogPlan(
   ledger: EventLedger,
   source: KnowledgeEvent,
   locator: ResidentLogicalLocator,
-  suffix: string
+  suffix: string,
+  additionalSourceEventIds: readonly string[] = [],
+  runMode: "evidence-triage" | "timeline-builder" = "evidence-triage"
 ): Promise<KnowledgeEvent> {
   const budget = residentCatalogBudget();
+  const sourceEventIds = [source.id, ...additionalSourceEventIds].sort((a, b) => a.localeCompare(b));
   const planInput: Extract<
     AppendableKnowledgeEvent,
     { readonly type: "agent.resident-plan.recorded.v2" }
@@ -3275,7 +3364,7 @@ async function appendResidentCatalogPlan(
       taskId: locator.taskId,
       attemptId: locator.attemptId,
       runId: locator.runId,
-      runMode: "evidence-triage",
+      runMode,
       workflowDescriptor: {
         workflowDescriptorId: "workflow_evidence_triage",
         workflowDescriptorVersion: "v1",
@@ -3291,11 +3380,11 @@ async function appendResidentCatalogPlan(
         mountGeneration: "mount_dispatcher",
         ledgerStoreIdentity: "ledger_dispatcher",
         artifactStoreIdentity: "artifact_dispatcher",
-        ledgerHighWaterEventId: source.id,
+        ledgerHighWaterEventId: sourceEventIds.at(-1)!,
         policyHash: hash("e"),
         activeLocksHash: hash("2")
       },
-      sourceEventIds: [source.id],
+      sourceEventIds,
       contextPackRefs: [{
         contextPackId: "context_pack_dispatcher",
         contentHash: hash("d")

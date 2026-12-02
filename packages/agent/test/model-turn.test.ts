@@ -14,6 +14,12 @@ const call = { id: "lookup_1", name: "evidence_lookup", argumentsJson: '{"term":
 const reply = { message: { role: "assistant", content: "", toolCalls: [call] }, usage: { inputUnits: 6, outputUnits: 10 } };
 
 describe("model turns", () => {
+  it("accepts ordinary private-key discussion but rejects actual key material", () => {
+    const withContent = (content: string) => ({ ...request, messages: [{ role: "user" as const, content }] });
+    expect(() => validateModelTurnRequest(withContent("Private key rotation completed"))).not.toThrow();
+    expect(() => validateModelTurnRequest(withContent("private key: example-secret"))).toThrow();
+    expect(() => validateModelTurnRequest(withContent("-----BEGIN PRIVATE KEY-----"))).toThrow();
+  });
   it("keeps a tool call, its signature and its matching observation in the next turn", () => {
     expect(() => validateModelTurnRequest(request)).not.toThrow();
     const result = parseModelTurnResult(reply, request);

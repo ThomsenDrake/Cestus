@@ -36,6 +36,8 @@ import {
   inspectFactoryAuthenticatedMountedWakeCapabilityForMountedWakeLifecycleStore,
   type FactoryAuthenticatedMountedWakeCapability
 } from "./mounted-artifact-authority-operation.js";
+import { hasExactSourcedTransferAdmission, readExactResidentGraphReclaim } from "./resident-graph-reclaim.js";
+import { exactMountedSourcedTurnAppendIds, mountedSourcedTurnAuthorization, mountedSourcedTurnClaimOrdinal, verifyMountedSourcedTurnBootstrap } from "./mounted-sourced-turn-currentness.js";
 
 interface PortableWorkspaceMountedFacts {
   readonly schemaVersion: "portable-workspace-mounted-facts.v1";
@@ -171,9 +173,14 @@ export interface ResidentLoopMountedAuthorityPort {
   reclaimAndReverify(
     anchor: unknown
   ): Promise<OpaqueResidentLoopCurrentnessToken | undefined>;
+  reauthorizeAcceptedGraphApproval(
+    anchor: unknown,
+    token: OpaqueResidentLoopCurrentnessToken
+  ): Promise<unknown>;
 }
 
 export interface MountedResidentLoopCapabilities {
+  readonly providerAuthorization?: KnowledgeEventOf<"agent.provider.mounted-authorized.v1">;
   readonly planObservation: ResidentPlanObservationStoreV2;
   readonly gateway: object;
   readonly mountedAuthority: ResidentLoopMountedAuthorityPort;
@@ -495,12 +502,7 @@ export function createMountedWakeLifecycleStore(rawInput: MountedWakeLifecycleSt
     requireCurrent(expectedRevision);
     if (leaseInput !== undefined) validateLeaseAdmissionInput(leaseInput, snapshot.facts);
     const claimedAt = normalizedWakeInstant(input.now(), "wake lease acquisition");
-    const liveLeases = snapshot.events.toReversed().filter((event): event is KnowledgeEventOf<"agent.wake.supervisor.lease.claimed.v1"> =>
-      event.type === "agent.wake.supervisor.lease.claimed.v1" &&
-      event.payload.workspaceId === workspaceId &&
-      !leaseWasDurablyPaused(snapshot.events, event) &&
-      normalizedWakeInstant(event.payload.leaseExpiresAt, "durable wake lease expiry").milliseconds > claimedAt.milliseconds
-    );
+    const liveLeases = liveMountedSupervisorLeases(snapshot.events, workspaceId, claimedAt.iso);
     const foreign = liveLeases.find((event) =>
       event.payload.supervisorEpoch !== input.supervisorEpoch
     );
@@ -781,7 +783,7 @@ export async function bindMountedResidentLoopAuthorityForFactory(
   }
   const binding = normalizeResidentFactoryBinding(rawBinding);
   const snapshot = await mounted.readSnapshot();
-  assertResidentFactoryBindingCurrent(binding, snapshot, mounted);
+  await assertResidentFactoryBindingCurrent(binding, snapshot, mounted);
 
   const domainPort = dispatcherDefault.bindPackageOwnedResidentDomainExecutionPort({
     capability: domainExecution,
@@ -877,10 +879,14 @@ export async function bindMountedResidentLoopAuthorityForFactory(
     recoverSuspensionPrefix: async (locator: ExactResidentLoopSuspensionLocator) =>
       await recoverResidentSuspensionPrefix(ownerShell, locator),
     reclaimAndReverify: async (anchor: unknown) =>
-      await reclaimResidentSuspension(ownerShell, anchor)
+      await reclaimResidentSuspension(ownerShell, anchor),
+    reauthorizeAcceptedGraphApproval: async (anchor: unknown, token: OpaqueResidentLoopCurrentnessToken) =>
+      await reauthorizeAcceptedGraphApproval(ownerShell, anchor, token)
   });
   const handoffReader = createMountedResidentHandoffReader(ownerShell);
+  const providerAuthorization = mountedSourcedTurnAuthorization(turnScope(snapshot.events, binding));
   return Object.freeze({
+    ...(providerAuthorization === undefined ? {} : { providerAuthorization }),
     planObservation,
     gateway,
     mountedAuthority,
@@ -931,7 +937,7 @@ async function reverifyCurrentness(
   } catch {
     return Object.freeze({ kind: "unavailable" as const });
   }
-  if (sameResidentCurrentness(issued, current)) {
+  if (await sameResidentCurrentness(issued, current)) {
     return Object.freeze({
       kind: "current" as const,
       token: issueCurrentness(issued.owner, current)
@@ -943,10 +949,10 @@ async function reverifyCurrentness(
   });
 }
 
-function sameResidentCurrentness(
+async function sameResidentCurrentness(
   prior: CurrentnessState,
   current: ResidentAuthoritySnapshot
-): boolean {
+): Promise<boolean> {
   const before = prior.snapshot;
   const binding = prior.owner.binding;
   return current.facts.workspaceId === before.facts.workspaceId &&
@@ -960,7 +966,19 @@ function sameResidentCurrentness(
     current.facts.policyDigest === before.facts.policyDigest &&
     current.facts.lockStateDigest === before.facts.lockStateDigest &&
     current.activeLockIds.length === 0 &&
-    isPermittedResidentLedgerAdvance(before.events, current.events, binding);
+    await isPermittedResidentLedgerAdvance(
+      before.events,
+      current.events,
+      binding,
+      prior.owner.mounted.binding.derivativeRoot,
+      async () => {
+        try {
+          return isDeepStrictEqual(await prior.owner.mounted.readSnapshot(), current);
+        } catch {
+          return false;
+        }
+      }
+    );
 }
 
 function sameResidentMountedIdentity(
@@ -984,24 +1002,56 @@ function sameResidentMountedIdentity(
     prior.snapshot.events.every((event, index) => isDeepStrictEqual(current.events[index], event));
 }
 
-function isPermittedResidentLedgerAdvance(
+async function isPermittedResidentLedgerAdvance(
   prior: readonly KnowledgeEvent[],
   current: readonly KnowledgeEvent[],
-  binding: ResidentLoopFactoryBinding
-): boolean {
+  binding: ResidentLoopFactoryBinding,
+  derivativeRoot: string,
+  snapshotIsStillCurrent: () => Promise<boolean>
+): Promise<boolean> {
   if (current.length < prior.length) return false;
   for (let index = 0; index < prior.length; index += 1) {
     if (!isDeepStrictEqual(prior[index], current[index])) return false;
   }
   const appended = current.slice(prior.length);
+  if (appended.some(event => event.type === "assertion.accepted")) {
+    return isExactResidentGraphExecution(appended, prior, binding) && await snapshotIsStillCurrent();
+  }
+  const turnScopeInput = turnScope(current, binding);
+  const authorization = mountedSourcedTurnAuthorization(turnScopeInput);
+  const sourcedProposals = appended.filter((event) => event.type === "assertion.proposed" &&
+    event.payload.modelProvenance?.runId === binding.handoff.runId);
+  const sourcedProposal = sourcedProposals.length === 1 ? sourcedProposals[0] : undefined;
   const catalogMemberIds = exactAppendedResidentCatalogMemberIds(
-    appended,
+    appended.filter(event => event !== sourcedProposal),
     current,
     binding
   );
   if (catalogMemberIds === undefined) return false;
+  const transferArtifacts = new FileBlobStore(join(derivativeRoot, "mounted-sourced-turns"));
+  const turnEventIds = await exactMountedSourcedTurnAppendIds({
+    ...turnScopeInput,
+    beforeCount: prior.length,
+    readPacket: (hash) => transferArtifacts.get(hash)
+  });
+  if (turnEventIds === undefined || (turnEventIds.size > 0 && !await snapshotIsStillCurrent())) return false;
+  if (sourcedProposal?.type === "assertion.proposed") {
+    const provenance = sourcedProposal.payload.modelProvenance!;
+    const completion = current.find(event => event.id === provenance.completedInvocationEventId);
+    const request = current.find(event => event.id === authorization?.payload.requestEventId);
+    const evidence = current.find(event => event.id === sourcedProposal.context.causationId);
+    if (sourcedProposal.context.actor.kind !== "agent" || sourcedProposal.context.actor.id !== "agent_default" ||
+      sourcedProposal.sequence !== 1 || sourcedProposal.streamId !== `assertion_${sourcedProposal.payload.assertionId}` ||
+      completion?.type !== "agent.model-invocation.completed" || !turnEventIds.has(completion.id) ||
+      current.indexOf(completion) >= current.indexOf(sourcedProposal) ||
+      completion.payload.runId !== provenance.runId || completion.payload.invocationId !== provenance.invocationId ||
+      completion.payload.providerId !== provenance.providerId || completion.payload.modelFamily !== provenance.modelFamily ||
+      request?.type !== "agent.tool.requested" || !request.payload.sourceEventIds?.includes(evidence?.id ?? "") ||
+      evidence?.type !== "evidence.ingested" || evidence.payload.evidenceId !== sourcedProposal.payload.evidenceId ||
+      !await snapshotIsStillCurrent()) return false;
+  }
   return appended.every((event) => {
-    if (catalogMemberIds.has(event.id)) return true;
+    if (event === sourcedProposal || catalogMemberIds.has(event.id) || turnEventIds.has(event.id)) return true;
     const payload = event.payload as Record<string, unknown>;
     if (event.type === "agent.resident-loop.result.recorded.v2") {
       return isExactBoundResidentResult(event, current, binding);
@@ -1020,6 +1070,70 @@ function isPermittedResidentLedgerAdvance(
     }
     return false;
   });
+}
+
+function isExactResidentGraphExecution(
+  appended: readonly KnowledgeEvent[],
+  prior: readonly KnowledgeEvent[],
+  binding: ResidentLoopFactoryBinding
+): boolean {
+  const [claim, accepted, receipt, completed] = appended;
+  if (appended.length !== 4 ||
+    claim?.type !== "agent.resident-domain.execution-claimed.v1" ||
+    accepted?.type !== "assertion.accepted" ||
+    receipt?.type !== "agent.resident-domain.outcome-observed.v1" ||
+    completed?.type !== "agent.resident-domain.completed.v1") return false;
+  const request = prior.find(event => event.id === claim.payload.requestEventId);
+  const decision = prior.find(event => event.id === claim.context.causationId);
+  if (request?.type !== "agent.resident-domain.requested.v1" ||
+    decision?.type !== "agent.resident-domain.human-approved.v1") return false;
+  const locator = request.payload.logicalLocator;
+  const proposal = prior.find(event => event.id === accepted.context.causationId);
+  const authorization = {
+    authorizationKind: "human-approval",
+    decisionEventId: decision.id,
+    approvedBy: decision.payload.approvedBy,
+    approvedPreviewHash: request.payload.previewHash
+  };
+  return isExactResidentLocatorIdentity(locator, binding) &&
+    locator.toolId === "ontology.assertion.accept" && locator.toolVersion === "0.1.0" &&
+    request.payload.requiredApprovalClass === "ledger-review" &&
+    request.payload.sideEffectClass === "ledger-review" &&
+    decision.payload.decisionEventId === decision.id && decision.payload.requestEventId === request.id &&
+    decision.payload.approvedPreviewHash === request.payload.previewHash &&
+    decision.context.causationId === request.id && decision.streamId === request.streamId &&
+    isDeepStrictEqual(decision.payload.logicalLocator, locator) &&
+    proposal?.type === "assertion.proposed" && request.payload.sourceEventIds.includes(proposal.id) &&
+    accepted.streamId === proposal.streamId && accepted.sequence === proposal.sequence + 1 &&
+    accepted.payload.assertionId === proposal.payload.assertionId &&
+    accepted.payload.acceptedBy === decision.payload.approvedBy &&
+    isDeepStrictEqual(accepted.context.actor, decision.context.actor) &&
+    [claim, receipt, completed].every((event, index) =>
+      event.streamId === request.streamId && event.sequence === decision.sequence + index + 1 &&
+      event.payload.requestEventId === request.id &&
+      isDeepStrictEqual(event.payload.logicalLocator, locator) &&
+      isDeepStrictEqual(event.payload.authorization, authorization)
+    ) &&
+    receipt.context.causationId === claim.id && receipt.payload.executionClaimEventId === claim.id &&
+    receipt.payload.catalogOrdinal === 4 &&
+    receipt.payload.implementationRevision === "accepted-graph-assertion-review.adapter.v1" &&
+    receipt.payload.evidenceMode === "new-ledger-events" && receipt.payload.outcomeDisposition === "completed" &&
+    isDeepStrictEqual(receipt.payload.domainEventIds, [accepted.id]) &&
+    completed.context.causationId === receipt.id && completed.payload.executionClaimEventId === claim.id &&
+    completed.payload.outcomeReceiptEventId === receipt.id;
+}
+
+function turnScope(events: readonly KnowledgeEvent[], binding: ResidentLoopFactoryBinding) {
+  return {
+    events,
+    workspaceId: binding.provider.workspaceId,
+    taskId: binding.handoff.taskId,
+    runId: binding.handoff.runId,
+    policyVersion: binding.provider.policyVersion,
+    policyDigest: binding.provider.policyDigest,
+    claimOrdinal: events[binding.provider.highWaterOrdinal - 1]?.type === "agent.provider.mounted-authorized.v1"
+      ? mountedSourcedTurnClaimOrdinal(events, binding.provider.highWaterOrdinal) : binding.provider.highWaterOrdinal
+  };
 }
 
 function isExactResidentIdentity(
@@ -1417,7 +1531,7 @@ async function suspendAndReleaseResidentPrefix(
     return unavailableResidentLoop(owner);
   }
   const currentEnough = consumed.kind === "current"
-    ? sameResidentCurrentness(consumed.state, snapshot)
+    ? await sameResidentCurrentness(consumed.state, snapshot)
     : sameResidentMountedIdentity(
         { owner: consumed.state.owner, snapshot: consumed.state.snapshot },
         snapshot
@@ -1502,6 +1616,90 @@ async function reclaimResidentSuspension(
     return undefined;
   }
   return issueCurrentness(owner, afterClaim);
+}
+
+async function reauthorizeAcceptedGraphApproval(
+  owner: ResidentLoopBoundState,
+  anchor: unknown,
+  token: OpaqueResidentLoopCurrentnessToken
+): Promise<unknown> {
+  const issued = issuedResidentCurrentness.get(token);
+  const locator = normalizeResidentSuspensionLocator(anchor);
+  const snapshot = await owner.mounted.readSnapshot();
+  if (issued?.owner !== owner || !await sameResidentCurrentness(issued, snapshot) ||
+    locator.taskId !== owner.binding.handoff.taskId ||
+    locator.attemptId !== owner.binding.handoff.attemptId ||
+    locator.runId !== owner.binding.handoff.runId) {
+    throw new Error("Resident graph approval recovery requires current mounted authority.");
+  }
+  const checkpoint = await readResidentCheckpointByLocator(owner, locator);
+  assertResidentCheckpointBinding(owner, checkpoint.payload, snapshot);
+  const instruction = checkpoint.payload.residentLoopSuspension;
+  if (instruction?.suspensionCategory !== "approval-required" ||
+    !await residentReclaimIsEligible(owner, checkpoint, snapshot)) {
+    throw new Error("Resident graph approval recovery requires an eligible released approval wait.");
+  }
+  const original = snapshot.events.find((event): event is ResidentClaimEvent =>
+    event.type === "agent.task.orchestration.claimed" && event.id === instruction.orchestrationClaimEventId
+  );
+  const tail = snapshot.events.filter((event) =>
+    event.streamId === checkpoint.streamId && event.sequence > checkpoint.sequence
+  );
+  const [release, reclaim] = tail;
+  const request = snapshot.events.find((event) =>
+    event.id === instruction.requestEventId && event.type === "agent.resident-domain.requested.v1"
+  );
+  const approval = snapshot.events.find((event) =>
+    event.type === "agent.resident-domain.human-approved.v1" && event.streamId === request?.streamId
+  );
+  if (
+    tail.length !== 2 || original === undefined ||
+    release?.type !== "agent.task.orchestration.released" || reclaim?.type !== "agent.task.orchestration.claimed" ||
+    !matchesResidentGraphReclaim(owner, checkpoint, original, release, reclaim) ||
+    Date.parse(reclaim.payload.leaseExpiresAt) <= Date.parse(owner.mounted.input.now()) ||
+    Date.parse(instruction.resumptionDeadlineAt) <= Date.parse(owner.mounted.input.now()) ||
+    request?.type !== "agent.resident-domain.requested.v1" || approval === undefined
+  ) {
+    throw new Error("Resident graph approval recovery lacks its exact live reclaim and decision.");
+  }
+  owner.refreshGatewayCurrentness(snapshot);
+  const operation = Reflect.get(owner.gateway, "reauthorizeAcceptedGraphApproval");
+  if (typeof operation !== "function") {
+    throw new Error("Resident graph recovery gateway is unavailable.");
+  }
+  return await Reflect.apply(operation, owner.gateway, [request.payload.logicalLocator, request.id, approval.id]);
+}
+
+function matchesResidentGraphReclaim(
+  owner: ResidentLoopBoundState,
+  checkpoint: ResidentCheckpointEvent,
+  original: ResidentClaimEvent,
+  release: ResidentReleaseEvent,
+  reclaim: ResidentClaimEvent
+): boolean {
+  const originalClaim = original.payload;
+  const nextClaim = reclaim.payload;
+  const instruction = checkpoint.payload.residentLoopSuspension;
+  const worker = owner.mounted.input.actor;
+  return instruction?.suspensionCategory === "approval-required" &&
+    worker.kind === "agent" &&
+    release.streamId === checkpoint.streamId && release.sequence === checkpoint.sequence + 1 &&
+    release.payload.releaseReason === "resident-loop-suspended" &&
+    release.payload.checkpointEventId === checkpoint.id && release.payload.claimEventId === original.id &&
+    release.payload.releasedBy === worker.id && isDeepStrictEqual(release.context.actor, worker) &&
+    reclaim.streamId === checkpoint.streamId && reclaim.sequence === release.sequence + 1 &&
+    nextClaim.taskId === originalClaim.taskId && nextClaim.runType === originalClaim.runType &&
+    nextClaim.attemptId === originalClaim.attemptId && nextClaim.retryGeneration === originalClaim.retryGeneration &&
+    nextClaim.leaseClaimGeneration === originalClaim.leaseClaimGeneration + 1 &&
+    nextClaim.workerId === worker.id && isDeepStrictEqual(reclaim.context.actor, worker) &&
+    nextClaim.causationEventId === release.id && reclaim.context.causationId === release.id &&
+    reclaim.context.correlationId === checkpoint.context.correlationId &&
+    nextClaim.claimedAt === reclaim.context.occurredAt &&
+    Date.parse(nextClaim.claimedAt) >= Date.parse(release.payload.releasedAt) &&
+    Date.parse(nextClaim.leaseExpiresAt) === Date.parse(nextClaim.claimedAt) + maximumWakeSupervisorLeaseDurationMs &&
+    nextClaim.idempotencyKey === `resident-loop-reclaim:${originalClaim.taskId}:${originalClaim.attemptId}:${nextClaim.leaseClaimGeneration}` &&
+    isDeepStrictEqual(nextClaim.selectedOrderingPosition, originalClaim.selectedOrderingPosition) &&
+    isDeepStrictEqual(nextClaim.activeBudgetSnapshot, originalClaim.activeBudgetSnapshot);
 }
 
 function residentWorkIsIneligible(
@@ -2061,18 +2259,30 @@ async function assertResidentSuspensionPrefix(
 
   const residentTail = residentStream.slice(observationIndex + 1);
   const orchestrationTail = orchestration.slice(checkpointIndex + 1);
+  const [releaseEvent, reclaimEvent] = orchestrationTail;
+  const original = orchestration.find((event): event is ResidentClaimEvent =>
+    event.type === "agent.task.orchestration.claimed" && event.id === instruction.orchestrationClaimEventId
+  );
+  const hasGraphReclaim = orchestrationTail.length === 2 &&
+    releaseEvent?.type === "agent.task.orchestration.released" &&
+    reclaimEvent?.type === "agent.task.orchestration.claimed" &&
+    original !== undefined &&
+    matchesResidentGraphReclaim(owner, checkpoint, original, releaseEvent, reclaimEvent) &&
+    (await owner.mounted.ledger.readAll()).some((event) =>
+      event.id === instruction.requestEventId && event.type === "agent.resident-domain.requested.v1" &&
+      event.payload.logicalLocator.toolId === "ontology.assertion.accept" &&
+      event.payload.logicalLocator.toolVersion === "0.1.0"
+    );
   if (
     residentTail.length > 2 ||
-    orchestrationTail.length > 1 ||
+    (orchestrationTail.length > 1 && !hasGraphReclaim) ||
     residentTail.some((event, index) =>
       index === 0
         ? event.type !== "agent.resident-loop.suspended.v2"
         : event.type !== "agent.resident-loop.result.recorded.v2"
     ) ||
-    orchestrationTail.some((event) =>
-      event.type !== "agent.task.orchestration.released"
-    ) ||
-    (orchestrationTail.length === 1 && residentTail.length !== 2)
+    (releaseEvent !== undefined && releaseEvent.type !== "agent.task.orchestration.released") ||
+    (releaseEvent !== undefined && residentTail.length !== 2)
   ) {
     throw new Error("resident-loop target prefix has an invalid order or extra suffix");
   }
@@ -2300,11 +2510,11 @@ function normalizeResidentFactoryBinding(value: unknown): ResidentLoopFactoryBin
   });
 }
 
-function assertResidentFactoryBindingCurrent(
+async function assertResidentFactoryBindingCurrent(
   binding: ResidentLoopFactoryBinding,
   snapshot: ResidentAuthoritySnapshot,
   mounted: MountedResidentStoreState
-): void {
+): Promise<void> {
   const facts = snapshot.facts;
   if (
     snapshot.activeLockIds.length > 0 ||
@@ -2328,27 +2538,54 @@ function assertResidentFactoryBindingCurrent(
     event.payload.retryGeneration === binding.handoff.retryGeneration &&
     event.payload.runType === binding.handoff.runType
   );
+  const sourceTail = snapshot.events.slice(binding.provider.highWaterOrdinal)
+    .filter((event) => !wakeLifecycleTypes.has(event.type as MountedWakeLifecycleEventType));
+  const artifacts = new FileBlobStore(join(mounted.binding.derivativeRoot, "mounted-sourced-turns"));
+  if (anchor?.type === "agent.provider.mounted-authorized.v1") {
+    const bootstrap = await verifyMountedSourcedTurnBootstrap({
+      ...turnScope(snapshot.events, binding),
+      authorizationOrdinal: binding.provider.highWaterOrdinal,
+      readPacket: hash => artifacts.get(hash)
+    });
+    const now = Date.parse(mounted.input.now());
+    if (bootstrap?.authorization === anchor && sourceTail.length === 0 &&
+      anchor.id === binding.provider.highWaterMark &&
+      bootstrap.claim.streamId === orchestrationStreamId(binding.handoff.taskId, binding.handoff.runType) &&
+      claims.at(-1) === bootstrap.claim && claims.length === bootstrap.claim.payload.leaseClaimGeneration &&
+      hasExactSourcedTransferAdmission(snapshot.events, bootstrap.claim) &&
+      Date.parse(bootstrap.claim.payload.claimedAt) <= now && Date.parse(bootstrap.claim.payload.leaseExpiresAt) > now &&
+      hasExactResidentFactoryAuthorityAgreement(binding, snapshot) &&
+      isDeepStrictEqual(await mounted.readSnapshot(), snapshot)) return;
+    throw new Error("resident factory authority binding requires an exact mounted first-turn authorization");
+  }
+  const recovered = claims.length >= 2 && sourceTail.length === 0
+    ? await readExactResidentGraphReclaim(snapshot.events, binding.handoff, binding.provider.highWaterMark, {
+      ...turnScope(snapshot.events, binding), readPacket: hash => artifacts.get(hash)
+    })
+    : undefined;
+  const recoveredAt = recovered === undefined ? NaN : Date.parse(mounted.input.now());
   if (
     anchor?.type !== "agent.task.orchestration.claimed" ||
     anchor.id !== binding.provider.highWaterMark ||
-    claims.length !== 1 ||
-    claims[0]?.id !== anchor.id ||
     anchor.streamId !== orchestrationStreamId(
       binding.handoff.taskId,
       binding.handoff.runType
     ) ||
     !hasExactResidentFactoryAuthorityAgreement(binding, snapshot) ||
-    !hasExactCompletedHandoffSourceEnvelope(
-      snapshot.events
-        .slice(binding.provider.highWaterOrdinal)
-        .filter((event) =>
-          !wakeLifecycleTypes.has(
-            event.type as MountedWakeLifecycleEventType
-          )
-        ),
-      anchor,
-      binding
-    )
+    !(recovered === undefined
+      ? claims.length === 1 && claims[0]?.id === anchor.id &&
+        hasExactCompletedHandoffSourceEnvelope(sourceTail, anchor, binding)
+      : recovered.reclaim.id === anchor.id && claims.at(-2)?.id === recovered.original.id &&
+        claims.at(-1)?.id === anchor.id && claims.length === recovered.reclaim.payload.leaseClaimGeneration &&
+        isDeepStrictEqual(recovered.worker, mounted.input.actor) &&
+        Date.parse(anchor.payload.claimedAt) <= recoveredAt &&
+        Date.parse(anchor.payload.leaseExpiresAt) > recoveredAt &&
+        Date.parse(recovered.deadline) > recoveredAt &&
+        recovered.plan.payload.workspaceId === binding.provider.workspaceId &&
+        recovered.plan.payload.policy.policyVersion === binding.provider.policyVersion &&
+        isDeepStrictEqual(recovered.plan.payload.authority, {
+          ...binding.handoff.authorityBinding, ledgerHighWaterEventId: recovered.authorityAnchor
+        }) && isDeepStrictEqual(await mounted.readSnapshot(), snapshot))
   ) {
     throw new Error("resident factory authority binding requires one exact mounted orchestration claim");
   }
@@ -2518,7 +2755,12 @@ function completeResidentCheckpointClaimFields(
     throw new Error("resident-loop checkpoint input lacks its exact strict instruction");
   }
   const instruction = rawInstruction as Readonly<Record<string, unknown>>;
-  const observed = snapshot.facts.observedActiveClaim;
+  const { binding } = owner;
+  const original = snapshot.events[binding.provider.highWaterOrdinal - 1];
+  const observed = original?.type === "agent.provider.mounted-authorized.v1"
+    ? activeClaimFromEvents(snapshot.events, snapshot.facts.workspaceId, owner.mounted.input.supervisorEpoch,
+      owner.mounted.input.now, snapshot.events[mountedSourcedTurnClaimOrdinal(snapshot.events, binding.provider.highWaterOrdinal) - 1]?.id)
+    : snapshot.facts.observedActiveClaim;
   if (
     observed === undefined ||
     observed.workspaceId !== owner.binding.provider.workspaceId ||
@@ -2537,13 +2779,13 @@ function completeResidentCheckpointClaimFields(
     throw new Error("resident-loop checkpoint active claim is absent or ambiguous");
   }
   const claim = matchingClaims[0];
-  const binding = owner.binding.handoff;
+  const handoff = binding.handoff;
   if (
-    claim.streamId !== orchestrationStreamId(binding.taskId, binding.runType) ||
-    claim.payload.taskId !== binding.taskId ||
-    claim.payload.attemptId !== binding.attemptId ||
-    claim.payload.runType !== binding.runType ||
-    claim.payload.retryGeneration !== binding.retryGeneration ||
+    claim.streamId !== orchestrationStreamId(handoff.taskId, handoff.runType) ||
+    claim.payload.taskId !== handoff.taskId ||
+    claim.payload.attemptId !== handoff.attemptId ||
+    claim.payload.runType !== handoff.runType ||
+    claim.payload.retryGeneration !== handoff.retryGeneration ||
     claim.payload.workerId !== snapshot.facts.residentId ||
     observed.claimId !== claim.payload.taskId ||
     observed.attemptId !== claim.payload.attemptId ||
@@ -3081,6 +3323,16 @@ function leaseReadback(
   });
 }
 
+export function liveMountedSupervisorLeases(events: readonly KnowledgeEvent[], workspaceId: string, now: string) {
+  const at = normalizedWakeInstant(now, "wake lease acquisition").milliseconds;
+  return events.toReversed().filter((event): event is KnowledgeEventOf<"agent.wake.supervisor.lease.claimed.v1"> =>
+    event.type === "agent.wake.supervisor.lease.claimed.v1" &&
+    event.payload.workspaceId === workspaceId &&
+    !leaseWasDurablyPaused(events, event) &&
+    normalizedWakeInstant(event.payload.leaseExpiresAt, "durable wake lease expiry").milliseconds > at
+  );
+}
+
 function leaseWasDurablyPaused(
   events: readonly KnowledgeEvent[],
   lease: KnowledgeEventOf<"agent.wake.supervisor.lease.claimed.v1">
@@ -3365,10 +3617,11 @@ function activeClaimFromEvents(
   events: readonly KnowledgeEvent[],
   workspaceId: string,
   supervisorEpoch: string,
-  now: () => string
+  now: () => string,
+  claimEventId?: string
 ): RevalidatedActiveClaimEvidence | undefined {
   const claims = events.filter((event): event is KnowledgeEventOf<"agent.task.orchestration.claimed"> =>
-    event.type === "agent.task.orchestration.claimed"
+    event.type === "agent.task.orchestration.claimed" && (claimEventId === undefined || event.id === claimEventId)
   );
   if (claims.length === 0) return undefined;
   const observedAt = normalizedWakeInstant(now(), "active claim consumption").milliseconds;

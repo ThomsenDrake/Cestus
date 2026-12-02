@@ -8,7 +8,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { AssertionService } from "../../ontology/src/assertion-service.js";
 import type { KnowledgeEvent, KnowledgeEventOf } from "../../ontology/src/contracts.js";
 import type { EventLedger } from "../../ontology/src/event-ledger.js";
-import { SQLiteEventLedger } from "../../ontology/src/sqlite-event-ledger.js";
+import { hasPrecommitGuardedAppend, SQLiteEventLedger } from "../../ontology/src/sqlite-event-ledger.js";
 import { createPortableWorkspace } from "../../workspace/src/index.js";
 import dispatcherDefault from "../../agent/src/domain-execution-dispatcher.js";
 import { hashAgentToolPreview } from "../../agent/src/tool-gateway.js";
@@ -28,6 +28,7 @@ import {
   type WakeSupervisorRuntimeInput
 } from "../src/wake-supervisor-runtime.js";
 import { resolveLocalRuntimeConfig } from "../src/config.js";
+import { createLocalRuntimeHttpHandler } from "../src/http-handler.js";
 import { createSqlitePrrRuntime, type LocalRuntimeHandle } from "../src/runtime-factory.js";
 
 type BindResidentLoopCapabilitiesForFactoryTransition = (
@@ -1412,6 +1413,150 @@ describe("wake supervisor runtime", () => {
       .toEqual(["agent.task.orchestration.claimed"]);
   });
 
+  it("records an authenticated cockpit decision for an exact released graph review", async () => {
+    const released = await seededResidentPrefix("reclaim-cockpit-approved", 4, "approval-required");
+    const checkpoint = released.checkpoint.payload.residentLoopSuspension!;
+    const request = (await released.handle.ledger.readAll()).find(
+      (event) => event.id === checkpoint.requestEventId
+    );
+    if (request?.type !== "agent.resident-domain.requested.v1") throw new Error("Missing graph request");
+    const actor = { id: "actor_wake_resident", kind: "human" as const, label: "Wake resident authority" };
+    const token = "disposable-graph-approval-test-token";
+    const decisionAt = "2026-07-16T00:00:00.001Z";
+    const config = released.handle.config;
+    const handler = createLocalRuntimeHttpHandler({
+      config: { ...config, http: { ...config.http, authRequired: true, authToken: token } },
+      actor,
+      now: () => decisionAt
+    });
+    const headers = { authorization: `Bearer ${token}` };
+    const toolRequestId = request.payload.logicalLocator.toolRequestId;
+    const url = `/api/agent/approvals/${toolRequestId}/approve`;
+    const rationale = "The cited evidence supports the proposed assertion.";
+    const body = JSON.stringify({ approvedPreviewHash: request.payload.previewHash, rationale });
+    try {
+      expect((await handler({ method: "POST", url, body })).status).toBe(401);
+      const cockpit = await handler({ method: "GET", url: "/api/agent/approvals", headers });
+      expect(JSON.parse(cockpit.body)).toMatchObject({
+        queue: { pending: [expect.objectContaining({
+          toolRequestId, taskId: released.taskId, previewHash: request.payload.previewHash
+        })] }
+      });
+      const before = await released.handle.ledger.readAll();
+      expect((await handler({
+        method: "POST", url, headers,
+        body: JSON.stringify({ approvedPreviewHash: residentHash("0"), rationale })
+      })).status).toBe(409);
+      expect((await handler({ method: "POST", url, headers, body })).status).toBe(200);
+      expect((await handler({ method: "POST", url, headers, body })).status).toBe(409);
+      const decisions = (await released.handle.ledger.readAll()).slice(before.length);
+      expect(decisions).toEqual([
+        expect.objectContaining({
+          type: "agent.resident-domain.human-approved.v1",
+          context: expect.objectContaining({ actor, causationId: request.id }),
+          payload: expect.objectContaining({
+            requestEventId: request.id, approvedBy: actor.id,
+            approvedPreviewHash: request.payload.previewHash, rationale, decisionEventId: decisions[0]?.id
+          })
+        })
+      ]);
+      released.setNow(decisionAt);
+      const authority = released.capabilities.mountedAuthority;
+      await expect(authority.reclaimAndReverify(released.locator))
+        .resolves.toMatchObject({ schemaVersion: "resident-loop-currentness-token.v1" });
+      const afterReclaim = await released.handle.ledger.readAll();
+      await expect(authority.recoverSuspensionPrefix(released.locator)).resolves.toEqual(released.readback);
+      const reclaimed = await authority.reclaimAndReverify(released.locator);
+      if (reclaimed === undefined) throw new Error("Graph approval could not be reclaimed");
+      expect(await released.handle.ledger.readAll()).toEqual(afterReclaim);
+      const gateway = released.capabilities.gateway as {
+        executeFreshAuthorized(value: unknown): Promise<unknown>;
+      };
+      await expect(released.capabilities.mountedAuthority.reauthorizeAcceptedGraphApproval(
+        { ...released.locator, runId: "run_other" }, reclaimed
+      )).rejects.toThrow(/current mounted authority/);
+      const stage = await released.capabilities.mountedAuthority.reauthorizeAcceptedGraphApproval(released.locator, reclaimed);
+      const duplicateStage = await released.capabilities.mountedAuthority.reauthorizeAcceptedGraphApproval(released.locator, reclaimed);
+      const result = await gateway.executeFreshAuthorized(stage);
+      expect(result).toMatchObject({ stage: "completed", requestEventId: request.id });
+      await expect(gateway.executeFreshAuthorized(stage)).rejects.toThrow(/freshly issued/);
+      await expect(gateway.executeFreshAuthorized(duplicateStage)).rejects.toThrow();
+      await expect(released.capabilities.mountedAuthority.reauthorizeAcceptedGraphApproval(released.locator, reclaimed))
+        .rejects.toThrow();
+      const completedEvents = (await released.handle.ledger.readAll()).slice(before.length);
+      expect(completedEvents.filter((event) => event.type === "assertion.accepted")).toHaveLength(1);
+      expect(completedEvents.filter((event) => event.type === "agent.resident-domain.execution-claimed.v1"))
+        .toHaveLength(1);
+    } finally {
+      await handler.close();
+    }
+  });
+
+  it.each(["exact", "extra-claim", "foreign-worker"] as const)(
+    "freshly binds the graph review only for its exact reclaim (%s)",
+    async (variant) => {
+      const released = await seededResidentPrefix(`fresh-bind-${variant}`, 4, "approval-required", {
+        runType: "timeline-builder"
+      });
+      const reclaimedAt = "2026-07-16T00:04:59.000Z";
+      await appendResidentApprovalDecision(released, "valid", reclaimedAt);
+      released.setNow(reclaimedAt);
+      await expect(released.capabilities.mountedAuthority.reclaimAndReverify(released.locator))
+        .resolves.toMatchObject({ schemaVersion: "resident-loop-currentness-token.v1" });
+      const reclaim = (await released.handle.ledger.readStream(released.claim.streamId)).at(-1);
+      if (reclaim?.type !== "agent.task.orchestration.claimed") throw new Error("Expected a durable reclaim");
+      if (variant === "extra-claim") {
+        const { id, sequence: _sequence, ...event } = reclaim;
+        await released.handle.ledger.append({
+          ...event,
+          context: { ...event.context, causationId: id },
+          payload: { ...event.payload, leaseClaimGeneration: 3, causationEventId: id, idempotencyKey: "competing-claim" }
+        });
+      }
+      await released.composition.stop();
+      const fresh = createResidentLoopFactoryComposition(Object.freeze({
+        ...released.compositionInput,
+        supervisorEpoch: `epoch_fresh_${variant}`,
+        now: () => "2026-07-16T00:05:01.000Z",
+        actor: variant === "foreign-worker"
+          ? Object.freeze({ ...released.compositionInput.actor, id: "agent_foreign_wake" })
+          : released.compositionInput.actor,
+        createSafeId: (kind: "lease" | "diagnostic" | "reconciliation") => `${kind}_fresh_${variant}`
+      }));
+      try {
+        await fresh.start();
+        const operation = issueMountedArtifactAuthorityOperationForFactory(fresh.wakeRuntime);
+        const handoff = createPortableMountedAgentArtifactStoreProducer(operation).bind({
+          taskId: released.taskId, attemptId: released.attemptId, approvedRunId: released.runId,
+          runType: released.runType, retryGeneration: 0
+        });
+        if (variant === "extra-claim") {
+          await expect(handoff).rejects.toThrow(/handoff.*authority/i);
+          return;
+        }
+        const binding = await fresh.bind(Object.freeze({
+          providerAuthority: issueMountedProviderAuthority(Object.freeze({ operation })),
+          handoffAuthorityWitness: (await handoff).binding.authorityWitness
+        }));
+        expect(binding.provider.highWaterMark).toBe(reclaim.id);
+        const domain = await dispatcherDefault.createPackageOwnedResidentDomainExecutionCapability(
+          released.domainExecutionBinding
+        );
+        const bound = bindResidentLoopCapabilitiesForFactory(fresh.wakeRuntime, binding, domain, released.handle);
+        if (variant === "foreign-worker") {
+          await expect(bound).rejects.toThrow(/exact mounted orchestration claim/i);
+        } else {
+          const capabilities = await bound;
+          await expect(capabilities.mountedAuthority.reclaimAndReverify(released.locator))
+            .resolves.toMatchObject({ schemaVersion: "resident-loop-currentness-token.v1" });
+          expect((await released.handle.ledger.readStream(released.claim.streamId)).at(-1)?.id).toBe(reclaim.id);
+        }
+      } finally {
+        await fresh.stop();
+      }
+    }
+  );
+
   it("reclaims unknown outcome only from the exact reread-only nonexecutable claimed stage", async () => {
     const released = await seededResidentPrefix(
       "reclaim-effect-unknown",
@@ -1566,7 +1711,8 @@ async function residentFixture(
     }>;
     readonly handle: LocalRuntimeHandle;
     readonly ledgerProbe: ReturnType<typeof instrumentResidentLedger>;
-  }) => void | Promise<void>
+  }) => void | Promise<void>,
+  runType: "evidence-triage" | "timeline-builder" = "evidence-triage"
 ) {
   const root = mkdtempSync(join(tmpdir(), "cestus-wake-resident-"));
   directories.push(root);
@@ -1597,7 +1743,6 @@ async function residentFixture(
   const taskId = `task_wake_resident_${suffix}`;
   const attemptId = `attempt_${"a".repeat(64)}`;
   const runId = `run_wake_resident_${suffix}`;
-  const runType = "evidence-triage" as const;
   const identity = (await handle.ledger.readAll()).find(
     (event) => event.type === "agent.identity.initialized"
   );
@@ -1727,6 +1872,7 @@ async function residentFixture(
     policyDigest: `sha256:${"a".repeat(64)}` as const,
     lockStateDigest: `sha256:${"b".repeat(64)}` as const
   });
+  let observedAt = "2026-07-16T00:00:00.000Z";
   const compositionInput = Object.freeze({
     runtimeHandle: handle,
     actor: Object.freeze({
@@ -1736,7 +1882,7 @@ async function residentFixture(
     }),
     supervisorEpoch: `epoch_wake_resident_${suffix}`,
     policy,
-    now: () => "2026-07-16T00:00:00.000Z",
+    now: () => observedAt,
     createSafeId: (kind: "lease" | "diagnostic" | "reconciliation") =>
       `${kind}_wake_resident_${suffix}`
   });
@@ -1798,16 +1944,19 @@ async function residentFixture(
   return Object.freeze({
     handle,
     composition,
+    compositionInput,
     factoryBindInput,
     binding,
     domainExecution,
+    domainExecutionBinding,
     domainPreviewPort,
     taskId,
     attemptId,
     runId,
     runType,
     claim,
-    ledgerProbe
+    ledgerProbe,
+    setNow: (value: string) => { observedAt = value; }
   });
 }
 
@@ -1847,8 +1996,8 @@ const residentPrefixTypes = Object.freeze([
   "agent.task.orchestration.released"
 ] as const);
 
-async function issuedResidentFixture(suffix: string) {
-  const mounted = await residentFixture(suffix);
+async function issuedResidentFixture(suffix: string, runType?: "evidence-triage" | "timeline-builder") {
+  const mounted = await residentFixture(suffix, undefined, runType);
   const capabilities = await bindResidentLoopCapabilitiesForFactory(
     mounted.composition.wakeRuntime,
     mounted.binding,
@@ -2119,7 +2268,7 @@ async function residentSuspensionMaterial(
     taskId: mounted.taskId,
     attemptId: mounted.attemptId,
     runId: mounted.runId,
-    runMode: "evidence-triage" as const,
+    runMode: mounted.runType,
     workflowDescriptor: {
       workflowDescriptorId: "workflow_evidence_triage",
       workflowDescriptorVersion: "v1",
@@ -2831,6 +2980,7 @@ async function seededResidentPrefix(
     | "provider-unavailable"
     | "effect-outcome-unknown" = "context-stale",
   options: {
+    readonly runType?: "timeline-builder";
     readonly unknownOutcomeMutation?:
       | "locator"
       | "capability"
@@ -2841,7 +2991,7 @@ async function seededResidentPrefix(
       | "terminal";
   } = {}
 ) {
-  const mounted = await issuedResidentFixture(suffix);
+  const mounted = await issuedResidentFixture(suffix, options.runType);
   const baseMaterial = await residentSuspensionMaterial(
     mounted,
     suspensionCategory,
@@ -3452,7 +3602,8 @@ async function appendResidentApprovalDecision(
     | "wrong-request"
     | "wrong-preview"
     | "duplicate"
-    | "multiple" = "valid"
+    | "multiple" = "valid",
+  guardedAt?: string
 ) {
   const instruction = mounted.checkpoint.payload.residentLoopSuspension!;
   const request = (await mounted.handle.ledger.readAll()).find(
@@ -3476,7 +3627,7 @@ async function appendResidentApprovalDecision(
     const decisionEventId = mutation === "duplicate" || ordinal === 1
       ? `evt_wake_resident_reclaim_decision_${mounted.taskId}`
       : `evt_wake_resident_reclaim_second_decision_${mounted.taskId}`;
-    return await mounted.handle.ledger.append({
+    const event = {
       type: "agent.resident-domain.human-approved.v1",
       version: 1,
       streamId: request.streamId,
@@ -3488,11 +3639,11 @@ async function appendResidentApprovalDecision(
             ? "Resident request author"
             : "Wake resident reviewer"
         },
-        occurredAt: mutation === "stale"
+        occurredAt: guardedAt ?? (mutation === "stale"
           ? "2026-07-15T23:59:59.000Z"
           : mutation === "expired"
             ? "2026-07-16T02:00:00.000Z"
-            : "2026-07-16T00:30:00.000Z",
+            : "2026-07-16T00:30:00.000Z"),
         causationId: request.id,
         correlationId: request.payload.correlationId,
         coreVersion: "0.1.0",
@@ -3512,7 +3663,11 @@ async function appendResidentApprovalDecision(
           ? residentHash("e")
           : request.payload.previewHash
       }
-    });
+    } as const;
+    const ledger = mounted.handle.ledger;
+    if (guardedAt === undefined) return await ledger.append(event);
+    if (!hasPrecommitGuardedAppend(ledger)) throw new Error("Expected a guarded SQLite ledger");
+    return await ledger.appendWithPrecommitGuard(event, {}, () => {});
   };
   const decisions = [await append(1)];
   if (mutation === "duplicate" || mutation === "multiple") {

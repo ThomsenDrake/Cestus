@@ -23,6 +23,8 @@ import {
   type SpecialistWorkflowHandoffDto
 } from "../../agent/src/index.js";
 import { buildResidentPlanObservationProjectionV2 } from "../../agent/src/plan-observation-projection.js";
+import { sourcedTurnTransferToolId } from "../../agent/src/sourced-investigation-turn-transfer.js";
+import { sourcedTurnPacketPreviewSchema } from "../../agent/src/approval-cockpit.js";
 import type { ActorRef, AppendableKnowledgeEvent, KnowledgeEvent } from "../../ontology/src/contracts.js";
 import { FileBlobStore } from "../../ontology/src/blob-store.js";
 import { mountedWorkspaceCapabilities, type MountedWorkspace } from "../../ingestion/src/mount-contract.js";
@@ -46,6 +48,7 @@ import {
 } from "./agent-runtime-mounted-task.js";
 import type { LocalRuntimeHandle } from "./runtime-factory.js";
 import { serializeMountedTaskArtifactEffect } from "./mounted-task-effect-coordination.js";
+import { decideResidentGraphApproval, readResumableSourcedGraphApproval, residentGraphApprovalCockpitInput } from "./resident-graph-approval.js";
 import {
   inspectPortableWorkspaceCurrentness,
   ResidentSourcedInvestigationLeaseUnavailableError,
@@ -76,6 +79,12 @@ export interface HandleAgentHttpRouteInput {
   readonly actor: ActorRef;
   readonly now: () => string;
   readonly supervision?: ResidentSupervisionRuntime | undefined;
+  readonly sourcedTurnApproval?: (
+    request: Extract<KnowledgeEvent, { type: "agent.tool.requested" }>, actor: ActorRef, decision: "approve" | "deny" | "preview"
+  ) => Promise<(() => Promise<unknown>) | undefined>;
+  readonly sourcedGraphApproval?: (
+    approval: Extract<KnowledgeEvent, { type: "agent.resident-domain.human-approved.v1" }>
+  ) => Promise<void>;
   readonly agentRuntimeFactory?: LocalAgentRuntimeFactory;
   readonly mountedTaskAdmissionPrecommitForTest?: (() => void) | undefined;
 }
@@ -318,6 +327,22 @@ export async function handleAgentHttpRoute(
       if (input.supervision === undefined) {
         return json(503, supervisionUnavailableDiagnostic());
       }
+      if (path.endsWith("/resume") && input.sourcedGraphApproval !== undefined) {
+        const events = await input.handle.ledger.readAll();
+        for (const event of events) {
+          if (event.type !== "agent.resident-domain.human-approved.v1" || event.payload.approvedBy !== input.actor.id) continue;
+          const approval = readResumableSourcedGraphApproval(
+            events, event.payload.logicalLocator.toolRequestId, input.actor, event.payload.approvedPreviewHash, input.now()
+          );
+          if (approval?.id === event.id) {
+            try {
+              await input.sourcedGraphApproval(approval);
+            } catch {
+              continue;
+            }
+          }
+        }
+      }
       const snapshot = path.endsWith("/pause")
         ? await input.supervision.pause()
         : await input.supervision.resume();
@@ -393,13 +418,13 @@ export async function handleAgentHttpRoute(
     }
 
     if (input.request.method === "GET" && path === "/api/agent/approvals") {
-      return json(200, await approvalCockpit(runtime));
+      return json(200, await approvalCockpit(runtime, input, true), true);
     }
 
     const approvalRoute = matchApprovalRoute(path);
     if (approvalRoute !== undefined) {
       if (input.request.method === "GET" && approvalRoute.kind === "detail") {
-        const cockpit = await approvalCockpit(runtime);
+        const cockpit = await approvalCockpit(runtime, input, approvalRoute.toolRequestId);
         const item = approvalItemById(cockpit, approvalRoute.toolRequestId);
         if (item === undefined) {
           return json(404, missingApprovalDiagnostic());
@@ -410,7 +435,7 @@ export async function handleAgentHttpRoute(
           schemaVersion: approvalDetailSchemaVersion,
           generatedAt: cockpit.generatedAt,
           item
-        });
+        }, true);
       }
 
       if (
@@ -446,29 +471,46 @@ export async function handleAgentHttpRoute(
           if (approvalItem === undefined) {
             return json(404, missingApprovalDiagnostic());
           }
-          if (!approvalItemIsCurrentlyApprovable(cockpit, approvalItem)) {
+          const committed = input.sourcedGraphApproval === undefined ? undefined : readResumableSourcedGraphApproval(
+            snapshotEvents, approvalRoute.toolRequestId, input.actor, decision.approvedPreviewHash, input.now()
+          );
+          if (committed === undefined && !approvalItemIsCurrentlyApprovable(cockpit, approvalItem)) {
             return json(409, blockedApprovalDiagnostic());
           }
 
           try {
             await assertBoundResidentSourceBoundaryCurrent(input.handle, snapshotEvents, approvalRoute.toolRequestId);
+            const requested = snapshotEvents.find(event => event.type === "agent.tool.requested" &&
+              event.payload.toolRequestId === approvalRoute.toolRequestId);
+            const resumeSourcedTurn = requested?.type === "agent.tool.requested"
+              ? await input.sourcedTurnApproval?.(requested, input.actor, "approve") : undefined;
             const gateway = createAgentToolGateway({
               ledger: input.handle.ledger,
               actor: localApprovalGatewayActor,
               now: input.now
             });
-            const event = await gateway.approveTool({
+            const event = committed ?? await decideResidentGraphApproval({
+              ledger: input.handle.ledger,
+              events: snapshotEvents,
+              toolRequestId: approvalRoute.toolRequestId,
+              actor: input.actor,
+              decision: { kind: "approve", rationale: decision.rationale, previewHash: decision.approvedPreviewHash },
+              now: input.now,
+              assertMounted: () => requirePortableWorkspaceCurrent(input.handle)
+            }) ?? await gateway.approveTool({
               toolRequestId: approvalRoute.toolRequestId,
               approvedPreviewHash: decision.approvedPreviewHash,
               actor: input.actor,
               rationale: decision.rationale,
               expectedGlobalEventCount: snapshotEvents.length
             });
+            if (resumeSourcedTurn !== undefined) await resumeSourcedTurn();
+            if (event.type === "agent.resident-domain.human-approved.v1") await input.sourcedGraphApproval?.(event);
             const result = agentApprovalDecisionResultDtoSchema.parse({
               ok: true,
               schemaVersion: "agent-approval-decision-result.v1",
               eventIds: [event.id],
-              approvalCockpit: await approvalCockpit(runtime)
+              approvalCockpit: await approvalCockpit(runtime, input)
             });
             return json(200, result);
           } catch (error) {
@@ -495,21 +537,34 @@ export async function handleAgentHttpRoute(
 
         try {
           await assertBoundResidentSourceBoundaryCurrent(input.handle, snapshotEvents, approvalRoute.toolRequestId);
+          const requested = snapshotEvents.find(event => event.type === "agent.tool.requested" &&
+            event.payload.toolRequestId === approvalRoute.toolRequestId);
+          const finishSourcedDenial = requested?.type === "agent.tool.requested"
+            ? await input.sourcedTurnApproval?.(requested, input.actor, "deny") : undefined;
           const gateway = createAgentToolGateway({
             ledger: input.handle.ledger,
             actor: localApprovalGatewayActor,
             now: input.now
           });
-          const event = await gateway.denyTool({
+          const event = await decideResidentGraphApproval({
+            ledger: input.handle.ledger,
+            events: snapshotEvents,
+            toolRequestId: approvalRoute.toolRequestId,
+            actor: input.actor,
+            decision: { kind: "deny", rationale: denial.rationale },
+            now: input.now,
+            assertMounted: () => requirePortableWorkspaceCurrent(input.handle)
+          }) ?? await gateway.denyTool({
             toolRequestId: approvalRoute.toolRequestId,
             actor: input.actor,
             rationale: denial.rationale
           });
+          if (finishSourcedDenial !== undefined) await finishSourcedDenial();
           const result = agentApprovalDecisionResultDtoSchema.parse({
             ok: true,
             schemaVersion: "agent-approval-decision-result.v1",
             eventIds: [event.id],
-            approvalCockpit: await approvalCockpit(runtime)
+            approvalCockpit: await approvalCockpit(runtime, input)
           });
           return json(200, result);
         } catch (error) {
@@ -1712,8 +1767,27 @@ function memoryStateFilter(value: string | null): AgentMemoryState | "all" | und
   return value === "all" || isMemoryState(value) ? value : undefined;
 }
 
-async function approvalCockpit(runtime: LocalAgentRuntime) {
-  return buildAgentApprovalCockpit({ status: await runtime.status() });
+async function approvalCockpit(runtime: LocalAgentRuntime, input: HandleAgentHttpRouteInput, includePacket: boolean | string = false) {
+  const status = await runtime.status();
+  const events = await input.handle.ledger.readAll();
+  const cockpit = buildAgentApprovalCockpit(residentGraphApprovalCockpitInput(events, status));
+  if (!includePacket) return cockpit;
+  const pending = await Promise.all(cockpit.queue.pending.map(async item => {
+    if (item.toolId !== sourcedTurnTransferToolId || input.actor.kind !== "human" ||
+      (typeof includePacket === "string" && item.toolRequestId !== includePacket)) return item;
+    const request = events.find(event => event.type === "agent.tool.requested" &&
+      event.payload.toolRequestId === item.toolRequestId);
+    if (request?.type !== "agent.tool.requested") return item;
+    try {
+      const read = await input.sourcedTurnApproval?.(request, input.actor, "preview");
+      if (read === undefined) return item;
+      const packet = sourcedTurnPacketPreviewSchema.parse(await read());
+      return packet.previewHash === item.previewHash ? { ...item, sourcedTurnPacket: packet } : item;
+    } catch {
+      return item;
+    }
+  }));
+  return { ...cockpit, queue: { ...cockpit.queue, pending } };
 }
 
 function approvalCockpitFromEvents(
@@ -1722,8 +1796,8 @@ function approvalCockpitFromEvents(
   identityLifecycle: ResidentIdentityLifecycleDto
 ) {
   const projection = buildAgentProjection(events);
-  return buildAgentApprovalCockpit({
-    status: {
+  return buildAgentApprovalCockpit(
+    residentGraphApprovalCockpitInput(events, {
       schemaVersion: "agent-status.v1",
       generatedAt: now(),
       ...projection.toDto(),
@@ -1733,8 +1807,8 @@ function approvalCockpitFromEvents(
       pendingApprovalCount: [...projection.toolRequests.values()].filter((request) => request.state === "requested").length,
       activeLockCount: [...projection.locks.values()].filter((lock) => lock.state === "active").length,
       diagnostics: []
-    }
-  });
+    })
+  );
 }
 
 function approvalItemById(
@@ -1771,6 +1845,9 @@ function allApprovalItems(cockpit: Awaited<ReturnType<typeof approvalCockpit>>) 
 }
 
 function approvalDecisionErrorResponse(error: unknown): LocalRuntimeResponse {
+  if (error instanceof MountedResidentTaskError) {
+    return json(error.status, diagnostic(error.safeMessage, error.allowedRepairActions));
+  }
   if (error instanceof Error) {
     if (error.message.includes("Tool request was not found.")) {
       return json(404, missingApprovalDiagnostic());
@@ -1836,10 +1913,13 @@ function runtimeDiagnostic(error: {
   return diagnostic(error.message, error.allowedRepairActions ?? []);
 }
 
-function json(status: number, body: unknown): LocalRuntimeResponse {
+function json(status: number, body: unknown, noStore = false): LocalRuntimeResponse {
   return Object.freeze({
     status,
-    headers: Object.freeze({ "content-type": "application/json; charset=utf-8" }),
+    headers: Object.freeze({
+      "content-type": "application/json; charset=utf-8",
+      ...(noStore ? { "cache-control": "no-store" } : {})
+    }),
     body: JSON.stringify(body)
   });
 }

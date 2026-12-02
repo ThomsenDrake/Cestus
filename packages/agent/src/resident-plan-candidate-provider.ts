@@ -1,6 +1,7 @@
 import { isIP } from "node:net";
 import { types } from "node:util";
 import {
+  residentLoopSourcesIncludeAuthority,
   validateKnowledgeEvent,
   validateResidentLoopEventSequence,
   type KnowledgeEvent
@@ -63,6 +64,7 @@ const admissionGenerationIdPattern = /^admission_generation_([0-9]+)$/;
 const handoffMountGenerationPattern = /^admission:[0-9]+$/;
 const mountedAutomaticToolId = "legacy.staging.execute";
 const mountedAutomaticToolVersion = "0.1.0";
+const sourcedGraphReviewToolId = "ontology.assertion.accept";
 const runModes = new Set([
   "evidence-triage", "ontology-bootstrap", "investigation-planner", "prr-negotiation",
   "timeline-builder", "contradiction-finder", "report-builder", "memory-curation"
@@ -222,7 +224,9 @@ function validateUnboundPlan(plan: NormalizedRecord): void {
   validateAuthority(requireRecord(plan, "authority"), plan);
   validateSources(requireArray(plan, "sourceEventIds"), requireArray(plan, "contextPackRefs"));
   const sourceIds = requireArray(plan, "sourceEventIds");
-  if (string(requireRecord(plan, "authority"), "ledgerHighWaterEventId") !== sourceIds[sourceIds.length - 1]) throw unavailable();
+  if (!residentLoopSourcesIncludeAuthority(
+    string(plan, "runMode"), sourceIds, string(requireRecord(plan, "authority"), "ledgerHighWaterEventId")
+  )) throw unavailable();
   validateBudget(requireRecord(plan, "budget"));
   validateUnboundSteps(requireArray(plan, "steps"));
 }
@@ -407,7 +411,7 @@ function validateWorkflow(workflow: NormalizedRecord): void {
 function validatePolicy(policy: NormalizedRecord): void {
   requireExactKeys(policy, ["policyId", "policyVersion", "policyHash"]);
   requirePattern(string(policy, "policyId"), /^agent_policy_[a-zA-Z0-9_-]+$/);
-  safe(string(policy, "policyVersion"));
+  policyVersionString(policy, "policyVersion");
   hash(string(policy, "policyHash"));
 }
 
@@ -545,7 +549,7 @@ function validatePosture(posture: NormalizedRecord, plan: NormalizedRecord, cons
   const mountInstanceId = string(workspace, "mountInstanceId");
   const mountGeneration =
     mountedGeneration(string(workspace, "admissionGenerationId"));
-  const policyVersion = string(workspace, "policyVersion");
+  const policyVersion = policyVersionString(workspace, "policyVersion");
   const policyDigest = string(workspace, "policyDigest");
   const lockStateDigest = string(workspace, "lockStateDigest");
   const highWaterMark = string(workspace, "highWaterMark");
@@ -553,7 +557,7 @@ function validatePosture(posture: NormalizedRecord, plan: NormalizedRecord, cons
     workspaceId !== string(plan, "workspaceId") ||
     !mountInstanceIdPattern.test(mountInstanceId) ||
     mountGeneration !== unclassifiedString(authority, "mountGeneration") ||
-    policyVersion !== string(policy, "policyVersion") ||
+    policyVersion !== policyVersionString(policy, "policyVersion") ||
     policyDigest !== string(policy, "policyHash") ||
     lockStateDigest !== string(authority, "activeLocksHash") ||
     highWaterMark !== string(authority, "ledgerHighWaterEventId") ||
@@ -574,8 +578,8 @@ function validatePosture(posture: NormalizedRecord, plan: NormalizedRecord, cons
   requireExactKeys(binding, ["promptArtifactHash", "approvalPreviewHash"]);
   const providerId = string(selection, "providerId");
   string(selection, "modelId");
-  string(selection, "adapterVersion");
-  const selectionPolicyVersion = string(selection, "selectionPolicyVersion");
+  if (unclassifiedString(selection, "adapterVersion") !== "byok-model-turn.v1") string(selection, "adapterVersion");
+  const selectionPolicyVersion = policyVersionString(selection, "selectionPolicyVersion");
   string(selection, "endpointPolicyId");
   const capabilityId = string(capability, "capabilityId");
   const capabilityVersion = string(capability, "capabilityVersion");
@@ -594,7 +598,7 @@ function validatePosture(posture: NormalizedRecord, plan: NormalizedRecord, cons
   hash(string(binding, "approvalPreviewHash"));
   if (
     providerId !== capabilityId ||
-    selectionPolicyVersion !== string(policy, "policyVersion") ||
+    selectionPolicyVersion !== policyVersionString(policy, "policyVersion") ||
     capabilityVersion !== "agent-provider-capability.v2" ||
     credentialKind !== "api-key-bearer" ||
     feasibilityLane !== "byok" ||
@@ -761,13 +765,18 @@ function validateToolFields(
   const toolId = unclassifiedString(record, "toolId");
   const toolVersion = unclassifiedString(record, "toolVersion");
   if (
-    toolId !== mountedAutomaticToolId ||
+    (toolId !== mountedAutomaticToolId && toolId !== sourcedGraphReviewToolId) ||
     toolVersion !== mountedAutomaticToolVersion
   ) {
     safe(toolId);
     safe(toolVersion);
   }
   return Object.freeze([toolId, toolVersion]);
+}
+
+function policyVersionString(record: NormalizedRecord, key: string): string {
+  const version = unclassifiedString(record, key);
+  return /^agent-identity-policy-(?:initialized|update)\.v1$/.test(version) ? version : string(record, key);
 }
 
 function number(record: NormalizedRecord, key: string): number {

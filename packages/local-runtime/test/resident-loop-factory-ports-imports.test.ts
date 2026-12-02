@@ -1,9 +1,23 @@
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import ts from "typescript";
-import { describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 
 const sourcePath = resolve(process.cwd(), "packages/local-runtime/src/resident-loop-factory-ports.ts");
+const sourcedActivationPath = "packages/local-runtime/src/agent-runtime-mounted-task.ts";
+const activationName = "createResidentBoundedAgentLoopFactory";
+const activationModule = "./resident-loop-factory-ports.js";
+const activationOwner = "runMountedSourcedInvestigationTaskInternal";
+const activationPaths = [
+  sourcedActivationPath,
+  "packages/local-runtime/src/agent-runtime-factory.ts",
+  "packages/local-runtime/src/agent-http-routes.ts",
+  "packages/local-runtime/src/http-handler.ts",
+  "packages/local-runtime/src/operator-status-providers.ts",
+  "packages/local-runtime/src/server.ts"
+];
+const activationAbsolutePaths = activationPaths.map((path) => resolve(process.cwd(), path));
+const agentBarrelPath = resolve(process.cwd(), "packages/agent/src/index.ts");
 const permittedResidentImports = Object.freeze({
   dispatcher: {
     gatewayDefault: "./resident-loop-tool-gateway.js",
@@ -83,17 +97,21 @@ const exactFactoryTypeImportModules = new Set([
 ]);
 
 describe("resident loop factory ports import policy", () => {
+  let program: ts.Program;
+  beforeAll(() => {
+    program = createFactoryProgram(sourcePath, agentBarrelPath, ...activationAbsolutePaths);
+  });
+
   it("keeps the data-only bridge static, named, cycle-free, and outside mounted-authority producers", () => {
     if (!existsSync(sourcePath)) return;
 
-    const program = createFactoryProgram(sourcePath);
     const source = program.getSourceFile(sourcePath);
     expect(source, "factory source must be part of the local TypeScript program").toBeDefined();
     if (source === undefined) throw new Error("factory source is unavailable");
     expectDataOnlyBridgeIsolation(source, program.getTypeChecker());
   });
 
-  it("enforces the exact dispatcher G W H R static import graph with no runtime activation", () => {
+  it("enforces the exact dispatcher G W H R static import graph with only the sourced activation exception", () => {
     expectFactoryOracleControls();
     const paths = {
       dispatcher: resolve(process.cwd(), "packages/agent/src/domain-execution-dispatcher.ts"),
@@ -102,16 +120,8 @@ describe("resident loop factory ports import policy", () => {
       handoff: resolve(process.cwd(), "packages/agent/src/specialist-handoff-projection.ts"),
       factory: sourcePath,
       bounded: resolve(process.cwd(), "packages/agent/src/bounded-agent-loop.ts"),
-      agentBarrel: resolve(process.cwd(), "packages/agent/src/index.ts")
+      agentBarrel: agentBarrelPath
     };
-    const activationPaths = [
-      "packages/local-runtime/src/agent-runtime-factory.ts",
-      "packages/local-runtime/src/agent-http-routes.ts",
-      "packages/local-runtime/src/http-handler.ts",
-      "packages/local-runtime/src/operator-status-providers.ts",
-      "packages/local-runtime/src/server.ts"
-    ];
-    const activationAbsolutePaths = activationPaths.map((path) => resolve(process.cwd(), path));
 
     expect(existsSync(paths.bounded)).toBe(true);
     const sources = Object.fromEntries(
@@ -141,11 +151,6 @@ describe("resident loop factory ports import policy", () => {
       "createResidentLoopToolGateway"
     );
 
-    const program = createFactoryProgram(
-      paths.factory,
-      paths.agentBarrel,
-      ...activationAbsolutePaths
-    );
     const factorySource = program.getSourceFile(paths.factory);
     expect(factorySource, "factory source must be part of the local TypeScript program").toBeDefined();
     if (factorySource === undefined) throw new Error("factory source is unavailable");
@@ -241,17 +246,33 @@ describe("resident loop factory ports import policy", () => {
       const source = program.getSourceFile(absolute);
       expect(source, `${path}: activation source in TypeScript program`).toBeDefined();
       if (source === undefined) throw new Error(`${path}: activation source is unavailable`);
-      expectNoModuleEdge(source, /resident-loop-factory-ports|bounded-agent-loop/);
-      expectNoIdentifier(source, "createResidentBoundedAgentLoopFactory");
-      expectNoActivationSurfaceReference(source, path);
+      const exception = sourcedActivationException(source, path);
+      expectNoActivationSurfaceReference(source, path, exception);
       expectNoActivationSymbolOrigin(
         source,
         checker,
         [paths.factory, paths.bounded],
-        path
+        path,
+        exception
       );
       expectNoDynamicLoaderSyntax(source, path);
     }
+  });
+
+  it("permits one direct sourced-investigation call but rejects evidence-triage activation in the same module", () => {
+    const imports = `import { ${activationName} } from "${activationModule}";`;
+    const call = `await ${activationName}(input);`;
+    const sourced = `async function ${activationOwner}(input: unknown) { ${call} }`;
+    const evidence = `async function runMountedEvidenceTriageTask(input: unknown) { ${call} }`;
+    const check = (body: string, path = sourcedActivationPath) => {
+      const source = ts.createSourceFile(path, `${imports}\n${body}`, ts.ScriptTarget.Latest, true);
+      expectNoActivationSurfaceReference(source, path, sourcedActivationException(source, path));
+    };
+    expect(() => check(sourced)).not.toThrow();
+    expect(() => check(evidence)).toThrow(/forbidden bounded-factory surface/);
+    expect(() => check(`${sourced}\n${evidence}`)).toThrow(/forbidden bounded-factory surface/);
+    expect(() => check(sourced, "packages/local-runtime/src/agent-http-routes.ts"))
+      .toThrow(/forbidden bounded-factory surface/);
   });
 });
 
@@ -1197,6 +1218,12 @@ function expectExactFactoryCallProvenance(
     ["prepared-input normalization", normalizationCall, false],
     ["W factory binder", calls.binderCall, true],
     ["metadata projection", calls.portsCall, false],
+    ["mounted provider posture check", expectSingleLocalNamedCallWithin(
+      source,
+      checker,
+      factoryBody,
+      "assertMountedProviderPosture"
+    ), false],
     ["stateless C construction", calls.candidateCall, false],
     ["internal H construction", calls.handoffCall, false],
     ["bounded issuer", calls.issuerCall, false]
@@ -1247,6 +1274,10 @@ function expectExactFactoryCallProvenance(
   const candidateBinding = assignedIdentifier(calls.candidateCall);
   const handoffBinding = assignedIdentifier(calls.handoffCall);
   const mountedBinding = assignedIdentifier(calls.binderCall);
+  const postureCheck = orderedCalls[3][1];
+  expect(postureCheck.arguments).toHaveLength(2);
+  expectExpressionPath(postureCheck.arguments[0], `${mountedBinding}.providerAuthorization`, "mounted authorization");
+  expectExpressionPath(postureCheck.arguments[1], `${preparedBinding}.providerPosture`, "mounted provider posture");
   expectExactObjectArgument(calls.handoffCall, {
     ledger: `${preparedBinding}.runtimeHandle.ledger`,
     handoffReader: `${mountedBinding}.handoffReader`
@@ -1307,6 +1338,7 @@ function expectExactFactoryCallProvenance(
   expectExpressionPath(returnedProperties.get("loop"), `${issuerBinding}.loop`, "returned issued loop");
   expectExactFactoryStopTail(
     factoryBody,
+    orderedCalls.length,
     returnedProperties.get("stop"),
     checker
   );
@@ -1325,10 +1357,11 @@ function expectExactFactoryCallProvenance(
 
 function expectExactFactoryStopTail(
   factoryBody: ts.Block,
+  tailStart: number,
   returnedStop: ts.Expression | undefined,
   checker: ts.TypeChecker
 ): void {
-  const tail = factoryBody.statements.slice(6);
+  const tail = factoryBody.statements.slice(tailStart);
   expect(
     [2, 3].includes(tail.length),
     "after R, factory permits only stop memoization state, optional stop callable, and return"
@@ -2234,13 +2267,86 @@ function resolveAliasSymbol(symbol: ts.Symbol, checker: ts.TypeChecker): ts.Symb
   return current;
 }
 
+function sourcedActivationException(source: ts.SourceFile, path: string): ReadonlySet<ts.Node> {
+  const allowed = new Set<ts.Node>();
+  if (path !== sourcedActivationPath) return allowed;
+  const imports = source.statements.filter((statement): statement is ts.ImportDeclaration =>
+    ts.isImportDeclaration(statement) && ts.isStringLiteral(statement.moduleSpecifier) &&
+    statement.moduleSpecifier.text === activationModule
+  );
+  const declaration = imports[0];
+  const clause = declaration?.importClause;
+  const bindings = clause?.namedBindings;
+  if (imports.length !== 1 || declaration === undefined || declaration.attributes !== undefined ||
+    clause === undefined || clause.isTypeOnly || clause.name !== undefined ||
+    bindings === undefined || !ts.isNamedImports(bindings) || bindings.elements.length !== 1) return allowed;
+  const specifier = bindings.elements[0]!;
+  if (specifier.propertyName !== undefined || specifier.isTypeOnly || specifier.name.text !== activationName) {
+    return allowed;
+  }
+  const uses: ts.Identifier[] = [];
+  visit(source, (node) => {
+    if (ts.isIdentifier(node) && node.text === activationName && node !== specifier.name) uses.push(node);
+  });
+  const name = uses[0];
+  if (uses.length !== 1 || name === undefined || !ts.isCallExpression(name.parent) ||
+    name.parent.expression !== name || name.parent.questionDotToken !== undefined ||
+    name.parent.arguments.length !== 1 || name.parent.arguments.some(ts.isSpreadElement) ||
+    !ts.isAwaitExpression(name.parent.parent)) return allowed;
+  let owner: ts.Node | undefined = name.parent;
+  while (owner !== undefined && !ts.isFunctionLike(owner)) owner = owner.parent;
+  if (owner === undefined || !ts.isFunctionDeclaration(owner) || owner.parent !== source ||
+    owner.name?.text !== activationOwner) return allowed;
+  allowed.add(declaration.moduleSpecifier);
+  allowed.add(specifier.name);
+  allowed.add(name);
+  const factoryBinding = name.parent.parent.parent;
+  if (ts.isVariableDeclaration(factoryBinding) && ts.isIdentifier(factoryBinding.name)) {
+    const factoryName = factoryBinding.name.text;
+    const references: ts.Identifier[] = [];
+    visit(owner, (node) => {
+      if (ts.isIdentifier(node) && node.text === factoryName && node !== factoryBinding.name) references.push(node);
+    });
+    const controls = new Map<string, ts.PropertyAccessExpression>();
+    for (const receiver of references) {
+      if (!(ts.isPropertyAccessExpression(receiver.parent) &&
+      receiver.parent.expression === receiver && receiver.parent.name.text === "loop" &&
+      receiver.parent.questionDotToken === undefined)) break;
+      const method = receiver.parent.parent;
+      if (ts.isPropertyAccessExpression(method) && method.expression === receiver.parent &&
+        ["advance", "resumeApprovedGraph"].includes(method.name.text) && method.questionDotToken === undefined &&
+        ts.isCallExpression(method.parent) && method.parent.expression === method &&
+        method.parent.questionDotToken === undefined &&
+        ts.isAwaitExpression(method.parent.parent)) {
+        let continuationOwner: ts.Node | undefined = method;
+        while (continuationOwner !== undefined && !ts.isFunctionLike(continuationOwner)) {
+          continuationOwner = continuationOwner.parent;
+        }
+        if (continuationOwner !== owner || controls.has(method.name.text)) break;
+        controls.set(method.name.text, method);
+      } else {
+        break;
+      }
+    }
+    if (controls.size === references.length && controls.has("advance")) {
+      for (const method of controls.values()) {
+        allowed.add((method.expression as ts.PropertyAccessExpression).name);
+        allowed.add(method.name);
+      }
+    }
+  }
+  return allowed;
+}
+
 function expectNoActivationSurfaceReference(
   source: ts.SourceFile,
-  label: string
+  label: string,
+  exception: ReadonlySet<ts.Node>
 ): void {
   const forbidden = /resident-loop-factory-ports|bounded-agent-loop|createResidentBoundedAgentLoopFactory/;
   const matches: string[] = [];
   visit(source, (node) => {
+    if (exception.has(node)) return;
     if (
       (
         ts.isIdentifier(node) ||
@@ -2266,12 +2372,13 @@ function expectNoActivationSymbolOrigin(
   source: ts.SourceFile,
   checker: ts.TypeChecker,
   forbiddenSourcePaths: readonly string[],
-  label: string
+  label: string,
+  exception: ReadonlySet<ts.Node>
 ): void {
   const forbidden = new Set(forbiddenSourcePaths.map((path) => resolve(path)));
   const matches = new Set<string>();
   visit(source, (node) => {
-    if (!ts.isIdentifier(node)) return;
+    if (!ts.isIdentifier(node) || exception.has(node)) return;
     const symbol = checker.getSymbolAtLocation(node);
     if (symbol === undefined) return;
     const target = resolveAliasSymbol(symbol, checker);

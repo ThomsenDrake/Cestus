@@ -52,7 +52,14 @@ const assertionProposedPayloadSchema = z.object({
   predicate: z.string().min(1),
   object: z.union([z.string(), z.number(), z.boolean(), z.null()]),
   confidence: z.number().min(0).max(1),
-  reviewState: z.literal("proposed")
+  reviewState: z.literal("proposed"),
+  modelProvenance: z.object({
+    runId: z.string().regex(/^run_[a-zA-Z0-9_-]+$/),
+    invocationId: z.string().regex(/^inv_[a-zA-Z0-9_-]+$/),
+    completedInvocationEventId: z.string().regex(/^evt_[a-zA-Z0-9_-]+$/),
+    providerId: z.string().regex(/^provider_[a-zA-Z0-9_-]+$/),
+    modelFamily: secretSafeStringSchema.min(1)
+  }).strict().optional()
 }).strict();
 
 const assertionAcceptedPayloadSchema = z.object({
@@ -847,7 +854,32 @@ const agentProviderFeasibilityObservedPayloadSchema = z.object({
   }
 });
 
+const agentMountedProviderAuthorizedPayloadSchema = z.object({
+  workspaceId: agentWorkspaceIdSchema,
+  taskId: agentTaskIdSchema,
+  runId: agentRunIdSchema,
+  providerId: agentProviderIdSchema,
+  modelId: secretSafeStringSchema.min(1),
+  adapterVersion: secretSafeStringSchema.min(1),
+  capabilityHash: contentHashSchema,
+  credentialRefId: agentCredentialRefIdSchema,
+  credentialKind: z.literal("api-key-bearer"),
+  providerBinding: contentHashSchema,
+  policyVersion: secretSafeStringSchema.min(1),
+  policyDigest: contentHashSchema,
+  toolRequestId: agentToolRequestIdSchema,
+  requestEventId: eventIdSchema,
+  approvalEventId: eventIdSchema,
+  turnInputHash: contentHashSchema,
+  turnPacketHash: contentHashSchema,
+  approvalPreviewHash: contentHashSchema,
+  endpointPolicyId: z.string().regex(/^endpoint_policy_[a-f0-9]{64}$/),
+  feasibilityId: z.string().regex(/^provider_feasibility_[a-f0-9]{64}$/)
+}).strict();
+
 const agentTaskOrchestrationReleaseReasonSchema = z.enum([
+  "wake-admission-failed",
+  "transfer-suspension-failed",
   "approval-suspended",
   "resident-loop-suspended",
   "stale-recovered",
@@ -1046,6 +1078,17 @@ const residentLoopV2RunModeSchema = z.enum([
   "memory-curation"
 ]);
 
+export function residentLoopSourcesIncludeAuthority(
+  runMode: string,
+  sources: readonly unknown[],
+  authorityEventId: string
+): boolean {
+  if (runMode === "timeline-builder" || runMode === "contradiction-finder" || runMode === "report-builder") {
+    return sources.includes(authorityEventId);
+  }
+  return sources.at(-1) === authorityEventId;
+}
+
 const residentLoopV2ToolSideEffectClassSchema = z.enum([
   "read-only",
   "local-derivative",
@@ -1224,11 +1267,11 @@ const residentLoopV2BindingSchema = z.object({
       message: "mounted authority policy hash must equal the bound policy hash"
     });
   }
-  if (value.authority.ledgerHighWaterEventId !== value.sourceEventIds[value.sourceEventIds.length - 1]) {
+  if (!residentLoopSourcesIncludeAuthority(value.runMode, value.sourceEventIds, value.authority.ledgerHighWaterEventId)) {
     ctx.addIssue({
       code: "custom",
       path: ["authority", "ledgerHighWaterEventId"],
-      message: "mounted ledger high-water must equal the final ordered source event"
+      message: "ordered source events must preserve the mounted ledger high-water binding"
     });
   }
   addResidentLoopV2OrderedUniqueIssues(value.sourceEventIds, ["sourceEventIds"], "source event IDs", ctx);
@@ -1900,7 +1943,8 @@ const agentResidentDomainHumanApprovedPayloadSchema = residentDomainEventBinding
   requestEventId: eventIdSchema,
   decisionEventId: eventIdSchema,
   approvedBy: actorIdSchema,
-  approvedPreviewHash: contentHashSchema
+  approvedPreviewHash: contentHashSchema,
+  rationale: secretSafeTextSchema.optional()
 }).strict();
 
 const agentResidentDomainExecutionClaimedPayloadSchema = residentDomainEventBindingSchema.extend({
@@ -2469,6 +2513,7 @@ const agentToolRequestedPayloadSchema = z.object({
   estimatedEffect: secretSafeTextSchema,
   sourceEventIds: agentSourceEventIdsSchema.optional(),
   inputArtifactHashes: agentArtifactHashesSchema.optional(),
+  inputArtifactSizeBytes: z.number().int().positive().optional(),
   residentSourceBoundary: z.object({
     workflowId: secretSafeStringSchema.min(3),
     workspaceId: secretSafeStringSchema.min(3),
@@ -3507,6 +3552,7 @@ export const payloadSchemas = {
   "agent.task.orchestration.claimed": agentTaskOrchestrationClaimedPayloadSchema,
   "agent.task.orchestration.checkpointed": agentTaskOrchestrationCheckpointedPayloadSchema,
   "agent.provider.feasibility.observed.v1": agentProviderFeasibilityObservedPayloadSchema,
+  "agent.provider.mounted-authorized.v1": agentMountedProviderAuthorizedPayloadSchema,
   "agent.task.orchestration.released": agentTaskOrchestrationReleasedPayloadSchema,
   "agent.task.orchestration.completed": agentTaskOrchestrationCompletedPayloadSchema,
   "agent.task.orchestration.failed": agentTaskOrchestrationFailedPayloadSchema,
@@ -3784,6 +3830,17 @@ export const eventContracts = {
       "stream binds task, attempt, run, and provider identity",
       "source event IDs are explicit and nonempty",
       "record is advisory and cannot bypass current approvals or mounted authority"
+    ]
+  },
+  "agent.provider.mounted-authorized.v1": {
+    type: "agent.provider.mounted-authorized.v1",
+    version: 1,
+    description: "Records an exact mounted provider endpoint and feasibility binding derived from an approved sourced turn.",
+    agentGuidance: "Reread the durable approval and sealed turn before recording. This record never replaces approval of the actual bytes for later turns.",
+    invariants: [
+      "provider and destination are bound by the descriptor digest",
+      "the creating turn is bound by its input and sealed packet hashes",
+      "reuse requires the same mounted policy and exact provider scope"
     ]
   },
   "agent.task.orchestration.released": {
@@ -4655,6 +4712,9 @@ function expectedAgentStreamId(type: KnowledgeEventType, payload: unknown): stri
   if (type === "agent.provider.feasibility.observed.v1") {
     return `agent_provider_feasibility_${agentPayload.taskId}_${agentPayload.attemptId}_${agentPayload.runId}_${agentPayload.providerId}`;
   }
+  if (type === "agent.provider.mounted-authorized.v1") {
+    return `agent_mounted_provider_${agentPayload.endpointPolicyId}`;
+  }
 
   if (type.startsWith("agent.identity.")) {
     return `agent_identity_${agentPayload.residentAgentId}`;
@@ -4909,6 +4969,17 @@ const rawKnowledgeEventSchema = knowledgeEventBaseSchema
         code: "custom",
         message: "human-gated events require a human context actor",
         path: ["context", "actor", "kind"]
+      });
+    }
+
+    if (event.type === "agent.provider.mounted-authorized.v1" &&
+      (event.context.actor.kind !== "agent" || event.context.actor.id !== "agent_default" ||
+        event.context.causationId !== (payload.data as z.infer<typeof agentMountedProviderAuthorizedPayloadSchema>).approvalEventId)
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        message: "mounted provider authorization must be caused by its exact operator approval",
+        path: ["context"]
       });
     }
 
