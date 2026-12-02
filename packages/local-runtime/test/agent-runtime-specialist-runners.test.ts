@@ -419,10 +419,11 @@ describe("untrusted specialist runner", () => {
     { liveLease: false, reversed: false, interleaved: false, mediaType: "text/csv", encoding: "utf16" },
     { liveLease: false, reversed: false, interleaved: false, mediaType: "text/csv", encoding: "invalid" },
     { liveLease: false, reversed: false, interleaved: false, mediaType: "text/plain", credential: true },
-    { liveLease: false, reversed: false, interleaved: false, mediaType: "text/plain", textOnly: true }
+    { liveLease: false, reversed: false, interleaved: false, mediaType: "text/plain", textOnly: true },
+    { liveLease: false, reversed: false, interleaved: false, mediaType: "text/plain", invalidQuote: true }
   ];
   async function runSourcedHttpCase({
-    liveLease, reversed, interleaved, deny, denyGraph, touchRun, mediaType, encoding, failPacketWrite, credential, textOnly
+    liveLease, reversed, interleaved, deny, denyGraph, touchRun, mediaType, encoding, failPacketWrite, credential, textOnly, invalidQuote
   }: typeof sourcedHttpCases[number], followup?: "planner" | "live-lease" | "crash" | "canceled" | "expired" | "post-acceptance-crash" | "advancing-clock" | "null-tool-calls",
   providerName: "openrouter" | "mistral" = "openrouter", model = "approved-model") {
     const evidenceText = "From: Parker Reed\nDate: 2026-04-02\n\nmounted resident sourced evidence bytes; ArrayBuffer.prototype.resizable; Private key rotation completed";
@@ -468,7 +469,7 @@ describe("untrusted specialist runner", () => {
           arguments: JSON.stringify({ choiceId: choice.id, ...(choice.action === "propose" ? {
             assertion: { predicate: "has-reviewed-record", object: true, confidence: 0.8, grounding: {
               claimKind: "documented-fact", sourceActor: null, asOfDate: null,
-              quote: choice.evidenceId === fixture.evidenceId
+              quote: invalidQuote ? "The footbridge is closed." : choice.evidenceId === fixture.evidenceId
                 ? "mounted resident sourced evidence bytes" : "mounted resident second sourced evidence bytes"
             } }
           } : {}) })
@@ -651,16 +652,17 @@ describe("untrusted specialist runner", () => {
       expect(providerBody.messages.find((message: { role: string }) => message.role === "user").content)
         .toContain("mounted resident sourced evidence bytes");
       const events = await fixture.handle.ledger.readAll();
-      if (textOnly) {
+      if (textOnly || invalidQuote) {
         expect(events.filter(event => event.type === "agent.model-invocation.completed" &&
           event.payload.runId === runId)).toHaveLength(1);
         expect(events.filter(event => event.type === "agent.task.orchestration.failed" &&
           event.payload.runId === runId)).toMatchObject([{
-          payload: { category: "model-output-invalid", retryable: false, message: expect.stringContaining("no action") }
+          payload: { category: "model-output-invalid", retryable: false, message: expect.stringContaining(invalidQuote ? "supporting quote" : "no action") }
         }]);
         expect((await fixture.handle.ledger.readStream(`agent_task_${taskId}`)).at(-1))
           .toMatchObject({ type: "agent.task.status.changed", payload: { status: "failed" } });
-        expect(events.some(event => event.type === "agent.resident-domain.requested.v1" ||
+        expect(events.some(event => (event.type === "assertion.proposed" && event.context.actor.kind === "agent") ||
+          event.type === "agent.resident-domain.requested.v1" ||
           event.type === "assertion.accepted")).toBe(false);
         return;
       }
