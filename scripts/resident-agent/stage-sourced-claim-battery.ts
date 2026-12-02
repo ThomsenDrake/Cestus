@@ -36,13 +36,15 @@ const hash = (value: string) => createHash("sha256").update(value).digest("hex")
 const fingerprint = (value: string) => ({ bytes: Buffer.byteLength(value), sha256: hash(value) });
 
 async function stage() {
-  const [output, count = "3", ...extra] = process.argv.slice(2);
+  const [output, count = "3", caseNumber = "001", ...extra] = process.argv.slice(2);
   const samplesPerModel = Number(count);
-  if (!output || extra.length || !/^[1-9]\d*$/.test(count) || !Number.isSafeInteger(samplesPerModel)) {
-    throw new Error("Usage: tsx scripts/resident-agent/stage-sourced-claim-battery.ts NEW_OUTPUT_DIRECTORY [SAMPLES_PER_MODEL=3]");
+  if (!output || extra.length || !/^[1-9]\d*$/.test(count) || !Number.isSafeInteger(samplesPerModel) ||
+    (caseNumber !== "001" && caseNumber !== "002")) {
+    throw new Error("Usage: tsx scripts/resident-agent/stage-sourced-claim-battery.ts NEW_OUTPUT_DIRECTORY [SAMPLES_PER_MODEL=3] [001|002]");
   }
-  const fixture = JSON.parse(await readFile(new URL("./sourced-claim-held-out.json", import.meta.url), "utf8"));
-  const rubric = await readFile(new URL("./sourced-claim-rubric.md", import.meta.url), "utf8");
+  const suffix = caseNumber === "001" ? "" : `-${caseNumber}`;
+  const fixture = JSON.parse(await readFile(new URL(`./sourced-claim-held-out${suffix}.json`, import.meta.url), "utf8"));
+  const rubric = await readFile(new URL(`./sourced-claim-rubric${suffix}.md`, import.meta.url), "utf8");
   if (typeof fixture.passage !== "string" || fixture.passage.length > 2048 || hash(fixture.passage) !== fixture.passageSha256) {
     throw new Error("The frozen passage does not match its recorded hash or the runtime passage limit.");
   }

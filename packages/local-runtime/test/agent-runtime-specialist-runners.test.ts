@@ -421,10 +421,11 @@ describe("untrusted specialist runner", () => {
     { liveLease: false, reversed: false, interleaved: false, mediaType: "text/csv", encoding: "invalid" },
     { liveLease: false, reversed: false, interleaved: false, mediaType: "text/plain", credential: true },
     { liveLease: false, reversed: false, interleaved: false, mediaType: "text/plain", textOnly: true },
-    { liveLease: false, reversed: false, interleaved: false, mediaType: "text/plain", invalidQuote: true }
+    { liveLease: false, reversed: false, interleaved: false, mediaType: "text/plain", invalidQuote: true },
+    { liveLease: false, reversed: false, interleaved: false, mediaType: "text/plain", unqualifiedReport: true }
   ];
   async function runSourcedHttpCase({
-    liveLease, reversed, interleaved, deny, denyGraph, touchRun, mediaType, encoding, failPacketWrite, credential, textOnly, invalidQuote
+    liveLease, reversed, interleaved, deny, denyGraph, touchRun, mediaType, encoding, failPacketWrite, credential, textOnly, invalidQuote, unqualifiedReport
   }: typeof sourcedHttpCases[number], followup?: "planner" | "live-lease" | "crash" | "canceled" | "expired" | "post-acceptance-crash" | "advancing-clock" | "null-tool-calls" | "credential-review",
   providerName: "openrouter" | "mistral" = "openrouter", model = "approved-model") {
     const evidenceText = "From: Parker Reed\nDate: 2026-04-02\n\nmounted resident sourced evidence bytes; ArrayBuffer.prototype.resizable; Private key rotation completed";
@@ -468,13 +469,16 @@ describe("untrusted specialist runner", () => {
         tool_calls: [{ id: "call_sourced_review", type: "function", function: {
           name: "select_graph_review_target",
           arguments: JSON.stringify({ choiceId: choice.id, ...(choice.action === "propose" ? {
-            assertion: { predicate: "has-reviewed-record", object: true, confidence: 0.8, grounding: {
-              ...(choice.evidenceId === fixture.evidenceId
-                ? { claimKind: "reported-statement", sourceActor: "Parker Reed", asOfDate: "2026-04-02" }
-                : { claimKind: "documented-fact", sourceActor: null, asOfDate: null }),
-              quote: invalidQuote ? "The footbridge is closed." : choice.evidenceId === fixture.evidenceId
-                ? "mounted resident sourced evidence bytes" : "mounted resident second sourced evidence bytes"
-            } }
+            assertion: {
+              ...(choice.evidenceId === fixture.evidenceId ? { subjectRef: unqualifiedReport ? "The record" : "Parker Reed" } : {}),
+              predicate: "has-reviewed-record", object: true, confidence: 0.8, grounding: {
+                ...(choice.evidenceId === fixture.evidenceId
+                  ? { claimKind: "reported-statement", sourceActor: "Parker Reed", asOfDate: "2026-04-02" }
+                  : { claimKind: "documented-fact", sourceActor: null, asOfDate: null }),
+                quote: invalidQuote ? "The footbridge is closed." : choice.evidenceId === fixture.evidenceId
+                  ? "mounted resident sourced evidence bytes" : "mounted resident second sourced evidence bytes"
+              }
+            }
           } : {}) })
         } }]
       } }] }));
@@ -655,12 +659,14 @@ describe("untrusted specialist runner", () => {
       expect(providerBody.messages.find((message: { role: string }) => message.role === "user").content)
         .toContain("mounted resident sourced evidence bytes");
       const events = await fixture.handle.ledger.readAll();
-      if (textOnly || invalidQuote) {
+      if (textOnly || invalidQuote || unqualifiedReport) {
         expect(events.filter(event => event.type === "agent.model-invocation.completed" &&
           event.payload.runId === runId)).toHaveLength(1);
         expect(events.filter(event => event.type === "agent.task.orchestration.failed" &&
           event.payload.runId === runId)).toMatchObject([{
-          payload: { category: "model-output-invalid", retryable: false, message: expect.stringContaining(invalidQuote ? "supporting quote" : "no action") }
+          payload: { category: "model-output-invalid", retryable: false, message: expect.stringContaining(
+            unqualifiedReport ? "speech-act predicate" : invalidQuote ? "supporting quote" : "no action"
+          ) }
         }]);
         expect((await fixture.handle.ledger.readStream(`agent_task_${taskId}`)).at(-1))
           .toMatchObject({ type: "agent.task.status.changed", payload: { status: "failed" } });
