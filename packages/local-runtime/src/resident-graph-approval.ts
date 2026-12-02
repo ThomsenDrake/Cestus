@@ -40,6 +40,16 @@ function approvalWait(events: readonly KnowledgeEvent[], request: GraphRequest) 
   return { checkpoint, release, deadline: Date.parse(instruction.resumptionDeadlineAt) };
 }
 
+function graphApprovalTaskIsLive(events: readonly KnowledgeEvent[], request: GraphRequest): boolean {
+  const { taskId, attemptId } = request.payload.logicalLocator;
+  return !events.some(event =>
+    (event.type === "agent.task.status.changed" && event.payload.taskId === taskId &&
+      event.payload.status === "canceled") ||
+    ((event.type === "agent.task.orchestration.completed" || event.type === "agent.task.orchestration.failed") &&
+      event.payload.taskId === taskId && event.payload.attemptId === attemptId)
+  );
+}
+
 export function residentGraphApprovalCockpitInput(
   events: readonly KnowledgeEvent[],
   status: AgentStatusDto
@@ -125,13 +135,17 @@ export function readResumableSourcedGraphApproval(
   events: readonly KnowledgeEvent[],
   toolRequestId: string,
   actor: ActorRef,
-  previewHash: string
+  previewHash: string,
+  now: string
 ): KnowledgeEventOf<"agent.resident-domain.human-approved.v1"> | undefined {
   const request = events.find((event): event is GraphRequest =>
     isGraphRequest(event) && event.payload.logicalLocator.toolRequestId === toolRequestId);
   if (request === undefined || actor.kind !== "human" || request.payload.previewHash !== previewHash ||
     !events.some(event => event.type === "agent.provider.mounted-authorized.v1" &&
       event.id === request.payload.authority.ledgerHighWaterEventId)) return undefined;
+  const wait = approvalWait(events, request);
+  if (wait === undefined || !(Date.parse(now) < wait.deadline) ||
+    !graphApprovalTaskIsLive(events, request)) return undefined;
   const approval = events.find(event => event.type === "agent.resident-domain.human-approved.v1" &&
     event.streamId === request.streamId && event.payload.requestEventId === request.id);
   if (approval?.type !== "agent.resident-domain.human-approved.v1" || approval.context.actor.id !== actor.id ||
@@ -175,12 +189,9 @@ export async function decideResidentGraphApproval(input: {
     input.events.some((event) => event.type === "agent.tool.requested" && event.payload.toolRequestId === input.toolRequestId) ||
     input.events.some((event) => event.streamId === request.streamId && event.id !== request.id) ||
     !(Date.parse(request.context.occurredAt) < Date.parse(now) && Date.parse(now) < wait.deadline) ||
+    !graphApprovalTaskIsLive(input.events, request) ||
     input.events.some((event, index) =>
-      (event.type === "agent.task.status.changed" && event.payload.taskId === locator.taskId &&
-        event.payload.status === "canceled") ||
-      ((event.type === "agent.task.orchestration.completed" || event.type === "agent.task.orchestration.failed") &&
-        event.payload.taskId === locator.taskId && event.payload.attemptId === locator.attemptId) ||
-      (index > requestIndex && (event.type === "agent.identity.updated" || event.type === "agent.policy.installed"))
+      index > requestIndex && (event.type === "agent.identity.updated" || event.type === "agent.policy.installed")
     ) ||
     !hasPrecommitGuardedAppend(input.ledger)
   ) {
