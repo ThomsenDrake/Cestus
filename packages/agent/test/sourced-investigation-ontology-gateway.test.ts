@@ -75,7 +75,7 @@ describe("sourced investigation ontology gateway", () => {
     expect(result.status).toBe("review-target");
   });
 
-  it.each(["is pursuing construction", "is open, as reported"])("rejects an underlying fact despite an auxiliary or speech word: %s", async predicate => {
+  it.each(["is pursuing construction", "is open, as reported", "has_state_funding"])("rejects an underlying fact despite an auxiliary or speech word: %s", async predicate => {
     const f = await fixture();
     const gateway = await f.gateway();
     await expect(f.run(gateway, { choiceId: gateway.choices[0]!.id, assertion: {
