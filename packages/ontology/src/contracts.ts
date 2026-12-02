@@ -1078,6 +1078,17 @@ const residentLoopV2RunModeSchema = z.enum([
   "memory-curation"
 ]);
 
+export function residentLoopSourcesIncludeAuthority(
+  runMode: string,
+  sources: readonly unknown[],
+  authorityEventId: string
+): boolean {
+  if (runMode === "timeline-builder" || runMode === "contradiction-finder" || runMode === "report-builder") {
+    return sources.includes(authorityEventId);
+  }
+  return sources.at(-1) === authorityEventId;
+}
+
 const residentLoopV2ToolSideEffectClassSchema = z.enum([
   "read-only",
   "local-derivative",
@@ -1256,11 +1267,11 @@ const residentLoopV2BindingSchema = z.object({
       message: "mounted authority policy hash must equal the bound policy hash"
     });
   }
-  if (value.authority.ledgerHighWaterEventId !== value.sourceEventIds[value.sourceEventIds.length - 1]) {
+  if (!residentLoopSourcesIncludeAuthority(value.runMode, value.sourceEventIds, value.authority.ledgerHighWaterEventId)) {
     ctx.addIssue({
       code: "custom",
       path: ["authority", "ledgerHighWaterEventId"],
-      message: "mounted ledger high-water must equal the final ordered source event"
+      message: "ordered source events must preserve the mounted ledger high-water binding"
     });
   }
   addResidentLoopV2OrderedUniqueIssues(value.sourceEventIds, ["sourceEventIds"], "source event IDs", ctx);
