@@ -423,7 +423,7 @@ describe("untrusted specialist runner", () => {
   ];
   async function runSourcedHttpCase({
     liveLease, reversed, interleaved, deny, denyGraph, touchRun, mediaType, encoding, failPacketWrite, credential, textOnly
-  }: typeof sourcedHttpCases[number], followup?: "planner" | "live-lease" | "crash" | "canceled" | "expired") {
+  }: typeof sourcedHttpCases[number], followup?: "planner" | "live-lease" | "crash" | "canceled" | "expired" | "post-acceptance-crash") {
     const evidenceText = "mounted resident sourced evidence bytes; ArrayBuffer.prototype.resizable; Private key rotation completed";
     const fakeKey = ["sk", "live", "fictional0000000000000000"].join("_");
     const fixture = await mountedSourcedResidentFactoryFixture({
@@ -702,6 +702,14 @@ describe("untrusted specialist runner", () => {
         event.payload.claimEventId === claim.id);
       if (graph?.type !== "agent.resident-domain.requested.v1" ||
         release?.type !== "agent.task.orchestration.released") throw new Error("Missing graph approval wait.");
+      const advanceToGraphDeadline = (offset = 0) => {
+        const checkpoint = events.find(event => event.type === "agent.task.orchestration.checkpointed" &&
+          event.payload.residentLoopSuspension?.requestEventId === graph.id);
+        if (checkpoint?.type !== "agent.task.orchestration.checkpointed" || checkpoint.payload.residentLoopSuspension === undefined) {
+          throw new Error("Missing graph checkpoint deadline.");
+        }
+        fixture.advanceClock(Date.parse(checkpoint.payload.residentLoopSuspension.resumptionDeadlineAt) - Date.parse(fixture.now()) + offset);
+      };
       if (followup === "live-lease") fixture.advanceClock(1);
       else fixture.advancePastLeaseExpiry();
       if (denyGraph) {
@@ -748,12 +756,7 @@ describe("untrusted specialist runner", () => {
             const canceled = await approvalHandler({ method: "POST", url: `/api/agent/tasks/${taskId}/cancel`, headers });
             expect(canceled.status, canceled.body).toBe(200);
           } else {
-            const checkpoint = events.find(event => event.type === "agent.task.orchestration.checkpointed" &&
-              event.payload.residentLoopSuspension?.requestEventId === graph.id);
-            if (checkpoint?.type !== "agent.task.orchestration.checkpointed" || checkpoint.payload.residentLoopSuspension === undefined) {
-              throw new Error("Missing graph checkpoint deadline.");
-            }
-            fixture.advanceClock(Date.parse(checkpoint.payload.residentLoopSuspension.resumptionDeadlineAt) - Date.parse(fixture.now()));
+            advanceToGraphDeadline();
           }
           const resumed = await approvalHandler({ method: "POST", url: "/api/agent/supervision/resume", headers });
           expect(resumed.status, resumed.body).toBe(200);
@@ -770,7 +773,29 @@ describe("untrusted specialist runner", () => {
         expect(deferredEvents.some(event => event.type === "assertion.accepted")).toBe(false);
         fixture.advancePastLeaseExpiry();
       }
-      const graphApproval = await approvalHandler(followup === "live-lease"
+      if (followup === "post-acceptance-crash") {
+        const originalPut = FileBlobStore.prototype.put;
+        const put = vi.spyOn(FileBlobStore.prototype, "put").mockImplementation(async function (this: FileBlobStore, bytes) {
+          if (Buffer.from(bytes).toString("utf8").includes("graphReview")) throw new Error("Interrupted before follow-up transfer.");
+          return originalPut.call(this, bytes);
+        });
+        try {
+          expect((await approvalHandler(graphDecision)).status).toBe(500);
+        } finally {
+          put.mockRestore();
+        }
+        const interrupted = await fixture.handle.ledger.readAll();
+        expect(interrupted.filter(event => event.type === "assertion.accepted")).toHaveLength(1);
+        const graphResult = interrupted.find(event => event.type === "agent.resident-domain.completed.v1" &&
+          event.payload.requestEventId === graph.id);
+        expect(graphResult).toBeDefined();
+        expect(interrupted.some(event => event.type === "agent.tool.requested" &&
+          event.context.causationId === graphResult?.id)).toBe(false);
+        await approvalHandler.close();
+        advanceToGraphDeadline(1);
+        approvalHandler = open();
+      }
+      const graphApproval = await approvalHandler(followup === "live-lease" || followup === "post-acceptance-crash"
         ? { method: "POST", url: "/api/agent/supervision/resume", headers }
         : graphDecision);
       expect(graphApproval.status, graphApproval.body).toBe(200);
@@ -797,9 +822,11 @@ describe("untrusted specialist runner", () => {
       const extra = { ...graph, id: "evt_unexpected_graph_request" };
       await expect(readExactResidentGraphReclaim([...trace.slice(0, -1), extra, reclaim], binding, reclaim.id, scope))
         .resolves.toBeUndefined();
-      const second = approvedEvents.find(event => event.type === "agent.tool.requested" &&
+      const secondRequests = approvedEvents.filter(event => event.type === "agent.tool.requested" &&
         event.payload.runId === runId && event.context.causationId === approvedEvents.find(event =>
           event.type === "agent.resident-domain.completed.v1")?.id);
+      expect(secondRequests).toHaveLength(1);
+      const [second] = secondRequests;
       if (second?.type !== "agent.tool.requested") throw new Error("Expected a separately approved second turn.");
       expect(second.payload.toolRequestId).not.toBe(awaiting.toolRequestId);
       await approvalHandler.close();
@@ -899,6 +926,12 @@ describe("untrusted specialist runner", () => {
     await runSourcedHttpCase({
       liveLease: false, reversed: false, interleaved: true, mediaType: "text/plain"
     }, followup);
+  }, mountedSourcedMultiWorkflowTimeoutMs);
+
+  it("queues the second turn after restart past the completed graph review deadline", async () => {
+    await runSourcedHttpCase({
+      liveLease: false, reversed: false, interleaved: true, mediaType: "text/plain"
+    }, "post-acceptance-crash");
   }, mountedSourcedMultiWorkflowTimeoutMs);
 
   it("reaches both sourced run types through the production mounted resident HTTP caller", async () => {

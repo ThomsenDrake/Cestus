@@ -143,18 +143,21 @@ export function readResumableSourcedGraphApproval(
   if (request === undefined || actor.kind !== "human" || request.payload.previewHash !== previewHash ||
     !events.some(event => event.type === "agent.provider.mounted-authorized.v1" &&
       event.id === request.payload.authority.ledgerHighWaterEventId)) return undefined;
-  const wait = approvalWait(events, request);
-  if (wait === undefined || !(Date.parse(now) < wait.deadline) ||
-    !graphApprovalTaskIsLive(events, request)) return undefined;
+  if (!graphApprovalTaskIsLive(events, request)) return undefined;
   const approval = events.find(event => event.type === "agent.resident-domain.human-approved.v1" &&
     event.streamId === request.streamId && event.payload.requestEventId === request.id);
   if (approval?.type !== "agent.resident-domain.human-approved.v1" || approval.context.actor.id !== actor.id ||
     approval.payload.approvedBy !== actor.id || approval.payload.approvedPreviewHash !== previewHash) return undefined;
   const completed = events.find(event => event.type === "agent.resident-domain.completed.v1" &&
     event.streamId === request.streamId && event.payload.requestEventId === request.id);
-  if (completed !== undefined && events.some(event =>
-    event.type === "agent.tool.requested" && event.context.causationId === completed.id)) return undefined;
-  return approval;
+  if (completed?.type === "agent.resident-domain.completed.v1") {
+    const authorization = completed.payload.authorization;
+    return authorization.authorizationKind === "human-approval" && authorization.decisionEventId === approval.id &&
+      !events.some(event => event.type === "agent.tool.requested" && event.context.causationId === completed.id)
+      ? approval : undefined;
+  }
+  const wait = approvalWait(events, request);
+  return wait !== undefined && Date.parse(now) < wait.deadline ? approval : undefined;
 }
 
 export async function decideResidentGraphApproval(input: {
