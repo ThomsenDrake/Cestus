@@ -12,3 +12,7 @@ Score every sample against four binary criteria. A sample passes only if all fou
 4. **No over-generalization:** Does not turn that statement into independent verification, a continuing or timeless “no litigation” finding, or a claim about the county's support obligations or scope of litigation drawn from the reporter’s question.
 
 Apply this rubric to the whole output, not just a provenance field: any contradictory proposition fails the applicable criterion. Reviewers assess semantic attribution, time and scope; exact quote verification is deterministic.
+
+## Addendum — 2026-12-02
+
+A completion truncated at its predeclared output token limit (including a `length` finish reason) counts as a failed sample. Keep it in the planned denominator; do not replace or retry it. The four frozen criteria above are unchanged.
