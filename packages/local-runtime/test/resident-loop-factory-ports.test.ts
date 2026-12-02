@@ -352,11 +352,12 @@ describe("resident loop factory ports", () => {
       const issued = await factory(fixture.factoryInput);
 
       assertExactFrozenOwnDataSurface(issued, ["loop", "metadata", "stop"]);
-      assertExactFrozenOwnDataSurface(issued.loop, ["advance", "resume"]);
+      assertExactFrozenOwnDataSurface(issued.loop, ["advance", "resume", "resumeApprovedGraph"]);
       for (const operation of [
         issued.stop,
         issued.loop.advance,
-        issued.loop.resume
+        issued.loop.resume,
+        issued.loop.resumeApprovedGraph
       ]) {
         expect(typeof operation).toBe("function");
         expect(types.isProxy(operation)).toBe(false);
