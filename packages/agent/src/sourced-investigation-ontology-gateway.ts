@@ -27,13 +27,19 @@ const speechAct = /^(?:say|says|said|state|states|stated|report|reports|reported
 const auxiliary = /^(?:am|are|is|was|were|be|been|being|have|has|had|do|does|did|can|could|may|might|must|shall|should|will|would)$/;
 
 function speakerName(value: string): string {
-  return value.normalize("NFKC").toLowerCase().split(",").reverse().join(" ").trim().replace(/\s+/g, " ");
+  const name = value.normalize("NFKC").toLowerCase().trim().replace(/\s*\([^()]*\)$/, "");
+  const parts = name.split(",");
+  return (parts.length === 2 ? parts.reverse().join(" ") : name)
+    .replace(/['’]/g, "")
+    .replace(/[^\p{L}\p{M}\p{N}]+/gu, " ")
+    .trim();
 }
 
 function reportsStatement(subjectRef: string | undefined, predicate: string, sourceActor: string): boolean {
   const tokens = predicate.replace(/([\p{Ll}])([\p{Lu}])/gu, "$1 $2").toLowerCase().match(/[\p{L}\p{N}]+/gu);
   const verb = tokens?.find(token => !auxiliary.test(token));
-  return (subjectRef !== undefined && speakerName(subjectRef) === speakerName(sourceActor)) ||
+  const speaker = speakerName(sourceActor);
+  return (speaker !== "" && subjectRef !== undefined && speakerName(subjectRef) === speaker) ||
     speechAct.test(verb ?? "");
 }
 

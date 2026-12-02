@@ -83,6 +83,27 @@ describe("sourced investigation ontology gateway", () => {
     } })).rejects.toThrow("speaker as its subject or a speech-act predicate");
   });
 
+  it.each([
+    ["Vale, Morgan Ellis", "MORGAN ELLIS VALE (Town Office)"],
+    ["Morgan C. Vale (Town Office)", "Vale, Morgan C"]
+  ])("matches speaker name %s to subject %s after normalization", async (sourceActor, subjectRef) => {
+    const f = await fixture();
+    const gateway = await f.gateway();
+    const result = await f.run(gateway, { choiceId: gateway.choices[0]!.id, assertion: {
+      ...assertion, subjectRef, predicate: "expects_reopening", grounding: { ...grounding, sourceActor }
+    } });
+    expect(result.status).toBe("review-target");
+  });
+
+  it("does not match a subject with a missing name component", async () => {
+    const f = await fixture();
+    const gateway = await f.gateway();
+    await expect(f.run(gateway, { choiceId: gateway.choices[0]!.id, assertion: {
+      ...assertion, subjectRef: "Morgan Vale (Town Office)", predicate: "expects_reopening",
+      grounding: { ...grounding, sourceActor: "Morgan Ellis Vale" }
+    } })).rejects.toThrow("speaker as its subject or a speech-act predicate");
+  });
+
   it("rejects an ambiguous quote instead of picking an occurrence", async () => {
     const f = await fixture(`${passage}\n${quote}`);
     const gateway = await f.gateway();
