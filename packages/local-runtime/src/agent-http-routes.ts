@@ -78,7 +78,7 @@ export interface HandleAgentHttpRouteInput {
   readonly now: () => string;
   readonly supervision?: ResidentSupervisionRuntime | undefined;
   readonly sourcedTurnApproval?: (
-    request: Extract<KnowledgeEvent, { type: "agent.tool.requested" }>, actor: ActorRef
+    request: Extract<KnowledgeEvent, { type: "agent.tool.requested" }>, actor: ActorRef, decision: "approve" | "deny"
   ) => Promise<(() => Promise<unknown>) | undefined>;
   readonly agentRuntimeFactory?: LocalAgentRuntimeFactory;
   readonly mountedTaskAdmissionPrecommitForTest?: (() => void) | undefined;
@@ -459,7 +459,7 @@ export async function handleAgentHttpRoute(
             const requested = snapshotEvents.find(event => event.type === "agent.tool.requested" &&
               event.payload.toolRequestId === approvalRoute.toolRequestId);
             const resumeSourcedTurn = requested?.type === "agent.tool.requested"
-              ? await input.sourcedTurnApproval?.(requested, input.actor) : undefined;
+              ? await input.sourcedTurnApproval?.(requested, input.actor, "approve") : undefined;
             const gateway = createAgentToolGateway({
               ledger: input.handle.ledger,
               actor: localApprovalGatewayActor,
@@ -514,7 +514,7 @@ export async function handleAgentHttpRoute(
           await assertBoundResidentSourceBoundaryCurrent(input.handle, snapshotEvents, approvalRoute.toolRequestId);
           const requested = snapshotEvents.find(event => event.type === "agent.tool.requested" &&
             event.payload.toolRequestId === approvalRoute.toolRequestId);
-          if (requested?.type === "agent.tool.requested") await input.sourcedTurnApproval?.(requested, input.actor);
+          if (requested?.type === "agent.tool.requested") await input.sourcedTurnApproval?.(requested, input.actor, "deny");
           const gateway = createAgentToolGateway({
             ledger: input.handle.ledger,
             actor: localApprovalGatewayActor,

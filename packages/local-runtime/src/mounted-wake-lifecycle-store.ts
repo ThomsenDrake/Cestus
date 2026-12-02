@@ -502,12 +502,7 @@ export function createMountedWakeLifecycleStore(rawInput: MountedWakeLifecycleSt
     requireCurrent(expectedRevision);
     if (leaseInput !== undefined) validateLeaseAdmissionInput(leaseInput, snapshot.facts);
     const claimedAt = normalizedWakeInstant(input.now(), "wake lease acquisition");
-    const liveLeases = snapshot.events.toReversed().filter((event): event is KnowledgeEventOf<"agent.wake.supervisor.lease.claimed.v1"> =>
-      event.type === "agent.wake.supervisor.lease.claimed.v1" &&
-      event.payload.workspaceId === workspaceId &&
-      !leaseWasDurablyPaused(snapshot.events, event) &&
-      normalizedWakeInstant(event.payload.leaseExpiresAt, "durable wake lease expiry").milliseconds > claimedAt.milliseconds
-    );
+    const liveLeases = liveMountedSupervisorLeases(snapshot.events, workspaceId, claimedAt.iso);
     const foreign = liveLeases.find((event) =>
       event.payload.supervisorEpoch !== input.supervisorEpoch
     );
@@ -3243,6 +3238,16 @@ function leaseReadback(
       readbackEventId: facts.highWaterReadbackEventId
     }
   });
+}
+
+export function liveMountedSupervisorLeases(events: readonly KnowledgeEvent[], workspaceId: string, now: string) {
+  const at = normalizedWakeInstant(now, "wake lease acquisition").milliseconds;
+  return events.toReversed().filter((event): event is KnowledgeEventOf<"agent.wake.supervisor.lease.claimed.v1"> =>
+    event.type === "agent.wake.supervisor.lease.claimed.v1" &&
+    event.payload.workspaceId === workspaceId &&
+    !leaseWasDurablyPaused(events, event) &&
+    normalizedWakeInstant(event.payload.leaseExpiresAt, "durable wake lease expiry").milliseconds > at
+  );
 }
 
 function leaseWasDurablyPaused(

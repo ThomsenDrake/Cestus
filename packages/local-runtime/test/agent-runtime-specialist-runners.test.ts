@@ -399,7 +399,9 @@ describe("untrusted specialist runner", () => {
     }
   });
 
-  it.each([false, true])("binds the private mounted factory before dispatching the first approved sourced HTTP turn (reversed evidence: %s)", async reversed => {
+  it.each([
+    { liveLease: false, reversed: false }, { liveLease: true, reversed: false }, { liveLease: false, reversed: true }
+  ])("binds the private mounted factory before dispatching the first approved sourced HTTP turn (live lease: $liveLease; reversed evidence: $reversed)", async ({ liveLease, reversed }) => {
     const fixture = await mountedSourcedResidentFactoryFixture({
       ontologyReviewEvidence: true, ...(reversed ? { secondEvidence: "undated", contradictionIncludesSecondEvidence: true } : {})
     });
@@ -428,6 +430,10 @@ describe("untrusted specialist runner", () => {
     let approvalHandler: ReturnType<typeof open> | undefined;
     let foreignHandler: ReturnType<typeof open> | undefined;
     try {
+      if (liveLease) {
+        const wake = await firstHandler({ method: "POST", url: "/api/agent/supervision/resume", headers });
+        expect(wake.status, wake.body).toBe(200);
+      }
       const started = await firstHandler({
         method: "POST", url: `/api/agent/tasks/${taskId}/sourced-investigation`, headers,
         body: JSON.stringify({
@@ -447,6 +453,14 @@ describe("untrusted specialist runner", () => {
       foreignHandler = open({ ...operator, id: "actor_foreign_operator" });
       expect((await foreignHandler(approval)).status).toBe(409);
       approvalHandler = open();
+      if (liveLease) {
+        const blocked = await approvalHandler(approval);
+        expect(blocked.status, blocked.body).toBe(409);
+        expect((await fixture.handle.ledger.readAll()).some(event =>
+          event.type === "agent.tool.approved" && event.payload.toolRequestId === awaiting.toolRequestId)).toBe(false);
+        expect(modelFetch).not.toHaveBeenCalled();
+        fixture.advancePastLeaseExpiry();
+      }
       const approved = await approvalHandler(approval);
       expect(approved.status, approved.body).toBe(200);
       expect((await approvalHandler(approval)).status).toBe(409);
