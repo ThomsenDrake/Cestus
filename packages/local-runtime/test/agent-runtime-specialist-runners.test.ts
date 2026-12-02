@@ -407,11 +407,13 @@ describe("untrusted specialist runner", () => {
     { liveLease: true, reversed: false, interleaved: false, mediaType: "text/plain" },
     { liveLease: false, reversed: true, interleaved: false, mediaType: "text/plain" },
     { liveLease: false, reversed: false, interleaved: true, mediaType: "text/plain" },
+    { liveLease: false, reversed: false, interleaved: true, deny: true, mediaType: "text/plain" },
+    { liveLease: false, reversed: false, interleaved: false, touchRun: true, mediaType: "text/plain" },
     { liveLease: false, reversed: false, interleaved: false, mediaType: "text/markdown" },
     { liveLease: false, reversed: false, interleaved: false, mediaType: "text/csv" },
     { liveLease: false, reversed: false, interleaved: false, mediaType: "text/csv", encoding: "utf16" },
     { liveLease: false, reversed: false, interleaved: false, mediaType: "text/csv", encoding: "invalid" }
-  ])("binds the private mounted factory before dispatching the first approved sourced HTTP turn (live lease: $liveLease; reversed evidence: $reversed; interleaved: $interleaved; media: $mediaType; encoding: $encoding)", async ({ liveLease, reversed, interleaved, mediaType, encoding, failPacketWrite }) => {
+  ])("binds the private mounted factory before dispatching the first approved sourced HTTP turn (live lease: $liveLease; reversed evidence: $reversed; interleaved: $interleaved; deny: $deny; same task: $touchRun; media: $mediaType; encoding: $encoding)", async ({ liveLease, reversed, interleaved, deny, touchRun, mediaType, encoding, failPacketWrite }) => {
     const evidenceText = "mounted resident sourced evidence bytes; ArrayBuffer.prototype.resizable; Private key rotation completed";
     const fixture = await mountedSourcedResidentFactoryFixture({
       ontologyReviewEvidence: true, mediaType,
@@ -531,6 +533,22 @@ describe("untrusted specialist runner", () => {
       foreignHandler = open({ ...operator, id: "actor_foreign_operator" });
       expect((await foreignHandler(approval)).status).toBe(409);
       approvalHandler = open();
+      if (touchRun) {
+        const claim = (await fixture.handle.ledger.readAll()).find(event =>
+          event.type === "agent.task.orchestration.claimed" && event.payload.taskId === taskId);
+        if (claim?.type !== "agent.task.orchestration.claimed") throw new Error("Missing sourced claim.");
+        await fixture.handle.ledger.append({
+          type: claim.type, streamId: claim.streamId, version: claim.version, context: claim.context,
+          payload: { ...claim.payload, leaseClaimGeneration: 2, idempotencyKey: `${claim.payload.idempotencyKey}:second` }
+        });
+        const blocked = await approvalHandler(approval);
+        expect(blocked.status, blocked.body).toBe(409);
+        expect(blocked.body).toContain("touching this investigation");
+        expect((await fixture.handle.ledger.readAll()).some(event =>
+          event.type === "agent.tool.approved" && event.payload.toolRequestId === awaiting.toolRequestId)).toBe(false);
+        expect(modelFetch).not.toHaveBeenCalled();
+        return;
+      }
       if (interleaved) {
         const other = await approvalHandler({
           method: "POST", url: `/api/agent/tasks/${fixture.contradictionTaskId}/sourced-investigation`, headers,
@@ -538,7 +556,8 @@ describe("untrusted specialist runner", () => {
         });
         expect(other.status, other.body).toBe(200);
         expect(JSON.parse(other.body)).toMatchObject({ status: "waiting-for-approval" });
-        expect((await approvalHandler(approval)).status).toBe(409);
+      }
+      if (deny) {
         const denied = await approvalHandler({
           method: "POST", url: `/api/agent/approvals/${awaiting.toolRequestId}/deny`, headers,
           body: JSON.stringify({ rationale: "Do not send this sourced transfer." })
@@ -568,11 +587,16 @@ describe("untrusted specialist runner", () => {
       const claimIndex = events.findLastIndex(event => event.type === "agent.task.orchestration.claimed" &&
         event.payload.taskId === taskId);
       expect(claimIndex).toBeGreaterThan(-1);
-      expect(events.slice(claimIndex, claimIndex + 5).map(event => event.type)).toEqual([
+      const authorizationIndex = events.findIndex(event => event.type === "agent.provider.mounted-authorized.v1" &&
+        event.payload.runId === runId);
+      const firstTurnEvents = events.slice(claimIndex, authorizationIndex + 2).filter(event =>
+        !interleaved || !("runId" in event.payload && event.payload.runId === fixture.contradictionRunId) &&
+          !("taskId" in event.payload && event.payload.taskId === fixture.contradictionTaskId));
+      expect(firstTurnEvents.map(event => event.type)).toEqual([
         "agent.task.orchestration.claimed", "agent.tool.requested", "agent.tool.approved",
         "agent.provider.mounted-authorized.v1", "agent.wake.supervisor.lease.claimed.v1"
       ]);
-      const [claim, request, decision, authorization] = events.slice(claimIndex, claimIndex + 4);
+      const [claim, request, decision, authorization] = firstTurnEvents;
       if (authorization?.type !== "agent.provider.mounted-authorized.v1" ||
         claim?.type !== "agent.task.orchestration.claimed" || request?.type !== "agent.tool.requested" ||
         decision?.type !== "agent.tool.approved" || fixture.handle.mountedWorkspace === undefined) {
@@ -580,9 +604,9 @@ describe("untrusted specialist runner", () => {
       }
       const artifacts = new FileBlobStore(join(fixture.handle.mountedWorkspace.paths.derivativeRoot, "mounted-sourced-turns"));
       const scope = {
-        events: events.slice(0, claimIndex + 4),
+        events: events.slice(0, authorizationIndex + 1),
         ...authorization.payload,
-        claimOrdinal: claimIndex + 1, authorizationOrdinal: claimIndex + 4,
+        claimOrdinal: claimIndex + 1, authorizationOrdinal: authorizationIndex + 1,
         readPacket: (hash: `sha256:${string}`) => artifacts.get(hash)
       };
       expect(mountedSourcedTurnAuthorization(scope)?.id).toBe(authorization.id);
@@ -590,11 +614,14 @@ describe("untrusted specialist runner", () => {
       for (const changed of [
         [...events.slice(0, claimIndex), claim, decision, request, authorization],
         [...events.slice(0, claimIndex), claim, events[0]!, decision, authorization],
+        [...events.slice(0, claimIndex), claim, request, { ...request, id: "evt_touched_request" }, decision, authorization],
         [...events.slice(0, claimIndex), claim, request, { ...decision, context: {
           ...decision.context, actor: { ...operator, id: "actor_foreign_operator" }
         }, payload: { ...decision.payload, approvedBy: "actor_foreign_operator" } }, authorization]
       ]) {
-        await expect(verifyMountedSourcedTurnBootstrap({ ...scope, events: changed })).resolves.toBeUndefined();
+        await expect(verifyMountedSourcedTurnBootstrap({
+          ...scope, events: changed, authorizationOrdinal: changed.length
+        })).resolves.toBeUndefined();
       }
       await expect(verifyMountedSourcedTurnBootstrap({ ...scope, runId: "run_foreign" })).resolves.toBeUndefined();
       await expect(verifyMountedSourcedTurnBootstrap({ ...scope, policyVersion: "foreign" })).resolves.toBeUndefined();

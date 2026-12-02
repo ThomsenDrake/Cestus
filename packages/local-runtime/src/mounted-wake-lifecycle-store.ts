@@ -37,7 +37,7 @@ import {
   type FactoryAuthenticatedMountedWakeCapability
 } from "./mounted-artifact-authority-operation.js";
 import { readExactResidentGraphReclaim } from "./resident-graph-reclaim.js";
-import { exactMountedSourcedTurnAppendIds, mountedSourcedTurnAuthorization, verifyMountedSourcedTurnBootstrap } from "./mounted-sourced-turn-currentness.js";
+import { exactMountedSourcedTurnAppendIds, mountedSourcedTurnAuthorization, mountedSourcedTurnClaimOrdinal, verifyMountedSourcedTurnBootstrap } from "./mounted-sourced-turn-currentness.js";
 
 interface PortableWorkspaceMountedFacts {
   readonly schemaVersion: "portable-workspace-mounted-facts.v1";
@@ -1058,7 +1058,7 @@ function turnScope(events: readonly KnowledgeEvent[], binding: ResidentLoopFacto
     policyVersion: binding.provider.policyVersion,
     policyDigest: binding.provider.policyDigest,
     claimOrdinal: events[binding.provider.highWaterOrdinal - 1]?.type === "agent.provider.mounted-authorized.v1"
-      ? binding.provider.highWaterOrdinal - 3 : binding.provider.highWaterOrdinal
+      ? mountedSourcedTurnClaimOrdinal(events, binding.provider.highWaterOrdinal) : binding.provider.highWaterOrdinal
   };
 }
 
