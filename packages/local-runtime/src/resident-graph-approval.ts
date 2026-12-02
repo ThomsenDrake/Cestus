@@ -1,7 +1,7 @@
-import type { AgentStatusDto } from "../../agent/src/index.js";
+import { buildAgentProjection, type AgentStatusDto } from "../../agent/src/index.js";
 import type { ActorRef, KnowledgeEvent, KnowledgeEventOf } from "../../ontology/src/contracts.js";
 import type { EventLedger } from "../../ontology/src/event-ledger.js";
-import { hasPrecommitGuardedAppend, type PrecommitGuardedEventLedger } from "../../ontology/src/sqlite-event-ledger.js";
+import { hasPrecommitGuardedAppend, SQLiteEventLedger, type PrecommitGuardedEventLedger } from "../../ontology/src/sqlite-event-ledger.js";
 
 type GraphRequest = KnowledgeEventOf<"agent.resident-domain.requested.v1">;
 
@@ -37,7 +37,7 @@ function approvalWait(events: readonly KnowledgeEvent[], request: GraphRequest) 
   );
   const release = releases[0];
   if (releases.length !== 1 || release?.type !== "agent.task.orchestration.released") return undefined;
-  return { release, deadline: Date.parse(instruction.resumptionDeadlineAt) };
+  return { checkpoint, release, deadline: Date.parse(instruction.resumptionDeadlineAt) };
 }
 
 export function residentGraphApprovalCockpitInput(
@@ -171,6 +171,15 @@ export async function decideResidentGraphApproval(input: {
   if (input.decision.kind === "approve" && input.decision.previewHash !== request.payload.previewHash) {
     throw new Error("Stale approval preview hash.");
   }
+  const authority = input.events.find(event => event.id === request.payload.authority.ledgerHighWaterEventId);
+  if (authority?.type === "agent.provider.mounted-authorized.v1") {
+    const transferApproval = input.events.find(event => event.id === authority.payload.approvalEventId);
+    if (authority.payload.taskId !== locator.taskId || authority.payload.runId !== locator.runId ||
+      transferApproval?.type !== "agent.tool.approved" || transferApproval.context.actor.kind !== "human" ||
+      transferApproval.context.actor.id !== input.actor.id || transferApproval.payload.approvedBy !== input.actor.id) {
+      throw new Error("Concurrency conflict: sourced graph decision does not match the authorized operator.");
+    }
+  }
   const context = {
     ...request.context,
     actor: input.actor,
@@ -185,18 +194,58 @@ export async function decideResidentGraphApproval(input: {
     authorizationKind: "human-approval" as const,
     requestEventId: request.id
   };
-  const event: Parameters<PrecommitGuardedEventLedger["appendWithPrecommitGuard"]>[0] = input.decision.kind === "deny" ? {
-    type: "agent.resident-domain.denied.v1",
-    version: 1,
-    streamId: request.streamId,
-    context,
-    payload: {
-      ...binding,
-      schemaVersion: "resident-domain-denied.v1",
-      deniedBy: input.actor.id,
-      denialReason: input.decision.rationale
+  if (input.decision.kind === "deny") {
+    const denied = {
+      type: "agent.resident-domain.denied.v1",
+      version: 1,
+      streamId: request.streamId,
+      context,
+      payload: {
+        ...binding,
+        schemaVersion: "resident-domain-denied.v1",
+        deniedBy: input.actor.id,
+        denialReason: input.decision.rationale
+      }
+    } as const;
+    if (authority?.type !== "agent.provider.mounted-authorized.v1") {
+      return await input.ledger.appendWithPrecommitGuard(denied, {
+        expectedGlobalEventCount: input.events.length, expectedNextSequence: 2
+      }, input.assertMounted);
     }
-  } : {
+    const orchestration = input.events.filter(event => event.streamId === wait.release.streamId);
+    const taskStreamId = `agent_task_${locator.taskId}`;
+    const taskStream = input.events.filter(event => event.streamId === taskStreamId);
+    const task = buildAgentProjection(input.events).tasks.get(locator.taskId);
+    if (!(input.ledger instanceof SQLiteEventLedger) || orchestration.at(-1)?.id !== wait.release.id ||
+      task?.status !== "queued" || task.runId !== undefined) {
+      throw new Error("Concurrency conflict: sourced graph denial is not current.");
+    }
+    const reason = "The operator denied the sourced graph review.";
+    const terminalContext = { ...context, actor: request.context.actor };
+    const [decision] = await input.ledger.appendBatchWithPrecommitGuard([
+      denied,
+      {
+        type: "agent.task.orchestration.failed", version: 1, streamId: wait.release.streamId, context: terminalContext,
+        payload: {
+          taskId: locator.taskId, runType: wait.checkpoint.payload.runType, attemptId: locator.attemptId,
+          retryGeneration: wait.checkpoint.payload.retryGeneration, runId: locator.runId,
+          failedAt: now, category: "approval-denied", message: reason, retryable: false,
+          allowedActions: ["inspect-denial"], relatedEventIds: [request.id]
+        }
+      },
+      {
+        type: "agent.task.status.changed", version: 1, streamId: taskStreamId, context: terminalContext,
+        payload: { taskId: locator.taskId, runId: locator.runId, status: "failed", changedBy: locator.residentAgentId, reason }
+      }
+    ], {
+      decisionId: `sourced-graph-denial:${request.id}`, expectedGlobalEventCount: input.events.length,
+      expectedNextSequences: {
+        [request.streamId]: 2, [wait.release.streamId]: wait.release.sequence + 1, [taskStreamId]: taskStream.length + 1
+      }
+    }, input.assertMounted);
+    return decision;
+  }
+  const event: Parameters<PrecommitGuardedEventLedger["appendWithPrecommitGuard"]>[0] = {
     type: "agent.resident-domain.human-approved.v1",
     version: 1,
     streamId: request.streamId,
