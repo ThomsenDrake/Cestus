@@ -23,14 +23,16 @@ const argsSchema = z.object({
     grounding: assertionGroundingInputSchema
   }).strict().optional()
 }).strict();
-const speechAct = /^(?:say|says|said|state|states|stated|report|reports|reported|tell|tells|told|write|writes|wrote|testify|testifies|testified|assert|asserts|asserted|claim|claims|claimed|announce|announces|announced|declare|declares|declared|explain|explains|explained|note|notes|noted|confirm|confirms|confirmed|deny|denies|denied|acknowledge|acknowledges|acknowledged)$/i;
+const speechAct = /^(?:say|says|said|state|states|stated|report|reports|reported|quote|quotes|quoted|tell|tells|told|write|writes|wrote|testify|testifies|testified|assert|asserts|asserted|claim|claims|claimed|announce|announces|announced|declare|declares|declared|explain|explains|explained|note|notes|noted|confirm|confirms|confirmed|deny|denies|denied|acknowledge|acknowledges|acknowledged)$/;
+const auxiliary = /^(?:am|are|is|was|were|be|been|being|have|has|had|do|does|did|can|could|may|might|must|shall|should|will|would)$/;
 
 function speakerName(value: string): string {
   return value.normalize("NFKC").toLowerCase().split(",").reverse().join(" ").trim().replace(/\s+/g, " ");
 }
 
 function reportsStatement(subjectRef: string | undefined, predicate: string, sourceActor: string): boolean {
-  const [verb] = predicate.replace(/([\p{Ll}])([\p{Lu}])/gu, "$1 $2").split(/[^\p{L}\p{N}]+/u);
+  const tokens = predicate.replace(/([\p{Ll}])([\p{Lu}])/gu, "$1 $2").toLowerCase().match(/[\p{L}\p{N}]+/gu);
+  const verb = tokens?.find(token => !auxiliary.test(token));
   return (subjectRef !== undefined && speakerName(subjectRef) === speakerName(sourceActor)) ||
     speechAct.test(verb ?? "");
 }
