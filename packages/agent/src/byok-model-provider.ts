@@ -32,7 +32,10 @@ const chatResponse = z.object({
   choices: z.array(z.object({
     finish_reason: z.enum(["stop", "tool_calls", "function_call"]).optional(),
     message: z.object({
-      content: z.union([z.string(), z.array(z.object({ type: z.literal("text"), text: z.string() }))]).nullish(),
+      content: z.union([z.string(), z.array(z.discriminatedUnion("type", [
+        z.object({ type: z.literal("text"), text: z.string() }),
+        z.object({ type: z.literal("thinking") })
+      ]))]).nullish(),
       tool_calls: z.array(z.object({
         type: z.literal("function"),
         id: z.string(),
@@ -203,7 +206,7 @@ function fromChat(provider: ByokModelProviderName, payload: unknown): ModelTurnR
   return {
     message: {
       role: "assistant",
-      content: Array.isArray(content) ? content.map(part => part.text).join("") : content ?? "",
+      content: Array.isArray(content) ? content.flatMap(part => part.type === "text" ? [part.text] : []).join("") : content ?? "",
       toolCalls: (toolCalls ?? []).map(call => {
         const thoughtSignature = provider === "google" ? call.extra_content?.google?.thought_signature : undefined;
         return { id: call.id, name: call.function.name, argumentsJson: call.function.arguments,
