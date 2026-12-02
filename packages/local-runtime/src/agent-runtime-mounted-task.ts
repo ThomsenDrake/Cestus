@@ -1080,18 +1080,20 @@ async function runMountedSourcedInvestigationTaskInternal(
         ],
         tools: [actions.tool]
       };
+      const turn = {
+        ...packet, runId: input.runId, invocationId: `inv_sourced_${createHash("sha256").update(input.runId).digest("hex")}`,
+        modelFamily: model.modelFamily, credentialRef: model.credentialRef,
+        inputArtifactHash: hashBytes(Buffer.from(JSON.stringify(packet)))
+      };
       try {
         assertSourcedTurnReviewable(packet);
+        transfer.validate(turn);
       } catch (error) {
         if (!(error instanceof Error)) throw error;
         throw mountedConflict(error.message);
       }
       const claim = await appendMountedSourcedInvestigationClaim({ handle: input.handle, authority, now: operationNow, dispatch });
-      return await transfer.suspend({
-        ...packet, runId: input.runId, invocationId: `inv_sourced_${createHash("sha256").update(input.runId).digest("hex")}`,
-        modelFamily: model.modelFamily, credentialRef: model.credentialRef,
-        inputArtifactHash: hashBytes(Buffer.from(JSON.stringify(packet)))
-      }, claim.id);
+      return await transfer.suspend(turn, claim.id);
     }
     const toolRequestId = execution.request.payload.toolRequestId;
     const authorized = await readOrRecordMountedSourcedProviderAuthorization({
