@@ -58,6 +58,7 @@ import { createPortableWorkspace } from "../../workspace/src/index.js";
 import { readOrRecordMountedSourcedProviderAuthorization } from "../src/mounted-sourced-provider-authorization.js";
 import { exactMountedSourcedTurnAppendIds, mountedSourcedTurnAuthorization, verifyMountedSourcedTurnBootstrap } from "../src/mounted-sourced-turn-currentness.js";
 import { readExactResidentGraphReclaim } from "../src/resident-graph-reclaim.js";
+import { decideResidentGraphApproval } from "../src/resident-graph-approval.js";
 import {
   consumeMountedSourcedInvestigationDispatch,
   createMountedPrrNegotiationSpecialistRunner,
@@ -420,7 +421,7 @@ describe("untrusted specialist runner", () => {
   ];
   async function runSourcedHttpCase({
     liveLease, reversed, interleaved, deny, denyGraph, touchRun, mediaType, encoding, failPacketWrite, credential, textOnly
-  }: typeof sourcedHttpCases[number], planAfterCompletion = false) {
+  }: typeof sourcedHttpCases[number], followup?: "planner" | "live-lease" | "crash") {
     const evidenceText = "mounted resident sourced evidence bytes; ArrayBuffer.prototype.resizable; Private key rotation completed";
     const fakeKey = ["sk", "live", "fictional0000000000000000"].join("_");
     const fixture = await mountedSourcedResidentFactoryFixture({
@@ -699,7 +700,8 @@ describe("untrusted specialist runner", () => {
         event.payload.claimEventId === claim.id);
       if (graph?.type !== "agent.resident-domain.requested.v1" ||
         release?.type !== "agent.task.orchestration.released") throw new Error("Missing graph approval wait.");
-      fixture.advancePastLeaseExpiry();
+      if (followup === "live-lease") fixture.advanceClock(1);
+      else fixture.advancePastLeaseExpiry();
       if (denyGraph) {
         const denial = {
           method: "POST" as const, url: `/api/agent/approvals/${graph.payload.logicalLocator.toolRequestId}/deny`, headers,
@@ -723,14 +725,40 @@ describe("untrusted specialist runner", () => {
         method: "POST" as const, url: `/api/agent/approvals/${graph.payload.logicalLocator.toolRequestId}/approve`, headers,
         body: JSON.stringify({ approvedPreviewHash: graph.payload.previewHash, rationale: "Reviewed the selected source." })
       };
+      const foreignTask = await approvalHandler({
+        method: "POST", url: "/api/agent/tasks", headers,
+        body: JSON.stringify({ taskId: "task_graph_review_foreign", title: "An unrelated investigation" })
+      });
+      expect(foreignTask.status, foreignTask.body).toBe(200);
       expect((await foreignHandler(graphDecision)).status).toBe(409);
-      const graphApproval = await approvalHandler(graphDecision);
+      if (followup === "crash") {
+        await decideResidentGraphApproval({
+          ledger: fixture.handle.ledger, events: await fixture.handle.ledger.readAll(),
+          toolRequestId: graph.payload.logicalLocator.toolRequestId, actor: operator,
+          decision: { kind: "approve", previewHash: graph.payload.previewHash, rationale: "Reviewed the selected source." },
+          now: fixture.now, assertMounted: () => undefined
+        });
+        await approvalHandler.close();
+        approvalHandler = open();
+        expect((await foreignHandler(graphDecision)).status).toBe(409);
+      } else if (followup === "live-lease") {
+        const deferred = await approvalHandler(graphDecision);
+        expect(deferred.status, deferred.body).toBe(200);
+        const deferredEvents = await fixture.handle.ledger.readAll();
+        expect(deferredEvents.filter(event => event.type === "agent.resident-domain.human-approved.v1")).toHaveLength(1);
+        expect(deferredEvents.some(event => event.type === "assertion.accepted")).toBe(false);
+        fixture.advancePastLeaseExpiry();
+      }
+      const graphApproval = await approvalHandler(followup === "live-lease"
+        ? { method: "POST", url: "/api/agent/supervision/resume", headers }
+        : graphDecision);
       expect(graphApproval.status, graphApproval.body).toBe(200);
       const approvedEvents = await fixture.handle.ledger.readAll();
       const reclaim = approvedEvents.find(event => event.type === "agent.task.orchestration.claimed" &&
         event.context.causationId === release.id);
       if (reclaim === undefined) throw new Error("Expected a durable graph reclaim.");
       expect(approvedEvents.filter(event => event.type === "assertion.accepted")).toHaveLength(1);
+      expect(approvedEvents.filter(event => event.type === "agent.resident-domain.human-approved.v1")).toHaveLength(1);
       expect(approvedEvents.filter(event => event.type === "agent.resident-domain.completed.v1")).toHaveLength(1);
       expect(approvedEvents.some(event => event.type === "agent.specialist-handoff.recorded" &&
         event.payload.runId === runId)).toBe(false);
@@ -807,7 +835,7 @@ describe("untrusted specialist runner", () => {
       expect(await readMountedSourcedOutputArtifact(fixture.handle, draft.artifactHash)).toMatchObject({
         message: { content: "The operator accepted one sourced assertion." }
       });
-      if (planAfterCompletion) {
+      if (followup === "planner") {
         fixture.advancePastLeaseExpiry();
         const planner = await approvalHandler({
           method: "POST", url: `/api/agent/tasks/${fixture.plannerTaskId}/sourced-investigation`, headers,
@@ -831,7 +859,19 @@ describe("untrusted specialist runner", () => {
   });
 
   it("plans after completing a model-backed sourced graph investigation", async () => {
-    await runSourcedHttpCase({ liveLease: false, reversed: false, interleaved: true, mediaType: "text/plain" }, true);
+    await runSourcedHttpCase({ liveLease: false, reversed: false, interleaved: true, mediaType: "text/plain" }, "planner");
+  }, mountedSourcedMultiWorkflowTimeoutMs);
+
+  it("continues graph review after retried admission", async () => {
+    await runSourcedHttpCase({
+      liveLease: false, reversed: false, interleaved: true, mediaType: "text/plain", failPacketWrite: true
+    });
+  }, mountedSourcedMultiWorkflowTimeoutMs);
+
+  it.each(["live-lease", "crash"] as const)("resumes a committed graph approval after %s", async (followup) => {
+    await runSourcedHttpCase({
+      liveLease: false, reversed: false, interleaved: true, mediaType: "text/plain"
+    }, followup);
   }, mountedSourcedMultiWorkflowTimeoutMs);
 
   it("reaches both sourced run types through the production mounted resident HTTP caller", async () => {
@@ -2969,6 +3009,7 @@ async function mountedSourcedResidentFactoryFixture(options: {
   readonly supervision: ResidentSupervisionRuntime;
   readonly now: () => string;
   advancePastLeaseExpiry(): void;
+  advanceClock(milliseconds: number): void;
   readonly evidenceId: string;
   readonly timelineTaskId: string;
   readonly timelineRunId: string;
@@ -3452,6 +3493,9 @@ async function mountedSourcedResidentFactoryFixture(options: {
     now,
     advancePastLeaseExpiry() {
       authoritativeNow = new Date(Date.parse(authoritativeNow) + 300_001).toISOString();
+    },
+    advanceClock(milliseconds: number) {
+      authoritativeNow = new Date(Date.parse(authoritativeNow) + milliseconds).toISOString();
     },
     evidenceId,
     timelineTaskId,

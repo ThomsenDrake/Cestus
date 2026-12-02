@@ -7,6 +7,49 @@ import { taskOrchestrationStreamId } from "../../agent/src/task-orchestrator-eve
 import { exactMountedSourcedTurnAppendIds, verifyMountedSourcedTurnBootstrap } from "./mounted-sourced-turn-currentness.js";
 
 type Claim = KnowledgeEventOf<"agent.task.orchestration.claimed">;
+type Checkpoint = KnowledgeEventOf<"agent.task.orchestration.checkpointed">;
+
+function graphCheckpoint(
+  stream: readonly KnowledgeEvent[],
+  locator: { readonly taskId: string; readonly attemptId: string; readonly runId: string },
+  requestEventId: string
+): Checkpoint | undefined {
+  const matches = stream.filter((event): event is Checkpoint =>
+    event.type === "agent.task.orchestration.checkpointed" &&
+    event.payload.checkpointKind === "resident-loop-suspension" &&
+    event.payload.taskId === locator.taskId && event.payload.attemptId === locator.attemptId &&
+    event.payload.runId === locator.runId &&
+    event.payload.residentLoopSuspension?.suspensionCategory === "approval-required" &&
+    event.payload.residentLoopSuspension.requestEventId === requestEventId);
+  return matches.length === 1 ? matches[0] : undefined;
+}
+
+export function hasExactSourcedTransferAdmission(events: readonly KnowledgeEvent[], claim: Claim): boolean {
+  const prefix = events.slice(0, events.indexOf(claim));
+  const stream = prefix.filter(event => event.streamId === claim.streamId);
+  return claim.sequence === stream.length + 1 &&
+    stream.length === (claim.payload.leaseClaimGeneration - 1) * 2 &&
+    stream.every((prior, index) => {
+      if (index % 2 !== 0) return true;
+      const release = stream[index + 1];
+      const generation = index / 2 + 1;
+      return prior.type === "agent.task.orchestration.claimed" && prior.sequence === index + 1 &&
+        prior.payload.taskId === claim.payload.taskId && prior.payload.runType === claim.payload.runType &&
+        prior.payload.attemptId === claim.payload.attemptId && prior.payload.retryGeneration === claim.payload.retryGeneration &&
+        prior.payload.leaseClaimGeneration === generation &&
+        prior.payload.workerId === "agent_default" && prior.payload.causationEventId === claim.payload.causationEventId &&
+        prior.context.actor.id === "agent_default" && prior.context.actor.kind === "agent" &&
+        release?.type === "agent.task.orchestration.released" && release.sequence === index + 2 &&
+        (release.payload.releaseReason === "transfer-suspension-failed" || release.payload.releaseReason === "wake-admission-failed") &&
+        release.payload.checkpointEventId === undefined &&
+        release.payload.taskId === prior.payload.taskId && release.payload.runType === prior.payload.runType &&
+        release.payload.attemptId === prior.payload.attemptId && release.payload.retryGeneration === prior.payload.retryGeneration &&
+        release.payload.leaseClaimGeneration === generation && release.payload.claimEventId === prior.id &&
+        release.context.causationId === prior.id && release.payload.releasedBy === "agent_default" &&
+        release.context.actor.id === "agent_default" && release.context.actor.kind === "agent" &&
+        !prefix.some(event => event.type === "agent.tool.requested" && event.context.causationId === prior.id);
+    });
+}
 
 export async function claimSourcedGraphReview(input: {
   readonly ledger: PrecommitGuardedEventLedger;
@@ -22,10 +65,11 @@ export async function claimSourcedGraphReview(input: {
   const events = await ledger.readAll();
   const streamId = taskOrchestrationStreamId(taskId, runType);
   const stream = events.filter(event => event.streamId === streamId);
-  const [original, checkpoint, release, existing] = stream;
-  if (original?.type !== "agent.task.orchestration.claimed" ||
-    checkpoint?.type !== "agent.task.orchestration.checkpointed" ||
-    release?.type !== "agent.task.orchestration.released" || stream.length > 4 ||
+  const checkpoint = graphCheckpoint(stream, { taskId, attemptId, runId }, approval.payload.requestEventId);
+  const original = stream.find(event => event.id === checkpoint?.payload.residentLoopSuspension?.orchestrationClaimEventId);
+  const [release, existing, ...suffix] = stream.slice(checkpoint?.sequence ?? stream.length);
+  if (original?.type !== "agent.task.orchestration.claimed" || checkpoint === undefined ||
+    release?.type !== "agent.task.orchestration.released" || suffix.length !== 0 ||
     !isDeepStrictEqual(events.find(event => event.id === approval.id), approval)) {
     throw new Error("Sourced graph approval has no exact released claim.");
   }
@@ -85,14 +129,20 @@ export async function readExactResidentGraphReclaim(
   const highWaterIndex = events.findIndex(event => event.id === highWaterId);
   const reclaim = events[highWaterIndex];
   const orchestration = events.slice(0, highWaterIndex + 1).filter(event => event.streamId === streamId);
-  const [original, ...tail] = orchestration;
-  const dispatch = tail[0]?.type === "agent.task.orchestration.checkpointed" &&
-    tail[0].payload.checkpointKind === "runner-dispatching" ? tail.shift() : undefined;
-  const [checkpoint, release, next] = tail;
-  if (original?.type !== "agent.task.orchestration.claimed" || reclaim?.type !== "agent.task.orchestration.claimed" ||
-    tail.length !== 3 || next !== reclaim ||
-    checkpoint?.type !== "agent.task.orchestration.checkpointed" ||
-    release?.type !== "agent.task.orchestration.released") return undefined;
+  if (reclaim?.type !== "agent.task.orchestration.claimed") return undefined;
+  const release = orchestration.find(event => event.id === reclaim.context.causationId);
+  if (release?.type !== "agent.task.orchestration.released" || release.payload.checkpointEventId === undefined) return undefined;
+  const releasedCheckpoint = orchestration.find(event => event.id === release.payload.checkpointEventId);
+  const requestId = releasedCheckpoint?.type === "agent.task.orchestration.checkpointed"
+    ? releasedCheckpoint.payload.residentLoopSuspension?.requestEventId : undefined;
+  const checkpoint = requestId === undefined ? undefined : graphCheckpoint(orchestration, binding, requestId);
+  const original = orchestration.find(event => event.id === checkpoint?.payload.residentLoopSuspension?.orchestrationClaimEventId);
+  if (checkpoint === undefined || checkpoint !== releasedCheckpoint || original?.type !== "agent.task.orchestration.claimed" ||
+    release.sequence !== checkpoint.sequence + 1 || reclaim.sequence !== release.sequence + 1) return undefined;
+  const between = orchestration.slice(original.sequence, checkpoint.sequence - 1);
+  const dispatch = between[0];
+  if (between.length > 1 || (dispatch !== undefined && (dispatch.type !== "agent.task.orchestration.checkpointed" ||
+    dispatch.payload.checkpointKind !== "runner-dispatching"))) return undefined;
 
   const instruction = checkpoint.payload.residentLoopSuspension;
   const worker = checkpoint.context.actor;
@@ -139,11 +189,30 @@ export async function readExactResidentGraphReclaim(
   let envelopeStart = originalIndex + 1;
   if (authorizationOrdinal !== 0) {
     if (dispatch !== undefined || authorizationOrdinal <= envelopeStart || authorizationOrdinal > highWaterIndex ||
-      worker.id !== "agent_wake_resident") return undefined;
+      worker.id !== "agent_wake_resident" || !hasExactSourcedTransferAdmission(events, original)) return undefined;
+    const request = events.find(event => event.id === requestId && event.type === "agent.resident-domain.requested.v1");
+    const authorization = events[authorizationOrdinal - 1];
+    if (request?.type !== "agent.resident-domain.requested.v1" ||
+      authorization?.type !== "agent.provider.mounted-authorized.v1") return undefined;
+    const protectedRefs = new Set([
+      binding.taskId, binding.attemptId, binding.runId, correlationId, original.id, checkpoint.id, release.id, reclaim.id,
+      streamId, `agent_task_${binding.taskId}`, `agent_run_${binding.runId}`, residentLoopStreamId(binding),
+      request.id, request.streamId, request.payload.logicalLocator.toolRequestId, request.payload.previewHash,
+      authorization.id, authorization.streamId, authorization.payload.requestEventId, authorization.payload.approvalEventId,
+      authorization.payload.toolRequestId, authorization.payload.endpointPolicyId, authorization.payload.feasibilityId
+    ]);
+    const touches = (value: unknown): boolean => typeof value === "string" ? protectedRefs.has(value)
+      : value !== null && typeof value === "object" && Object.values(value).some(touches);
+    const foreign = (event: KnowledgeEvent) => {
+      const payload = event.payload as Record<string, unknown>;
+      return (typeof payload.taskId === "string" || typeof payload.runId === "string") &&
+        !touches(event.streamId) && !touches(event.context) && !touches(event.payload);
+    };
+    events = events.filter((event, index) => index < authorizationOrdinal || !foreign(event));
     const scope = { ...mounted, events, taskId: binding.taskId, runId: binding.runId };
     const bootstrap = await verifyMountedSourcedTurnBootstrap({ ...scope, authorizationOrdinal });
     if (bootstrap?.claim !== original) return undefined;
-    const invocationEvents = events.slice(authorizationOrdinal, highWaterIndex);
+    const invocationEvents = events.slice(authorizationOrdinal, events.indexOf(reclaim));
     const [invoked, finished, ...afterTurn] = invocationEvents.filter(event =>
       event.type !== "agent.wake.supervisor.lease.claimed.v1");
     if (invoked?.type !== "agent.model-invocation.requested" ||
@@ -175,8 +244,8 @@ export async function readExactResidentGraphReclaim(
       (proposal?.type === "assertion.proposed" && !nextPlan.payload.sourceEventIds.includes(proposal.id))) return undefined;
     authorityAnchor = bootstrap.authorization.id;
     envelopeStart = events.indexOf(nextPlan);
-  }
-  const envelope = events.slice(envelopeStart, highWaterIndex)
+  } else if (original !== orchestration[0]) return undefined;
+  const envelope = events.slice(envelopeStart, events.indexOf(reclaim))
     .filter(event => event.type !== "agent.wake.supervisor.lease.claimed.v1");
   if (dispatch !== undefined) {
     const [dispatchEvent, started, running] = envelope.splice(0, 3);
