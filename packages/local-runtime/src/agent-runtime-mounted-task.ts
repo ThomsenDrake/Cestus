@@ -63,7 +63,7 @@ import { registerContextPackPayloadParserAuthority } from "../../agent/src/conte
 import { byokModelProviders, type ByokModelProviderName } from "../../agent/src/byok-model-provider.js";
 import dispatcherDefault from "../../agent/src/domain-execution-dispatcher.js";
 import { prepareSourcedInvestigationOntologyActions } from "../../agent/src/sourced-investigation-ontology-gateway.js";
-import { assertSourcedTurnReviewable, createSourcedInvestigationTurnTransfer, sourcedTurnTransferToolId } from "../../agent/src/sourced-investigation-turn-transfer.js";
+import { createSourcedInvestigationTurnTransfer, sourcedTurnTransferToolId } from "../../agent/src/sourced-investigation-turn-transfer.js";
 import { taskOrchestrationStreamId } from "../../agent/src/task-orchestrator-events.js";
 import type { TaskOrchestratorRunnerDispatchInput } from "../../agent/src/task-orchestrator.js";
 import { FileBlobStore } from "../../ontology/src/blob-store.js";
@@ -851,7 +851,7 @@ export function createMountedSourcedInvestigationExecutionPort(input: {
   readonly beforePromptArtifactWriteForTest?: (() => void | Promise<void>) | undefined;
   readonly operator?: ActorRef;
 }): ResidentSourcedInvestigationExecutionPort & {
-  sourcedTurnApproval(request: KnowledgeEventOf<"agent.tool.requested">, actor: ActorRef, decision: "approve" | "deny"): Promise<(() => Promise<unknown>) | undefined>;
+  sourcedTurnApproval(request: KnowledgeEventOf<"agent.tool.requested">, actor: ActorRef, decision: "approve" | "deny" | "preview"): Promise<(() => Promise<unknown>) | undefined>;
 } {
   return Object.freeze({
     async execute(
@@ -901,7 +901,7 @@ export function createMountedSourcedInvestigationExecutionPort(input: {
       }, { acquireHandoff, model });
     },
 
-    async sourcedTurnApproval(request: KnowledgeEventOf<"agent.tool.requested">, actor: ActorRef, decision: "approve" | "deny") {
+    async sourcedTurnApproval(request: KnowledgeEventOf<"agent.tool.requested">, actor: ActorRef, decision: "approve" | "deny" | "preview") {
       if (request.payload.toolId !== sourcedTurnTransferToolId || input.operator === undefined) return undefined;
       const events = await input.handle.ledger.readAll();
       const index = events.findIndex(event => event.id === request.id);
@@ -926,6 +926,7 @@ export function createMountedSourcedInvestigationExecutionPort(input: {
       const workspace = input.handle.mountedWorkspace;
       if (workspace === undefined) throw mountedConflict("Sourced turn approval requires mounted evidence.");
       const transfer = mountedSourcedTurnTransfer(command, model, exactEvidenceBindings(events, evidenceIds), workspace);
+      if (decision === "preview") return () => transfer.readPendingPreview(request.payload.toolRequestId);
       try {
         await transfer.assertPending(request.payload.toolRequestId);
       } catch {
@@ -945,6 +946,24 @@ export function createMountedSourcedInvestigationExecutionPort(input: {
 
 function isMountedSourcedRunType(value: string): value is MountedSourcedInvestigationRunType {
   return value === "timeline-builder" || value === "contradiction-finder" || value === "report-builder";
+}
+
+function decodeSourcedEvidenceText(bytes: Uint8Array): string {
+  try {
+    if ((bytes[0] === 0xff && bytes[1] === 0xfe && bytes[2] === 0 && bytes[3] === 0) ||
+      (bytes[0] === 0 && bytes[1] === 0 && bytes[2] === 0xfe && bytes[3] === 0xff)) {
+      throw new Error("Unsupported Unicode encoding.");
+    }
+    const encoding = bytes[0] === 0xff && bytes[1] === 0xfe ? "utf-16le"
+      : bytes[0] === 0xfe && bytes[1] === 0xff ? "utf-16be" : "utf-8";
+    const text = new TextDecoder(encoding, { fatal: true }).decode(bytes);
+    if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(text)) {
+      throw new Error("Unsupported binary content.");
+    }
+    return text;
+  } catch {
+    throw mountedConflict("Sourced model review requires valid UTF-8 or BOM-marked UTF-16 evidence text.");
+  }
 }
 
 function configuredSourcedTurn(handle: LocalRuntimeHandle, now: () => string, operator: ActorRef | undefined) {
@@ -1070,8 +1089,7 @@ async function runMountedSourcedInvestigationTaskInternal(
           throw mountedConflict("Sourced model review requires selected evidence in a readable text format.");
         }
         const bytes = await authority.readSourceArtifact(binding.contentHash);
-        const passage = new TextDecoder().decode(bytes).slice(0, 2048);
-        assertAgentSecretSafeText(passage, "sourced evidence passage");
+        const passage = decodeSourcedEvidenceText(bytes).slice(0, 2048);
         return { evidenceId, passage };
       }));
       const packet = {
@@ -1087,14 +1105,20 @@ async function runMountedSourcedInvestigationTaskInternal(
         inputArtifactHash: hashBytes(Buffer.from(JSON.stringify(packet)))
       };
       try {
-        assertSourcedTurnReviewable(packet);
-        transfer.validate(turn);
+        await transfer.validate(turn);
       } catch (error) {
         if (!(error instanceof Error)) throw error;
         throw mountedConflict(error.message);
       }
       const claim = await appendMountedSourcedInvestigationClaim({ handle: input.handle, authority, now: operationNow, dispatch });
-      return await transfer.suspend(turn, claim.id);
+      try {
+        return await transfer.suspend(turn, claim.id);
+      } catch (error) {
+        await appendMountedSourcedInvestigationAdmissionFailureRelease(
+          revalidatingMountedLedger(input.handle, authority), claim, operationNow(), "transfer-suspension-failed"
+        );
+        throw error;
+      }
     }
     const toolRequestId = execution.request.payload.toolRequestId;
     const authorized = await readOrRecordMountedSourcedProviderAuthorization({
@@ -2268,13 +2292,14 @@ async function appendMountedSourcedInvestigationClaim(input: {
         const release = orchestration[index + 1];
         if (release === undefined && claim === events.at(-1) &&
           Date.parse(claim.payload.leaseExpiresAt) <= Date.parse(claimedAt)) {
-          orchestration.push(await appendMountedSourcedInvestigationWakeFailureRelease(ledger, claim, claimedAt, events.length));
+          orchestration.push(await appendMountedSourcedInvestigationAdmissionFailureRelease(ledger, claim, claimedAt, "wake-admission-failed", events.length));
           expectedGlobalEventCount += 1;
           continue;
         }
         if (release?.type !== "agent.task.orchestration.released" ||
           release.payload.attemptId !== input.dispatch.attemptId || release.payload.leaseClaimGeneration !== generation ||
-          release.payload.releaseReason !== "wake-admission-failed" || release.payload.checkpointEventId !== undefined ||
+          (release.payload.releaseReason !== "wake-admission-failed" && release.payload.releaseReason !== "transfer-suspension-failed") ||
+          release.payload.checkpointEventId !== undefined ||
           release.payload.claimEventId !== claim.id || release.context.causationId !== claim.id ||
           release.context.actor.id !== residentAgentId || release.payload.releasedBy !== residentAgentId) {
           throw mountedConflict("Mounted sourced-investigation orchestration is not available for admission.");
@@ -2332,17 +2357,18 @@ async function releaseMountedSourcedInvestigationClaim(input: {
     handle: input.handle,
     taskId: claim.payload.taskId,
     effect: async () => {
-      await appendMountedSourcedInvestigationWakeFailureRelease(
-        revalidatingMountedLedger(input.handle, input.authority), claim, input.now()
+      await appendMountedSourcedInvestigationAdmissionFailureRelease(
+        revalidatingMountedLedger(input.handle, input.authority), claim, input.now(), "wake-admission-failed"
       );
     }
   });
 }
 
-async function appendMountedSourcedInvestigationWakeFailureRelease(
+async function appendMountedSourcedInvestigationAdmissionFailureRelease(
   ledger: EventLedger,
   claim: KnowledgeEventOf<"agent.task.orchestration.claimed">,
   timestamp: string,
+  releaseReason: "wake-admission-failed" | "transfer-suspension-failed",
   expectedGlobalEventCount?: number
 ): Promise<KnowledgeEvent> {
   const { taskId, runType, attemptId, retryGeneration, leaseClaimGeneration } = claim.payload;
@@ -2355,9 +2381,11 @@ async function appendMountedSourcedInvestigationWakeFailureRelease(
       taskId, runType, attemptId, retryGeneration, leaseClaimGeneration,
       releasedBy: residentAgentId,
       releasedAt: timestamp,
-      releaseReason: "wake-admission-failed",
+      releaseReason,
       claimEventId: claim.id,
-      safeNextActions: ["retry sourced investigation when resident wake admission is available"]
+      safeNextActions: [releaseReason === "wake-admission-failed"
+        ? "retry sourced investigation when resident wake admission is available"
+        : "retry sourced investigation when the transfer can be prepared"]
     }
   }, { expectedNextSequence: claim.sequence + 1,
     ...(expectedGlobalEventCount === undefined ? {} : { expectedGlobalEventCount }) });

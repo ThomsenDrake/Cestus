@@ -152,7 +152,15 @@ const residentSourceBoundaryReviewSchema = z.object({
     .regex(/^evt_[a-zA-Z0-9_-]+$/)
 }).strict();
 
+export const sourcedTurnPacketPreviewSchema = z.object({
+  text: z.string().min(1).max(32_768),
+  previewHash: z.string().regex(/^sha256:[0-9a-f]{64}$/),
+  packetHash: z.string().regex(/^sha256:[0-9a-f]{64}$/),
+  sizeBytes: z.number().int().positive()
+}).strict();
+
 const cockpitItemSchema = z.object({
+  sourcedTurnPacket: sourcedTurnPacketPreviewSchema.optional(),
   toolRequestId: secretSafeIdentifierSchema("approval cockpit tool request id"),
   runId: secretSafeIdentifierSchema("approval cockpit run id"),
   taskId: secretSafeIdentifierSchema("approval cockpit task id"),
@@ -291,6 +299,7 @@ export interface AgentApprovalCockpitQueueDto {
 }
 
 export interface AgentApprovalCockpitItemDto extends AgentApprovalQueueItemDto {
+  readonly sourcedTurnPacket?: z.infer<typeof sourcedTurnPacketPreviewSchema> | undefined;
   readonly requiredApprovalClass: AgentApprovalQueueApprovalClass;
   readonly providerByteTransferNote?: string | undefined;
   readonly staleness: {

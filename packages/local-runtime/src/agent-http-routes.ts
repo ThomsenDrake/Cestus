@@ -23,6 +23,8 @@ import {
   type SpecialistWorkflowHandoffDto
 } from "../../agent/src/index.js";
 import { buildResidentPlanObservationProjectionV2 } from "../../agent/src/plan-observation-projection.js";
+import { sourcedTurnTransferToolId } from "../../agent/src/sourced-investigation-turn-transfer.js";
+import { sourcedTurnPacketPreviewSchema } from "../../agent/src/approval-cockpit.js";
 import type { ActorRef, AppendableKnowledgeEvent, KnowledgeEvent } from "../../ontology/src/contracts.js";
 import { FileBlobStore } from "../../ontology/src/blob-store.js";
 import { mountedWorkspaceCapabilities, type MountedWorkspace } from "../../ingestion/src/mount-contract.js";
@@ -78,7 +80,7 @@ export interface HandleAgentHttpRouteInput {
   readonly now: () => string;
   readonly supervision?: ResidentSupervisionRuntime | undefined;
   readonly sourcedTurnApproval?: (
-    request: Extract<KnowledgeEvent, { type: "agent.tool.requested" }>, actor: ActorRef, decision: "approve" | "deny"
+    request: Extract<KnowledgeEvent, { type: "agent.tool.requested" }>, actor: ActorRef, decision: "approve" | "deny" | "preview"
   ) => Promise<(() => Promise<unknown>) | undefined>;
   readonly agentRuntimeFactory?: LocalAgentRuntimeFactory;
   readonly mountedTaskAdmissionPrecommitForTest?: (() => void) | undefined;
@@ -397,7 +399,7 @@ export async function handleAgentHttpRoute(
     }
 
     if (input.request.method === "GET" && path === "/api/agent/approvals") {
-      return json(200, await approvalCockpit(runtime, input));
+      return json(200, await approvalCockpit(runtime, input, true), true);
     }
 
     const approvalRoute = matchApprovalRoute(path);
@@ -1740,10 +1742,26 @@ function memoryStateFilter(value: string | null): AgentMemoryState | "all" | und
   return value === "all" || isMemoryState(value) ? value : undefined;
 }
 
-async function approvalCockpit(runtime: LocalAgentRuntime, input: HandleAgentHttpRouteInput) {
+async function approvalCockpit(runtime: LocalAgentRuntime, input: HandleAgentHttpRouteInput, includePacket = false) {
   const status = await runtime.status();
   const events = await input.handle.ledger.readAll();
-  return buildAgentApprovalCockpit(residentGraphApprovalCockpitInput(events, status));
+  const cockpit = buildAgentApprovalCockpit(residentGraphApprovalCockpitInput(events, status));
+  if (!includePacket) return cockpit;
+  const pending = await Promise.all(cockpit.queue.pending.map(async item => {
+    if (item.toolId !== sourcedTurnTransferToolId || input.actor.kind !== "human") return item;
+    const request = events.find(event => event.type === "agent.tool.requested" &&
+      event.payload.toolRequestId === item.toolRequestId);
+    if (request?.type !== "agent.tool.requested") return item;
+    try {
+      const read = await input.sourcedTurnApproval?.(request, input.actor, "preview");
+      if (read === undefined) return item;
+      const packet = sourcedTurnPacketPreviewSchema.parse(await read());
+      return packet.previewHash === item.previewHash ? { ...item, sourcedTurnPacket: packet } : item;
+    } catch {
+      return item;
+    }
+  }));
+  return { ...cockpit, queue: { ...cockpit.queue, pending } };
 }
 
 function approvalCockpitFromEvents(
@@ -1869,10 +1887,13 @@ function runtimeDiagnostic(error: {
   return diagnostic(error.message, error.allowedRepairActions ?? []);
 }
 
-function json(status: number, body: unknown): LocalRuntimeResponse {
+function json(status: number, body: unknown, noStore = false): LocalRuntimeResponse {
   return Object.freeze({
     status,
-    headers: Object.freeze({ "content-type": "application/json; charset=utf-8" }),
+    headers: Object.freeze({
+      "content-type": "application/json; charset=utf-8",
+      ...(noStore ? { "cache-control": "no-store" } : {})
+    }),
     body: JSON.stringify(body)
   });
 }

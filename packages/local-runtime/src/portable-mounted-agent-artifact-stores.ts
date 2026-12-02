@@ -1349,7 +1349,7 @@ function advanceDispatchPrelude(
       prior.admissionReleaseSequence !== undefined ||
       record.sequence !== prior.claimSequence! + 1 ||
       payload.leaseClaimGeneration !== prior.leaseClaimGeneration ||
-      payload.releaseReason !== "wake-admission-failed" ||
+      (payload.releaseReason !== "wake-admission-failed" && payload.releaseReason !== "transfer-suspension-failed") ||
       payload.checkpointEventId !== undefined || payload.releasedBy !== "agent_default" ||
       payload.claimEventId !== prior.claimEventId || context.causationId !== prior.claimEventId) {
       throw authorityError();

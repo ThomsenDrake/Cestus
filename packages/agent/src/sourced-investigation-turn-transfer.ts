@@ -21,16 +21,10 @@ export function assertSourcedTurnReviewable(turn: Pick<Turn, "messages" | "tools
   if (Buffer.byteLength(text) > maxReviewedTurnBytes) {
     throw new Error("The sourced model packet exceeds the approval preview limit.");
   }
-  if (/(?:^|[^\w-])[\w-]{8,}\.[\w-]{8,}\.[\w-]{8,}(?![\w-])/.test(text) ||
-    (text.match(/[A-Za-z0-9_+/=-]{32,}/g) ?? []).some(candidate => {
-      if (!/[A-Z]/.test(candidate) || !/[a-z]/.test(candidate) || !/[0-9]/.test(candidate)) return false;
-      const counts = new Map<string, number>();
-      for (const char of candidate) counts.set(char, (counts.get(char) ?? 0) + 1);
-      return [...counts.values()].reduce((entropy, count) => {
-        const fraction = count / candidate.length;
-        return entropy - fraction * Math.log2(fraction);
-      }, 0) >= 4;
-    })) {
+  if (!isAgentSecretSafeText(text) ||
+    /(?<![\w-])eyJ[\w-]{5,}\.[\w-]+\.[\w-]*(?![\w-])/.test(text) ||
+    /(?<![\da-f])0x[\da-f]{64}(?![\da-f])/i.test(text) ||
+    /\bsk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{20,}\b/.test(text)) {
     throw new Error("The sourced model packet contains possible credential material and cannot be approved.");
   }
   return text;
@@ -44,12 +38,13 @@ type TurnBinding = {
   readonly sourceEventIds: readonly string[];
 };
 
-function transferPreview(binding: TurnBinding, turn: Turn, packetHash: Hash, destination: string) {
+function transferPreview(binding: TurnBinding, turn: Turn, packetHash: Hash, sizeBytes: number, destination: string) {
   return {
     summary: "Approve the exact sourced-investigation model turn.",
-    scope: `Send one model turn to ${destination} using ${turn.modelFamily}. Model packet: ${assertSourcedTurnReviewable(turn)}`,
+    scope: `Send one model turn to ${destination} using ${turn.modelFamily}.`,
     relatedEventIds: binding.sourceEventIds,
     artifactHashes: [packetHash],
+    sizeBytes,
     workspaceId: binding.workspaceId,
     taskId: binding.taskId,
     runId: turn.runId,
@@ -79,7 +74,8 @@ export function verifySourcedTurnTransferPacket(input: {
   const { request, bytes, scope } = input;
   const { sourceEventIds, inputArtifactHashes } = request.payload;
   if (sourceEventIds === undefined || sourceEventIds.length === 0 ||
-    inputArtifactHashes?.length !== 1 || inputArtifactHashes[0] !== sha256(bytes)) throw unavailable();
+    inputArtifactHashes?.length !== 1 || inputArtifactHashes[0] !== sha256(bytes) ||
+    request.payload.inputArtifactSizeBytes !== bytes.byteLength) throw unavailable();
   const { turn } = JSON.parse(bytes.toString("utf8")) as { turn: Turn };
   if (turn === undefined) throw unavailable();
   validateModelTurnRequest(turn);
@@ -87,7 +83,8 @@ export function verifySourcedTurnTransferPacket(input: {
   const binding = { workspaceId, taskId, operatorId, providerBinding, sourceEventIds };
   const { invocationId, runId, modelFamily, inputArtifactHash, credentialRef, messages, tools } = turn;
   const normalized = { invocationId, runId, modelFamily, inputArtifactHash, credentialRef, messages, tools };
-  const preview = transferPreview(binding, normalized, sha256(bytes), scope.destination);
+  assertSourcedTurnReviewable(normalized);
+  const preview = transferPreview(binding, normalized, sha256(bytes), bytes.byteLength, scope.destination);
   if (!bytes.equals(Buffer.from(JSON.stringify({ binding, turn: normalized }))) ||
     runId !== scope.runId || request.payload.runId !== runId ||
     credentialRef.providerId !== scope.providerId || credentialRef.credentialRefId !== scope.credentialRefId ||
@@ -149,6 +146,7 @@ export function createSourcedInvestigationTurnTransfer(input: {
   }
 
   function prepare(turn: Turn) {
+    assertSourcedTurnReviewable(turn);
     validateModelTurnRequest(turn);
     if (turn.runId !== runId || turn.credentialRef.providerId !== descriptor.providerId ||
       !descriptor.modelFamilies.includes(turn.modelFamily) || !descriptor.credentialKinds.includes(turn.credentialRef.kind) ||
@@ -158,7 +156,8 @@ export function createSourcedInvestigationTurnTransfer(input: {
     const bytes = Buffer.from(JSON.stringify({ binding, turn: normalized }));
     const packetHash = sha256(bytes);
     const toolRequestId = transferRequestId(normalized);
-    const preview = transferPreview(binding, normalized, packetHash, destination);
+    if (bytes.byteLength > 32_768) throw new Error("The sourced model packet exceeds the approval preview limit.");
+    const preview = transferPreview(binding, normalized, packetHash, bytes.byteLength, destination);
     return { normalized, bytes, packetHash, toolRequestId, preview, previewHash: hashAgentToolPreview(preview) };
   }
 
@@ -169,6 +168,8 @@ export function createSourcedInvestigationTurnTransfer(input: {
       event.payload.runId !== runId || event.payload.toolRequestId !== prepared.toolRequestId ||
       event.payload.requiredApprovalClass !== "provider-byte-transfer" || event.payload.sideEffectClass !== "external-byte-transfer" ||
       event.payload.previewHash !== prepared.previewHash ||
+      event.payload.inputArtifactSizeBytes !== prepared.bytes.byteLength ||
+      event.payload.scope !== prepared.preview.scope ||
       JSON.stringify(event.payload.inputArtifactHashes) !== JSON.stringify([prepared.packetHash]) ||
       JSON.stringify(event.payload.sourceEventIds) !== JSON.stringify(sourceEventIds)) throw unavailable();
   }
@@ -202,16 +203,28 @@ export function createSourcedInvestigationTurnTransfer(input: {
     if (!packet.equals(prepared.bytes) || prepared.toolRequestId !== toolRequestId) throw unavailable();
     assertRequest(request, prepared);
     assertCurrent();
-    if (stream.length === 1) return { status: "waiting-for-approval" as const };
+    if (stream.length === 1) return { status: "waiting-for-approval" as const, prepared };
     if (stream.length === 2 && decision?.type === "agent.tool.denied" && decision.context.actor.kind === "human" &&
       decision.context.actor.id === operatorId && decision.context.causationId === request.id) return { status: "denied" as const };
     if (stream.length !== 2 || !validApproval(decision, request)) throw unavailable();
     return { status: "approved" as const, events, streamId, request, decision, prepared };
   }
 
+  function requestCommand(prepared: ReturnType<typeof prepare>, causationId?: string) {
+    return {
+      toolRequestId: prepared.toolRequestId, runId, taskId, residentAgentId: actor.id,
+      toolId: sourcedTurnTransferToolId, toolVersion: version, sideEffectClass: "external-byte-transfer" as const,
+      requiredApprovalClass: "provider-byte-transfer" as const, preview: prepared.preview,
+      inputArtifactSizeBytes: prepared.bytes.byteLength,
+      ...(causationId === undefined ? {} : { causationId })
+    };
+  }
+
   return Object.freeze({
-    validate(turn: Turn) {
-      hashAgentToolPreview(prepare(turn).preview);
+    async validate(turn: Turn) {
+      const prepared = prepare(turn);
+      assertCurrentSnapshot(await ledger.readAll());
+      gateway.validateToolRequest(requestCommand(prepared, "evt_validation"));
     },
 
     async suspend(turn: Turn, causationId?: string) {
@@ -221,12 +234,7 @@ export function createSourcedInvestigationTurnTransfer(input: {
       if (sealed.contentHash !== prepared.packetHash) throw unavailable();
       assertCurrent();
       const stream = await ledger.readStream(`agent_tool_request_${prepared.toolRequestId}`);
-      const checkpoint = stream[0] ?? await gateway.requestTool({
-        toolRequestId: prepared.toolRequestId, runId, taskId, residentAgentId: actor.id,
-        toolId: sourcedTurnTransferToolId, toolVersion: version, sideEffectClass: "external-byte-transfer",
-        requiredApprovalClass: "provider-byte-transfer", preview: prepared.preview,
-        ...(causationId === undefined ? {} : { causationId })
-      });
+      const checkpoint = stream[0] ?? await gateway.requestTool(requestCommand(prepared, causationId));
       assertRequest(checkpoint, prepared);
       return { status: "waiting-for-approval" as const, checkpointEventId: checkpoint.id, toolRequestId: prepared.toolRequestId, previewHash: prepared.previewHash };
     },
@@ -251,6 +259,17 @@ export function createSourcedInvestigationTurnTransfer(input: {
 
     async assertPending(toolRequestId: string) {
       if ((await readDecision(toolRequestId)).status !== "waiting-for-approval") throw unavailable();
+    },
+
+    async readPendingPreview(toolRequestId: string) {
+      const read = await readDecision(toolRequestId);
+      if (read.status !== "waiting-for-approval") throw unavailable();
+      return {
+        text: read.prepared.bytes.toString("utf8"),
+        previewHash: read.prepared.previewHash,
+        packetHash: read.prepared.packetHash,
+        sizeBytes: read.prepared.bytes.byteLength
+      };
     },
 
     async resume(toolRequestId: string, boundLedgerEventCount?: number) {

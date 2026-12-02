@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { ActorRef, AppendableKnowledgeEvent, KnowledgeEvent, KnowledgeEventOf } from "../../ontology/src/contracts.js";
+import { knowledgeEventSchema, type ActorRef, type AppendableKnowledgeEvent, type KnowledgeEvent, type KnowledgeEventOf } from "../../ontology/src/contracts.js";
 import type { AppendOptions, EventLedger } from "../../ontology/src/event-ledger.js";
 import { approvalClassForSideEffect, type AgentApprovalClass } from "./permission-policy.js";
 import type { AgentToolSideEffectClass } from "./projection-types.js";
@@ -56,6 +56,7 @@ export interface RequestAgentToolInput {
   readonly scope?: string;
   readonly estimatedEffect?: string;
   readonly inputArtifactHashes?: readonly string[];
+  readonly inputArtifactSizeBytes?: number;
   readonly residentSourceBoundary?: ResidentSourceBoundaryBinding;
 }
 
@@ -149,11 +150,7 @@ export interface FailAgentToolInput {
 }
 
 export function createAgentToolGateway(input: CreateAgentToolGatewayInput) {
-  const gateway = {
-    async requestTool(command: RequestAgentToolInput) {
-      if (command.residentSourceBoundary === undefined) {
-        await assertNewToolRequest(input.ledger, command.toolRequestId);
-      }
+  function prepareToolRequest(command: RequestAgentToolInput) {
       const preview = sanitizeAgentToolPreview(command.preview);
       const previewHash = hashAgentToolPreview(preview);
       const requiredApprovalClass = command.requiredApprovalClass ?? approvalClassForSideEffect(command.sideEffectClass);
@@ -171,16 +168,6 @@ export function createAgentToolGateway(input: CreateAgentToolGatewayInput) {
         : copyResidentSourceBoundaryBinding(command.residentSourceBoundary);
       if (residentSourceBoundary !== undefined) {
         assertResidentSourceBoundaryRequestTuple(command.toolId, command.sideEffectClass, requiredApprovalClass);
-      }
-      const boundarySnapshot = residentSourceBoundary === undefined ? undefined : await input.ledger.readAll();
-      if (boundarySnapshot !== undefined && residentSourceBoundary !== undefined) {
-        assertNewToolRequestFromSnapshot(boundarySnapshot, command.toolRequestId);
-        if (boundarySnapshot.some((event) =>
-          event.type === "agent.tool.requested" &&
-          event.payload.residentSourceBoundary?.workflowId === residentSourceBoundary.workflowId
-        )) {
-          throw new Error("Resident source boundary workflow already has a durable request.");
-        }
       }
       const event: AppendableKnowledgeEvent<"agent.tool.requested"> = {
         type: "agent.tool.requested",
@@ -200,9 +187,36 @@ export function createAgentToolGateway(input: CreateAgentToolGatewayInput) {
           estimatedEffect,
           ...optionalArray("sourceEventIds", sourceEventIds),
           ...optionalArray("inputArtifactHashes", inputArtifactHashes),
+          ...(command.inputArtifactSizeBytes === undefined ? {} : { inputArtifactSizeBytes: command.inputArtifactSizeBytes }),
           ...(residentSourceBoundary === undefined ? {} : { residentSourceBoundary })
         }
       };
+      return { event, residentSourceBoundary };
+  }
+
+  const gateway = {
+    validateToolRequest(command: RequestAgentToolInput) {
+      const { event } = prepareToolRequest(command);
+      if (!knowledgeEventSchema.safeParse({ ...event, id: "evt_validation", sequence: 1 }).success) {
+        throw new Error("The tool request does not satisfy the durable event schema.");
+      }
+    },
+
+    async requestTool(command: RequestAgentToolInput) {
+      if (command.residentSourceBoundary === undefined) {
+        await assertNewToolRequest(input.ledger, command.toolRequestId);
+      }
+      const { event, residentSourceBoundary } = prepareToolRequest(command);
+      const boundarySnapshot = residentSourceBoundary === undefined ? undefined : await input.ledger.readAll();
+      if (boundarySnapshot !== undefined && residentSourceBoundary !== undefined) {
+        assertNewToolRequestFromSnapshot(boundarySnapshot, command.toolRequestId);
+        if (boundarySnapshot.some((event) =>
+          event.type === "agent.tool.requested" &&
+          event.payload.residentSourceBoundary?.workflowId === residentSourceBoundary.workflowId
+        )) {
+          throw new Error("Resident source boundary workflow already has a durable request.");
+        }
+      }
       return appendToolEvent(input.ledger, event, {
         expectedNextSequence: 1,
         ...(boundarySnapshot === undefined ? {} : { expectedGlobalEventCount: boundarySnapshot.length })

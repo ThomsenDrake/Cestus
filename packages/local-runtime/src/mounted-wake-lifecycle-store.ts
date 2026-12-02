@@ -2436,6 +2436,35 @@ function normalizeResidentFactoryBinding(value: unknown): ResidentLoopFactoryBin
   });
 }
 
+function hasExactSourcedTransferAdmission(
+  events: readonly KnowledgeEvent[],
+  claims: readonly KnowledgeEventOf<"agent.task.orchestration.claimed">[],
+  claim: KnowledgeEventOf<"agent.task.orchestration.claimed">
+): boolean {
+  const prefix = events.slice(0, events.indexOf(claim));
+  const stream = prefix.filter(event => event.streamId === claim.streamId);
+  return claims.at(-1) === claim && claim.sequence === stream.length + 1 &&
+    stream.length === (claim.payload.leaseClaimGeneration - 1) * 2 &&
+    claims.length === claim.payload.leaseClaimGeneration &&
+    claims.slice(0, -1).every((prior, index) => {
+      const release = stream[index * 2 + 1];
+      return stream[index * 2] === prior &&
+        prior.payload.leaseClaimGeneration === index + 1 &&
+        prior.payload.workerId === "agent_default" &&
+        prior.payload.causationEventId === claim.payload.causationEventId &&
+        prior.context.actor.id === "agent_default" && prior.context.actor.kind === "agent" &&
+        release?.type === "agent.task.orchestration.released" &&
+        (release.payload.releaseReason === "transfer-suspension-failed" || release.payload.releaseReason === "wake-admission-failed") &&
+        release.payload.checkpointEventId === undefined &&
+        release.payload.taskId === prior.payload.taskId && release.payload.runType === prior.payload.runType &&
+        release.payload.attemptId === prior.payload.attemptId && release.payload.retryGeneration === prior.payload.retryGeneration &&
+        release.payload.leaseClaimGeneration === index + 1 && release.payload.claimEventId === prior.id &&
+        release.context.causationId === prior.id && release.payload.releasedBy === "agent_default" &&
+        release.context.actor.id === "agent_default" && release.context.actor.kind === "agent" &&
+        !prefix.some(event => event.type === "agent.tool.requested" && event.context.causationId === prior.id);
+    });
+}
+
 async function assertResidentFactoryBindingCurrent(
   binding: ResidentLoopFactoryBinding,
   snapshot: ResidentAuthoritySnapshot,
@@ -2477,7 +2506,7 @@ async function assertResidentFactoryBindingCurrent(
     if (bootstrap?.authorization === anchor && sourceTail.length === 0 &&
       anchor.id === binding.provider.highWaterMark &&
       bootstrap.claim.streamId === orchestrationStreamId(binding.handoff.taskId, binding.handoff.runType) &&
-      claims.length === 1 && claims[0] === bootstrap.claim &&
+      hasExactSourcedTransferAdmission(snapshot.events, claims, bootstrap.claim) &&
       Date.parse(bootstrap.claim.payload.claimedAt) <= now && Date.parse(bootstrap.claim.payload.leaseExpiresAt) > now &&
       hasExactResidentFactoryAuthorityAgreement(binding, snapshot) &&
       isDeepStrictEqual(await mounted.readSnapshot(), snapshot)) return;

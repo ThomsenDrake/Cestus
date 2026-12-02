@@ -2,11 +2,33 @@
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { AgentApprovalCockpit } from "../src/agent/AgentApprovalCockpit.js";
+import { agentApprovalCockpitFromJson } from "../src/agent/agent-adapter.js";
 import type { AgentApprovalCockpitDto } from "../src/agent/agent-types.js";
 
 const previewHash = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
 describe("AgentApprovalCockpit", () => {
+  it("renders a sourced packet verbatim and blocks approval if the packet is unavailable", () => {
+    const dto = cockpit();
+    const pending = dto.queue.pending[0]!;
+    const packetHash = `sha256:${"b".repeat(64)}`;
+    const text = '{"text":"Private key rotation completed; ArrayBuffer.prototype.resizable"}';
+    const item = {
+      ...pending,
+      toolId: "agent.provider-byte-transfer.turn",
+      review: { ...pending.review, artifactRefs: [{ kind: "artifact", id: packetHash, hash: packetHash }] }
+    };
+    const onApprove = vi.fn();
+    const withPacket = agentApprovalCockpitFromJson({
+      ...dto, queue: { ...dto.queue, pending: [{ ...item, sourcedTurnPacket: { text, packetHash, previewHash, sizeBytes: text.length } }] }
+    });
+    const view = render(<AgentApprovalCockpit cockpit={withPacket} decisionState="idle" onApprove={onApprove} />);
+    expect(screen.getByLabelText("Exact model packet").textContent).toBe(text);
+    fireEvent.change(screen.getByLabelText("Decision rationale"), { target: { value: "Reviewed." } });
+    expect(screen.getByRole("button", { name: "Approve exact preview" })).toBeEnabled();
+    view.rerender(<AgentApprovalCockpit cockpit={{ ...dto, queue: { ...dto.queue, pending: [item] } }} decisionState="idle" onApprove={onApprove} />);
+    expect(screen.getByRole("button", { name: "Approve exact preview" })).toBeDisabled();
+  });
   it("renders provider byte-transfer queue detail and appends approval decisions only", () => {
     const onApprove = vi.fn();
     const onDeny = vi.fn();
