@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { sourcedGraphGroundingPreviewSchema } from "../../../agent/src/approval-cockpit.js";
+import { sourcedGraphGroundingPreviewSchema } from "../../../agent/src/sourced-graph-grounding-preview.js";
 import {
   agentCockpitDtoSchema as canonicalAgentCockpitDtoSchema,
   agentSupervisionCockpitDtoSchema as canonicalAgentSupervisionCockpitDtoSchema,

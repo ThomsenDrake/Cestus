@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
+import { assertionGroundingSchema } from "./assertion-grounding.js";
 import { documentProcessingPreviewedSchema, documentProcessingApprovedSchema, documentProcessingStateChangedSchema } from "./document-processing-contracts.js";
 import { mistralOcrModel, mistralOcrModelAlias } from "./extraction-contracts.js";
 import { knowledgePayloadSchemas, type KnowledgeV2Type } from "./knowledge-contracts.js";
@@ -44,19 +45,6 @@ const evidenceIngestedPayloadSchema = z.object({
   mediaType: z.string().min(1),
   sizeBytes: z.number().int().nonnegative()
 }).strict();
-
-export const assertionGroundingInputSchema = z.object({
-  claimKind: z.enum(["reported-statement", "documented-fact"]),
-  sourceActor: z.string().min(1).max(512).refine(value => value.trim().length > 0).nullable(),
-  asOfDate: z.iso.date().nullable(),
-  quote: z.string().min(1).max(2048).refine(value => value.trim().length > 0)
-}).strict();
-
-export const assertionGroundingSchema = assertionGroundingInputSchema.extend({
-  startUtf16: z.number().int().nonnegative(),
-  endUtf16: z.number().int().positive()
-}).refine(value => value.endUtf16 - value.startUtf16 === value.quote.length &&
-  (value.claimKind !== "reported-statement" || (value.sourceActor !== null && value.asOfDate !== null)));
 
 const assertionProposedPayloadSchema = z.object({
   assertionId: z.string().regex(/^as_[a-zA-Z0-9_-]+$/),
