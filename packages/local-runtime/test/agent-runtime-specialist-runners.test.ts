@@ -56,7 +56,7 @@ import type { EventLedger } from "../../ontology/src/event-ledger.js";
 import { hasPrecommitGuardedAppend, SQLiteEventLedger } from "../../ontology/src/sqlite-event-ledger.js";
 import { createPortableWorkspace } from "../../workspace/src/index.js";
 import { readOrRecordMountedSourcedProviderAuthorization } from "../src/mounted-sourced-provider-authorization.js";
-import { exactMountedSourcedTurnAppendIds } from "../src/mounted-sourced-turn-currentness.js";
+import { exactMountedSourcedTurnAppendIds, mountedSourcedTurnAuthorization, verifyMountedSourcedTurnBootstrap } from "../src/mounted-sourced-turn-currentness.js";
 import {
   consumeMountedSourcedInvestigationDispatch,
   createMountedPrrNegotiationSpecialistRunner,
@@ -396,6 +396,102 @@ describe("untrusted specialist runner", () => {
       expect(canceled?.context.actor).toEqual(actor);
     } finally {
       await handler.close();
+    }
+  });
+
+  it("binds the private mounted factory before dispatching the first approved sourced HTTP turn", async () => {
+    const fixture = await mountedSourcedResidentFactoryFixture({ ontologyReviewEvidence: true });
+    const operator = { id: "actor_sourced_operator", kind: "human" as const, label: "Sourced operator" };
+    const token = "disposable-sourced-transfer-operator-token";
+    const config = fixture.handle.config;
+    vi.stubEnv("CESTUS_AGENT_OPENROUTER_MODEL", "approved-model");
+    vi.stubEnv("CESTUS_AGENT_OPENROUTER_API_KEY", "disposable-source-model-key");
+      const modelFetch = vi.fn(async () => new Response(JSON.stringify({
+      choices: [{ message: { role: "assistant", content: "Please review this source.", tool_calls: [] } }]
+    })));
+    vi.stubGlobal("fetch", modelFetch);
+    const open = (actor = operator) => createLocalRuntimeHttpHandler({
+      config: { ...config, http: { ...config.http, authRequired: true, authToken: token } },
+      actor, now: fixture.now, seedEvents: [],
+      residentIdentityBootstrapForTest: async ({ workspaceId }) => ({
+        schemaVersion: "resident-identity-lifecycle.v1", state: "ready", residentAgentId: "agent_default",
+        workspaceId, initialized: true, eventIds: [],
+        safeMessage: "Resident identity is ready.", allowedRepairActions: []
+      })
+    });
+    const headers = { authorization: `Bearer ${token}` };
+    const firstHandler = open();
+    let approvalHandler: ReturnType<typeof open> | undefined;
+    let foreignHandler: ReturnType<typeof open> | undefined;
+    try {
+      const started = await firstHandler({
+        method: "POST", url: `/api/agent/tasks/${fixture.timelineTaskId}/sourced-investigation`, headers,
+        body: JSON.stringify({
+          runId: fixture.timelineRunId, runType: "timeline-builder", evidenceIds: [fixture.evidenceId]
+        })
+      });
+      expect(started.status, started.body).toBe(200);
+      const awaiting = JSON.parse(started.body);
+      expect(awaiting).toMatchObject({ status: "waiting-for-approval" });
+      expect(modelFetch).not.toHaveBeenCalled();
+      await firstHandler.close();
+      const approval = {
+        method: "POST" as const, url: `/api/agent/approvals/${awaiting.toolRequestId}/approve`, headers,
+        body: JSON.stringify({ rationale: "Approve this exact sourced transfer.", approvedPreviewHash: awaiting.previewHash })
+      };
+      foreignHandler = open({ ...operator, id: "actor_foreign_operator" });
+      expect((await foreignHandler(approval)).status).toBe(409);
+      approvalHandler = open();
+      const approved = await approvalHandler(approval);
+      expect(approved.status, approved.body).toBe(200);
+      expect((await approvalHandler(approval)).status).toBe(409);
+      expect(modelFetch).toHaveBeenCalledTimes(1);
+      const events = await fixture.handle.ledger.readAll();
+      const claimIndex = events.findIndex(event => event.type === "agent.task.orchestration.claimed" &&
+        event.payload.taskId === fixture.timelineTaskId);
+      expect(claimIndex).toBeGreaterThan(-1);
+      expect(events.slice(claimIndex, claimIndex + 5).map(event => event.type)).toEqual([
+        "agent.task.orchestration.claimed", "agent.tool.requested", "agent.tool.approved",
+        "agent.provider.mounted-authorized.v1", "agent.wake.supervisor.lease.claimed.v1"
+      ]);
+      const [claim, request, decision, authorization] = events.slice(claimIndex, claimIndex + 4);
+      if (authorization?.type !== "agent.provider.mounted-authorized.v1" ||
+        claim?.type !== "agent.task.orchestration.claimed" || request?.type !== "agent.tool.requested" ||
+        decision?.type !== "agent.tool.approved" || fixture.handle.mountedWorkspace === undefined) {
+        throw new Error("Expected the exact persisted first-turn sequence.");
+      }
+      const artifacts = new FileBlobStore(join(fixture.handle.mountedWorkspace.paths.derivativeRoot, "mounted-sourced-turns"));
+      const scope = {
+        events: events.slice(0, claimIndex + 4),
+        ...authorization.payload,
+        claimOrdinal: claimIndex + 1, authorizationOrdinal: claimIndex + 4,
+        readPacket: (hash: `sha256:${string}`) => artifacts.get(hash)
+      };
+      expect(mountedSourcedTurnAuthorization(scope)?.id).toBe(authorization.id);
+      await expect(verifyMountedSourcedTurnBootstrap(scope)).resolves.toMatchObject({ authorization: { id: authorization.id } });
+      for (const changed of [
+        [...events.slice(0, claimIndex), claim, decision, request, authorization],
+        [...events.slice(0, claimIndex), claim, events[0]!, decision, authorization],
+        [...events.slice(0, claimIndex), claim, request, { ...decision, context: {
+          ...decision.context, actor: { ...operator, id: "actor_foreign_operator" }
+        }, payload: { ...decision.payload, approvedBy: "actor_foreign_operator" } }, authorization]
+      ]) {
+        await expect(verifyMountedSourcedTurnBootstrap({ ...scope, events: changed })).resolves.toBeUndefined();
+      }
+      await expect(verifyMountedSourcedTurnBootstrap({ ...scope, runId: "run_foreign" })).resolves.toBeUndefined();
+      await expect(verifyMountedSourcedTurnBootstrap({ ...scope, policyVersion: "foreign" })).resolves.toBeUndefined();
+      await expect(verifyMountedSourcedTurnBootstrap({
+        ...scope, readPacket: async () => Buffer.from("different bytes")
+      })).resolves.toBeUndefined();
+      expect(events.filter(event => event.type === "agent.model-invocation.completed" &&
+        event.payload.runId === fixture.timelineRunId)).toHaveLength(1);
+      expect(events.some(event => event.type === "assertion.accepted")).toBe(false);
+    } finally {
+      await firstHandler.close();
+      await foreignHandler?.close();
+      await approvalHandler?.close();
+      vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
     }
   });
 
@@ -2516,6 +2612,7 @@ async function waitForMountedLedgerEvent(
 }
 
 async function mountedSourcedResidentFactoryFixture(options: {
+  readonly ontologyReviewEvidence?: boolean;
   readonly canonicalDatedFacts?: boolean;
   readonly canonicalAssertionObject?: string | number | boolean | null;
   readonly secondEvidence?: "undated" | "accepted-assertion" | "conflicting-assertion";
@@ -2633,6 +2730,40 @@ async function mountedSourcedResidentFactoryFixture(options: {
       occurrenceIds: ["occ_sourced_factory"]
     }
   } satisfies AppendableKnowledgeEvent<"ingestion.evidence.linked">);
+  if (options.ontologyReviewEvidence) {
+    if (linked.type !== "ingestion.evidence.linked") throw new Error("Expected sourced evidence linkage.");
+    const batch = { sourceCollectionId: linked.payload.sourceCollectionId, scanBatchId: "scan_sourced_factory" };
+    const imported = { ...batch, importBatchId: linked.payload.importBatchId };
+    const context = linked.context;
+    await handle.ledger.append({
+      type: "ingestion.source.registered", version: 1, streamId: "ingestion_source_src_sourced_factory", context,
+      payload: {
+        sourceCollectionId: batch.sourceCollectionId, label: "Sourced factory record", mode: "read-only",
+        adapter: { name: "local-filesystem", version: "0.1.0" },
+        rootUri: "file:///source", workspaceUri: "file:///workspace"
+      }
+    });
+    await handle.ledger.append({
+      type: "ingestion.occurrence.observed", version: 1, streamId: "ingestion_scan_scan_sourced_factory", context,
+      payload: {
+        ...batch, occurrenceId: "occ_sourced_factory", contentHash: source.contentHash, sizeBytes: source.sizeBytes,
+        sourcePath: "/source/sourced-factory.txt", observedAt: sourcedNow, status: "new"
+      }
+    });
+    const reviewer = { id: "actor_import_reviewer", kind: "human" as const, label: "Import reviewer" };
+    await handle.ledger.append({
+      type: "ingestion.import.approved", version: 1, streamId: "ingestion_import_imp_sourced_factory",
+      context: { ...context, actor: reviewer },
+      payload: { ...imported, approvedBy: reviewer.id, approvedAt: sourcedNow }
+    });
+    await handle.ledger.append({
+      type: "ingestion.import.completed", version: 1, streamId: "ingestion_import_imp_sourced_factory", context,
+      payload: {
+        ...imported, completedAt: sourcedNow,
+        totals: { evidenceCreated: 1, occurrencesLinked: 1, duplicatesReused: 0, skipped: 0 }
+      }
+    });
+  }
   const advisoryPrrCreated = await handle.ledger.append({
     type: "prr.request.created",
     version: 1,

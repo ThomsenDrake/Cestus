@@ -24,6 +24,7 @@ import {
   type MountedArtifactAuthorityOperation
 } from "./mounted-artifact-authority-operation.js";
 import { readExactResidentGraphReclaim } from "./resident-graph-reclaim.js";
+import { verifyMountedSourcedTurnBootstrap } from "./mounted-sourced-turn-currentness.js";
 
 export interface BindPortableMountedAgentHandoffInput {
   readonly taskId: string;
@@ -679,7 +680,28 @@ async function inspectCursor(cursor: CursorState): Promise<void> {
       const recovered = readExactResidentGraphReclaim(rawEvents, {
         ...cursor.binding, runId: cursor.binding.approvedRunId
       }, cursor.origin.snapshot.highWaterMark);
-      const initial = deriveInitialState(events, cursor.binding, recovered);
+      const { snapshot, mounted } = cursor.origin;
+      const bootstrapEvents = new Set<string>();
+      if (rawEvents[snapshot.highWaterOrdinal - 1]?.type === "agent.provider.mounted-authorized.v1") {
+        const artifacts = new FileBlobStore(join(mounted.derivativeRoot, "mounted-sourced-turns"));
+        const bootstrap = await verifyMountedSourcedTurnBootstrap({
+          events: rawEvents,
+          workspaceId: snapshot.workspaceId,
+          taskId: cursor.binding.taskId,
+          runId: cursor.binding.approvedRunId,
+          policyVersion: snapshot.policyVersion,
+          policyDigest: snapshot.policyDigest,
+          authorizationOrdinal: snapshot.highWaterOrdinal,
+          readPacket: hash => artifacts.get(hash)
+        });
+        if (bootstrap?.authorization.id !== snapshot.highWaterMark ||
+          bootstrap.claim.payload.attemptId !== cursor.binding.attemptId ||
+          bootstrap.claim.payload.runType !== cursor.binding.runType ||
+          bootstrap.claim.payload.retryGeneration !== cursor.binding.retryGeneration) throw authorityError();
+        for (const event of [bootstrap.request, bootstrap.decision, bootstrap.authorization]) bootstrapEvents.add(event.id);
+        assertOriginCurrent(cursor);
+      }
+      const initial = deriveInitialState(events, cursor.binding, recovered, bootstrapEvents);
       cursor.phase = initial.phase;
       cursor.canonical = initial.canonical;
       cursor.modelInvocation = initial.modelInvocation;
@@ -828,7 +850,8 @@ function artifactStoreOperationError(): Error {
 function deriveInitialState(
   events: readonly NormalizedJson[],
   binding: RunBinding,
-  recovered?: ReturnType<typeof readExactResidentGraphReclaim>
+  recovered?: ReturnType<typeof readExactResidentGraphReclaim>,
+  bootstrapEvents: ReadonlySet<string> = new Set()
 ): {
   readonly phase: CursorPhase;
   readonly canonical: CanonicalHandoffBinding | undefined;
@@ -845,7 +868,7 @@ function deriveInitialState(
   const handoffEventIds: string[] = [];
   for (const event of events) {
     const id = normalizedOwnDataRecord(event).id;
-    if (typeof id === "string" && recovered?.residentEventIds.has(id)) continue;
+    if (typeof id === "string" && (recovered?.residentEventIds.has(id) || bootstrapEvents.has(id))) continue;
     if (recovered !== undefined && id === recovered.reclaim.id) {
       if (prelude.claimEventId !== recovered.original.id) throw authorityError();
       prelude = Object.freeze({

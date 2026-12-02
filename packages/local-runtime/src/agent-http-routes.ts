@@ -77,6 +77,9 @@ export interface HandleAgentHttpRouteInput {
   readonly actor: ActorRef;
   readonly now: () => string;
   readonly supervision?: ResidentSupervisionRuntime | undefined;
+  readonly sourcedTurnApproval?: (
+    request: Extract<KnowledgeEvent, { type: "agent.tool.requested" }>, actor: ActorRef
+  ) => Promise<(() => Promise<unknown>) | undefined>;
   readonly agentRuntimeFactory?: LocalAgentRuntimeFactory;
   readonly mountedTaskAdmissionPrecommitForTest?: (() => void) | undefined;
 }
@@ -453,6 +456,10 @@ export async function handleAgentHttpRoute(
 
           try {
             await assertBoundResidentSourceBoundaryCurrent(input.handle, snapshotEvents, approvalRoute.toolRequestId);
+            const requested = snapshotEvents.find(event => event.type === "agent.tool.requested" &&
+              event.payload.toolRequestId === approvalRoute.toolRequestId);
+            const resumeSourcedTurn = requested?.type === "agent.tool.requested"
+              ? await input.sourcedTurnApproval?.(requested, input.actor) : undefined;
             const gateway = createAgentToolGateway({
               ledger: input.handle.ledger,
               actor: localApprovalGatewayActor,
@@ -473,6 +480,7 @@ export async function handleAgentHttpRoute(
               rationale: decision.rationale,
               expectedGlobalEventCount: snapshotEvents.length
             });
+            if (resumeSourcedTurn !== undefined) await resumeSourcedTurn();
             const result = agentApprovalDecisionResultDtoSchema.parse({
               ok: true,
               schemaVersion: "agent-approval-decision-result.v1",
@@ -504,6 +512,9 @@ export async function handleAgentHttpRoute(
 
         try {
           await assertBoundResidentSourceBoundaryCurrent(input.handle, snapshotEvents, approvalRoute.toolRequestId);
+          const requested = snapshotEvents.find(event => event.type === "agent.tool.requested" &&
+            event.payload.toolRequestId === approvalRoute.toolRequestId);
+          if (requested?.type === "agent.tool.requested") await input.sourcedTurnApproval?.(requested, input.actor);
           const gateway = createAgentToolGateway({
             ledger: input.handle.ledger,
             actor: localApprovalGatewayActor,
@@ -1790,6 +1801,9 @@ function allApprovalItems(cockpit: Awaited<ReturnType<typeof approvalCockpit>>) 
 }
 
 function approvalDecisionErrorResponse(error: unknown): LocalRuntimeResponse {
+  if (error instanceof MountedResidentTaskError) {
+    return json(error.status, diagnostic(error.safeMessage, error.allowedRepairActions));
+  }
   if (error instanceof Error) {
     if (error.message.includes("Tool request was not found.")) {
       return json(404, missingApprovalDiagnostic());

@@ -60,6 +60,10 @@ import {
   type VerifiedResolvedContextPack
 } from "../../agent/src/index.js";
 import { registerContextPackPayloadParserAuthority } from "../../agent/src/context-packs.js";
+import { byokModelProviders, type ByokModelProviderName } from "../../agent/src/byok-model-provider.js";
+import dispatcherDefault from "../../agent/src/domain-execution-dispatcher.js";
+import { prepareSourcedInvestigationOntologyActions } from "../../agent/src/sourced-investigation-ontology-gateway.js";
+import { createSourcedInvestigationTurnTransfer, sourcedTurnTransferToolId } from "../../agent/src/sourced-investigation-turn-transfer.js";
 import { taskOrchestrationStreamId } from "../../agent/src/task-orchestrator-events.js";
 import type { TaskOrchestratorRunnerDispatchInput } from "../../agent/src/task-orchestrator.js";
 import { FileBlobStore } from "../../ontology/src/blob-store.js";
@@ -109,6 +113,14 @@ import {
 } from "./agent-runtime-specialist-runners.js";
 import { registerLocalRuntimeSelectedPrrContextPacks } from "./agent-prr-context-packs.js";
 import { serializeMountedTaskArtifactEffect } from "./mounted-task-effect-coordination.js";
+import { createLocalAgentProviderConfiguration } from "./agent-provider-readiness.js";
+import { issueMountedArtifactAuthorityOperationForFactory } from "./mounted-artifact-authority-operation.js";
+import { issueMountedProviderAuthority } from "./mounted-provider-authority.js";
+import { readOrRecordMountedSourcedProviderAuthorization } from "./mounted-sourced-provider-authorization.js";
+import { createPortableMountedAgentArtifactStoreProducer } from "./portable-mounted-agent-artifact-stores.js";
+import { createResidentLoopFactoryComposition } from "./resident-loop-factory-composition.js";
+import { createResidentBoundedAgentLoopFactory } from "./resident-loop-factory-ports.js";
+import { createResidentLoopProviderPosture } from "./resident-loop-provider-posture.js";
 
 const mountedTaskSchemaVersion = "agent-mounted-task-result.v1" as const;
 const mountedTaskAdmissionSchemaVersion = "agent-mounted-task-admission.v1" as const;
@@ -837,7 +849,10 @@ export function createMountedSourcedInvestigationExecutionPort(input: {
   readonly handle: LocalRuntimeHandle;
   readonly now: () => string;
   readonly beforePromptArtifactWriteForTest?: (() => void | Promise<void>) | undefined;
-}): ResidentSourcedInvestigationExecutionPort {
+  readonly operator?: ActorRef;
+}): ResidentSourcedInvestigationExecutionPort & {
+  sourcedTurnApproval(request: KnowledgeEventOf<"agent.tool.requested">, actor: ActorRef): Promise<(() => Promise<unknown>) | undefined>;
+} {
   return Object.freeze({
     async execute(
       task: ResidentSourcedInvestigationTask,
@@ -871,6 +886,7 @@ export function createMountedSourcedInvestigationExecutionPort(input: {
           })
         }, Object.freeze({ handoff: await acquireHandoff() }));
       }
+      const model = configuredSourcedTurn(input.handle, input.now, input.operator);
       return await runMountedSourcedInvestigationTaskInternal({
         handle: input.handle,
         now: input.now,
@@ -882,14 +898,95 @@ export function createMountedSourcedInvestigationExecutionPort(input: {
         ...(input.beforePromptArtifactWriteForTest === undefined ? {} : {
           beforePromptArtifactWriteForTest: input.beforePromptArtifactWriteForTest
         })
-      }, acquireHandoff);
+      }, { acquireHandoff, model });
+    },
+
+    async sourcedTurnApproval(request: KnowledgeEventOf<"agent.tool.requested">, actor: ActorRef) {
+      if (request.payload.toolId !== sourcedTurnTransferToolId || input.operator === undefined) return undefined;
+      const events = await input.handle.ledger.readAll();
+      const index = events.findIndex(event => event.id === request.id);
+      const claim = events[index - 1];
+      if (request.context.causationId === undefined) return undefined;
+      if (claim?.type !== "agent.task.orchestration.claimed" || request.context.causationId !== claim.id ||
+        !isMountedSourcedRunType(claim.payload.runType)) throw mountedConflict("The sourced turn claim is not current.");
+      if (actor.kind !== "human" || actor.id !== input.operator.id || index !== events.length - 1) {
+        throw mountedConflict("The sourced turn approval is not current for this operator.");
+      }
+      const model = configuredSourcedTurn(input.handle, input.now, input.operator);
+      if (model === undefined) throw mountedConflict("The sourced turn provider is unavailable.");
+      const sources = new Set(request.payload.sourceEventIds);
+      const evidenceIds = events.flatMap(event =>
+        event.type === "evidence.ingested" && sources.has(event.id) ? [event.payload.evidenceId] : []);
+      const command = {
+        handle: input.handle, now: input.now, taskId: claim.payload.taskId, runType: claim.payload.runType,
+        runId: request.payload.runId, evidenceIds
+      };
+      const workspace = input.handle.mountedWorkspace;
+      if (workspace === undefined) throw mountedConflict("Sourced turn approval requires mounted evidence.");
+      const transfer = mountedSourcedTurnTransfer(command, model, exactEvidenceBindings(events, evidenceIds), workspace);
+      try {
+        await transfer.assertPending(request.payload.toolRequestId);
+      } catch {
+        throw mountedConflict("The sourced transfer packet does not match its configured operator and provider.");
+      }
+      return async () => await runMountedSourcedInvestigationTaskInternal(command, { model, request });
+    }
+  });
+}
+
+function isMountedSourcedRunType(value: string): value is MountedSourcedInvestigationRunType {
+  return value === "timeline-builder" || value === "contradiction-finder" || value === "report-builder";
+}
+
+function configuredSourcedTurn(handle: LocalRuntimeHandle, now: () => string, operator: ActorRef | undefined) {
+  if (operator?.kind !== "human") return undefined;
+  const configuration = createLocalAgentProviderConfiguration({ cwd: handle.config.cwd, now });
+  for (const provider of configuration.turnProviders) {
+    const descriptor = provider.describe();
+    const name = descriptor.providerId.replace(/^provider_/, "") as ByokModelProviderName;
+    if (descriptor.providerId !== `provider_${name}` || !Object.hasOwn(byokModelProviders, name) ||
+      byokModelProviders[name].kind !== "openai-compatible-api") continue;
+    const modelFamily = descriptor.modelFamilies[0];
+    const credential = configuration.credentialReferences.find(ref =>
+      ref.providerId === descriptor.providerId && ref.credentialKind === "api-key-bearer" && ref.status === "linked");
+    if (modelFamily === undefined || credential === undefined) continue;
+    return {
+      operator, provider, modelFamily, destination: byokModelProviders[name].endpoint,
+      credentialRef: { providerId: descriptor.providerId, credentialRefId: credential.credentialRefId, kind: "api-key-bearer" as const },
+      secretStore: configuration.secretStore
+    };
+  }
+  return undefined;
+}
+
+type ConfiguredSourcedTurn = NonNullable<ReturnType<typeof configuredSourcedTurn>>;
+
+function mountedSourcedTurnTransfer(
+  input: RunMountedSourcedInvestigationTaskInput,
+  model: ConfiguredSourcedTurn,
+  evidence: readonly EvidenceBinding[],
+  workspace: MountedPortableWorkspace
+) {
+  const ledger = input.handle.ledger;
+  if (!hasPrecommitGuardedAppend(ledger)) throw mountedConflict("Sourced turn transfer write boundary is unavailable.");
+  return createSourcedInvestigationTurnTransfer({
+    ledger, now: input.now,
+    artifacts: new FileBlobStore(join(workspace.paths.derivativeRoot, "mounted-sourced-turns")),
+    provider: model.provider, destination: model.destination, operatorId: model.operator.id, actor: residentActor,
+    workspaceId: workspace.workspaceId, runId: input.runId, taskId: input.taskId, sourceEventIds: sourceEventIdsFor(evidence),
+    assertCurrent: () => {
+      if (input.handle.mountedWorkspace !== workspace || !inspectPortableWorkspaceCurrentness(input.handle).ok) {
+        throw mountedConflict("The mounted sourced turn is no longer current.");
+      }
     }
   });
 }
 
 async function runMountedSourcedInvestigationTaskInternal(
   input: RunMountedSourcedInvestigationTaskInput,
-  acquireHandoff: () => Promise<FactoryPortableMountedAgentHandoffProducerResultV1>
+  execution: { readonly acquireHandoff: () => Promise<FactoryPortableMountedAgentHandoffProducerResultV1>;
+    readonly model: ConfiguredSourcedTurn | undefined } |
+    { readonly model: ConfiguredSourcedTurn; readonly request: KnowledgeEventOf<"agent.tool.requested"> }
 ) {
   if ((input.runType !== "timeline-builder" && input.runType !== "contradiction-finder" &&
       input.runType !== "report-builder") ||
@@ -940,6 +1037,89 @@ async function runMountedSourcedInvestigationTaskInternal(
     attemptId,
     approvedRunId: input.runId
   });
+  if (execution.model !== undefined) {
+    const model = execution.model;
+    const workspace = input.handle.mountedWorkspace;
+    const ledger = input.handle.ledger;
+    if (workspace === undefined || !hasPrecommitGuardedAppend(ledger)) {
+      throw mountedConflict("The mounted sourced turn write boundary is unavailable.");
+    }
+    const transfer = mountedSourcedTurnTransfer(input, model, evidence, workspace);
+    const assertCurrent = () => {
+      if (input.handle.mountedWorkspace !== workspace || !inspectPortableWorkspaceCurrentness(input.handle).ok) {
+        throw mountedConflict("The mounted sourced turn is no longer current.");
+      }
+    };
+    if (!("request" in execution)) {
+      const actions = await prepareSourcedInvestigationOntologyActions({
+        ledger, actor: residentActor, runId: input.runId, evidence, now: input.now, assertCurrent: authority.revalidate
+      });
+      const claim = await appendMountedSourcedInvestigationClaim({ handle: input.handle, authority, now: operationNow, dispatch });
+      const packet = {
+        messages: [{ role: "user" as const, content: JSON.stringify(actions.choices) }],
+        tools: [actions.tool]
+      };
+      return await transfer.suspend({
+        ...packet, runId: input.runId, invocationId: `inv_sourced_${createHash("sha256").update(input.runId).digest("hex")}`,
+        modelFamily: model.modelFamily, credentialRef: model.credentialRef,
+        inputArtifactHash: hashBytes(Buffer.from(JSON.stringify(packet)))
+      }, claim.id);
+    }
+    const toolRequestId = execution.request.payload.toolRequestId;
+    const authorized = await readOrRecordMountedSourcedProviderAuthorization({
+      ledger, transfer, toolRequestId, secretStore: model.secretStore, assertCurrent, now: input.now,
+      policy: { version: authority.policyVersion, digest: authority.policyHash }
+    });
+    const composition = createResidentLoopFactoryComposition(Object.freeze({
+      runtimeHandle: input.handle,
+      actor: Object.freeze({ id: "agent_wake_resident", kind: "agent", label: "Cestus Resident Wake Service" }),
+      supervisorEpoch: `epoch_sourced_${authorized.authorizationEventId}`,
+      policy: Object.freeze({
+        policyVersion: authority.policyVersion, policyDigest: authority.policyHash, lockStateDigest: authority.activeLocksHash
+      }),
+      now: input.now,
+      createSafeId: (kind: string) => `${kind}_sourced_${authorized.authorizationEventId}`
+    }));
+    try {
+      await composition.start();
+      const operation = issueMountedArtifactAuthorityOperationForFactory(composition.wakeRuntime);
+      const providerAuthority = issueMountedProviderAuthority(Object.freeze({ operation }));
+      const handoff = await createPortableMountedAgentArtifactStoreProducer(operation).bind({
+        taskId: input.taskId, attemptId, approvedRunId: input.runId, runType: input.runType, retryGeneration
+      });
+      const authorityReadback = await composition.bind(Object.freeze({
+        providerAuthority, handoffAuthorityWitness: handoff.binding.authorityWitness
+      }));
+      const { workspaceId, mountInstanceId, admissionGenerationId, policyVersion, policyDigest, lockStateDigest,
+        highWaterMark, highWaterOrdinal } = authorityReadback.provider;
+      const providerPosture = await createResidentLoopProviderPosture(Object.freeze({
+        configuration: authorized.configuration, authority: providerAuthority
+      })).read({
+        workspaceId, mountInstanceId, admissionGenerationId, policyVersion, policyDigest, lockStateDigest,
+        highWaterMark, highWaterOrdinal, taskId: input.taskId, attemptId, runId: input.runId,
+        promptArtifactHash: authorized.approved.inputArtifactHash,
+        approvalPreviewHash: authorized.approved.request.payload.previewHash
+      });
+      const domainExecution = await dispatcherDefault.createPackageOwnedResidentDomainExecutionCapability(Object.freeze({
+        kind: "accepted-graph-review", workspaceId: authority.workspaceId, residentAgentId, taskId: input.taskId,
+        context: Object.freeze({
+          ledger, attemptId, runId: input.runId, reviewer: Object.freeze({ ...model.operator }),
+          reviewerRationaleDraft: "Review the proposed assertion against the selected evidence.",
+          selectedEvidence: Object.freeze(evidence.map(binding => Object.freeze({
+            evidenceId: binding.evidenceId, evidenceEventId: binding.evidenceEventId, contentHash: binding.contentHash
+          })))
+        })
+      }));
+      await createResidentBoundedAgentLoopFactory(Object.freeze({
+        runtimeHandle: input.handle, wakeRuntime: composition.wakeRuntime,
+        authorityReadback, providerPosture, domainExecution, nowMonotonicMs: () => performance.now()
+      }));
+      await authority.revalidate();
+      return await transfer.resume(toolRequestId, authorityReadback.provider.durableLedgerEventCount);
+    } finally {
+      await composition.stop();
+    }
+  }
   let primaryError: unknown;
   try {
     const claim = await appendMountedSourcedInvestigationClaim({
@@ -947,7 +1127,8 @@ async function runMountedSourcedInvestigationTaskInternal(
     });
     let handoff: FactoryPortableMountedAgentHandoffProducerResultV1;
     try {
-      handoff = await acquireHandoff();
+      if (!("acquireHandoff" in execution)) throw mountedConflict("Missing sourced handoff acquisition.");
+      handoff = await execution.acquireHandoff();
     } catch (error) {
       await releaseMountedSourcedInvestigationClaim({
         handle: input.handle, authority, now: input.now, claim

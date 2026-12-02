@@ -25,6 +25,8 @@ export function mountedSourcedTurnAuthorization(input: MountedTurnScope): Author
   if (anchor?.type !== "agent.task.orchestration.claimed" ||
     anchor.payload.taskId !== input.taskId ||
     !["timeline-builder", "contradiction-finder", "report-builder"].includes(anchor.payload.runType)) return undefined;
+  const bootstrap = readMountedSourcedTurnBootstrap(input);
+  if (bootstrap !== undefined) return bootstrap.authorization;
   const latest = baseline.findLast((event): event is Authorization =>
     event.type === "agent.provider.mounted-authorized.v1" &&
     event.payload.workspaceId === input.workspaceId && event.payload.taskId === input.taskId &&
@@ -33,21 +35,78 @@ export function mountedSourcedTurnAuthorization(input: MountedTurnScope): Author
     latest.payload.policyDigest === input.policyDigest ? latest : undefined;
 }
 
+function readMountedSourcedTurnBootstrap(input: MountedTurnScope) {
+  const { events, claimOrdinal } = input;
+  const [claim, request, decision, authorization] = events.slice(claimOrdinal - 1, claimOrdinal + 3);
+  if (claim?.type !== "agent.task.orchestration.claimed" ||
+    !["timeline-builder", "contradiction-finder", "report-builder"].includes(claim.payload.runType) ||
+    claim.payload.taskId !== input.taskId || !isResident(claim) || claim.payload.workerId !== "agent_default" ||
+    request?.type !== "agent.tool.requested" ||
+    request.payload.runId !== input.runId || request.context.causationId !== claim.id || !isTurnAppend(request) ||
+    decision?.type !== "agent.tool.approved" || !isExactDecision(decision, request, decision.context.actor.id) ||
+    authorization?.type !== "agent.provider.mounted-authorized.v1" || !isResident(authorization) ||
+    authorization.sequence !== 1 || authorization.context.causationId !== decision.id ||
+    authorization.context.correlationId !== request.context.correlationId) return undefined;
+  const scope = authorization.payload;
+  if (scope.workspaceId !== input.workspaceId || scope.taskId !== input.taskId || scope.runId !== input.runId ||
+    scope.policyVersion !== input.policyVersion || scope.policyDigest !== input.policyDigest ||
+    scope.requestEventId !== request.id || scope.approvalEventId !== decision.id ||
+    scope.toolRequestId !== request.payload.toolRequestId || scope.approvalPreviewHash !== request.payload.previewHash ||
+    scope.turnPacketHash !== request.payload.inputArtifactHashes?.[0] ||
+    events.slice(0, claimOrdinal).some(event => event.streamId === request.streamId ||
+      (event.type === "agent.provider.mounted-authorized.v1" &&
+        event.payload.taskId === input.taskId && event.payload.runId === input.runId)) ||
+    !request.payload.sourceEventIds?.every(id => events.slice(0, claimOrdinal - 1).some(event => event.id === id))) {
+    return undefined;
+  }
+  return { claim, request, decision, authorization };
+}
+
+export async function verifyMountedSourcedTurnBootstrap(input: Omit<MountedTurnScope, "claimOrdinal"> & {
+  readonly authorizationOrdinal: number;
+  readonly readPacket: (hash: `sha256:${string}`) => Promise<Buffer>;
+}) {
+  if (input.authorizationOrdinal < 4) return undefined;
+  const bootstrap = readMountedSourcedTurnBootstrap({ ...input, claimOrdinal: input.authorizationOrdinal - 3 });
+  if (bootstrap === undefined) return undefined;
+  const { request, decision, authorization } = bootstrap;
+  const scope = authorization.payload;
+  const destination = mountedSourcedTurnDestination(scope.providerId);
+  if (destination === undefined) return undefined;
+  try {
+    const packet = verifySourcedTurnTransferPacket({
+      request, bytes: await input.readPacket(scope.turnPacketHash as `sha256:${string}`), claimEventId: bootstrap.claim.id,
+      scope: { ...scope, operatorId: decision.context.actor.id, destination }
+    });
+    return packet.inputArtifactHash === scope.turnInputHash ? bootstrap : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function mountedSourcedTurnDestination(providerId: string) {
+  const name = providerId.replace(/^provider_/, "") as ByokModelProviderName;
+  return providerId === `provider_${name}` && Object.hasOwn(byokModelProviders, name) &&
+    byokModelProviders[name].kind === "openai-compatible-api" ? byokModelProviders[name].endpoint : undefined;
+}
+
 export async function exactMountedSourcedTurnAppendIds(input: MountedTurnScope & {
   readonly beforeCount: number;
   readonly readPacket: (hash: `sha256:${string}`) => Promise<Buffer>;
 }): Promise<ReadonlySet<string> | undefined> {
   const { events, beforeCount, claimOrdinal } = input;
   if (!events.slice(beforeCount).some(isTurnAppend)) return new Set();
-  const baseline = events.slice(0, claimOrdinal - 1);
+  const bootstrap = readMountedSourcedTurnBootstrap(input);
+  const turnStart = bootstrap === undefined ? claimOrdinal : claimOrdinal + 3;
+  const baseline = events.slice(0, bootstrap === undefined ? claimOrdinal - 1 : turnStart);
   const authorization = mountedSourcedTurnAuthorization(input);
   if (authorization === undefined ||
     authorization.sequence !== 1 || !isResident(authorization) ||
     authorization.context.causationId !== authorization.payload.approvalEventId) return undefined;
   const scope = authorization.payload;
-  const name = scope.providerId.replace(/^provider_/, "") as ByokModelProviderName;
-  if (scope.providerId !== `provider_${name}` || !Object.hasOwn(byokModelProviders, name) ||
-    byokModelProviders[name].kind !== "openai-compatible-api") return undefined;
+  const mountedDestination = mountedSourcedTurnDestination(scope.providerId);
+  if (mountedDestination === undefined) return undefined;
+  const destination: string = mountedDestination;
   const firstDecisionIndex = baseline.findIndex((event) => event.id === scope.approvalEventId);
   const firstRequest = baseline.slice(0, firstDecisionIndex).find((event) => event.id === scope.requestEventId);
   const firstDecision = baseline[firstDecisionIndex];
@@ -70,7 +129,8 @@ export async function exactMountedSourcedTurnAppendIds(input: MountedTurnScope &
     }
     return verifySourcedTurnTransferPacket({
       request, bytes: await input.readPacket(hash as `sha256:${string}`),
-      scope: { ...scope, operatorId, destination: byokModelProviders[name].endpoint }
+      ...(bootstrap?.request === request ? { claimEventId: bootstrap.claim.id } : {}),
+      scope: { ...scope, operatorId, destination }
     });
   }
   async function readPacket(request: Request) {
@@ -83,7 +143,7 @@ export async function exactMountedSourcedTurnAppendIds(input: MountedTurnScope &
 
   try {
     if ((await readPacket(firstRequest)).inputArtifactHash !== scope.turnInputHash) return undefined;
-    const transcript = events.slice(claimOrdinal).filter(isTurnAppend);
+    const transcript = events.slice(turnStart).filter(isTurnAppend);
     let pending: { request: Request; decision?: string; invocation?: string } | undefined =
       baseline.some((event) => event.type === "agent.model-invocation.requested" &&
         event.context.causationId === firstDecision.id)

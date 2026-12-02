@@ -45,6 +45,7 @@ function transferRequestId(turn: Turn) {
 export function verifySourcedTurnTransferPacket(input: {
   readonly bytes: Buffer;
   readonly request: Request;
+  readonly claimEventId?: string;
   readonly scope: Omit<TurnBinding, "sourceEventIds"> & {
     readonly runId: string;
     readonly destination: string;
@@ -75,7 +76,7 @@ export function verifySourcedTurnTransferPacket(input: {
     request.payload.requestedBy !== "agent_default" || request.payload.toolRequestId !== transferRequestId(turn) ||
     request.streamId !== `agent_tool_request_${request.payload.toolRequestId}` ||
     request.context.correlationId !== `corr_${request.payload.toolRequestId}` ||
-    request.context.causationId !== undefined ||
+    request.context.causationId !== input.claimEventId ||
     request.payload.residentSourceBoundary !== undefined ||
     request.payload.toolId !== sourcedTurnTransferToolId || request.payload.toolVersion !== version ||
     request.payload.requiredApprovalClass !== "provider-byte-transfer" ||
@@ -188,7 +189,7 @@ export function createSourcedInvestigationTurnTransfer(input: {
   }
 
   return Object.freeze({
-    async suspend(turn: Turn) {
+    async suspend(turn: Turn, causationId?: string) {
       const prepared = prepare(structuredClone(turn));
       assertCurrentSnapshot(await ledger.readAll());
       const sealed = await artifacts.put(prepared.bytes);
@@ -198,7 +199,8 @@ export function createSourcedInvestigationTurnTransfer(input: {
       const checkpoint = stream[0] ?? await gateway.requestTool({
         toolRequestId: prepared.toolRequestId, runId, taskId, residentAgentId: actor.id,
         toolId: sourcedTurnTransferToolId, toolVersion: version, sideEffectClass: "external-byte-transfer",
-        requiredApprovalClass: "provider-byte-transfer", preview: prepared.preview
+        requiredApprovalClass: "provider-byte-transfer", preview: prepared.preview,
+        ...(causationId === undefined ? {} : { causationId })
       });
       assertRequest(checkpoint, prepared);
       return { status: "waiting-for-approval" as const, checkpointEventId: checkpoint.id, toolRequestId: prepared.toolRequestId, previewHash: prepared.previewHash };
@@ -222,7 +224,11 @@ export function createSourcedInvestigationTurnTransfer(input: {
       });
     },
 
-    async resume(toolRequestId: string) {
+    async assertPending(toolRequestId: string) {
+      if ((await readDecision(toolRequestId)).status !== "waiting-for-approval") throw unavailable();
+    },
+
+    async resume(toolRequestId: string, boundLedgerEventCount?: number) {
       const read = await readDecision(toolRequestId);
       if (read.status !== "approved") return { status: read.status };
       const { streamId, events, request, decision, prepared } = read;
@@ -230,6 +236,7 @@ export function createSourcedInvestigationTurnTransfer(input: {
       const invocationStream = `agent_model_invocation_${turn.invocationId}`;
       const invocations = events.filter((event) => event.streamId === invocationStream);
       const [started, finished] = invocations;
+      if (boundLedgerEventCount !== undefined && events.length !== boundLedgerEventCount) throw unavailable();
       const invocation = {
         invocationId: turn.invocationId, runId, providerId: descriptor.providerId, modelFamily: turn.modelFamily
       };
@@ -263,6 +270,8 @@ export function createSourcedInvestigationTurnTransfer(input: {
         assertCurrent();
         const snapshot = await ledger.readAll();
         assertCurrentSnapshot(snapshot);
+        if (boundLedgerEventCount !== undefined &&
+          (snapshot.length !== boundLedgerEventCount + 1 || snapshot.at(-1)?.id !== claim.id)) throw unavailable();
         const latest = snapshot.filter((event) => event.streamId === streamId);
         if (latest.length !== 2 || latest[0]?.id !== request.id || latest[1]?.id !== decision.id ||
           !validApproval(latest[1], request)) throw unavailable();
