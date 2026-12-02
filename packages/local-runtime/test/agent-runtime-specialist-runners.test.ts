@@ -928,7 +928,7 @@ describe("untrusted specialist runner", () => {
     await runSourcedHttpCase(testCase);
   });
 
-  it.each(["mistral-large-4", "deepseek-v4-1-flash-1017", "zai-glm-5-3", "zai-glm-5-3-flash"])(
+  it.each(["mistral-large-4", "deepseek-v4-1-flash-1017", "zai-glm-5-3", "zai-glm-5-3-flash", "zai-glm-5-4"])(
     "uses the configured Mistral model %s for the mounted sourced approval flow",
     async (model) => {
       await runSourcedHttpCase({ liveLease: false, reversed: false, interleaved: false, mediaType: "text/plain" }, undefined, "mistral", model);
