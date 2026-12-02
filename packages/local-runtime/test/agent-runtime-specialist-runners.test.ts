@@ -423,7 +423,7 @@ describe("untrusted specialist runner", () => {
   ];
   async function runSourcedHttpCase({
     liveLease, reversed, interleaved, deny, denyGraph, touchRun, mediaType, encoding, failPacketWrite, credential, textOnly
-  }: typeof sourcedHttpCases[number], followup?: "planner" | "live-lease" | "crash" | "canceled" | "expired" | "post-acceptance-crash" | "advancing-clock",
+  }: typeof sourcedHttpCases[number], followup?: "planner" | "live-lease" | "crash" | "canceled" | "expired" | "post-acceptance-crash" | "advancing-clock" | "null-tool-calls",
   providerName: "openrouter" | "mistral" = "openrouter", model = "approved-model") {
     const evidenceText = "mounted resident sourced evidence bytes; ArrayBuffer.prototype.resizable; Private key rotation completed";
     const fakeKey = ["sk", "live", "fictional0000000000000000"].join("_");
@@ -444,6 +444,15 @@ describe("untrusted specialist runner", () => {
     const modelFetch = vi.fn(async (_url: unknown, options: RequestInit) => {
       const body = JSON.parse(String(options.body));
       const packet = JSON.parse(body.messages.find((message: { role: string }) => message.role === "user").content);
+      if (packet.graphReview !== undefined && followup === "null-tool-calls") {
+        expect(body).not.toHaveProperty("tools");
+        return Response.json({ choices: [{ finish_reason: "stop", message: {
+          role: "assistant", tool_calls: null, content: [
+            { type: "thinking", thinking: [{ type: "text", text: "Private fixture reasoning." }] },
+            { type: "text", text: "The operator accepted one sourced assertion." }
+          ]
+        } }] });
+      }
       if (textOnly || packet.graphReview !== undefined) {
         return new Response(JSON.stringify({ choices: [{ message: {
           role: "assistant", content: "The operator accepted one sourced assertion."
@@ -933,6 +942,11 @@ describe("untrusted specialist runner", () => {
   it("resumes a sourced graph checkpoint when the clock advances during the first model turn", async () => {
     await runSourcedHttpCase({ liveLease: false, reversed: false, interleaved: true, mediaType: "text/plain" },
       "advancing-clock", "mistral", "deepseek-v4-1-flash-1017");
+  });
+
+  it("records the no-tools Mistral summary handoff when tool_calls is null", async () => {
+    await runSourcedHttpCase({ liveLease: false, reversed: false, interleaved: true, mediaType: "text/plain" },
+      "null-tool-calls", "mistral", "zai-glm-5-3");
   });
 
   it("continues graph review after retried admission", async () => {
