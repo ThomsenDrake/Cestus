@@ -425,7 +425,7 @@ describe("untrusted specialist runner", () => {
   ];
   async function runSourcedHttpCase({
     liveLease, reversed, interleaved, deny, denyGraph, touchRun, mediaType, encoding, failPacketWrite, credential, textOnly, invalidQuote
-  }: typeof sourcedHttpCases[number], followup?: "planner" | "live-lease" | "crash" | "canceled" | "expired" | "post-acceptance-crash" | "advancing-clock" | "null-tool-calls",
+  }: typeof sourcedHttpCases[number], followup?: "planner" | "live-lease" | "crash" | "canceled" | "expired" | "post-acceptance-crash" | "advancing-clock" | "null-tool-calls" | "credential-review",
   providerName: "openrouter" | "mistral" = "openrouter", model = "approved-model") {
     const evidenceText = "From: Parker Reed\nDate: 2026-04-02\n\nmounted resident sourced evidence bytes; ArrayBuffer.prototype.resizable; Private key rotation completed";
     const fakeKey = ["sk", "live", "fictional0000000000000000"].join("_");
@@ -755,6 +755,33 @@ describe("untrusted specialist runner", () => {
       expect(buildOntologyWorkspaceReadDto(events).assertions).toContainEqual(expect.objectContaining({
         assertionId: proposal.payload.assertionId, citationScope: "passage", grounding: proposal.payload.grounding
       }));
+      if (followup === "credential-review") {
+        const classification = await approvalHandler({
+          method: "POST", url: "/api/evidence/initial-classification", headers,
+          body: JSON.stringify({ evidenceRef: proposal.payload.evidenceId, tag: "public_safe", rationale: "Synthetic initial classification." })
+        });
+        expect(classification.status, classification.body).toBe(201);
+        const review = await approvalHandler({
+          method: "POST", url: "/api/evidence/governance-reviews", headers,
+          body: JSON.stringify({ evidenceRef: proposal.payload.evidenceId, tag: "credential_risk", action: "add", rationale: "Synthetic source restriction." })
+        });
+        expect(review.status, review.body).toBe(201);
+        const source = await approvalHandler({ method: "GET", url: `/api/evidence/${proposal.payload.evidenceId}/content`, headers });
+        expect(source.status, source.body).toBe(403);
+        const restricted = await approvalHandler({ method: "GET", url: "/api/agent/approvals", headers });
+        expect(restricted.status, restricted.body).toBe(200);
+        const graphItem = Object.values(JSON.parse(restricted.body).queue).flat().find(item =>
+          (item as { toolRequestId?: string })?.toolRequestId === graph.payload.logicalLocator.toolRequestId);
+        expect(graphItem).toBeDefined();
+        expect(graphItem).not.toHaveProperty("sourcedGraphGrounding");
+        const restrictedDetail = await approvalHandler({
+          method: "GET", url: `/api/agent/approvals/${graph.payload.logicalLocator.toolRequestId}`, headers
+        });
+        expect(restrictedDetail.status, restrictedDetail.body).toBe(200);
+        expect(restrictedDetail.body).not.toContain(proposal.payload.grounding.quote);
+        expect(modelFetch).toHaveBeenCalledTimes(1);
+        return;
+      }
       const advanceToGraphDeadline = (offset = 0) => {
         const checkpoint = events.find(event => event.type === "agent.task.orchestration.checkpointed" &&
           event.payload.residentLoopSuspension?.requestEventId === graph.id);
@@ -972,6 +999,10 @@ describe("untrusted specialist runner", () => {
   it("plans after completing a model-backed sourced graph investigation", async () => {
     await runSourcedHttpCase({ liveLease: false, reversed: false, interleaved: true, mediaType: "text/plain" }, "planner");
   }, mountedSourcedMultiWorkflowTimeoutMs);
+
+  it("withholds graph grounding after evidence access is revoked", async () => {
+    await runSourcedHttpCase({ liveLease: false, reversed: false, interleaved: true, mediaType: "text/plain" }, "credential-review");
+  });
 
   it("resumes a sourced graph checkpoint when the clock advances during the first model turn", async () => {
     await runSourcedHttpCase({ liveLease: false, reversed: false, interleaved: true, mediaType: "text/plain" },
