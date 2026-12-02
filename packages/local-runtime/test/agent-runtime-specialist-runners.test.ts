@@ -400,8 +400,11 @@ describe("untrusted specialist runner", () => {
   });
 
   it.each([
-    { liveLease: false, reversed: false }, { liveLease: true, reversed: false }, { liveLease: false, reversed: true }
-  ])("binds the private mounted factory before dispatching the first approved sourced HTTP turn (live lease: $liveLease; reversed evidence: $reversed)", async ({ liveLease, reversed }) => {
+    { liveLease: false, reversed: false, interleaved: false },
+    { liveLease: true, reversed: false, interleaved: false },
+    { liveLease: false, reversed: true, interleaved: false },
+    { liveLease: false, reversed: false, interleaved: true }
+  ])("binds the private mounted factory before dispatching the first approved sourced HTTP turn (live lease: $liveLease; reversed evidence: $reversed; interleaved: $interleaved)", async ({ liveLease, reversed, interleaved }) => {
     const fixture = await mountedSourcedResidentFactoryFixture({
       ontologyReviewEvidence: true, ...(reversed ? { secondEvidence: "undated", contradictionIncludesSecondEvidence: true } : {})
     });
@@ -453,6 +456,24 @@ describe("untrusted specialist runner", () => {
       foreignHandler = open({ ...operator, id: "actor_foreign_operator" });
       expect((await foreignHandler(approval)).status).toBe(409);
       approvalHandler = open();
+      if (interleaved) {
+        const other = await approvalHandler({
+          method: "POST", url: `/api/agent/tasks/${fixture.contradictionTaskId}/sourced-investigation`, headers,
+          body: JSON.stringify({ runId: fixture.contradictionRunId, runType: "contradiction-finder", evidenceIds: [fixture.evidenceId] })
+        });
+        expect(other.status, other.body).toBe(200);
+        expect(JSON.parse(other.body)).toMatchObject({ status: "waiting-for-approval" });
+        expect((await approvalHandler(approval)).status).toBe(409);
+        const denied = await approvalHandler({
+          method: "POST", url: `/api/agent/approvals/${awaiting.toolRequestId}/deny`, headers,
+          body: JSON.stringify({ rationale: "Do not send this sourced transfer." })
+        });
+        expect(denied.status, denied.body).toBe(200);
+        expect((await fixture.handle.ledger.readAll()).filter(event => event.type === "agent.tool.denied" &&
+          event.payload.toolRequestId === awaiting.toolRequestId)).toHaveLength(1);
+        expect(modelFetch).not.toHaveBeenCalled();
+        return;
+      }
       if (liveLease) {
         const blocked = await approvalHandler(approval);
         expect(blocked.status, blocked.body).toBe(409);

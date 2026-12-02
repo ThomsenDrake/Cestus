@@ -908,7 +908,7 @@ export function createMountedSourcedInvestigationExecutionPort(input: {
       if (request.context.causationId === undefined) return undefined;
       if (claim?.type !== "agent.task.orchestration.claimed" || request.context.causationId !== claim.id ||
         !isMountedSourcedRunType(claim.payload.runType)) throw mountedConflict("The sourced turn claim is not current.");
-      if (actor.kind !== "human" || actor.id !== input.operator.id || index !== events.length - 1) {
+      if (actor.kind !== "human" || actor.id !== input.operator.id) {
         throw mountedConflict("The sourced turn approval is not current for this operator.");
       }
       const model = configuredSourcedTurn(input.handle, input.now, input.operator);
@@ -924,14 +924,18 @@ export function createMountedSourcedInvestigationExecutionPort(input: {
       };
       const workspace = input.handle.mountedWorkspace;
       if (workspace === undefined) throw mountedConflict("Sourced turn approval requires mounted evidence.");
-      if (decision === "approve" && liveMountedSupervisorLeases(events, workspace.workspaceId, input.now()).length > 0) {
-        throw mountedConflict("A resident wake lease still holds the workspace. Retry after it expires without starting another wake.");
-      }
       const transfer = mountedSourcedTurnTransfer(command, model, exactEvidenceBindings(events, evidenceIds), workspace);
       try {
         await transfer.assertPending(request.payload.toolRequestId);
       } catch {
         throw mountedConflict("The sourced transfer packet does not match its configured operator and provider.");
+      }
+      if (decision === "deny") return undefined;
+      if (index !== events.length - 1) {
+        throw mountedConflict("The first sourced turn cannot bind after another ledger event. Deny this transfer without sending it.");
+      }
+      if (liveMountedSupervisorLeases(events, workspace.workspaceId, input.now()).length > 0) {
+        throw mountedConflict("A resident wake lease still holds the workspace. Retry after it expires without starting another wake.");
       }
       return async () => await runMountedSourcedInvestigationTaskInternal(command, { model, request });
     }
