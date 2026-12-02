@@ -259,6 +259,7 @@ export function createSourcedInvestigationTurnTransfer(input: {
         invocationId: turn.invocationId,
         inputArtifactHash: turn.inputArtifactHash,
         packetHash: read.prepared.packetHash,
+        messages: structuredClone(turn.messages),
         request: read.request,
         decision: read.decision,
         ledgerEventCount: read.events.length

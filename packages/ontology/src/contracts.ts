@@ -45,6 +45,19 @@ const evidenceIngestedPayloadSchema = z.object({
   sizeBytes: z.number().int().nonnegative()
 }).strict();
 
+export const assertionGroundingInputSchema = z.object({
+  claimKind: z.enum(["reported-statement", "documented-fact"]),
+  sourceActor: z.string().min(1).max(512).refine(value => value.trim().length > 0).nullable(),
+  asOfDate: z.iso.date().nullable(),
+  quote: z.string().min(1).max(2048).refine(value => value.trim().length > 0)
+}).strict();
+
+const assertionGroundingSchema = assertionGroundingInputSchema.extend({
+  startUtf16: z.number().int().nonnegative(),
+  endUtf16: z.number().int().positive()
+}).refine(value => value.endUtf16 - value.startUtf16 === value.quote.length &&
+  (value.claimKind !== "reported-statement" || (value.sourceActor !== null && value.asOfDate !== null)));
+
 const assertionProposedPayloadSchema = z.object({
   assertionId: z.string().regex(/^as_[a-zA-Z0-9_-]+$/),
   evidenceId: z.string().regex(/^ev_[a-zA-Z0-9_-]+$/),
@@ -53,6 +66,7 @@ const assertionProposedPayloadSchema = z.object({
   object: z.union([z.string(), z.number(), z.boolean(), z.null()]),
   confidence: z.number().min(0).max(1),
   reviewState: z.literal("proposed"),
+  grounding: assertionGroundingSchema.optional(),
   modelProvenance: z.object({
     runId: z.string().regex(/^run_[a-zA-Z0-9_-]+$/),
     invocationId: z.string().regex(/^inv_[a-zA-Z0-9_-]+$/),

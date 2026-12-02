@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import type { z } from "zod";
 import {
   actorRefSchema,
@@ -35,6 +36,7 @@ export interface EvidenceAssertionCandidateInput {
   predicate: string;
   object: AssertionObject;
   confidence: number;
+  grounding?: KnowledgeEventOf<"assertion.proposed">["payload"]["grounding"];
   actor: ActorRef;
   modelInvocation?: {
     readonly runId: string;
@@ -116,6 +118,8 @@ export class EvidenceReviewService {
       input.evidenceId,
       input.subjectRef,
       input.predicate,
+      input.grounding?.sourceActor ?? undefined,
+      input.grounding?.quote,
       typeof input.object === "string" ? input.object : undefined,
       input.actor.id,
       input.actor.label
@@ -173,6 +177,7 @@ export class EvidenceReviewService {
         object: input.object,
         confidence: input.confidence,
         reviewState: "proposed",
+        ...(input.grounding === undefined ? {} : { grounding: input.grounding }),
         ...(modelProvenance === undefined ? {} : { modelProvenance })
       }
     };
@@ -381,7 +386,8 @@ function sameAssertionProposal(
     event.payload.subjectRef === input.subjectRef &&
     event.payload.predicate === input.predicate &&
     Object.is(event.payload.object, input.object) &&
-    event.payload.confidence === input.confidence;
+    event.payload.confidence === input.confidence &&
+    isDeepStrictEqual(event.payload.grounding, input.grounding);
 }
 
 function preparedCandidate(
