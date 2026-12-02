@@ -406,7 +406,7 @@ describe("untrusted specialist runner", () => {
     const config = fixture.handle.config;
     vi.stubEnv("CESTUS_AGENT_OPENROUTER_MODEL", "approved-model");
     vi.stubEnv("CESTUS_AGENT_OPENROUTER_API_KEY", "disposable-source-model-key");
-      const modelFetch = vi.fn(async () => new Response(JSON.stringify({
+    const modelFetch = vi.fn(async (_url: unknown, _options: RequestInit) => new Response(JSON.stringify({
       choices: [{ message: { role: "assistant", content: "Please review this source.", tool_calls: [] } }]
     })));
     vi.stubGlobal("fetch", modelFetch);
@@ -446,6 +446,9 @@ describe("untrusted specialist runner", () => {
       expect(approved.status, approved.body).toBe(200);
       expect((await approvalHandler(approval)).status).toBe(409);
       expect(modelFetch).toHaveBeenCalledTimes(1);
+      const providerBody = JSON.parse(String(modelFetch.mock.calls[0]?.[1].body));
+      expect(providerBody.messages.find((message: { role: string }) => message.role === "user").content)
+        .toContain("mounted resident sourced evidence bytes");
       const events = await fixture.handle.ledger.readAll();
       const claimIndex = events.findIndex(event => event.type === "agent.task.orchestration.claimed" &&
         event.payload.taskId === fixture.timelineTaskId);

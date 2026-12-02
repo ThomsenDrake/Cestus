@@ -77,7 +77,16 @@ export async function prepareSourcedInvestigationOntologyActions(input: {
     evidenceId: target.evidence.payload.evidenceId,
     ...(target.proposal === undefined
       ? { action: "propose" as const }
-      : { action: "review" as const, assertionId: target.proposal.payload.assertionId })
+      : {
+          action: "review" as const,
+          assertionId: target.proposal.payload.assertionId,
+          assertion: {
+            subjectRef: target.proposal.payload.subjectRef?.slice(0, 512),
+            predicate: target.proposal.payload.predicate.slice(0, 512),
+            object: typeof target.proposal.payload.object === "string"
+              ? target.proposal.payload.object.slice(0, 512) : target.proposal.payload.object
+          }
+        })
   })));
 
   return Object.freeze({
