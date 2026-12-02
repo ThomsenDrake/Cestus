@@ -119,12 +119,12 @@ export class EvidenceReviewService {
       input.subjectRef,
       input.predicate,
       input.grounding?.sourceActor ?? undefined,
-      input.grounding?.quote,
       typeof input.object === "string" ? input.object : undefined,
       input.actor.id,
       input.actor.label
     ]
-      .some((value) => value !== undefined && containsCredentialShapedEvidenceText(value))) {
+      .some((value) => value !== undefined && containsCredentialShapedEvidenceText(value)) ||
+      (input.grounding !== undefined && containsCredentialShapedQuote(input.grounding.quote))) {
       throw new Error("Assertion candidate contains credential-shaped material.");
     }
     const actor = actorRefSchema.parse(input.actor);
@@ -369,6 +369,13 @@ export function evaluateEvidenceProposalEligibility(
 
 const canonicalCredentialShapedPattern = /api[\s._-]*key|authorization|bearer|token|secret|password|oauth|credential|(?:^|[\s;])(?:(?:(?:x|set)-)?cookie\s*:|session\s*=\s*\S+)/i;
 const commonSecretValuePattern = /(?:^|[^a-z0-9])(?:sk[_-](?:live|test|proj)[_-]?|gh[pousr]_|github[_-]?pat[_-]|glpat[_-]|xox[baprs]?[_-]|AKIA|ASIA|AIza|ya29|eyJ|hf[_-]|rk[_-]live|pk[_-]live|sg[._-])[a-z0-9._-]{3,}/i;
+const standaloneProseSecretPattern = /(?<![\w.-])secret(?![\w.-]|["']?\s*[:=])/gi;
+
+function containsCredentialShapedQuote(quote: string): boolean {
+  return commonSecretValuePattern.test(quote) ||
+    /-----BEGIN [A-Z ]*PRIVATE KEY-----/i.test(quote) ||
+    canonicalCredentialShapedPattern.test(quote.replace(standaloneProseSecretPattern, " "));
+}
 
 export function containsCredentialShapedEvidenceText(value: string): boolean {
   return canonicalCredentialShapedPattern.test(value) || commonSecretValuePattern.test(value);

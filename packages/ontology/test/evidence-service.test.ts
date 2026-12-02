@@ -226,6 +226,29 @@ describe("EvidenceService", () => {
     })).rejects.toThrow(/credential-shaped/i);
     expect(await ledger.readAll()).toEqual(before);
   });
+
+  it.each([
+    ["The committee voted by secret ballot.", true],
+    ["The minutes say access_token=fixture-sensitive-value.", false],
+    ['"secret": "fixture-sensitive-value"', false],
+    ["client-secret fixture-sensitive-value", false],
+    ["Authorization: Bearer fixture-authorization-value", false],
+    [["sk", "live", "fictional0000000000000000"].join("_"), false]
+  ])("distinguishes ordinary prose from credential values in supporting quotes: %s", async (quote, allowed) => {
+    const ledger = new InMemoryEventLedger();
+    await seedEvents(ledger, [...goldenIngestionLedgerEvents, evidenceIngestedEvent()]);
+    const prepared = new EvidenceReviewService({ ledger }).prepareAssertionCandidate({
+      assertionId: "as_supported_candidate",
+      evidenceId: "ev_ing_001",
+      predicate: "vote.held",
+      object: true,
+      confidence: 0.82,
+      grounding: { claimKind: "documented-fact", sourceActor: null, asOfDate: null, quote, startUtf16: 0, endUtf16: quote.length },
+      actor: { id: "actor_reviewer", kind: "human", label: "Reviewer" }
+    });
+    if (allowed) await expect(prepared).resolves.toMatchObject({ event: { payload: { grounding: { quote } } } });
+    else await expect(prepared).rejects.toThrow(/credential-shaped/i);
+  });
 });
 
 async function seedEvents(ledger: InMemoryEventLedger, events: readonly KnowledgeEvent[]): Promise<void> {
