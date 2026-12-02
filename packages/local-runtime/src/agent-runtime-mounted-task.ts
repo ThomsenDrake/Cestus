@@ -2032,6 +2032,8 @@ async function appendMountedSourcedInvestigationClaim(input: {
       }
       const streamId = taskOrchestrationStreamId(input.dispatch.taskId, input.dispatch.runType);
       const orchestration = events.filter(event => event.streamId === streamId);
+      const claimedAt = input.now();
+      let expectedGlobalEventCount = events.length;
       if (events.some(event => event.streamId !== streamId &&
         (event.type === "agent.task.orchestration.claimed" ||
           event.type === "agent.task.orchestration.checkpointed" ||
@@ -2043,16 +2045,24 @@ async function appendMountedSourcedInvestigationClaim(input: {
       }
       for (let index = 0; index < orchestration.length; index += 2) {
         const claim = orchestration[index];
-        const release = orchestration[index + 1];
         const generation = index / 2 + 1;
         if (claim?.type !== "agent.task.orchestration.claimed" ||
-          release?.type !== "agent.task.orchestration.released" ||
-          claim.payload.attemptId !== input.dispatch.attemptId ||
-          release.payload.attemptId !== input.dispatch.attemptId ||
-          claim.payload.leaseClaimGeneration !== generation ||
-          release.payload.leaseClaimGeneration !== generation ||
-          claim.payload.causationEventId !== causationEventId ||
-          claim.context.actor.id !== residentAgentId || claim.payload.workerId !== residentAgentId ||
+          claim.payload.taskId !== input.dispatch.taskId || claim.payload.runType !== input.dispatch.runType ||
+          claim.payload.attemptId !== input.dispatch.attemptId || claim.payload.retryGeneration !== retryGeneration ||
+          claim.payload.leaseClaimGeneration !== generation || claim.payload.causationEventId !== causationEventId ||
+          claim.context.actor.id !== residentAgentId || claim.context.actor.kind !== "agent" ||
+          claim.payload.workerId !== residentAgentId) {
+          throw mountedConflict("Mounted sourced-investigation orchestration is not available for admission.");
+        }
+        const release = orchestration[index + 1];
+        if (release === undefined && claim === events.at(-1) &&
+          Date.parse(claim.payload.leaseExpiresAt) <= Date.parse(claimedAt)) {
+          orchestration.push(await appendMountedSourcedInvestigationWakeFailureRelease(ledger, claim, claimedAt, events.length));
+          expectedGlobalEventCount += 1;
+          continue;
+        }
+        if (release?.type !== "agent.task.orchestration.released" ||
+          release.payload.attemptId !== input.dispatch.attemptId || release.payload.leaseClaimGeneration !== generation ||
           release.payload.releaseReason !== "wake-admission-failed" || release.payload.checkpointEventId !== undefined ||
           release.payload.claimEventId !== claim.id || release.context.causationId !== claim.id ||
           release.context.actor.id !== residentAgentId || release.payload.releasedBy !== residentAgentId) {
@@ -2060,7 +2070,6 @@ async function appendMountedSourcedInvestigationClaim(input: {
         }
       }
       const leaseClaimGeneration = orchestration.length / 2 + 1;
-      const claimedAt = input.now();
       return await ledger.append({
         type: "agent.task.orchestration.claimed",
         version: 1,
@@ -2095,7 +2104,7 @@ async function appendMountedSourcedInvestigationClaim(input: {
         }
       } satisfies AppendableKnowledgeEvent<"agent.task.orchestration.claimed">, {
         expectedNextSequence: orchestration.length + 1,
-        expectedGlobalEventCount: events.length
+        expectedGlobalEventCount
       }) as KnowledgeEventOf<"agent.task.orchestration.claimed">;
     }
   });
@@ -2112,24 +2121,35 @@ async function releaseMountedSourcedInvestigationClaim(input: {
     handle: input.handle,
     taskId: claim.payload.taskId,
     effect: async () => {
-      const { taskId, runType, attemptId, retryGeneration, leaseClaimGeneration } = claim.payload;
-      const timestamp = input.now();
-      await revalidatingMountedLedger(input.handle, input.authority).append({
-        type: "agent.task.orchestration.released",
-        version: 1,
-        streamId: claim.streamId,
-        context: agentEventContext(() => timestamp, claim.context.correlationId, claim.id),
-        payload: {
-          taskId, runType, attemptId, retryGeneration, leaseClaimGeneration,
-          releasedBy: residentAgentId,
-          releasedAt: timestamp,
-          releaseReason: "wake-admission-failed",
-          claimEventId: claim.id,
-          safeNextActions: ["retry sourced investigation when resident wake admission is available"]
-        }
-      }, { expectedNextSequence: claim.sequence + 1 });
+      await appendMountedSourcedInvestigationWakeFailureRelease(
+        revalidatingMountedLedger(input.handle, input.authority), claim, input.now()
+      );
     }
   });
+}
+
+async function appendMountedSourcedInvestigationWakeFailureRelease(
+  ledger: EventLedger,
+  claim: KnowledgeEventOf<"agent.task.orchestration.claimed">,
+  timestamp: string,
+  expectedGlobalEventCount?: number
+): Promise<KnowledgeEvent> {
+  const { taskId, runType, attemptId, retryGeneration, leaseClaimGeneration } = claim.payload;
+  return await ledger.append({
+    type: "agent.task.orchestration.released",
+    version: 1,
+    streamId: claim.streamId,
+    context: agentEventContext(() => timestamp, claim.context.correlationId, claim.id),
+    payload: {
+      taskId, runType, attemptId, retryGeneration, leaseClaimGeneration,
+      releasedBy: residentAgentId,
+      releasedAt: timestamp,
+      releaseReason: "wake-admission-failed",
+      claimEventId: claim.id,
+      safeNextActions: ["retry sourced investigation when resident wake admission is available"]
+    }
+  }, { expectedNextSequence: claim.sequence + 1,
+    ...(expectedGlobalEventCount === undefined ? {} : { expectedGlobalEventCount }) });
 }
 
 async function appendMountedSourcedInvestigationDispatchCheckpoint(input: {
