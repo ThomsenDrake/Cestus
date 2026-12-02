@@ -423,7 +423,7 @@ describe("untrusted specialist runner", () => {
   ];
   async function runSourcedHttpCase({
     liveLease, reversed, interleaved, deny, denyGraph, touchRun, mediaType, encoding, failPacketWrite, credential, textOnly
-  }: typeof sourcedHttpCases[number], followup?: "planner" | "live-lease" | "crash" | "canceled" | "expired" | "post-acceptance-crash",
+  }: typeof sourcedHttpCases[number], followup?: "planner" | "live-lease" | "crash" | "canceled" | "expired" | "post-acceptance-crash" | "advancing-clock",
   providerName: "openrouter" | "mistral" = "openrouter", model = "approved-model") {
     const evidenceText = "mounted resident sourced evidence bytes; ArrayBuffer.prototype.resizable; Private key rotation completed";
     const fakeKey = ["sk", "live", "fictional0000000000000000"].join("_");
@@ -449,6 +449,7 @@ describe("untrusted specialist runner", () => {
           role: "assistant", content: "The operator accepted one sourced assertion."
         } }] }));
       }
+      if (followup === "advancing-clock") fixture.advanceClock(1_000);
       const [choice] = packet.choices;
       return new Response(JSON.stringify({ choices: [{ message: {
         role: "assistant", content: "Please review this source.",
@@ -697,6 +698,15 @@ describe("untrusted specialist runner", () => {
         event.payload.runId === runId)).toMatchObject([
         { payload: { residentLoopSuspension: { suspensionCategory: "approval-required" } } }
       ]);
+      if (followup === "advancing-clock") {
+        const checkpoint = events.find(event => event.type === "agent.task.orchestration.checkpointed" &&
+          event.payload.runId === runId);
+        if (checkpoint?.type !== "agent.task.orchestration.checkpointed") throw new Error("Missing graph checkpoint.");
+        const observation = events.find(event => event.id === checkpoint.payload.residentLoopSuspension?.finalObservationEventId);
+        if (observation?.type !== "agent.resident-observation.recorded.v2") throw new Error("Missing checkpoint observation.");
+        expect(Date.parse(observation.context.occurredAt)).toBeGreaterThan(Date.parse(authorization.context.occurredAt));
+        expect(Date.parse(checkpoint.context.occurredAt)).toBeGreaterThanOrEqual(Date.parse(observation.context.occurredAt));
+      }
       expect(events.some(event => event.type === "assertion.accepted")).toBe(false);
       if (!interleaved && !denyGraph) return;
       const graph = events.find(event => event.type === "agent.resident-domain.requested.v1" &&
@@ -919,6 +929,11 @@ describe("untrusted specialist runner", () => {
   it("plans after completing a model-backed sourced graph investigation", async () => {
     await runSourcedHttpCase({ liveLease: false, reversed: false, interleaved: true, mediaType: "text/plain" }, "planner");
   }, mountedSourcedMultiWorkflowTimeoutMs);
+
+  it("resumes a sourced graph checkpoint when the clock advances during the first model turn", async () => {
+    await runSourcedHttpCase({ liveLease: false, reversed: false, interleaved: true, mediaType: "text/plain" },
+      "advancing-clock", "mistral", "deepseek-v4-1-flash-1017");
+  });
 
   it("continues graph review after retried admission", async () => {
     await runSourcedHttpCase({

@@ -1614,8 +1614,8 @@ function suspensionCheckpointCandidate(
 ): DataRecord {
   const providerPosture = requiredRecord(candidate, "providerPosture");
   const checkpointedAt = requiredText(
-    requiredRecord(providerPosture, "feasibility"),
-    "assessedAt"
+    requiredRecord(finalObservation, "context"),
+    "occurredAt"
   );
   const deadline = new Date(Date.parse(checkpointedAt) + 3_600_000).toISOString();
   const binding = freezeOwnedData({
