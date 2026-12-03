@@ -36,7 +36,21 @@ const modelConfigs: Readonly<Partial<Record<string, ModelConfig>>> = {
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 const fingerprint = (value: string) => ({ bytes: Buffer.byteLength(value), sha256: hash(value) });
 
-const heldOutSet = ["003", "004", "005", "006", "007"];
+const heldOutSet = ["003", "004", "005", "007", "008"];
+const withdrawnCase = {
+  caseId: "i4-conditional-plan-006",
+  status: "withdrawn",
+  reason: 'The unchanged credential gate falsely flags "authorization for staff".',
+  requestsSent: 0
+} as const;
+
+export function sourcedClaimCaseNumbers(selector: string): readonly string[] {
+  if (selector === "set") return heldOutSet;
+  if (selector === "006") throw new Error(`Case 006 is withdrawn. ${withdrawnCase.reason} No requests were sent.`);
+  if (["001", "002", ...heldOutSet].includes(selector)) return [selector];
+  throw new Error(`Unknown sourced-claim case selector: ${selector}`);
+}
+
 type FrozenCase = {
   caseId: string;
   source: string;
@@ -64,7 +78,8 @@ function prepareCase(fixture: FrozenCase) {
 }
 
 export async function stageSourcedClaimBattery(
-  output: string, samplesPerModel: number, fixtures: readonly FrozenCase[], sourceCommit: string, asSet: boolean
+  output: string, samplesPerModel: number, fixtures: readonly FrozenCase[], sourceCommit: string, asSet: boolean,
+  withdrawals: readonly (typeof withdrawnCase)[] = []
 ) {
   if (!Number.isSafeInteger(samplesPerModel) || samplesPerModel < 1 || !fixtures.length ||
     (!asSet && fixtures.length !== 1) || fixtures.some(({ caseId }) => !/^[a-z0-9-]+$/.test(caseId)) ||
@@ -108,7 +123,8 @@ export async function stageSourcedClaimBattery(
     samplesPerModel, requestCount: requests.length, status: "staged-only", models: modelSettings
   };
   const manifest = asSet
-    ? { sourceCommit, cases, ...metadata, totalInputBytes: requests.reduce((sum, request) => sum + request.bytes, 0), requests }
+    ? { sourceCommit, cases, withdrawnCases: withdrawals, ...metadata,
+      totalInputBytes: requests.reduce((sum, request) => sum + request.bytes, 0), requests }
     : { sourceCommit, ...cases[0]!, ...metadata, requests: requests.map(({ caseId, ...request }) => request) };
   await writeFile(join(directory, "manifest.json"), JSON.stringify(manifest, null, 2) + "\n", { flag: "wx", mode: 0o600 });
   return manifest;
@@ -118,14 +134,17 @@ async function main() {
   const [output, count = "3", selector = "001", ...extra] = process.argv.slice(2);
   const samplesPerModel = Number(count);
   if (!output || extra.length || !/^[1-9]\d*$/.test(count) || !Number.isSafeInteger(samplesPerModel) ||
-    !(selector === "set" ? samplesPerModel === 3 : ["001", "002", ...heldOutSet].includes(selector))) {
-    throw new Error("Usage: tsx scripts/resident-agent/stage-sourced-claim-battery.ts NEW_OUTPUT_DIRECTORY [SAMPLES_PER_MODEL=3] [001..007|set]");
+    (selector === "set" && samplesPerModel !== 3)) {
+    throw new Error("Usage: tsx scripts/resident-agent/stage-sourced-claim-battery.ts NEW_OUTPUT_DIRECTORY [SAMPLES_PER_MODEL=3] [001..005|007|008|set]");
   }
-  const fixtures = await Promise.all((selector === "set" ? heldOutSet : [selector]).map(loadCase));
+  const fixtures = await Promise.all(sourcedClaimCaseNumbers(selector).map(loadCase));
   const sourceCommit = execFileSync("git", ["rev-parse", "HEAD"], {
     cwd: new URL(".", import.meta.url), encoding: "utf8"
   }).trim();
-  const manifest = await stageSourcedClaimBattery(output, samplesPerModel, fixtures, sourceCommit, selector === "set");
+  const asSet = selector === "set";
+  const manifest = await stageSourcedClaimBattery(
+    output, samplesPerModel, fixtures, sourceCommit, asSet, asSet ? [withdrawnCase] : []
+  );
   console.log(`Staged ${manifest.requestCount} requests without sending: ${resolve(output)}`);
 }
 

@@ -6,10 +6,20 @@ Stage the five-case set locally without sending:
 npx tsx scripts/resident-agent/stage-sourced-claim-battery.ts NEW_OUTPUT_DIRECTORY 3 set
 ```
 
-The `set` selector stages cases 003–007 with three planned samples per model
-(75 requests). Select a single case with `001` through `007`. Review the staged
+The `set` selector stages cases 003, 004, 005, 007, and 008 with three planned
+samples per model (75 requests). Select a single case with `001` through
+`005`, `007`, or `008`. Review the staged
 manifest and wire bodies before requesting approval to send; staging grants no
 transfer or graph approval. Do not use these passages or rubrics for tuning.
+
+Case 006 is **withdrawn**. Its fixture and rubric are unchanged, but the
+credential gate falsely flags “authorization for staff”; nothing was sent.
+The set manifest records the withdrawal separately from the planned samples.
+Replacement case 008 uses an unmodified excerpt from a different section of the
+same agenda item: the purpose section identifies a planned termination notice
+and the prerequisite for sending it, and the footer dates the printed copy.
+It was chosen without model outputs and its exact packet passes the unchanged
+credential gate.
 
 After an approved evaluation, save the raw responses separately and record one
 score per attempted case/model/sample. Score the whole output against that
