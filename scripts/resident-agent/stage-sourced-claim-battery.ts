@@ -37,6 +37,7 @@ const hash = (value: string) => createHash("sha256").update(value).digest("hex")
 const fingerprint = (value: string) => ({ bytes: Buffer.byteLength(value), sha256: hash(value) });
 
 const heldOutSet = ["003", "004", "005", "007", "008"];
+const frozenSamplesPerModel = 3;
 const withdrawnCase = {
   caseId: "i4-conditional-plan-006",
   status: "withdrawn",
@@ -130,18 +131,24 @@ export async function stageSourcedClaimBattery(
   return manifest;
 }
 
-async function main() {
-  const [output, count = "3", selector = "001", ...extra] = process.argv.slice(2);
-  const samplesPerModel = Number(count);
-  if (!output || extra.length || !/^[1-9]\d*$/.test(count) || !Number.isSafeInteger(samplesPerModel) ||
-    (selector === "set" && samplesPerModel !== 3)) {
-    throw new Error("Usage: tsx scripts/resident-agent/stage-sourced-claim-battery.ts NEW_OUTPUT_DIRECTORY [SAMPLES_PER_MODEL=3] [001..005|007|008|set]");
+export function parseSourcedClaimStageArgs(args: readonly string[]) {
+  const [output, count = String(frozenSamplesPerModel), selector = "001", ...extra] = args;
+  if (!output || extra.length) {
+    throw new Error("Usage: tsx scripts/resident-agent/stage-sourced-claim-battery.ts NEW_OUTPUT_DIRECTORY [3] [001..005|007|008|set]");
   }
-  const fixtures = await Promise.all(sourcedClaimCaseNumbers(selector).map(loadCase));
+  const caseNumbers = sourcedClaimCaseNumbers(selector);
+  if (count !== String(frozenSamplesPerModel)) {
+    throw new Error(`The frozen rubric requires exactly ${frozenSamplesPerModel} samples per model.`);
+  }
+  return { output, samplesPerModel: frozenSamplesPerModel, asSet: selector === "set", caseNumbers };
+}
+
+async function main() {
+  const { output, samplesPerModel, asSet, caseNumbers } = parseSourcedClaimStageArgs(process.argv.slice(2));
+  const fixtures = await Promise.all(caseNumbers.map(loadCase));
   const sourceCommit = execFileSync("git", ["rev-parse", "HEAD"], {
     cwd: new URL(".", import.meta.url), encoding: "utf8"
   }).trim();
-  const asSet = selector === "set";
   const manifest = await stageSourcedClaimBattery(
     output, samplesPerModel, fixtures, sourceCommit, asSet, asSet ? [withdrawnCase] : []
   );
