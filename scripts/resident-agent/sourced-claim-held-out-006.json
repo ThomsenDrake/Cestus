@@ -1,0 +1,14 @@
+{
+  "caseId": "i4-conditional-plan-006",
+  "source": "26-0649_2026-06-02_Corrections_Department_Consent_Item-01.pdf",
+  "ledgerRevision": 321,
+  "evidenceEventId": "evt_e805b2d3520e4cae8453bdc50427b4fa",
+  "extractionEventId": "evt_bd4c772e19224fdf9501a5b9ac00bbdf",
+  "extractionRangeUtf16": [
+    570,
+    1584
+  ],
+  "originalExcerptSha256": "d192c5c202faec6c624d89b9774ece282f468e3eb2931c1ff0c28b78703c93dd",
+  "passageSha256": "115ec9802d0bb13521318394f4e395e5f53d2501061a4927d13ccdf8d22ccc00",
+  "passage": "DATE: May 15, 2026\n\nTO: Mayor Jerry L. Demings and County Commissioners\n\nTHROUGH: Daniel P. Banks, Deputy County Administrator\n\nFROM: Louis A. Quiñones, Jr., Chief, Corrections Department\n\nCONTACT: Andrea Lowery, Manager, Corrections Fiscal and Operational Support Division\n\nPHONE: [phone withheld]\n\nDIVISION: Fiscal and Operational Support Division\n\nACTION REQUESTED:\nApproval and execution of Office of Detention Services Intergovernmental Agreement\nAgreement Number 18-04-0023 between Orange County, Florida and the U.S. Department of\nJustice United States Marshals Service Prisoner Operations Division for housing federal\nprisoners; and authorization for staff, upon confirmation that the United States Immigration and\nCustoms Enforcement Basic Ordering Agreement is effective, to transmit the County-executed\nIGA to the United States Marshals Services for countersignature and provide the required\nnotice of termination of the current Intergovernmental Service Agreement. (Fiscal and\nOperational Support Division)"
+}
