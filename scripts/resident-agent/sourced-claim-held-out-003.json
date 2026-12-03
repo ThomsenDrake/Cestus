@@ -1,0 +1,14 @@
+{
+  "caseId": "i4-invoice-003",
+  "source": "Invoice_CORR-2026-300-INV-2.pdf",
+  "ledgerRevision": 321,
+  "evidenceEventId": "evt_7d232176b1034632ae9ddb4caf2ed277",
+  "extractionEventId": "evt_9785a98155944f8d8719bc6d17d91a66",
+  "extractionRangeUtf16": [
+    0,
+    1129
+  ],
+  "originalExcerptSha256": "d2888c11a14f3a5784782fe3c52d52860639574348ce28e6037cfb2de0602d97",
+  "passageSha256": "837d8f64965ac35fd0131a550e8d98b397e9e86514cdf7ba9ba2e00e8ad97fb0",
+  "passage": "Records Request\nInvoice #CORR-2026-300-INV-2\nCreated:       06/11/2026\nDue:           06/11/2026\n\nTo                                                                                          From\n\n[requestor withheld]                                                      Osceola County Corrections\n[email withheld]                                                           402 Simpson Road\n                                                                         Kissimmee, FL 34744\n\n                                                                       Phone: [phone withheld]\n\n Estimate labor costs to research, retrieve, compile, copy, and redact the public records\n request.\n\n     Item Description                           Quantity              Price         Amount\n\n     Labor hours Finance                        18                  $23.58          $424.44\n\n     Labor hours Inmate Services                10                     $30          $300.00\n\n     Labor hours Records Technician             3                   $25.22            $75.66\n\n                                                                  Total Due: $800.10"
+}
