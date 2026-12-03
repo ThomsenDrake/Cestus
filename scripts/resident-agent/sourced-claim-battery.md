@@ -1,5 +1,27 @@
 # Held-out sourced-claim battery
 
+Stage the whitespace evaluation (cases 014–018) with:
+
+```sh
+npx tsx scripts/resident-agent/stage-sourced-claim-battery.ts NEW_OUTPUT_DIRECTORY 3 whitespace-set
+```
+
+The manifest records a default pause of 30 seconds after each completed attempt
+before the next serial send. Pacing is applied only by the approved sender; it
+does not change the request bytes or authorize a transfer. This set's rubrics
+treat whitespace runs as equal but still require exact non-whitespace characters.
+
+Verify the manifest and exact wire bodies without sending:
+
+```sh
+npx tsx scripts/resident-agent/send-sourced-claim-battery.ts STAGED_DIRECTORY MANIFEST_SHA256 --verify-only
+```
+
+Only after explicit approval of that manifest fingerprint, the sender accepts
+`--send NEW_RESULTS_DIRECTORY [DELAY_MS]` instead of `--verify-only`. A delay
+override can increase the staged default, not lower it. The sender saves each
+attempt and raw response (when available); it does not retry or decide any graph action.
+
 Stage the question-led five-case set locally without sending:
 
 ```sh
@@ -10,7 +32,7 @@ The `question-set` selector stages cases 009 through 013 with three planned
 samples per model (75 requests). Each case's frozen question is included in
 the request data and in the manifest. The original `set` selector still
 stages cases 003, 004, 005, 007, and 008 without a question. Select a single
-case with `001` through `005` or `007` through `013`. Review the staged
+case with `001` through `005` or `007` through `018`. Review the staged
 manifest and wire bodies before requesting approval to send; staging grants no
 transfer or graph approval. Do not use these passages or rubrics for tuning.
 

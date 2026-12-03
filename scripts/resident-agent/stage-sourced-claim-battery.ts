@@ -38,6 +38,8 @@ const fingerprint = (value: string) => ({ bytes: Buffer.byteLength(value), sha25
 
 const heldOutSet = ["003", "004", "005", "007", "008"];
 const questionSet = ["009", "010", "011", "012", "013"];
+const whitespaceSet = ["014", "015", "016", "017", "018"];
+const whitespaceSetSendDelayMs = 30_000;
 const frozenSamplesPerModel = 3;
 const withdrawnCase = {
   caseId: "i4-conditional-plan-006",
@@ -49,8 +51,9 @@ const withdrawnCase = {
 export function sourcedClaimCaseNumbers(selector: string): readonly string[] {
   if (selector === "set") return heldOutSet;
   if (selector === "question-set") return questionSet;
+  if (selector === "whitespace-set") return whitespaceSet;
   if (selector === "006") throw new Error(`Case 006 is withdrawn. ${withdrawnCase.reason} No requests were sent.`);
-  if (["001", "002", ...heldOutSet, ...questionSet].includes(selector)) return [selector];
+  if (["001", "002", ...heldOutSet, ...questionSet, ...whitespaceSet].includes(selector)) return [selector];
   throw new Error(`Unknown sourced-claim case selector: ${selector}`);
 }
 
@@ -83,7 +86,7 @@ function prepareCase(fixture: FrozenCase) {
 
 export async function stageSourcedClaimBattery(
   output: string, samplesPerModel: number, fixtures: readonly FrozenCase[], sourceCommit: string, asSet: boolean,
-  withdrawals: readonly (typeof withdrawnCase)[] = []
+  withdrawals: readonly (typeof withdrawnCase)[] = [], sendDelayMs?: number
 ) {
   if (!Number.isSafeInteger(samplesPerModel) || samplesPerModel < 1 || !fixtures.length ||
     (!asSet && fixtures.length !== 1) || fixtures.some(({ caseId }) => !/^[a-z0-9-]+$/.test(caseId)) ||
@@ -128,6 +131,7 @@ export async function stageSourcedClaimBattery(
   };
   const manifest = asSet
     ? { sourceCommit, cases, withdrawnCases: withdrawals, ...metadata,
+      ...(sendDelayMs === undefined ? {} : { sendDelayMs }),
       totalInputBytes: requests.reduce((sum, request) => sum + request.bytes, 0), requests }
     : { sourceCommit, ...cases[0]!, ...metadata, requests: requests.map(({ caseId, ...request }) => request) };
   await writeFile(join(directory, "manifest.json"), JSON.stringify(manifest, null, 2) + "\n", { flag: "wx", mode: 0o600 });
@@ -137,24 +141,25 @@ export async function stageSourcedClaimBattery(
 export function parseSourcedClaimStageArgs(args: readonly string[]) {
   const [output, count = String(frozenSamplesPerModel), selector = "001", ...extra] = args;
   if (!output || extra.length) {
-    throw new Error("Usage: tsx scripts/resident-agent/stage-sourced-claim-battery.ts NEW_OUTPUT_DIRECTORY [3] [001..005|007..013|set|question-set]");
+    throw new Error("Usage: tsx scripts/resident-agent/stage-sourced-claim-battery.ts NEW_OUTPUT_DIRECTORY [3] [001..005|007..018|set|question-set|whitespace-set]");
   }
   const caseNumbers = sourcedClaimCaseNumbers(selector);
   if (count !== String(frozenSamplesPerModel)) {
     throw new Error(`The frozen rubric requires exactly ${frozenSamplesPerModel} samples per model.`);
   }
-  return { output, samplesPerModel: frozenSamplesPerModel, asSet: selector === "set" || selector === "question-set",
-    caseNumbers, withdrawals: selector === "set" ? [withdrawnCase] : [] };
+  return { output, samplesPerModel: frozenSamplesPerModel, asSet: caseNumbers.length > 1,
+    caseNumbers, withdrawals: selector === "set" ? [withdrawnCase] : [],
+    sendDelayMs: selector === "whitespace-set" ? whitespaceSetSendDelayMs : undefined };
 }
 
 async function main() {
-  const { output, samplesPerModel, asSet, caseNumbers, withdrawals } = parseSourcedClaimStageArgs(process.argv.slice(2));
+  const { output, samplesPerModel, asSet, caseNumbers, withdrawals, sendDelayMs } = parseSourcedClaimStageArgs(process.argv.slice(2));
   const fixtures = await Promise.all(caseNumbers.map(loadCase));
   const sourceCommit = execFileSync("git", ["rev-parse", "HEAD"], {
     cwd: new URL(".", import.meta.url), encoding: "utf8"
   }).trim();
   const manifest = await stageSourcedClaimBattery(
-    output, samplesPerModel, fixtures, sourceCommit, asSet, withdrawals
+    output, samplesPerModel, fixtures, sourceCommit, asSet, withdrawals, sendDelayMs
   );
   console.log(`Staged ${manifest.requestCount} requests without sending: ${resolve(output)}`);
 }
