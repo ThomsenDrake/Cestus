@@ -1,0 +1,14 @@
+{
+  "caseId": "i4-signature-form-007",
+  "source": "OrangeCountySO_TFM_MOA.pdf",
+  "ledgerRevision": 321,
+  "evidenceEventId": "evt_38d2bd63d4bc4035a1b00e4aab8d765d",
+  "extractionEventId": "evt_a8d9dc34512d4caa92c164e966786170",
+  "extractionRangeUtf16": [
+    25796,
+    26322
+  ],
+  "originalExcerptSha256": "93ce3974582830e2c3f86fee909aaee6471a27708435bcbf8cee1484f7218812",
+  "passageSha256": "93ce3974582830e2c3f86fee909aaee6471a27708435bcbf8cee1484f7218812",
+  "passage": "By signing this MOA, each party represents it is fully authorized to enter into this MOA, accepts the terms, responsibilities, obligations, and limitations of this MOA, and agrees to be bound thereto to the fullest extent allowed by law.\n\n## For the LEA:\n\nDate: 2/21/2025\nSignature: [Handwritten signature]\nTitle: Sheriff\n\n## For ICE:\n\nDate: February 26, 2025\nSignature: [Handwritten signature]\nTitle: Acting Director\n\nAPPROVED AS TO FORM AND LEGALITY\nFOR THE RELIANCE OF THE SHERIFF\nOF ORANGE COUNTY, FL, ONLY\nDATE: 2/21/2025"
+}

@@ -1,0 +1,14 @@
+{
+  "caseId": "i4-relayed-advice-004",
+  "source": "US_Marshall_Agreement___Documents___2022.pdf",
+  "ledgerRevision": 321,
+  "evidenceEventId": "evt_ac2e4fd84ef2424298f38ec7d9962720",
+  "extractionEventId": "evt_f6f307dc74e44c7a9b7741a740358399",
+  "extractionRangeUtf16": [
+    0,
+    1620
+  ],
+  "originalExcerptSha256": "08097c2c28a3fc93eaed74b5375c49c492a4650b3941ffc4f1e3f491767ac82a",
+  "passageSha256": "f0e59d2a4885b3f0f3cd6397b9e80596cb6d98179acaaa5947224022010b267a",
+  "passage": "ORANGE COUNTY GOVERNMENT FLORIDA\n\nDate: October 10, 2022\n\nTO: Louis A. Quinones, Jr., Chief of Corrections\n\nTHROUGH: Andrea Lowery, Fiscal Manager, [phone withheld]\n\nFROM: Lee Isbell, Sr. Monitoring &amp; Evaluation Coordinator\n\nSUBJECT: US Department of Justice United States Marshal Service Memorandum of Agreement (MOA) No. 18-04-0023 amendment\n\nIn 1983, a formal binding relationship was established when the United States Department of Justice United States Marshals Service (including other federal user agencies of the federal government) entered into an Intergovernmental Service Agreement (IGA) with Orange County, Florida for detention services of persons charged with or convicted of violations of federal law or held as material witnesses (federal prisoners) at the Orange County Correctional Facility. Orange County is reimbursed at a current rate of eighty-eight dollars ($88) per day for each inmate detained under this agreement. This agreement does not impact the existing per-diem rate.\n\nThroughout the years several amendments to the original MOA were signed by Orange County. Some of the Federal amendments did required the County's signature, while other amendments did not. Recently an amendment was forwarded requiring official signature from Orange County. As such, I conferred with Orange County Attorney Scott Shevenell who indicated that the amendment can be signed by the County Administrator. Orange County Corrections management team reviewed the MOA amendment and had no concerns. As such, the MOA is attached for your review. Please forward to the County Administrator's Office for signature."
+}
