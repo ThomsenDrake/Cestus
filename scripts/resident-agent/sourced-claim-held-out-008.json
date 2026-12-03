@@ -1,0 +1,14 @@
+{
+  "caseId": "i4-conditional-plan-008",
+  "source": "26-0649_2026-06-02_Corrections_Department_Consent_Item-01.pdf",
+  "ledgerRevision": 321,
+  "evidenceEventId": "evt_e805b2d3520e4cae8453bdc50427b4fa",
+  "extractionEventId": "evt_bd4c772e19224fdf9501a5b9ac00bbdf",
+  "extractionRangeUtf16": [
+    1600,
+    2460
+  ],
+  "originalExcerptSha256": "d0ae8404fbde589ea682d96fbb8e5f34f2564b09965c27b63a6095bd5348ff19",
+  "passageSha256": "d0ae8404fbde589ea682d96fbb8e5f34f2564b09965c27b63a6095bd5348ff19",
+  "passage": "PURPOSE: The proposed Intergovernmental Agreement (IGA) is an agreement between Orange\nCounty and the U.S. Department of Justice, United States Marshals Service (USMS), Prisoner\nOperation Division, for the housing of individuals at the Orange County Corrections Department. The\nproposed IGA will replace the County’s current Intergovernmental Service Agreement (IGSA) with the\nUSMS, does not include an ICE option, and includes a new $125 per diem reimbursement rate. Upon\nBoard approval and execution by the County, staff will transmit the County-executed IGA to the\nUSMS for countersignature. Upon confirmation that the ICE Basic Ording Agreement is effective, staff\nwill provide the USMS with notice of termination of the current IGSA.\n\nBUDGET: N/A\n\nOrange County Government                      Page 1 of 2                              Printed on 5/27/2026"
+}
