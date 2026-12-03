@@ -1,0 +1,11 @@
+{
+  "caseId": "i4-correspondence-002",
+  "source": "5_Emails_ICE.pdf",
+  "ledgerRevision": 321,
+  "evidenceEventId": "evt_8de0123aaa6e48db86322c3f58f2d1d0",
+  "extractionEventId": "evt_1e41caa8f6d44b50833097c40b806cbd",
+  "extractionRangeUtf16": [119, 1128],
+  "originalExcerptSha256": "ba916de4bd8dc15497032d6b6ff2380ea6103a8262070eb9f28efcd6c58d3c56",
+  "passageSha256": "faed6f0481ca7a77dee11237876ed1170a099bacc76ab5007ce714e4b6a19570",
+  "passage": "   From: \"Klein, Mary A\" <[email withheld]>\n   To: [email withheld] <[email withheld]>\n   Subject: HSI CCIB Asset Sharing Agreement\n   Date: Mon, 9 Mar 2020 16:00:32 +0000\n\n         Sender: [email withheld]\n\n   Subject: HSI CCIB Asset Sharing Agreement\n\n   Message-Id: <[email withheld]>\n\n   Cc: [email withheld]\n\n   Cc: [email withheld]\n\n   Cc: [email withheld]\n\n Attachments (1):\n\n       Attached Email: embedded_email.eml (Depth: 1)\n       From: N/A\n       To: N/A\n       Subject: N/A\n       Date: N/A\n\n       Mr. Spero,\n       Attached please find a scanned copy of the above agreement signed by Sheriff Lemma. Please advise where we are to mail\n       the original for your signature and we will get it out to you. Additionally, once fully executed, can you please send me a\n       copy for our files. Thank you in advance.\n\n       Mary Ann Klein, Esq.\n       General Counsel"
+}
