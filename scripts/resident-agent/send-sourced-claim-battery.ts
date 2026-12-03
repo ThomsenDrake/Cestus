@@ -49,7 +49,7 @@ async function main(args: string[]) {
   for (const info of manifest.cases) {
     assert.equal(info.packet.file, `${info.caseId}.turn-packet.json`);
     assert.match(info.packet.file, /^[a-z0-9.-]+\.turn-packet\.json$/);
-    const packet = await readFile(join(stage, info.packet.file));
+    const packet: Buffer = await readFile(join(stage, info.packet.file));
     assert.equal(packet.length, info.packet.bytes);
     assert.equal(sha(packet), info.packet.sha256);
     packets.set(info.caseId, JSON.parse(packet.toString()));
