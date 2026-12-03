@@ -1,0 +1,14 @@
+{
+  "caseId": "i4-workbook-005",
+  "source": "ParticipatingAgenciesSheet11302026pm.xlsx",
+  "ledgerRevision": 321,
+  "evidenceEventId": "evt_3a49397c022945099ae4f5dcfd8e50e5",
+  "extractionEventId": "evt_5a358665380c4d168965dd6e962fa4db",
+  "extractionRangeUtf16": [
+    0,
+    289
+  ],
+  "originalExcerptSha256": "bae9d747f284292010da7fb51c5020ee211db2ccd2eae3fe4505e0d2c6b3c7e8",
+  "passageSha256": "bae9d747f284292010da7fb51c5020ee211db2ccd2eae3fe4505e0d2c6b3c7e8",
+  "passage": "STATE\n\nLAW ENFORCEMENT AGENCY\n\nTYPE\n\nCOUNTY\n\nSUPPORT TYPE\n\nSIGNED\n\nMOA\n\nADDENDUM\n\nALABAMA\n\nAlabama Department of Corrections\n\nState Agency\n\nMontgomery County\n\nJail Enforcement Model\n\n46225\n\nlink\n\n8\n\nAshford Police Department\n\nMunicipality \n\nHouston County\n\nTask Force Model\n\n46289\n\nlink\n\n8"
+}
