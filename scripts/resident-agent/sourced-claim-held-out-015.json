@@ -1,0 +1,15 @@
+{
+  "caseId": "i4-processing-estimate-015",
+  "source": "PRR-162016_Estimated_Cost___Invoice.pdf",
+  "ledgerRevision": 321,
+  "evidenceEventId": "evt_e2dfdb3c7c87495a8a81dd881e871ab7",
+  "extractionEventId": "evt_a5e55b16ba3a4ef184bad1a27f8b0966",
+  "extractionRangeUtf16": [
+    95,
+    1012
+  ],
+  "originalExcerptSha256": "1b8156a078a19fc918e59bb7c6f706d8f8351ea2bcc20068ed5e0b0a050785d5",
+  "passageSha256": "1fca7bbb5285a63c2512583e909fe02dd190aba5c90f9a0ac098e089a9956176",
+  "question": "What does the estimate say about Information Systems and Services processing time and rate?",
+  "passage": "Name of Requestor:                                   [requestor withheld]\n   Records Custodian(s):                                Information Systems and Services\n   Date Request Received:                               04/16/2026\n   Date of Invoice:                                     05/11/2026\n   Phone Number or E-mail Address:                      [email withheld]\n   Records Request Reference Number:                    PRR-162016\n   Document(s) Requested:                               3rd Amended County Wide email search from\n     01/20/2025 – 05/01/2026 for the following keywords: “IGSA Contract Dispute AND ICE AND Mayor”, “IGSA\n      reimbursement rates”, “ICE\" AND (\"8660 Transport Drive\" OR \"8660 Transport Dr\"), which resulted in a\n    combined total of approximately 1,970 emails. ISS processing time of 2.0 hours- $16.00 per hour. 9.75 hours\n                                                     of labor"
+}
