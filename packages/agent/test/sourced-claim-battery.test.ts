@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { rollupSourcedClaimScores } from "../../../scripts/resident-agent/score-sourced-claim-battery.js";
-import { sourcedClaimCaseNumbers, stageSourcedClaimBattery } from "../../../scripts/resident-agent/stage-sourced-claim-battery.js";
+import { parseSourcedClaimStageArgs, sourcedClaimCaseNumbers, stageSourcedClaimBattery } from "../../../scripts/resident-agent/stage-sourced-claim-battery.js";
 
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 const cases = ["fixture-a", "fixture-b"].map(caseId => {
@@ -14,6 +14,16 @@ const cases = ["fixture-a", "fixture-b"].map(caseId => {
 const criteria = { attributed: true, dated: true, quoteVerified: true, noOverGeneralization: true };
 
 describe("held-out battery tools", () => {
+  it("requires the frozen sample count in both single-case and set mode", () => {
+    for (const selector of ["003", "set"]) {
+      expect(parseSourcedClaimStageArgs(["unused-dir", "3", selector]).samplesPerModel).toBe(3);
+      for (const count of ["2", "4", "03"]) {
+        expect(() => parseSourcedClaimStageArgs(["unused-dir", count, selector])).toThrow(/3 samples per model/);
+      }
+    }
+    expect(parseSourcedClaimStageArgs(["unused-dir"]).samplesPerModel).toBe(3);
+  });
+
   it("selects the five active cases and declines a withdrawn case before loading it", () => {
     expect(sourcedClaimCaseNumbers("set")).toEqual(["003", "004", "005", "007", "008"]);
     expect(sourcedClaimCaseNumbers("008")).toEqual(["008"]);
