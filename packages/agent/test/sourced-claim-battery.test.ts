@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { rollupSourcedClaimScores } from "../../../scripts/resident-agent/score-sourced-claim-battery.js";
-import { stageSourcedClaimBattery } from "../../../scripts/resident-agent/stage-sourced-claim-battery.js";
+import { sourcedClaimCaseNumbers, stageSourcedClaimBattery } from "../../../scripts/resident-agent/stage-sourced-claim-battery.js";
 
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 const cases = ["fixture-a", "fixture-b"].map(caseId => {
@@ -14,6 +14,12 @@ const cases = ["fixture-a", "fixture-b"].map(caseId => {
 const criteria = { attributed: true, dated: true, quoteVerified: true, noOverGeneralization: true };
 
 describe("held-out battery tools", () => {
+  it("selects the five active cases and declines a withdrawn case before loading it", () => {
+    expect(sourcedClaimCaseNumbers("set")).toEqual(["003", "004", "005", "007", "008"]);
+    expect(sourcedClaimCaseNumbers("008")).toEqual(["008"]);
+    expect(() => sourcedClaimCaseNumbers("006")).toThrow(/withdrawn.*authorization for staff.*No requests were sent/);
+  });
+
   it("stages each case with the same model settings and fingerprints every wire body", async () => {
     const parent = await mkdtemp(join(tmpdir(), "sourced-claim-battery-"));
     try {
