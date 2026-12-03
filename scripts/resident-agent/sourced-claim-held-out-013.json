@@ -1,0 +1,15 @@
+{
+  "caseId": "i4-forwarded-recall-013",
+  "source": "PRR-163721_OCCD_Emails.pdf",
+  "ledgerRevision": 321,
+  "evidenceEventId": "evt_38eeb2cc4cce4e8bbd94fcd4a64eb52e",
+  "extractionEventId": "evt_b2d4470927c945a1b333a717bf8922f2",
+  "extractionRangeUtf16": [
+    17,
+    612
+  ],
+  "originalExcerptSha256": "d8dcc441ba22de159035682df17784b1d524e3d475171e72a7c990a42681c809",
+  "passageSha256": "4723dad54d14d8f910ada561140a45e49cb945787a45169a16aa092ce3c9a24f",
+  "question": "What did Louis Quinones say about sending the earlier email to the PIO?",
+  "passage": "From:                              Quinones Jr, Louis A\nSent:                              Tuesday, May 12, 2026 11:24 AM\nTo:                                Banks, Danny\nSubject:                           FW: IGSA to BOA\n\nDanny,\n\nMistakenly sent the below email to the PIO. I recalled it, but someone probably opened it.\n\nThanks,\n\nLAQ\n\nChief Quinones\n\nFrom: Quinones Jr, Louis A\nSent: Tuesday, May 12, 2026 11:22 AM\nTo: PIO <[email withheld]>\nSubject: RE: IGSA to BOA\n\nDanny,\n\nI agree with the PIO’s recommendation. Status quo until we are 100% ready to give a specific date\n\nThanks,\n\nChief Quinones"
+}
