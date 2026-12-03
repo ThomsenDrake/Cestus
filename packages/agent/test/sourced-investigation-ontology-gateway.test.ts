@@ -49,6 +49,70 @@ describe("sourced investigation ontology gateway", () => {
     expect((await f.ledger.readAll()).filter(event => event.type === "assertion.proposed")).toEqual([]);
   });
 
+  it("rejects a reported statement whose proposition asserts the underlying fact", async () => {
+    const f = await fixture();
+    const gateway = await f.gateway();
+    await expect(f.run(gateway, { choiceId: gateway.choices[0]!.id, assertion: {
+      subjectRef: "Footbridge", predicate: "is reportedly open", object: true, confidence: 0.9, grounding
+    } })).rejects.toThrow("speaker as its subject or a speech-act predicate");
+    expect((await f.ledger.readAll()).filter(event => event.type === "assertion.proposed")).toEqual([]);
+  });
+
+  it.each([
+    { subjectRef: "Vale, Morgan", predicate: "expects_reopening" },
+    { predicate: "reportedThat" }
+  ])("allows a reported proposition with a speaker subject or speech-act predicate: %j", async fields => {
+    const f = await fixture();
+    const gateway = await f.gateway();
+    const result = await f.run(gateway, { choiceId: gateway.choices[0]!.id, assertion: { ...assertion, ...fields } });
+    expect(result.status).toBe("review-target");
+  });
+
+  it.each(["has stated", "WAS_quoted-asSaying"])("allows a speech-act predicate with a leading auxiliary: %s", async predicate => {
+    const f = await fixture();
+    const gateway = await f.gateway();
+    const result = await f.run(gateway, { choiceId: gateway.choices[0]!.id, assertion: { ...assertion, predicate } });
+    expect(result.status).toBe("review-target");
+  });
+
+  it.each(["is pursuing construction", "is open, as reported", "has_state_funding"])("rejects an underlying fact despite an auxiliary or speech word: %s", async predicate => {
+    const f = await fixture();
+    const gateway = await f.gateway();
+    await expect(f.run(gateway, { choiceId: gateway.choices[0]!.id, assertion: {
+      ...assertion, subjectRef: "Footbridge", predicate
+    } })).rejects.toThrow("speaker as its subject or a speech-act predicate");
+  });
+
+  it.each([
+    ["Vale, Morgan Ellis", "MORGAN ELLIS VALE"],
+    ["Morgan C. Vale (Town Office)", "Vale, Morgan C (Town Office)"]
+  ])("matches speaker name %s to subject %s after normalization", async (sourceActor, subjectRef) => {
+    const f = await fixture();
+    const gateway = await f.gateway();
+    const result = await f.run(gateway, { choiceId: gateway.choices[0]!.id, assertion: {
+      ...assertion, subjectRef, predicate: "expects_reopening", grounding: { ...grounding, sourceActor }
+    } });
+    expect(result.status).toBe("review-target");
+  });
+
+  it("does not match a subject with a missing name component", async () => {
+    const f = await fixture();
+    const gateway = await f.gateway();
+    await expect(f.run(gateway, { choiceId: gateway.choices[0]!.id, assertion: {
+      ...assertion, subjectRef: "Morgan Vale (Town Office)", predicate: "expects_reopening",
+      grounding: { ...grounding, sourceActor: "Morgan Ellis Vale" }
+    } })).rejects.toThrow("speaker as its subject or a speech-act predicate");
+  });
+
+  it("does not conflate similarly named organizations with different qualifiers", async () => {
+    const f = await fixture();
+    const gateway = await f.gateway();
+    await expect(f.run(gateway, { choiceId: gateway.choices[0]!.id, assertion: {
+      ...assertion, subjectRef: "Parks Board (West)", predicate: "expects_reopening",
+      grounding: { ...grounding, sourceActor: "Parks Board (East)" }
+    } })).rejects.toThrow("speaker as its subject or a speech-act predicate");
+  });
+
   it("rejects an ambiguous quote instead of picking an occurrence", async () => {
     const f = await fixture(`${passage}\n${quote}`);
     const gateway = await f.gateway();
