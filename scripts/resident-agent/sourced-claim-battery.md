@@ -1,0 +1,56 @@
+# Held-out sourced-claim battery
+
+Stage the five-case set locally without sending:
+
+```sh
+npx tsx scripts/resident-agent/stage-sourced-claim-battery.ts NEW_OUTPUT_DIRECTORY 3 set
+```
+
+The `set` selector stages cases 003–007 with three planned samples per model
+(75 requests). Select a single case with `001` through `007`. Review the staged
+manifest and wire bodies before requesting approval to send; staging grants no
+transfer or graph approval. Do not use these passages or rubrics for tuning.
+
+After an approved evaluation, save the raw responses separately and record one
+score per attempted case/model/sample. Score the whole output against that
+case's frozen rubric (the manifest fingerprints it), using the normal offline
+proposal validation result for `reviewEligible`. Do not repair failed responses
+or replace attempts. For example, a score file has this shape (substitute the
+manifest's actual SHA-256 and its planned identifiers):
+
+```json
+{
+  "manifestSha256": "<64 lowercase hex characters>",
+  "outcomes": [
+    {
+      "caseId": "<case ID>",
+      "model": "<model ID>",
+      "sample": 1,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": true,
+        "dated": true,
+        "quoteVerified": true,
+        "noOverGeneralization": false
+      },
+      "notes": "The proposition treats the source's estimate as completed work."
+    }
+  ]
+}
+```
+
+For a failed HTTP/transport attempt, unusable response, or length finish, use
+`http-error`, `parse-error`, or `truncated`, respectively, and omit `criteria`
+and `reviewEligible`. For a readable but validator-rejected response, use
+`completed` and `reviewEligible: false`; criterion scores still describe the
+output, but it cannot pass. An absent score is counted as missing, not excluded.
+
+```sh
+npx tsx scripts/resident-agent/score-sourced-claim-battery.ts MANIFEST.json SCORES.json
+```
+
+The rollup does not grade raw claims. It checks the score file against the exact
+manifest and reports the all-criteria-and-eligible pass rate and criterion counts
+overall, per model, and per case, using all planned samples as denominators.
+Repeated samples are not independent passages.

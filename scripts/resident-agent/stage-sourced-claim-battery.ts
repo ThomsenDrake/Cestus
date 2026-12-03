@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { byokModelProviders, chatBody } from "../../packages/agent/src/byok-model-provider.js";
 import { sourcedClaimPassage, sourcedClaimTurnPacket } from "../../packages/agent/src/sourced-investigation-ontology-gateway.js";
 import { assertSourcedTurnReviewable } from "../../packages/agent/src/sourced-investigation-turn-transfer.js";
@@ -35,16 +36,23 @@ const modelConfigs: Readonly<Partial<Record<string, ModelConfig>>> = {
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 const fingerprint = (value: string) => ({ bytes: Buffer.byteLength(value), sha256: hash(value) });
 
-async function stage() {
-  const [output, count = "3", caseNumber = "001", ...extra] = process.argv.slice(2);
-  const samplesPerModel = Number(count);
-  if (!output || extra.length || !/^[1-9]\d*$/.test(count) || !Number.isSafeInteger(samplesPerModel) ||
-    (caseNumber !== "001" && caseNumber !== "002")) {
-    throw new Error("Usage: tsx scripts/resident-agent/stage-sourced-claim-battery.ts NEW_OUTPUT_DIRECTORY [SAMPLES_PER_MODEL=3] [001|002]");
-  }
+const heldOutSet = ["003", "004", "005", "006", "007"];
+type FrozenCase = {
+  caseId: string;
+  source: string;
+  passage: string;
+  passageSha256: string;
+  rubric: string;
+};
+
+async function loadCase(caseNumber: string): Promise<FrozenCase> {
   const suffix = caseNumber === "001" ? "" : `-${caseNumber}`;
   const fixture = JSON.parse(await readFile(new URL(`./sourced-claim-held-out${suffix}.json`, import.meta.url), "utf8"));
   const rubric = await readFile(new URL(`./sourced-claim-rubric${suffix}.md`, import.meta.url), "utf8");
+  return { ...fixture, rubric };
+}
+
+function prepareCase(fixture: FrozenCase) {
   if (typeof fixture.passage !== "string" || fixture.passage.length > 2048 || hash(fixture.passage) !== fixture.passageSha256) {
     throw new Error("The frozen passage does not match its recorded hash or the runtime passage limit.");
   }
@@ -52,47 +60,73 @@ async function stage() {
   const choices = [{ id: `choice_${hash(evidenceId).slice(0, 32)}`, evidenceId, action: "propose" }];
   const turn = sourcedClaimTurnPacket(choices, [sourcedClaimPassage(evidenceId, fixture.passage)]);
   const packet = assertSourcedTurnReviewable(turn);
+  return { fixture, turn, packet };
+}
+
+export async function stageSourcedClaimBattery(
+  output: string, samplesPerModel: number, fixtures: readonly FrozenCase[], sourceCommit: string, asSet: boolean
+) {
+  if (!Number.isSafeInteger(samplesPerModel) || samplesPerModel < 1 || !fixtures.length ||
+    (!asSet && fixtures.length !== 1) || fixtures.some(({ caseId }) => !/^[a-z0-9-]+$/.test(caseId)) ||
+    new Set(fixtures.map(({ caseId }) => caseId)).size !== fixtures.length) {
+    throw new Error("Expected unique case IDs and a positive sample count.");
+  }
+  const prepared = fixtures.map(prepareCase);
+  const directory = resolve(output);
+  await mkdir(directory, { mode: 0o700 });
+  const modelSettings = models.map(model => {
+    const config = Object.hasOwn(modelConfigs, model) ? modelConfigs[model] : undefined;
+    return config === undefined ? { model, status: "undeclared" } as const : { model, status: "declared", ...config } as const;
+  });
+  const requests = [];
+  const cases = [];
+  for (const { fixture, turn, packet } of prepared) {
+    const { caseId, source, passage, rubric } = fixture;
+    const prefix = asSet ? `${caseId}.` : "";
+    const packetFile = `${prefix}turn-packet.json`;
+    await writeFile(join(directory, packetFile), packet, { flag: "wx", mode: 0o600 });
+    cases.push({ caseId, source, passage: fingerprint(passage), rubric: fingerprint(rubric),
+      packet: { file: packetFile, ...fingerprint(packet) } });
+    for (const config of modelSettings) {
+      if (config.status === "undeclared") continue;
+      const { model } = config;
+      const chat = chatBody("mistral", { ...turn, modelFamily: model });
+      if (typeof chat !== "object" || chat === null || Array.isArray(chat)) {
+        throw new Error("Expected a Mistral chat request object.");
+      }
+      const body = JSON.stringify({ ...chat, max_tokens: config.maxTokens, reasoning_effort: config.reasoningEffort });
+      for (let sample = 1; sample <= samplesPerModel; sample++) {
+        const file = `${prefix}${model}.sample-${sample}.wire-body.json`;
+        await writeFile(join(directory, file), body, { flag: "wx", mode: 0o600 });
+        requests.push({ caseId, model, sample, file, ...fingerprint(body) });
+      }
+    }
+  }
+  const metadata = {
+    destination: byokModelProviders.mistral.endpoint, method: "POST", contentType: "application/json",
+    catalog: { endpoint: "https://api.mistral.ai/v1/models", checkedOn: "2026-12-02", outputLimitListed: false },
+    samplesPerModel, requestCount: requests.length, status: "staged-only", models: modelSettings
+  };
+  const manifest = asSet
+    ? { sourceCommit, cases, ...metadata, totalInputBytes: requests.reduce((sum, request) => sum + request.bytes, 0), requests }
+    : { sourceCommit, ...cases[0]!, ...metadata, requests: requests.map(({ caseId, ...request }) => request) };
+  await writeFile(join(directory, "manifest.json"), JSON.stringify(manifest, null, 2) + "\n", { flag: "wx", mode: 0o600 });
+  return manifest;
+}
+
+async function main() {
+  const [output, count = "3", selector = "001", ...extra] = process.argv.slice(2);
+  const samplesPerModel = Number(count);
+  if (!output || extra.length || !/^[1-9]\d*$/.test(count) || !Number.isSafeInteger(samplesPerModel) ||
+    !(selector === "set" ? samplesPerModel === 3 : ["001", "002", ...heldOutSet].includes(selector))) {
+    throw new Error("Usage: tsx scripts/resident-agent/stage-sourced-claim-battery.ts NEW_OUTPUT_DIRECTORY [SAMPLES_PER_MODEL=3] [001..007|set]");
+  }
+  const fixtures = await Promise.all((selector === "set" ? heldOutSet : [selector]).map(loadCase));
   const sourceCommit = execFileSync("git", ["rev-parse", "HEAD"], {
     cwd: new URL(".", import.meta.url), encoding: "utf8"
   }).trim();
-  const directory = resolve(output);
-  await mkdir(directory, { mode: 0o700 });
-  await writeFile(join(directory, "turn-packet.json"), packet, { flag: "wx", mode: 0o600 });
-  const requests = [];
-  const modelSettings = [];
-  for (const model of models) {
-    const config = Object.hasOwn(modelConfigs, model) ? modelConfigs[model] : undefined;
-    if (config === undefined) {
-      modelSettings.push({ model, status: "undeclared" });
-      continue;
-    }
-    modelSettings.push({ model, status: "declared", ...config });
-    const chat = chatBody("mistral", { ...turn, modelFamily: model });
-    if (typeof chat !== "object" || chat === null || Array.isArray(chat)) {
-      throw new Error("Expected a Mistral chat request object.");
-    }
-    const body = JSON.stringify({
-      ...chat,
-      max_tokens: config.maxTokens,
-      reasoning_effort: config.reasoningEffort
-    });
-    for (let sample = 1; sample <= samplesPerModel; sample++) {
-      const file = `${model}.sample-${sample}.wire-body.json`;
-      await writeFile(join(directory, file), body, { flag: "wx", mode: 0o600 });
-      requests.push({ model, sample, file, ...fingerprint(body) });
-    }
-  }
-  const manifest = {
-    sourceCommit,
-    caseId: fixture.caseId, source: fixture.source,
-    passage: fingerprint(fixture.passage), rubric: fingerprint(rubric),
-    packet: { file: "turn-packet.json", ...fingerprint(packet) },
-    destination: byokModelProviders.mistral.endpoint, method: "POST", contentType: "application/json",
-    catalog: { endpoint: "https://api.mistral.ai/v1/models", checkedOn: "2026-12-02", outputLimitListed: false },
-    samplesPerModel, requestCount: requests.length, status: "staged-only", models: modelSettings, requests
-  };
-  await writeFile(join(directory, "manifest.json"), JSON.stringify(manifest, null, 2) + "\n", { flag: "wx", mode: 0o600 });
-  console.log(`Staged ${requests.length} requests without sending: ${directory}`);
+  const manifest = await stageSourcedClaimBattery(output, samplesPerModel, fixtures, sourceCommit, selector === "set");
+  console.log(`Staged ${manifest.requestCount} requests without sending: ${resolve(output)}`);
 }
 
-await stage();
+if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) await main();
