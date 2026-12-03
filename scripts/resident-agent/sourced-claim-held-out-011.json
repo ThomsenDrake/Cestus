@@ -1,0 +1,15 @@
+{
+  "caseId": "i4-body-camera-form-011",
+  "source": "26-14126_26-023578_Redacted.pdf",
+  "ledgerRevision": 321,
+  "evidenceEventId": "evt_5fb6bee20fbe41b09af509c6b373f23e",
+  "extractionEventId": "evt_03cd4fdd698d47a288bff7af0b192577",
+  "extractionRangeUtf16": [
+    36,
+    1113
+  ],
+  "originalExcerptSha256": "81cace5fc678183de713bcc39851b691feec1053ea0d7d4c61089114026fa6e3",
+  "passageSha256": "81cace5fc678183de713bcc39851b691feec1053ea0d7d4c61089114026fa6e3",
+  "question": "What does this form say about body-camera recordings made inside a private home?",
+  "passage": "Orange County Sheriff’s Office\n                                   Public Record Request Exemptions\n\nIf the public records you have requested contain any of the following information, portions of these records\nmay have been deleted or excised pursuant to applicable law.\n\n☐ Active Criminal Investigative Information-F. S. 119.071(2)(c)1-Exempt\n☐ Active Criminal Intelligence Information-F. S. 119.071(2)(c)1-Exempt\n☐ Article 1, Section 16 Florida Constitution-Marsy’s Law-Confidential\n☐ Bank account, debit and credit card numbers-F.S. 119.071(5)(b), 119.0714(1)(j), (2)(e) and 3(b)-\nExempt\n☐ Body Camera Videos:\n       F.S.S. 119.071(2)(1)(2)-A body camera recording, or a portion thereof, is confidential and exempt\n    from s.119.07(1) and s. 24(a), Art. I of the State Constitution if the recording:\n        a. Is taken within the interior of a private residence;\n        b. Is taken within the interior of a facility that offers health care, mental health care, or social\n     services; or\n        c. Is taken in a place that a reasonable person would expect to be private."
+}

@@ -15,7 +15,7 @@ const criteria = { attributed: true, dated: true, quoteVerified: true, noOverGen
 
 describe("held-out battery tools", () => {
   it("requires the frozen sample count in both single-case and set mode", () => {
-    for (const selector of ["003", "set"]) {
+    for (const selector of ["003", "set", "question-set"]) {
       expect(parseSourcedClaimStageArgs(["unused-dir", "3", selector]).samplesPerModel).toBe(3);
       for (const count of ["2", "4", "03"]) {
         expect(() => parseSourcedClaimStageArgs(["unused-dir", count, selector])).toThrow(/3 samples per model/);
@@ -30,13 +30,24 @@ describe("held-out battery tools", () => {
     expect(() => sourcedClaimCaseNumbers("006")).toThrow(/withdrawn.*authorization for staff.*No requests were sent/);
   });
 
+  it("selects the question-led set without carrying over legacy withdrawals", () => {
+    expect(parseSourcedClaimStageArgs(["unused-dir", "3", "question-set"])).toMatchObject({
+      asSet: true, caseNumbers: ["009", "010", "011", "012", "013"], withdrawals: []
+    });
+    expect(sourcedClaimCaseNumbers("013")).toEqual(["013"]);
+  });
+
   it("stages each case with the same model settings and fingerprints every wire body", async () => {
     const parent = await mkdtemp(join(tmpdir(), "sourced-claim-battery-"));
     try {
       const directory = join(parent, "set");
-      const manifest = await stageSourcedClaimBattery(directory, 3, cases, "synthetic", true);
+      const question = "What does the record say about the permit?";
+      const fixtures = [{ ...cases[0]!, question }, cases[1]!];
+      const manifest = await stageSourcedClaimBattery(directory, 3, fixtures, "synthetic", true);
       if (!("cases" in manifest)) throw new Error("Expected a set manifest");
       expect(manifest.cases.map(entry => entry.caseId)).toEqual(cases.map(entry => entry.caseId));
+      expect(manifest.cases[0]).toHaveProperty("question", question);
+      expect(manifest.cases[1]).not.toHaveProperty("question");
       expect(manifest.requestCount).toBe(30);
       expect(new Set(manifest.requests.map(entry => entry.file)).size).toBe(30);
       expect(manifest.totalInputBytes).toBe(manifest.requests.reduce((sum, request) => sum + request.bytes, 0));
@@ -51,6 +62,18 @@ describe("held-out battery tools", () => {
         expect(body.max_tokens).toBe(request.model === "zai-glm-5-4" ? 131072 : 32768);
         expect(JSON.parse(body.messages[1].content).passages[0].passage)
           .toBe(cases.find(entry => entry.caseId === request.caseId)?.passage);
+        const data = JSON.parse(body.messages[1].content);
+        const packet = JSON.parse(await readFile(join(directory,
+          manifest.cases.find(entry => entry.caseId === request.caseId)!.packet.file), "utf8"));
+        expect(packet.messages).toEqual(body.messages);
+        if (request.caseId === "fixture-a") {
+          expect(data.question).toBe(question);
+          expect(body.messages[0].content).toMatch(/\. Answer the stated question with one source-backed claim\.$/);
+          expect(body.messages[0].content).not.toContain(question);
+        } else {
+          expect(body.messages[1].content).toBe(JSON.stringify({ choices: data.choices, passages: data.passages }));
+          expect(body.messages[0].content).toMatch(/do not invent attribution or dates\.$/);
+        }
       }
       const manifestText = await readFile(join(directory, "manifest.json"), "utf8");
       const result = rollupSourcedClaimScores(manifestText, {

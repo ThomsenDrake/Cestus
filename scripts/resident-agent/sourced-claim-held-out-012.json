@@ -1,0 +1,15 @@
+{
+  "caseId": "i4-attorney-preparations-012",
+  "source": "PRR-163721_Danny_Banks_emails.txt",
+  "ledgerRevision": 321,
+  "evidenceEventId": "evt_aa5d47158afc40a6b16820932dee655e",
+  "extractionEventId": "evt_e49b2f1276f04f53a275a2644b4cda12",
+  "extractionRangeUtf16": [
+    35848,
+    36470
+  ],
+  "originalExcerptSha256": "aedc86397c8fc31898a866f6f5406b5c2e0b56a9d1e45568689b8aeab05e7542",
+  "passageSha256": "94617cfa2a88a86a6489bf502db5146f752f6041804bf6e080d40847c2540080",
+  "question": "What did Danny Banks say about the County Attorney’s office’s work on the agreements?",
+  "passage": "--- Email 8 of 9 (PST occurrences: 10) ---\nDate: Mon, 11 May 2026 18:27:13 +0000\nFrom: \"Banks, Danny\" <[email withheld]>\nTo: PIO <[email withheld]>, \"Holmes, Georgiana\" <[email withheld]>,\n\"Shevenell, Scott D\" <[email withheld]>\nCc: \"Betancourt, Farling\" <[email withheld]>, \"Quinones Jr, Louis\nA\" <[email withheld]>\nSubject: RE: IGSA to BOA\nEzzy.\nI have cc�d the County Attorney�s office to solicit their response. They are preparing the formal agreements (IGSA and BOA) for the BCC�s consideration.\nGeorgiana: Do you have a timeline for placing the new agreement�s on the BCC agenda?"
+}
