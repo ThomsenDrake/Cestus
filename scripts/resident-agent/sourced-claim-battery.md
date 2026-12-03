@@ -1,20 +1,22 @@
 # Held-out sourced-claim battery
 
-Stage the five-case set locally without sending:
+Stage the question-led five-case set locally without sending:
 
 ```sh
-npx tsx scripts/resident-agent/stage-sourced-claim-battery.ts NEW_OUTPUT_DIRECTORY 3 set
+npx tsx scripts/resident-agent/stage-sourced-claim-battery.ts NEW_OUTPUT_DIRECTORY 3 question-set
 ```
 
-The `set` selector stages cases 003, 004, 005, 007, and 008 with three planned
-samples per model (75 requests). Select a single case with `001` through
-`005`, `007`, or `008`. Review the staged
+The `question-set` selector stages cases 009 through 013 with three planned
+samples per model (75 requests). Each case's frozen question is included in
+the request data and in the manifest. The original `set` selector still
+stages cases 003, 004, 005, 007, and 008 without a question. Select a single
+case with `001` through `005` or `007` through `013`. Review the staged
 manifest and wire bodies before requesting approval to send; staging grants no
 transfer or graph approval. Do not use these passages or rubrics for tuning.
 
 Case 006 is **withdrawn**. Its fixture and rubric are unchanged, but the
 credential gate falsely flags “authorization for staff”; nothing was sent.
-The set manifest records the withdrawal separately from the planned samples.
+The original set manifest records the withdrawal separately from the planned samples.
 Replacement case 008 uses an unmodified excerpt from a different section of the
 same agenda item: the purpose section identifies a planned termination notice
 and the prerequisite for sending it, and the footer dates the printed copy.

@@ -1,0 +1,15 @@
+{
+  "caseId": "i4-candidate-substitution-010",
+  "source": "287_g__MOU__February_2025_.pdf",
+  "ledgerRevision": 321,
+  "evidenceEventId": "evt_2297ddc2c3e245499076ab01aae97190",
+  "extractionEventId": "evt_9e174c5c1ce442f4835cc4b826b444ed",
+  "extractionRangeUtf16": [
+    9236,
+    9720
+  ],
+  "originalExcerptSha256": "ffbc6ffe7d49bf1e46ef507d36795edfc6abe3d48eacdae58982f7829bda3cd0",
+  "passageSha256": "ffbc6ffe7d49bf1e46ef507d36795edfc6abe3d48eacdae58982f7829bda3cd0",
+  "question": "What does the agreement say about submitting a substitute candidate?",
+  "passage": "Should a candidate not be approved, a substitute candidate may be submitted if time permits such\nsubstitution to occur without delaying the start of training. Any subsequent expansion in the\nnumber of participating LEA personnel or scheduling ofadditional training classes may be based\n                                                                                      Revised 02/12/2025\n\non an oral agreement of the parties but will be subject to all the requirements of this MOA."
+}
