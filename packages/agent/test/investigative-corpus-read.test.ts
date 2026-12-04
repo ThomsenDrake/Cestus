@@ -59,8 +59,10 @@ describe("resident corpus read and statutory audit prompt", () => {
       emailsReviewed: 1000
     });
     expect(hostile).not.toBe(compliant);
-    expect(hostile).toMatch(/general-counsel|lump-sum|not a statutory charge/i);
-    expect(compliant).not.toMatch(/general-counsel or outside-attorney/i);
+    expect(hostile).toMatch(/lump-sum deposit or estimate cannot be checked/);
+    expect(hostile).toMatch(/not at general-counsel or outside-attorney rates/);
+    expect(hostile.replace(/rateRole: general-counsel/g, "")).toMatch(/lump-sum deposit or estimate cannot be checked/);
+    expect(compliant).not.toMatch(/not at general-counsel or outside-attorney rates/);
     expect(hostile).toMatch(/twoSided: true|twoSided:true/);
   });
 });

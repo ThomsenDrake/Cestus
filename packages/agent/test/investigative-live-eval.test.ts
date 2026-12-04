@@ -62,6 +62,8 @@ liveDescribe("live investigative workflows on synthetic corpora", () => {
         ? { kind: "investigation", refs: ["inv_live_northwind"] }
         : { kind: "prr-request" as const, refs: ["prr_live_001"], associatedPrrRequestId: "prr_live_001" };
       const mounted = await promptWitness(packs, { runId, taskId: `task_${runId}`, runType, scope }, verifiedPrompts);
+      if (regime === "federal") expect(mounted.rendered.text).not.toMatch(/119\.12/);
+      if (regime === "florida") expect(mounted.rendered.text).not.toMatch(/5 U\.S\.C\./);
       return provider.invoke({
         invocationId: `inv_${runId}`,
         runId,
@@ -134,7 +136,28 @@ function plannerPacks(sourceEventIds: readonly string[] = ["evt_live_001"]) {
     "agent-memory-summary.v1": { memory: { activeMemory: [], aggregateCounts: { active: 0 }, sourceEventIds: ["evt_live_001"], artifactHashes: [] } },
     "task-run-history.v1": { history: { projectionHighWaterMark: 1, projectionSourceRef: "agent.projection.task-run-history", tasks: [{ taskId: "task_live_planner", status: "running" }], runs: [], modelInvocations: [], toolRequests: [], aggregateCounts: { tasks: 1 }, sourceEventIds: ["evt_live_001"], artifactHashes: [] } },
     "workspace-runtime-status.v1": { runtime: { runtimeHighWaterMark: 1, workspaceMounted: true, storageStrategy: "local", bindPosture: "bound", authPosture: "none", providerStates: [], diagnostics: [], projectionHighWaterMarks: { agent: 1 }, omissionCodes: [] } },
-    "prr-read-model.v1": { lifecycle: {}, requestStream: {}, diagnostics: [], gates: [], omissions: [], correspondenceHistory: [] }
+    "prr-read-model.v1": {
+      lifecycle: { status: "sent", agencyName: "example agency" },
+      requestStream: { requestCreatedEventId: "evt_live_001", streamHeadEventId: "evt_live_001", streamHighWaterMark: 1, sourceEventIds: ["evt_live_001"] },
+      fee: {
+        amountCents: 180000,
+        currency: "usd",
+        challenged: false,
+        itemized: true,
+        requesterCategory: "news-media",
+        evidenceIds: ["ev_northwind_001"],
+        format: "paper-print",
+        duplicationPages: 12,
+        hourlyRateCents: 0
+      },
+      correspondenceHistory: [
+        { eventId: "evt_live_001", direction: "outbound", correspondenceId: "corr_live_plan_001", subject: "request for the northwind payment file", occurredAt: "2024-03-04T12:00:00.000Z" },
+        { eventId: "evt_live_002", direction: "inbound", correspondenceId: "corr_live_plan_002", subject: "paper copy of the payment row", occurredAt: "2024-03-18T12:00:00.000Z" }
+      ],
+      diagnostics: [],
+      gates: [],
+      omissions: []
+    }
   };
   for (const contextPackId of Object.keys(payloads)) {
     registry.register({

@@ -14,6 +14,7 @@ import type { HelixReadClient } from "../../helix-contrib/src/index.js";
 import {
   assertSpecialistHandoffGates,
   bindCorpusRead,
+  corpusReadWithoutSearchTerms,
   bindDeterministicFeeAudit,
   corpusHitIsInPrompt,
   corpusTermsFromPacks,
@@ -119,13 +120,20 @@ export async function runPrrNegotiationWorkflow(
   if (statutory.promptSentences.some((sentence) => !prepared.promptArtifact.text.includes(sentence))) {
     return blockedPrrContextHandoff(input, prepared.contextPackRefs);
   }
-  const corpusRead = await bindCorpusRead({
-    runId: input.runId,
-    taskId: input.taskId,
-    databaseName: input.corpusDatabaseName ?? "ws_local_corpus",
-    terms: corpusTermsFromPacks(resolvedBeforeModel),
-    ...(input.corpusClient === undefined ? {} : { client: input.corpusClient })
-  });
+  const corpusTerms = corpusTermsFromPacks(resolvedBeforeModel);
+  if (input.corpusClient === undefined) {
+    return blockedPrrContextHandoff(input, prepared.contextPackRefs);
+  }
+  const corpusDatabaseName = input.corpusDatabaseName ?? "ws_local_corpus";
+  const corpusRead = corpusTerms.length === 0
+    ? corpusReadWithoutSearchTerms({ runId: input.runId, taskId: input.taskId, databaseName: corpusDatabaseName })
+    : await bindCorpusRead({
+      runId: input.runId,
+      taskId: input.taskId,
+      databaseName: corpusDatabaseName,
+      terms: corpusTerms,
+      client: input.corpusClient
+    });
   if (corpusRead.hits.some((hit) => !corpusHitIsInPrompt(hit, prepared.promptArtifact.text))) {
     return blockedPrrContextHandoff(input, prepared.contextPackRefs);
   }

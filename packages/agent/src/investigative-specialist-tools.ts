@@ -58,19 +58,11 @@ export function bindDeterministicFeeAudit(
   return { regimeId: packName, feeAuditRef: hashAudit(audit), audit };
 }
 
-const emptyCorpusClient: HelixReadClient = {
-  async executeRead<R>(): Promise<R> {
-    return { passages: [], nodes: [] } as R;
-  }
-};
-
-export async function bindCorpusRead(input: {
+export function corpusReadWithoutSearchTerms(input: {
   readonly runId: string;
   readonly taskId: string;
   readonly databaseName: string;
-  readonly terms: readonly string[];
-  readonly client?: HelixReadClient;
-}): Promise<CorpusReadBinding> {
+}): CorpusReadBinding {
   const request = investigationHarnessReadRequest({
     toolRequestId: `toolreq_${input.runId}_corpus`,
     residentAgentId: "agent_default",
@@ -78,9 +70,29 @@ export async function bindCorpusRead(input: {
     runId: input.runId,
     databaseName: input.databaseName
   });
-  const result = await queryHelixPassages(input.client ?? emptyCorpusClient, {
+  return { harnessToolId: request.toolId, helixReportHitCount: 0, hits: [] };
+}
+
+export async function bindCorpusRead(input: {
+  readonly runId: string;
+  readonly taskId: string;
+  readonly databaseName: string;
+  readonly terms: readonly string[];
+  readonly client: HelixReadClient;
+}): Promise<CorpusReadBinding> {
+  if (input.terms.length === 0) {
+    throw new Error("corpus read requires terms taken from the evidence.");
+  }
+  const request = investigationHarnessReadRequest({
+    toolRequestId: `toolreq_${input.runId}_corpus`,
+    residentAgentId: "agent_default",
+    taskId: input.taskId,
+    runId: input.runId,
+    databaseName: input.databaseName
+  });
+  const result = await queryHelixPassages(input.client, {
     databaseName: input.databaseName,
-    terms: input.terms.length > 0 ? input.terms : ["record"]
+    terms: input.terms
   });
   const report = toHelixQueryReport(result, "local-context");
   return {
@@ -98,7 +110,7 @@ export function corpusTermsFromPacks(
   const words = (Array.isArray(items) ? items : []).flatMap((item) => {
     const narrative = record(item)?.safeNarrative;
     return typeof narrative === "string" ? narrative.split(/[^A-Za-z0-9]+/) : [];
-  }).map((word) => word.toLowerCase()).filter((word) => word.length >= 5);
+  }).filter((word) => word.length >= 5);
   return [...new Set(words)].slice(0, 6);
 }
 
@@ -241,10 +253,10 @@ function corpusFromPacks(
     const evidenceId = typeof row?.evidenceId === "string" ? row.evidenceId : undefined;
     const contentHash = typeof row?.contentHash === "string" ? row.contentHash : undefined;
     const summary = typeof row?.safeNarrative === "string" ? row.safeNarrative : undefined;
-    const eventId = typeof row?.ingestionEventId === "string" && row.ingestionEventId.startsWith("evt_")
+    const eventId = typeof row?.ingestionEventId === "string" && /^evt_[A-Za-z0-9_-]+$/.test(row.ingestionEventId)
       ? row.ingestionEventId
-      : "evt_context_001";
-    if (evidenceId === undefined || contentHash === undefined || summary === undefined) return [];
+      : undefined;
+    if (evidenceId === undefined || contentHash === undefined || summary === undefined || eventId === undefined) return [];
     return [{
       evidenceId,
       eventIds: [eventId],
@@ -269,14 +281,17 @@ function corpusFromPacks(
       evidenceIds: evidenceItems.slice(0, 1).map((item) => item.evidenceId)
     }];
   }).filter((round) => round.evidenceIds.length > 0);
+  const asOf = correspondence[0]?.occurredOn;
+  const anchor = evidenceItems[0];
+  if (asOf === undefined || anchor === undefined) return undefined;
   const parsed = investigativeCorpusSchema.safeParse({
-    investigationId: "inv_resident_pack",
+    investigationId: `inv_${anchor.evidenceId}`,
     jurisdictionId: packName,
     agency: {
       name: agencyName,
       kind: packName === "florida-public-records" ? "florida-county-department" : "federal-agency"
     },
-    asOf: "2026-07-10",
+    asOf,
     evidence: evidenceItems,
     timeline: [],
     contradictions: [],

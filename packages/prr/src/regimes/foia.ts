@@ -113,7 +113,8 @@ export function auditFoiaFee(quote: FeeQuote): FeeAudit {
 export function foiaProduction(corpus: InvestigativeCorpus, gaps: readonly StructuralGap[]): ProductionStrategy {
   const emailBody = corpus.feeQuote?.format === "email-body-review" || corpus.evidence.some((item) => item.recordClass === "email");
   const structured = gaps.some((gap) => gap.sensitivity === "structured-low-exemption" && gap.code === "payment-without-instrument");
-  const recommendation = structured && !emailBody ? "native-trough" : emailBody ? "native-electronic" : "staged-series";
+  const paperTable = !emailBody && corpus.feeQuote?.format === "paper-print";
+  const recommendation = emailBody ? "native-electronic" : structured || paperTable ? "native-trough" : "staged-series";
   const dropped = corpus.correspondence.flatMap((round) => round.dropsRecordCodes ?? []);
   const drafts = [feeChallengeDraft(corpus), ...gaps.slice(0, 3).map((gap) => gapDraft(corpus, gap, dropped.includes(gap.code)))];
   return {

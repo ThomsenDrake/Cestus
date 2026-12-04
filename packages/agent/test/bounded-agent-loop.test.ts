@@ -1841,8 +1841,23 @@ function createIssuedCapabilityHarness(
       if (options.multiStep === "suspend-on-second" && Reflect.get(input as object, "stepOrdinal") === 2) {
         const issued = multiStepIssued(2, input);
         multiStepRereadCount += 1;
-        const claimedReadback = options.unclaimedApproval === true ? issued.requested : issued.claimed;
-        const claimedMaterial = options.unclaimedApproval === true ? issued.requestedMaterial : issued.claimedMaterial;
+        const unclaimedApproval = options.unclaimedApproval === true
+          ? {
+            readback: deepFreeze({
+              authorizationKind: "human-approval",
+              stage: "human-approved",
+              logicalLocator: input,
+              executionCapabilityHash: hash("9"),
+              requestEventId: Reflect.get(issued.requested, "requestEventId"),
+              decisionEventId: "evt_gateway_decision",
+              approvedBy: "human_bounded_reviewer",
+              approvedPreviewHash: gatewayPreviewHash
+            }),
+            material: issued.requestedMaterial
+          }
+          : undefined;
+        const claimedReadback = unclaimedApproval?.readback ?? issued.claimed;
+        const claimedMaterial = unclaimedApproval?.material ?? issued.claimedMaterial;
         const readback = multiStepRereadCount === 1 ? issued.requested : claimedReadback;
         const material = multiStepRereadCount === 1 ? issued.requestedMaterial : claimedMaterial;
         issuedToolMaterials.set(readback, material);

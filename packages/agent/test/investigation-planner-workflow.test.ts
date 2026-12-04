@@ -1,3 +1,4 @@
+import { createFixtureHelixReadClient } from "../fixtures/fixture-helix-read-client.js";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -1257,6 +1258,7 @@ async function runInvestigationPlannerWorkflow(input: PlannerWorkflowInput) {
     : await mountedPlannerHandoffAuthorityWitness(input);
   const workflowInput = {
     ...input,
+    corpusClient: input.corpusClient ?? createFixtureHelixReadClient([]),
     mountedPromptReadbackWitness: await mountedPlannerPromptReadbackWitness(input),
     handoffAuthorityWitness
   };
@@ -1553,6 +1555,7 @@ async function portablePlannerModelInvocationFixture() {
       runId: "run_portable_investigation",
       taskId: "task_portable_investigation",
       providerId: "provider_fake_local",
+      corpusClient: createFixtureHelixReadClient([]),
       modelFamily: "fake-local",
       credentialRef: {
         credentialRefId: "agent_credref_fake_local",

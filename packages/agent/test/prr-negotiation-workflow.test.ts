@@ -1,3 +1,4 @@
+import { createFixtureHelixReadClient } from "../fixtures/fixture-helix-read-client.js";
 import { createHash } from "node:crypto";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -2225,6 +2226,7 @@ async function runMountedPrrNegotiationWorkflow(
     : createDerivativeStore());
   return await runPrrNegotiationWorkflow({
     ...input,
+    corpusClient: input.corpusClient ?? createFixtureHelixReadClient([]),
     promptArtifact,
     mountedPromptReadbackWitness,
     handoffAuthorityWitness,

@@ -475,16 +475,15 @@ async function resumeResidentLoop(
     context,
     context.gateway.rereadAndIssueFromLedger(logicalLocator)
   );
-  const rereadStage = requiredText(reread.normalized, "stage");
-  const approvalResume = requiredText(checkpoint, "authorizationKind") === "awaiting-human-approval";
-  if (approvalResume) {
-    if (rereadStage !== "claimed" && rereadStage !== "human-approved") throw unavailable();
-  } else if (rereadStage !== "claimed") {
-    throw unavailable();
-  }
+  requireIssuedStage(reread, "claimed");
+  const claimEventId = requiredText(reread.normalized, "executionClaimEventId");
+  if (!/^evt_[A-Za-z0-9_-]+$/.test(claimEventId)) throw unavailable();
   const oldBinding = bindingFromLocator(logicalLocator);
   const oldMaterial = readCanonicalMaterial(context, reread);
   validateCanonicalMaterial(oldMaterial, reread.normalized, oldBinding);
+  if (requiredText(requiredRecord(oldMaterial, "gatewayReadbacks"), "executionClaimEventId") !== claimEventId) {
+    throw unavailable();
+  }
 
   const recoveryBudget = advanceBudget(
     requiredRecord(eventPayload(suspended.result), "budget"),
@@ -555,10 +554,14 @@ async function resumeResidentLoop(
     validateCanonicalMaterial(requestedMaterial, requested.normalized, binding);
     if (requiredText(requested.normalized, "authorizationKind") === "human-approval") {
       const claim = await issuedBoundary(context, context.gateway.rereadAndIssueFromLedger(replanLocator));
-      const claimStage = requiredText(claim.normalized, "stage");
-      if (claimStage !== "claimed" && claimStage !== "human-approved") throw unavailable();
+      requireIssuedStage(claim, "claimed");
+      const claimEventId = requiredText(claim.normalized, "executionClaimEventId");
+      if (!/^evt_[A-Za-z0-9_-]+$/.test(claimEventId)) throw unavailable();
       const claimMaterial = readCanonicalMaterial(context, claim);
       validateCanonicalMaterial(claimMaterial, claim.normalized, binding);
+      if (requiredText(requiredRecord(claimMaterial, "gatewayReadbacks"), "executionClaimEventId") !== claimEventId) {
+        throw unavailable();
+      }
     }
     const completed = await issuedBoundary(context, context.gateway.executeFreshAuthorized(requested.raw));
     requireIssuedStage(completed, "completed");

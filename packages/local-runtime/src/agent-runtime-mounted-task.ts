@@ -116,6 +116,7 @@ import {
   createSourcedInvestigationSpecialistRunner,
   type UntrustedSpecialistRunner
 } from "./agent-runtime-specialist-runners.js";
+import { createFixtureHelixReadClient } from "../../agent/fixtures/fixture-helix-read-client.js";
 import { registerLocalRuntimeSelectedPrrContextPacks } from "./agent-prr-context-packs.js";
 import { serializeMountedTaskArtifactEffect } from "./mounted-task-effect-coordination.js";
 import { createLocalAgentProviderConfiguration } from "./agent-provider-readiness.js";
@@ -2077,9 +2078,20 @@ async function runMountedAdvisoryTaskInternal(
     ? await createMountedInvestigationPlannerSpecialistRunner({
         resolve: async () => {
           const prepared = await prepareCommonResolution();
+          const mountedEvidenceNarrative = "Mounted evidence metadata is bound for local triage.";
           return Object.freeze({
             ...prepared.commonResolution,
-            investigationId: input.investigationId!
+            investigationId: input.investigationId!,
+            corpusClient: createFixtureHelixReadClient(evidence.map((item) => ({
+              label: "Passage",
+              row: {
+                stableKey: `passage:${item.evidenceId}`,
+                _db: "ws_local_corpus",
+                text: mountedEvidenceNarrative,
+                evidenceId: item.evidenceId,
+                contentHash: item.contentHash
+              }
+            })))
           });
         }
       }).dispatch({ dispatch, retryGeneration, handoff: issued })
@@ -2088,6 +2100,7 @@ async function runMountedAdvisoryTaskInternal(
           const prepared = await prepareCommonResolution();
           return Object.freeze({
             ...prepared.commonResolution,
+            corpusClient: createFixtureHelixReadClient([]),
             prrRequestId: input.prrRequestId!,
             correspondenceId: input.correspondenceId!,
             jurisdictionRuleRefs: Object.freeze([...(input.jurisdictionRuleRefs ?? [])]),

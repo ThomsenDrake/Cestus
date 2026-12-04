@@ -13,8 +13,10 @@ import {
   assertSpecialistHandoffGates,
   bindCorpusRead,
   corpusHitIsInPrompt,
+  corpusReadWithoutSearchTerms,
   corpusTermsFromPacks,
   jurisdictionPackName,
+  residentStatutoryReview,
   specialistOutputCrossContaminated
 } from "./investigative-specialist-tools.js";
 import type { PromptArtifactEnvelope } from "./prompt-artifacts.js";
@@ -136,13 +138,20 @@ export async function runInvestigationPlannerWorkflow(
 
   const invocationId = `inv_${input.runId}_investigation_planner`;
   const plannerPacks = prepared.promptArtifact.resolvedContextPacks ?? [];
-  const corpusRead = await bindCorpusRead({
-    runId: input.runId,
-    taskId: input.taskId,
-    databaseName: input.corpusDatabaseName ?? "ws_local_corpus",
-    terms: corpusTermsFromPacks(plannerPacks),
-    ...(input.corpusClient === undefined ? {} : { client: input.corpusClient })
-  });
+  const corpusTerms = corpusTermsFromPacks(plannerPacks);
+  if (input.corpusClient === undefined) {
+    return blockedHandoff(input, "A local corpus reader is required before planning.");
+  }
+  const corpusDatabaseName = input.corpusDatabaseName ?? "ws_local_corpus";
+  const corpusRead = corpusTerms.length === 0
+    ? corpusReadWithoutSearchTerms({ runId: input.runId, taskId: input.taskId, databaseName: corpusDatabaseName })
+    : await bindCorpusRead({
+      runId: input.runId,
+      taskId: input.taskId,
+      databaseName: corpusDatabaseName,
+      terms: corpusTerms,
+      client: input.corpusClient
+    });
   if (corpusRead.hits.some((hit) => !corpusHitIsInPrompt(hit, prepared.promptArtifact.text))) {
     return blockedHandoff(input, "Local corpus hits are not in the rendered specialist prompt.");
   }
@@ -259,10 +268,10 @@ export async function runInvestigationPlannerWorkflow(
           addressee: draft.addressee,
           body: draft.body
         })),
-        feeFindings: [],
-        oversight: [],
-        enforcementOptions: [],
-        blockedGates: ["send is blocked until a human approves.", "legal escalation is not ready."]
+        feeFindings: residentStatutoryReview(prepared.promptArtifact.resolvedContextPacks ?? []).feeFindings,
+        oversight: residentStatutoryReview(prepared.promptArtifact.resolvedContextPacks ?? []).oversight,
+        enforcementOptions: residentStatutoryReview(prepared.promptArtifact.resolvedContextPacks ?? []).enforcementOptions,
+        blockedGates: residentStatutoryReview(prepared.promptArtifact.resolvedContextPacks ?? []).blockedGates
       }
     ));
   } catch {

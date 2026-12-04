@@ -1,3 +1,4 @@
+import { createFixtureHelixReadClient } from "../../agent/fixtures/fixture-helix-read-client.js";
 import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, unlinkSync } from "node:fs";
@@ -3847,6 +3848,7 @@ async function mountedPrrNegotiationFixture(requestFollowUpApproval: boolean) {
           kind: "local-no-secret" as const
         },
         mountedPromptReadbackWitness: promptReadback.witness,
+        corpusClient: createFixtureHelixReadClient([]),
         prrRequestId,
         correspondenceId,
         jurisdictionRuleRefs: ["jurisdiction-rule:us-federal-foia@0.1.0:rule_foia_deadline_001"],

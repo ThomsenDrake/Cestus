@@ -55,6 +55,7 @@ type CanonicalProductionPromptTemplateMaterial = {
   readonly payloadSectionLineSeparator: string;
   readonly sectionSeparator: string;
   readonly providerOutputInstructions: Readonly<Record<ProductionRunType, string>>;
+  readonly prrRegimeGuidance: Readonly<Record<"us-federal-foia" | "florida-public-records", string>>;
 };
 
 export interface EvaluateProductionContextRequirementsInput {
@@ -111,6 +112,10 @@ const canonicalProductionPromptTemplateMaterial: CanonicalProductionPromptTempla
   packLabelLine: "Pack label: {packLabel}",
   payloadSectionLineSeparator: "\n",
   sectionSeparator: "\n\n",
+  prrRegimeGuidance: Object.freeze({
+    "us-federal-foia": "This run is federal records law only. Use the 20-working-day determination, the statutory fee categories, the public-interest waiver, foreseeable-harm review, an administrative appeal, and the mediation office named in the verified federal pack. Do not cite Florida public-records law.",
+    "florida-public-records": "This run is Florida public records only. There is no statutory fee waiver. Use an itemized special service charge and the copying schedule. There is no administrative appeal. Section 119.12 filing stays blocked until a human files. Do not cite the federal records statute."
+  }),
   providerOutputInstructions: {
     "prr-negotiation": outputInstruction({
       skeleton: {
@@ -125,12 +130,6 @@ const canonicalProductionPromptTemplateMaterial: CanonicalProductionPromptTempla
         feeOrStallingSignals: [],
         unresolvedQuestions: [],
         legalPressureNotes: [],
-        costStrategy: {
-          recommendation: "native-trough",
-          rejected: [],
-          tradeoff: "Ask for an itemized estimate before changing scope.",
-          citedRuleRefs: ["rule_context_ref_001"]
-        },
         rounds: [],
         impasse: false,
         enforcementOptions: [],
@@ -138,9 +137,7 @@ const canonicalProductionPromptTemplateMaterial: CanonicalProductionPromptTempla
       },
       guidance: [
         "Use exact cited rule refs from verified jurisdiction-pack-summary.v1 context, preferring a Cited rule ruleRef value; leave citedRuleRefs empty rather than inventing or copying citation prose.",
-        "Federal FOIA: 20 working days, fee categories, public-interest waiver, Exemption 5 foreseeable harm, administrative appeal, then OGIS. Florida Chapters 119 and 286: no statutory waiver, itemized special service charge, copying schedule, no administrative appeal, and § 119.12 stays blocked until a human files.",
-        "Do not put 5 U.S.C. or OGIS in a Florida draft, and do not put Chapter 119, § 16.60, or § 286.011 in a Federal draft.",
-        "costStrategy.recommendation is native-electronic, native-trough, two-stage-header-log, staged-series, inspect-before-copying, or paper-schedule. Choose two-stage-header-log for unstructured email and native-trough for a structured ledger.",
+        "costStrategy records recommendation, rejected, tradeoff, and citedRuleRefs when the verified fee and correspondence support a production format. Ground it in those records.",
         "draftSummary must be advisory draft language for human review. Do not claim that a follow-up, send, or legal escalation occurred.",
         "requestFollowUpApproval is a boolean; set true only when verified context supports asking a human to approve the domain-supplied follow-up draft.",
         "The runtime binds feeAuditRef to the deterministic fee-audit hash. Do not invent that hash.",
@@ -807,6 +804,24 @@ function normalizeProductionRunScopeRefs(value: unknown): readonly string[] {
   return Object.freeze(Array.from(value));
 }
 
+function renderProviderOutputInstruction(
+  template: CanonicalProductionPromptTemplateMaterial,
+  runType: ProductionRunType,
+  resolvedContextPacks: readonly VerifiedResolvedContextPack[]
+): string {
+  const instruction = template.providerOutputInstructions[runType];
+  if (runType !== "prr-negotiation") return instruction;
+  const jurisdiction = resolvedContextPacks.find((pack) => pack.ref.contextPackId === "jurisdiction-pack-summary.v1");
+  const payload = jurisdiction?.payload;
+  const packName = payload !== null && typeof payload === "object" && "packName" in payload
+    ? payload.packName
+    : undefined;
+  const regime = packName === "us-federal-foia" || packName === "florida-public-records"
+    ? template.prrRegimeGuidance[packName]
+    : undefined;
+  return regime === undefined ? instruction : `${instruction}\n${regime}`;
+}
+
 function renderCanonicalProductionPrompt(input: {
   readonly registration: ProductionSpecialistPromptRegistration;
   readonly runId: string;
@@ -850,7 +865,7 @@ function renderCanonicalProductionPrompt(input: {
     "Run:": [renderTemplateLine(template.runLine, { "stable-json-run": stableJson({ runId: input.runId, taskId: input.taskId, runType: input.registration.runType }) })],
     "authority-instruction": [template.authorityInstruction],
     "provider-output-line": [renderTemplateLine(template.providerOutputLine, { providerOutputSchemaId: input.registration.providerOutputSchemaId, providerOutputSchemaVersion: input.registration.providerOutputSchemaVersion })],
-    "provider-output-schema-instruction": [template.providerOutputInstructions[input.registration.runType]],
+    "provider-output-schema-instruction": [renderProviderOutputInstruction(template, input.registration.runType, input.resolvedContextPacks)],
     "handoff-line": [renderTemplateLine(template.handoffLine, { handoffSchemaId: input.registration.handoffSchemaId, handoffSchemaVersion: input.registration.handoffSchemaVersion })],
     "review-instruction": [template.reviewInstruction],
     "omission-line": omissionSections,
