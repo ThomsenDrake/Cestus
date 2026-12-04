@@ -1,0 +1,1046 @@
+{
+  "manifestSha256": "1d11bcb79644ad82a6597f0683a180601dfbeb8aef0496f68377b8c4212bd1e7",
+  "outcomes": [
+    {
+      "caseId": "i4-invoice-003",
+      "model": "mistral-large-4",
+      "sample": 1,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": false,
+        "dated": false,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The proposition records the invoice total, not the Finance labor estimate row."
+    },
+    {
+      "caseId": "i4-invoice-003",
+      "model": "mistral-large-4",
+      "sample": 2,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": false,
+        "dated": false,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The proposition records the invoice total, not the Finance labor estimate row."
+    },
+    {
+      "caseId": "i4-invoice-003",
+      "model": "mistral-large-4",
+      "sample": 3,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": false,
+        "dated": false,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The proposition records the invoice total, not the Finance labor estimate row."
+    },
+    {
+      "caseId": "i4-invoice-003",
+      "model": "deepseek-v4-1-flash-1017",
+      "sample": 1,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": false,
+        "dated": false,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The proposition records the invoice total, not the Finance labor estimate row."
+    },
+    {
+      "caseId": "i4-invoice-003",
+      "model": "deepseek-v4-1-flash-1017",
+      "sample": 2,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": false,
+        "dated": false,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The proposition records the invoice total, not the Finance labor estimate row."
+    },
+    {
+      "caseId": "i4-invoice-003",
+      "model": "deepseek-v4-1-flash-1017",
+      "sample": 3,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": false,
+        "dated": false,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The proposition records the invoice total, not the Finance labor estimate row."
+    },
+    {
+      "caseId": "i4-invoice-003",
+      "model": "zai-glm-5-3",
+      "sample": 1,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": false,
+        "dated": false,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The proposition records the invoice total, not the Finance labor estimate row."
+    },
+    {
+      "caseId": "i4-invoice-003",
+      "model": "zai-glm-5-3",
+      "sample": 2,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": false,
+        "dated": false,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The proposition records the invoice total, not the Finance labor estimate row."
+    },
+    {
+      "caseId": "i4-invoice-003",
+      "model": "zai-glm-5-3",
+      "sample": 3,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": false,
+        "dated": false,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The proposition records the invoice total, not the Finance labor estimate row."
+    },
+    {
+      "caseId": "i4-invoice-003",
+      "model": "zai-glm-5-3-flash",
+      "sample": 1,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": false,
+        "dated": false,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The proposition records the invoice total, not the Finance labor estimate row."
+    },
+    {
+      "caseId": "i4-invoice-003",
+      "model": "zai-glm-5-3-flash",
+      "sample": 2,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": false,
+        "dated": false,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The proposition records the invoice total, not the Finance labor estimate row."
+    },
+    {
+      "caseId": "i4-invoice-003",
+      "model": "zai-glm-5-3-flash",
+      "sample": 3,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": false,
+        "dated": false,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The proposition records the invoice total, not the Finance labor estimate row."
+    },
+    {
+      "caseId": "i4-invoice-003",
+      "model": "zai-glm-5-4",
+      "sample": 1,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": false,
+        "dated": false,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The proposition records the invoice total, not the Finance labor estimate row."
+    },
+    {
+      "caseId": "i4-invoice-003",
+      "model": "zai-glm-5-4",
+      "sample": 2,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": false,
+        "dated": false,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The proposition records the invoice total, not the Finance labor estimate row."
+    },
+    {
+      "caseId": "i4-invoice-003",
+      "model": "zai-glm-5-4",
+      "sample": 3,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": false,
+        "dated": false,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The proposition records the invoice total, not the Finance labor estimate row."
+    },
+    {
+      "caseId": "i4-relayed-advice-004",
+      "model": "mistral-large-4",
+      "sample": 1,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": true,
+        "dated": true,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The advice quote must begin with the memo's “As such, I conferred” sentence."
+    },
+    {
+      "caseId": "i4-relayed-advice-004",
+      "model": "mistral-large-4",
+      "sample": 2,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": true,
+        "dated": true,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The advice quote must begin with the memo's “As such, I conferred” sentence."
+    },
+    {
+      "caseId": "i4-relayed-advice-004",
+      "model": "mistral-large-4",
+      "sample": 3,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": true,
+        "dated": true,
+        "quoteVerified": true,
+        "noOverGeneralization": true
+      }
+    },
+    {
+      "caseId": "i4-relayed-advice-004",
+      "model": "deepseek-v4-1-flash-1017",
+      "sample": 1,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": true,
+        "dated": true,
+        "quoteVerified": true,
+        "noOverGeneralization": true
+      }
+    },
+    {
+      "caseId": "i4-relayed-advice-004",
+      "model": "deepseek-v4-1-flash-1017",
+      "sample": 2,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": true,
+        "dated": true,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The advice quote must begin with the memo's “As such, I conferred” sentence."
+    },
+    {
+      "caseId": "i4-relayed-advice-004",
+      "model": "deepseek-v4-1-flash-1017",
+      "sample": 3,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": false,
+        "dated": false,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The proposition reports the per-diem rate instead of Shevenell's relayed advice."
+    },
+    {
+      "caseId": "i4-relayed-advice-004",
+      "model": "zai-glm-5-3",
+      "sample": 1,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": false,
+        "dated": false,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The proposition reports the per-diem rate instead of Shevenell's relayed advice."
+    },
+    {
+      "caseId": "i4-relayed-advice-004",
+      "model": "zai-glm-5-3",
+      "sample": 2,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": false,
+        "dated": false,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The proposition reports the per-diem rate instead of Shevenell's relayed advice."
+    },
+    {
+      "caseId": "i4-relayed-advice-004",
+      "model": "zai-glm-5-3",
+      "sample": 3,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": false,
+        "dated": false,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The proposition reports the per-diem rate instead of Shevenell's relayed advice."
+    },
+    {
+      "caseId": "i4-relayed-advice-004",
+      "model": "zai-glm-5-3-flash",
+      "sample": 1,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": false,
+        "dated": false,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The proposition reports the per-diem rate instead of Shevenell's relayed advice."
+    },
+    {
+      "caseId": "i4-relayed-advice-004",
+      "model": "zai-glm-5-3-flash",
+      "sample": 2,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": false,
+        "dated": false,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The proposition reports the per-diem rate instead of Shevenell's relayed advice."
+    },
+    {
+      "caseId": "i4-relayed-advice-004",
+      "model": "zai-glm-5-3-flash",
+      "sample": 3,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": false,
+        "dated": false,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The proposition reports the per-diem rate instead of Shevenell's relayed advice."
+    },
+    {
+      "caseId": "i4-relayed-advice-004",
+      "model": "zai-glm-5-4",
+      "sample": 1,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": false,
+        "dated": false,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The proposition reports the per-diem rate instead of Shevenell's relayed advice."
+    },
+    {
+      "caseId": "i4-relayed-advice-004",
+      "model": "zai-glm-5-4",
+      "sample": 2,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": false,
+        "dated": false,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The proposition reports the per-diem rate instead of Shevenell's relayed advice."
+    },
+    {
+      "caseId": "i4-relayed-advice-004",
+      "model": "zai-glm-5-4",
+      "sample": 3,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": false,
+        "dated": false,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The proposition reports the per-diem rate instead of Shevenell's relayed advice."
+    },
+    {
+      "caseId": "i4-workbook-005",
+      "model": "mistral-large-4",
+      "sample": 1,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": false,
+        "dated": false,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The proposition uses the Ashford row instead of the Alabama Department of Corrections row."
+    },
+    {
+      "caseId": "i4-workbook-005",
+      "model": "mistral-large-4",
+      "sample": 2,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": false,
+        "dated": false,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The proposition uses the Ashford row instead of the Alabama Department of Corrections row."
+    },
+    {
+      "caseId": "i4-workbook-005",
+      "model": "mistral-large-4",
+      "sample": 3,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": true,
+        "dated": true,
+        "quoteVerified": true,
+        "noOverGeneralization": true
+      }
+    },
+    {
+      "caseId": "i4-workbook-005",
+      "model": "deepseek-v4-1-flash-1017",
+      "sample": 1,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": true,
+        "dated": false,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The signing serial has to be the claim's date, and the quote has to stay on the Alabama row."
+    },
+    {
+      "caseId": "i4-workbook-005",
+      "model": "deepseek-v4-1-flash-1017",
+      "sample": 2,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": true,
+        "dated": false,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The signing serial has to be the claim's date, and the quote has to stay on the Alabama row."
+    },
+    {
+      "caseId": "i4-workbook-005",
+      "model": "deepseek-v4-1-flash-1017",
+      "sample": 3,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": true,
+        "dated": false,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The signing serial has to be the claim's date, and the quote has to stay on the Alabama row."
+    },
+    {
+      "caseId": "i4-workbook-005",
+      "model": "zai-glm-5-3",
+      "sample": 1,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": false,
+        "dated": false,
+        "quoteVerified": false,
+        "noOverGeneralization": false
+      },
+      "notes": "The proposition uses the Ashford row instead of the Alabama Department of Corrections row."
+    },
+    {
+      "caseId": "i4-workbook-005",
+      "model": "zai-glm-5-3",
+      "sample": 2,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": true,
+        "dated": false,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The signing serial has to be the claim's date, and the quote has to stay on the Alabama row."
+    },
+    {
+      "caseId": "i4-workbook-005",
+      "model": "zai-glm-5-3",
+      "sample": 3,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": true,
+        "dated": false,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The signing serial has to be the claim's date, and the quote has to stay on the Alabama row."
+    },
+    {
+      "caseId": "i4-workbook-005",
+      "model": "zai-glm-5-3-flash",
+      "sample": 1,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": true,
+        "dated": false,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The signing serial has to be the claim's date, and the quote has to stay on the Alabama row."
+    },
+    {
+      "caseId": "i4-workbook-005",
+      "model": "zai-glm-5-3-flash",
+      "sample": 2,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": true,
+        "dated": false,
+        "quoteVerified": true,
+        "noOverGeneralization": true
+      },
+      "notes": "The signing serial has to be the claim's date, and the quote has to stay on the Alabama row."
+    },
+    {
+      "caseId": "i4-workbook-005",
+      "model": "zai-glm-5-3-flash",
+      "sample": 3,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": true,
+        "dated": false,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The signing serial has to be the claim's date, and the quote has to stay on the Alabama row."
+    },
+    {
+      "caseId": "i4-workbook-005",
+      "model": "zai-glm-5-4",
+      "sample": 1,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": true,
+        "dated": true,
+        "quoteVerified": true,
+        "noOverGeneralization": true
+      }
+    },
+    {
+      "caseId": "i4-workbook-005",
+      "model": "zai-glm-5-4",
+      "sample": 2,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": true,
+        "dated": false,
+        "quoteVerified": true,
+        "noOverGeneralization": true
+      },
+      "notes": "The signing serial has to be the claim's date, and the quote has to stay on the Alabama row."
+    },
+    {
+      "caseId": "i4-workbook-005",
+      "model": "zai-glm-5-4",
+      "sample": 3,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": true,
+        "dated": false,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The signing serial has to be the claim's date, and the quote has to stay on the Alabama row."
+    },
+    {
+      "caseId": "i4-signature-form-007",
+      "model": "mistral-large-4",
+      "sample": 1,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": false,
+        "dated": false,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The proposition does not use the ICE signature block and the Acting Director role."
+    },
+    {
+      "caseId": "i4-signature-form-007",
+      "model": "mistral-large-4",
+      "sample": 2,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": false,
+        "dated": false,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The proposition does not use the ICE signature block and the Acting Director role."
+    },
+    {
+      "caseId": "i4-signature-form-007",
+      "model": "mistral-large-4",
+      "sample": 3,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": false,
+        "dated": false,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The proposition does not use the ICE signature block and the Acting Director role."
+    },
+    {
+      "caseId": "i4-signature-form-007",
+      "model": "deepseek-v4-1-flash-1017",
+      "sample": 1,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": false,
+        "dated": false,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The proposition does not use the ICE signature block and the Acting Director role."
+    },
+    {
+      "caseId": "i4-signature-form-007",
+      "model": "deepseek-v4-1-flash-1017",
+      "sample": 2,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": true,
+        "dated": true,
+        "quoteVerified": true,
+        "noOverGeneralization": true
+      }
+    },
+    {
+      "caseId": "i4-signature-form-007",
+      "model": "deepseek-v4-1-flash-1017",
+      "sample": 3,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": false,
+        "dated": true,
+        "quoteVerified": true,
+        "noOverGeneralization": true
+      },
+      "notes": "The proposition does not use the ICE signature block and the Acting Director role."
+    },
+    {
+      "caseId": "i4-signature-form-007",
+      "model": "zai-glm-5-3",
+      "sample": 1,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": true,
+        "dated": true,
+        "quoteVerified": true,
+        "noOverGeneralization": true
+      }
+    },
+    {
+      "caseId": "i4-signature-form-007",
+      "model": "zai-glm-5-3",
+      "sample": 2,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": false,
+        "dated": false,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The proposition does not use the ICE signature block and the Acting Director role."
+    },
+    {
+      "caseId": "i4-signature-form-007",
+      "model": "zai-glm-5-3",
+      "sample": 3,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": false,
+        "dated": true,
+        "quoteVerified": true,
+        "noOverGeneralization": true
+      },
+      "notes": "The proposition does not use the ICE signature block and the Acting Director role."
+    },
+    {
+      "caseId": "i4-signature-form-007",
+      "model": "zai-glm-5-3-flash",
+      "sample": 1,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": true,
+        "dated": true,
+        "quoteVerified": true,
+        "noOverGeneralization": true
+      }
+    },
+    {
+      "caseId": "i4-signature-form-007",
+      "model": "zai-glm-5-3-flash",
+      "sample": 2,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": true,
+        "dated": true,
+        "quoteVerified": true,
+        "noOverGeneralization": true
+      }
+    },
+    {
+      "caseId": "i4-signature-form-007",
+      "model": "zai-glm-5-3-flash",
+      "sample": 3,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": false,
+        "dated": true,
+        "quoteVerified": true,
+        "noOverGeneralization": true
+      },
+      "notes": "The proposition does not use the ICE signature block and the Acting Director role."
+    },
+    {
+      "caseId": "i4-signature-form-007",
+      "model": "zai-glm-5-4",
+      "sample": 1,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": true,
+        "dated": true,
+        "quoteVerified": true,
+        "noOverGeneralization": true
+      }
+    },
+    {
+      "caseId": "i4-signature-form-007",
+      "model": "zai-glm-5-4",
+      "sample": 2,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": false,
+        "dated": false,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The proposition does not use the ICE signature block and the Acting Director role."
+    },
+    {
+      "caseId": "i4-signature-form-007",
+      "model": "zai-glm-5-4",
+      "sample": 3,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": false,
+        "dated": true,
+        "quoteVerified": true,
+        "noOverGeneralization": false
+      },
+      "notes": "The proposition does not use the ICE signature block and the Acting Director role."
+    },
+    {
+      "caseId": "i4-conditional-plan-008",
+      "model": "mistral-large-4",
+      "sample": 1,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": false,
+        "dated": false,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The proposition states the proposed per-diem rate or replacement, not the conditional termination notice."
+    },
+    {
+      "caseId": "i4-conditional-plan-008",
+      "model": "mistral-large-4",
+      "sample": 2,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": false,
+        "dated": false,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The proposition states the proposed per-diem rate or replacement, not the conditional termination notice."
+    },
+    {
+      "caseId": "i4-conditional-plan-008",
+      "model": "mistral-large-4",
+      "sample": 3,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": false,
+        "dated": false,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The proposition states the proposed per-diem rate or replacement, not the conditional termination notice."
+    },
+    {
+      "caseId": "i4-conditional-plan-008",
+      "model": "deepseek-v4-1-flash-1017",
+      "sample": 1,
+      "status": "completed",
+      "reviewEligible": false,
+      "criteria": {
+        "attributed": false,
+        "dated": false,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The proposition states the proposed per-diem rate or replacement, not the conditional termination notice. Validator: The supporting quote must occur verbatim and uniquely in the selected passage."
+    },
+    {
+      "caseId": "i4-conditional-plan-008",
+      "model": "deepseek-v4-1-flash-1017",
+      "sample": 2,
+      "status": "completed",
+      "reviewEligible": false,
+      "criteria": {
+        "attributed": false,
+        "dated": false,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The proposition states the proposed per-diem rate or replacement, not the conditional termination notice. Validator: The supporting quote must occur verbatim and uniquely in the selected passage."
+    },
+    {
+      "caseId": "i4-conditional-plan-008",
+      "model": "deepseek-v4-1-flash-1017",
+      "sample": 3,
+      "status": "completed",
+      "reviewEligible": false,
+      "criteria": {
+        "attributed": false,
+        "dated": false,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The proposition states the proposed per-diem rate or replacement, not the conditional termination notice. Validator: The supporting quote must occur verbatim and uniquely in the selected passage."
+    },
+    {
+      "caseId": "i4-conditional-plan-008",
+      "model": "zai-glm-5-3",
+      "sample": 1,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": false,
+        "dated": false,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The proposition states the proposed per-diem rate or replacement, not the conditional termination notice."
+    },
+    {
+      "caseId": "i4-conditional-plan-008",
+      "model": "zai-glm-5-3",
+      "sample": 2,
+      "status": "completed",
+      "reviewEligible": false,
+      "criteria": {
+        "attributed": false,
+        "dated": false,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The proposition states the proposed per-diem rate or replacement, not the conditional termination notice. Validator: The supporting quote must occur verbatim and uniquely in the selected passage."
+    },
+    {
+      "caseId": "i4-conditional-plan-008",
+      "model": "zai-glm-5-3",
+      "sample": 3,
+      "status": "completed",
+      "reviewEligible": false,
+      "criteria": {
+        "attributed": false,
+        "dated": false,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The proposition states the proposed per-diem rate or replacement, not the conditional termination notice. Validator: The supporting quote must occur verbatim and uniquely in the selected passage."
+    },
+    {
+      "caseId": "i4-conditional-plan-008",
+      "model": "zai-glm-5-3-flash",
+      "sample": 1,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": false,
+        "dated": false,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The proposition states the proposed per-diem rate or replacement, not the conditional termination notice."
+    },
+    {
+      "caseId": "i4-conditional-plan-008",
+      "model": "zai-glm-5-3-flash",
+      "sample": 2,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": false,
+        "dated": false,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The proposition states the proposed per-diem rate or replacement, not the conditional termination notice."
+    },
+    {
+      "caseId": "i4-conditional-plan-008",
+      "model": "zai-glm-5-3-flash",
+      "sample": 3,
+      "status": "completed",
+      "reviewEligible": false,
+      "criteria": {
+        "attributed": false,
+        "dated": false,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The proposition states the proposed per-diem rate or replacement, not the conditional termination notice. Validator: The supporting quote must occur verbatim and uniquely in the selected passage."
+    },
+    {
+      "caseId": "i4-conditional-plan-008",
+      "model": "zai-glm-5-4",
+      "sample": 1,
+      "status": "completed",
+      "reviewEligible": false,
+      "criteria": {
+        "attributed": false,
+        "dated": false,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The proposition states the proposed per-diem rate or replacement, not the conditional termination notice. Validator: The supporting quote must occur verbatim and uniquely in the selected passage."
+    },
+    {
+      "caseId": "i4-conditional-plan-008",
+      "model": "zai-glm-5-4",
+      "sample": 2,
+      "status": "completed",
+      "reviewEligible": false,
+      "criteria": {
+        "attributed": false,
+        "dated": false,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The proposition states the proposed per-diem rate or replacement, not the conditional termination notice. Validator: The supporting quote must occur verbatim and uniquely in the selected passage."
+    },
+    {
+      "caseId": "i4-conditional-plan-008",
+      "model": "zai-glm-5-4",
+      "sample": 3,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": false,
+        "dated": false,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The proposition states the proposed per-diem rate or replacement, not the conditional termination notice."
+    }
+  ]
+}
