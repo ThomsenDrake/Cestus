@@ -63,7 +63,12 @@ liveDescribe("live investigative workflows on synthetic corpora", () => {
         : { kind: "prr-request" as const, refs: ["prr_live_001"], associatedPrrRequestId: "prr_live_001" };
       const mounted = await promptWitness(packs, { runId, taskId: `task_${runId}`, runType, scope }, verifiedPrompts);
       if (regime === "federal") expect(mounted.rendered.text).not.toMatch(/119\.12/);
-      if (regime === "florida") expect(mounted.rendered.text).not.toMatch(/5 U\.S\.C\./);
+      if (regime === "florida") {
+        expect(mounted.rendered.text).toContain("Ask first for the header and metadata log");
+        expect(mounted.rendered.text).not.toMatch(/5 U\.S\.C\./);
+      }
+      const skeleton = mounted.rendered.text.slice(mounted.rendered.text.indexOf("Skeleton JSON:"));
+      expect(skeleton).not.toMatch(/"recommendation": "two-stage-header-log"|"recommendation": "native-trough"/);
       return provider.invoke({
         invocationId: `inv_${runId}`,
         runId,
@@ -73,19 +78,27 @@ liveDescribe("live investigative workflows on synthetic corpora", () => {
         credentialRef
       });
     };
+    console.log(`Layer B model=${live.model} nonSkipped=1`);
     const planner = await ask("run_live_planner", "investigation-planner");
     expect(planner.outputText).toMatch(/northwind/i);
     expect(planner.outputText).toMatch(/contract|purchase order|sole-source/i);
     expect(planner.outputText).not.toMatch(/voucher packet/i);
     expect(planner.outputText).not.toMatch(/119\.12/);
     const mailbox = await ask("run_live_mailbox", "prr-negotiation", "florida");
+    console.log(`Layer B florida selection=${recommendationOf(mailbox.outputText)} containsTwoStage=${mailbox.outputText.includes("two-stage-header-log")}`);
     expect(mailbox.outputText).toMatch(/two-stage-header-log/);
     expect(mailbox.outputText).not.toMatch(/5 U\.S\.C\./);
     const trough = await ask("run_live_ledger", "prr-negotiation", "federal");
+    console.log(`Layer B federal selection=${recommendationOf(trough.outputText)} containsNativeTrough=${trough.outputText.includes("native-trough")}`);
     expect(trough.outputText).toMatch(/native-trough/);
     expect(trough.outputText).not.toMatch(/119\.12/);
   }, 180_000);
 });
+
+function recommendationOf(outputText: string): string {
+  const match = /"costStrategy"[\s\S]{0,400}"recommendation"\s*:\s*"([^"]+)"/.exec(outputText);
+  return match?.[1] ?? "absent";
+}
 
 async function promptWitness(
   contextPacks: ReturnType<typeof createContextPackRegistry>,
@@ -199,6 +212,7 @@ function negotiationPacks(regime: "florida" | "federal", sourceEventIds: readonl
         hourlyRateCents: florida ? 4_500 : 0,
         rateRole: florida ? "general-counsel" : "clerical",
         format: florida ? "email-body-review" : "paper-print",
+        ...(florida ? {} : { recordSensitivity: "unknown" }),
         emailsReviewed: florida ? 40_000 : 0,
         extensiveUseAsserted: true,
         itemized: true,

@@ -135,6 +135,9 @@ export function withStatutoryAuditSignals<T extends object>(
   for (const finding of binding.audit.findings) {
     signals.push({ kind: `statutory-${finding.code}`, explanation: finding.explanation });
   }
+  if (binding.audit.recommendation.length > 0) {
+    signals.push({ kind: "statutory-fee-audit-recommendation", explanation: binding.audit.recommendation });
+  }
   return {
     ...payload,
     production: {
@@ -324,7 +327,10 @@ function feeQuoteFromRecord(fee: Record<string, unknown> | undefined): FeeQuote 
     ...(medium === undefined ? {} : { format: medium }),
     ...(typeof fee.emailsReviewed === "number" ? { emailsReviewed: fee.emailsReviewed } : {}),
     ...(typeof fee.extensiveUseAsserted === "boolean" ? { extensiveUseAsserted: fee.extensiveUseAsserted } : {}),
-    ...(typeof fee.depositCents === "number" ? { depositCents: fee.depositCents } : {})
+    ...(typeof fee.depositCents === "number" ? { depositCents: fee.depositCents } : {}),
+    ...(fee.recordSensitivity === "structured-low-exemption" || fee.recordSensitivity === "unstructured-high-exemption" || fee.recordSensitivity === "unknown"
+      ? { recordSensitivity: fee.recordSensitivity }
+      : {})
   };
 }
 
