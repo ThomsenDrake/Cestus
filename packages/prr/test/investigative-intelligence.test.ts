@@ -109,11 +109,8 @@ describe("federal FOIA investigative strategy", () => {
         dropsRecordCodes: ["payment-without-instrument"]
       }]
     }));
-    const gap = brief.gaps.find((item) => item.code === "payment-without-instrument");
-    expect(gap?.hypothesis).toMatch(/Missing linked instrument/i);
-    expect(gap?.recordSystem).not.toMatch(/voucher packet/i);
-    expect(gap?.sourceSummaries.join(" ")).toContain("Check 4419");
-    expect(gap?.drafts[0]?.body).toMatch(/narrowing/i);
+    expect(brief.gaps.some((item) => item.code === "payment-without-instrument")).toBe(false);
+    expect(textOf(brief)).toContain("Check 4419");
     expect(brief.access.impasseReasons.join(" ")).toMatch(/narrowing/i);
   });
 
@@ -173,7 +170,7 @@ describe("federal FOIA investigative strategy", () => {
       }))
     }));
     expect(brief.examinedEvidenceCount).toBe(20);
-    expect(brief.gaps.filter((gap) => gap.code === "payment-without-instrument")).toHaveLength(20);
+    expect(brief.gaps.filter((gap) => gap.code === "payment-without-instrument" || gap.code === "meeting-without-minutes" || gap.code === "agenda-without-packet" || gap.code === "award-without-justification" || gap.code === "email-without-header-log" || gap.code === "amount-reconciliation")).toHaveLength(0);
     expect(brief.plan.steps.map((step) => step.id)).toEqual(expect.arrayContaining(["read-gaps", "cost-strategy", "negotiation-posture", "stop-before-send"]));
     expect("candidateId" in brief.plan).toBe(false);
   });

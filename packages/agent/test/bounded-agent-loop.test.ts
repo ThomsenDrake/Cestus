@@ -146,6 +146,7 @@ interface HarnessOptions {
   readonly graphReview?: boolean;
   readonly reclaimedPreviewHash?: string;
   readonly multiStep?: "two-complete" | "suspend-on-second" | "thirteen";
+  readonly unclaimedApproval?: boolean;
 }
 
 interface IssuedCapabilityHarness {
@@ -199,6 +200,21 @@ describe("bounded resident agent loop", () => {
       "bounded resident agent loop is unavailable"
     );
     expect(refused.trace.some((entry) => entry.startsWith("G.executeFreshAuthorized"))).toBe(false);
+  });
+
+  it("rejects resume of a human-approval suspension that has no ledger-verified claim", async () => {
+    const api = await boundedLoopApi();
+    const unclaimed = createIssuedCapabilityHarness({ multiStep: "suspend-on-second", unclaimedApproval: true });
+    const unclaimedLoop = await issueLoop(api, unclaimed);
+    await unclaimedLoop.loop.advance(unclaimed.initialCandidate);
+    await expect(unclaimedLoop.loop.resume(unclaimed.multiStepResumeInput())).rejects.toThrow(
+      "bounded resident agent loop is unavailable"
+    );
+    expect(unclaimed.trace.filter((entry) => entry.startsWith("G.executeFreshAuthorized:step-"))).toEqual([
+      "G.executeFreshAuthorized:step-1"
+    ]);
+    expect(unclaimed.trace).toContain("G.rereadAndIssueFromLedger:requested");
+    expect(unclaimed.trace).not.toContain("G.rereadAndIssueFromLedger:claimed");
   });
 
   it.each(["exact", "request mismatch", "preview mismatch", "approval mismatch"] as const)(
@@ -1825,8 +1841,10 @@ function createIssuedCapabilityHarness(
       if (options.multiStep === "suspend-on-second" && Reflect.get(input as object, "stepOrdinal") === 2) {
         const issued = multiStepIssued(2, input);
         multiStepRereadCount += 1;
-        const readback = multiStepRereadCount === 1 ? issued.requested : issued.claimed;
-        const material = multiStepRereadCount === 1 ? issued.requestedMaterial : issued.claimedMaterial;
+        const claimedReadback = options.unclaimedApproval === true ? issued.requested : issued.claimed;
+        const claimedMaterial = options.unclaimedApproval === true ? issued.requestedMaterial : issued.claimedMaterial;
+        const readback = multiStepRereadCount === 1 ? issued.requested : claimedReadback;
+        const material = multiStepRereadCount === 1 ? issued.requestedMaterial : claimedMaterial;
         issuedToolMaterials.set(readback, material);
         trace.push(`G.rereadAndIssueFromLedger:${String(Reflect.get(readback, "stage"))}`);
         return await finishBoundary(readback);
@@ -3399,6 +3417,7 @@ function residentSuspension(
     ? {
         authorizationKind: "awaiting-human-approval",
         orchestrationCheckpointEventId,
+        logicalLocator,
         requestEventId: stepOrdinal === 1 ? "evt_gateway_request" : `evt_gateway_request_${stepOrdinal}`,
         resumptionDeadlineAt,
         nextSafeAction

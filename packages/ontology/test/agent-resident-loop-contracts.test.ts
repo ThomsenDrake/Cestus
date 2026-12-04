@@ -435,6 +435,20 @@ function approvalResumableV2Replay() {
     checkpoint: {
       authorizationKind: "awaiting-human-approval",
       orchestrationCheckpointEventId: v2OrchestrationCheckpointEventId,
+      logicalLocator: {
+        workspaceId: v2Binding.workspaceId,
+        residentAgentId: v2Binding.residentAgentId,
+        taskId: v2Binding.taskId,
+        attemptId: v2Binding.attemptId,
+        runId: v2Binding.runId,
+        planId: "plan_001",
+        planRevision: 0,
+        stepOrdinal: 1,
+        toolRequestId: "toolreq_001",
+        toolId: "tool_read_workspace",
+        toolVersion: "1.0.0",
+        executionCapabilityHash: hash
+      },
       requestEventId: v2HumanRequestEventId,
       resumptionDeadlineAt: "2026-07-14T18:00:00.000Z",
       nextSafeAction: "await-human-review"

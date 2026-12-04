@@ -14,6 +14,7 @@ import {
   type ContextPackPayloadParser,
   type ResolvedContextPack
 } from "./context-packs.js";
+import { withStatutoryAuditSignals } from "./investigative-specialist-tools.js";
 import type { PrrRequestReadModel, PrrTimelineEntry } from "../../prr/src/projection.js";
 import { jurisdictionPackSchema, type JurisdictionPack } from "../../prr/src/jurisdiction-packs.js";
 
@@ -210,7 +211,11 @@ const payloadSchema = z.object({
     emailsReviewed: z.number().int().nonnegative().optional(),
     extensiveUseAsserted: z.boolean().optional(),
     itemized: z.boolean().optional(),
-    depositCents: z.number().int().nonnegative().optional()
+    depositCents: z.number().int().nonnegative().optional(),
+    twoSided: z.boolean().optional(),
+    certifiedCopies: z.number().int().nonnegative().optional(),
+    requesterCategory: z.enum(["news-media", "educational-or-scientific", "commercial", "other"]).optional(),
+    evidenceIds: z.array(z.string().regex(/^ev_[a-zA-Z0-9_-]+$/)).min(1).max(24).optional()
   }).strict().nullable(),
   narrowing: z.object({ narrowingId: z.string(), proposedScope: z.string(), proposedBy: z.string(), acceptedScope: z.string().optional(), acceptedBy: z.string().optional() }).strict().nullable(),
   correspondence: z.object({ outbound: z.array(z.object({ correspondenceId: z.string(), subject: z.string(), occurredAt: z.string(), bodyHash: hashSchema.optional(), evidenceIds: z.array(z.string()), attachmentEvidenceIds: z.array(z.string()), approvedBy: z.string().optional() }).strict()), inbound: z.array(z.object({ correspondenceId: z.string(), subject: z.string(), occurredAt: z.string(), bodyHash: hashSchema.optional(), evidenceIds: z.array(z.string()), attachmentEvidenceIds: z.array(z.string()), approvedBy: z.string().optional() }).strict()) }).strict(),
@@ -723,7 +728,7 @@ export function buildPrrReadModelContextPack(input: BuildPrrReadModelContextPack
 
 function buildPayload(input: BuildPrrReadModelContextPackInput, stream: PrrSelectedRequestStreamProof, correspondence: readonly PrrContextPackHashRef[], evidence: readonly PrrContextPackHashRef[], gates: readonly PrrContextGateSnapshot[], omissions: readonly PrrOtherRequestsOmissionProof[]): PrrReadModelContextPackPayload {
   const request = input.request;
-  return {
+  const built = {
     schemaVersion: "prr-read-model-context.v1",
     scope: input.scope,
     lifecycle: { status: request.status, agencyName: request.agencyName, jurisdictionPack: request.jurisdictionPack },
@@ -743,7 +748,11 @@ function buildPayload(input: BuildPrrReadModelContextPackInput, stream: PrrSelec
       ...(request.feeEstimate.emailsReviewed === undefined ? {} : { emailsReviewed: request.feeEstimate.emailsReviewed }),
       ...(request.feeEstimate.extensiveUseAsserted === undefined ? {} : { extensiveUseAsserted: request.feeEstimate.extensiveUseAsserted }),
       ...(request.feeEstimate.itemized === undefined ? {} : { itemized: request.feeEstimate.itemized }),
-      ...(request.feeEstimate.depositCents === undefined ? {} : { depositCents: request.feeEstimate.depositCents })
+      ...(request.feeEstimate.depositCents === undefined ? {} : { depositCents: request.feeEstimate.depositCents }),
+      ...(request.feeEstimate.twoSided === undefined ? {} : { twoSided: request.feeEstimate.twoSided }),
+      ...(request.feeEstimate.certifiedCopies === undefined ? {} : { certifiedCopies: request.feeEstimate.certifiedCopies }),
+      ...(request.feeEstimate.requesterCategory === undefined ? {} : { requesterCategory: request.feeEstimate.requesterCategory }),
+      ...(request.feeEstimate.evidenceIds === undefined ? {} : { evidenceIds: [...request.feeEstimate.evidenceIds] })
     },
     narrowing: request.scopeNarrowing === undefined ? null : pick(request.scopeNarrowing, ["narrowingId", "proposedScope", "proposedBy", "acceptedScope", "acceptedBy"]),
     correspondence: { outbound: request.latestOutboundCorrespondence === undefined ? [] : [safeCorrespondence(request.latestOutboundCorrespondence)], inbound: request.latestInboundCorrespondence === undefined ? [] : [safeCorrespondence(request.latestInboundCorrespondence)] },
@@ -764,6 +773,7 @@ function buildPayload(input: BuildPrrReadModelContextPackInput, stream: PrrSelec
     sourceRefs: { correspondence, evidence },
     omissions
   } as unknown as PrrReadModelContextPackPayload;
+  return withStatutoryAuditSignals(built, request.jurisdictionPack.name) as unknown as PrrReadModelContextPackPayload;
 }
 
 function normalizeStream(stream: PrrSelectedRequestStreamProof, timeline: readonly PrrTimelineEntry[], requestId: string): PrrSelectedRequestStreamProof {

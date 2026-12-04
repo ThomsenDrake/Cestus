@@ -468,17 +468,23 @@ async function resumeResidentLoop(
   validateReplanIdentity(proposedPlan, priorPlanPayload, identity);
 
   const checkpoint = requiredRecord(eventPayload(suspended.suspension), "checkpoint");
-  if (requiredText(checkpoint, "authorizationKind") !== "awaiting-human-approval") {
-    const logicalLocator = requiredRecord(checkpoint, "logicalLocator");
-    const reread = await issuedBoundary(
-      context,
-      context.gateway.rereadAndIssueFromLedger(logicalLocator)
-    );
-    requireIssuedStage(reread, "claimed");
-    const oldBinding = bindingFromLocator(logicalLocator);
-    const oldMaterial = readCanonicalMaterial(context, reread);
-    validateCanonicalMaterial(oldMaterial, reread.normalized, oldBinding);
+  const logicalLocator = Object.hasOwn(checkpoint, "logicalLocator")
+    ? requiredRecord(checkpoint, "logicalLocator")
+    : locatorFromSuspendedReplay(replay);
+  const reread = await issuedBoundary(
+    context,
+    context.gateway.rereadAndIssueFromLedger(logicalLocator)
+  );
+  const rereadStage = requiredText(reread.normalized, "stage");
+  const approvalResume = requiredText(checkpoint, "authorizationKind") === "awaiting-human-approval";
+  if (approvalResume) {
+    if (rereadStage !== "claimed" && rereadStage !== "human-approved") throw unavailable();
+  } else if (rereadStage !== "claimed") {
+    throw unavailable();
   }
+  const oldBinding = bindingFromLocator(logicalLocator);
+  const oldMaterial = readCanonicalMaterial(context, reread);
+  validateCanonicalMaterial(oldMaterial, reread.normalized, oldBinding);
 
   const recoveryBudget = advanceBudget(
     requiredRecord(eventPayload(suspended.result), "budget"),
@@ -547,6 +553,13 @@ async function resumeResidentLoop(
     requireIssuedStage(requested, "requested");
     const requestedMaterial = readCanonicalMaterial(context, requested);
     validateCanonicalMaterial(requestedMaterial, requested.normalized, binding);
+    if (requiredText(requested.normalized, "authorizationKind") === "human-approval") {
+      const claim = await issuedBoundary(context, context.gateway.rereadAndIssueFromLedger(replanLocator));
+      const claimStage = requiredText(claim.normalized, "stage");
+      if (claimStage !== "claimed" && claimStage !== "human-approved") throw unavailable();
+      const claimMaterial = readCanonicalMaterial(context, claim);
+      validateCanonicalMaterial(claimMaterial, claim.normalized, binding);
+    }
     const completed = await issuedBoundary(context, context.gateway.executeFreshAuthorized(requested.raw));
     requireIssuedStage(completed, "completed");
     const completedMaterial = readCanonicalMaterial(context, completed);
@@ -1758,6 +1771,24 @@ function logicalLocatorFor(plan: DataRecord, binding: DataRecord): DataRecord {
 function logicalLocatorForRecord(binding: DataRecord): DataRecord {
   if (Object.hasOwn(binding, "stepOrdinal")) return binding;
   return logicalLocatorFor(binding, binding);
+}
+
+function locatorFromSuspendedReplay(replay: ReplaySnapshot): DataRecord {
+  const plan = eventPayload(replay.plans[0]!);
+  const tool = eventPayload(replay.toolSteps[replay.toolSteps.length - 1]!);
+  const ordinal = requiredPositiveInteger(tool, "stepOrdinal");
+  const step = requiredArray(plan, "steps").map((value) => requiredRecordValue(value)).find((candidate) =>
+    requiredPositiveInteger(candidate, "ordinal") === ordinal
+  );
+  if (step === undefined) throw unavailable();
+  return logicalLocatorFor(plan, freezeOwnedData({
+    ...plan,
+    ordinal,
+    toolRequestId: requiredText(step, "toolRequestId"),
+    toolId: requiredText(step, "toolId"),
+    toolVersion: requiredText(step, "toolVersion"),
+    executionCapabilityHash: requiredText(step, "executionCapabilityHash")
+  }));
 }
 
 function bindingFromLocator(locator: DataRecord): DataRecord {

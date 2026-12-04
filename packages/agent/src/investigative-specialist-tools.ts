@@ -1,9 +1,12 @@
 import { createHash } from "node:crypto";
+import type { HelixReadClient } from "../../helix-contrib/src/index.js";
+import { assertAgentSecretSafeText } from "./secret-safety.js";
 import { investigationHarnessReadRequest } from "./investigation-harness.js";
-import { toHelixQueryReport, type HelixPassageQueryResult } from "../../ontology/src/helix-text-query.js";
-import { auditFloridaFee } from "../../prr/src/regimes/florida.js";
-import { auditFoiaFee } from "../../prr/src/regimes/foia.js";
-import type { FeeAudit, FeeQuote } from "../../prr/src/investigative-types.js";
+import { queryHelixPassages, toHelixQueryReport, type HelixPassageHit } from "../../ontology/src/helix-text-query.js";
+import { floridaAccess, floridaEnforcement, floridaExemptions, floridaOversight, floridaProduction, auditFloridaFee } from "../../prr/src/regimes/florida.js";
+import { auditFoiaFee, foiaAccess, foiaEnforcement, foiaExemptions, foiaOversight, foiaProduction } from "../../prr/src/regimes/foia.js";
+import { investigativeCorpusSchema, type FeeAudit, type FeeQuote, type InvestigativeCorpus } from "../../prr/src/investigative-types.js";
+import { trackNegotiation } from "../../prr/src/negotiation-posture.js";
 
 export interface DeterministicFeeBinding {
   readonly regimeId: "us-federal-foia" | "florida-public-records";
@@ -14,6 +17,7 @@ export interface DeterministicFeeBinding {
 export interface CorpusReadBinding {
   readonly harnessToolId: string;
   readonly helixReportHitCount: number;
+  readonly hits: readonly HelixPassageHit[];
 }
 
 const federalMarker = /5 U\.S\.C\.|OGIS|administrative-appeal/i;
@@ -48,49 +52,84 @@ export function bindDeterministicFeeAudit(
     ? String(record(jurisdiction?.payload)?.packName)
     : undefined;
   if (fee === undefined || (packName !== "us-federal-foia" && packName !== "florida-public-records")) return undefined;
-  const amountCents = fee.amountCents;
-  if (typeof amountCents !== "number") return undefined;
-  const quote: FeeQuote = {
-    amountCents,
-    requesterCategory: "other",
-    itemized: fee.itemized === true,
-    ...(typeof fee.searchHours === "number" ? { claimedSearchHours: fee.searchHours } : {}),
-    ...(typeof fee.reviewHours === "number" ? { claimedReviewHours: fee.reviewHours } : {}),
-    ...(typeof fee.duplicationPages === "number" ? { claimedDuplicationPages: fee.duplicationPages } : {}),
-    ...(typeof fee.hourlyRateCents === "number" ? { hourlyRateCents: fee.hourlyRateCents } : {}),
-    ...(rateRole(fee.rateRole) === undefined ? {} : { rateRole: rateRole(fee.rateRole) }),
-    ...(format(fee.format) === undefined ? {} : { format: format(fee.format) }),
-    ...(typeof fee.emailsReviewed === "number" ? { emailsReviewed: fee.emailsReviewed } : {}),
-    ...(typeof fee.extensiveUseAsserted === "boolean" ? { extensiveUseAsserted: fee.extensiveUseAsserted } : {}),
-    ...(typeof fee.depositCents === "number" ? { depositCents: fee.depositCents } : {}),
-    evidenceIds: ["ev_fee_context_001"]
-  };
+  const quote = feeQuoteFromRecord(fee);
+  if (quote === undefined) return undefined;
   const audit = packName === "florida-public-records" ? auditFloridaFee(quote) : auditFoiaFee(quote);
   return { regimeId: packName, feeAuditRef: hashAudit(audit), audit };
 }
 
-export function bindCorpusRead(input: {
+const emptyCorpusClient: HelixReadClient = {
+  async executeRead<R>(): Promise<R> {
+    return { passages: [], nodes: [] } as R;
+  }
+};
+
+export async function bindCorpusRead(input: {
   readonly runId: string;
   readonly taskId: string;
+  readonly databaseName: string;
   readonly terms: readonly string[];
-}): CorpusReadBinding {
+  readonly client?: HelixReadClient;
+}): Promise<CorpusReadBinding> {
   const request = investigationHarnessReadRequest({
     toolRequestId: `toolreq_${input.runId}_corpus`,
     residentAgentId: "agent_default",
     taskId: input.taskId,
     runId: input.runId,
-    databaseName: "synthetic-investigation"
+    databaseName: input.databaseName
   });
-  const result: HelixPassageQueryResult = {
-    databaseName: "synthetic-investigation",
-    terms: input.terms,
-    agency: null,
-    minAgencies: null,
-    summary: { hitCount: 0, agencyCount: 0, spansMinAgencies: null, hitsByAgency: [] },
-    hits: []
-  };
+  const result = await queryHelixPassages(input.client ?? emptyCorpusClient, {
+    databaseName: input.databaseName,
+    terms: input.terms.length > 0 ? input.terms : ["record"]
+  });
   const report = toHelixQueryReport(result, "local-context");
-  return { harnessToolId: request.toolId, helixReportHitCount: report.summary.hitCount };
+  return {
+    harnessToolId: request.toolId,
+    helixReportHitCount: report.summary.hitCount,
+    hits: report.hits
+  };
+}
+
+export function corpusTermsFromPacks(
+  packs: readonly { readonly ref: { readonly contextPackId: string }; readonly payload: unknown }[]
+): readonly string[] {
+  const evidence = packs.find((pack) => pack.ref.contextPackId === "evidence-summary.v1");
+  const items = record(evidence?.payload)?.items;
+  const words = (Array.isArray(items) ? items : []).flatMap((item) => {
+    const narrative = record(item)?.safeNarrative;
+    return typeof narrative === "string" ? narrative.split(/[^A-Za-z0-9]+/) : [];
+  }).map((word) => word.toLowerCase()).filter((word) => word.length >= 5);
+  return [...new Set(words)].slice(0, 6);
+}
+
+export function corpusHitIsInPrompt(hit: HelixPassageHit, promptText: string): boolean {
+  const core = hit.snippet.replace(/^\.\.\./, "").replace(/\.\.\.$/, "").trim();
+  return core.length > 0 && promptText.includes(core);
+}
+
+export function withStatutoryAuditSignals<T extends object>(
+  payload: T,
+  packName: string | undefined
+): T {
+  const source = payload as Record<string, unknown>;
+  const binding = bindDeterministicFeeAudit([
+    { ref: { contextPackId: "prr-read-model.v1" }, payload: source },
+    { ref: { contextPackId: "jurisdiction-pack-summary.v1" }, payload: { packName } }
+  ]);
+  if (binding === undefined) return payload;
+  const production = record(source.production) ?? {};
+  const stalling = record(production.stalling) ?? { possible: false, confirmed: false, signals: [] };
+  const signals = Array.isArray(stalling.signals) ? [...stalling.signals] : [];
+  for (const finding of binding.audit.findings) {
+    signals.push({ kind: `statutory-${finding.code}`, explanation: finding.explanation });
+  }
+  return {
+    ...payload,
+    production: {
+      ...production,
+      stalling: { ...stalling, signals }
+    }
+  } as T;
 }
 
 export function jurisdictionPackName(
@@ -101,8 +140,193 @@ export function jurisdictionPackName(
   return typeof name === "string" ? name : undefined;
 }
 
+export interface ResidentStatutoryReview {
+  readonly feeFindings: readonly string[];
+  readonly promptSentences: readonly string[];
+  readonly oversight: readonly string[];
+  readonly enforcementOptions: readonly string[];
+  readonly blockedGates: readonly string[];
+  readonly filingBlocked: boolean;
+  readonly impasse: boolean;
+  readonly addressee: string;
+}
+
+export function residentStatutoryReview(
+  packs: readonly { readonly ref: { readonly contextPackId: string }; readonly payload: unknown }[]
+): ResidentStatutoryReview {
+  const feeBinding = bindDeterministicFeeAudit(packs);
+  const packName = jurisdictionPackName(packs);
+  const corpus = corpusFromPacks(packs, feeBinding?.audit === undefined ? undefined : feeQuoteFromRecord(record(record(packs.find((pack) => pack.ref.contextPackId === "prr-read-model.v1")?.payload)?.fee) ?? {}));
+  const florida = packName === "florida-public-records";
+  const federal = packName === "us-federal-foia";
+  const feeFindings = (feeBinding?.audit.findings.map((finding) => finding.explanation).filter((text) => text.length > 0) ?? []).slice(0, 12);
+  if (corpus === undefined || (!florida && !federal)) {
+    return {
+      feeFindings: safeReviewLines(feeFindings),
+      promptSentences: safeReviewLines(feeFindings),
+      oversight: [],
+      enforcementOptions: [],
+      blockedGates: blockedGates({ approvalWaiting: false, impasse: false, filingBlocked: florida, legalReady: false }),
+      filingBlocked: florida,
+      impasse: false,
+      addressee: "records custodian"
+    };
+  }
+  const posture = trackNegotiation(corpus.correspondence, corpus.asOf);
+  const access = florida ? floridaAccess(corpus, posture) : foiaAccess(corpus, posture);
+  const exemptions = florida ? floridaExemptions(corpus) : foiaExemptions(corpus);
+  const production = florida ? floridaProduction(corpus, []) : foiaProduction(corpus, []);
+  const enforcement = access.impasse || florida
+    ? (florida ? floridaEnforcement(corpus, access, posture) : foiaEnforcement(corpus, access, posture))
+    : null;
+  const oversight = access.impasse || florida
+    ? (florida ? floridaOversight(corpus, posture) : foiaOversight(corpus, posture))
+    : null;
+  const filingBlocked = florida && enforcement?.filingBlocked === true;
+  return {
+    feeFindings: safeReviewLines(feeFindings),
+    promptSentences: safeReviewLines(feeFindings),
+    oversight: safeReviewLines(oversight?.offices.map((office) => office.office) ?? []).slice(0, 12),
+    enforcementOptions: safeReviewLines(enforcement?.options.map((option) => option.title) ?? []).slice(0, 12),
+    blockedGates: blockedGates({
+      approvalWaiting: false,
+      impasse: access.impasse,
+      filingBlocked,
+      legalReady: false
+    }),
+    filingBlocked,
+    impasse: access.impasse,
+    addressee: safeReviewLines([corpus.agency.custodianOffice ?? corpus.agency.name])[0] ?? "records custodian"
+  };
+}
+
+function safeReviewLines(values: readonly string[]): string[] {
+  return values.filter((value) => {
+    try {
+      assertAgentSecretSafeText(value, "statutory review");
+      return value.length > 0;
+    } catch {
+      return false;
+    }
+  });
+}
+
+function blockedGates(input: {
+  readonly approvalWaiting: boolean;
+  readonly impasse: boolean;
+  readonly filingBlocked: boolean;
+  readonly legalReady: boolean;
+}): readonly string[] {
+  const gates = ["send is blocked until a human approves."];
+  if (!input.legalReady) gates.push("legal escalation is not ready.");
+  if (input.impasse) gates.push("the file is at impasse and no external filing is authorized.");
+  if (input.filingBlocked) gates.push("section 119.12 filing is blocked while improper purpose is unanswered.");
+  return gates;
+}
+
+function corpusFromPacks(
+  packs: readonly { readonly ref: { readonly contextPackId: string }; readonly payload: unknown }[],
+  quote: FeeQuote | undefined
+): InvestigativeCorpus | undefined {
+  const readModel = record(packs.find((pack) => pack.ref.contextPackId === "prr-read-model.v1")?.payload);
+  const jurisdiction = record(packs.find((pack) => pack.ref.contextPackId === "jurisdiction-pack-summary.v1")?.payload);
+  const evidence = record(packs.find((pack) => pack.ref.contextPackId === "evidence-summary.v1")?.payload);
+  const packName = typeof jurisdiction?.packName === "string" ? jurisdiction.packName : undefined;
+  if (packName !== "us-federal-foia" && packName !== "florida-public-records") return undefined;
+  const lifecycle = record(readModel?.lifecycle);
+  const agencyName = typeof lifecycle?.agencyName === "string" ? lifecycle.agencyName : "records custodian";
+  const items = Array.isArray(evidence?.items) ? evidence.items : [];
+  const evidenceItems = items.flatMap((item) => {
+    const row = record(item);
+    const evidenceId = typeof row?.evidenceId === "string" ? row.evidenceId : undefined;
+    const contentHash = typeof row?.contentHash === "string" ? row.contentHash : undefined;
+    const summary = typeof row?.safeNarrative === "string" ? row.safeNarrative : undefined;
+    const eventId = typeof row?.ingestionEventId === "string" && row.ingestionEventId.startsWith("evt_")
+      ? row.ingestionEventId
+      : "evt_context_001";
+    if (evidenceId === undefined || contentHash === undefined || summary === undefined) return [];
+    return [{
+      evidenceId,
+      eventIds: [eventId],
+      contentHash,
+      recordClass: "other" as const,
+      summary,
+      entities: []
+    }];
+  });
+  const history = Array.isArray(readModel?.correspondenceHistory) ? readModel.correspondenceHistory : [];
+  const correspondence = history.flatMap((entry, index) => {
+    const row = record(entry);
+    const occurredAt = typeof row?.occurredAt === "string" ? row.occurredAt.slice(0, 10) : undefined;
+    const subject = typeof row?.subject === "string" ? row.subject : undefined;
+    if (occurredAt === undefined || subject === undefined || !/^\d{4}-\d{2}-\d{2}$/.test(occurredAt)) return [];
+    return [{
+      roundId: `round_pack_${index + 1}`,
+      direction: row?.direction === "outbound" ? "outbound" as const : "inbound" as const,
+      occurredOn: occurredAt,
+      posture: "request" as const,
+      summary: subject,
+      evidenceIds: evidenceItems.slice(0, 1).map((item) => item.evidenceId)
+    }];
+  }).filter((round) => round.evidenceIds.length > 0);
+  const parsed = investigativeCorpusSchema.safeParse({
+    investigationId: "inv_resident_pack",
+    jurisdictionId: packName,
+    agency: {
+      name: agencyName,
+      kind: packName === "florida-public-records" ? "florida-county-department" : "federal-agency"
+    },
+    asOf: "2026-07-10",
+    evidence: evidenceItems,
+    timeline: [],
+    contradictions: [],
+    graph: [],
+    correspondence,
+    ...(quote === undefined ? {} : { feeQuote: quote })
+  });
+  return parsed.success ? parsed.data : undefined;
+}
+
+function feeQuoteFromRecord(fee: Record<string, unknown> | undefined): FeeQuote | undefined {
+  if (fee === undefined || typeof fee.amountCents !== "number") return undefined;
+  const requesterCategory = requesterCategoryOf(fee.requesterCategory);
+  const evidenceIds = evidenceIdsOf(fee.evidenceIds);
+  if (requesterCategory === undefined || evidenceIds === undefined) return undefined;
+  const role = rateRole(fee.rateRole);
+  const medium = format(fee.format);
+  return {
+    amountCents: fee.amountCents,
+    requesterCategory,
+    itemized: fee.itemized === true,
+    evidenceIds,
+    ...(typeof fee.searchHours === "number" ? { claimedSearchHours: fee.searchHours } : {}),
+    ...(typeof fee.reviewHours === "number" ? { claimedReviewHours: fee.reviewHours } : {}),
+    ...(typeof fee.duplicationPages === "number" ? { claimedDuplicationPages: fee.duplicationPages } : {}),
+    ...(typeof fee.twoSided === "boolean" ? { twoSided: fee.twoSided } : {}),
+    ...(typeof fee.certifiedCopies === "number" ? { certifiedCopies: fee.certifiedCopies } : {}),
+    ...(typeof fee.hourlyRateCents === "number" ? { hourlyRateCents: fee.hourlyRateCents } : {}),
+    ...(role === undefined ? {} : { rateRole: role }),
+    ...(medium === undefined ? {} : { format: medium }),
+    ...(typeof fee.emailsReviewed === "number" ? { emailsReviewed: fee.emailsReviewed } : {}),
+    ...(typeof fee.extensiveUseAsserted === "boolean" ? { extensiveUseAsserted: fee.extensiveUseAsserted } : {}),
+    ...(typeof fee.depositCents === "number" ? { depositCents: fee.depositCents } : {})
+  };
+}
+
 function hashAudit(audit: FeeAudit): `sha256:${string}` {
   return `sha256:${createHash("sha256").update(JSON.stringify(audit)).digest("hex")}`;
+}
+
+function requesterCategoryOf(value: unknown): FeeQuote["requesterCategory"] | undefined {
+  return value === "news-media" || value === "educational-or-scientific" || value === "commercial" || value === "other"
+    ? value
+    : undefined;
+}
+
+function evidenceIdsOf(value: unknown): FeeQuote["evidenceIds"] | undefined {
+  if (!Array.isArray(value) || value.length === 0 || value.length > 24) return undefined;
+  const ids = value.filter((item): item is string => typeof item === "string" && /^ev_[a-zA-Z0-9_-]+$/.test(item));
+  return ids.length === value.length ? ids as FeeQuote["evidenceIds"] : undefined;
 }
 
 function rateRole(value: unknown): FeeQuote["rateRole"] | undefined {

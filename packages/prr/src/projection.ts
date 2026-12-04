@@ -65,6 +65,10 @@ export interface PrrFeeEstimateReadModel {
   readonly extensiveUseAsserted?: boolean | undefined;
   readonly itemized?: boolean | undefined;
   readonly depositCents?: number | undefined;
+  readonly twoSided?: boolean | undefined;
+  readonly certifiedCopies?: number | undefined;
+  readonly requesterCategory?: "news-media" | "educational-or-scientific" | "commercial" | "other" | undefined;
+  readonly evidenceIds?: readonly string[] | undefined;
 }
 
 export interface PrrScopeNarrowingReadModel {

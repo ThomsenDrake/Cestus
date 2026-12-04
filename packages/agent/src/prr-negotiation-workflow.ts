@@ -10,11 +10,15 @@ import { assertAgentSecretSafeText } from "./secret-safety.js";
 import { serializeContextPackPayload } from "./context-packs.js";
 import { buildSpecialistHandoffMaterial } from "./specialist-handoff-manifest.js";
 import { validateProductionSpecialistProviderOutput } from "./production-specialist-output-contracts.js";
+import type { HelixReadClient } from "../../helix-contrib/src/index.js";
 import {
   assertSpecialistHandoffGates,
   bindCorpusRead,
   bindDeterministicFeeAudit,
+  corpusHitIsInPrompt,
+  corpusTermsFromPacks,
   jurisdictionPackName,
+  residentStatutoryReview,
   specialistOutputCrossContaminated
 } from "./investigative-specialist-tools.js";
 import { createAgentToolGateway } from "./tool-gateway.js";
@@ -50,6 +54,8 @@ export interface RunPrrNegotiationWorkflowInput extends SpecialistRunnerBaseInpu
   readonly handoffAuthorityWitness?: MountedSpecialistHandoffAuthorityWitness;
   /** Mounted content-addressed handoff storage, distinct from derivative storage. */
   readonly handoffStore?: SpecialistHandoffManifestStore;
+  readonly corpusClient?: HelixReadClient;
+  readonly corpusDatabaseName?: string;
 }
 
 export interface RunPrrNegotiationWorkflowResult {
@@ -108,6 +114,21 @@ export async function runPrrNegotiationWorkflow(
     return blockedPrrContextHandoff(input, prepared.contextPackRefs);
   }
   const invocationId = `inv_${input.runId}_prr_negotiation`;
+  const resolvedBeforeModel = prepared.promptArtifact.resolvedContextPacks ?? [];
+  const statutory = residentStatutoryReview(resolvedBeforeModel);
+  if (statutory.promptSentences.some((sentence) => !prepared.promptArtifact.text.includes(sentence))) {
+    return blockedPrrContextHandoff(input, prepared.contextPackRefs);
+  }
+  const corpusRead = await bindCorpusRead({
+    runId: input.runId,
+    taskId: input.taskId,
+    databaseName: input.corpusDatabaseName ?? "ws_local_corpus",
+    terms: corpusTermsFromPacks(resolvedBeforeModel),
+    ...(input.corpusClient === undefined ? {} : { client: input.corpusClient })
+  });
+  if (corpusRead.hits.some((hit) => !corpusHitIsInPrompt(hit, prepared.promptArtifact.text))) {
+    return blockedPrrContextHandoff(input, prepared.contextPackRefs);
+  }
   const invocation = await invokeSpecialistModel(runnerInput, prepared, invocationId);
   const output = parseModelOutput(invocation.outputText);
   if (output === undefined) {
@@ -121,7 +142,6 @@ export async function runPrrNegotiationWorkflow(
     return await failedModelOutputResult(input, prepared, invocation.eventIds);
   }
   const feeBinding = bindDeterministicFeeAudit(resolvedPacks);
-  const corpusRead = bindCorpusRead({ runId: input.runId, taskId: input.taskId, terms: [] });
   const draftPayload = {
     schemaVersion: "prr-negotiation-handoff.v1",
     artifactKind: "correspondence-draft-artifact",
@@ -151,7 +171,7 @@ export async function runPrrNegotiationWorkflow(
     ...(output.impasse ? { impasse: true } : {}),
     ...(output.enforcementOptions.length === 0 ? {} : { enforcementOptions: output.enforcementOptions.map((option) => ({ ...option })) }),
     ...(output.oversightOffices.length === 0 ? {} : { oversightOffices: output.oversightOffices.map((office) => ({ ...office })) }),
-    corpusRead
+    corpusRead: { harnessToolId: corpusRead.harnessToolId, helixReportHitCount: corpusRead.helixReportHitCount }
   };
   let draftArtifact: Awaited<ReturnType<typeof writeSpecialistDerivativeArtifact>>;
   try {
@@ -184,12 +204,18 @@ export async function runPrrNegotiationWorkflow(
     ? await requestFollowUpApproval(input, followUpPreflight, output.citedRuleRefs)
     : undefined;
   const outputArtifacts = prrNegotiationDraftOutputArtifacts(input, draftHash, {
-    drafts: [],
-    feeFindings: (feeBinding?.audit.findings.map((finding) => finding.explanation).filter((text) => text.length > 0) ?? []).slice(0, 12),
+    drafts: [{
+      draftId: `draft_${input.correspondenceId}`,
+      addressee: statutory.addressee,
+      body: output.draftSummary
+    }],
+    feeFindings: statutory.feeFindings,
     ...(output.costStrategy === undefined ? {} : { costStrategy: `${output.costStrategy.recommendation}: ${output.costStrategy.tradeoff}` }),
-    oversight: output.oversightOffices.map((office) => office.name),
-    enforcementOptions: output.enforcementOptions.map((option) => option.label),
-    blockedGates: ["send is blocked until a human approves.", "legal escalation is not ready."]
+    oversight: statutory.oversight.length > 0 ? statutory.oversight : output.oversightOffices.map((office) => office.name),
+    enforcementOptions: statutory.enforcementOptions.length > 0
+      ? statutory.enforcementOptions
+      : output.enforcementOptions.map((option) => option.label),
+    blockedGates: statutory.blockedGates
   });
   if (approval !== undefined) {
     const handoff = waitingForApprovalPrrHandoff(input, prepared, outputArtifacts, toolRequestId);

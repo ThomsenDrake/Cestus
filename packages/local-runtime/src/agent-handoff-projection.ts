@@ -92,6 +92,7 @@ export interface SafeHandoffArtifactRef {
   readonly schemaId: string;
   readonly artifactHash: ContentHash;
   readonly safeSummary: string;
+  readonly investigativeReview?: SpecialistOutputArtifactRef["investigativeReview"];
 }
 
 export interface SafeApprovalRequirement {
@@ -774,7 +775,17 @@ function freezeArtifact(artifact: SpecialistOutputArtifactRef): SafeHandoffArtif
     artifactKind: artifact.artifactKind,
     schemaId: artifact.schemaId,
     artifactHash: artifact.artifactHash,
-    safeSummary: artifact.safeSummary
+    safeSummary: artifact.safeSummary,
+    ...(artifact.investigativeReview === undefined ? {} : {
+      investigativeReview: Object.freeze({
+        drafts: Object.freeze(artifact.investigativeReview.drafts.map((draft) => Object.freeze({ ...draft }))),
+        feeFindings: Object.freeze([...artifact.investigativeReview.feeFindings]),
+        ...(artifact.investigativeReview.costStrategy === undefined ? {} : { costStrategy: artifact.investigativeReview.costStrategy }),
+        oversight: Object.freeze([...artifact.investigativeReview.oversight]),
+        enforcementOptions: Object.freeze([...artifact.investigativeReview.enforcementOptions]),
+        blockedGates: Object.freeze([...artifact.investigativeReview.blockedGates])
+      })
+    })
   });
 }
 

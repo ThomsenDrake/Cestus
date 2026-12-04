@@ -187,6 +187,8 @@ describe("PRR negotiation workflow", () => {
     expect(result.handoff.outputArtifacts).toEqual(expect.arrayContaining([
       expect.objectContaining({ artifactKind: "correspondence-draft-artifact", schemaId: "prr-negotiation-handoff.v1" })
     ]));
+    expect(result.handoff.outputArtifacts[0]?.investigativeReview?.drafts[0]?.body).toMatch(/human review/i);
+    expect(result.handoff.outputArtifacts[0]?.investigativeReview?.blockedGates.join(" ")).toMatch(/send is blocked until a human approves/i);
     const draftHash = result.handoff.outputArtifacts[0]!.artifactHash;
     const draftPayload = JSON.parse((await derivativeStore.get(draftHash)).toString("utf8"));
     expect(draftPayload).toMatchObject({

@@ -1644,6 +1644,7 @@ const residentLoopGatewayLogicalLocatorV2Schema = z.object({
 const residentLoopV2AwaitingApprovalCheckpointSchema = z.object({
   authorizationKind: z.literal("awaiting-human-approval"),
   orchestrationCheckpointEventId: eventIdSchema,
+  logicalLocator: residentLoopGatewayLogicalLocatorV2Schema.optional(),
   requestEventId: eventIdSchema,
   resumptionDeadlineAt: z.string().datetime(),
   nextSafeAction: secretSafeStringSchema.min(1)
@@ -1729,14 +1730,25 @@ const agentResidentLoopSuspendedV2PayloadSchema = residentLoopV2BindingSchema.ex
   ) {
     ctx.addIssue({ code: "custom", path: ["checkpoint"], message: "ordinary resident suspension requires not-applicable gateway authority" });
   }
-  if (kind === "effect-outcome-unknown-automatic" || kind === "effect-outcome-unknown-human") {
+  if (
+    (kind === "awaiting-human-approval" && value.checkpoint.logicalLocator !== undefined) ||
+    kind === "effect-outcome-unknown-automatic" ||
+    kind === "effect-outcome-unknown-human"
+  ) {
     const locator = value.checkpoint.logicalLocator;
+    if (locator === undefined) {
+      ctx.addIssue({ code: "custom", path: ["checkpoint", "logicalLocator"], message: "checkpoint locator is required for this authority" });
+      return;
+    }
     for (const field of ["workspaceId", "residentAgentId", "taskId", "attemptId", "runId", "planId", "planRevision"] as const) {
       if (locator[field] !== value[field]) {
         ctx.addIssue({ code: "custom", path: ["checkpoint", "logicalLocator", field], message: "unknown effect locator must preserve loop identity" });
       }
     }
-    if (locator.executionCapabilityHash !== value.checkpoint.executionCapabilityHash) {
+    if (
+      (kind === "effect-outcome-unknown-automatic" || kind === "effect-outcome-unknown-human") &&
+      locator.executionCapabilityHash !== value.checkpoint.executionCapabilityHash
+    ) {
       ctx.addIssue({
         code: "custom",
         path: ["checkpoint", "executionCapabilityHash"],

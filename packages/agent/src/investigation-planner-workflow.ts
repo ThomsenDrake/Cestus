@@ -8,9 +8,12 @@ import {
 } from "./specialist-handoff-manifest.js";
 import type { KnowledgeEvent, KnowledgeEventOf } from "../../ontology/src/contracts.js";
 import { validateProductionSpecialistProviderOutput } from "./production-specialist-output-contracts.js";
+import type { HelixReadClient } from "../../helix-contrib/src/index.js";
 import {
   assertSpecialistHandoffGates,
   bindCorpusRead,
+  corpusHitIsInPrompt,
+  corpusTermsFromPacks,
   jurisdictionPackName,
   specialistOutputCrossContaminated
 } from "./investigative-specialist-tools.js";
@@ -43,6 +46,8 @@ export interface RunInvestigationPlannerWorkflowInput extends SpecialistRunnerBa
   readonly handoffStore?: SpecialistHandoffManifestStore;
   /** Factory-injected opaque authority for one exact V2 task/run handoff lifecycle. */
   readonly handoffAuthorityWitness?: MountedSpecialistHandoffAuthorityWitness | undefined;
+  readonly corpusClient?: HelixReadClient;
+  readonly corpusDatabaseName?: string;
 }
 
 export interface InvestigationPlannerWorkflowDiagnostic {
@@ -130,6 +135,17 @@ export async function runInvestigationPlannerWorkflow(
   }
 
   const invocationId = `inv_${input.runId}_investigation_planner`;
+  const plannerPacks = prepared.promptArtifact.resolvedContextPacks ?? [];
+  const corpusRead = await bindCorpusRead({
+    runId: input.runId,
+    taskId: input.taskId,
+    databaseName: input.corpusDatabaseName ?? "ws_local_corpus",
+    terms: corpusTermsFromPacks(plannerPacks),
+    ...(input.corpusClient === undefined ? {} : { client: input.corpusClient })
+  });
+  if (corpusRead.hits.some((hit) => !corpusHitIsInPrompt(hit, prepared.promptArtifact.text))) {
+    return blockedHandoff(input, "Local corpus hits are not in the rendered specialist prompt.");
+  }
   const invocation = await invokeSpecialistModel(input, prepared, invocationId);
   const output = parseModelOutput(invocation.outputText);
   if (output === undefined) {
@@ -142,11 +158,6 @@ export async function runInvestigationPlannerWorkflow(
   if (specialistOutputCrossContaminated(jurisdictionPackName(resolvedPacks), output)) {
     return await failedPlannerReferenceResult(input, prepared, invocation.eventIds);
   }
-  const corpusRead = bindCorpusRead({
-    runId: input.runId,
-    taskId: input.taskId,
-    terms: output.contentHashRefs
-  });
   const artifactPayload = {
     schemaVersion: "investigation-planner-handoff.v1",
     runId: input.runId,
@@ -191,7 +202,7 @@ export async function runInvestigationPlannerWorkflow(
       evidenceRefs: [...action.evidenceRefs]
     })) }),
     ...(output.contentHashRefs.length === 0 ? {} : { contentHashRefs: [...output.contentHashRefs] }),
-    corpusRead,
+    corpusRead: { harnessToolId: corpusRead.harnessToolId, helixReportHitCount: corpusRead.helixReportHitCount },
     sourceEventIds: [...sourceEventIds],
     contextPackRefs: prepared.contextPackRefs,
     promptArtifactHash: prepared.promptArtifact.manifest.inputArtifactHash

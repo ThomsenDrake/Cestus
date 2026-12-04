@@ -123,6 +123,7 @@ export function prepareInvestigativeBrief(
     statute: regime.rulebook.statute,
     rulebook: regime.rulebook,
     examinedEvidenceCount: grounded.length,
+    examinedEvidenceSummaries: grounded.map((item) => item.summary),
     omittedBySafetyCap: 0,
     ungroundedOmissions,
     gaps: annotated,
