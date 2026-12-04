@@ -578,44 +578,45 @@ async function completeFromReplay(
   ) {
     throw unavailable();
   }
-  if (replay.toolSteps.length !== 1) {
-    validateResidentEventChain(replay.events);
-    const planEvent = replay.events[0];
-    const resultEvent = replay.events[replay.events.length - 1];
-    if (planEvent === undefined || resultEvent === undefined) throw unavailable();
-    validateDurableReplayPlan(eventPayload(planEvent), proposedPlan);
-    if (requiredText(resultEvent, "type") !== "agent.resident-loop.result.recorded.v2") throw unavailable();
-    return resultEvent;
+  const stepCount = replay.toolSteps.length;
+  const planEvent = replay.events[0];
+  const contextObservation = replay.events[1];
+  const resultEvent = replay.events[replay.events.length - 1];
+  if (planEvent === undefined || contextObservation === undefined || resultEvent === undefined) {
+    throw unavailable();
   }
-  const [planEvent, firstObservation, toolEvent, finalObservation, resultEvent] =
-    replay.events;
-  if (
-    planEvent === undefined ||
-    firstObservation === undefined ||
-    toolEvent === undefined ||
-    finalObservation === undefined ||
-    resultEvent === undefined ||
-    requiredText(planEvent, "type") !== "agent.resident-plan.recorded.v2" ||
-    requiredText(firstObservation, "type") !==
-      "agent.resident-observation.recorded.v2" ||
-    requiredText(toolEvent, "type") !== "agent.resident-tool-step.recorded.v2" ||
-    requiredText(finalObservation, "type") !==
-      "agent.resident-observation.recorded.v2" ||
-    requiredText(resultEvent, "type") !==
-      "agent.resident-loop.result.recorded.v2"
-  ) {
+  const expectedTypes = [
+    "agent.resident-plan.recorded.v2",
+    "agent.resident-observation.recorded.v2"
+  ];
+  for (let index = 0; index < stepCount; index += 1) {
+    expectedTypes.push(
+      "agent.resident-tool-step.recorded.v2",
+      "agent.resident-observation.recorded.v2"
+    );
+  }
+  expectedTypes.push("agent.resident-loop.result.recorded.v2");
+  if (!sameCanonical(replay.events.map((event) => requiredText(event, "type")), expectedTypes)) {
     throw unavailable();
   }
   validateResidentEventChain(replay.events);
   const durablePlan = eventPayload(planEvent);
   validateDurableReplayPlan(durablePlan, proposedPlan);
-  validateCompletedReplayPayloads(
-    durablePlan,
-    planEvent,
-    firstObservation,
-    toolEvent,
-    finalObservation
-  );
+  let finalObservation = contextObservation;
+  for (let index = 0; index < stepCount; index += 1) {
+    const toolEvent = replay.events[2 + index * 2];
+    const observationEvent = replay.events[3 + index * 2];
+    if (toolEvent === undefined || observationEvent === undefined) throw unavailable();
+    validateCompletedReplayPayloads(
+      durablePlan,
+      planEvent,
+      index === 0 ? contextObservation : observationEvent,
+      toolEvent,
+      observationEvent,
+      index
+    );
+    finalObservation = observationEvent;
+  }
   const resultPayload = eventPayload(resultEvent);
   const expectedResultPayload = completedResultPayload(
     durablePlan,
@@ -1179,22 +1180,25 @@ function validateCompletedReplayPayloads(
   planEvent: DataRecord,
   firstObservation: DataRecord,
   toolEvent: DataRecord,
-  finalObservation: DataRecord
+  finalObservation: DataRecord,
+  stepIndex = 0
 ): void {
-  const firstPayload = eventPayload(firstObservation);
-  if (!sameCanonical(
-    firstPayload,
-    contextObservationPayload(
-      durablePlan,
-      planEvent,
-      requiredRecord(firstPayload, "budget")
-    )
-  )) {
-    throw unavailable();
+  if (stepIndex === 0) {
+    const firstPayload = eventPayload(firstObservation);
+    if (!sameCanonical(
+      firstPayload,
+      contextObservationPayload(
+        durablePlan,
+        planEvent,
+        requiredRecord(firstPayload, "budget")
+      )
+    )) {
+      throw unavailable();
+    }
   }
 
   const durableStep = requiredRecordValue(
-    requiredArray(durablePlan, "steps")[0]
+    requiredArray(durablePlan, "steps")[stepIndex]
   );
   const toolPayload = eventPayload(toolEvent);
   const gatewayReadbacks = requiredRecord(toolPayload, "gatewayReadbacks");

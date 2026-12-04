@@ -38,15 +38,14 @@ export function findStructuralGaps(corpus: InvestigativeCorpus, evidence: readon
 
   for (const item of evidence) {
     if ((item.recordClass === "payment" || item.recordClass === "invoice") && !hasInstrument(item)) {
-      const party = item.entities[0] ?? "the payee";
       gaps.push({
         id: `gap_${item.evidenceId}_instrument`,
         code: "payment-without-instrument",
-        hypothesis: `A disbursement to ${party} has no contract, purchase order, or sole-source record in the examined corpus.`,
-        confirmingChanges: "A linked instrument identifies who authorized the payment.",
-        falsifyingChanges: "The disbursement remains without an instrument in the corpus.",
-        custodianHint: "Finance or the clerk who cuts the payment",
-        recordSystem: item.systemOfRecord ?? "financial system voucher packet",
+        hypothesis: `Missing linked instrument for ${item.evidenceId}.`,
+        confirmingChanges: "A linked instrument record is present in the corpus.",
+        falsifyingChanges: "The corpus still has no linked instrument.",
+        custodianHint: "unspecified",
+        recordSystem: item.systemOfRecord ?? "unspecified",
         sensitivity: "structured-low-exemption",
         ...provenance([item])
       });

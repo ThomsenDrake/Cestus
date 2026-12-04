@@ -66,6 +66,41 @@ describe("AgentRunCockpit", () => {
     expect(within(region).getByText(/no selected-run handoff artifacts are available yet/i)).toBeInTheDocument();
   });
 
+  it("renders typed PRR drafts, fee findings, cost strategy, oversight, enforcement, and blocked gates", () => {
+    const cockpit = cockpitFixture();
+    const selectedRun = cockpit.selectedRun;
+    if (selectedRun?.handoff === undefined) throw new Error("fixture missing handoff");
+    const reviewed = {
+      ...cockpit,
+      selectedRun: {
+        ...selectedRun,
+        handoff: {
+          ...selectedRun.handoff,
+          outputArtifacts: selectedRun.handoff.outputArtifacts.map((artifact, index) => index === 0 ? {
+            ...artifact,
+            investigativeReview: {
+              drafts: [{ draftId: "draft_fee_review", addressee: "Records custodian", body: "Please itemize the copy charge. This draft has not been sent." }],
+              feeFindings: ["The quote is not itemized."],
+              costStrategy: "two-stage-header-log: ask for headers before body review",
+              oversight: ["Office of Government Information Services"],
+              enforcementOptions: ["Administrative appeal remains a human filing."],
+              blockedGates: ["PRR send is blocked until a human approves.", "Legal escalation is not ready."]
+            }
+          } : artifact)
+        }
+      }
+    };
+    render(<AgentRunCockpit cockpit={reviewed} />);
+    const region = screen.getByRole("region", { name: "Agent run cockpit" });
+    fireEvent.click(within(region).getByRole("tab", { name: "Handoff" }));
+    expect(within(region).getByRole("region", { name: "PRR draft draft_fee_review" })).toHaveTextContent("Please itemize the copy charge");
+    expect(within(region).getByRole("list", { name: "Fee findings" })).toHaveTextContent("The quote is not itemized.");
+    expect(within(region).getByLabelText("Cost strategy")).toHaveTextContent("two-stage-header-log");
+    expect(within(region).getByRole("list", { name: "Oversight offices" })).toHaveTextContent("Office of Government Information Services");
+    expect(within(region).getByRole("list", { name: "Enforcement options" })).toHaveTextContent("Administrative appeal remains a human filing.");
+    expect(within(region).getByRole("list", { name: "Blocked gates" })).toHaveTextContent("Legal escalation is not ready.");
+  });
+
   it("wraps section header meta values instead of truncating them", () => {
     const longRunId = `run_${"a".repeat(80)}`;
     render(<AgentRunCockpit cockpit={cockpitFixture({ selectedRunId: longRunId })} />);

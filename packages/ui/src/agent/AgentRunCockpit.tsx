@@ -489,6 +489,46 @@ export function AgentRunCockpit({
                           <div className="min-w-0">
                             <p className="break-all font-mono text-base text-[var(--signal-cyan)] sm:text-sm">{artifact.artifactHash}</p>
                             <p className="mt-1 text-base text-[var(--muted-amber)] sm:text-sm">{artifact.safeSummary}</p>
+                            {artifact.investigativeReview === undefined ? null : (
+                              <div className="mt-3 space-y-2" aria-label="Investigative review">
+                                {artifact.investigativeReview.drafts.map((draft) => (
+                                  <section key={draft.draftId} aria-label={`PRR draft ${draft.draftId}`}>
+                                    <p className="font-mono text-base text-[var(--signal-cyan)] sm:text-sm">{draft.draftId}</p>
+                                    <p className="text-base text-[var(--paper-light)] sm:text-sm">{draft.addressee}</p>
+                                    <p className="whitespace-pre-wrap text-base text-[var(--paper-light)] sm:text-sm">{draft.body}</p>
+                                  </section>
+                                ))}
+                                {artifact.investigativeReview.feeFindings.length === 0 ? null : (
+                                  <ul aria-label="Fee findings">
+                                    {artifact.investigativeReview.feeFindings.map((finding) => (
+                                      <li key={finding} className="text-base text-[var(--paper-light)] sm:text-sm">{finding}</li>
+                                    ))}
+                                  </ul>
+                                )}
+                                {artifact.investigativeReview.costStrategy === undefined ? null : (
+                                  <p aria-label="Cost strategy" className="text-base text-[var(--paper-light)] sm:text-sm">{artifact.investigativeReview.costStrategy}</p>
+                                )}
+                                {artifact.investigativeReview.oversight.length === 0 ? null : (
+                                  <ul aria-label="Oversight offices">
+                                    {artifact.investigativeReview.oversight.map((office) => (
+                                      <li key={office} className="text-base text-[var(--paper-light)] sm:text-sm">{office}</li>
+                                    ))}
+                                  </ul>
+                                )}
+                                {artifact.investigativeReview.enforcementOptions.length === 0 ? null : (
+                                  <ul aria-label="Enforcement options">
+                                    {artifact.investigativeReview.enforcementOptions.map((option) => (
+                                      <li key={option} className="text-base text-[var(--paper-light)] sm:text-sm">{option}</li>
+                                    ))}
+                                  </ul>
+                                )}
+                                <ul aria-label="Blocked gates">
+                                  {artifact.investigativeReview.blockedGates.map((gate) => (
+                                    <li key={gate} className="text-base text-[var(--muted-amber)] sm:text-sm">{gate}</li>
+                                  ))}
+                                </ul>
+                              </div>
+                            )}
                           </div>
                         </li>
                       ))}

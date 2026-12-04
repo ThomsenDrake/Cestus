@@ -93,7 +93,7 @@ const hasHiddenLocalPath = (value: string) =>
   /\b[a-z]:[\\/]Users[\\/][^\\/\s]+(?:[\\/][^\\/\s]+)*/i.test(value);
 const hasAuthenticationHeader = (value: string) =>
   /\b(?:authorization|proxy-authorization|authentication|auth|cookie|set-cookie|(?:x-)?(?:api[-_]?key|auth(?:entication)?|access[-_]?token|session(?:[-_]?id)?|token))\s*[:=]/i.test(value);
-const safeText = (label: string) => z.string().min(1).max(2_000).superRefine((value, ctx) => {
+const safeText = (label: string, maxLength = 2_000) => z.string().min(1).max(maxLength).superRefine((value, ctx) => {
   try {
     assertAgentSecretSafeText(value, label);
   } catch {
@@ -113,7 +113,7 @@ const safeText = (label: string) => z.string().min(1).max(2_000).superRefine((va
   }
 });
 const shortSafeText = (label: string) => safeText(label).max(500);
-const investigativeText = (label: string) => safeText(label).max(10_000);
+const investigativeText = (label: string) => safeText(label, 10_000);
 const sourcedNarrativeGovernedMorphology = /\b(?:accept(?:s|ed|ing)?|acceptance|reject(?:s|ed|ing)?|rejection|contest(?:s|ed|ing)?|contestation|supersed(?:e|es|ed|ing)|supersession|re[\s-]?link(?:s|ed|ing)?|finaliz(?:e|es|ed|ing)|finalization)\b/i;
 const sourcedNarrativeMatchView = (value: string) =>
   value.normalize("NFKC").replace(/[\p{P}\p{M}\p{Cf}]+/gu, "");
@@ -173,7 +173,31 @@ const prrNegotiationReviewOutputSchema = z.object({
   }).strict()).max(24).default([]),
   feeOrStallingSignals: z.array(investigativeText("PRR negotiation fee or stalling signal")).max(24),
   unresolvedQuestions: z.array(investigativeText("PRR negotiation unresolved question")).max(24),
-  legalPressureNotes: z.array(investigativeText("PRR negotiation legal-pressure review note")).max(24).default([])
+  legalPressureNotes: z.array(investigativeText("PRR negotiation legal-pressure review note")).max(24).default([]),
+  feeAuditRef: hash.optional(),
+  costStrategy: z.object({
+    recommendation: z.enum(["native-electronic", "native-trough", "two-stage-header-log", "staged-series", "inspect-before-copying", "paper-schedule"]),
+    rejected: z.array(investigativeText("rejected production")).max(12).default([]),
+    tradeoff: investigativeText("cost strategy tradeoff"),
+    citedRuleRefs: z.array(ref).max(12)
+  }).strict().optional(),
+  rounds: z.array(z.object({
+    roundId: id("round_"),
+    direction: z.enum(["inbound", "outbound"]),
+    summary: investigativeText("correspondence round summary")
+  }).strict()).max(24).default([]),
+  impasse: z.boolean().default(false),
+  enforcementOptions: z.array(z.object({
+    optionId: id("enf_"),
+    label: investigativeText("enforcement option label"),
+    filingBlocked: z.literal(true),
+    externalEffect: z.literal("none")
+  }).strict()).max(12).default([]),
+  oversightOffices: z.array(z.object({
+    officeId: id("office_"),
+    name: investigativeText("oversight office name"),
+    contactByAgent: z.literal(false)
+  }).strict()).max(12).default([])
 }).strict();
 
 const evidenceTriageClassifyOutputSchema = z.object({
@@ -266,7 +290,13 @@ const investigationPlannerNextStepsOutputSchema = z.object({
     status: z.literal("draft-for-human-review"),
     externalEffect: z.literal("none")
   }).strict()).max(12).default([]),
-  safeNextSteps: z.array(investigativeText("investigation safe next step")).max(24).default([])
+  safeNextSteps: z.array(investigativeText("investigation safe next step")).max(24).default([]),
+  researchActions: z.array(z.object({
+    actionId: id("research_"),
+    summary: investigativeText("research action summary"),
+    evidenceRefs: z.array(ref).max(24)
+  }).strict()).max(24).default([]),
+  contentHashRefs: z.array(hash).max(24).default([])
 }).strict();
 
 const reportBuilderPacketDraftOutputSchema = z.object({

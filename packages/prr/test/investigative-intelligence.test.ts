@@ -110,7 +110,8 @@ describe("federal FOIA investigative strategy", () => {
       }]
     }));
     const gap = brief.gaps.find((item) => item.code === "payment-without-instrument");
-    expect(gap?.hypothesis).toMatch(/no contract, purchase order, or sole-source record/i);
+    expect(gap?.hypothesis).toMatch(/Missing linked instrument/i);
+    expect(gap?.recordSystem).not.toMatch(/voucher packet/i);
     expect(gap?.sourceSummaries.join(" ")).toContain("Check 4419");
     expect(gap?.drafts[0]?.body).toMatch(/narrowing/i);
     expect(brief.access.impasseReasons.join(" ")).toMatch(/narrowing/i);

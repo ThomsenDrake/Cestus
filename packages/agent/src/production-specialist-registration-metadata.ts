@@ -31,7 +31,7 @@ export interface ProductionSpecialistPromptRegistration {
   readonly rendererVersion: 1;
   readonly rendererHash: `sha256:${string}`;
   readonly providerOutputSchemaId: string;
-  readonly providerOutputSchemaVersion: 1;
+  readonly providerOutputSchemaVersion: number;
   readonly handoffSchemaId: string;
   readonly handoffSchemaVersion: 1;
   readonly contextRequirements: readonly ProductionContextRequirement[];
@@ -69,7 +69,8 @@ const registration = (
   providerOutputSchemaId: string,
   contextRequirements: readonly ProductionContextRequirement[],
   allowedOmissions: readonly ProductionPromptOmissionCategory[],
-  rendererHash: `sha256:${string}`
+  rendererHash: `sha256:${string}`,
+  providerOutputSchemaVersion = 1
 ): ProductionSpecialistPromptRegistration => Object.freeze({
   runType,
   promptTemplateId,
@@ -78,7 +79,7 @@ const registration = (
   rendererVersion: 1,
   rendererHash,
   providerOutputSchemaId,
-  providerOutputSchemaVersion: 1,
+  providerOutputSchemaVersion,
   handoffSchemaId: `${runType}-handoff.v1`,
   handoffSchemaVersion: 1,
   contextRequirements,
@@ -88,12 +89,12 @@ const registration = (
 });
 
 export const productionSpecialistPromptRegistrations: readonly ProductionSpecialistPromptRegistration[] = Object.freeze([
-  registration("prr-negotiation", "prr-negotiation.review.v1", "prr-negotiation.review-output.v1", always(["prr-read-model.v1", "jurisdiction-pack-summary.v1", "governance-locks.v1", "evidence-summary.v1", "agent-memory-summary.v1", "task-run-history.v1", "workspace-runtime-status.v1"]), standardAllowedOmissions, "sha256:102bf49d162ceb31eb60725573b1da91b7c42f2103ea1cb9c26512d37774626c"),
-  registration("evidence-triage", "evidence-triage.classify.v1", "evidence-triage.classify-output.v1", withConditionalPrr(["evidence-summary.v1", "governance-locks.v1", "accepted-graph-projection.v1", "agent-memory-summary.v1", "task-run-history.v1", "workspace-runtime-status.v1"]), conditionalPrrAllowedOmissions, "sha256:4a22f1fe3f86d3083fd791b5913fbe300967d6057387fb7eccdac1345d62d2b7"),
-  registration("timeline-builder", "timeline-builder.sourced-timeline.v1", "timeline-builder.sourced-timeline-output.v1", withConditionalPrr(["accepted-graph-projection.v1", "evidence-summary.v1", "governance-locks.v1", "agent-memory-summary.v1", "task-run-history.v1", "workspace-runtime-status.v1"]), conditionalPrrAllowedOmissions, "sha256:b25296f67521a7f5918ac22e7ce64990118c57b507b8e4d6c72d148903e35ef3"),
-  registration("contradiction-finder", "contradiction-finder.candidates.v1", "contradiction-finder.candidates-output.v1", withConditionalPrr(["accepted-graph-projection.v1", "evidence-summary.v1", "timeline-draft-summary.v1", "governance-locks.v1", "agent-memory-summary.v1", "task-run-history.v1", "workspace-runtime-status.v1"]), conditionalPrrAllowedOmissions, "sha256:47fbc48e4ec482a9e231f4b8bf403cb03dfe29c92cd498d55e77ec26f16df642"),
-  registration("investigation-planner", "investigation-planner.next-steps.v1", "investigation-planner.next-steps-output.v1", withConditionalPrr(["accepted-graph-projection.v1", "evidence-summary.v1", "timeline-draft-summary.v1", "contradiction-candidate-summary.v1", "governance-locks.v1", "agent-memory-summary.v1", "task-run-history.v1", "workspace-runtime-status.v1"]), conditionalPrrAllowedOmissions, "sha256:9ded557ba17f4e788f2c0a1dbb87c08db5a471c77aff33cc5840da747b624139"),
-  registration("report-builder", "report-builder.packet-draft.v1", "report-builder.packet-draft-output.v1", withConditionalPrr(["accepted-graph-projection.v1", "evidence-summary.v1", "timeline-draft-summary.v1", "contradiction-candidate-summary.v1", "governance-locks.v1", "agent-memory-summary.v1", "task-run-history.v1", "workspace-runtime-status.v1"]), conditionalPrrAllowedOmissions, "sha256:ca4168666205feecd764f412a8363e3331ac1221e32427d53a4dc8e5c1f66643")
+  registration("prr-negotiation", "prr-negotiation.review.v1", "prr-negotiation.review-output.v1", always(["prr-read-model.v1", "jurisdiction-pack-summary.v1", "governance-locks.v1", "evidence-summary.v1", "agent-memory-summary.v1", "task-run-history.v1", "workspace-runtime-status.v1"]), standardAllowedOmissions, "sha256:07b89b7566bf15baa230f8a24bae9119298c9edd9c6c199b78e1b31653485f0a", 2),
+  registration("evidence-triage", "evidence-triage.classify.v1", "evidence-triage.classify-output.v1", withConditionalPrr(["evidence-summary.v1", "governance-locks.v1", "accepted-graph-projection.v1", "agent-memory-summary.v1", "task-run-history.v1", "workspace-runtime-status.v1"]), conditionalPrrAllowedOmissions, "sha256:140045d0317d023ea8faf5e2b656b8b1594484876aafcc15d1321f291311d99b"),
+  registration("timeline-builder", "timeline-builder.sourced-timeline.v1", "timeline-builder.sourced-timeline-output.v1", withConditionalPrr(["accepted-graph-projection.v1", "evidence-summary.v1", "governance-locks.v1", "agent-memory-summary.v1", "task-run-history.v1", "workspace-runtime-status.v1"]), conditionalPrrAllowedOmissions, "sha256:6270f1b2507a7f6f3693956b2f716d12fe48a1dcc7f8e29c8ff551175aaa3807"),
+  registration("contradiction-finder", "contradiction-finder.candidates.v1", "contradiction-finder.candidates-output.v1", withConditionalPrr(["accepted-graph-projection.v1", "evidence-summary.v1", "timeline-draft-summary.v1", "governance-locks.v1", "agent-memory-summary.v1", "task-run-history.v1", "workspace-runtime-status.v1"]), conditionalPrrAllowedOmissions, "sha256:b60e3bbd6e0ece6acf352ab927df53774f6cecf546add9f2a180ba5fc1a039ea"),
+  registration("investigation-planner", "investigation-planner.next-steps.v1", "investigation-planner.next-steps-output.v1", withConditionalPrr(["accepted-graph-projection.v1", "evidence-summary.v1", "timeline-draft-summary.v1", "contradiction-candidate-summary.v1", "governance-locks.v1", "agent-memory-summary.v1", "task-run-history.v1", "workspace-runtime-status.v1"]), conditionalPrrAllowedOmissions, "sha256:238bfe4661f6ea1648d2f9bc1b7d768768425048e92961b701bf538d7b2643f8", 2),
+  registration("report-builder", "report-builder.packet-draft.v1", "report-builder.packet-draft-output.v1", withConditionalPrr(["accepted-graph-projection.v1", "evidence-summary.v1", "timeline-draft-summary.v1", "contradiction-candidate-summary.v1", "governance-locks.v1", "agent-memory-summary.v1", "task-run-history.v1", "workspace-runtime-status.v1"]), conditionalPrrAllowedOmissions, "sha256:97b2ddb9d1ca07532e8f4991f98b373f80734ad3291e2eab49bdbf6fdc5fc9a8")
 ]);
 
 const registrationByRunType = new Map(productionSpecialistPromptRegistrations.map((value) => [value.runType, value]));

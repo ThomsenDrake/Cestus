@@ -510,6 +510,7 @@ describe("investigation planner workflow", () => {
     expect(taskArtifact).toBeDefined();
     const expectedArtifactPayload = {
       schemaVersion: "investigation-planner-handoff.v1",
+      corpusRead: { harnessToolId: "investigation.harness.read", helixReportHitCount: 0 },
       runId: "run_investigation_001",
       taskId: "task_investigation_001",
       investigationId: "inv_scope_001",
@@ -679,6 +680,7 @@ describe("investigation planner workflow", () => {
     expect(failurePlanArtifact).toBeDefined();
     expect(JSON.parse((await backingStore.get(failurePlanArtifact!.artifactHash)).toString("utf8"))).toEqual({
       schemaVersion: "investigation-planner-handoff.v1",
+      corpusRead: { harnessToolId: "investigation.harness.read", helixReportHitCount: 0 },
       artifactKind: "investigation-plan-artifact",
       runId: "run_investigation_001",
       taskId: "task_investigation_001",

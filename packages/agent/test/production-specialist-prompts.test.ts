@@ -58,7 +58,9 @@ describe("production specialist prompt registrations", () => {
     for (const registration of productionSpecialistPromptRegistrations) {
       expect(registration.promptTemplateVersion).toBe(1);
       expect(registration.rendererVersion).toBe(1);
-      expect(registration.providerOutputSchemaVersion).toBe(1);
+      expect(registration.providerOutputSchemaVersion).toBe(
+        registration.runType === "prr-negotiation" || registration.runType === "investigation-planner" ? 2 : 1
+      );
       expect(registration.handoffSchemaVersion).toBe(1);
       expect(registration.safetyClass).toBe("provider-approved");
       expect(registration.transferApprovalClass).toBe("provider-byte-transfer");
@@ -490,6 +492,35 @@ describe("production specialist prompt registrations", () => {
       ]));
       expect(registration.allowedOmissions).toContain("no-associated-prr");
     }
+  });
+
+  it("accepts an investigation draft longer than 2,500 characters", () => {
+    const body = "Local advisory draft text for human review. ".repeat(80);
+    expect(body.length).toBeGreaterThan(2_500);
+    const parsed = validateProductionSpecialistProviderOutput({
+      runType: "investigation-planner",
+      value: {
+        planSummary: "Investigation plan is ready for human review.",
+        objectiveRefs: [],
+        gapIds: [],
+        prioritizedGaps: [],
+        taskCandidates: [],
+        prrDrafts: [{
+          draftId: "draft_long_body",
+          addressee: "Records custodian",
+          body,
+          citedRuleRefs: [],
+          evidenceRefs: [],
+          status: "draft-for-human-review",
+          externalEffect: "none"
+        }],
+        safeNextSteps: [],
+        researchActions: [],
+        contentHashRefs: []
+      }
+    });
+    if (parsed.runType !== "investigation-planner") throw new Error("planner output required");
+    expect(parsed.value.prrDrafts[0]?.body.length).toBeGreaterThan(2_500);
   });
 
   it("validates untrusted provider output without blanket rejecting narrative command-like evidence text", () => {

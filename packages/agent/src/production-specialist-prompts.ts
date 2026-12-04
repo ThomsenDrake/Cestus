@@ -124,15 +124,30 @@ const canonicalProductionPromptTemplateMaterial: CanonicalProductionPromptTempla
         feeOptions: [],
         feeOrStallingSignals: [],
         unresolvedQuestions: [],
-        legalPressureNotes: []
+        legalPressureNotes: [],
+        costStrategy: {
+          recommendation: "native-trough",
+          rejected: [],
+          tradeoff: "Ask for an itemized estimate before changing scope.",
+          citedRuleRefs: ["rule_context_ref_001"]
+        },
+        rounds: [],
+        impasse: false,
+        enforcementOptions: [],
+        oversightOffices: []
       },
       guidance: [
         "Use exact cited rule refs from verified jurisdiction-pack-summary.v1 context, preferring a Cited rule ruleRef value; leave citedRuleRefs empty rather than inventing or copying citation prose.",
+        "Federal FOIA: 20 working days, fee categories, public-interest waiver, Exemption 5 foreseeable harm, administrative appeal, then OGIS. Florida Chapters 119 and 286: no statutory waiver, itemized special service charge, copying schedule, no administrative appeal, and § 119.12 stays blocked until a human files.",
+        "Do not put 5 U.S.C. or OGIS in a Florida draft, and do not put Chapter 119, § 16.60, or § 286.011 in a Federal draft.",
+        "costStrategy.recommendation is native-electronic, native-trough, two-stage-header-log, staged-series, inspect-before-copying, or paper-schedule. Choose two-stage-header-log for unstructured email and native-trough for a structured ledger.",
         "draftSummary must be advisory draft language for human review. Do not claim that a follow-up, send, or legal escalation occurred.",
         "requestFollowUpApproval is a boolean; set true only when verified context supports asking a human to approve the domain-supplied follow-up draft.",
+        "The runtime binds feeAuditRef to the deterministic fee-audit hash. Do not invent that hash.",
+        "enforcementOptions stay filingBlocked true and externalEffect none. oversightOffices stay contactByAgent false.",
         "Bind jurisdictionRefs and deadlineRefs to verified canonical references; keep narrowingOptions, feeOptions, deadlineNotes, feeOrStallingSignals, unresolvedQuestions, and legalPressureNotes advisory.",
         "Legal-pressure material is review content only and must never claim that a legal gate was consumed, a lock was cleared, or legal action occurred.",
-        "Array defaults: citedRuleRefs, jurisdictionRefs, deadlineRefs, deadlineNotes, narrowingOptions, feeOptions, feeOrStallingSignals, unresolvedQuestions, and legalPressureNotes may be [] when no grounded context supports entries."
+        "Array defaults: citedRuleRefs, jurisdictionRefs, deadlineRefs, deadlineNotes, narrowingOptions, feeOptions, feeOrStallingSignals, unresolvedQuestions, legalPressureNotes, rounds, enforcementOptions, and oversightOffices may be [] when no grounded context supports entries."
       ]
     }),
     "evidence-triage": outputInstruction({
@@ -231,17 +246,21 @@ const canonicalProductionPromptTemplateMaterial: CanonicalProductionPromptTempla
           approvalRequirements: ["human-review"]
         }],
         prrDrafts: [],
-        safeNextSteps: []
+        safeNextSteps: [],
+        researchActions: [],
+        contentHashRefs: []
       },
       guidance: [
         "taskCandidates object shape requires taskId, summary, priorityRationale, linkedRefs, and approvalRequirements.",
-        "prioritizedGaps object shape requires gapId, priority, linkedEvidenceRefs, timelineRefs, contradictionRefs, rationale, and dependencyRefs.",
+        "prioritizedGaps object shape requires gapId, priority, linkedEvidenceRefs, timelineRefs, contradictionRefs, rationale, and dependencyRefs. Add hypothesis, confirmingChanges, falsifyingChanges, custodian, and recordSystem when the corpus supports them.",
+        "researchActions name the next local read. contentHashRefs are sha256 hashes copied from verified evidence, not invented.",
         "Keep prioritized gaps in descending urgency and bind every cited evidence, timeline, contradiction, and dependency to a verified canonical reference.",
+        "Discover gaps from the corpus. Do not repeat a canned record name that the verified passages do not contain.",
         "safeNextSteps are local advisory actions only and must not claim that an external task, message, legal action, provider transfer, or graph acceptance occurred.",
-        "Identifier patterns: taskId task_...; refs must be canonical identifiers or sha256 hashes.",
+        "Identifier patterns: taskId task_..., research actionId research_..., draftId draft_...; refs must be canonical identifiers or sha256 hashes.",
         "approvalRequirements enum choices: human-review, external-message-send, provider-byte-transfer, legal-escalation, export-or-publication.",
-        "prrDrafts entries require draftId, addressee, body, citedRuleRefs, evidenceRefs, status draft-for-human-review, and externalEffect none.",
-        "Use [] for objectiveRefs, gapIds, prioritizedGaps, taskCandidates, prrDrafts, or safeNextSteps when no grounded verified context supports entries."
+        "prrDrafts entries require draftId, addressee, body, citedRuleRefs, evidenceRefs, status draft-for-human-review, and externalEffect none. The draft is not sent.",
+        "Use [] for objectiveRefs, gapIds, prioritizedGaps, taskCandidates, prrDrafts, safeNextSteps, researchActions, or contentHashRefs when no grounded verified context supports entries."
       ]
     }),
     "report-builder": outputInstruction({
@@ -330,7 +349,8 @@ const payloadRenderingPolicyMaterial = Object.freeze({
     prrLifecycle: ["status", "agencyName"],
     prrStream: ["requestCreatedEventId", "streamHeadEventId", "streamHighWaterMark", "sourceEventIds"],
     prrDeadline: ["deadlineDate", "source", "confidence", "explanation", "confirmedBy", "rationale"],
-    prrFee: ["amountCents", "currency", "challenged"],
+    prrFee: ["amountCents", "currency", "challenged", "searchHours", "reviewHours", "duplicationPages", "twoSided", "certifiedCopies", "hourlyRateCents", "rateRole", "format", "emailsReviewed", "extensiveUseAsserted", "itemized", "depositCents"],
+    correspondenceHistory: ["eventId", "direction", "correspondenceId", "subject", "occurredAt"],
     prrNarrowing: ["narrowingId", "proposedScope", "proposedBy", "acceptedScope", "acceptedBy"],
     correspondence: ["correspondenceId", "subject", "occurredAt", "bodyHash", "evidenceIds", "attachmentEvidenceIds", "approvedBy"],
     productionBatch: ["productionId", "label", "receivedAt", "evidenceIds"],
@@ -362,7 +382,7 @@ const payloadRenderingPolicyMaterial = Object.freeze({
     "agent-memory-summary.v1": { label: "Agent memory summary", kind: "agent-memory-summary.v1", parserIdentity: "agent-memory-summary.v1", fieldRules: ["memory", "memoryContainer"], collectionPaths: [{ path: "memory.activeMemory", label: "Active memory", fieldRule: "memory" }, { path: "memory", label: "Memory", fieldRule: "memoryContainer" }] },
     "task-run-history.v1": { label: "Task and run history", kind: "task-run-history.v1", parserIdentity: "task-run-history.v1", fieldRules: ["task", "run", "invocation", "toolRequest", "historyContainer"], collectionPaths: [{ path: "history.tasks", label: "Task", fieldRule: "task" }, { path: "history.runs", label: "Run", fieldRule: "run" }, { path: "history.modelInvocations", label: "Model invocation", fieldRule: "invocation" }, { path: "history.toolRequests", label: "Tool request", fieldRule: "toolRequest" }, { path: "history", label: "History", fieldRule: "historyContainer" }] },
     "workspace-runtime-status.v1": { label: "Workspace runtime status", kind: "workspace-runtime-status.v1", parserIdentity: "workspace-runtime-status.v1", fieldRules: ["runtime", "providerState", "diagnostic"], collectionPaths: [{ path: "runtime", label: "Runtime", fieldRule: "runtime" }, { path: "runtime.providerStates", label: "Provider state", fieldRule: "providerState" }, { path: "runtime.diagnostics", label: "Runtime diagnostic", fieldRule: "diagnostic" }] },
-    "prr-read-model.v1": { label: "PRR read model", kind: "prr-read-model.v1", parserIdentity: "prr-read-model.v1", fieldRules: ["prrLifecycle", "prrStream", "prrDeadline", "prrFee", "prrNarrowing", "correspondence", "productionBatch", "production", "productionExemption", "productionDenial", "productionAppeal", "productionStalling", "productionStallingSignal", "productionEscalation", "diagnostic", "prrGate", "prrSourceReference", "prrOmission"], collectionPaths: [{ path: "lifecycle", label: "PRR lifecycle", fieldRule: "prrLifecycle" }, { path: "requestStream", label: "PRR request stream", fieldRule: "prrStream" }, { path: "deadline", label: "PRR deadline", fieldRule: "prrDeadline" }, { path: "fee", label: "PRR fee", fieldRule: "prrFee" }, { path: "narrowing", label: "PRR narrowing", fieldRule: "prrNarrowing" }, { path: "correspondence.outbound", label: "Outbound correspondence", fieldRule: "correspondence" }, { path: "correspondence.inbound", label: "Inbound correspondence", fieldRule: "correspondence" }, { path: "production.batches", label: "Production batch", fieldRule: "productionBatch" }, { path: "production", label: "Production", fieldRule: "production" }, { path: "production.exemptions", label: "Production exemption", fieldRule: "productionExemption" }, { path: "production.denial", label: "Production denial", fieldRule: "productionDenial" }, { path: "production.appeal", label: "Production appeal", fieldRule: "productionAppeal" }, { path: "production.stalling", label: "Production stalling", fieldRule: "productionStalling" }, { path: "production.stalling.signals", label: "Production stalling signal", fieldRule: "productionStallingSignal" }, { path: "production.escalation", label: "Production escalation", fieldRule: "productionEscalation" }, { path: "diagnostics", label: "PRR diagnostic", fieldRule: "diagnostic" }, { path: "gates", label: "PRR gate", fieldRule: "prrGate" }, { path: "sourceRefs.correspondence", label: "PRR source reference", fieldRule: "prrSourceReference" }, { path: "sourceRefs.evidence", label: "PRR source reference", fieldRule: "prrSourceReference" }, { path: "omissions", label: "PRR omission", fieldRule: "prrOmission" }] },
+    "prr-read-model.v1": { label: "PRR read model", kind: "prr-read-model.v1", parserIdentity: "prr-read-model.v1", fieldRules: ["prrLifecycle", "prrStream", "prrDeadline", "prrFee", "prrNarrowing", "correspondence", "correspondenceHistory", "productionBatch", "production", "productionExemption", "productionDenial", "productionAppeal", "productionStalling", "productionStallingSignal", "productionEscalation", "diagnostic", "prrGate", "prrSourceReference", "prrOmission"], collectionPaths: [{ path: "lifecycle", label: "PRR lifecycle", fieldRule: "prrLifecycle" }, { path: "requestStream", label: "PRR request stream", fieldRule: "prrStream" }, { path: "deadline", label: "PRR deadline", fieldRule: "prrDeadline" }, { path: "fee", label: "PRR fee", fieldRule: "prrFee" }, { path: "narrowing", label: "PRR narrowing", fieldRule: "prrNarrowing" }, { path: "correspondence.outbound", label: "Outbound correspondence", fieldRule: "correspondence" }, { path: "correspondence.inbound", label: "Inbound correspondence", fieldRule: "correspondence" }, { path: "correspondenceHistory", label: "Correspondence history", fieldRule: "correspondenceHistory" }, { path: "production.batches", label: "Production batch", fieldRule: "productionBatch" }, { path: "production", label: "Production", fieldRule: "production" }, { path: "production.exemptions", label: "Production exemption", fieldRule: "productionExemption" }, { path: "production.denial", label: "Production denial", fieldRule: "productionDenial" }, { path: "production.appeal", label: "Production appeal", fieldRule: "productionAppeal" }, { path: "production.stalling", label: "Production stalling", fieldRule: "productionStalling" }, { path: "production.stalling.signals", label: "Production stalling signal", fieldRule: "productionStallingSignal" }, { path: "production.escalation", label: "Production escalation", fieldRule: "productionEscalation" }, { path: "diagnostics", label: "PRR diagnostic", fieldRule: "diagnostic" }, { path: "gates", label: "PRR gate", fieldRule: "prrGate" }, { path: "sourceRefs.correspondence", label: "PRR source reference", fieldRule: "prrSourceReference" }, { path: "sourceRefs.evidence", label: "PRR source reference", fieldRule: "prrSourceReference" }, { path: "omissions", label: "PRR omission", fieldRule: "prrOmission" }] },
     "jurisdiction-pack-summary.v1": { label: "Jurisdiction pack summary", kind: "jurisdiction-pack-summary.v1", parserIdentity: "jurisdiction-pack-summary.v1", fieldRules: ["jurisdiction", "citedRule", "advisoryPosture", "omissions"], collectionPaths: [{ path: "", label: "Jurisdiction pack", fieldRule: "jurisdiction" }, { path: "citedRules", label: "Cited rule", fieldRule: "citedRule" }, { path: "advisoryPosture", label: "Advisory posture", fieldRule: "advisoryPosture" }, { path: "", label: "Jurisdiction pack", fieldRule: "omissions" }] }
   }
 });

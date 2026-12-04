@@ -8,6 +8,12 @@ import {
 } from "./specialist-handoff-manifest.js";
 import type { KnowledgeEvent, KnowledgeEventOf } from "../../ontology/src/contracts.js";
 import { validateProductionSpecialistProviderOutput } from "./production-specialist-output-contracts.js";
+import {
+  assertSpecialistHandoffGates,
+  bindCorpusRead,
+  jurisdictionPackName,
+  specialistOutputCrossContaminated
+} from "./investigative-specialist-tools.js";
 import type { PromptArtifactEnvelope } from "./prompt-artifacts.js";
 import {
   parseLegacySpecialistWorkflowHandoff,
@@ -132,6 +138,15 @@ export async function runInvestigationPlannerWorkflow(
   if (!investigationPlannerReferencesAreExact(input, prepared, output)) {
     return await failedPlannerReferenceResult(input, prepared, invocation.eventIds);
   }
+  const resolvedPacks = prepared.promptArtifact.resolvedContextPacks ?? [];
+  if (specialistOutputCrossContaminated(jurisdictionPackName(resolvedPacks), output)) {
+    return await failedPlannerReferenceResult(input, prepared, invocation.eventIds);
+  }
+  const corpusRead = bindCorpusRead({
+    runId: input.runId,
+    taskId: input.taskId,
+    terms: output.contentHashRefs
+  });
   const artifactPayload = {
     schemaVersion: "investigation-planner-handoff.v1",
     runId: input.runId,
@@ -170,6 +185,13 @@ export async function runInvestigationPlannerWorkflow(
       externalEffect: draft.externalEffect
     })),
     safeNextSteps: [...output.safeNextSteps],
+    ...(output.researchActions.length === 0 ? {} : { researchActions: output.researchActions.map((action) => ({
+      actionId: action.actionId,
+      summary: action.summary,
+      evidenceRefs: [...action.evidenceRefs]
+    })) }),
+    ...(output.contentHashRefs.length === 0 ? {} : { contentHashRefs: [...output.contentHashRefs] }),
+    corpusRead,
     sourceEventIds: [...sourceEventIds],
     contextPackRefs: prepared.contextPackRefs,
     promptArtifactHash: prepared.promptArtifact.manifest.inputArtifactHash
@@ -219,7 +241,18 @@ export async function runInvestigationPlannerWorkflow(
     outputArtifacts.push(investigationOutputArtifact(
       input.runId,
       "draft-prr-candidate-bundle",
-      draftsArtifact.artifactHash
+      draftsArtifact.artifactHash,
+      {
+        drafts: output.prrDrafts.map((draft) => ({
+          draftId: draft.draftId,
+          addressee: draft.addressee,
+          body: draft.body
+        })),
+        feeFindings: [],
+        oversight: [],
+        enforcementOptions: [],
+        blockedGates: ["PRR send is blocked until a human approves.", "Legal escalation is not ready."]
+      }
     ));
   } catch {
     return await failedDerivativeArtifactResult(
@@ -231,9 +264,14 @@ export async function runInvestigationPlannerWorkflow(
       outputArtifacts
     );
   }
+  const plannerGate = {
+    safeSummary: "Investigation plan, local task suggestions, and PRR draft candidates are ready for review.",
+    nextSafeActions: [{ effect: "none" }]
+  };
+  assertSpecialistHandoffGates(plannerGate);
   const material = buildSpecialistHandoffMaterial({
     status: "ready-for-review",
-    safeSummary: "Investigation plan, local task suggestions, and PRR draft candidates are ready for review.",
+    safeSummary: plannerGate.safeSummary,
     contextPackRefs: prepared.contextPackRefs,
     promptArtifactHash: prepared.promptArtifact.manifest.inputArtifactHash as `sha256:${string}`,
     outputArtifacts,
@@ -543,7 +581,8 @@ function uniqueStrings(values: readonly string[]): readonly string[] {
 function investigationOutputArtifact(
   runId: string,
   artifactKind: "investigation-plan-artifact" | "task-suggestion-bundle" | "draft-prr-candidate-bundle",
-  artifactHash: `sha256:${string}`
+  artifactHash: `sha256:${string}`,
+  investigativeReview?: SpecialistWorkflowOutputArtifactDto["investigativeReview"]
 ): SpecialistWorkflowOutputArtifactDto {
   const details = artifactKind === "investigation-plan-artifact"
     ? { artifactId: `artifact_${runId}_plan`, safeSummary: "Local investigation plan artifact hash is ready for review." }
@@ -554,7 +593,8 @@ function investigationOutputArtifact(
     ...details,
     artifactKind,
     schemaId: "investigation-planner-handoff.v1",
-    artifactHash
+    artifactHash,
+    ...(investigativeReview === undefined ? {} : { investigativeReview })
   });
 }
 
