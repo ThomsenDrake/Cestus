@@ -13,6 +13,7 @@ import type {
   InvestigationRecord,
   KnowledgeCitation,
 } from "../../../ontology/src/knowledge-contracts.js";
+import { InvestigativeStrategyPanel } from "../agent/InvestigativeStrategyPanel.js";
 import { knowledgeRequest, newKnowledgeId } from "./shared-ontology-adapter.js";
 
 const button =
@@ -425,6 +426,10 @@ export function InvestigationWorkspace() {
         </a>
         .
       </p>
+      <details className={box}>
+        <summary>Records strategy</summary>
+        <InvestigativeStrategyPanel />
+      </details>
       {error && <p role="alert">{error}</p>}
       {notice && <p role="status">{notice}</p>}
       {!workspace ? (

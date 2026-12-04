@@ -7,6 +7,19 @@ import {
   type prepareSourcedInvestigationOntologyActions
 } from "./sourced-investigation-ontology-gateway.js";
 
+export const residentPlanChoiceSafetyCap = 500;
+
+export function assertResidentPlanChoices(ids: readonly string[]): void {
+  if (
+    ids.length < 1 ||
+    ids.length > residentPlanChoiceSafetyCap ||
+    new Set(ids).size !== ids.length ||
+    ids.some((id) => !/^[a-zA-Z0-9_-]{1,64}$/.test(id))
+  ) {
+    throw new Error("Invalid resident plan choices.");
+  }
+}
+
 const proposePlan = Object.freeze({
   name: "propose_resident_plan",
   description: "Choose one of the listed resident actions by its ID. Cestus validates and authorizes any resulting action.",
@@ -64,8 +77,8 @@ export async function advanceModelDrivenResidentPlan(input: {
   | { readonly status: "completed"; readonly first: ModelTurnResult; readonly gateway: unknown; readonly followUp: ModelTurnResult }
 > {
   const choices = new Map(input.choices.map(choice => [choice.id, choice]));
-  if (!choices.size || choices.size > 16 || choices.size !== input.choices.length ||
-    Array.from(choices.keys()).some(id => !/^[a-zA-Z0-9_-]{1,64}$/.test(id))) throw new Error("Invalid resident plan choices.");
+  assertResidentPlanChoices(input.choices.map(choice => choice.id));
+  if (choices.size !== input.choices.length) throw new Error("Invalid resident plan choices.");
   const messages: ModelTurnRequest["messages"] = [
     ...input.request.messages,
     { role: "user", content: JSON.stringify(input.choices.map(({ id, description }) => ({ id, description }))) }

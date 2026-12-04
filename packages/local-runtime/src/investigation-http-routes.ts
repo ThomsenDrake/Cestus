@@ -6,6 +6,8 @@ import {
   InvestigationRecordError,
 } from "../../ontology/src/investigation-records.js";
 import { investigationRecordSchema } from "../../ontology/src/knowledge-contracts.js";
+import { ZodError } from "zod";
+import { listInvestigativeRulebooks, prepareInvestigativeBrief } from "../../prr/src/investigative-brief.js";
 import {
   resolveKnowledgeCitation,
   resolveExternalDocumentSelection,
@@ -70,6 +72,29 @@ export async function handleInvestigationHttpRoute(input: {
       resolveKnowledgeCitation(workspace, who, ref),
   });
   try {
+    if (request.method === "GET" && url.pathname === "/api/investigation/rulebooks") {
+      return json(200, { rulebooks: listInvestigativeRulebooks() });
+    }
+    if (request.method === "POST" && url.pathname === "/api/investigation/intelligence") {
+      let body: unknown;
+      try {
+        body = JSON.parse(request.body ?? "");
+      } catch {
+        return json(400, { message: "Investigative corpus is not valid JSON." });
+      }
+      try {
+        return json(200, prepareInvestigativeBrief(body));
+      } catch (error) {
+        if (error instanceof ZodError) {
+          return json(400, { message: "Investigative corpus failed validation." });
+        }
+        const message = error instanceof Error ? error.message : "Investigative brief failed.";
+        if (/secret/i.test(message)) {
+          return json(400, { message: "Investigative corpus contains secret-bearing text." });
+        }
+        return json(400, { message });
+      }
+    }
     if (request.method === "GET" && url.pathname === "/api/investigation") {
       const revision = (await workspace.ledger.readAll()).length;
       const selected = url.searchParams.get("caseIds");

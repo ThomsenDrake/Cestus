@@ -9,7 +9,15 @@ describe("stalling detection", () => {
       today: "2026-07-10",
       responseCountAfterDeadline: 0,
       vagueDelayCount: 2,
-      feeEstimateAmountCents: 450000
+      feeEstimateAmountCents: 450000,
+      feeQuote: {
+        amountCents: 40000,
+        requesterCategory: "news-media",
+        claimedSearchHours: 4,
+        itemized: true,
+        jurisdictionId: "us-federal-foia",
+        evidenceIds: ["ev_fee_quote"]
+      }
     });
 
     expect(result.possibleStalling).toBe(true);
@@ -33,6 +41,18 @@ describe("stalling detection", () => {
     expect(result.possibleStalling).toBe(true);
     expect(result.confirmedStalling).toBe(false);
     expect(result.signals.map((signal) => signal.kind)).toEqual(["silence-after-followup"]);
+  });
+
+  it("does not treat a large dollar figure as a statutory fee violation", () => {
+    const result = detectStallingSignals({
+      prrRequestId: "prr_req_001",
+      today: "2026-07-10",
+      responseCountAfterDeadline: 1,
+      vagueDelayCount: 0,
+      feeEstimateAmountCents: 2_000_000
+    });
+
+    expect(result.signals.map((signal) => signal.kind)).not.toContain("high-fee-estimate");
   });
 
   it("does not propose stalling when no configured signal is present", () => {

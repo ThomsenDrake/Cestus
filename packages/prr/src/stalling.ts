@@ -1,3 +1,7 @@
+import { auditFloridaFee } from "./regimes/florida.js";
+import { auditFoiaFee } from "./regimes/foia.js";
+import type { FeeQuote } from "./investigative-types.js";
+
 export type StallingSignalKind =
   | "deadline-breached"
   | "repeated-vague-delays"
@@ -11,6 +15,8 @@ export interface StallingDetectionInput {
   responseCountAfterDeadline: number;
   vagueDelayCount: number;
   feeEstimateAmountCents?: number;
+  /** Statutory quote. A dollar amount alone is not a fee finding. */
+  feeQuote?: FeeQuote & { readonly jurisdictionId: "us-federal-foia" | "florida-public-records" };
   daysSinceFollowup?: number;
 }
 
@@ -26,7 +32,6 @@ export interface StallingDetectionResult {
   signals: StallingSignal[];
 }
 
-const highFeeEstimateThresholdCents = 100000;
 const followupSilenceWindowDays = 10;
 
 export function detectStallingSignals(input: StallingDetectionInput): StallingDetectionResult {
@@ -52,10 +57,15 @@ export function detectStallingSignals(input: StallingDetectionInput): StallingDe
     });
   }
 
-  if ((input.feeEstimateAmountCents ?? 0) >= highFeeEstimateThresholdCents) {
+  const feeAudit = input.feeQuote === undefined
+    ? null
+    : input.feeQuote.jurisdictionId === "florida-public-records"
+      ? auditFloridaFee(input.feeQuote)
+      : auditFoiaFee(input.feeQuote);
+  if (feeAudit?.exceedsStatutoryAuthority) {
     signals.push({
       kind: "high-fee-estimate",
-      explanation: "Fee estimate is high enough to need user review."
+      explanation: feeAudit.findings.map((finding) => finding.explanation).join(" ")
     });
   }
 

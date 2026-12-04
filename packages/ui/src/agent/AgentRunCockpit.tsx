@@ -1,11 +1,12 @@
 import { useMemo, useState } from "react";
+import { InvestigativeStrategyPanel } from "./InvestigativeStrategyPanel.js";
 import type {
   AgentCockpitDto,
   AgentCockpitMemorySnippetDto,
   AgentCockpitModelAuditDto
 } from "./agent-types.js";
 
-type CockpitView = "Queue" | "Run" | "Audit" | "Handoff";
+type CockpitView = "Queue" | "Run" | "Audit" | "Handoff" | "Strategy";
 
 interface AgentRunCockpitProps {
   readonly cockpit: AgentCockpitDto;
@@ -15,7 +16,7 @@ interface AgentRunCockpitProps {
   readonly onCancelTask?: ((taskId: string) => void) | undefined;
 }
 
-const cockpitViews: readonly CockpitView[] = ["Queue", "Run", "Audit", "Handoff"];
+const cockpitViews: readonly CockpitView[] = ["Queue", "Run", "Audit", "Handoff", "Strategy"];
 
 export function AgentRunCockpit({
   cockpit,
@@ -560,6 +561,7 @@ export function AgentRunCockpit({
           )}
         </section>
       ) : null}
+      {view === "Strategy" ? <InvestigativeStrategyPanel /> : null}
     </section>
   );
 }
