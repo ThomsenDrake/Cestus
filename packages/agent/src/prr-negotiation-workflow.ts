@@ -189,7 +189,7 @@ export async function runPrrNegotiationWorkflow(
     ...(output.costStrategy === undefined ? {} : { costStrategy: `${output.costStrategy.recommendation}: ${output.costStrategy.tradeoff}` }),
     oversight: output.oversightOffices.map((office) => office.name),
     enforcementOptions: output.enforcementOptions.map((option) => option.label),
-    blockedGates: ["PRR send is blocked until a human approves.", "Legal escalation is not ready."]
+    blockedGates: ["send is blocked until a human approves.", "legal escalation is not ready."]
   });
   if (approval !== undefined) {
     const handoff = waitingForApprovalPrrHandoff(input, prepared, outputArtifacts, toolRequestId);
@@ -666,11 +666,17 @@ function hashBytes(bytes: Buffer): `sha256:${string}` {
   return `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
 }
 
+function jsonObject(text: string): string {
+  const start = text.indexOf("{");
+  const end = text.lastIndexOf("}");
+  return start >= 0 && end > start ? text.slice(start, end + 1) : text;
+}
+
 function parseModelOutput(outputText: string) {
   try {
     const output = validateProductionSpecialistProviderOutput({
       runType: "prr-negotiation",
-      value: JSON.parse(outputText)
+      value: JSON.parse(jsonObject(outputText))
     });
     return output.runType === "prr-negotiation" ? output.value : undefined;
   } catch {

@@ -114,6 +114,14 @@ const safeText = (label: string, maxLength = 2_000) => z.string().min(1).max(max
 });
 const shortSafeText = (label: string) => safeText(label).max(500);
 const investigativeText = (label: string) => safeText(label, 10_000);
+const optionalInvestigativeText = (label: string) => z.preprocess((value) => {
+  if (value === "" || value === null) return undefined;
+  if (Array.isArray(value)) {
+    const text = value.filter((item) => typeof item === "string" && item.length > 0).join(" ");
+    return text.length === 0 ? undefined : text;
+  }
+  return value;
+}, investigativeText(label).optional());
 const sourcedNarrativeGovernedMorphology = /\b(?:accept(?:s|ed|ing)?|acceptance|reject(?:s|ed|ing)?|rejection|contest(?:s|ed|ing)?|contestation|supersed(?:e|es|ed|ing)|supersession|re[\s-]?link(?:s|ed|ing)?|finaliz(?:e|es|ed|ing)|finalization)\b/i;
 const sourcedNarrativeMatchView = (value: string) =>
   value.normalize("NFKC").replace(/[\p{P}\p{M}\p{Cf}]+/gu, "");
@@ -273,11 +281,11 @@ const investigationPlannerNextStepsOutputSchema = z.object({
     timelineRefs: z.array(ref).max(24),
     contradictionRefs: z.array(ref).max(24),
     rationale: investigativeText("investigation gap priority rationale"),
-    hypothesis: investigativeText("investigation gap hypothesis").optional(),
-    confirmingChanges: investigativeText("investigation gap confirming change").optional(),
-    falsifyingChanges: investigativeText("investigation gap falsifying change").optional(),
-    custodian: investigativeText("investigation gap custodian").optional(),
-    recordSystem: investigativeText("investigation gap record system").optional(),
+    hypothesis: optionalInvestigativeText("investigation gap hypothesis"),
+    confirmingChanges: optionalInvestigativeText("investigation gap confirming change"),
+    falsifyingChanges: optionalInvestigativeText("investigation gap falsifying change"),
+    custodian: optionalInvestigativeText("investigation gap custodian"),
+    recordSystem: optionalInvestigativeText("investigation gap record system"),
     dependencyRefs: z.array(ref).max(24)
   }).strict()).max(24).default([]),
   taskCandidates: z.array(z.object({ taskId: id("task_"), summary: investigativeText("task candidate summary"), priorityRationale: investigativeText("task candidate priority rationale"), linkedRefs: z.array(ref).max(24), approvalRequirements: z.array(z.enum(["human-review", "external-message-send", "provider-byte-transfer", "legal-escalation", "export-or-publication"])).max(8) }).strict()).max(24),

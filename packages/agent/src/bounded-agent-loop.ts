@@ -467,18 +467,18 @@ async function resumeResidentLoop(
   const priorPlanPayload = eventPayload(priorPlan);
   validateReplanIdentity(proposedPlan, priorPlanPayload, identity);
 
-  const logicalLocator = requiredRecord(
-    requiredRecord(eventPayload(suspended.suspension), "checkpoint"),
-    "logicalLocator"
-  );
-  const reread = await issuedBoundary(
-    context,
-    context.gateway.rereadAndIssueFromLedger(logicalLocator)
-  );
-  requireIssuedStage(reread, "claimed");
-  const oldBinding = bindingFromLocator(logicalLocator);
-  const oldMaterial = readCanonicalMaterial(context, reread);
-  validateCanonicalMaterial(oldMaterial, reread.normalized, oldBinding);
+  const checkpoint = requiredRecord(eventPayload(suspended.suspension), "checkpoint");
+  if (requiredText(checkpoint, "authorizationKind") !== "awaiting-human-approval") {
+    const logicalLocator = requiredRecord(checkpoint, "logicalLocator");
+    const reread = await issuedBoundary(
+      context,
+      context.gateway.rereadAndIssueFromLedger(logicalLocator)
+    );
+    requireIssuedStage(reread, "claimed");
+    const oldBinding = bindingFromLocator(logicalLocator);
+    const oldMaterial = readCanonicalMaterial(context, reread);
+    validateCanonicalMaterial(oldMaterial, reread.normalized, oldBinding);
+  }
 
   const recoveryBudget = advanceBudget(
     requiredRecord(eventPayload(suspended.result), "budget"),

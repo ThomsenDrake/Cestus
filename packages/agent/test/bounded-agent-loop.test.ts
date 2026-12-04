@@ -145,6 +145,7 @@ interface HarnessOptions {
   readonly approvalRereadStage?: ApprovalRereadStage;
   readonly graphReview?: boolean;
   readonly reclaimedPreviewHash?: string;
+  readonly multiStep?: "two-complete" | "suspend-on-second" | "thirteen";
 }
 
 interface IssuedCapabilityHarness {
@@ -164,9 +165,42 @@ interface IssuedCapabilityHarness {
   readonly assertSuspendedThroughWake: () => void;
   readonly assertDurableResume: () => void;
   readonly suspensionSemanticKeys: () => SuspensionSemanticKeys | undefined;
+  readonly multiStepResumeInput: () => Readonly<Record<string, unknown>>;
 }
 
 describe("bounded resident agent loop", () => {
+  it("executes two local steps, suspends the second for approval, resumes, and refuses a 13th step", async () => {
+    const api = await boundedLoopApi();
+    const completed = createIssuedCapabilityHarness({ multiStep: "two-complete" });
+    const completedLoop = await issueLoop(api, completed);
+    const completedResult = await completedLoop.loop.advance(completed.initialCandidate);
+    expect(completedResult).toMatchObject({ type: "agent.resident-loop.result.recorded.v2" });
+    expect(completed.trace.filter((entry) => entry.startsWith("G.executeFreshAuthorized:step-"))).toEqual([
+      "G.executeFreshAuthorized:step-1",
+      "G.executeFreshAuthorized:step-2"
+    ]);
+    const replayed = await completedLoop.loop.advance(completed.initialCandidate);
+    expect(replayed).toMatchObject({ type: "agent.resident-loop.result.recorded.v2" });
+
+    const suspended = createIssuedCapabilityHarness({ multiStep: "suspend-on-second" });
+    const suspendedLoop = await issueLoop(api, suspended);
+    const suspendedResult = await suspendedLoop.loop.advance(suspended.initialCandidate);
+    expect(suspendedResult).toMatchObject({ schemaVersion: expect.any(String) });
+    expect(suspended.trace.filter((entry) => entry.startsWith("G.executeFreshAuthorized:step-"))).toEqual([
+      "G.executeFreshAuthorized:step-1"
+    ]);
+    expect(suspended.trace.some((entry) => entry === "W.suspendAndRelease")).toBe(true);
+    const resumed = await suspendedLoop.loop.resume(suspended.multiStepResumeInput());
+    expect(resumed).toMatchObject({ type: "agent.resident-loop.result.recorded.v2" });
+
+    const refused = createIssuedCapabilityHarness({ multiStep: "thirteen" });
+    const refusedLoop = await issueLoop(api, refused);
+    await expect(refusedLoop.loop.advance(refused.initialCandidate)).rejects.toThrow(
+      "bounded resident agent loop is unavailable"
+    );
+    expect(refused.trace.some((entry) => entry.startsWith("G.executeFreshAuthorized"))).toBe(false);
+  });
+
   it.each(["exact", "request mismatch", "preview mismatch", "approval mismatch"] as const)(
     "resumes the original graph request only with its exact approval (%s)",
     async (scenario) => {
@@ -833,26 +867,22 @@ function createIssuedCapabilityHarness(
     planRevision: 0,
     priorPlanReadback: null,
     replanObservationReadback: null,
-    steps: [{
-      ordinal: 1,
-      purpose: "Read the bounded fixture.",
-      toolId: plannedTool.toolId,
-      toolVersion: plannedTool.toolVersion,
-      allowlistEntryHash: plannedTool.allowlistEntryHash,
-      expectedSafeOutputClass: "proposal",
-      prerequisiteStepOrdinals: []
-    }]
+    steps: plannedResidentSteps(plannedTool, options.multiStep)
   });
   const policyConstraints = deepFreeze({
-    toolAllowlist: [{
-      toolId: plannedTool.toolId,
-      toolVersion: plannedTool.toolVersion,
-      allowlistEntryHash: plannedTool.allowlistEntryHash,
+    toolAllowlist: plannedResidentSteps(plannedTool, options.multiStep).map((step) => ({
+      toolId: step.toolId,
+      toolVersion: step.toolVersion,
+      allowlistEntryHash: step.allowlistEntryHash,
       expectedSafeOutputClass: "proposal",
-      prerequisiteStepOrdinals: [],
-      sideEffectClass: plannedTool.sideEffectClass,
-      requiredApprovalClass: plannedTool.requiredApprovalClass
-    }],
+      prerequisiteStepOrdinals: step.prerequisiteStepOrdinals,
+      sideEffectClass: step.ordinal === 1 || options.multiStep !== "suspend-on-second"
+        ? plannedTool.sideEffectClass
+        : "ledger-review",
+      requiredApprovalClass: step.ordinal === 1 || options.multiStep !== "suspend-on-second"
+        ? plannedTool.requiredApprovalClass
+        : "ledger-review"
+    })),
     permittedAutomaticActionClasses: ["ledger-proposal"],
     requiredApprovalClasses: humanBranch
       ? ["ledger-review", "provider-byte-transfer"]
@@ -1038,7 +1068,9 @@ function createIssuedCapabilityHarness(
         category: "handoff-recorded"
       })
     : completionResult;
-  const replayEvents: Readonly<Record<string, unknown>>[] = branch === "completed"
+  const replayEvents: Readonly<Record<string, unknown>>[] = options.multiStep !== undefined
+    ? []
+    : branch === "completed"
     ? mutation === "missing-replay-result" || mutation === "replan-budget-reset"
       ? [planEvent, observationEvent, toolStepEvent, finalObservationEvent]
       : mutateCompletedReplayEvents(
@@ -1248,6 +1280,22 @@ function createIssuedCapabilityHarness(
     return value;
   }
 
+  function appendRecorded(
+    input: unknown,
+    type: string
+  ): Promise<Readonly<Record<string, unknown>>> {
+    const event = residentEvent(
+      type,
+      input,
+      `evt_multi_${currentReplayEvents.length + 1}`,
+      currentReplayEvents.length + 1
+    );
+    currentReplayEvents = [...currentReplayEvents, event];
+    trace.push(`T120.appended:${event.id}`);
+    effects.ledgerAppend += 1;
+    return finishBoundary(event);
+  }
+
   async function appendExpected(
     input: unknown,
     expected: Readonly<Record<string, unknown>>,
@@ -1272,6 +1320,9 @@ function createIssuedCapabilityHarness(
     },
     async appendPlan(this: unknown, input: unknown) {
       beginBoundary("T120.appendPlan", this, planObservation);
+      if (options.multiStep !== undefined) {
+        return await appendRecorded(input, "agent.resident-plan.recorded.v2");
+      }
       const expected = currentReplayEvents.length === 0
         ? planEvent
         : lastReplayId() === recoveryObservationEvent.id
@@ -1282,6 +1333,9 @@ function createIssuedCapabilityHarness(
     },
     async appendObservation(this: unknown, input: unknown) {
       beginBoundary("T120.appendObservation", this, planObservation);
+      if (options.multiStep !== undefined) {
+        return await appendRecorded(input, "agent.resident-observation.recorded.v2");
+      }
       const expected = lastReplayId() === planEvent.id
         ? observationEvent
         : lastReplayId() === toolStepEvent.id
@@ -1298,6 +1352,9 @@ function createIssuedCapabilityHarness(
     },
     async appendToolStep(this: unknown, input: unknown) {
       beginBoundary("T120.appendToolStep", this, planObservation);
+      if (options.multiStep !== undefined) {
+        return await appendRecorded(input, "agent.resident-tool-step.recorded.v2");
+      }
       const expected = lastReplayId() === observationEvent.id
         ? toolStepEvent
         : lastReplayId() === resumeObservationEvent.id
@@ -1312,6 +1369,9 @@ function createIssuedCapabilityHarness(
     },
     async appendResult(this: unknown, input: unknown) {
       beginBoundary("T120.appendResult", this, planObservation);
+      if (options.multiStep === "two-complete" || options.multiStep === "suspend-on-second") {
+        return await appendRecorded(input, "agent.resident-loop.result.recorded.v2");
+      }
       if (branch !== "resume" || lastReplayId() !== resumeFinalObservationEvent.id) {
         throw new Error("direct result append is unavailable on this branch");
       }
@@ -1381,6 +1441,9 @@ function createIssuedCapabilityHarness(
     },
     async createReplanCandidate(this: unknown, input: unknown) {
       beginBoundary("C.createReplanCandidate", this, candidateProvider);
+      if (options.multiStep !== undefined && input !== null && typeof input === "object") {
+        return await finishBoundary(deepFreeze({ kind: "replan", ...(input as object) }));
+      }
       if (mutation === "prior-process-candidate-cache") {
         throw new Error("prior-process candidate cache is forbidden");
       }
@@ -1497,9 +1560,126 @@ function createIssuedCapabilityHarness(
   let freshExecutionUsed = false;
   let unknownExecutionClaimed = false;
   const issuedToolMaterials = new WeakMap<object, CanonicalToolStepMaterial>();
+  const multiStepIssueCache = new Map<number, {
+    readonly requested: Readonly<Record<string, unknown>>;
+    readonly completed: Readonly<Record<string, unknown>>;
+    readonly claimed: Readonly<Record<string, unknown>>;
+    readonly requestedMaterial: CanonicalToolStepMaterial;
+    readonly completedMaterial: CanonicalToolStepMaterial;
+    readonly claimedMaterial: CanonicalToolStepMaterial;
+  }>();
+  let multiStepRereadCount = 0;
+  function multiStepIssued(ordinal: unknown, locator: unknown) {
+    const stepOrdinal = typeof ordinal === "number" ? ordinal : 1;
+    const cached = multiStepIssueCache.get(stepOrdinal);
+    if (cached !== undefined) return cached;
+    const human = options.multiStep === "suspend-on-second" && stepOrdinal > 1;
+    const requestEventId = `evt_gateway_request_${stepOrdinal}`;
+    const logicalLocator = locator;
+    const requested = deepFreeze({
+      authorizationKind: human ? "human-approval" : "automatic-policy",
+      stage: "requested",
+      logicalLocator,
+      executionCapabilityHash: hash("9"),
+      requestEventId
+    });
+    const completed = deepFreeze({
+      authorizationKind: "automatic-policy",
+      stage: "completed",
+      logicalLocator,
+      executionCapabilityHash: hash("9"),
+      requestEventId,
+      executionClaimEventId: `evt_gateway_claim_${stepOrdinal}`,
+      outcomeReceiptEventId: `evt_gateway_receipt_${stepOrdinal}`,
+      resultEventId: `evt_gateway_result_${stepOrdinal}`
+    });
+    const claimed = deepFreeze({
+      authorizationKind: human ? "human-approval" : "automatic-policy",
+      stage: "claimed",
+      logicalLocator,
+      executionCapabilityHash: hash("9"),
+      requestEventId,
+      ...(human ? {
+        decisionEventId: "evt_gateway_decision",
+        approvedBy: "human_bounded_reviewer",
+        approvedPreviewHash: gatewayPreviewHash
+      } : {}),
+      executionClaimEventId: `evt_gateway_claim_${stepOrdinal}`,
+      category: "effect-outcome-unknown"
+    });
+    const allowlistEntryHash = stepOrdinal === 1 ? plannedTool.allowlistEntryHash : hash("c");
+    const materialFor = (
+      readbacks: Readonly<Record<string, unknown>>,
+      results: readonly `sha256:${string}`[]
+    ): CanonicalToolStepMaterial => deepFreeze({
+      gatewayReadbacks: readbacks,
+      allowlistEntryHash,
+      sideEffectClass: human ? "ledger-review" : plannedTool.sideEffectClass,
+      requiredApprovalClass: human ? "ledger-review" : plannedTool.requiredApprovalClass,
+      previewHash: gatewayPreviewHash,
+      inputArtifactHashes: gatewayInputArtifactHashes,
+      resultArtifactHashes: results
+    });
+    const issued = {
+      requested,
+      completed,
+      claimed,
+      requestedMaterial: materialFor({
+        authorizationKind: requested.authorizationKind,
+        stage: "requested",
+        requestEventId
+      }, []),
+      completedMaterial: materialFor({
+        authorizationKind: "automatic-policy",
+        stage: "completed",
+        requestEventId,
+        executionClaimEventId: `evt_gateway_claim_${stepOrdinal}`,
+        outcomeReceiptEventId: `evt_gateway_receipt_${stepOrdinal}`,
+        resultEventId: `evt_gateway_result_${stepOrdinal}`
+      }, gatewayResultArtifactHashes),
+      claimedMaterial: materialFor({
+        authorizationKind: human ? "human-approval" : "automatic-policy",
+        stage: "claimed",
+        requestEventId,
+        ...(human ? {
+          decisionEventId: "evt_gateway_decision",
+          approvedBy: "human_bounded_reviewer",
+          approvedPreviewHash: gatewayPreviewHash
+        } : {}),
+        executionClaimEventId: `evt_gateway_claim_${stepOrdinal}`,
+        category: "effect-outcome-unknown"
+      }, [])
+    };
+    multiStepIssueCache.set(stepOrdinal, issued);
+    return issued;
+  }
+
   const gateway = Object.freeze({
     async preparePlannedStepBindings(this: unknown, input: unknown) {
       beginBoundary("G.preparePlannedStepBindings", this, gateway);
+      const requestedSteps = Reflect.get(input as object, "steps");
+      if (options.multiStep !== undefined && Array.isArray(requestedSteps) && requestedSteps.length > 1) {
+        trace.push("G.preparePlannedStepBindings:initial");
+        return await finishBoundary(Object.freeze(requestedSteps.map((step) => {
+          const record = step as { ordinal: number; toolId: string; toolVersion: string };
+          return Object.freeze({
+            workspaceId: binding.workspaceId,
+            residentAgentId: binding.residentAgentId,
+            taskId: binding.taskId,
+            attemptId: binding.attemptId,
+            runId: binding.runId,
+            planId: Reflect.get(input as object, "planId"),
+            planRevision: Reflect.get(input as object, "planRevision"),
+            ordinal: record.ordinal,
+            toolRequestId: record.ordinal === 1
+              ? "toolreq_bounded_harness"
+              : `toolreq_bounded_harness_${record.ordinal}`,
+            toolId: record.toolId,
+            toolVersion: record.toolVersion,
+            executionCapabilityHash: hash("9")
+          });
+        })));
+      }
       const planRevision = Reflect.get(input as object, "planRevision");
       const locator = planRevision === 1 ? replanLogicalLocator : logicalLocator;
       const expectedInput = {
@@ -1541,6 +1721,14 @@ function createIssuedCapabilityHarness(
     },
     async requestFreshAuthorized(this: unknown, input: unknown) {
       beginBoundary("G.requestFreshAuthorized", this, gateway);
+      if (options.multiStep !== undefined && options.multiStep !== "thirteen" && Reflect.get(input as object, "planRevision") !== 1) {
+        const ordinal = Reflect.get(input as object, "stepOrdinal");
+        const issued = multiStepIssued(ordinal, input);
+        issuedToolMaterials.set(issued.requested, issued.requestedMaterial);
+        trace.push(`G.requestFreshAuthorized:step-${String(ordinal)}`);
+        effects.ledgerAppend += 1;
+        return await finishBoundary(issued.requested);
+      }
       if (freshRequestUsed) throw new Error("gateway fresh request is one-shot");
       const result = sameCanonical(input, logicalLocator)
         ? requested
@@ -1565,6 +1753,11 @@ function createIssuedCapabilityHarness(
     },
     async readFreshHumanDecision(this: unknown, candidate: unknown) {
       beginBoundary("G.readFreshHumanDecision", this, gateway);
+      if (options.multiStep === "suspend-on-second") {
+        missingHumanDecisionObserved = true;
+        await finishBoundary(undefined);
+        throw new Error("no durable human decision is available");
+      }
       if (humanDecisionUsed || candidate !== requested) {
         throw new Error("human decision requires the exact fresh request");
       }
@@ -1580,6 +1773,17 @@ function createIssuedCapabilityHarness(
     },
     async executeFreshAuthorized(this: unknown, authorized: unknown) {
       beginBoundary("G.executeFreshAuthorized", this, gateway);
+      if ((options.multiStep === "two-complete" || options.multiStep === "suspend-on-second") &&
+        Reflect.get(Reflect.get(authorized as object, "logicalLocator") as object, "planRevision") !== 1) {
+        const locator = Reflect.get(authorized as object, "logicalLocator") as { stepOrdinal?: number } | undefined;
+        const ordinal = locator?.stepOrdinal ?? 1;
+        const issued = multiStepIssued(ordinal, locator);
+        issuedToolMaterials.set(issued.completed, issued.completedMaterial);
+        effects.gatewayInvocation += 1;
+        effects.ledgerAppend += 3;
+        trace.push(`G.executeFreshAuthorized:step-${String(ordinal)}`);
+        return await finishBoundary(issued.completed);
+      }
       const resumedExecution = authorized === replanRequested;
       const graphExecution = options.graphReview && authorized === reclaimedApproval;
       const allowedInitialAuthorization =
@@ -1618,6 +1822,15 @@ function createIssuedCapabilityHarness(
     },
     async rereadAndIssueFromLedger(this: unknown, input: unknown) {
       beginBoundary("G.rereadAndIssueFromLedger", this, gateway);
+      if (options.multiStep === "suspend-on-second" && Reflect.get(input as object, "stepOrdinal") === 2) {
+        const issued = multiStepIssued(2, input);
+        multiStepRereadCount += 1;
+        const readback = multiStepRereadCount === 1 ? issued.requested : issued.claimed;
+        const material = multiStepRereadCount === 1 ? issued.requestedMaterial : issued.claimedMaterial;
+        issuedToolMaterials.set(readback, material);
+        trace.push(`G.rereadAndIssueFromLedger:${String(Reflect.get(readback, "stage"))}`);
+        return await finishBoundary(readback);
+      }
       if (!sameCanonical(input, logicalLocator)) {
         throw new Error("gateway replay locator is not exact");
       }
@@ -1729,11 +1942,14 @@ function createIssuedCapabilityHarness(
         throw new Error("W suspension requires current authority");
       }
       const semanticKeys = suspensionKeysFromCheckpointCandidate(input);
-      if (
+      if (options.multiStep === undefined && (
         semanticKeys === undefined ||
         !sameCanonical(input, expectedCheckpointCandidate(semanticKeys))
-      ) {
+      )) {
         throw new Error("W suspension checkpoint candidate is not exact");
+      }
+      if (options.multiStep !== undefined && semanticKeys === undefined) {
+        throw new Error("W suspension checkpoint candidate has no semantic keys");
       }
       if (
         issuedSuspensionSemanticKeys !== undefined &&
@@ -1742,7 +1958,7 @@ function createIssuedCapabilityHarness(
         throw new Error("W suspension semantic keys changed for identical canonical input");
       }
       issuedSuspensionSemanticKeys = semanticKeys;
-      if (!sameCanonical(currentReplayEvents, [
+      if (options.multiStep === undefined && !sameCanonical(currentReplayEvents, [
         planEvent,
         observationEvent,
         toolStepEvent,
@@ -1750,27 +1966,68 @@ function createIssuedCapabilityHarness(
       ])) {
         throw new Error("W suspension requires the exact appended durable prefix");
       }
+      if (options.multiStep === "suspend-on-second") {
+        const toolCount = currentReplayEvents.filter((event) => event.type === "agent.resident-tool-step.recorded.v2").length;
+        if (toolCount !== 2) throw new Error("mid-sequence suspension did not record both tool steps");
+      }
       activeToken = undefined;
       effects.ledgerAppend += 4;
       trace.push("W.internal.completeOrValidateClaim");
       trace.push("W.internal.T120.appendSuspension");
       trace.push("W.internal.T120.appendResult");
-      if (branch !== "resume") {
-        resumableResult = residentResult(
-          branch === "approval-required"
-            ? "approval-required"
-            : "effect-outcome-unknown",
-          resumableResultBudget,
+      if (options.multiStep === "suspend-on-second" && semanticKeys !== undefined) {
+        const lastObservation = [...currentReplayEvents].reverse().find((event) =>
+          event.type === "agent.resident-observation.recorded.v2"
+        );
+        const recordedPlan = currentReplayEvents.find((event) =>
+          event.type === "agent.resident-plan.recorded.v2"
+        );
+        const consumed = lastObservation === undefined
+          ? {}
+          : (Reflect.get(recordedPayload(lastObservation), "budget") as { consumed: Partial<Record<BudgetField, number>> }).consumed;
+        const suspensionBudget = budget("approvalSuspensionMs", false, consumed);
+        const multiSuspension = residentSuspension(
+          "approval-required",
+          suspensionBudget,
+          mutation,
+          recordedPlan ?? planEvent,
+          lastObservation ?? finalObservationEvent,
+          "approval-required",
+          requestedToolMaterial,
+          currentReplayEvents.length + 1,
+          2,
+          "toolreq_bounded_harness_2"
+        );
+        const multiResult = residentResult(
+          "approval-required",
+          budget("activeExecutionMs", false, suspensionBudget.consumed),
           false,
-          planEvent,
-          finalObservationEvent,
+          recordedPlan ?? planEvent,
+          lastObservation ?? finalObservationEvent,
           authorityBinding,
-          undefined,
+          currentReplayEvents.length + 2,
           semanticKeys.resultSemanticKey
         );
-        expectedResult = resumableResult;
+        currentReplayEvents = [...currentReplayEvents, multiSuspension, multiResult];
+        expectedResult = multiResult;
+      } else {
+        if (branch !== "resume") {
+          resumableResult = residentResult(
+            branch === "approval-required"
+              ? "approval-required"
+              : "effect-outcome-unknown",
+            resumableResultBudget,
+            false,
+            planEvent,
+            finalObservationEvent,
+            authorityBinding,
+            undefined,
+            semanticKeys!.resultSemanticKey
+          );
+          expectedResult = resumableResult;
+        }
+        currentReplayEvents = [...currentReplayEvents, suspension, resumableResult];
       }
-      currentReplayEvents = [...currentReplayEvents, suspension, resumableResult];
       await Promise.resolve();
       return releasedCheckpointReadback;
     },
@@ -2116,6 +2373,38 @@ function createIssuedCapabilityHarness(
     binding,
     initialCandidate,
     resumeInput,
+    multiStepResumeInput() {
+      const result = [...currentReplayEvents].reverse().find((event) =>
+        event.type === "agent.resident-loop.result.recorded.v2"
+      );
+      const plan = currentReplayEvents.find((event) =>
+        event.type === "agent.resident-plan.recorded.v2"
+      );
+      if (result === undefined || plan === undefined) {
+        throw new Error("multi-step resume has no recorded suspension");
+      }
+      const consumed = (
+        Reflect.get(recordedPayload(result), "budget") as {
+          readonly consumed: Partial<Record<BudgetField, number>>;
+        }
+      ).consumed;
+      const recovery = budget("observationRecords", false, consumed);
+      const replanBudget = budget("planRevisions", false, recovery.consumed);
+      const planPayload = Reflect.get(plan, "payload") as Readonly<Record<string, unknown>>;
+      return deepFreeze({
+        taskId: binding.taskId,
+        attemptId: binding.attemptId,
+        runId: binding.runId,
+        checkpointSemanticKey: "resident-suspension-task_bounded_harness",
+        proposedPlan: {
+          ...planPayload,
+          planId: "plan_bounded_2",
+          planRevision: 1,
+          budget: replanBudget,
+          steps: plannedResidentSteps(plannedTool, undefined)
+        }
+      });
+    },
     graphResumeInput: deepFreeze({
       ...resumeLocator,
       requestEventId: requested.requestEventId,
@@ -3072,11 +3361,14 @@ function residentSuspension(
   planEvent: Readonly<Record<string, unknown>>,
   observationEvent: Readonly<Record<string, unknown>>,
   branch: HarnessBranch,
-  material: CanonicalToolStepMaterial
+  material: CanonicalToolStepMaterial,
+  sequence = 5,
+  stepOrdinal = 1,
+  toolRequestId = "toolreq_bounded_harness"
 ): Readonly<Record<string, unknown>> {
   const plan = Reflect.get(planEvent, "payload") as Readonly<Record<string, unknown>>;
   const steps = plan.steps as readonly Readonly<Record<string, unknown>>[];
-  const step = steps[0]!;
+  const step = steps.find((candidate) => candidate.ordinal === stepOrdinal) ?? steps[0]!;
   const resumptionDeadlineAt = mutation === "deadline-mismatch"
     ? "2026-07-29T12:00:00.000Z"
     : "2026-07-28T13:00:00.000Z";
@@ -3097,7 +3389,7 @@ function residentSuspension(
     stepOrdinal: step.ordinal,
     toolRequestId: mutation === "burned-tool-request-reuse"
       ? "toolreq_bounded_reused"
-      : "toolreq_bounded_harness",
+      : toolRequestId,
     toolId: step.toolId,
     toolVersion: step.toolVersion,
     executionCapabilityHash: hash("9")
@@ -3107,7 +3399,7 @@ function residentSuspension(
     ? {
         authorizationKind: "awaiting-human-approval",
         orchestrationCheckpointEventId,
-        requestEventId: "evt_gateway_request",
+        requestEventId: stepOrdinal === 1 ? "evt_gateway_request" : `evt_gateway_request_${stepOrdinal}`,
         resumptionDeadlineAt,
         nextSafeAction
       }
@@ -3160,7 +3452,7 @@ function residentSuspension(
       checkpoint
     },
     "evt_suspension",
-    5
+    sequence
   );
 }
 
@@ -3485,6 +3777,48 @@ function assertValidResidentReplayFixture(
   if (!sequence.success) {
     throw new Error(`invalid resident replay: ${JSON.stringify(sequence.issues)}`);
   }
+}
+
+function plannedResidentSteps(
+  plannedTool: { readonly toolId: string; readonly toolVersion: string; readonly allowlistEntryHash: string },
+  multiStep: HarnessOptions["multiStep"]
+): {
+  readonly ordinal: number;
+  readonly purpose: string;
+  readonly toolId: string;
+  readonly toolVersion: string;
+  readonly allowlistEntryHash: string;
+  readonly expectedSafeOutputClass: "proposal";
+  readonly prerequisiteStepOrdinals: readonly number[];
+}[] {
+  const first = {
+    ordinal: 1,
+    purpose: "Read the bounded fixture.",
+    toolId: plannedTool.toolId,
+    toolVersion: plannedTool.toolVersion,
+    allowlistEntryHash: plannedTool.allowlistEntryHash,
+    expectedSafeOutputClass: "proposal" as const,
+    prerequisiteStepOrdinals: [] as readonly number[]
+  };
+  if (multiStep === undefined) return [first];
+  const count = multiStep === "thirteen" ? 13 : 2;
+  return Array.from({ length: count }, (_, index) => index === 0 ? first : {
+    ordinal: index + 1,
+    purpose: `Read local step ${index + 1}.`,
+    toolId: `${plannedTool.toolId}.step${index + 1}`,
+    toolVersion: plannedTool.toolVersion,
+    allowlistEntryHash: hash("c"),
+    expectedSafeOutputClass: "proposal" as const,
+    prerequisiteStepOrdinals: [index]
+  });
+}
+
+function recordedPayload(event: Readonly<Record<string, unknown>>): object {
+  const payload = Reflect.get(event, "payload");
+  if (payload === null || typeof payload !== "object") {
+    throw new Error("recorded resident event payload is missing");
+  }
+  return payload;
 }
 
 function hash(character: string): `sha256:${string}` {

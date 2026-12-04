@@ -84,7 +84,7 @@ describe("AgentRunCockpit", () => {
               costStrategy: "two-stage-header-log: ask for headers before body review",
               oversight: ["Office of Government Information Services"],
               enforcementOptions: ["Administrative appeal remains a human filing."],
-              blockedGates: ["PRR send is blocked until a human approves.", "Legal escalation is not ready."]
+              blockedGates: ["send is blocked until a human approves.", "legal escalation is not ready."]
             }
           } : artifact)
         }
@@ -98,7 +98,7 @@ describe("AgentRunCockpit", () => {
     expect(within(region).getByLabelText("Cost strategy")).toHaveTextContent("two-stage-header-log");
     expect(within(region).getByRole("list", { name: "Oversight offices" })).toHaveTextContent("Office of Government Information Services");
     expect(within(region).getByRole("list", { name: "Enforcement options" })).toHaveTextContent("Administrative appeal remains a human filing.");
-    expect(within(region).getByRole("list", { name: "Blocked gates" })).toHaveTextContent("Legal escalation is not ready.");
+    expect(within(region).getByRole("list", { name: "Blocked gates" })).toHaveTextContent("legal escalation is not ready.");
   });
 
   it("wraps section header meta values instead of truncating them", () => {
