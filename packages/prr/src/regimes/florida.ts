@@ -380,7 +380,29 @@ export function floridaEnforcement(corpus: InvestigativeCorpus, access: AccessAu
       externalEffect: "none"
     });
   }
-  return { regimeId: "florida-public-records", options, improperPurposeCheck: "unanswered", filingBlocked: true };
+  return {
+    regimeId: "florida-public-records",
+    options,
+    improperPurposeCheck: "unanswered",
+    filingBlocked: true,
+    goodFaith: assessFloridaGoodFaith(corpus, posture)
+  };
+}
+
+const gotchaLanguage = /\b(?:gotcha|we will sue|immediately sue|refuse to narrow|trap the agency)\b/i;
+
+export function assessFloridaGoodFaith(
+  corpus: InvestigativeCorpus,
+  posture: NegotiationPosture
+): { reasonableOfferRecorded: boolean; gotchaLanguage: boolean } {
+  const reasonableOfferRecorded = posture.rounds.some((round) =>
+    round.posture === "format-pivot" || (round.posture === "narrowing-offer" && (round.dropsRecordCodes?.length ?? 0) === 0)
+  );
+  const drafts = [
+    ...corpus.evidence.map((item) => item.summary),
+    ...posture.rounds.map((round) => round.summary)
+  ];
+  return { reasonableOfferRecorded, gotchaLanguage: drafts.some((text) => gotchaLanguage.test(text)) };
 }
 
 export function floridaOversight(corpus: InvestigativeCorpus, posture: NegotiationPosture): OversightMemo {

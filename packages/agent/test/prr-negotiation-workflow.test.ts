@@ -113,7 +113,7 @@ describe("PRR negotiation workflow", () => {
         deadlineRefs: ["jurisdiction-rule:us-federal-foia@0.1.0:rule_foia_deadline_001"],
         deadlineNotes: ["Review the cited response deadline before proposing a follow-up."],
         narrowingOptions: ["Narrow the date range while preserving the requested contract records."],
-        feeOptions: ["Ask for an itemized fee estimate before changing request scope."],
+        feeOptions: [{ optionId: "feeopt_itemized_001", recommendation: "native-trough", tradeoff: "Ask for an itemized fee estimate before changing request scope.", citedRuleRefs: ["jurisdiction-rule:us-federal-foia@0.1.0:rule_foia_deadline_001"] }],
         feeOrStallingSignals: ["The current projection records no confirmed stalling finding."],
         unresolvedQuestions: ["Has the agency identified a production schedule?"],
         legalPressureNotes: ["Keep any escalation analysis locked for human legal review."]
@@ -198,7 +198,7 @@ describe("PRR negotiation workflow", () => {
       deadlineRefs: ["jurisdiction-rule:us-federal-foia@0.1.0:rule_foia_deadline_001"],
       deadlineNotes: ["Review the cited response deadline before proposing a follow-up."],
       narrowingOptions: ["Narrow the date range while preserving the requested contract records."],
-      feeOptions: ["Ask for an itemized fee estimate before changing request scope."],
+      feeOptions: [{ optionId: "feeopt_itemized_001", recommendation: "native-trough", tradeoff: "Ask for an itemized fee estimate before changing request scope.", citedRuleRefs: ["jurisdiction-rule:us-federal-foia@0.1.0:rule_foia_deadline_001"] }],
       feeOrStallingSignals: ["The current projection records no confirmed stalling finding."],
       unresolvedQuestions: ["Has the agency identified a production schedule?"],
       legalPressureNotes: ["Keep any escalation analysis locked for human legal review."]
@@ -1122,7 +1122,7 @@ describe("PRR negotiation workflow", () => {
         deadlineRefs: ["jurisdiction-rule:us-federal-foia@0.1.0:rule_foia_fee_001"],
         deadlineNotes: ["Review the current deadline source separately from fee guidance."],
         narrowingOptions: [],
-        feeOptions: ["Ask for an itemized fee estimate."],
+        feeOptions: [{ optionId: "feeopt_itemized_002", recommendation: "native-trough", tradeoff: "Ask for an itemized fee estimate.", citedRuleRefs: ["jurisdiction-rule:us-federal-foia@0.1.0:rule_foia_deadline_001"] }],
         feeOrStallingSignals: [],
         unresolvedQuestions: [],
         legalPressureNotes: []

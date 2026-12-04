@@ -123,7 +123,12 @@ export async function runPrrNegotiationWorkflow(
     deadlineRefs: [...output.deadlineRefs],
     deadlineNotes: [...output.deadlineNotes],
     narrowingOptions: [...output.narrowingOptions],
-    feeOptions: [...output.feeOptions],
+    feeOptions: output.feeOptions.map((option) => ({
+      optionId: option.optionId,
+      recommendation: option.recommendation,
+      tradeoff: option.tradeoff,
+      citedRuleRefs: [...option.citedRuleRefs]
+    })),
     feeOrStallingSignals: [...output.feeOrStallingSignals],
     unresolvedQuestions: [...output.unresolvedQuestions],
     legalPressureNotes: [...output.legalPressureNotes]

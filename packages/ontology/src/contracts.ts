@@ -3259,7 +3259,19 @@ const prrDeadlineConfirmedPayloadSchema = prrRequestRefSchema.extend({
 const prrFeeEstimatedPayloadSchema = prrRequestRefSchema.extend({
   amountCents: z.number().int().nonnegative(),
   currency: z.string().regex(/^[A-Z]{3}$/),
-  sourceEvidenceId: z.string().regex(/^ev_[a-zA-Z0-9_-]+$/).optional()
+  sourceEvidenceId: z.string().regex(/^ev_[a-zA-Z0-9_-]+$/).optional(),
+  searchHours: z.number().nonnegative().optional(),
+  reviewHours: z.number().nonnegative().optional(),
+  duplicationPages: z.number().int().nonnegative().optional(),
+  twoSided: z.boolean().optional(),
+  certifiedCopies: z.number().int().nonnegative().optional(),
+  hourlyRateCents: z.number().int().nonnegative().optional(),
+  rateRole: z.enum(["general-counsel", "attorney", "clerical", "it", "lowest-paid-capable", "unspecified"]).optional(),
+  format: z.enum(["native-electronic", "paper-print", "pdf-review", "email-body-review", "email-header-log", "unspecified"]).optional(),
+  emailsReviewed: z.number().int().nonnegative().optional(),
+  extensiveUseAsserted: z.boolean().optional(),
+  itemized: z.boolean().optional(),
+  depositCents: z.number().int().nonnegative().optional()
 }).strict();
 
 const prrFeeChallengedPayloadSchema = prrRequestRefSchema.extend({
@@ -3318,6 +3330,7 @@ const stallingSignalSchema = z.object({
     "deadline-breached",
     "repeated-vague-delays",
     "high-fee-estimate",
+    "unitemized-fee-estimate",
     "silence-after-followup",
     "narrowing-pressure",
     "exemption-review-needed"

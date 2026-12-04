@@ -113,6 +113,7 @@ const safeText = (label: string) => z.string().min(1).max(2_000).superRefine((va
   }
 });
 const shortSafeText = (label: string) => safeText(label).max(500);
+const investigativeText = (label: string) => safeText(label).max(10_000);
 const sourcedNarrativeGovernedMorphology = /\b(?:accept(?:s|ed|ing)?|acceptance|reject(?:s|ed|ing)?|rejection|contest(?:s|ed|ing)?|contestation|supersed(?:e|es|ed|ing)|supersession|re[\s-]?link(?:s|ed|ing)?|finaliz(?:e|es|ed|ing)|finalization)\b/i;
 const sourcedNarrativeMatchView = (value: string) =>
   value.normalize("NFKC").replace(/[\p{P}\p{M}\p{Cf}]+/gu, "");
@@ -157,17 +158,22 @@ const normalizedDate = safeText("timeline date").superRefine((value, ctx) => {
 });
 
 const prrNegotiationReviewOutputSchema = z.object({
-  draftSummary: shortSafeText("PRR negotiation draft summary"),
+  draftSummary: investigativeText("PRR negotiation draft summary"),
   requestFollowUpApproval: z.boolean(),
   citedRuleRefs: z.array(ref).max(12),
   jurisdictionRefs: z.array(ref).max(12).default([]),
   deadlineRefs: z.array(ref).max(12).default([]),
-  deadlineNotes: z.array(shortSafeText("PRR negotiation deadline note")).max(24),
-  narrowingOptions: z.array(shortSafeText("PRR negotiation narrowing option")).max(24).default([]),
-  feeOptions: z.array(shortSafeText("PRR negotiation fee option")).max(24).default([]),
-  feeOrStallingSignals: z.array(shortSafeText("PRR negotiation fee or stalling signal")).max(24),
-  unresolvedQuestions: z.array(shortSafeText("PRR negotiation unresolved question")).max(24),
-  legalPressureNotes: z.array(shortSafeText("PRR negotiation legal-pressure review note")).max(24).default([])
+  deadlineNotes: z.array(investigativeText("PRR negotiation deadline note")).max(24),
+  narrowingOptions: z.array(investigativeText("PRR negotiation narrowing option")).max(24).default([]),
+  feeOptions: z.array(z.object({
+    optionId: id("feeopt_"),
+    recommendation: z.enum(["native-electronic", "native-trough", "two-stage-header-log", "staged-series", "inspect-before-copying", "paper-schedule"]),
+    tradeoff: investigativeText("PRR fee option tradeoff"),
+    citedRuleRefs: z.array(ref).max(12)
+  }).strict()).max(24).default([]),
+  feeOrStallingSignals: z.array(investigativeText("PRR negotiation fee or stalling signal")).max(24),
+  unresolvedQuestions: z.array(investigativeText("PRR negotiation unresolved question")).max(24),
+  legalPressureNotes: z.array(investigativeText("PRR negotiation legal-pressure review note")).max(24).default([])
 }).strict();
 
 const evidenceTriageClassifyOutputSchema = z.object({
@@ -235,19 +241,32 @@ const contradictionFinderCandidatesOutputSchema = z.object({
 }).strict();
 
 const investigationPlannerNextStepsOutputSchema = z.object({
-  planSummary: shortSafeText("investigation plan summary"), objectiveRefs: z.array(ref).max(24), gapIds: z.array(ref).max(24),
+  planSummary: investigativeText("investigation plan summary"), objectiveRefs: z.array(ref).max(24), gapIds: z.array(ref).max(24),
   prioritizedGaps: z.array(z.object({
     gapId: ref,
     priority: z.enum(["critical", "high", "medium", "low"]),
     linkedEvidenceRefs: z.array(ref).max(24),
     timelineRefs: z.array(ref).max(24),
     contradictionRefs: z.array(ref).max(24),
-    rationale: shortSafeText("investigation gap priority rationale"),
+    rationale: investigativeText("investigation gap priority rationale"),
+    hypothesis: investigativeText("investigation gap hypothesis").optional(),
+    confirmingChanges: investigativeText("investigation gap confirming change").optional(),
+    falsifyingChanges: investigativeText("investigation gap falsifying change").optional(),
+    custodian: investigativeText("investigation gap custodian").optional(),
+    recordSystem: investigativeText("investigation gap record system").optional(),
     dependencyRefs: z.array(ref).max(24)
   }).strict()).max(24).default([]),
-  taskCandidates: z.array(z.object({ taskId: id("task_"), summary: shortSafeText("task candidate summary"), priorityRationale: shortSafeText("task candidate priority rationale"), linkedRefs: z.array(ref).max(24), approvalRequirements: z.array(z.enum(["human-review", "external-message-send", "provider-byte-transfer", "legal-escalation", "export-or-publication"])).max(8) }).strict()).max(24),
-  prrDraftCandidates: z.array(shortSafeText("PRR draft candidate")).max(12),
-  safeNextSteps: z.array(shortSafeText("investigation safe next step")).max(24).default([])
+  taskCandidates: z.array(z.object({ taskId: id("task_"), summary: investigativeText("task candidate summary"), priorityRationale: investigativeText("task candidate priority rationale"), linkedRefs: z.array(ref).max(24), approvalRequirements: z.array(z.enum(["human-review", "external-message-send", "provider-byte-transfer", "legal-escalation", "export-or-publication"])).max(8) }).strict()).max(24),
+  prrDrafts: z.array(z.object({
+    draftId: id("draft_"),
+    addressee: investigativeText("PRR draft addressee"),
+    body: investigativeText("PRR draft body"),
+    citedRuleRefs: z.array(ref).max(24),
+    evidenceRefs: z.array(ref).max(24),
+    status: z.literal("draft-for-human-review"),
+    externalEffect: z.literal("none")
+  }).strict()).max(12).default([]),
+  safeNextSteps: z.array(investigativeText("investigation safe next step")).max(24).default([])
 }).strict();
 
 const reportBuilderPacketDraftOutputSchema = z.object({

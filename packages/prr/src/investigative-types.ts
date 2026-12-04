@@ -242,6 +242,10 @@ export interface EnforcementPackage {
   readonly options: readonly EnforcementOption[];
   readonly improperPurposeCheck: "unanswered" | "not-applicable";
   readonly filingBlocked: true;
+  readonly goodFaith: {
+    readonly reasonableOfferRecorded: boolean;
+    readonly gotchaLanguage: boolean;
+  };
 }
 
 export interface OversightOffice {

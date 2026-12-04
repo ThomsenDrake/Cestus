@@ -531,7 +531,7 @@ describe("investigation planner workflow", () => {
         linkedRefs: ["ev_planner_001", "gap_contract_amendments_001"],
         approvalRequirements: ["human-review"]
       }],
-      prrDraftCandidates: ["Draft a request for contract amendments."],
+      prrDrafts: [{ draftId: "draft_contract_amendments", addressee: "Records custodian", body: "Draft a request for contract amendments. This text is for human review and has not been sent.", citedRuleRefs: [], evidenceRefs: ["ev_planner_001"], status: "draft-for-human-review", externalEffect: "none" }],
       safeNextSteps: ["Review the sourced timeline and contradiction candidate before creating any external task."],
       sourceEventIds: [...sourceEventIds].sort(),
       contextPackRefs: result.handoff.contextPackRefs,
@@ -701,7 +701,7 @@ describe("investigation planner workflow", () => {
         linkedRefs: ["ev_planner_001", "gap_contract_amendments_001"],
         approvalRequirements: ["human-review"]
       }],
-      prrDraftCandidates: ["Draft a request for contract amendments."],
+      prrDrafts: [{ draftId: "draft_contract_amendments", addressee: "Records custodian", body: "Draft a request for contract amendments. This text is for human review and has not been sent.", citedRuleRefs: [], evidenceRefs: ["ev_planner_001"], status: "draft-for-human-review", externalEffect: "none" }],
       safeNextSteps: ["Review the sourced timeline and contradiction candidate before creating any external task."],
       sourceEventIds: [...sourceEventIds].sort(),
       contextPackRefs: result.handoff.contextPackRefs,
@@ -1134,7 +1134,7 @@ describe("investigation planner workflow", () => {
           linkedRefs: ["ev_invented_001", "gap_invented_001"],
           approvalRequirements: ["human-review"]
         }],
-        prrDraftCandidates: [],
+        prrDrafts: [],
         safeNextSteps: []
       })
     );
@@ -1183,7 +1183,7 @@ describe("investigation planner workflow", () => {
           linkedRefs: [],
           approvalRequirements: []
         }],
-        prrDraftCandidates: ["Draft a request for contract amendments."]
+        prrDrafts: [{ draftId: "draft_contract_amendments", addressee: "Records custodian", body: "Draft a request for contract amendments. This text is for human review and has not been sent.", citedRuleRefs: [], evidenceRefs: [], status: "draft-for-human-review", externalEffect: "none" }]
       })
     });
     const runtime = createAgentRuntime({
@@ -1389,7 +1389,7 @@ async function portablePlannerModelInvocationFixture() {
         linkedRefs: ["objective_procurement_001", "gap_portable_investigation"],
         approvalRequirements: ["human-review"]
       }],
-      prrDraftCandidates: ["Draft a review request without sending it."]
+      prrDrafts: [{ draftId: "draft_review_request", addressee: "Records custodian", body: "Draft a review request without sending it. This text is for human review and has not been sent.", citedRuleRefs: [], evidenceRefs: ["ev_planner_001"], status: "draft-for-human-review", externalEffect: "none" }]
     })
   });
   const runtime = createAgentRuntime({ ledger: handle.ledger, actor: portableActor, now, providers: [provider] });
@@ -1595,7 +1595,7 @@ async function preparedRuntime(
         linkedRefs: ["ev_planner_001", "gap_contract_amendments_001"],
         approvalRequirements: ["human-review"]
       }],
-      prrDraftCandidates: ["Draft a request for contract amendments."],
+      prrDrafts: [{ draftId: "draft_contract_amendments", addressee: "Records custodian", body: "Draft a request for contract amendments. This text is for human review and has not been sent.", citedRuleRefs: [], evidenceRefs: ["ev_planner_001"], status: "draft-for-human-review", externalEffect: "none" }],
       safeNextSteps: ["Review the sourced timeline and contradiction candidate before creating any external task."]
     })
   });

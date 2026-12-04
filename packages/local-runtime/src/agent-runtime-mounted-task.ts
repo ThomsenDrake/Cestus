@@ -5866,7 +5866,7 @@ function mountedInvestigationPlannerOutput(
       linkedRefs: [input.investigationId, gapId],
       approvalRequirements: ["human-review" as const]
     }],
-    prrDraftCandidates: [],
+    prrDrafts: [],
     safeNextSteps: ["Review the local plan and decide whether to create a separate task."]
   });
 }
@@ -5911,7 +5911,7 @@ function mountedPrrNegotiationOutput(
     deadlineRefs: [deadlineRef],
     deadlineNotes: ["Confirm the current deadline against the selected request before taking action."],
     narrowingOptions: ["Limit any later follow-up to the selected request and records scope."],
-    feeOptions: ["Request a reviewable fee estimate if the agency raises costs."],
+    feeOptions: [{ optionId: "feeopt_mounted_001", recommendation: "native-trough", tradeoff: "Request a reviewable fee estimate if the agency raises costs.", citedRuleRefs: [] }],
     feeOrStallingSignals: ["Review the request stream before characterizing delay or fees."],
     unresolvedQuestions: ["Has the agency acknowledged the selected request?"],
     legalPressureNotes: ["Legal escalation remains a separate human-controlled decision."]

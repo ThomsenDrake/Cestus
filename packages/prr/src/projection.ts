@@ -55,6 +55,16 @@ export interface PrrFeeEstimateReadModel {
   readonly rationale?: string | undefined;
   readonly approvedBy?: string | undefined;
   readonly citedRules: readonly PrrCitedRuleReadModel[];
+  readonly searchHours?: number | undefined;
+  readonly reviewHours?: number | undefined;
+  readonly duplicationPages?: number | undefined;
+  readonly hourlyRateCents?: number | undefined;
+  readonly rateRole?: string | undefined;
+  readonly format?: string | undefined;
+  readonly emailsReviewed?: number | undefined;
+  readonly extensiveUseAsserted?: boolean | undefined;
+  readonly itemized?: boolean | undefined;
+  readonly depositCents?: number | undefined;
 }
 
 export interface PrrScopeNarrowingReadModel {
@@ -101,6 +111,7 @@ export interface PrrStallingSignalReadModel {
     | "deadline-breached"
     | "repeated-vague-delays"
     | "high-fee-estimate"
+    | "unitemized-fee-estimate"
     | "silence-after-followup"
     | "narrowing-pressure"
     | "exemption-review-needed";
@@ -333,7 +344,17 @@ function applyPrrEvent(
         currency: event.payload.currency,
         sourceEvidenceId: event.payload.sourceEvidenceId,
         challenged: false,
-        citedRules: []
+        citedRules: [],
+        searchHours: event.payload.searchHours,
+        reviewHours: event.payload.reviewHours,
+        duplicationPages: event.payload.duplicationPages,
+        hourlyRateCents: event.payload.hourlyRateCents,
+        rateRole: event.payload.rateRole,
+        format: event.payload.format,
+        emailsReviewed: event.payload.emailsReviewed,
+        extensiveUseAsserted: event.payload.extensiveUseAsserted,
+        itemized: event.payload.itemized,
+        depositCents: event.payload.depositCents
       });
       break;
 
@@ -360,7 +381,17 @@ function applyPrrEvent(
         challengeAmountCents: event.payload.amountCents,
         rationale: event.payload.rationale,
         approvedBy: event.payload.approvedBy,
-        citedRules: event.payload.citedRules
+        citedRules: event.payload.citedRules,
+        searchHours: request.feeEstimate.searchHours,
+        reviewHours: request.feeEstimate.reviewHours,
+        duplicationPages: request.feeEstimate.duplicationPages,
+        hourlyRateCents: request.feeEstimate.hourlyRateCents,
+        rateRole: request.feeEstimate.rateRole,
+        format: request.feeEstimate.format,
+        emailsReviewed: request.feeEstimate.emailsReviewed,
+        extensiveUseAsserted: request.feeEstimate.extensiveUseAsserted,
+        itemized: request.feeEstimate.itemized,
+        depositCents: request.feeEstimate.depositCents
       });
       break;
 
@@ -708,6 +739,16 @@ function freezeFeeEstimate(input: {
   rationale?: string | undefined;
   approvedBy?: string | undefined;
   citedRules: readonly PrrCitedRuleReadModel[];
+  searchHours?: number | undefined;
+  reviewHours?: number | undefined;
+  duplicationPages?: number | undefined;
+  hourlyRateCents?: number | undefined;
+  rateRole?: string | undefined;
+  format?: string | undefined;
+  emailsReviewed?: number | undefined;
+  extensiveUseAsserted?: boolean | undefined;
+  itemized?: boolean | undefined;
+  depositCents?: number | undefined;
 }): PrrFeeEstimateReadModel {
   return Object.freeze({
     amountCents: input.amountCents,
@@ -718,7 +759,17 @@ function freezeFeeEstimate(input: {
     ...(input.challengeAmountCents === undefined ? {} : { challengeAmountCents: input.challengeAmountCents }),
     ...(input.rationale === undefined ? {} : { rationale: input.rationale }),
     ...(input.approvedBy === undefined ? {} : { approvedBy: input.approvedBy }),
-    citedRules: Object.freeze(input.citedRules.map(cloneCitedRule))
+    citedRules: Object.freeze(input.citedRules.map(cloneCitedRule)),
+    ...(input.searchHours === undefined ? {} : { searchHours: input.searchHours }),
+    ...(input.reviewHours === undefined ? {} : { reviewHours: input.reviewHours }),
+    ...(input.duplicationPages === undefined ? {} : { duplicationPages: input.duplicationPages }),
+    ...(input.hourlyRateCents === undefined ? {} : { hourlyRateCents: input.hourlyRateCents }),
+    ...(input.rateRole === undefined ? {} : { rateRole: input.rateRole }),
+    ...(input.format === undefined ? {} : { format: input.format }),
+    ...(input.emailsReviewed === undefined ? {} : { emailsReviewed: input.emailsReviewed }),
+    ...(input.extensiveUseAsserted === undefined ? {} : { extensiveUseAsserted: input.extensiveUseAsserted }),
+    ...(input.itemized === undefined ? {} : { itemized: input.itemized }),
+    ...(input.depositCents === undefined ? {} : { depositCents: input.depositCents })
   });
 }
 

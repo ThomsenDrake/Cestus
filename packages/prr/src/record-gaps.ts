@@ -42,9 +42,9 @@ export function findStructuralGaps(corpus: InvestigativeCorpus, evidence: readon
       gaps.push({
         id: `gap_${item.evidenceId}_instrument`,
         code: "payment-without-instrument",
-        hypothesis: `A disbursement to ${party} implies a voucher packet in the financial system, and that packet should name the purchase order, contract, invoice, or sole-source justification that the check register does not contain.`,
-        confirmingChanges: "The voucher number identifies the instrument and the official who authorized the payment.",
-        falsifyingChanges: "A voucher with no instrument reference shows the disbursement itself lacks a procurement record.",
+        hypothesis: `A disbursement to ${party} has no contract, purchase order, or sole-source record in the examined corpus.`,
+        confirmingChanges: "A linked instrument identifies who authorized the payment.",
+        falsifyingChanges: "The disbursement remains without an instrument in the corpus.",
         custodianHint: "Finance or the clerk who cuts the payment",
         recordSystem: item.systemOfRecord ?? "financial system voucher packet",
         sensitivity: "structured-low-exemption",

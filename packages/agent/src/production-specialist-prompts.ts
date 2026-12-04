@@ -230,7 +230,7 @@ const canonicalProductionPromptTemplateMaterial: CanonicalProductionPromptTempla
           linkedRefs: ["ev_context_001"],
           approvalRequirements: ["human-review"]
         }],
-        prrDraftCandidates: [],
+        prrDrafts: [],
         safeNextSteps: []
       },
       guidance: [
@@ -240,7 +240,8 @@ const canonicalProductionPromptTemplateMaterial: CanonicalProductionPromptTempla
         "safeNextSteps are local advisory actions only and must not claim that an external task, message, legal action, provider transfer, or graph acceptance occurred.",
         "Identifier patterns: taskId task_...; refs must be canonical identifiers or sha256 hashes.",
         "approvalRequirements enum choices: human-review, external-message-send, provider-byte-transfer, legal-escalation, export-or-publication.",
-        "Use [] for objectiveRefs, gapIds, prioritizedGaps, taskCandidates, prrDraftCandidates, or safeNextSteps when no grounded verified context supports entries."
+        "prrDrafts entries require draftId, addressee, body, citedRuleRefs, evidenceRefs, status draft-for-human-review, and externalEffect none.",
+        "Use [] for objectiveRefs, gapIds, prioritizedGaps, taskCandidates, prrDrafts, or safeNextSteps when no grounded verified context supports entries."
       ]
     }),
     "report-builder": outputInstruction({
@@ -871,15 +872,19 @@ function renderPayloadWithMaterial(
           .replace("{field}", "items")
           .replace("{value}", "[]")];
       }
+      const omitted = Array.isArray(value) ? Math.max(0, value.length - limits.maximumPayloadArrayItems) : 0;
       const records = Array.isArray(value)
         ? value.slice(0, limits.maximumPayloadArrayItems).map((item, index) => ({ value: item, indexes: [...indexes, index] }))
         : [{ value, indexes }];
-      return records.flatMap((record) => renderAllowedRecordFields(
+      const rendered = records.flatMap((record) => renderAllowedRecordFields(
         rendererPathLabel(pathRule.label, record.indexes),
         record.value,
         allowedFields,
         limits
       ));
+      return omitted > 0
+        ? [...rendered, limits.fieldLineFormat.replace("{label}", pathRule.label).replace("{field}", "omittedItems").replace("{value}", String(omitted))]
+        : rendered;
     });
   }));
 }
@@ -1019,9 +1024,15 @@ function canonicalRegisteredRendererMaterial(
     payloadRenderers: payloadRenderingPolicyMaterial.renderers,
     limits: Object.freeze({
       redactionBehavior: payloadRenderingPolicyMaterial.redactionBehavior,
-      maximumPayloadFieldTextCharacters: payloadRenderingPolicyMaterial.maximumPayloadFieldTextCharacters,
-      maximumPayloadArrayItems: payloadRenderingPolicyMaterial.maximumPayloadArrayItems,
-      maximumRenderedPayloadSectionBytes: payloadRenderingPolicyMaterial.maximumRenderedPayloadSectionBytes,
+      maximumPayloadFieldTextCharacters: registration.runType === "investigation-planner" || registration.runType === "prr-negotiation"
+        ? 10_000
+        : payloadRenderingPolicyMaterial.maximumPayloadFieldTextCharacters,
+      maximumPayloadArrayItems: registration.runType === "investigation-planner" || registration.runType === "prr-negotiation"
+        ? 64
+        : payloadRenderingPolicyMaterial.maximumPayloadArrayItems,
+      maximumRenderedPayloadSectionBytes: registration.runType === "investigation-planner" || registration.runType === "prr-negotiation"
+        ? 262_144
+        : payloadRenderingPolicyMaterial.maximumRenderedPayloadSectionBytes,
       truncationSuffix: payloadRenderingPolicyMaterial.truncationSuffix,
       fieldLineFormat: payloadRenderingPolicyMaterial.fieldLineFormat,
       promptControlLiteralEscapes: payloadRenderingPolicyMaterial.promptControlLiteralEscapes

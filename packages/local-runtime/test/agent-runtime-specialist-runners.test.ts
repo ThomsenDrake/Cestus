@@ -3732,7 +3732,7 @@ async function mountedPrrNegotiationFixture(requestFollowUpApproval: boolean) {
       deadlineRefs: ["jurisdiction-rule:us-federal-foia@0.1.0:rule_foia_deadline_001"],
       deadlineNotes: ["The cited response period should be checked against the current request stream."],
       narrowingOptions: ["Limit the follow-up to the named contract and date range."],
-      feeOptions: ["Ask for an itemized estimate before accepting any fee."],
+      feeOptions: [{ optionId: "feeopt_itemized_003", recommendation: "paper-schedule", tradeoff: "Ask for an itemized estimate before accepting any fee.", citedRuleRefs: [] }],
       feeOrStallingSignals: ["Check for production records and agency timing before characterizing delay."],
       unresolvedQuestions: ["Has the agency acknowledged the request?"],
       legalPressureNotes: ["Any legal escalation remains a separate human-confirmed action."]

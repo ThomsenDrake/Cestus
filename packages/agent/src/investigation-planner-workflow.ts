@@ -146,6 +146,11 @@ export async function runInvestigationPlannerWorkflow(
       timelineRefs: [...gap.timelineRefs],
       contradictionRefs: [...gap.contradictionRefs],
       rationale: gap.rationale,
+      ...(gap.hypothesis === undefined ? {} : { hypothesis: gap.hypothesis }),
+      ...(gap.confirmingChanges === undefined ? {} : { confirmingChanges: gap.confirmingChanges }),
+      ...(gap.falsifyingChanges === undefined ? {} : { falsifyingChanges: gap.falsifyingChanges }),
+      ...(gap.custodian === undefined ? {} : { custodian: gap.custodian }),
+      ...(gap.recordSystem === undefined ? {} : { recordSystem: gap.recordSystem }),
       dependencyRefs: [...gap.dependencyRefs]
     })),
     taskCandidates: output.taskCandidates.map((candidate) => ({
@@ -155,7 +160,15 @@ export async function runInvestigationPlannerWorkflow(
       linkedRefs: [...candidate.linkedRefs],
       approvalRequirements: [...candidate.approvalRequirements]
     })),
-    prrDraftCandidates: [...output.prrDraftCandidates],
+    prrDrafts: output.prrDrafts.map((draft) => ({
+      draftId: draft.draftId,
+      addressee: draft.addressee,
+      body: draft.body,
+      citedRuleRefs: [...draft.citedRuleRefs],
+      evidenceRefs: [...draft.evidenceRefs],
+      status: draft.status,
+      externalEffect: draft.externalEffect
+    })),
     safeNextSteps: [...output.safeNextSteps],
     sourceEventIds: [...sourceEventIds],
     contextPackRefs: prepared.contextPackRefs,

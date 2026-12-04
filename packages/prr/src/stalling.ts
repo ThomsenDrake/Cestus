@@ -6,6 +6,7 @@ export type StallingSignalKind =
   | "deadline-breached"
   | "repeated-vague-delays"
   | "high-fee-estimate"
+  | "unitemized-fee-estimate"
   | "silence-after-followup";
 
 export interface StallingDetectionInput {
@@ -62,6 +63,12 @@ export function detectStallingSignals(input: StallingDetectionInput): StallingDe
     : input.feeQuote.jurisdictionId === "florida-public-records"
       ? auditFloridaFee(input.feeQuote)
       : auditFoiaFee(input.feeQuote);
+  if (feeAudit?.findings.some((finding) => finding.code === "unitemized-lump-sum" || finding.code === "unitemized-deposit")) {
+    signals.push({
+      kind: "unitemized-fee-estimate",
+      explanation: "Itemization is required before this quote can be compared with the statutory fee rules."
+    });
+  }
   if (feeAudit?.exceedsStatutoryAuthority) {
     signals.push({
       kind: "high-fee-estimate",

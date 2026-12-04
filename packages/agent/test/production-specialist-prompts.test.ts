@@ -714,7 +714,7 @@ describe("production specialist prompt registrations", () => {
         objectiveRefs: ["The report was published"],
         gapIds: [],
         taskCandidates: [],
-        prrDraftCandidates: []
+        prrDrafts: []
       }
     })).toThrow(/reference|authority|external effect/i);
   });

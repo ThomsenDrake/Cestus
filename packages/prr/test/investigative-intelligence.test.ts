@@ -110,7 +110,7 @@ describe("federal FOIA investigative strategy", () => {
       }]
     }));
     const gap = brief.gaps.find((item) => item.code === "payment-without-instrument");
-    expect(gap?.hypothesis).toMatch(/voucher/i);
+    expect(gap?.hypothesis).toMatch(/no contract, purchase order, or sole-source record/i);
     expect(gap?.sourceSummaries.join(" ")).toContain("Check 4419");
     expect(gap?.drafts[0]?.body).toMatch(/narrowing/i);
     expect(brief.access.impasseReasons.join(" ")).toMatch(/narrowing/i);
@@ -249,6 +249,24 @@ describe("Florida public-records strategy", () => {
     });
     expect(brief.access.flags).toEqual(expect.arrayContaining(["extended-silence", "vague-rolling-delays", "no-acknowledgment"]));
     expect(brief.access.narrative).toMatch(/fixed statutory due date/);
+  });
+
+  it("requires parties for litigation work product and does not let it outlast the case", () => {
+    const brief = prepareInvestigativeBrief(base({
+      jurisdictionId: "florida-public-records",
+      agency: { name: "Example County", kind: "florida-county-department" },
+      evidence: [evidence(47, { recordClass: "other", summary: "Counsel memo withheld as work product.", entities: [] })],
+      exemptionClaims: [
+        { claimId: "ex_work_parties", basis: "litigation-work-product", evidenceIds: ["ev_item_47"], blanketRecord: false, partiesIdentified: false },
+        { claimId: "ex_work_ended", basis: "litigation-work-product", evidenceIds: ["ev_item_47"], blanketRecord: false, partiesIdentified: true, litigationConcluded: true }
+      ]
+    }));
+    expect(brief.exemptions.map((finding) => finding.code)).toEqual([
+      "work-product-parties-not-identified",
+      "work-product-outlasted-litigation"
+    ]);
+    expect(brief.enforcement?.filingBlocked).toBe(true);
+    expect(brief.enforcement?.improperPurposeCheck).toBe("unanswered");
   });
 
   it("rejects executive privilege and categorical Marsy's Law name withholding", () => {
@@ -431,7 +449,7 @@ describe("regime boundaries", () => {
           narrative: "Example City clock."
         }),
         exemptions: () => [],
-        enforcement: () => ({ regimeId: "example-city", options: [], improperPurposeCheck: "not-applicable", filingBlocked: true }),
+        enforcement: () => ({ regimeId: "example-city", options: [], improperPurposeCheck: "not-applicable", filingBlocked: true, goodFaith: { reasonableOfferRecorded: false, gotchaLanguage: false } }),
         oversight: () => ({ regimeId: "example-city", offices: [], referrals: [], narrative: "Example City clerk.", obstructionTimeline: [] }),
         annotateGaps: (_corpus, gaps) => gaps.map((gap) => ({ ...gap, researchActions: [], drafts: [], citations: [] }))
       }

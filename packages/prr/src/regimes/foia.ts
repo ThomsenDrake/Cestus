@@ -293,6 +293,7 @@ export function foiaEnforcement(corpus: InvestigativeCorpus, access: AccessAudit
     regimeId: "us-federal-foia",
     improperPurposeCheck: "not-applicable",
     filingBlocked: true,
+    goodFaith: { reasonableOfferRecorded: false, gotchaLanguage: false },
     options: [
       {
         kind: "administrative-appeal",
