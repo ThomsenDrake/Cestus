@@ -1,3 +1,4 @@
+import { createFixtureHelixReadClient } from "../fixtures/fixture-helix-read-client.js";
 import { createHash } from "node:crypto";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -113,9 +114,15 @@ describe("PRR negotiation workflow", () => {
         deadlineRefs: ["jurisdiction-rule:us-federal-foia@0.1.0:rule_foia_deadline_001"],
         deadlineNotes: ["Review the cited response deadline before proposing a follow-up."],
         narrowingOptions: ["Narrow the date range while preserving the requested contract records."],
-        feeOptions: ["Ask for an itemized fee estimate before changing request scope."],
+        feeOptions: [{ optionId: "feeopt_itemized_001", recommendation: "native-trough", tradeoff: "Ask for an itemized fee estimate before changing request scope.", citedRuleRefs: ["jurisdiction-rule:us-federal-foia@0.1.0:rule_foia_deadline_001"] }],
         feeOrStallingSignals: ["The current projection records no confirmed stalling finding."],
         unresolvedQuestions: ["Has the agency identified a production schedule?"],
+        costStrategy: {
+          recommendation: "paper-schedule",
+          rejected: [],
+          tradeoff: "State the production-format tradeoff from the verified fee and correspondence.",
+          citedRuleRefs: []
+        },
         legalPressureNotes: ["Keep any escalation analysis locked for human legal review."]
       })
     });
@@ -187,6 +194,8 @@ describe("PRR negotiation workflow", () => {
     expect(result.handoff.outputArtifacts).toEqual(expect.arrayContaining([
       expect.objectContaining({ artifactKind: "correspondence-draft-artifact", schemaId: "prr-negotiation-handoff.v1" })
     ]));
+    expect(result.handoff.outputArtifacts[0]?.investigativeReview?.drafts[0]?.body).toMatch(/human review/i);
+    expect(result.handoff.outputArtifacts[0]?.investigativeReview?.blockedGates.join(" ")).toMatch(/send is blocked until a human approves/i);
     const draftHash = result.handoff.outputArtifacts[0]!.artifactHash;
     const draftPayload = JSON.parse((await derivativeStore.get(draftHash)).toString("utf8"));
     expect(draftPayload).toMatchObject({
@@ -198,9 +207,15 @@ describe("PRR negotiation workflow", () => {
       deadlineRefs: ["jurisdiction-rule:us-federal-foia@0.1.0:rule_foia_deadline_001"],
       deadlineNotes: ["Review the cited response deadline before proposing a follow-up."],
       narrowingOptions: ["Narrow the date range while preserving the requested contract records."],
-      feeOptions: ["Ask for an itemized fee estimate before changing request scope."],
+      feeOptions: [{ optionId: "feeopt_itemized_001", recommendation: "native-trough", tradeoff: "Ask for an itemized fee estimate before changing request scope.", citedRuleRefs: ["jurisdiction-rule:us-federal-foia@0.1.0:rule_foia_deadline_001"] }],
       feeOrStallingSignals: ["The current projection records no confirmed stalling finding."],
       unresolvedQuestions: ["Has the agency identified a production schedule?"],
+      costStrategy: {
+        recommendation: "paper-schedule",
+        rejected: [],
+        tradeoff: "State the production-format tradeoff from the verified fee and correspondence.",
+        citedRuleRefs: []
+      },
       legalPressureNotes: ["Keep any escalation analysis locked for human legal review."]
     });
     expect(draftPayload.domainSourceBindings).toEqual({
@@ -293,7 +308,13 @@ describe("PRR negotiation workflow", () => {
         deadlineRefs: ["jurisdiction-rule:us-federal-foia@0.1.0:rule_foia_deadline_001"],
         deadlineNotes: [],
         feeOrStallingSignals: [],
-        unresolvedQuestions: []
+        unresolvedQuestions: [],
+        costStrategy: {
+          recommendation: "paper-schedule",
+          rejected: [],
+          tradeoff: "State the production-format tradeoff from the verified fee and correspondence.",
+          citedRuleRefs: []
+        },
       })
     });
     const runtime = createAgentRuntime({ ledger, actor, now, providers: [provider] });
@@ -405,7 +426,13 @@ describe("PRR negotiation workflow", () => {
         deadlineRefs: ["jurisdiction-rule:us-federal-foia@0.1.0:rule_foia_deadline_001"],
         deadlineNotes: [],
         feeOrStallingSignals: [],
-        unresolvedQuestions: []
+        unresolvedQuestions: [],
+        costStrategy: {
+          recommendation: "paper-schedule",
+          rejected: [],
+          tradeoff: "State the production-format tradeoff from the verified fee and correspondence.",
+          citedRuleRefs: []
+        },
       })
     });
     const runtime = createAgentRuntime({ ledger, actor, now, providers: [provider] });
@@ -493,7 +520,13 @@ describe("PRR negotiation workflow", () => {
         deadlineRefs: ["jurisdiction-rule:us-federal-foia@0.1.0:rule_foia_deadline_001"],
         deadlineNotes: [],
         feeOrStallingSignals: [],
-        unresolvedQuestions: []
+        unresolvedQuestions: [],
+        costStrategy: {
+          recommendation: "paper-schedule",
+          rejected: [],
+          tradeoff: "State the production-format tradeoff from the verified fee and correspondence.",
+          citedRuleRefs: []
+        },
       })
     });
     let providerCalls = 0;
@@ -620,7 +653,13 @@ describe("PRR negotiation workflow", () => {
         deadlineRefs: ["jurisdiction-rule:us-federal-foia@0.1.0:rule_foia_deadline_001"],
         deadlineNotes: [],
         feeOrStallingSignals: [],
-        unresolvedQuestions: []
+        unresolvedQuestions: [],
+        costStrategy: {
+          recommendation: "paper-schedule",
+          rejected: [],
+          tradeoff: "State the production-format tradeoff from the verified fee and correspondence.",
+          citedRuleRefs: []
+        },
       })
     });
     const runtime = createAgentRuntime({ ledger, actor, now, providers: [provider] });
@@ -719,7 +758,13 @@ describe("PRR negotiation workflow", () => {
         deadlineRefs: ["jurisdiction-rule:us-federal-foia@0.1.0:rule_foia_deadline_001"],
         deadlineNotes: [],
         feeOrStallingSignals: [],
-        unresolvedQuestions: []
+        unresolvedQuestions: [],
+        costStrategy: {
+          recommendation: "paper-schedule",
+          rejected: [],
+          tradeoff: "State the production-format tradeoff from the verified fee and correspondence.",
+          citedRuleRefs: []
+        },
       })
     });
     const runtime = createAgentRuntime({ ledger, actor, now, providers: [provider] });
@@ -819,7 +864,13 @@ describe("PRR negotiation workflow", () => {
         deadlineRefs: ["jurisdiction-rule:us-federal-foia@0.1.0:rule_foia_deadline_001"],
         deadlineNotes: [],
         feeOrStallingSignals: [],
-        unresolvedQuestions: []
+        unresolvedQuestions: [],
+        costStrategy: {
+          recommendation: "paper-schedule",
+          rejected: [],
+          tradeoff: "State the production-format tradeoff from the verified fee and correspondence.",
+          citedRuleRefs: []
+        },
       })
     });
     const runtime = createAgentRuntime({ ledger, actor, now, providers: [provider] });
@@ -882,7 +933,13 @@ describe("PRR negotiation workflow", () => {
         citedRuleRefs: [],
         deadlineNotes: [],
         feeOrStallingSignals: [],
-        unresolvedQuestions: []
+        unresolvedQuestions: [],
+        costStrategy: {
+          recommendation: "paper-schedule",
+          rejected: [],
+          tradeoff: "State the production-format tradeoff from the verified fee and correspondence.",
+          citedRuleRefs: []
+        },
       })
     });
     const runtime = createAgentRuntime({ ledger, actor, now, providers: [provider] });
@@ -960,6 +1017,12 @@ describe("PRR negotiation workflow", () => {
         feeOptions: [],
         feeOrStallingSignals: [],
         unresolvedQuestions: [],
+        costStrategy: {
+          recommendation: "paper-schedule",
+          rejected: [],
+          tradeoff: "State the production-format tradeoff from the verified fee and correspondence.",
+          citedRuleRefs: []
+        },
         legalPressureNotes: []
       })
     });
@@ -1042,6 +1105,12 @@ describe("PRR negotiation workflow", () => {
         feeOptions: [],
         feeOrStallingSignals: [],
         unresolvedQuestions: [],
+        costStrategy: {
+          recommendation: "paper-schedule",
+          rejected: [],
+          tradeoff: "State the production-format tradeoff from the verified fee and correspondence.",
+          citedRuleRefs: []
+        },
         legalPressureNotes: []
       })
     });
@@ -1122,9 +1191,15 @@ describe("PRR negotiation workflow", () => {
         deadlineRefs: ["jurisdiction-rule:us-federal-foia@0.1.0:rule_foia_fee_001"],
         deadlineNotes: ["Review the current deadline source separately from fee guidance."],
         narrowingOptions: [],
-        feeOptions: ["Ask for an itemized fee estimate."],
+        feeOptions: [{ optionId: "feeopt_itemized_002", recommendation: "native-trough", tradeoff: "Ask for an itemized fee estimate.", citedRuleRefs: ["jurisdiction-rule:us-federal-foia@0.1.0:rule_foia_deadline_001"] }],
         feeOrStallingSignals: [],
         unresolvedQuestions: [],
+        costStrategy: {
+          recommendation: "paper-schedule",
+          rejected: [],
+          tradeoff: "State the production-format tradeoff from the verified fee and correspondence.",
+          citedRuleRefs: []
+        },
         legalPressureNotes: []
       })
     });
@@ -1194,7 +1269,13 @@ describe("PRR negotiation workflow", () => {
         deadlineRefs: ["jurisdiction-rule:us-federal-foia@0.1.0:rule_foia_deadline_001"],
         deadlineNotes: [],
         feeOrStallingSignals: [],
-        unresolvedQuestions: []
+        unresolvedQuestions: [],
+        costStrategy: {
+          recommendation: "paper-schedule",
+          rejected: [],
+          tradeoff: "State the production-format tradeoff from the verified fee and correspondence.",
+          citedRuleRefs: []
+        },
       })
     });
     const runtime = createAgentRuntime({ ledger, actor, now, providers: [provider] });
@@ -1261,7 +1342,13 @@ describe("PRR negotiation workflow", () => {
         deadlineRefs: ["jurisdiction-rule:us-federal-foia@0.1.0:rule_foia_deadline_001"],
         deadlineNotes: [],
         feeOrStallingSignals: [],
-        unresolvedQuestions: []
+        unresolvedQuestions: [],
+        costStrategy: {
+          recommendation: "paper-schedule",
+          rejected: [],
+          tradeoff: "State the production-format tradeoff from the verified fee and correspondence.",
+          citedRuleRefs: []
+        },
       })
     });
     const runtime = createAgentRuntime({ ledger, actor, now, providers: [provider] });
@@ -1344,7 +1431,13 @@ describe("PRR negotiation workflow", () => {
         deadlineRefs: ["jurisdiction-rule:us-federal-foia@0.1.0:rule_foia_deadline_001"],
         deadlineNotes: [],
         feeOrStallingSignals: [],
-        unresolvedQuestions: []
+        unresolvedQuestions: [],
+        costStrategy: {
+          recommendation: "paper-schedule",
+          rejected: [],
+          tradeoff: "State the production-format tradeoff from the verified fee and correspondence.",
+          citedRuleRefs: []
+        },
       })
     });
     const runtime = createAgentRuntime({ ledger, actor, now, providers: [provider] });
@@ -1418,7 +1511,13 @@ describe("PRR negotiation workflow", () => {
         deadlineRefs: ["jurisdiction-rule:us-federal-foia@0.1.0:rule_foia_deadline_001"],
         deadlineNotes: [],
         feeOrStallingSignals: [],
-        unresolvedQuestions: []
+        unresolvedQuestions: [],
+        costStrategy: {
+          recommendation: "paper-schedule",
+          rejected: [],
+          tradeoff: "State the production-format tradeoff from the verified fee and correspondence.",
+          citedRuleRefs: []
+        },
       })
     });
     const runtime = createAgentRuntime({ ledger, actor, now, providers: [provider] });
@@ -1482,7 +1581,13 @@ describe("PRR negotiation workflow", () => {
         deadlineRefs: ["jurisdiction-rule:us-federal-foia@0.1.0:rule_foia_deadline_001"],
         deadlineNotes: [],
         feeOrStallingSignals: [],
-        unresolvedQuestions: []
+        unresolvedQuestions: [],
+        costStrategy: {
+          recommendation: "paper-schedule",
+          rejected: [],
+          tradeoff: "State the production-format tradeoff from the verified fee and correspondence.",
+          citedRuleRefs: []
+        },
       })
     });
     const runtime = createAgentRuntime({ ledger, actor, now, providers: [provider] });
@@ -1635,7 +1740,13 @@ describe("PRR negotiation workflow", () => {
         deadlineRefs: ["jurisdiction-rule:us-federal-foia@0.1.0:rule_foia_deadline_001"],
         deadlineNotes: [],
         feeOrStallingSignals: [],
-        unresolvedQuestions: []
+        unresolvedQuestions: [],
+        costStrategy: {
+          recommendation: "paper-schedule",
+          rejected: [],
+          tradeoff: "State the production-format tradeoff from the verified fee and correspondence.",
+          citedRuleRefs: []
+        },
       })
     });
     const runtime = createAgentRuntime({ ledger, actor, now, providers: [provider] });
@@ -2223,6 +2334,7 @@ async function runMountedPrrNegotiationWorkflow(
     : createDerivativeStore());
   return await runPrrNegotiationWorkflow({
     ...input,
+    corpusClient: input.corpusClient ?? createFixtureHelixReadClient([]),
     promptArtifact,
     mountedPromptReadbackWitness,
     handoffAuthorityWitness,
@@ -2410,7 +2522,13 @@ class CountingRemoteProvider implements ModelProviderAdapter {
         deadlineRefs: ["jurisdiction-rule:us-federal-foia@0.1.0:rule_foia_deadline_001"],
         deadlineNotes: [],
         feeOrStallingSignals: [],
-        unresolvedQuestions: []
+        unresolvedQuestions: [],
+        costStrategy: {
+          recommendation: "paper-schedule",
+          rejected: [],
+          tradeoff: "State the production-format tradeoff from the verified fee and correspondence.",
+          citedRuleRefs: []
+        },
       }),
       outputArtifactHash: hashText(`remote:${request.invocationId}`),
       usage: { inputUnits: 13, outputUnits: 17 }

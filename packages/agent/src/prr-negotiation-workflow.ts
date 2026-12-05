@@ -10,6 +10,17 @@ import { assertAgentSecretSafeText } from "./secret-safety.js";
 import { serializeContextPackPayload } from "./context-packs.js";
 import { buildSpecialistHandoffMaterial } from "./specialist-handoff-manifest.js";
 import { validateProductionSpecialistProviderOutput } from "./production-specialist-output-contracts.js";
+import type { HelixReadClient } from "../../helix-contrib/src/index.js";
+import {
+  assertSpecialistHandoffGates,
+  bindCorpusRead,
+  corpusReadWithoutSearchTerms,
+  bindDeterministicFeeAudit,
+  corpusTermsFromPacks,
+  jurisdictionPackName,
+  residentStatutoryReview,
+  specialistOutputCrossContaminated
+} from "./investigative-specialist-tools.js";
 import { createAgentToolGateway } from "./tool-gateway.js";
 import {
   parseLegacySpecialistWorkflowHandoff,
@@ -43,6 +54,8 @@ export interface RunPrrNegotiationWorkflowInput extends SpecialistRunnerBaseInpu
   readonly handoffAuthorityWitness?: MountedSpecialistHandoffAuthorityWitness;
   /** Mounted content-addressed handoff storage, distinct from derivative storage. */
   readonly handoffStore?: SpecialistHandoffManifestStore;
+  readonly corpusClient?: HelixReadClient;
+  readonly corpusDatabaseName?: string;
 }
 
 export interface RunPrrNegotiationWorkflowResult {
@@ -101,6 +114,30 @@ export async function runPrrNegotiationWorkflow(
     return blockedPrrContextHandoff(input, prepared.contextPackRefs);
   }
   const invocationId = `inv_${input.runId}_prr_negotiation`;
+  const resolvedBeforeModel = prepared.promptArtifact.resolvedContextPacks ?? [];
+  const statutory = residentStatutoryReview(resolvedBeforeModel);
+  if (statutory.promptSentences.some((sentence) => !prepared.promptArtifact.text.includes(sentence))) {
+    return blockedPrrContextHandoff(input, prepared.contextPackRefs);
+  }
+  const corpusTerms = corpusTermsFromPacks(resolvedBeforeModel);
+  if (input.corpusClient === undefined) {
+    return blockedPrrContextHandoff(input, prepared.contextPackRefs);
+  }
+  const corpusDatabaseName = input.corpusDatabaseName ?? "ws_local_corpus";
+  const corpusRead = corpusTerms.length === 0
+    ? await corpusReadWithoutSearchTerms({
+      runId: input.runId,
+      taskId: input.taskId,
+      databaseName: corpusDatabaseName,
+      client: input.corpusClient
+    })
+    : await bindCorpusRead({
+      runId: input.runId,
+      taskId: input.taskId,
+      databaseName: corpusDatabaseName,
+      terms: corpusTerms,
+      client: input.corpusClient
+    });
   const invocation = await invokeSpecialistModel(runnerInput, prepared, invocationId);
   const output = parseModelOutput(invocation.outputText);
   if (output === undefined) {
@@ -109,6 +146,11 @@ export async function runPrrNegotiationWorkflow(
   if (!prrNegotiationReferencesAreExact(input, prepared, output)) {
     return await failedModelOutputResult(input, prepared, invocation.eventIds);
   }
+  const resolvedPacks = prepared.promptArtifact.resolvedContextPacks ?? [];
+  if (specialistOutputCrossContaminated(jurisdictionPackName(resolvedPacks), output)) {
+    return await failedModelOutputResult(input, prepared, invocation.eventIds);
+  }
+  const feeBinding = bindDeterministicFeeAudit(resolvedPacks);
   const draftPayload = {
     schemaVersion: "prr-negotiation-handoff.v1",
     artifactKind: "correspondence-draft-artifact",
@@ -123,10 +165,22 @@ export async function runPrrNegotiationWorkflow(
     deadlineRefs: [...output.deadlineRefs],
     deadlineNotes: [...output.deadlineNotes],
     narrowingOptions: [...output.narrowingOptions],
-    feeOptions: [...output.feeOptions],
+    feeOptions: output.feeOptions.map((option) => ({
+      optionId: option.optionId,
+      recommendation: option.recommendation,
+      tradeoff: option.tradeoff,
+      citedRuleRefs: [...option.citedRuleRefs]
+    })),
     feeOrStallingSignals: [...output.feeOrStallingSignals],
     unresolvedQuestions: [...output.unresolvedQuestions],
-    legalPressureNotes: [...output.legalPressureNotes]
+    legalPressureNotes: [...output.legalPressureNotes],
+    ...(feeBinding === undefined ? {} : { feeAuditRef: feeBinding.feeAuditRef }),
+    ...(output.costStrategy === undefined ? {} : { costStrategy: output.costStrategy }),
+    ...(output.rounds.length === 0 ? {} : { rounds: output.rounds.map((round) => ({ ...round })) }),
+    ...(output.impasse ? { impasse: true } : {}),
+    ...(output.enforcementOptions.length === 0 ? {} : { enforcementOptions: output.enforcementOptions.map((option) => ({ ...option })) }),
+    ...(output.oversightOffices.length === 0 ? {} : { oversightOffices: output.oversightOffices.map((office) => ({ ...office })) }),
+    corpusRead: { harnessToolId: corpusRead.harnessToolId, helixReportHitCount: corpusRead.helixReportHitCount }
   };
   let draftArtifact: Awaited<ReturnType<typeof writeSpecialistDerivativeArtifact>>;
   try {
@@ -158,9 +212,23 @@ export async function runPrrNegotiationWorkflow(
   const approval = output.requestFollowUpApproval
     ? await requestFollowUpApproval(input, followUpPreflight, output.citedRuleRefs)
     : undefined;
-  const outputArtifacts = prrNegotiationDraftOutputArtifacts(input, draftHash);
+  const outputArtifacts = prrNegotiationDraftOutputArtifacts(input, draftHash, {
+    drafts: [{
+      draftId: `draft_${input.correspondenceId}`,
+      addressee: statutory.addressee,
+      body: output.draftSummary
+    }],
+    feeFindings: statutory.feeFindings,
+    ...(output.costStrategy?.recommendation === undefined ? {} : { costStrategy: `${output.costStrategy.recommendation}: ${output.costStrategy.tradeoff}` }),
+    oversight: statutory.oversight.length > 0 ? statutory.oversight : output.oversightOffices.map((office) => office.name),
+    enforcementOptions: statutory.enforcementOptions.length > 0
+      ? statutory.enforcementOptions
+      : output.enforcementOptions.map((option) => option.label),
+    blockedGates: statutory.blockedGates
+  });
   if (approval !== undefined) {
     const handoff = waitingForApprovalPrrHandoff(input, prepared, outputArtifacts, toolRequestId);
+    assertSpecialistHandoffGates(handoff);
     return Object.freeze({
       handoff,
       eventIds: Object.freeze([
@@ -455,14 +523,16 @@ function requirePrrNegotiationHandoffAuthority(
 
 function prrNegotiationDraftOutputArtifacts(
   input: RunPrrNegotiationWorkflowInput,
-  draftHash: `sha256:${string}`
+  draftHash: `sha256:${string}`,
+  review?: SpecialistOutputArtifactRef["investigativeReview"]
 ): readonly SpecialistOutputArtifactRef[] {
   return Object.freeze([{
     artifactId: `artifact_${input.runId}_draft`,
     artifactKind: "correspondence-draft-artifact",
     schemaId: "prr-negotiation-handoff.v1",
     artifactHash: draftHash,
-    safeSummary: "Local PRR negotiation advisory artifact hash is ready for human review."
+    safeSummary: "Local PRR negotiation advisory artifact hash is ready for human review.",
+    ...(review === undefined ? {} : { investigativeReview: review })
   }]);
 }
 
@@ -475,21 +545,27 @@ function readyForReviewPrrHandoffMaterial(
     readonly relatedEventIds: readonly string[];
   }
 ) {
-  return buildSpecialistHandoffMaterial({
-    status: "ready-for-review",
+  const material = {
+    status: "ready-for-review" as const,
     safeSummary: "PRR negotiation advisory artifact is ready for human review.",
+    nextSafeActions: [{
+      actionId: `action_${input.runId}_review`,
+      label: "Review the PRR correspondence draft",
+      kind: "review" as const,
+      effect: "none" as const,
+      artifactId: `artifact_${input.runId}_draft`
+    }]
+  };
+  assertSpecialistHandoffGates(material);
+  return buildSpecialistHandoffMaterial({
+    status: material.status,
+    safeSummary: material.safeSummary,
     contextPackRefs: prepared.contextPackRefs,
     promptArtifactHash: prepared.promptArtifact.manifest.inputArtifactHash as `sha256:${string}`,
     outputArtifacts,
     toolRequestIds: [],
     approvalRequirements: [],
-    nextSafeActions: [{
-      actionId: `action_${input.runId}_review`,
-      label: "Review the PRR correspondence draft",
-      kind: "review",
-      effect: "none",
-      artifactId: `artifact_${input.runId}_draft`
-    }],
+    nextSafeActions: material.nextSafeActions,
     sourceEventIds: refs.sourceEventIds,
     relatedEventIds: refs.relatedEventIds
   });
@@ -625,11 +701,17 @@ function hashBytes(bytes: Buffer): `sha256:${string}` {
   return `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
 }
 
+function jsonObject(text: string): string {
+  const start = text.indexOf("{");
+  const end = text.lastIndexOf("}");
+  return start >= 0 && end > start ? text.slice(start, end + 1) : text;
+}
+
 function parseModelOutput(outputText: string) {
   try {
     const output = validateProductionSpecialistProviderOutput({
       runType: "prr-negotiation",
-      value: JSON.parse(outputText)
+      value: JSON.parse(jsonObject(outputText))
     });
     return output.runType === "prr-negotiation" ? output.value : undefined;
   } catch {

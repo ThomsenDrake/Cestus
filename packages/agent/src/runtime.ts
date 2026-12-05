@@ -160,6 +160,7 @@ export interface StartAgentRunInput {
   readonly taskId?: string;
   readonly runType: AgentSpecialistRunType;
   readonly scope: AgentRunScopeInput;
+  readonly investigationId?: string;
   readonly startedBy?: string;
   readonly sourceEventIds?: readonly string[];
   readonly inputArtifactHashes?: readonly string[];
@@ -403,6 +404,7 @@ export function createAgentRuntime(input: CreateAgentRuntimeInput) {
           startedBy: command.startedBy ?? input.actor.id,
           ...optionalValue("taskId", command.taskId),
           ...scopePayload(command.scope),
+          ...optionalValue("investigationId", command.investigationId),
           ...optionalArray("sourceEventIds", command.sourceEventIds),
           ...optionalArray("inputArtifactHashes", command.inputArtifactHashes)
         }

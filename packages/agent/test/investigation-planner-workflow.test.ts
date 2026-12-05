@@ -1,3 +1,4 @@
+import { createFixtureHelixReadClient } from "../fixtures/fixture-helix-read-client.js";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -510,6 +511,7 @@ describe("investigation planner workflow", () => {
     expect(taskArtifact).toBeDefined();
     const expectedArtifactPayload = {
       schemaVersion: "investigation-planner-handoff.v1",
+      corpusRead: { harnessToolId: "investigation.harness.read", helixReportHitCount: 0 },
       runId: "run_investigation_001",
       taskId: "task_investigation_001",
       investigationId: "inv_scope_001",
@@ -531,7 +533,7 @@ describe("investigation planner workflow", () => {
         linkedRefs: ["ev_planner_001", "gap_contract_amendments_001"],
         approvalRequirements: ["human-review"]
       }],
-      prrDraftCandidates: ["Draft a request for contract amendments."],
+      prrDrafts: [{ draftId: "draft_contract_amendments", addressee: "Records custodian", body: "Draft a request for contract amendments. This text is for human review and has not been sent.", citedRuleRefs: [], evidenceRefs: ["ev_planner_001"], status: "draft-for-human-review", externalEffect: "none" }],
       safeNextSteps: ["Review the sourced timeline and contradiction candidate before creating any external task."],
       sourceEventIds: [...sourceEventIds].sort(),
       contextPackRefs: result.handoff.contextPackRefs,
@@ -679,6 +681,7 @@ describe("investigation planner workflow", () => {
     expect(failurePlanArtifact).toBeDefined();
     expect(JSON.parse((await backingStore.get(failurePlanArtifact!.artifactHash)).toString("utf8"))).toEqual({
       schemaVersion: "investigation-planner-handoff.v1",
+      corpusRead: { harnessToolId: "investigation.harness.read", helixReportHitCount: 0 },
       artifactKind: "investigation-plan-artifact",
       runId: "run_investigation_001",
       taskId: "task_investigation_001",
@@ -701,7 +704,7 @@ describe("investigation planner workflow", () => {
         linkedRefs: ["ev_planner_001", "gap_contract_amendments_001"],
         approvalRequirements: ["human-review"]
       }],
-      prrDraftCandidates: ["Draft a request for contract amendments."],
+      prrDrafts: [{ draftId: "draft_contract_amendments", addressee: "Records custodian", body: "Draft a request for contract amendments. This text is for human review and has not been sent.", citedRuleRefs: [], evidenceRefs: ["ev_planner_001"], status: "draft-for-human-review", externalEffect: "none" }],
       safeNextSteps: ["Review the sourced timeline and contradiction candidate before creating any external task."],
       sourceEventIds: [...sourceEventIds].sort(),
       contextPackRefs: result.handoff.contextPackRefs,
@@ -1134,7 +1137,7 @@ describe("investigation planner workflow", () => {
           linkedRefs: ["ev_invented_001", "gap_invented_001"],
           approvalRequirements: ["human-review"]
         }],
-        prrDraftCandidates: [],
+        prrDrafts: [],
         safeNextSteps: []
       })
     );
@@ -1183,7 +1186,7 @@ describe("investigation planner workflow", () => {
           linkedRefs: [],
           approvalRequirements: []
         }],
-        prrDraftCandidates: ["Draft a request for contract amendments."]
+        prrDrafts: [{ draftId: "draft_contract_amendments", addressee: "Records custodian", body: "Draft a request for contract amendments. This text is for human review and has not been sent.", citedRuleRefs: [], evidenceRefs: [], status: "draft-for-human-review", externalEffect: "none" }]
       })
     });
     const runtime = createAgentRuntime({
@@ -1255,6 +1258,7 @@ async function runInvestigationPlannerWorkflow(input: PlannerWorkflowInput) {
     : await mountedPlannerHandoffAuthorityWitness(input);
   const workflowInput = {
     ...input,
+    corpusClient: input.corpusClient ?? createFixtureHelixReadClient([]),
     mountedPromptReadbackWitness: await mountedPlannerPromptReadbackWitness(input),
     handoffAuthorityWitness
   };
@@ -1389,7 +1393,7 @@ async function portablePlannerModelInvocationFixture() {
         linkedRefs: ["objective_procurement_001", "gap_portable_investigation"],
         approvalRequirements: ["human-review"]
       }],
-      prrDraftCandidates: ["Draft a review request without sending it."]
+      prrDrafts: [{ draftId: "draft_review_request", addressee: "Records custodian", body: "Draft a review request without sending it. This text is for human review and has not been sent.", citedRuleRefs: [], evidenceRefs: ["ev_planner_001"], status: "draft-for-human-review", externalEffect: "none" }]
     })
   });
   const runtime = createAgentRuntime({ ledger: handle.ledger, actor: portableActor, now, providers: [provider] });
@@ -1551,6 +1555,7 @@ async function portablePlannerModelInvocationFixture() {
       runId: "run_portable_investigation",
       taskId: "task_portable_investigation",
       providerId: "provider_fake_local",
+      corpusClient: createFixtureHelixReadClient([]),
       modelFamily: "fake-local",
       credentialRef: {
         credentialRefId: "agent_credref_fake_local",
@@ -1595,7 +1600,7 @@ async function preparedRuntime(
         linkedRefs: ["ev_planner_001", "gap_contract_amendments_001"],
         approvalRequirements: ["human-review"]
       }],
-      prrDraftCandidates: ["Draft a request for contract amendments."],
+      prrDrafts: [{ draftId: "draft_contract_amendments", addressee: "Records custodian", body: "Draft a request for contract amendments. This text is for human review and has not been sent.", citedRuleRefs: [], evidenceRefs: ["ev_planner_001"], status: "draft-for-human-review", externalEffect: "none" }],
       safeNextSteps: ["Review the sourced timeline and contradiction candidate before creating any external task."]
     })
   });

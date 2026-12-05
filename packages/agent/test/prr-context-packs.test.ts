@@ -25,6 +25,70 @@ const evidenceHash = "sha256:ccccccccccccccccccccccccccccccccccccccccccccccccccc
 const jurisdictionArtifactHash = "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd" as const;
 
 describe("selected request PRR read model context pack", () => {
+  it("copies bodyHash onto correspondence history", () => {
+    const sentHash = "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+    const receivedHash = "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+    const resolved = buildPrrReadModelContextPack(basePrrInput({
+      timeline: [
+        ...selectedTimeline(),
+        {
+          eventId: "evt_prr_selected_sent",
+          type: "prr.request.sent",
+          occurredAt: "2026-07-02T12:00:00.000Z",
+          payload: {
+            prrRequestId: "prr_req_selected",
+            correspondenceId: "corr_selected_sent",
+            subject: "Initial request",
+            bodyHash: sentHash
+          } as never
+        },
+        {
+          eventId: "evt_prr_selected_reply",
+          type: "prr.correspondence.received",
+          occurredAt: "2026-07-03T12:00:00.000Z",
+          payload: {
+            prrRequestId: "prr_req_selected",
+            correspondenceId: "corr_selected_reply",
+            subject: "Agency reply"
+          } as never
+        },
+        {
+          eventId: "evt_prr_selected_reply_hashed",
+          type: "prr.correspondence.received",
+          occurredAt: "2026-07-04T12:00:00.000Z",
+          payload: {
+            prrRequestId: "prr_req_selected",
+            correspondenceId: "corr_selected_reply_hashed",
+            subject: "Agency reply with a body hash",
+            bodyHash: receivedHash
+          } as never
+        }
+      ],
+      requestStream: {
+        requestCreatedEventId: "evt_prr_selected_created",
+        streamHeadEventId: "evt_prr_selected_reply_hashed",
+        streamHighWaterMark: 12,
+        sourceEventIds: [
+          "evt_prr_selected_created",
+          "evt_prr_selected_deadline",
+          "evt_prr_selected_followup",
+          "evt_prr_selected_sent",
+          "evt_prr_selected_reply",
+          "evt_prr_selected_reply_hashed"
+        ]
+      }
+    }));
+    const history = (resolved.payload as {
+      correspondenceHistory: { direction: string; correspondenceId: string; bodyHash?: string }[];
+    }).correspondenceHistory;
+    expect(history).toEqual([
+      expect.objectContaining({ direction: "outbound", correspondenceId: "corr_selected_sent", bodyHash: sentHash }),
+      expect.objectContaining({ direction: "inbound", correspondenceId: "corr_selected_reply" }),
+      expect.objectContaining({ direction: "inbound", correspondenceId: "corr_selected_reply_hashed", bodyHash: receivedHash })
+    ]);
+    expect(history[1]?.bodyHash).toBeUndefined();
+  });
+
   it("builds prr-read-model.v1 for only the selected request with stream proof and O(1) unrelated omission", () => {
     const resolved = buildPrrReadModelContextPack(basePrrInput({
       workspace: {

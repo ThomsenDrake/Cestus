@@ -142,6 +142,7 @@ const validStallingSignalKinds = new Set([
   "deadline-breached",
   "repeated-vague-delays",
   "high-fee-estimate",
+  "unitemized-fee-estimate",
   "silence-after-followup",
   "narrowing-pressure",
   "exemption-review-needed"

@@ -209,7 +209,7 @@ describe("MVP specialist workflow descriptors", () => {
       expect(descriptor.promptTemplate).toMatchObject({
         promptTemplateId: expectedPromptTemplateIdsByRunType[runType],
         providerOutputSchemaId: `${runType}.${runType === "evidence-triage" ? "classify" : runType === "timeline-builder" ? "sourced-timeline" : runType === "contradiction-finder" ? "candidates" : runType === "investigation-planner" ? "next-steps" : "packet-draft"}-output.v1`,
-        providerOutputSchemaVersion: 1,
+        providerOutputSchemaVersion: runType === "investigation-planner" ? 2 : 1,
         handoffSchemaId: `${runType}-handoff.v1`,
         handoffSchemaVersion: 1
       });

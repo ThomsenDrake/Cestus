@@ -81,12 +81,22 @@ const nextSafeActionEffectValues = [
   "request-approval"
 ] as const;
 
+export interface SpecialistInvestigativeReview {
+  readonly drafts: readonly { readonly draftId: string; readonly addressee: string; readonly body: string }[];
+  readonly feeFindings: readonly string[];
+  readonly costStrategy?: string;
+  readonly oversight: readonly string[];
+  readonly enforcementOptions: readonly string[];
+  readonly blockedGates: readonly string[];
+}
+
 export interface SpecialistOutputArtifactRef {
   readonly artifactId: string;
   readonly artifactKind: string;
   readonly schemaId: string;
   readonly artifactHash: `sha256:${string}`;
   readonly safeSummary: string;
+  readonly investigativeReview?: SpecialistInvestigativeReview;
 }
 
 export interface SpecialistApprovalRequirement {
@@ -161,12 +171,26 @@ const handoffStatusSchema = z.enum(handoffStatusValues);
 const nextSafeActionKindSchema = z.enum(nextSafeActionKindValues);
 const nextSafeActionEffectSchema = z.enum(nextSafeActionEffectValues);
 
+const specialistInvestigativeReviewObjectSchema = z.object({
+  drafts: z.array(z.object({
+    draftId: safeIdentifierSchema("investigativeReview.draftId"),
+    addressee: secretSafeTextSchema("investigativeReview.addressee"),
+    body: secretSafeTextSchema("investigativeReview.body")
+  }).strict()).max(12),
+  feeFindings: z.array(secretSafeTextSchema("investigativeReview.feeFinding")).max(12),
+  costStrategy: secretSafeTextSchema("investigativeReview.costStrategy").optional(),
+  oversight: z.array(secretSafeTextSchema("investigativeReview.oversight")).max(12),
+  enforcementOptions: z.array(secretSafeTextSchema("investigativeReview.enforcement")).max(12),
+  blockedGates: z.array(secretSafeTextSchema("investigativeReview.blockedGate")).max(12)
+}).strict();
+
 const specialistOutputArtifactRefObjectSchema = z.object({
   artifactId: safeIdentifierSchema("artifactId"),
   artifactKind: safeIdentifierSchema("artifactKind"),
   schemaId: safeIdentifierSchema("schemaId"),
   artifactHash: contentHashSchema,
-  safeSummary: secretSafeTextSchema("outputArtifact.safeSummary")
+  safeSummary: secretSafeTextSchema("outputArtifact.safeSummary"),
+  investigativeReview: specialistInvestigativeReviewObjectSchema.optional()
 }).strict();
 
 const specialistApprovalRequirementObjectSchema = z.object({
@@ -486,7 +510,17 @@ function freezeOutputArtifactRef(
     artifactKind: value.artifactKind,
     schemaId: value.schemaId,
     artifactHash: value.artifactHash,
-    safeSummary: value.safeSummary
+    safeSummary: value.safeSummary,
+    ...(value.investigativeReview === undefined ? {} : {
+      investigativeReview: Object.freeze({
+        drafts: Object.freeze(value.investigativeReview.drafts.map((draft) => Object.freeze({ ...draft }))),
+        feeFindings: Object.freeze([...value.investigativeReview.feeFindings]),
+        ...(value.investigativeReview.costStrategy === undefined ? {} : { costStrategy: value.investigativeReview.costStrategy }),
+        oversight: Object.freeze([...value.investigativeReview.oversight]),
+        enforcementOptions: Object.freeze([...value.investigativeReview.enforcementOptions]),
+        blockedGates: Object.freeze([...value.investigativeReview.blockedGates])
+      })
+    })
   });
 }
 

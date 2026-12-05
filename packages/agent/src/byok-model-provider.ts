@@ -108,6 +108,7 @@ export function createByokModelProvider(options: ByokModelProviderOptions): Mode
       throw new ProviderInvocationError("completion-unknown");
     }
     if (response.status !== 200) {
+      if (provider === "mistral") console.warn("[cestus] Mistral response rejected", { httpStatus: response.status });
       await response.body?.cancel().catch(() => undefined);
       throw new ProviderInvocationError(rejectedStatuses.has(response.status) ? "rejected" : "completion-unknown");
     }
@@ -121,7 +122,12 @@ export function createByokModelProvider(options: ByokModelProviderOptions): Mode
       return parseModelTurnResult(provider === "anthropic" ? fromAnthropic(payload) : fromChat(provider, payload), request);
     } catch (error) {
       if (provider === "mistral" && error instanceof ProviderInvocationError && error.outcome === "invalid-response") {
-        console.warn("[cestus] Mistral response rejected", mistralResponseShape(payload));
+        const shape = mistralResponseShape(payload);
+        console.warn("[cestus] Mistral response rejected", {
+          httpStatus: response.status,
+          finishReason: shape.finishReason,
+          content: shape.content
+        });
       }
       throw error;
     }
@@ -165,7 +171,9 @@ export function chatBody(provider: ByokModelProviderName, request: Pick<ModelTur
         }))
       };
     }),
-    ...(provider === "openai" ? { max_completion_tokens: 4096 } : { max_tokens: 4096 }),
+    ...(request.modelFamily === "mistral-large-4"
+      ? { max_tokens: 32768, reasoning_effort: "high" }
+      : provider === "openai" ? { max_completion_tokens: 4096 } : { max_tokens: 4096 }),
     ...(provider === "nous_portal" ? { tags: ["user=cestus-local", "product=cestus", "client=cestus-agent-v0.1.0"] } : {}),
     ...(tools.length > 0 ? { tools } : {})
   };

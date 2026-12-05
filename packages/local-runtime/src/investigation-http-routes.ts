@@ -6,6 +6,7 @@ import {
   InvestigationRecordError,
 } from "../../ontology/src/investigation-records.js";
 import { investigationRecordSchema } from "../../ontology/src/knowledge-contracts.js";
+import { listInvestigativeRulebooks } from "../../prr/src/investigative-brief.js";
 import {
   resolveKnowledgeCitation,
   resolveExternalDocumentSelection,
@@ -70,6 +71,9 @@ export async function handleInvestigationHttpRoute(input: {
       resolveKnowledgeCitation(workspace, who, ref),
   });
   try {
+    if (request.method === "GET" && url.pathname === "/api/investigation/rulebooks") {
+      return json(200, { rulebooks: listInvestigativeRulebooks() });
+    }
     if (request.method === "GET" && url.pathname === "/api/investigation") {
       const revision = (await workspace.ledger.readAll()).length;
       const selected = url.searchParams.get("caseIds");

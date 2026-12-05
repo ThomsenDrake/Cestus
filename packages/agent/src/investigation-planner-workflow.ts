@@ -8,6 +8,16 @@ import {
 } from "./specialist-handoff-manifest.js";
 import type { KnowledgeEvent, KnowledgeEventOf } from "../../ontology/src/contracts.js";
 import { validateProductionSpecialistProviderOutput } from "./production-specialist-output-contracts.js";
+import type { HelixReadClient } from "../../helix-contrib/src/index.js";
+import {
+  assertSpecialistHandoffGates,
+  bindCorpusRead,
+  corpusReadWithoutSearchTerms,
+  corpusTermsFromPacks,
+  jurisdictionPackName,
+  residentStatutoryReview,
+  specialistOutputCrossContaminated
+} from "./investigative-specialist-tools.js";
 import type { PromptArtifactEnvelope } from "./prompt-artifacts.js";
 import {
   parseLegacySpecialistWorkflowHandoff,
@@ -37,6 +47,8 @@ export interface RunInvestigationPlannerWorkflowInput extends SpecialistRunnerBa
   readonly handoffStore?: SpecialistHandoffManifestStore;
   /** Factory-injected opaque authority for one exact V2 task/run handoff lifecycle. */
   readonly handoffAuthorityWitness?: MountedSpecialistHandoffAuthorityWitness | undefined;
+  readonly corpusClient?: HelixReadClient;
+  readonly corpusDatabaseName?: string;
 }
 
 export interface InvestigationPlannerWorkflowDiagnostic {
@@ -124,12 +136,36 @@ export async function runInvestigationPlannerWorkflow(
   }
 
   const invocationId = `inv_${input.runId}_investigation_planner`;
+  const plannerPacks = prepared.promptArtifact.resolvedContextPacks ?? [];
+  const corpusTerms = corpusTermsFromPacks(plannerPacks);
+  if (input.corpusClient === undefined) {
+    return blockedHandoff(input, "A local corpus reader is required before planning.");
+  }
+  const corpusDatabaseName = input.corpusDatabaseName ?? "ws_local_corpus";
+  const corpusRead = corpusTerms.length === 0
+    ? await corpusReadWithoutSearchTerms({
+      runId: input.runId,
+      taskId: input.taskId,
+      databaseName: corpusDatabaseName,
+      client: input.corpusClient
+    })
+    : await bindCorpusRead({
+      runId: input.runId,
+      taskId: input.taskId,
+      databaseName: corpusDatabaseName,
+      terms: corpusTerms,
+      client: input.corpusClient
+    });
   const invocation = await invokeSpecialistModel(input, prepared, invocationId);
   const output = parseModelOutput(invocation.outputText);
   if (output === undefined) {
     return await failedModelOutputResult(input, prepared, handoffStore, sourceEventIds, invocation.eventIds);
   }
   if (!investigationPlannerReferencesAreExact(input, prepared, output)) {
+    return await failedPlannerReferenceResult(input, prepared, invocation.eventIds);
+  }
+  const resolvedPacks = prepared.promptArtifact.resolvedContextPacks ?? [];
+  if (specialistOutputCrossContaminated(jurisdictionPackName(resolvedPacks), output)) {
     return await failedPlannerReferenceResult(input, prepared, invocation.eventIds);
   }
   const artifactPayload = {
@@ -146,6 +182,11 @@ export async function runInvestigationPlannerWorkflow(
       timelineRefs: [...gap.timelineRefs],
       contradictionRefs: [...gap.contradictionRefs],
       rationale: gap.rationale,
+      ...(gap.hypothesis === undefined ? {} : { hypothesis: gap.hypothesis }),
+      ...(gap.confirmingChanges === undefined ? {} : { confirmingChanges: gap.confirmingChanges }),
+      ...(gap.falsifyingChanges === undefined ? {} : { falsifyingChanges: gap.falsifyingChanges }),
+      ...(gap.custodian === undefined ? {} : { custodian: gap.custodian }),
+      ...(gap.recordSystem === undefined ? {} : { recordSystem: gap.recordSystem }),
       dependencyRefs: [...gap.dependencyRefs]
     })),
     taskCandidates: output.taskCandidates.map((candidate) => ({
@@ -155,8 +196,23 @@ export async function runInvestigationPlannerWorkflow(
       linkedRefs: [...candidate.linkedRefs],
       approvalRequirements: [...candidate.approvalRequirements]
     })),
-    prrDraftCandidates: [...output.prrDraftCandidates],
+    prrDrafts: output.prrDrafts.map((draft) => ({
+      draftId: draft.draftId,
+      addressee: draft.addressee,
+      body: draft.body,
+      citedRuleRefs: [...draft.citedRuleRefs],
+      evidenceRefs: [...draft.evidenceRefs],
+      status: draft.status,
+      externalEffect: draft.externalEffect
+    })),
     safeNextSteps: [...output.safeNextSteps],
+    ...(output.researchActions.length === 0 ? {} : { researchActions: output.researchActions.map((action) => ({
+      actionId: action.actionId,
+      summary: action.summary,
+      evidenceRefs: [...action.evidenceRefs]
+    })) }),
+    ...(output.contentHashRefs.length === 0 ? {} : { contentHashRefs: [...output.contentHashRefs] }),
+    corpusRead: { harnessToolId: corpusRead.harnessToolId, helixReportHitCount: corpusRead.helixReportHitCount },
     sourceEventIds: [...sourceEventIds],
     contextPackRefs: prepared.contextPackRefs,
     promptArtifactHash: prepared.promptArtifact.manifest.inputArtifactHash
@@ -206,7 +262,18 @@ export async function runInvestigationPlannerWorkflow(
     outputArtifacts.push(investigationOutputArtifact(
       input.runId,
       "draft-prr-candidate-bundle",
-      draftsArtifact.artifactHash
+      draftsArtifact.artifactHash,
+      {
+        drafts: output.prrDrafts.map((draft) => ({
+          draftId: draft.draftId,
+          addressee: draft.addressee,
+          body: draft.body
+        })),
+        feeFindings: residentStatutoryReview(prepared.promptArtifact.resolvedContextPacks ?? []).feeFindings,
+        oversight: residentStatutoryReview(prepared.promptArtifact.resolvedContextPacks ?? []).oversight,
+        enforcementOptions: residentStatutoryReview(prepared.promptArtifact.resolvedContextPacks ?? []).enforcementOptions,
+        blockedGates: residentStatutoryReview(prepared.promptArtifact.resolvedContextPacks ?? []).blockedGates
+      }
     ));
   } catch {
     return await failedDerivativeArtifactResult(
@@ -218,9 +285,14 @@ export async function runInvestigationPlannerWorkflow(
       outputArtifacts
     );
   }
+  const plannerGate = {
+    safeSummary: "Investigation plan, local task suggestions, and PRR draft candidates are ready for review.",
+    nextSafeActions: [{ effect: "none" }]
+  };
+  assertSpecialistHandoffGates(plannerGate);
   const material = buildSpecialistHandoffMaterial({
     status: "ready-for-review",
-    safeSummary: "Investigation plan, local task suggestions, and PRR draft candidates are ready for review.",
+    safeSummary: plannerGate.safeSummary,
     contextPackRefs: prepared.contextPackRefs,
     promptArtifactHash: prepared.promptArtifact.manifest.inputArtifactHash as `sha256:${string}`,
     outputArtifacts,
@@ -530,7 +602,8 @@ function uniqueStrings(values: readonly string[]): readonly string[] {
 function investigationOutputArtifact(
   runId: string,
   artifactKind: "investigation-plan-artifact" | "task-suggestion-bundle" | "draft-prr-candidate-bundle",
-  artifactHash: `sha256:${string}`
+  artifactHash: `sha256:${string}`,
+  investigativeReview?: SpecialistWorkflowOutputArtifactDto["investigativeReview"]
 ): SpecialistWorkflowOutputArtifactDto {
   const details = artifactKind === "investigation-plan-artifact"
     ? { artifactId: `artifact_${runId}_plan`, safeSummary: "Local investigation plan artifact hash is ready for review." }
@@ -541,7 +614,8 @@ function investigationOutputArtifact(
     ...details,
     artifactKind,
     schemaId: "investigation-planner-handoff.v1",
-    artifactHash
+    artifactHash,
+    ...(investigativeReview === undefined ? {} : { investigativeReview })
   });
 }
 
@@ -717,11 +791,17 @@ function outputPersistedResult(input: {
   );
 }
 
+function jsonObject(text: string): string {
+  const start = text.indexOf("{");
+  const end = text.lastIndexOf("}");
+  return start >= 0 && end > start ? text.slice(start, end + 1) : text;
+}
+
 function parseModelOutput(outputText: string) {
   try {
     const output = validateProductionSpecialistProviderOutput({
       runType: "investigation-planner",
-      value: JSON.parse(outputText)
+      value: JSON.parse(jsonObject(outputText))
     });
     return output.runType === "investigation-planner" ? output.value : undefined;
   } catch {

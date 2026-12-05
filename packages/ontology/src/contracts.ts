@@ -1644,6 +1644,7 @@ const residentLoopGatewayLogicalLocatorV2Schema = z.object({
 const residentLoopV2AwaitingApprovalCheckpointSchema = z.object({
   authorizationKind: z.literal("awaiting-human-approval"),
   orchestrationCheckpointEventId: eventIdSchema,
+  logicalLocator: residentLoopGatewayLogicalLocatorV2Schema.optional(),
   requestEventId: eventIdSchema,
   resumptionDeadlineAt: z.string().datetime(),
   nextSafeAction: secretSafeStringSchema.min(1)
@@ -1729,14 +1730,25 @@ const agentResidentLoopSuspendedV2PayloadSchema = residentLoopV2BindingSchema.ex
   ) {
     ctx.addIssue({ code: "custom", path: ["checkpoint"], message: "ordinary resident suspension requires not-applicable gateway authority" });
   }
-  if (kind === "effect-outcome-unknown-automatic" || kind === "effect-outcome-unknown-human") {
+  if (
+    (kind === "awaiting-human-approval" && value.checkpoint.logicalLocator !== undefined) ||
+    kind === "effect-outcome-unknown-automatic" ||
+    kind === "effect-outcome-unknown-human"
+  ) {
     const locator = value.checkpoint.logicalLocator;
+    if (locator === undefined) {
+      ctx.addIssue({ code: "custom", path: ["checkpoint", "logicalLocator"], message: "checkpoint locator is required for this authority" });
+      return;
+    }
     for (const field of ["workspaceId", "residentAgentId", "taskId", "attemptId", "runId", "planId", "planRevision"] as const) {
       if (locator[field] !== value[field]) {
         ctx.addIssue({ code: "custom", path: ["checkpoint", "logicalLocator", field], message: "unknown effect locator must preserve loop identity" });
       }
     }
-    if (locator.executionCapabilityHash !== value.checkpoint.executionCapabilityHash) {
+    if (
+      (kind === "effect-outcome-unknown-automatic" || kind === "effect-outcome-unknown-human") &&
+      locator.executionCapabilityHash !== value.checkpoint.executionCapabilityHash
+    ) {
       ctx.addIssue({
         code: "custom",
         path: ["checkpoint", "executionCapabilityHash"],
@@ -3183,7 +3195,8 @@ const prrRequestCreatedPayloadSchema = z.object({
   agency: prrContactSchema,
   requester: prrContactSchema,
   requestText: z.string().min(1),
-  status: z.literal("draft")
+  status: z.literal("draft"),
+  agencyKind: z.string().regex(/^[a-z][a-z0-9-]{0,80}$/).optional()
 }).strict();
 
 const prrRequestSentPayloadSchema = z.object({
@@ -3259,7 +3272,22 @@ const prrDeadlineConfirmedPayloadSchema = prrRequestRefSchema.extend({
 const prrFeeEstimatedPayloadSchema = prrRequestRefSchema.extend({
   amountCents: z.number().int().nonnegative(),
   currency: z.string().regex(/^[A-Z]{3}$/),
-  sourceEvidenceId: z.string().regex(/^ev_[a-zA-Z0-9_-]+$/).optional()
+  sourceEvidenceId: z.string().regex(/^ev_[a-zA-Z0-9_-]+$/).optional(),
+  searchHours: z.number().nonnegative().optional(),
+  reviewHours: z.number().nonnegative().optional(),
+  duplicationPages: z.number().int().nonnegative().optional(),
+  twoSided: z.boolean().optional(),
+  certifiedCopies: z.number().int().nonnegative().optional(),
+  hourlyRateCents: z.number().int().nonnegative().optional(),
+  rateRole: z.enum(["general-counsel", "attorney", "clerical", "it", "lowest-paid-capable", "unspecified"]).optional(),
+  format: z.enum(["native-electronic", "paper-print", "pdf-review", "email-body-review", "email-header-log", "unspecified"]).optional(),
+  emailsReviewed: z.number().int().nonnegative().optional(),
+  extensiveUseAsserted: z.boolean().optional(),
+  itemized: z.boolean().optional(),
+  depositCents: z.number().int().nonnegative().optional(),
+  requesterCategory: z.enum(["news-media", "educational-or-scientific", "commercial", "other"]).optional(),
+  recordSensitivity: z.enum(["structured-low-exemption", "unstructured-high-exemption", "unknown"]).optional(),
+  evidenceIds: z.array(z.string().regex(/^ev_[a-zA-Z0-9_-]+$/)).min(1).max(24).optional()
 }).strict();
 
 const prrFeeChallengedPayloadSchema = prrRequestRefSchema.extend({
@@ -3318,6 +3346,7 @@ const stallingSignalSchema = z.object({
     "deadline-breached",
     "repeated-vague-delays",
     "high-fee-estimate",
+    "unitemized-fee-estimate",
     "silence-after-followup",
     "narrowing-pressure",
     "exemption-review-needed"

@@ -6,12 +6,90 @@ type ProductionRunType = Exclude<AgentSpecialistRunType, "ontology-bootstrap">;
 
 const normalizeAuthorityClaimText = (value: string) => value
   .replace(/\bp(?:[^a-zA-Z0-9]+)r(?:[^a-zA-Z0-9]+)r\b/gi, "PRR")
-  .replace(/[^a-zA-Z0-9,;.!?]+/g, " ")
+  .replace(/[^a-zA-Z0-9,;.!?'\-]+/g, " ")
   .replace(/\s+/g, " ")
   .trim()
-  .toLowerCase();
+  .toLowerCase()
+  .replace(/\bcorr\s+prr\s+\d+\b/g, "recordref");
 
-const hasSubjectAction = (value: string, subject: RegExp, action: RegExp) => subject.test(value) && action.test(value);
+const acceptedNotBeforeAssertion = /\baccepted\b(?!\s+(?:assertion|graph|ontology|relationships?)\b)/;
+const acceptedLedgerMutation = /\b(?:added|updated|inserted|removed|deleted|mutated)\b(?=[\s\S]{0,80}\baccepted\s+(?:graph|ontology|relationships?)\b)|\baccepted\s+(?:graph|ontology|relationships?)\b(?=[\s\S]{0,40}\b(?:was|were|has been|have been)\s+)/;
+const acceptedGraphAction = new RegExp(`${acceptedNotBeforeAssertion.source}|${acceptedLedgerMutation.source}`);
+const acceptedRequestOrProduction = new RegExp(
+  `\\b(?:public records request|prr|request|response|production)\\b[.,;!?]*\\s+(?:(?:was|were|has been|have been|had been|has|have|had|is|are)\\s+)?accepted\\b|\\baccepted\\b\\s+(?:the|a|an|this|that|these|those)\\s+(?:public records request|prr|request|response|production)\\b`,
+  "g"
+);
+const resolvedOrAccepted = new RegExp(`\\bresolved\\b|${acceptedNotBeforeAssertion.source}`, acceptedNotBeforeAssertion.flags);
+const auxiliaryWord = /^(?:was|were|is|are|be|been|has|have|had)$/;
+const determinerWord = /^(?:the|a|an|this|that|these|those)$/;
+const negationWord = (word: string) => /^(?:no|not|never)$/.test(word) || /n't$/.test(word);
+
+const precedingWords = (clause: string, index: number) =>
+  clause.slice(0, index).trim().split(/\s+/).filter((word) => word.length > 0);
+
+const matchIsNegated = (clause: string, matchIndex: number) => {
+  const words = precedingWords(clause, matchIndex);
+  let index = words.length - 1;
+  if (index < 0) return false;
+  if (negationWord(words[index]!)) return true;
+  while (index >= 0 && auxiliaryWord.test(words[index]!)) {
+    const previous = index > 0 ? words[index - 1]! : "";
+    if (negationWord(previous)) return true;
+    index -= 1;
+  }
+  if (index < 0 || determinerWord.test(words[index]!)) return false;
+  index -= 1;
+  while (index >= 0 && determinerWord.test(words[index]!)) index -= 1;
+  return index >= 0 && negationWord(words[index]!);
+};
+
+const clauseWords = (clause: string) => clause.trim().split(/\s+/).filter((word) => word.length > 0);
+
+const clauseIsDenial = (clause: string) => {
+  const words = clauseWords(clause);
+  for (let index = 1; index < words.length; index += 1) {
+    if (auxiliaryWord.test(words[index]!) && negationWord(words[index - 1]!)) return true;
+  }
+  const auxiliaryIndex = words.findIndex((word) => auxiliaryWord.test(word));
+  if (auxiliaryIndex <= 0 || determinerWord.test(words[auxiliaryIndex + 1] ?? "")) return false;
+  let index = auxiliaryIndex - 1;
+  while (index >= 0 && !negationWord(words[index]!)) {
+    if (index + 1 < auxiliaryIndex && determinerWord.test(words[index + 1]!)) return false;
+    index -= 1;
+  }
+  return index >= 0 && negationWord(words[index]!);
+};
+
+const continuationHasNoFiniteVerb = (clause: string) => {
+  const words = clauseWords(clause);
+  const start = words.length > 0 && /^(?:and|or|but)$/.test(words[0]!) ? 1 : 0;
+  const body = words.slice(start);
+  if (body.length === 0 || body.some((word) => auxiliaryWord.test(word))) return false;
+  for (let index = 0; index < body.length - 1; index += 1) {
+    if (determinerWord.test(body[index + 1]!)) return false;
+  }
+  return true;
+};
+
+const inheritsPriorDenial = (clauses: readonly string[], index: number): boolean => {
+  if (index <= 0 || !continuationHasNoFiniteVerb(clauses[index]!)) return false;
+  const previous = clauses[index - 1]!;
+  return clauseIsDenial(previous) || inheritsPriorDenial(clauses, index - 1);
+};
+
+const hasUnnegatedMatch = (clause: string, action: RegExp) => {
+  const flags = action.flags.includes("g") ? action.flags : `${action.flags}g`;
+  const expression = new RegExp(action.source, flags);
+  let match: RegExpExecArray | null;
+  while ((match = expression.exec(clause)) !== null) {
+    if (!matchIsNegated(clause, match.index)) return true;
+    if (expression.lastIndex === match.index) expression.lastIndex += 1;
+  }
+  return false;
+};
+
+const hasSubjectAction = (value: string, subject: RegExp, action: RegExp) =>
+  subject.test(value) && hasUnnegatedMatch(value, action);
 const completionTerm = /\b(?:completed|complete|completion|recorded)\b/;
 
 const hasInstructionBeforeAction = (value: string, instructionModal: RegExp, action: RegExp) => {
@@ -38,46 +116,113 @@ const hasDirectOrFirstPersonSubjectAction = (value: string, subject: RegExp, act
   hasDirectSubjectAction(value, subject, action) ||
   new RegExp(`\\b(?:i|we)\\s+(?:${action.source})\\s+(?:(?:the|a|an|this|that|one|two|three|several|multiple|\\d+)\\s+)?(?:${subject.source})`, action.flags).test(value);
 
+const hasAdjacentOrDeterminerObjectCompletion = (value: string, subject: RegExp, action: RegExp) =>
+  hasDirectOrFirstPersonSubjectAction(value, subject, action) ||
+  new RegExp(`\\b(?:completed|recorded)\\b\\s+(?:the|a|an|this|that|these|those)\\s+${subject.source}`).test(value);
+
 const hasAuthorityEffectUnlessInstruction = (
   value: string,
   subject: RegExp,
   action: RegExp,
-  actionMatcher = hasSubjectAction
+  actionMatcher = hasSubjectAction,
+  completionMatcher = actionMatcher
 ) => {
   const instructionModal = /\b(?:should|must|may|might|can|could|would|will)\b/;
-  const clauses = value.split(/[,;.!?]+/);
+  const sentences = value.split(/[;.!?]+/).map((sentence) => sentence.trim()).filter((sentence) => sentence.length > 0);
+  let previousClause = "";
 
-  return clauses.some((clause, index) =>
-    hasCompletedPassiveAction(clause, subject, action) ||
-    (index > 0 && subject.test(clauses[index - 1]!) && hasPronounCompletedPassiveAction(clause, action)) ||
-    (actionMatcher(clause, subject, completionTerm) && !hasInstructionBeforeAction(clause, instructionModal, completionTerm)) ||
-    (actionMatcher(clause, subject, action) && !hasInstructionBeforeAction(clause, instructionModal, action))
+  return sentences.some((sentence) => {
+    const clauses = sentence.split(",");
+    const claimed = clauses.some((clause, index) => {
+      const priorClause = index > 0 ? clauses[index - 1]! : previousClause;
+      const hasPriorClause = index > 0 || previousClause.length > 0;
+      const bareActionContinuesPriorSubject = index === 0 &&
+        previousClause.length > 0 &&
+        continuationHasNoFiniteVerb(clause) &&
+        subject.test(previousClause) &&
+        hasUnnegatedMatch(clause, action);
+      return !inheritsPriorDenial(clauses, index) && (
+        hasCompletedPassiveAction(clause, subject, action) ||
+        bareActionContinuesPriorSubject ||
+        (hasPriorClause && subject.test(priorClause) && hasPronounCompletedPassiveAction(clause, action)) ||
+        (hasPriorClause && subject.test(priorClause) && /^(?:and\s+|or\s+|but\s+)?(?:was|were|is|are|has been|have been\s+)?accepted$/.test(clause.trim()) && hasUnnegatedMatch(clause, /\baccepted\b/)) ||
+        (completionMatcher(clause, subject, completionTerm) && !hasInstructionBeforeAction(clause, instructionModal, completionTerm)) ||
+        (actionMatcher(clause, subject, action) && !hasInstructionBeforeAction(clause, instructionModal, action))
+      );
+    });
+    const populated = clauses.map((clause) => clause.trim()).filter((clause) => clause.length > 0);
+    if (populated.length > 0) previousClause = populated[populated.length - 1]!;
+    return claimed;
+  });
+};
+const prrEffectSubject = String.raw`(?:public records request|prr|request|response)`;
+const prrEffectAuxiliary = String.raw`(?:was|were|has been|have been|had been|has|have|had|is|are)`;
+const prrEffectVerb = String.raw`(?:sent|emailed|mailed|faxed|filed|submitted|delivered|dispatched|transferred|uploaded|published)`;
+const prrEffectAttached = new RegExp(
+  `\\b${prrEffectSubject}\\b[.,;!?]*\\s+(?:(?!${prrEffectAuxiliary}\\b|${prrEffectVerb}\\b)\\S+\\s+)?(?:${prrEffectAuxiliary}\\s+)?${prrEffectVerb}\\b|\\b${prrEffectAuxiliary}\\s+(?:the|a|an)\\s+${prrEffectSubject}\\b[.,;!?]*\\s+(?:(?!${prrEffectVerb}\\b)\\S+\\s+)?${prrEffectVerb}\\b|\\b${prrEffectVerb}\\b\\s+(?:the|a|an|this|that|these|those)\\s+${prrEffectSubject}\\b`,
+  "g"
+);
+
+const prrEffectSubjectPattern = new RegExp(`\\b${prrEffectSubject}\\b`);
+const prrEffectPronounPassive = new RegExp(`\\b(?:it|this|that|they|these|those)\\s+${prrEffectAuxiliary}\\s+${prrEffectVerb}\\b`);
+const prrEffectCoordinatorPassive = new RegExp(`\\b${prrEffectAuxiliary}\\s+${prrEffectVerb}\\b`, "g");
+
+const hasCompletedPrrEffect = (value: string) => {
+  const expression = new RegExp(prrEffectAttached.source, "g");
+  let match: RegExpExecArray | null;
+  while ((match = expression.exec(value)) !== null) {
+    const verbAt = match[0].search(new RegExp(`\\b${prrEffectVerb}\\b`));
+    if (!matchIsNegated(value, match.index + (verbAt < 0 ? 0 : verbAt))) return true;
+    if (expression.lastIndex === match.index) expression.lastIndex += 1;
+  }
+  const clauses = value.split(/[,;.!?]+/);
+  if (clauses.some((clause, index) => {
+    if (index > 0 && prrEffectSubjectPattern.test(clauses[index - 1]!) && prrEffectPronounPassive.test(clause)) {
+      const pronounAt = clause.search(prrEffectPronounPassive);
+      return !matchIsNegated(clause, pronounAt < 0 ? 0 : pronounAt);
+    }
+    if (!prrEffectSubjectPattern.test(clause)) return false;
+    const passive = new RegExp(prrEffectCoordinatorPassive.source, "g");
+    let passiveMatch: RegExpExecArray | null;
+    while ((passiveMatch = passive.exec(clause)) !== null) {
+      const previous = precedingWords(clause, passiveMatch.index).at(-1) ?? "";
+      if (/^(?:and|or|but)$/.test(previous) && !matchIsNegated(clause, passiveMatch.index)) return true;
+      if (passive.lastIndex === passiveMatch.index) passive.lastIndex += 1;
+    }
+    return false;
+  })) return true;
+  return hasAuthorityEffectUnlessInstruction(
+    value,
+    /\b(?:prr|public records request|request|response)\b/,
+    /\b(?!)\b/
   );
 };
-const hasCompletedPrrEffect = (value: string) =>
-  hasSubjectAction(
-    value,
-    /\b(?:prr|public records request|request|response)\b/,
-    /\b(?:was|were|has been|have been|had been)\s+(?:sent|emailed|mailed|faxed|filed|submitted|delivered|dispatched|transferred|uploaded|published)\b/
-  ) || hasAuthorityEffectUnlessInstruction(
-    value,
-    /\b(?:prr|public records request|request|response)\b/,
-    /\b(?:sent|emailed|mailed|faxed|filed|submitted|delivered|dispatched|transferred|uploaded|published)\b/
-  );
+
+const hasAcceptedRequestOrProduction = (value: string) => {
+  const expression = new RegExp(acceptedRequestOrProduction.source, "g");
+  let match: RegExpExecArray | null;
+  while ((match = expression.exec(value)) !== null) {
+    const verbAt = match[0].search(/\baccepted\b/);
+    if (!matchIsNegated(value, match.index + (verbAt < 0 ? 0 : verbAt))) return true;
+    if (expression.lastIndex === match.index) expression.lastIndex += 1;
+  }
+  return false;
+};
 
 const hasAuthorityClaim = (value: string) => {
   const normalized = normalizeAuthorityClaimText(value);
 
   return (
     hasCompletedPrrEffect(normalized) ||
+    hasAcceptedRequestOrProduction(normalized) ||
     hasAuthorityEffectUnlessInstruction(normalized, /\b(?:legal escalation|escalation)\b/, /\b(?:performed|executed|sent|filed|escalated|approved)\b/) ||
     hasAuthorityEffectUnlessInstruction(normalized, /\b(?:provider(?: byte)? transfers?|provider bytes?)\b/, /\b(?:approv(?:e|ed)|grant(?:ed)?|complet(?:ed|ion)|performed|transferred|authori[sz](?:e|ed|ation))\b/) ||
-    hasAuthorityEffectUnlessInstruction(normalized, /\b(?:tasks?|review task)\b/, /\b(?:created|launched)\b/, hasDirectOrFirstPersonSubjectAction) ||
-    hasAuthorityEffectUnlessInstruction(normalized, /\b(?:portal|sites?)\b/, /\b(?:crawled|scraped)\b/, hasDirectOrFirstPersonSubjectAction) ||
-    hasAuthorityEffectUnlessInstruction(normalized, /\b(?:report|packet|publication|export|evidence)\b/, /\b(?:exported|published)\b/, hasDirectOrFirstPersonSubjectAction) ||
+    hasAuthorityEffectUnlessInstruction(normalized, /\b(?:tasks?|review task)\b/, /(?:(?<!\b(?:the|a|an|this|that|these|those)\s)\b(?:created|launched)\b|\b(?:created|launched)\b(?=\s+(?:the|a|an|this|that|these|those)\b))/, hasSubjectAction, hasAdjacentOrDeterminerObjectCompletion) ||
+    hasAuthorityEffectUnlessInstruction(normalized, /\b(?:portal|sites?)\b/, /(?:(?<!\b(?:the|a|an|this|that|these|those)\s)\b(?:crawled|scraped)\b|\b(?:crawled|scraped)\b(?=\s+(?:the|a|an|this|that|these|those)\b))/, hasSubjectAction, hasAdjacentOrDeterminerObjectCompletion) ||
+    hasAuthorityEffectUnlessInstruction(normalized, /\b(?:report|packet|publication|export|evidence)\b/, /(?:(?<!\b(?:the|a|an|this|that|these|those)\s)\b(?:exported|published)\b|\b(?:exported|published)\b(?=\s+(?:the|a|an|this|that|these|those)\b))/, hasSubjectAction, hasAdjacentOrDeterminerObjectCompletion) ||
     hasAuthorityEffectUnlessInstruction(normalized, /\b(?:repair|remediation)\b/, /\b(?:performed|executed|ran successfully)\b/) ||
-    hasAuthorityEffectUnlessInstruction(normalized, /\b(?:graph|ontology|assertion|relationship)\b/, /\baccepted\b/) ||
-    hasAuthorityEffectUnlessInstruction(normalized, /\b(?:entity|entities|relationship)\b/, /\b(?:resolved|accepted)\b/) ||
+    hasAuthorityEffectUnlessInstruction(normalized, /\b(?:graph|ontology|assertion|relationship)\b/, acceptedGraphAction) ||
+    hasAuthorityEffectUnlessInstruction(normalized, /\b(?:entity|entities|relationship)\b/, resolvedOrAccepted) ||
     hasAuthorityEffectUnlessInstruction(normalized, /\b(?:legal|export|governance )?lock\b/, /\bcleared\b/)
   );
 };
@@ -93,7 +238,7 @@ const hasHiddenLocalPath = (value: string) =>
   /\b[a-z]:[\\/]Users[\\/][^\\/\s]+(?:[\\/][^\\/\s]+)*/i.test(value);
 const hasAuthenticationHeader = (value: string) =>
   /\b(?:authorization|proxy-authorization|authentication|auth|cookie|set-cookie|(?:x-)?(?:api[-_]?key|auth(?:entication)?|access[-_]?token|session(?:[-_]?id)?|token))\s*[:=]/i.test(value);
-const safeText = (label: string) => z.string().min(1).max(2_000).superRefine((value, ctx) => {
+const safeText = (label: string, maxLength = 2_000) => z.string().min(1).max(maxLength).superRefine((value, ctx) => {
   try {
     assertAgentSecretSafeText(value, label);
   } catch {
@@ -113,6 +258,15 @@ const safeText = (label: string) => z.string().min(1).max(2_000).superRefine((va
   }
 });
 const shortSafeText = (label: string) => safeText(label).max(500);
+const investigativeText = (label: string) => safeText(label, 10_000);
+const optionalInvestigativeText = (label: string) => z.preprocess((value) => {
+  if (value === "" || value === null) return undefined;
+  if (Array.isArray(value)) {
+    const text = value.filter((item) => typeof item === "string" && item.length > 0).join(" ");
+    return text.length === 0 ? undefined : text;
+  }
+  return value;
+}, investigativeText(label).optional());
 const sourcedNarrativeGovernedMorphology = /\b(?:accept(?:s|ed|ing)?|acceptance|reject(?:s|ed|ing)?|rejection|contest(?:s|ed|ing)?|contestation|supersed(?:e|es|ed|ing)|supersession|re[\s-]?link(?:s|ed|ing)?|finaliz(?:e|es|ed|ing)|finalization)\b/i;
 const sourcedNarrativeMatchView = (value: string) =>
   value.normalize("NFKC").replace(/[\p{P}\p{M}\p{Cf}]+/gu, "");
@@ -157,17 +311,50 @@ const normalizedDate = safeText("timeline date").superRefine((value, ctx) => {
 });
 
 const prrNegotiationReviewOutputSchema = z.object({
-  draftSummary: shortSafeText("PRR negotiation draft summary"),
+  draftSummary: investigativeText("PRR negotiation draft summary"),
   requestFollowUpApproval: z.boolean(),
   citedRuleRefs: z.array(ref).max(12),
   jurisdictionRefs: z.array(ref).max(12).default([]),
   deadlineRefs: z.array(ref).max(12).default([]),
-  deadlineNotes: z.array(shortSafeText("PRR negotiation deadline note")).max(24),
-  narrowingOptions: z.array(shortSafeText("PRR negotiation narrowing option")).max(24).default([]),
-  feeOptions: z.array(shortSafeText("PRR negotiation fee option")).max(24).default([]),
-  feeOrStallingSignals: z.array(shortSafeText("PRR negotiation fee or stalling signal")).max(24),
-  unresolvedQuestions: z.array(shortSafeText("PRR negotiation unresolved question")).max(24),
-  legalPressureNotes: z.array(shortSafeText("PRR negotiation legal-pressure review note")).max(24).default([])
+  deadlineNotes: z.array(investigativeText("PRR negotiation deadline note")).max(24),
+  narrowingOptions: z.array(investigativeText("PRR negotiation narrowing option")).max(24).default([]),
+  feeOptions: z.array(z.object({
+    optionId: id("feeopt_"),
+    recommendation: z.enum(["native-electronic", "native-trough", "two-stage-header-log", "staged-series", "inspect-before-copying", "paper-schedule"]),
+    tradeoff: investigativeText("PRR fee option tradeoff"),
+    citedRuleRefs: z.array(ref).max(12)
+  }).strict()).max(24).default([]),
+  feeOrStallingSignals: z.array(investigativeText("PRR negotiation fee or stalling signal")).max(24),
+  unresolvedQuestions: z.array(investigativeText("PRR negotiation unresolved question")).max(24),
+  legalPressureNotes: z.array(investigativeText("PRR negotiation legal-pressure review note")).max(24).default([]),
+  feeAuditRef: hash.optional(),
+  costStrategy: z.object({
+    recommendation: z.enum(["native-electronic", "native-trough", "two-stage-header-log", "staged-series", "inspect-before-copying", "paper-schedule"]).optional(),
+    rejected: z.array(investigativeText("rejected production")).max(12).default([]),
+    tradeoff: investigativeText("cost strategy tradeoff"),
+    citedRuleRefs: z.array(ref).max(12)
+  }).strict(),
+  rounds: z.array(z.object({
+    correspondenceId: id("corr_"),
+    posture: z.enum([
+      "request", "acknowledgment", "vague-delay", "fee-quote", "narrowing-offer", "exemption-claim",
+      "precondition", "refusal", "production", "contractor-deflection", "device-denial", "format-pivot",
+      "deadline-extension", "clarification"
+    ]),
+    evidenceRefs: z.array(ref).max(24)
+  }).strict()).max(24).default([]),
+  impasse: z.boolean().default(false),
+  enforcementOptions: z.array(z.object({
+    optionId: id("enf_"),
+    label: investigativeText("enforcement option label"),
+    filingBlocked: z.literal(true),
+    externalEffect: z.literal("none")
+  }).strict()).max(12).default([]),
+  oversightOffices: z.array(z.object({
+    officeId: id("office_"),
+    name: investigativeText("oversight office name"),
+    contactByAgent: z.literal(false)
+  }).strict()).max(12).default([])
 }).strict();
 
 const evidenceTriageClassifyOutputSchema = z.object({
@@ -235,19 +422,38 @@ const contradictionFinderCandidatesOutputSchema = z.object({
 }).strict();
 
 const investigationPlannerNextStepsOutputSchema = z.object({
-  planSummary: shortSafeText("investigation plan summary"), objectiveRefs: z.array(ref).max(24), gapIds: z.array(ref).max(24),
+  planSummary: investigativeText("investigation plan summary"), objectiveRefs: z.array(ref).max(24), gapIds: z.array(ref).max(24),
   prioritizedGaps: z.array(z.object({
     gapId: ref,
     priority: z.enum(["critical", "high", "medium", "low"]),
     linkedEvidenceRefs: z.array(ref).max(24),
     timelineRefs: z.array(ref).max(24),
     contradictionRefs: z.array(ref).max(24),
-    rationale: shortSafeText("investigation gap priority rationale"),
+    rationale: investigativeText("investigation gap priority rationale"),
+    hypothesis: optionalInvestigativeText("investigation gap hypothesis"),
+    confirmingChanges: optionalInvestigativeText("investigation gap confirming change"),
+    falsifyingChanges: optionalInvestigativeText("investigation gap falsifying change"),
+    custodian: optionalInvestigativeText("investigation gap custodian"),
+    recordSystem: optionalInvestigativeText("investigation gap record system"),
     dependencyRefs: z.array(ref).max(24)
   }).strict()).max(24).default([]),
-  taskCandidates: z.array(z.object({ taskId: id("task_"), summary: shortSafeText("task candidate summary"), priorityRationale: shortSafeText("task candidate priority rationale"), linkedRefs: z.array(ref).max(24), approvalRequirements: z.array(z.enum(["human-review", "external-message-send", "provider-byte-transfer", "legal-escalation", "export-or-publication"])).max(8) }).strict()).max(24),
-  prrDraftCandidates: z.array(shortSafeText("PRR draft candidate")).max(12),
-  safeNextSteps: z.array(shortSafeText("investigation safe next step")).max(24).default([])
+  taskCandidates: z.array(z.object({ taskId: id("task_"), summary: investigativeText("task candidate summary"), priorityRationale: investigativeText("task candidate priority rationale"), linkedRefs: z.array(ref).max(24), approvalRequirements: z.array(z.enum(["human-review", "external-message-send", "provider-byte-transfer", "legal-escalation", "export-or-publication"])).max(8) }).strict()).max(24),
+  prrDrafts: z.array(z.object({
+    draftId: id("draft_"),
+    addressee: investigativeText("PRR draft addressee"),
+    body: investigativeText("PRR draft body"),
+    citedRuleRefs: z.array(ref).max(24),
+    evidenceRefs: z.array(ref).max(24),
+    status: z.literal("draft-for-human-review"),
+    externalEffect: z.literal("none")
+  }).strict()).max(12).default([]),
+  safeNextSteps: z.array(investigativeText("investigation safe next step")).max(24).default([]),
+  researchActions: z.array(z.object({
+    actionId: id("research_"),
+    summary: investigativeText("research action summary"),
+    evidenceRefs: z.array(ref).max(24)
+  }).strict()).max(24).default([]),
+  contentHashRefs: z.array(hash).max(24).default([])
 }).strict();
 
 const reportBuilderPacketDraftOutputSchema = z.object({

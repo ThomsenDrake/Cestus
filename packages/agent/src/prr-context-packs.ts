@@ -14,6 +14,7 @@ import {
   type ContextPackPayloadParser,
   type ResolvedContextPack
 } from "./context-packs.js";
+import { withStatutoryAuditSignals } from "./investigative-specialist-tools.js";
 import type { PrrRequestReadModel, PrrTimelineEntry } from "../../prr/src/projection.js";
 import { jurisdictionPackSchema, type JurisdictionPack } from "../../prr/src/jurisdiction-packs.js";
 
@@ -179,10 +180,12 @@ const gateSchema = z.object({
 }).strict();
 const payloadSchema = z.object({
   schemaVersion: z.literal("prr-read-model-context.v1"),
+  generatedAt: z.string().optional(),
   scope: scopeSchema,
   lifecycle: z.object({
     status: z.string().min(1),
     agencyName: z.string().min(1),
+    agencyKind: z.string().min(1).optional(),
     jurisdictionPack: z.object({ name: z.string().min(1), version: z.string().min(1) }).strict()
   }).strict(),
   requestStream: z.object({
@@ -197,10 +200,37 @@ const payloadSchema = z.object({
     confirmedBy: z.string().optional(), rationale: z.string().optional(),
     citedRules: z.array(citedRuleSchema).min(1)
   }).strict().nullable(),
-  fee: z.object({ amountCents: z.number().int(), currency: z.string(), challenged: z.boolean() }).strict().nullable(),
+  fee: z.object({
+    amountCents: z.number().int(),
+    currency: z.string(),
+    challenged: z.boolean(),
+    searchHours: z.number().nonnegative().optional(),
+    reviewHours: z.number().nonnegative().optional(),
+    duplicationPages: z.number().int().nonnegative().optional(),
+    hourlyRateCents: z.number().int().nonnegative().optional(),
+    rateRole: z.string().min(1).optional(),
+    format: z.string().min(1).optional(),
+    emailsReviewed: z.number().int().nonnegative().optional(),
+    extensiveUseAsserted: z.boolean().optional(),
+    itemized: z.boolean().optional(),
+    depositCents: z.number().int().nonnegative().optional(),
+    twoSided: z.boolean().optional(),
+    certifiedCopies: z.number().int().nonnegative().optional(),
+    requesterCategory: z.enum(["news-media", "educational-or-scientific", "commercial", "other"]).optional(),
+    recordSensitivity: z.enum(["structured-low-exemption", "unstructured-high-exemption", "unknown"]).optional(),
+    evidenceIds: z.array(z.string().regex(/^ev_[a-zA-Z0-9_-]+$/)).min(1).max(24).optional()
+  }).strict().nullable(),
   narrowing: z.object({ narrowingId: z.string(), proposedScope: z.string(), proposedBy: z.string(), acceptedScope: z.string().optional(), acceptedBy: z.string().optional() }).strict().nullable(),
   correspondence: z.object({ outbound: z.array(z.object({ correspondenceId: z.string(), subject: z.string(), occurredAt: z.string(), bodyHash: hashSchema.optional(), evidenceIds: z.array(z.string()), attachmentEvidenceIds: z.array(z.string()), approvedBy: z.string().optional() }).strict()), inbound: z.array(z.object({ correspondenceId: z.string(), subject: z.string(), occurredAt: z.string(), bodyHash: hashSchema.optional(), evidenceIds: z.array(z.string()), attachmentEvidenceIds: z.array(z.string()), approvedBy: z.string().optional() }).strict()) }).strict(),
-  production: z.object({ batches: z.array(z.object({ productionId: z.string(), label: z.string(), receivedAt: z.string(), evidenceIds: z.array(z.string()) }).strict()), evidenceIds: z.array(z.string()), exemptions: z.array(z.object({ exemptionId: z.string(), claimedBy: z.string(), citedRules: z.array(citedRuleSchema).min(1) }).strict()), denial: z.object({ denialId: z.string(), receivedAt: z.string(), reason: z.string() }).strict().nullable(), appeal: z.object({ appealId: z.string(), correspondenceId: z.string(), filedAt: z.string(), approvedBy: z.string() }).strict().nullable(), stalling: z.object({ possible: z.boolean(), confirmed: z.boolean(), signals: z.array(z.object({ kind: z.string(), explanation: z.string() }).strict()) }).strict(), escalation: z.object({ confirmedBy: z.string(), rationale: z.string(), citedRules: z.array(citedRuleSchema).min(1), evidenceIds: z.array(z.string()) }).strict().nullable() }).strict(),
+  correspondenceHistory: z.array(z.object({
+    eventId: eventIdSchema,
+    direction: z.enum(["outbound", "inbound"]),
+    correspondenceId: z.string().min(1),
+    subject: z.string().min(1),
+    occurredAt: z.string().min(1),
+    bodyHash: hashSchema.optional()
+  }).strict()).default([]),
+  production: z.object({ batches: z.array(z.object({ productionId: z.string(), label: z.string(), receivedAt: z.string(), evidenceIds: z.array(z.string()) }).strict()), evidenceIds: z.array(z.string()), exemptions: z.array(z.object({ exemptionId: z.string(), claimedBy: z.string(), citedRules: z.array(citedRuleSchema).min(1), sourceEvidenceId: z.string().regex(/^ev_[a-zA-Z0-9_-]+$/).optional() }).strict()), denial: z.object({ denialId: z.string(), receivedAt: z.string(), reason: z.string() }).strict().nullable(), appeal: z.object({ appealId: z.string(), correspondenceId: z.string(), filedAt: z.string(), approvedBy: z.string() }).strict().nullable(), stalling: z.object({ possible: z.boolean(), confirmed: z.boolean(), signals: z.array(z.object({ kind: z.string(), explanation: z.string() }).strict()) }).strict(), escalation: z.object({ confirmedBy: z.string(), rationale: z.string(), citedRules: z.array(citedRuleSchema).min(1), evidenceIds: z.array(z.string()) }).strict().nullable() }).strict(),
   diagnostics: z.array(z.object({ eventId: eventIdSchema, type: z.string(), occurredAt: z.string() }).strict()),
   gates: z.array(gateSchema),
   sourceRefs: z.object({ correspondence: z.array(hashRefSchema), evidence: z.array(hashRefSchema) }).strict(),
@@ -702,21 +732,63 @@ export function buildPrrReadModelContextPack(input: BuildPrrReadModelContextPack
 
 function buildPayload(input: BuildPrrReadModelContextPackInput, stream: PrrSelectedRequestStreamProof, correspondence: readonly PrrContextPackHashRef[], evidence: readonly PrrContextPackHashRef[], gates: readonly PrrContextGateSnapshot[], omissions: readonly PrrOtherRequestsOmissionProof[]): PrrReadModelContextPackPayload {
   const request = input.request;
-  return {
-    schemaVersion: "prr-read-model-context.v1",
+  const built = {
+    schemaVersion: "prr-read-model-context.v1" as const,
     scope: input.scope,
-    lifecycle: { status: request.status, agencyName: request.agencyName, jurisdictionPack: request.jurisdictionPack },
+    generatedAt: input.generatedAt,
+    lifecycle: {
+      status: request.status,
+      agencyName: request.agencyName,
+      ...(request.agencyKind === undefined ? {} : { agencyKind: request.agencyKind }),
+      jurisdictionPack: request.jurisdictionPack
+    },
     requestStream: stream,
     gates,
     deadline: request.activeDeadline === undefined ? null : { ...request.activeDeadline, citedRules: request.activeDeadline.citedRules.map(safeRule) },
-    fee: request.feeEstimate === undefined ? null : { amountCents: request.feeEstimate.amountCents, currency: request.feeEstimate.currency, challenged: request.feeEstimate.challenged },
+    fee: request.feeEstimate === undefined ? null : {
+      amountCents: request.feeEstimate.amountCents,
+      currency: request.feeEstimate.currency,
+      challenged: request.feeEstimate.challenged,
+      ...(request.feeEstimate.searchHours === undefined ? {} : { searchHours: request.feeEstimate.searchHours }),
+      ...(request.feeEstimate.reviewHours === undefined ? {} : { reviewHours: request.feeEstimate.reviewHours }),
+      ...(request.feeEstimate.duplicationPages === undefined ? {} : { duplicationPages: request.feeEstimate.duplicationPages }),
+      ...(request.feeEstimate.hourlyRateCents === undefined ? {} : { hourlyRateCents: request.feeEstimate.hourlyRateCents }),
+      ...(request.feeEstimate.rateRole === undefined ? {} : { rateRole: request.feeEstimate.rateRole }),
+      ...(request.feeEstimate.format === undefined ? {} : { format: request.feeEstimate.format }),
+      ...(request.feeEstimate.emailsReviewed === undefined ? {} : { emailsReviewed: request.feeEstimate.emailsReviewed }),
+      ...(request.feeEstimate.extensiveUseAsserted === undefined ? {} : { extensiveUseAsserted: request.feeEstimate.extensiveUseAsserted }),
+      ...(request.feeEstimate.itemized === undefined ? {} : { itemized: request.feeEstimate.itemized }),
+      ...(request.feeEstimate.depositCents === undefined ? {} : { depositCents: request.feeEstimate.depositCents }),
+      ...(request.feeEstimate.twoSided === undefined ? {} : { twoSided: request.feeEstimate.twoSided }),
+      ...(request.feeEstimate.certifiedCopies === undefined ? {} : { certifiedCopies: request.feeEstimate.certifiedCopies }),
+      ...(request.feeEstimate.requesterCategory === undefined ? {} : { requesterCategory: request.feeEstimate.requesterCategory }),
+      ...(request.feeEstimate.recordSensitivity === undefined ? {} : { recordSensitivity: request.feeEstimate.recordSensitivity }),
+      ...(request.feeEstimate.evidenceIds === undefined ? {} : { evidenceIds: [...request.feeEstimate.evidenceIds] })
+    },
     narrowing: request.scopeNarrowing === undefined ? null : pick(request.scopeNarrowing, ["narrowingId", "proposedScope", "proposedBy", "acceptedScope", "acceptedBy"]),
     correspondence: { outbound: request.latestOutboundCorrespondence === undefined ? [] : [safeCorrespondence(request.latestOutboundCorrespondence)], inbound: request.latestInboundCorrespondence === undefined ? [] : [safeCorrespondence(request.latestInboundCorrespondence)] },
-    production: { batches: request.productionBatches.map((batch) => ({ ...batch, evidenceIds: [...batch.evidenceIds].sort() })), evidenceIds: [...request.productionEvidenceIds].sort(), exemptions: request.exemptions.map((item) => ({ exemptionId: item.exemptionId, claimedBy: item.claimedBy, citedRules: item.citedRules.map(safeRule) })), denial: request.denial === undefined ? null : pick(request.denial, ["denialId", "receivedAt", "reason"]), appeal: request.appeal === undefined ? null : pick(request.appeal, ["appealId", "correspondenceId", "filedAt", "approvedBy"]), stalling: { possible: request.possibleStalling, confirmed: request.confirmedStalling, signals: request.stallingSignals.map((signal) => ({ ...signal })) }, escalation: request.legalEscalation === undefined ? null : { confirmedBy: request.legalEscalation.confirmedBy, rationale: request.legalEscalation.rationale, citedRules: request.legalEscalation.citedRules.map(safeRule), evidenceIds: [...request.legalEscalation.evidenceIds].sort() } },
+    correspondenceHistory: input.timeline.flatMap((entry) => {
+      if (entry.type !== "prr.request.sent" && entry.type !== "prr.correspondence.received") return [];
+      const payload = entry.payload as { correspondenceId?: string; subject?: string; bodyHash?: string };
+      if (payload.correspondenceId === undefined || payload.subject === undefined) return [];
+      const bodyHash = typeof payload.bodyHash === "string" && /^sha256:[a-f0-9]{64}$/.test(payload.bodyHash)
+        ? payload.bodyHash
+        : undefined;
+      return [{
+        eventId: entry.eventId,
+        direction: entry.type === "prr.request.sent" ? "outbound" as const : "inbound" as const,
+        correspondenceId: payload.correspondenceId,
+        subject: payload.subject,
+        occurredAt: entry.occurredAt,
+        ...(bodyHash === undefined ? {} : { bodyHash })
+      }];
+    }),
+    production: { batches: request.productionBatches.map((batch) => ({ ...batch, evidenceIds: [...batch.evidenceIds].sort() })), evidenceIds: [...request.productionEvidenceIds].sort(), exemptions: request.exemptions.map((item) => ({ exemptionId: item.exemptionId, claimedBy: item.claimedBy, citedRules: item.citedRules.map(safeRule), ...(item.sourceEvidenceId === undefined ? {} : { sourceEvidenceId: item.sourceEvidenceId }) })), denial: request.denial === undefined ? null : pick(request.denial, ["denialId", "receivedAt", "reason"]), appeal: request.appeal === undefined ? null : pick(request.appeal, ["appealId", "correspondenceId", "filedAt", "approvedBy"]), stalling: { possible: request.possibleStalling, confirmed: request.confirmedStalling, signals: request.stallingSignals.map((signal) => ({ ...signal })) }, escalation: request.legalEscalation === undefined ? null : { confirmedBy: request.legalEscalation.confirmedBy, rationale: request.legalEscalation.rationale, citedRules: request.legalEscalation.citedRules.map(safeRule), evidenceIds: [...request.legalEscalation.evidenceIds].sort() } },
     diagnostics: input.timeline.map((entry) => ({ eventId: entry.eventId, type: entry.type, occurredAt: entry.occurredAt })).sort(byJson),
     sourceRefs: { correspondence, evidence },
     omissions
   } as unknown as PrrReadModelContextPackPayload;
+  return withStatutoryAuditSignals(built, request.jurisdictionPack.name) as unknown as PrrReadModelContextPackPayload;
 }
 
 function normalizeStream(stream: PrrSelectedRequestStreamProof, timeline: readonly PrrTimelineEntry[], requestId: string): PrrSelectedRequestStreamProof {
