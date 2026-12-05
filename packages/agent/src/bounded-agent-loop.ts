@@ -272,86 +272,68 @@ async function advanceResidentLoop(
     context,
     observationPayload
   );
-  const logicalLocator = logicalLocatorFor(boundPlan, bindings[0]!);
-  const requested = await issuedBoundary(
-    context,
-    context.gateway.requestFreshAuthorized(logicalLocator)
-  );
-  let material = readCanonicalMaterial(context, requested);
-  validateCanonicalMaterial(material, requested.normalized, bindings[0]!);
-
-  let issuedForMaterial = requested;
+  let logicalLocator = logicalLocatorFor(boundPlan, bindings[0]!);
+  let requested: IssuedValue | undefined;
+  let issuedForMaterial: IssuedValue | undefined;
   let approved: IssuedValue | undefined;
-  const authorizationKind = requiredText(requested.normalized, "authorizationKind");
-  if (authorizationKind === "human-approval") {
-    const decision = await caughtIssuedBoundary(
-      context,
-      context.gateway.readFreshHumanDecision(requested.raw)
-    );
-    if (decision.ok) {
-      approved = decision.value;
-      requireIssuedStage(approved, "human-approved");
-    } else {
-      const reread = await issuedBoundary(
-        context,
-        context.gateway.rereadAndIssueFromLedger(logicalLocator)
-      );
-      requireIssuedStage(reread, "requested");
-      issuedForMaterial = reread;
-      material = readCanonicalMaterial(context, issuedForMaterial);
-      validateCanonicalMaterial(material, reread.normalized, bindings[0]!);
+  let authorizationKind = "";
+  let finalObservationEvent = observationEvent;
+  let finalObservationBudget = observationBudget;
+  let completedAllSteps = true;
+  for (const binding of bindings) {
+    logicalLocator = logicalLocatorFor(boundPlan, binding);
+    requested = await issuedBoundary(context, context.gateway.requestFreshAuthorized(logicalLocator));
+    let material = readCanonicalMaterial(context, requested);
+    validateCanonicalMaterial(material, requested.normalized, binding);
+    issuedForMaterial = requested;
+    approved = undefined;
+    authorizationKind = requiredText(requested.normalized, "authorizationKind");
+    if (authorizationKind === "human-approval") {
+      const decision = await caughtIssuedBoundary(context, context.gateway.readFreshHumanDecision(requested.raw));
+      if (decision.ok) {
+        approved = decision.value;
+        requireIssuedStage(approved, "human-approved");
+      } else {
+        const reread = await issuedBoundary(context, context.gateway.rereadAndIssueFromLedger(logicalLocator));
+        requireIssuedStage(reread, "requested");
+        issuedForMaterial = reread;
+        material = readCanonicalMaterial(context, issuedForMaterial);
+        validateCanonicalMaterial(material, reread.normalized, binding);
+      }
+    } else if (authorizationKind !== "automatic-policy") {
+      throw unavailable();
     }
-  } else if (authorizationKind !== "automatic-policy") {
-    throw unavailable();
-  }
-
-  if (authorizationKind === "automatic-policy" || approved !== undefined) {
-    const execution = await caughtIssuedBoundary(
-      context,
-      context.gateway.executeFreshAuthorized(
-        approved === undefined ? requested.raw : approved.raw
-      )
-    );
-    if (execution.ok) {
-      requireIssuedStage(execution.value, "completed");
-      issuedForMaterial = execution.value;
-      material = readCanonicalMaterial(context, issuedForMaterial);
-      validateCanonicalMaterial(material, execution.value.normalized, bindings[0]!);
-    } else {
-      const reread = await issuedBoundary(
+    if (authorizationKind === "automatic-policy" || approved !== undefined) {
+      const execution = await caughtIssuedBoundary(
         context,
-        context.gateway.rereadAndIssueFromLedger(logicalLocator)
+        context.gateway.executeFreshAuthorized(approved === undefined ? requested.raw : approved.raw)
       );
-      requireIssuedStage(reread, "claimed");
-      issuedForMaterial = reread;
-      material = readCanonicalMaterial(context, issuedForMaterial);
-      validateCanonicalMaterial(material, reread.normalized, bindings[0]!);
+      if (execution.ok) {
+        requireIssuedStage(execution.value, "completed");
+        issuedForMaterial = execution.value;
+        material = readCanonicalMaterial(context, issuedForMaterial);
+        validateCanonicalMaterial(material, execution.value.normalized, binding);
+      } else {
+        const reread = await issuedBoundary(context, context.gateway.rereadAndIssueFromLedger(logicalLocator));
+        requireIssuedStage(reread, "claimed");
+        issuedForMaterial = reread;
+        material = readCanonicalMaterial(context, issuedForMaterial);
+        validateCanonicalMaterial(material, reread.normalized, binding);
+      }
+    }
+    const toolBudget = advanceBudget(finalObservationBudget, "toolSteps");
+    const toolEvent = await appendAndReadToolStep(context, toolStepPayload(boundPlan, planEvent, toolBudget, material, binding));
+    finalObservationBudget = advanceBudget(toolBudget, "observationRecords");
+    finalObservationEvent = await appendAndReadObservation(
+      context,
+      finalObservationPayloadFor(boundPlan, planEvent, toolEvent, finalObservationBudget, binding)
+    );
+    if (requiredText(issuedForMaterial.normalized, "stage") !== "completed") {
+      completedAllSteps = false;
+      break;
     }
   }
-
-  const toolBudget = advanceBudget(observationBudget, "toolSteps");
-  const toolPayload = toolStepPayload(
-    boundPlan,
-    planEvent,
-    toolBudget,
-    material,
-    bindings[0]!
-  );
-  const toolEvent = await appendAndReadToolStep(context, toolPayload);
-  const finalObservationBudget = advanceBudget(toolBudget, "observationRecords");
-  const finalObservationPayload = finalObservationPayloadFor(
-    boundPlan,
-    planEvent,
-    toolEvent,
-    finalObservationBudget,
-    bindings[0]!
-  );
-  const finalObservationEvent = await appendAndReadObservation(
-    context,
-    finalObservationPayload
-  );
-
-  if (requiredText(issuedForMaterial.normalized, "stage") === "completed") {
+  if (completedAllSteps) {
     return await appendCompletedResult(
       context,
       boundPlan,
@@ -361,6 +343,7 @@ async function advanceResidentLoop(
     );
   }
 
+  if (requested === undefined || issuedForMaterial === undefined) throw unavailable();
   const category = authorizationKind === "human-approval" && approved === undefined
     ? "approval-required"
     : "effect-outcome-unknown";
@@ -484,18 +467,23 @@ async function resumeResidentLoop(
   const priorPlanPayload = eventPayload(priorPlan);
   validateReplanIdentity(proposedPlan, priorPlanPayload, identity);
 
-  const logicalLocator = requiredRecord(
-    requiredRecord(eventPayload(suspended.suspension), "checkpoint"),
-    "logicalLocator"
-  );
+  const checkpoint = requiredRecord(eventPayload(suspended.suspension), "checkpoint");
+  const logicalLocator = Object.hasOwn(checkpoint, "logicalLocator")
+    ? requiredRecord(checkpoint, "logicalLocator")
+    : locatorFromSuspendedReplay(replay);
   const reread = await issuedBoundary(
     context,
     context.gateway.rereadAndIssueFromLedger(logicalLocator)
   );
   requireIssuedStage(reread, "claimed");
+  const claimEventId = requiredText(reread.normalized, "executionClaimEventId");
+  if (!/^evt_[A-Za-z0-9_-]+$/.test(claimEventId)) throw unavailable();
   const oldBinding = bindingFromLocator(logicalLocator);
   const oldMaterial = readCanonicalMaterial(context, reread);
   validateCanonicalMaterial(oldMaterial, reread.normalized, oldBinding);
+  if (requiredText(requiredRecord(oldMaterial, "gatewayReadbacks"), "executionClaimEventId") !== claimEventId) {
+    throw unavailable();
+  }
 
   const recoveryBudget = advanceBudget(
     requiredRecord(eventPayload(suspended.result), "budget"),
@@ -556,47 +544,38 @@ async function resumeResidentLoop(
     context,
     observationPayload
   );
-  const replanLocator = logicalLocatorFor(boundPlan, bindings[0]!);
-  const requested = await issuedBoundary(
-    context,
-    context.gateway.requestFreshAuthorized(replanLocator)
-  );
-  requireIssuedStage(requested, "requested");
-  const requestedMaterial = readCanonicalMaterial(context, requested);
-  validateCanonicalMaterial(requestedMaterial, requested.normalized, bindings[0]!);
-  const completed = await issuedBoundary(
-    context,
-    context.gateway.executeFreshAuthorized(requested.raw)
-  );
-  requireIssuedStage(completed, "completed");
-  const completedMaterial = readCanonicalMaterial(context, completed);
-  validateCanonicalMaterial(completedMaterial, completed.normalized, bindings[0]!);
-
-  const toolBudget = advanceBudget(observationBudget, "toolSteps");
-  const toolPayload = toolStepPayload(
-    boundPlan,
-    planEvent,
-    toolBudget,
-    completedMaterial,
-    bindings[0]!
-  );
-  const toolEvent = await appendAndReadToolStep(context, toolPayload);
-  const finalObservationBudget = advanceBudget(toolBudget, "observationRecords");
-  const finalPayload = finalObservationPayloadFor(
-    boundPlan,
-    planEvent,
-    toolEvent,
-    finalObservationBudget,
-    bindings[0]!
-  );
-  const finalObservation = await appendAndReadObservation(context, finalPayload);
-  return await appendCompletedResult(
-    context,
-    boundPlan,
-    planEvent,
-    finalObservation,
-    finalObservationBudget
-  );
+  let finalObservationBudget = observationBudget;
+  let finalObservation = observationEvent;
+  for (const binding of bindings) {
+    const replanLocator = logicalLocatorFor(boundPlan, binding);
+    const requested = await issuedBoundary(context, context.gateway.requestFreshAuthorized(replanLocator));
+    requireIssuedStage(requested, "requested");
+    const requestedMaterial = readCanonicalMaterial(context, requested);
+    validateCanonicalMaterial(requestedMaterial, requested.normalized, binding);
+    if (requiredText(requested.normalized, "authorizationKind") === "human-approval") {
+      const claim = await issuedBoundary(context, context.gateway.rereadAndIssueFromLedger(replanLocator));
+      requireIssuedStage(claim, "claimed");
+      const claimEventId = requiredText(claim.normalized, "executionClaimEventId");
+      if (!/^evt_[A-Za-z0-9_-]+$/.test(claimEventId)) throw unavailable();
+      const claimMaterial = readCanonicalMaterial(context, claim);
+      validateCanonicalMaterial(claimMaterial, claim.normalized, binding);
+      if (requiredText(requiredRecord(claimMaterial, "gatewayReadbacks"), "executionClaimEventId") !== claimEventId) {
+        throw unavailable();
+      }
+    }
+    const completed = await issuedBoundary(context, context.gateway.executeFreshAuthorized(requested.raw));
+    requireIssuedStage(completed, "completed");
+    const completedMaterial = readCanonicalMaterial(context, completed);
+    validateCanonicalMaterial(completedMaterial, completed.normalized, binding);
+    const toolBudget = advanceBudget(finalObservationBudget, "toolSteps");
+    const toolEvent = await appendAndReadToolStep(context, toolStepPayload(boundPlan, planEvent, toolBudget, completedMaterial, binding));
+    finalObservationBudget = advanceBudget(toolBudget, "observationRecords");
+    finalObservation = await appendAndReadObservation(
+      context,
+      finalObservationPayloadFor(boundPlan, planEvent, toolEvent, finalObservationBudget, binding)
+    );
+  }
+  return await appendCompletedResult(context, boundPlan, planEvent, finalObservation, finalObservationBudget);
 }
 
 async function completeFromReplay(
@@ -605,44 +584,55 @@ async function completeFromReplay(
   proposedPlan: DataRecord
 ): Promise<unknown> {
   if (
-    replay.events.length !== 5 ||
+    replay.events.length !== 3 + 2 * replay.toolSteps.length ||
     replay.plans.length !== 1 ||
-    replay.observations.length !== 2 ||
-    replay.toolSteps.length !== 1 ||
+    replay.observations.length !== 1 + replay.toolSteps.length ||
+    replay.toolSteps.length < 1 ||
+    replay.toolSteps.length > hardMaximums.toolSteps ||
     replay.suspensions.length !== 0 ||
     replay.results.length !== 1
   ) {
     throw unavailable();
   }
-  const [planEvent, firstObservation, toolEvent, finalObservation, resultEvent] =
-    replay.events;
-  if (
-    planEvent === undefined ||
-    firstObservation === undefined ||
-    toolEvent === undefined ||
-    finalObservation === undefined ||
-    resultEvent === undefined ||
-    requiredText(planEvent, "type") !== "agent.resident-plan.recorded.v2" ||
-    requiredText(firstObservation, "type") !==
-      "agent.resident-observation.recorded.v2" ||
-    requiredText(toolEvent, "type") !== "agent.resident-tool-step.recorded.v2" ||
-    requiredText(finalObservation, "type") !==
-      "agent.resident-observation.recorded.v2" ||
-    requiredText(resultEvent, "type") !==
-      "agent.resident-loop.result.recorded.v2"
-  ) {
+  const stepCount = replay.toolSteps.length;
+  const planEvent = replay.events[0];
+  const contextObservation = replay.events[1];
+  const resultEvent = replay.events[replay.events.length - 1];
+  if (planEvent === undefined || contextObservation === undefined || resultEvent === undefined) {
+    throw unavailable();
+  }
+  const expectedTypes = [
+    "agent.resident-plan.recorded.v2",
+    "agent.resident-observation.recorded.v2"
+  ];
+  for (let index = 0; index < stepCount; index += 1) {
+    expectedTypes.push(
+      "agent.resident-tool-step.recorded.v2",
+      "agent.resident-observation.recorded.v2"
+    );
+  }
+  expectedTypes.push("agent.resident-loop.result.recorded.v2");
+  if (!sameCanonical(replay.events.map((event) => requiredText(event, "type")), expectedTypes)) {
     throw unavailable();
   }
   validateResidentEventChain(replay.events);
   const durablePlan = eventPayload(planEvent);
   validateDurableReplayPlan(durablePlan, proposedPlan);
-  validateCompletedReplayPayloads(
-    durablePlan,
-    planEvent,
-    firstObservation,
-    toolEvent,
-    finalObservation
-  );
+  let finalObservation = contextObservation;
+  for (let index = 0; index < stepCount; index += 1) {
+    const toolEvent = replay.events[2 + index * 2];
+    const observationEvent = replay.events[3 + index * 2];
+    if (toolEvent === undefined || observationEvent === undefined) throw unavailable();
+    validateCompletedReplayPayloads(
+      durablePlan,
+      planEvent,
+      index === 0 ? contextObservation : observationEvent,
+      toolEvent,
+      observationEvent,
+      index
+    );
+    finalObservation = observationEvent;
+  }
   const resultPayload = eventPayload(resultEvent);
   const expectedResultPayload = completedResultPayload(
     durablePlan,
@@ -1099,24 +1089,23 @@ function validateSuspendedReplay(
   replay: ReplaySnapshot
 ): Readonly<{ suspension: DataRecord; result: DataRecord }> {
   if (
-    replay.events.length !== 6 ||
+    replay.events.length !== 4 + 2 * replay.toolSteps.length ||
     replay.plans.length !== 1 ||
-    replay.observations.length !== 2 ||
-    replay.toolSteps.length !== 1 ||
+    replay.observations.length !== 1 + replay.toolSteps.length ||
+    replay.toolSteps.length < 1 ||
+    replay.toolSteps.length > hardMaximums.toolSteps ||
     replay.suspensions.length !== 1 ||
     replay.results.length !== 1
   ) {
     throw unavailable();
   }
   const typesInOrder = replay.events.map((event) => requiredText(event, "type"));
-  if (!sameCanonical(typesInOrder, [
-    "agent.resident-plan.recorded.v2",
-    "agent.resident-observation.recorded.v2",
-    "agent.resident-tool-step.recorded.v2",
-    "agent.resident-observation.recorded.v2",
-    "agent.resident-loop.suspended.v2",
-    "agent.resident-loop.result.recorded.v2"
-  ])) {
+  const expectedTypes = ["agent.resident-plan.recorded.v2", "agent.resident-observation.recorded.v2"];
+  for (let index = 0; index < replay.toolSteps.length; index += 1) {
+    expectedTypes.push("agent.resident-tool-step.recorded.v2", "agent.resident-observation.recorded.v2");
+  }
+  expectedTypes.push("agent.resident-loop.suspended.v2", "agent.resident-loop.result.recorded.v2");
+  if (!sameCanonical(typesInOrder, expectedTypes)) {
     throw unavailable();
   }
   validateResidentEventChain(replay.events);
@@ -1178,7 +1167,8 @@ function validateDurableReplayPlan(
   const proposedSteps = requiredArray(proposedPlan, "steps");
   if (
     durableSteps.length !== proposedSteps.length ||
-    durableSteps.length !== 1
+    durableSteps.length < 1 ||
+    durableSteps.length > hardMaximums.toolSteps
   ) {
     throw unavailable();
   }
@@ -1206,22 +1196,25 @@ function validateCompletedReplayPayloads(
   planEvent: DataRecord,
   firstObservation: DataRecord,
   toolEvent: DataRecord,
-  finalObservation: DataRecord
+  finalObservation: DataRecord,
+  stepIndex = 0
 ): void {
-  const firstPayload = eventPayload(firstObservation);
-  if (!sameCanonical(
-    firstPayload,
-    contextObservationPayload(
-      durablePlan,
-      planEvent,
-      requiredRecord(firstPayload, "budget")
-    )
-  )) {
-    throw unavailable();
+  if (stepIndex === 0) {
+    const firstPayload = eventPayload(firstObservation);
+    if (!sameCanonical(
+      firstPayload,
+      contextObservationPayload(
+        durablePlan,
+        planEvent,
+        requiredRecord(firstPayload, "budget")
+      )
+    )) {
+      throw unavailable();
+    }
   }
 
   const durableStep = requiredRecordValue(
-    requiredArray(durablePlan, "steps")[0]
+    requiredArray(durablePlan, "steps")[stepIndex]
   );
   const toolPayload = eventPayload(toolEvent);
   const gatewayReadbacks = requiredRecord(toolPayload, "gatewayReadbacks");
@@ -1378,7 +1371,7 @@ function normalizePlannedBindings(
   const normalized = normalizeFrozenData(value);
   if (!Array.isArray(normalized)) throw unavailable();
   const steps = requiredArray(plan, "steps");
-  if (normalized.length !== steps.length || normalized.length !== 1) {
+  if (normalized.length !== steps.length || normalized.length < 1 || normalized.length > hardMaximums.toolSteps) {
     throw unavailable();
   }
   return Object.freeze(normalized.map((entry, index) => {
@@ -1570,9 +1563,10 @@ function finalObservationPayloadFor(
   const planId = requiredText(plan, "planId");
   const revision = requiredInteger(plan, "planRevision");
   const base = planId.replace(/^plan_/, "").replace(/_[0-9]+$/, "");
-  const observationId = revision === 0
-    ? `observation_${base}_final`
-    : `observation_${base}_final_${revision + 1}`;
+  const ordinal = requiredPositiveInteger(binding, "ordinal");
+  const observationId = ordinal === 1
+    ? (revision === 0 ? `observation_${base}_final` : `observation_${base}_final_${revision + 1}`)
+    : `observation_${base}_r${revision}_step_${ordinal}`;
   return freezeOwnedData({
     schemaVersion: "resident-observation-record.v2",
     residentAgentId: requiredText(plan, "residentAgentId"),
@@ -1780,6 +1774,24 @@ function logicalLocatorFor(plan: DataRecord, binding: DataRecord): DataRecord {
 function logicalLocatorForRecord(binding: DataRecord): DataRecord {
   if (Object.hasOwn(binding, "stepOrdinal")) return binding;
   return logicalLocatorFor(binding, binding);
+}
+
+function locatorFromSuspendedReplay(replay: ReplaySnapshot): DataRecord {
+  const plan = eventPayload(replay.plans[0]!);
+  const tool = eventPayload(replay.toolSteps[replay.toolSteps.length - 1]!);
+  const ordinal = requiredPositiveInteger(tool, "stepOrdinal");
+  const step = requiredArray(plan, "steps").map((value) => requiredRecordValue(value)).find((candidate) =>
+    requiredPositiveInteger(candidate, "ordinal") === ordinal
+  );
+  if (step === undefined) throw unavailable();
+  return logicalLocatorFor(plan, freezeOwnedData({
+    ...plan,
+    ordinal,
+    toolRequestId: requiredText(step, "toolRequestId"),
+    toolId: requiredText(step, "toolId"),
+    toolVersion: requiredText(step, "toolVersion"),
+    executionCapabilityHash: requiredText(step, "executionCapabilityHash")
+  }));
 }
 
 function bindingFromLocator(locator: DataRecord): DataRecord {

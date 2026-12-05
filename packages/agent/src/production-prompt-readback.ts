@@ -5,6 +5,7 @@ import {
   serializePromptArtifactEnvelope,
   type PromptArtifactEnvelope
 } from "./prompt-artifacts.js";
+import { isProductionSpecialistPromptArtifactRendererVerified } from "./production-specialist-prompts.js";
 import type { VerifiedResolvedContextPack } from "./context-packs.js";
 import type { ContextPackRef } from "./context-packs.js";
 import type { AgentSpecialistRunType } from "./specialists.js";
@@ -45,6 +46,12 @@ export interface IssueMountedProductionPromptReadbackInput {
   readonly authority: MountedProductionPromptReadbackAuthority;
   /** Rereads canonical bytes through the current mounted store. */
   readonly rereadCanonicalBytes: () => Promise<Uint8Array>;
+  /**
+   * The renderer object already verified in this process. It is bound only
+   * when its canonical bytes equal the mounted reread. A reparsed copy is
+   * never treated as verified.
+   */
+  readonly retainedRendererEnvelope?: PromptArtifactEnvelope;
 }
 
 export interface ConsumedMountedProductionPromptReadback {
@@ -151,6 +158,7 @@ export async function issueMountedProductionPromptReadback(
   if (!sameArtifactTuple(tuple, deriveArtifactTuple(rereadParsed))) {
     throw new Error("Mounted production prompt readback artifact tuple changed before issuance.");
   }
+  const retained = retainedRendererEnvelope(input.retainedRendererEnvelope, reread);
 
   const witness = Object.freeze({
     schemaVersion: "agent-mounted-production-prompt-readback.v1" as const,
@@ -162,7 +170,7 @@ export async function issueMountedProductionPromptReadback(
     await assertExactCurrentBytes(input.authority, input.rereadCanonicalBytes, bytes);
   };
   bindings.set(witness, {
-    envelope: parsed,
+    envelope: retained ?? parsed,
     serializedEnvelope: new Uint8Array(bytes),
     workspaceId: mount.workspaceId,
     rootDir: mount.rootDir,
@@ -250,6 +258,15 @@ export async function revalidateMountedProductionPromptReadbackWitness(witness: 
     throw new Error("A current unconsumed mounted production prompt readback witness is required.");
   }
   await binding.revalidateCurrent();
+}
+
+function retainedRendererEnvelope(
+  envelope: PromptArtifactEnvelope | undefined,
+  canonicalBytes: Uint8Array
+): PromptArtifactEnvelope | undefined {
+  if (envelope === undefined || !isProductionSpecialistPromptArtifactRendererVerified(envelope)) return undefined;
+  const serialized = Buffer.from(serializePromptArtifactEnvelope(envelope));
+  return serialized.equals(Buffer.from(canonicalBytes)) ? envelope : undefined;
 }
 
 function parseCanonicalProductionEnvelope(

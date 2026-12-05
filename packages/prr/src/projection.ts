@@ -55,6 +55,21 @@ export interface PrrFeeEstimateReadModel {
   readonly rationale?: string | undefined;
   readonly approvedBy?: string | undefined;
   readonly citedRules: readonly PrrCitedRuleReadModel[];
+  readonly searchHours?: number | undefined;
+  readonly reviewHours?: number | undefined;
+  readonly duplicationPages?: number | undefined;
+  readonly hourlyRateCents?: number | undefined;
+  readonly rateRole?: string | undefined;
+  readonly format?: string | undefined;
+  readonly emailsReviewed?: number | undefined;
+  readonly extensiveUseAsserted?: boolean | undefined;
+  readonly itemized?: boolean | undefined;
+  readonly depositCents?: number | undefined;
+  readonly twoSided?: boolean | undefined;
+  readonly certifiedCopies?: number | undefined;
+  readonly requesterCategory?: "news-media" | "educational-or-scientific" | "commercial" | "other" | undefined;
+  readonly recordSensitivity?: "structured-low-exemption" | "unstructured-high-exemption" | "unknown" | undefined;
+  readonly evidenceIds?: readonly string[] | undefined;
 }
 
 export interface PrrScopeNarrowingReadModel {
@@ -101,6 +116,7 @@ export interface PrrStallingSignalReadModel {
     | "deadline-breached"
     | "repeated-vague-delays"
     | "high-fee-estimate"
+    | "unitemized-fee-estimate"
     | "silence-after-followup"
     | "narrowing-pressure"
     | "exemption-review-needed";
@@ -124,6 +140,7 @@ export interface PrrRequestReadModel {
   readonly prrRequestId: string;
   readonly status: PrrStatus;
   readonly agencyName: string;
+  readonly agencyKind?: string;
   readonly jurisdictionPack: PrrJurisdictionPackRef;
   readonly agency: PrrContactReadModel;
   readonly requester: PrrContactReadModel;
@@ -162,6 +179,7 @@ interface MutablePrrRequestReadModel {
   prrRequestId: string;
   status: PrrStatus;
   agencyName: string;
+  agencyKind?: string;
   jurisdictionPack: PrrJurisdictionPackRef;
   agency: PrrContactReadModel;
   requester: PrrContactReadModel;
@@ -199,6 +217,7 @@ export function buildPrrProjection(events: readonly KnowledgeEvent[]): PrrProjec
         prrRequestId,
         status: "draft",
         agencyName: event.payload.agency.name,
+        ...(event.payload.agencyKind === undefined ? {} : { agencyKind: event.payload.agencyKind }),
         jurisdictionPack: cloneJurisdictionPackRef(event.payload.jurisdictionPack),
         agency: cloneContact(event.payload.agency),
         requester: cloneContact(event.payload.requester),
@@ -231,6 +250,10 @@ export function buildPrrProjection(events: readonly KnowledgeEvent[]): PrrProjec
       return (timelines.get(prrRequestId) ?? []).map(cloneTimelineEntry);
     }
   };
+}
+
+export function projectPrrRequests(events: readonly KnowledgeEvent[]) {
+  return buildPrrProjection(events).requests;
 }
 
 function createUncreatedRequestDiagnostic(event: KnowledgeEvent, prrRequestId: string): PrrDiagnostic {
@@ -285,7 +308,7 @@ function applyPrrEvent(
         evidenceIds: [],
         attachmentEvidenceIds: event.payload.attachmentEvidenceIds,
         approvedBy: event.payload.approvedBy,
-        rawMetadata: event.payload.rawMetadata
+        rawMetadata: Object.keys(event.payload.rawMetadata).length === 0 ? undefined : event.payload.rawMetadata
       });
       break;
 
@@ -333,7 +356,22 @@ function applyPrrEvent(
         currency: event.payload.currency,
         sourceEvidenceId: event.payload.sourceEvidenceId,
         challenged: false,
-        citedRules: []
+        citedRules: [],
+        searchHours: event.payload.searchHours,
+        reviewHours: event.payload.reviewHours,
+        duplicationPages: event.payload.duplicationPages,
+        twoSided: event.payload.twoSided,
+        certifiedCopies: event.payload.certifiedCopies,
+        hourlyRateCents: event.payload.hourlyRateCents,
+        rateRole: event.payload.rateRole,
+        format: event.payload.format,
+        emailsReviewed: event.payload.emailsReviewed,
+        extensiveUseAsserted: event.payload.extensiveUseAsserted,
+        itemized: event.payload.itemized,
+        depositCents: event.payload.depositCents,
+        requesterCategory: event.payload.requesterCategory,
+        recordSensitivity: event.payload.recordSensitivity,
+        evidenceIds: event.payload.evidenceIds ?? (event.payload.sourceEvidenceId === undefined ? undefined : [event.payload.sourceEvidenceId])
       });
       break;
 
@@ -360,7 +398,22 @@ function applyPrrEvent(
         challengeAmountCents: event.payload.amountCents,
         rationale: event.payload.rationale,
         approvedBy: event.payload.approvedBy,
-        citedRules: event.payload.citedRules
+        citedRules: event.payload.citedRules,
+        searchHours: request.feeEstimate.searchHours,
+        reviewHours: request.feeEstimate.reviewHours,
+        duplicationPages: request.feeEstimate.duplicationPages,
+        twoSided: request.feeEstimate.twoSided,
+        certifiedCopies: request.feeEstimate.certifiedCopies,
+        hourlyRateCents: request.feeEstimate.hourlyRateCents,
+        rateRole: request.feeEstimate.rateRole,
+        format: request.feeEstimate.format,
+        emailsReviewed: request.feeEstimate.emailsReviewed,
+        extensiveUseAsserted: request.feeEstimate.extensiveUseAsserted,
+        itemized: request.feeEstimate.itemized,
+        depositCents: request.feeEstimate.depositCents,
+        requesterCategory: request.feeEstimate.requesterCategory,
+        recordSensitivity: request.feeEstimate.recordSensitivity,
+        evidenceIds: request.feeEstimate.evidenceIds
       });
       break;
 
@@ -580,6 +633,7 @@ function cloneRequest(request: MutablePrrRequestReadModel): PrrRequestReadModel 
     prrRequestId: request.prrRequestId,
     status: request.status,
     agencyName: request.agencyName,
+    ...(request.agencyKind === undefined ? {} : { agencyKind: request.agencyKind }),
     jurisdictionPack: cloneJurisdictionPackRef(request.jurisdictionPack),
     agency: cloneContact(request.agency),
     requester: cloneContact(request.requester),
@@ -708,6 +762,21 @@ function freezeFeeEstimate(input: {
   rationale?: string | undefined;
   approvedBy?: string | undefined;
   citedRules: readonly PrrCitedRuleReadModel[];
+  searchHours?: number | undefined;
+  reviewHours?: number | undefined;
+  duplicationPages?: number | undefined;
+  hourlyRateCents?: number | undefined;
+  rateRole?: string | undefined;
+  format?: string | undefined;
+  emailsReviewed?: number | undefined;
+  extensiveUseAsserted?: boolean | undefined;
+  itemized?: boolean | undefined;
+  depositCents?: number | undefined;
+  twoSided?: boolean | undefined;
+  certifiedCopies?: number | undefined;
+  requesterCategory?: PrrFeeEstimateReadModel["requesterCategory"];
+  recordSensitivity?: PrrFeeEstimateReadModel["recordSensitivity"];
+  evidenceIds?: readonly string[] | undefined;
 }): PrrFeeEstimateReadModel {
   return Object.freeze({
     amountCents: input.amountCents,
@@ -718,7 +787,22 @@ function freezeFeeEstimate(input: {
     ...(input.challengeAmountCents === undefined ? {} : { challengeAmountCents: input.challengeAmountCents }),
     ...(input.rationale === undefined ? {} : { rationale: input.rationale }),
     ...(input.approvedBy === undefined ? {} : { approvedBy: input.approvedBy }),
-    citedRules: Object.freeze(input.citedRules.map(cloneCitedRule))
+    citedRules: Object.freeze(input.citedRules.map(cloneCitedRule)),
+    ...(input.searchHours === undefined ? {} : { searchHours: input.searchHours }),
+    ...(input.reviewHours === undefined ? {} : { reviewHours: input.reviewHours }),
+    ...(input.duplicationPages === undefined ? {} : { duplicationPages: input.duplicationPages }),
+    ...(input.hourlyRateCents === undefined ? {} : { hourlyRateCents: input.hourlyRateCents }),
+    ...(input.rateRole === undefined ? {} : { rateRole: input.rateRole }),
+    ...(input.format === undefined ? {} : { format: input.format }),
+    ...(input.emailsReviewed === undefined ? {} : { emailsReviewed: input.emailsReviewed }),
+    ...(input.extensiveUseAsserted === undefined ? {} : { extensiveUseAsserted: input.extensiveUseAsserted }),
+    ...(input.itemized === undefined ? {} : { itemized: input.itemized }),
+    ...(input.depositCents === undefined ? {} : { depositCents: input.depositCents }),
+    ...(input.twoSided === undefined ? {} : { twoSided: input.twoSided }),
+    ...(input.certifiedCopies === undefined ? {} : { certifiedCopies: input.certifiedCopies }),
+    ...(input.requesterCategory === undefined ? {} : { requesterCategory: input.requesterCategory }),
+    ...(input.recordSensitivity === undefined ? {} : { recordSensitivity: input.recordSensitivity }),
+    ...(input.evidenceIds === undefined ? {} : { evidenceIds: Object.freeze([...input.evidenceIds]) })
   });
 }
 

@@ -2644,6 +2644,7 @@ function residentFixtureSuspensionCheckpoint(
     return {
       authorizationKind: "awaiting-human-approval" as const,
       ...common,
+      ...(instruction.logicalLocator === undefined ? {} : { logicalLocator: instruction.logicalLocator }),
       requestEventId: instruction.requestEventId
     };
   }

@@ -420,7 +420,7 @@ function promptTemplate(runType: MvpSpecialistRunType): SpecialistPromptTemplate
     promptTemplateVersion: 1,
     outputSchemaId: providerOutputSchemaId,
     providerOutputSchemaId,
-    providerOutputSchemaVersion: 1,
+    providerOutputSchemaVersion: runType === "prr-negotiation" || runType === "investigation-planner" ? 2 : 1,
     handoffSchemaId,
     handoffSchemaVersion: 1,
     safetyClass: "provider-approved",

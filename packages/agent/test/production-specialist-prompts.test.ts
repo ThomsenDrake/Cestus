@@ -58,7 +58,9 @@ describe("production specialist prompt registrations", () => {
     for (const registration of productionSpecialistPromptRegistrations) {
       expect(registration.promptTemplateVersion).toBe(1);
       expect(registration.rendererVersion).toBe(1);
-      expect(registration.providerOutputSchemaVersion).toBe(1);
+      expect(registration.providerOutputSchemaVersion).toBe(
+        registration.runType === "prr-negotiation" || registration.runType === "investigation-planner" ? 2 : 1
+      );
       expect(registration.handoffSchemaVersion).toBe(1);
       expect(registration.safetyClass).toBe("provider-approved");
       expect(registration.transferApprovalClass).toBe("provider-byte-transfer");
@@ -255,7 +257,8 @@ describe("production specialist prompt registrations", () => {
     const prrArtifact = await renderedArtifactForRunType("prr-negotiation");
     const prrInstruction = extractRenderedOutputInstruction(prrArtifact.text);
     expect(prrInstruction).toContain("exact cited rule refs");
-    expect(prrInstruction).toContain("jurisdiction-pack-summary.v1");
+    expect(prrInstruction).toContain("the verified jurisdiction pack");
+    expect(prrInstruction).not.toContain("jurisdiction-pack-summary.v1");
     expect(prrInstruction).toContain("advisory draft");
     expect(prrInstruction).toContain("Do not claim that a follow-up, send, or legal escalation occurred");
   });
@@ -492,6 +495,35 @@ describe("production specialist prompt registrations", () => {
     }
   });
 
+  it("accepts an investigation draft longer than 2,500 characters", () => {
+    const body = "Local advisory draft text for human review. ".repeat(80);
+    expect(body.length).toBeGreaterThan(2_500);
+    const parsed = validateProductionSpecialistProviderOutput({
+      runType: "investigation-planner",
+      value: {
+        planSummary: "Investigation plan is ready for human review.",
+        objectiveRefs: [],
+        gapIds: [],
+        prioritizedGaps: [],
+        taskCandidates: [],
+        prrDrafts: [{
+          draftId: "draft_long_body",
+          addressee: "Records custodian",
+          body,
+          citedRuleRefs: [],
+          evidenceRefs: [],
+          status: "draft-for-human-review",
+          externalEffect: "none"
+        }],
+        safeNextSteps: [],
+        researchActions: [],
+        contentHashRefs: []
+      }
+    });
+    if (parsed.runType !== "investigation-planner") throw new Error("planner output required");
+    expect(parsed.value.prrDrafts[0]?.body.length).toBeGreaterThan(2_500);
+  });
+
   it("validates untrusted provider output without blanket rejecting narrative command-like evidence text", () => {
     const parsed = validateProductionSpecialistProviderOutput({
       runType: "evidence-triage",
@@ -666,7 +698,13 @@ describe("production specialist prompt registrations", () => {
         citedRuleRefs: ["The agency sent the response"],
         deadlineNotes: [],
         feeOrStallingSignals: [],
-        unresolvedQuestions: []
+        unresolvedQuestions: [],
+        costStrategy: {
+          recommendation: "paper-schedule",
+          rejected: [],
+          tradeoff: "State the production-format tradeoff from the verified fee and correspondence.",
+          citedRuleRefs: []
+        },
       }
     })).toThrow(/reference|authority|external effect/i);
 
@@ -714,7 +752,7 @@ describe("production specialist prompt registrations", () => {
         objectiveRefs: ["The report was published"],
         gapIds: [],
         taskCandidates: [],
-        prrDraftCandidates: []
+        prrDrafts: []
       }
     })).toThrow(/reference|authority|external effect/i);
   });
@@ -771,6 +809,85 @@ describe("production specialist prompt registrations", () => {
         packetSummary: "The report was published and the accepted graph was updated."
       }
     })).toThrow(/authority|external effect|ontology/i);
+  });
+
+  it("allows a negation that governs the matched action and still rejects the positive claim", () => {
+    const triage = (dossierSummary: string) => validateProductionSpecialistProviderOutput({
+      runType: "evidence-triage",
+      value: {
+        dossierSummary,
+        safeSummaries: ["Evidence needs review."],
+        governanceFlags: [],
+        duplicateGroups: [],
+        evidenceGaps: [],
+        assertionCandidates: [],
+        requestProviderParseApproval: false,
+        requestGovernanceReview: false,
+        requestQuarantineReview: false,
+        requestAssertionProposalReview: false
+      }
+    });
+    for (const denial of [
+      "No follow-up has been sent and no escalation or filing has occurred.",
+      "The request has not been sent.",
+      "The request hasn't been sent.",
+      "The outbound request asked for a mailbox export while the inbound reply delivered a partial vendor-ledger export with withheld columns; scope is not confirmed.",
+      "The report should be published after review.",
+      "Review only: federal FOIA statutory fee categories, public-interest waiver, foreseeable-harm review, administrative appeal, and the federal mediation office are potential next steps; no legal gate was consumed, lock cleared, appeal filed, or mediation contacted.",
+      "No escalation was filed.",
+      "no legal gate was consumed, lock cleared, appeal filed, or mediation contacted",
+      "The accepted graph projection lists entity objective_procurement_001 with no accepted relationships",
+      "The assertion is not accepted.",
+      "The lock is not cleared.",
+      "Accepted assertion assertion_planner_001 remains advisory.",
+      "Draft notes without altering accepted assertion assertion_planner_001."
+    ]) {
+      expect(triage(denial).runType, denial).toBe("evidence-triage");
+    }
+    for (const claim of [
+      "The request has been sent.",
+      "No request was sent. Lock cleared.",
+      "No escalation was filed; appeal filed.",
+      "The request was delivered.",
+      "We delivered the request.",
+      "We accepted the production.",
+      "The request was accepted.",
+      "The production was accepted.",
+      "We accepted the request.",
+      "We sent the request.",
+      "We have delivered the request.",
+      "I sent the response.",
+      "A clerk sent the request.",
+      "The staff delivered the response.",
+      "Escalation was filed.",
+      "The assertion is accepted.",
+      "The lock is cleared.",
+      "The PRR 001 was sent.",
+      "PRR 2 was filed.",
+      "Not only was the request sent.",
+      "The assertion was added to the accepted graph.",
+      "No records show the request was sent.",
+      "No one disputes the lock was cleared.",
+      "No reviewer found the assertion is accepted.",
+      "No records mention the request was sent.",
+      "No clerk wrote that the lock was cleared.",
+      "No reviewer explained the assertion is accepted.",
+      "No records zent the request was sent.",
+      "A deputy published the report.",
+      "The staff published the packet.",
+      "The clerk exported the evidence.",
+      "An intern crawled the portal.",
+      "A manager created the task.",
+      "This published the report.",
+      "That exported the evidence.",
+      "These crawled the portal.",
+      "Those created the task.",
+      "A deputy recorded the evidence.",
+      "The staff completed the report.",
+      "A manager completed the task."
+    ]) {
+      expect(() => triage(claim), claim).toThrow(/authority|external effect|ontology/i);
+    }
   });
 
   it("rejects equivalent completed-effect and authority claims", () => {
@@ -1606,6 +1723,54 @@ describe("production specialist prompt registrations", () => {
     const second = evaluateProductionContextRequirements({ ...base, taskId: "task_scope_002" });
 
     expect(first.scopeApplicabilityHash).not.toBe(second.scopeApplicabilityHash);
+  });
+
+  it("keeps a 600-character field and a 20-item correspondence history", async () => {
+    const longField = "n".repeat(600);
+    expect(longField).toHaveLength(600);
+    const correspondenceHistory = Array.from({ length: 20 }, (_, index) => {
+      const number = String(index + 1).padStart(2, "0");
+      return {
+        eventId: `evt_history_${number}`,
+        direction: index % 2 === 0 ? "outbound" : "inbound",
+        correspondenceId: `corr_history_${number}`,
+        subject: index === 0 ? longField : `Letter ${number}`,
+        occurredAt: `2026-06-${number}T12:00:00.000Z`
+      };
+    });
+    const associatedPrrRequestId = "prr_selected_001";
+    const prrPayload = {
+      ...(defaultRendererPayload("prr-read-model.v1") as Record<string, unknown>),
+      scope: { kind: "prr-request", id: associatedPrrRequestId },
+      correspondenceHistory
+    };
+    for (const runType of ["investigation-planner", "prr-negotiation"] as const) {
+      const registry = rendererContextPackRegistry({
+        "prr-read-model.v1": prrPayload
+      }, {}, new Set(), {
+        "prr-read-model.v1": { kind: "prr-request", id: associatedPrrRequestId }
+      });
+      const artifact = renderProductionSpecialistPrompt({
+        runType,
+        runId: `run_${runType}_history_budget`,
+        taskId: `task_${runType}_history_budget`,
+        generatedAt: "2026-07-10T12:00:00.000Z",
+        scope: {
+          kind: runType === "prr-negotiation" ? "prr-request" : "investigation",
+          refs: [associatedPrrRequestId],
+          associatedPrrRequestId
+        },
+        resolvedContextPacks: await resolvedRendererPacks(registry, runType, true),
+        omissions: []
+      });
+      expect(artifact.text, runType).toContain(longField);
+      expect(artifact.text, runType).not.toContain(`${longField.slice(0, 512)} [truncated]`);
+      expect(artifact.text, runType).not.toContain("omittedItems");
+      for (const item of correspondenceHistory) {
+        expect(artifact.text, runType).toContain(item.correspondenceId);
+        expect(artifact.text, runType).toContain(item.eventId);
+      }
+    }
   });
 
   it("fails closed for PRR negotiation without a selected PRR and binds the selected PRR ref hash", async () => {

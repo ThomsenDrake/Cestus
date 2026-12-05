@@ -1288,6 +1288,20 @@ describe("buildResidentHandoffDto", () => {
     expectClosed(dto, "inconsistent", "source-missing");
   });
 
+  it("keeps investigative review on the projected artifact", async () => {
+    const investigativeReview = {
+      drafts: [{ draftId: "draft_corr_prr_001", addressee: "records custodian", body: "advisory draft for human review" }],
+      feeFindings: ["the quote is not itemized against the statutory schedule"],
+      costStrategy: "two-stage-header-log: headers before bodies",
+      oversight: ["board of county commissioners"],
+      enforcementOptions: ["five-business-day custodian notice"],
+      blockedGates: ["send is blocked until a human approves.", "section 119.12 filing is blocked while improper purpose is unanswered."]
+    };
+    const fixture = handoffFixture({ outputArtifact: { investigativeReview } });
+    const dto = await project(fixture, fixture.completeEvents, storesFor(fixture));
+    expect(dto.artifactRefs[0]?.investigativeReview).toEqual(investigativeReview);
+  });
+
   it("rejects a stale current authority binding and omits replay provenance", async () => {
     const fixture = handoffFixture();
     const stale = {
@@ -1726,6 +1740,14 @@ interface HandoffFixtureOptions {
     readonly artifactKind: string;
     readonly schemaId: string;
     readonly safeSummary: string;
+    readonly investigativeReview: {
+      readonly drafts: readonly { readonly draftId: string; readonly addressee: string; readonly body: string }[];
+      readonly feeFindings: readonly string[];
+      readonly costStrategy?: string;
+      readonly oversight: readonly string[];
+      readonly enforcementOptions: readonly string[];
+      readonly blockedGates: readonly string[];
+    };
   }>;
   readonly nextSafeActionLabel?: string;
 }
@@ -1854,6 +1876,9 @@ function handoffFixture(options: HandoffFixtureOptions = {}): ProjectionFixture 
     artifactHash: hash222,
     safeSummary: options.outputArtifact?.safeSummary ?? "Evidence-bound ontology proposals are ready for review."
   } as const;
+  const reviewedArtifact = options.outputArtifact?.investigativeReview === undefined
+    ? outputArtifact
+    : { ...outputArtifact, investigativeReview: options.outputArtifact.investigativeReview };
   const safeSummary = options.safeSummary ?? safeSummaryFor(status);
   const nextSafeAction = {
     actionId: status === "waiting-for-approval" ? "action_request_review" : "action_review_proposals",
@@ -1878,7 +1903,7 @@ function handoffFixture(options: HandoffFixtureOptions = {}): ProjectionFixture 
     safeSummary,
     contextPackRefs: [contextPack],
     promptArtifactHash: hash111,
-    outputArtifacts: [outputArtifact],
+    outputArtifacts: [reviewedArtifact],
     toolRequestIds: [],
     approvalRequirements: status === "waiting-for-approval"
       ? [{ approvalClass: "human-review", reason: "Independent review is required." }]
@@ -1930,7 +1955,7 @@ function handoffFixture(options: HandoffFixtureOptions = {}): ProjectionFixture 
     handoffMaterialArtifactHash: materialHash,
     contextPackRefs: [contextPack],
     promptArtifactHash: hash111,
-    outputArtifacts: [outputArtifact],
+    outputArtifacts: [reviewedArtifact],
     toolRequestIds: [],
     approvalRequirements: status === "waiting-for-approval"
       ? [{ approvalClass: "human-review", reason: "Independent review is required." }]

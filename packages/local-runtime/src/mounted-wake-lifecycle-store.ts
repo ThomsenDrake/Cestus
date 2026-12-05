@@ -2382,6 +2382,7 @@ function residentSuspensionCheckpoint(
     return Object.freeze({
       authorizationKind: "awaiting-human-approval",
       ...common,
+      ...(instruction.logicalLocator === undefined ? {} : { logicalLocator: instruction.logicalLocator }),
       requestEventId: instruction.requestEventId
     });
   }

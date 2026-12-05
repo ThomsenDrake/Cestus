@@ -12,6 +12,7 @@ import {
   type MountedProductionPromptReadbackWitness
 } from "../../agent/src/production-prompt-readback.js";
 import type { VerifiedResolvedContextPack } from "../../agent/src/context-packs.js";
+import { isProductionSpecialistPromptArtifactRendererVerified } from "../../agent/src/production-specialist-prompts.js";
 import { mountPortableWorkspace, type MountedPortableWorkspace } from "../../workspace/src/index.js";
 import type { LocalRuntimeHandle } from "./runtime-factory.js";
 
@@ -68,6 +69,7 @@ export async function createMountedPromptArtifactStore(input: {
   // Establish the initial current tuple before returning an object capable of I/O.
   remount();
   const authority = createMountedProductionPromptReadbackAuthority({ currentMount: remount });
+  const retainedRendererEnvelopes = new Map<string, PromptArtifactEnvelope>();
   const mountedAwait = async <T>(operation: () => Promise<T>): Promise<T> => {
     remount();
     try {
@@ -121,6 +123,10 @@ export async function createMountedPromptArtifactStore(input: {
         }
       }
       remount();
+      if (isProductionSpecialistPromptArtifactRendererVerified(envelope) &&
+        Buffer.from(serializePromptArtifactEnvelope(envelope)).equals(bytes)) {
+        retainedRendererEnvelopes.set(inputArtifactHash, envelope);
+      }
       return Object.freeze({ inputArtifactHash });
     },
 
@@ -131,11 +137,13 @@ export async function createMountedPromptArtifactStore(input: {
       if (production?.schemaVersion !== "agent-production-prompt-binding.v1") {
         return Object.freeze({ envelope: readback.envelope });
       }
+      const retained = retainedRendererEnvelopes.get(inputArtifactHash);
       const witness = await issueMountedProductionPromptReadback({
         serializedEnvelope: readback.canonical,
         ...(authoritativeResolvedContextPacks === undefined ? {} : {
           authoritativeResolvedContextPacks
         }),
+        ...(retained === undefined ? {} : { retainedRendererEnvelope: retained }),
         authority,
         rereadCanonicalBytes: async () => (await readCanonical(inputArtifactHash, authoritativeResolvedContextPacks)).canonical
       });

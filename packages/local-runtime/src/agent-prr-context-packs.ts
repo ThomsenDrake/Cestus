@@ -28,7 +28,7 @@ const prrReadModelDescriptor = Object.freeze({
   contextPackId: "prr-read-model.v1",
   version: 1,
   label: "Selected request PRR read model",
-  maxBytes: 32_768,
+  maxBytes: 262_144,
   requiredProvenanceKinds: Object.freeze(["event-id"]),
   redactionPolicy: "safe-normalized-summary",
   sourceProjection: "prr.projection.selected-request"
@@ -38,7 +38,7 @@ const jurisdictionPackSummaryDescriptor = Object.freeze({
   contextPackId: "jurisdiction-pack-summary.v1",
   version: 1,
   label: "Selected request jurisdiction pack summary",
-  maxBytes: 16_384,
+  maxBytes: 65_536,
   requiredProvenanceKinds: Object.freeze(["event-id", "content-hash"]),
   redactionPolicy: "safe-normalized-summary",
   sourceProjection: "prr.jurisdiction-pack.selected-request"
