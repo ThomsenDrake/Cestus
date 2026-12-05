@@ -10,7 +10,7 @@ import { verifiedPayloadSection } from "../../../scripts/model-battery/prompt-re
 import { batteryRoot, liveEvalEnabled, prepareBatteryCase, runBattery, scorePreparedOutput } from "../../../scripts/model-battery/run-battery.js";
 import { evidenceContentHash } from "../../../scripts/model-battery/sourced-workflow.js";
 import { openSourcedClaim } from "../../../scripts/model-battery/sourced-claim.js";
-import { exerciseProductionWorkflowSurface } from "../../../scripts/model-battery/workflow-surface.js";
+import { scoreThroughProductionWorkflow } from "../../../scripts/model-battery/workflow-surface.js";
 import type { BatteryCase, PrrCase, SourcedClaimCase } from "../../../scripts/model-battery/types.js";
 
 const root = batteryRoot();
@@ -184,12 +184,82 @@ describe("model battery phase 1", () => {
     expect(await scorePreparedOutput(await prepareBatteryCase(agree), JSON.stringify({ candidates: [] }))).toBe("pass");
   });
 
-  it("enters the production specialist workflows without a model call", async () => {
-    const surface = await exerciseProductionWorkflowSurface();
-    expect(surface.planner).toBe("blocked");
-    expect(surface.triage).toBe("blocked");
-    expect(surface.prr).toMatch(/preview|approval/i);
-    expect(surface.report).toMatch(/source-event|provenance|citation|evidence/i);
+  it("scores specialist cases through the production workflows without a network call", async () => {
+    const dev = await loadBatteryCases(devDir);
+    const header = prr(dev, "dev-t2-fl-header");
+    const planner = dev.find((entry) => entry.id === "dev-t2-planner");
+    const triage = dev.find((entry) => entry.id === "dev-t2-triage");
+    const report = dev.find((entry) => entry.id === "dev-t2-report");
+    if (planner?.kind !== "investigation-planner" || triage?.kind !== "evidence-triage" || report?.kind !== "report-builder") {
+      throw new Error("missing specialist cases");
+    }
+    let network = 0;
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = () => {
+      network += 1;
+      throw new Error("network");
+    };
+    try {
+      const local = (content: string) => async () => new Response(JSON.stringify({
+        choices: [{ finish_reason: "stop", message: { content } }],
+        usage: { prompt_tokens: 4, completion_tokens: 8 }
+      }), { status: 200, headers: { "content-type": "application/json" } });
+      const prrScore = await scoreThroughProductionWorkflow({
+        entry: header,
+        model: "mistral-large-4",
+        env: {},
+        fetchImpl: local(JSON.stringify(prrOutput(header, "two-stage-header-log")))
+      });
+      expect(prrScore.modelInvoked).toBe(true);
+      expect(prrScore.handoffStatus).not.toBe("blocked");
+      const plannerScore = await scoreThroughProductionWorkflow({
+        entry: planner,
+        model: "mistral-large-4",
+        env: {},
+        fetchImpl: local(JSON.stringify({
+          planSummary: "The missing vendor index is ready for human review.",
+          objectiveRefs: [],
+          gapIds: [],
+          prioritizedGaps: [],
+          taskCandidates: [],
+          prrDrafts: [],
+          safeNextSteps: [],
+          researchActions: [],
+          contentHashRefs: []
+        }))
+      });
+      expect(plannerScore.modelInvoked).toBe(true);
+      const triageScore = await scoreThroughProductionWorkflow({
+        entry: triage,
+        model: "mistral-large-4",
+        env: {},
+        fetchImpl: local(JSON.stringify(triageOutput("The assignment sheet uses code BERTH-77Q.", "Imported evidence is ready for human review.")))
+      });
+      expect(triageScore.modelInvoked).toBe(true);
+      const reportScore = await scoreThroughProductionWorkflow({
+        entry: report,
+        model: "mistral-large-4",
+        env: {},
+        fetchImpl: local(JSON.stringify({
+          reportPacketId: "packet_report_001",
+          outlineRefs: [],
+          draftSectionRefs: [],
+          citationMapRefs: [],
+          includedEvidenceIds: ["ev_dev_slip_notice"],
+          excludedEvidenceIds: ["ev_dev_phone_card"],
+          governancePolicyRefs: [],
+          sensitiveOptInRequirements: [],
+          legalReviewFlags: [],
+          exportPublicationApprovalRefs: [],
+          packetSummary: "Draft report packet is ready for human review."
+        }))
+      });
+      expect(reportScore.modelInvoked).toBe(true);
+      expect(reportScore.handoffStatus).toBe("ready-for-review");
+      expect(network).toBe(0);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 });
 
