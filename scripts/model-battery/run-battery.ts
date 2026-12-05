@@ -16,7 +16,7 @@ import { openSourcedClaim, queuedToolContent } from "./sourced-claim.js";
 import { prepareSpecialistPrompt } from "./specialist-context.js";
 import { prepareSourcedWorkflow, type PreparedSourcedWorkflow } from "./sourced-workflow.js";
 import { batteryModels, type AttemptScore, type BatteryCase, type FailureLayer } from "./types.js";
-import { isWorkflowCase, scoreThroughProductionWorkflow, sourcedTurnBeforeTransfer, specialistBeforeTransfer } from "./workflow-surface.js";
+import { isWorkflowCase, layerFromWorkflowHandoff, scoreThroughProductionWorkflow, sourcedClaimBeforeTransfer, specialistBeforeTransfer } from "./workflow-surface.js";
 
 export interface RunBatteryOptions {
   readonly suite: "dev" | "held-out";
@@ -144,7 +144,13 @@ async function scoreJob(item: PreparedBatteryCase, model: string, sample: number
   });
   if (item.entry.kind === "sourced-claim") {
     const opened = await openSourcedClaim(item.entry);
-    const beforeTransfer = sourcedTurnBeforeTransfer(opened);
+    const gate = await sourcedClaimBeforeTransfer({
+      packet: opened,
+      passage: item.entry.passage,
+      caseId: item.entry.id,
+      model
+    });
+    const beforeTransfer = gate.beforeTransfer;
     const first = await invoke(provider, model, opened.messages, opened.tools, `${item.entry.id}:${model}:${sample}:1`, beforeTransfer);
     const call = singleToolCall(first);
     if (typeof call !== "string") return call;
@@ -160,6 +166,8 @@ async function scoreJob(item: PreparedBatteryCase, model: string, sample: number
   if (isWorkflowCase(item.entry)) {
     const scored = await scoreThroughProductionWorkflow({ entry: item.entry, model, env });
     if (!scored.modelInvoked) throw new Error(`${item.entry.id} workflow returned before the model call.`);
+    const rejected = layerFromWorkflowHandoff(scored);
+    if (rejected !== undefined) return rejected;
     return scorePreparedOutput(item, scored.outputText);
   }
   const ledger = new InMemoryEventLedger();

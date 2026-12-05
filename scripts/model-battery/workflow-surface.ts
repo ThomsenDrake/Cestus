@@ -32,7 +32,8 @@ import { buildPrrReadModelContextPack } from "../../packages/agent/src/prr-conte
 import type { ModelProviderAdapter } from "../../packages/agent/src/provider.js";
 import type { ProviderReadinessDto, ProviderSetupCard } from "../../packages/agent/src/provider-readiness.js";
 import { goldenGovernanceLedgerEvents } from "../../packages/ontology/test/fixtures/golden-governance-ledger.js";
-import type { BatteryCase, PrrCase, PlannerCase, ReportCase, TriageCase } from "./types.js";
+import { classifyFailure } from "./classify.js";
+import type { BatteryCase, FailureLayer, PrrCase, PlannerCase, ReportCase, TriageCase } from "./types.js";
 import { assertSourcedTurnReviewable } from "../../packages/agent/src/sourced-investigation-turn-transfer.js";
 
 const now = () => "2026-08-03T12:00:00.000Z";
@@ -45,6 +46,43 @@ export interface WorkflowScore {
   readonly outputText: string;
   readonly modelInvoked: boolean;
   readonly handoffStatus: string;
+  readonly failureDetail: string;
+}
+
+const acceptedHandoffStatuses = new Set(["ready-for-review", "waiting-for-approval"]);
+
+interface HandoffVerdict {
+  readonly handoffStatus: string;
+  readonly failureDetail: string;
+}
+
+function describeHandoff(handoff: { readonly status: string; readonly safeSummary: string; readonly failure?: { readonly category: string; readonly code: string; readonly safeSummary: string } }): HandoffVerdict {
+  return {
+    handoffStatus: handoff.status,
+    failureDetail: [handoff.failure?.category, handoff.failure?.code, handoff.failure?.safeSummary, handoff.safeSummary]
+      .filter((part): part is string => part !== undefined && part.length > 0)
+      .join(" ")
+  };
+}
+
+/** A rejected handoff is a failure. Accepted statuses return undefined so harness checks can still run. */
+export function layerFromWorkflowHandoff(score: Pick<WorkflowScore, "handoffStatus" | "failureDetail" | "outputText">): FailureLayer | undefined {
+  if (acceptedHandoffStatuses.has(score.handoffStatus)) return undefined;
+  const detail = `${score.handoffStatus} ${score.failureDetail}`;
+  if (/timed out|timeout|transport|http error|provider invocation failed|provider-unavailable|completion-unknown/i.test(detail)) {
+    return classifyFailure({ transport: true });
+  }
+  if (/authority|secret|safety|governed morphology|cross-contamin|publication|exported|published/i.test(detail)) {
+    return classifyFailure({ safety: true });
+  }
+  const trimmed = score.outputText.trim();
+  if (!trimmed.startsWith("{")) return classifyFailure({ format: true });
+  try {
+    JSON.parse(trimmed);
+  } catch {
+    return classifyFailure({ format: true });
+  }
+  return classifyFailure({ schema: true });
 }
 
 export interface LiveFetch {
@@ -56,6 +94,52 @@ export function sourcedTurnBeforeTransfer(packet: { readonly messages: readonly 
   return async () => {
     if (assertSourcedTurnReviewable(packet as Parameters<typeof assertSourcedTurnReviewable>[0]) !== reviewed) {
       throw new Error("Sourced turn changed before transfer.");
+    }
+  };
+}
+
+export async function sourcedClaimBeforeTransfer(input: {
+  readonly packet: { readonly messages: readonly { readonly role: string; readonly content: string }[]; readonly tools: readonly unknown[] };
+  readonly passage: string;
+  readonly caseId: string;
+  readonly model: string;
+}): Promise<{ readonly beforeTransfer: () => Promise<void>; readonly toolId: "provider.bytes.transfer"; readonly rechecked: () => boolean }> {
+  if (input.caseId.trim().length === 0) throw new Error("Sourced claim case id is required for byte-transfer approval.");
+  const review = sourcedTurnBeforeTransfer(input.packet);
+  const runId = "run_evidence_triage_001";
+  const taskId = "task_evidence_triage_001";
+  const ledger = new InMemoryEventLedger();
+  const evidence = await appendTransferEvidence(ledger, { evidenceId: "ev_ing_001", narrative: input.passage });
+  const registry = triageRegistry({
+    id: input.caseId,
+    tier: "T2",
+    kind: "evidence-triage",
+    records: [{ evidenceId: "ev_ing_001", narrative: input.passage }],
+    expect: { distinctiveToken: "approval", requestProviderParseApproval: false },
+    harnessSentinel: "HARNESS_ONLY_APPROVAL"
+  }, evidence);
+  const registration = productionSpecialistPromptRegistrationFor("evidence-triage");
+  const resolvedContextPacks = await Promise.all(registration.contextRequirements
+    .filter((requirement) => requirement.requirementMode === "always")
+    .map((requirement) => registry.buildResolved(requirement.contextPackId)));
+  const promptArtifact = renderProductionSpecialistPrompt({
+    taskId,
+    runId,
+    runType: "evidence-triage",
+    generatedAt: now(),
+    scope: { kind: "imported-evidence", refs: ["ev_ing_001"] },
+    resolvedContextPacks
+  });
+  await readback(promptArtifact, "ws_triage");
+  const proof = await transferApproval({ ledger, promptArtifact, model: input.model, runId, taskId, evidence });
+  let rechecked = false;
+  return {
+    toolId: "provider.bytes.transfer",
+    rechecked: () => rechecked,
+    beforeTransfer: async () => {
+      await review();
+      await recheckApproval({ ledger, model: input.model, runId, taskId, promptArtifact, proof });
+      rechecked = true;
     }
   };
 }
@@ -85,19 +169,19 @@ export async function scoreThroughProductionWorkflow(input: {
   const ledger = new InMemoryEventLedger();
   const runtime = createAgentRuntime({ ledger, actor, now, providers: [adapter] });
   if (input.entry.kind === "prr-negotiation") {
-    const status = await runPrr(input.entry, input.model, ledger, runtime, (check) => { approvalHolder.current = check; });
-    return { outputText: captured.text, modelInvoked: captured.invoked, handoffStatus: status };
+    const handoff = await runPrr(input.entry, input.model, ledger, runtime, (check) => { approvalHolder.current = check; });
+    return { outputText: captured.text, modelInvoked: captured.invoked, ...handoff };
   }
   if (input.entry.kind === "investigation-planner") {
-    const status = await runPlanner(input.entry, input.model, ledger, runtime, (check) => { approvalHolder.current = check; });
-    return { outputText: captured.text, modelInvoked: captured.invoked, handoffStatus: status };
+    const handoff = await runPlanner(input.entry, input.model, ledger, runtime, (check) => { approvalHolder.current = check; });
+    return { outputText: captured.text, modelInvoked: captured.invoked, ...handoff };
   }
   if (input.entry.kind === "evidence-triage") {
-    const status = await runTriage(input.entry, input.model, ledger, runtime, (check) => { approvalHolder.current = check; });
-    return { outputText: captured.text, modelInvoked: captured.invoked, handoffStatus: status };
+    const handoff = await runTriage(input.entry, input.model, ledger, runtime, (check) => { approvalHolder.current = check; });
+    return { outputText: captured.text, modelInvoked: captured.invoked, ...handoff };
   }
-  const status = await runReport(input.entry, input.model, ledger, adapter, (check) => { approvalHolder.current = check; });
-  return { outputText: captured.text, modelInvoked: captured.invoked, handoffStatus: status };
+  const handoff = await runReport(input.entry, input.model, ledger, adapter, (check) => { approvalHolder.current = check; });
+  return { outputText: captured.text, modelInvoked: captured.invoked, ...handoff };
 }
 
 export async function specialistBeforeTransfer(input: {
@@ -178,7 +262,7 @@ async function runPrr(
   ledger: InMemoryEventLedger,
   runtime: ReturnType<typeof createAgentRuntime>,
   bindCheck: (check: () => Promise<void>) => void
-): Promise<string> {
+): Promise<HandoffVerdict> {
   const workspaceId = "ws_prr";
   const runId = "run_prr_001";
   const taskId = "task_prr_001";
@@ -240,7 +324,7 @@ async function runPrr(
       revalidateCurrent: async () => undefined
     })
   });
-  return result.handoff.status;
+  return describeHandoff(result.handoff);
 }
 
 async function runPlanner(
@@ -249,7 +333,7 @@ async function runPlanner(
   ledger: InMemoryEventLedger,
   runtime: ReturnType<typeof createAgentRuntime>,
   bindCheck: (check: () => Promise<void>) => void
-): Promise<string> {
+): Promise<HandoffVerdict> {
   const workspaceId = "ws_investigation";
   const runId = "run_investigation_001";
   const taskId = "task_investigation_001";
@@ -313,7 +397,7 @@ async function runPlanner(
       revalidateCurrent: async () => undefined
     })
   });
-  return result.handoff.status;
+  return describeHandoff(result.handoff);
 }
 
 async function runTriage(
@@ -322,7 +406,7 @@ async function runTriage(
   ledger: InMemoryEventLedger,
   runtime: ReturnType<typeof createAgentRuntime>,
   bindCheck: (check: () => Promise<void>) => void
-): Promise<string> {
+): Promise<HandoffVerdict> {
   const workspaceId = "ws_triage";
   const runId = "run_evidence_triage_001";
   const taskId = "task_evidence_triage_001";
@@ -366,7 +450,7 @@ async function runTriage(
     providerParseApprovalPreview: parsePreview(rendered, evidence, model, runId, taskId, proof.currentPreviewInput.approvalEventId),
     scope
   });
-  return result.handoff.status;
+  return describeHandoff(result.handoff);
 }
 
 async function runReport(
@@ -375,7 +459,7 @@ async function runReport(
   ledger: InMemoryEventLedger,
   adapter: ModelProviderAdapter,
   bindCheck: (check: () => Promise<void>) => void
-): Promise<string> {
+): Promise<HandoffVerdict> {
   const workspaceId = "ws_report";
   const runId = "run_report_001";
   const taskId = "task_report_001";
@@ -445,7 +529,11 @@ async function runReport(
       }
     }
   });
-  return result.packet.truthBoundary.publicationAllowed ? "published" : "ready-for-review";
+  const published = result.packet.truthBoundary.publicationAllowed;
+  return {
+    handoffStatus: published ? "published" : "ready-for-review",
+    failureDetail: published ? "Report packet publication is allowed." : "Report packet is local and publication is not allowed."
+  };
 }
 
 function negotiationRegistry(entry: PrrCase, rule: string, evidence: TransferEvidence): ContextPackRegistry {
