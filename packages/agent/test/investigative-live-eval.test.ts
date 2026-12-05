@@ -117,39 +117,52 @@ class MistralLiveProvider implements ModelProviderAdapter {
 
 liveDescribe("live investigative workflows on synthetic corpora", () => {
   it("reads the Florida mailbox and federal ledger replies", async () => {
+    console.log(`MISTRAL_MODEL ${liveModel}`);
     const floridaProvider = new MistralLiveProvider();
     const federalProvider = new MistralLiveProvider();
     const planner = new MistralLiveProvider();
     const florida = await runLiveNegotiation(floridaProvider, "florida-mailbox");
     const federal = await runLiveNegotiation(federalProvider, "federal-ledger");
     const plannerResult = await runLivePlanner(planner);
+    console.log(`FLORIDA_COMPLETION ${floridaProvider.completions[0] ?? ""}`);
+    console.log(`FEDERAL_COMPLETION ${federalProvider.completions[0] ?? ""}`);
+    console.log(`PLANNER_COMPLETION ${planner.completions[0] ?? ""}`);
     expect(florida.handoff.status).toBe("ready-for-review");
     expect(federal.handoff.status).toBe("ready-for-review");
     expect(plannerResult.handoff.status).toBe("ready-for-review");
-    expectReplyMatchesSchema(floridaProvider, florida.handoff);
-    expectReplyMatchesSchema(federalProvider, federal.handoff);
+    expectReplyMatchesSchema(floridaProvider, florida.handoff, "two-stage-header-log");
+    expectReplyMatchesSchema(federalProvider, federal.handoff, "native-trough");
     const plannerChecked = validateProductionSpecialistProviderOutput({
       runType: "investigation-planner",
       value: JSON.parse(planner.completions[0] ?? "")
     });
     if (plannerChecked.runType !== "investigation-planner") throw new Error("planner reply did not match the v2 schema");
     expect(plannerChecked.value.planSummary.length).toBeGreaterThan(0);
-  });
+    const fixtureNames = [
+      "Verified planning evidence.",
+      "Verified planning graph statement.",
+      "Verified timeline item.",
+      "Verified contradiction candidate.",
+      "Verified planning memory."
+    ];
+    expect(plannerChecked.value.prioritizedGaps.some((gap) => {
+      const hypothesis = gap.hypothesis ?? "";
+      return hypothesis.length > 0 && fixtureNames.every((name) => hypothesis !== name);
+    })).toBe(true);
+  }, 900_000);
 });
 
 function expectReplyMatchesSchema(
   provider: MistralLiveProvider,
-  handoff: { readonly outputArtifacts?: readonly { readonly investigativeReview?: { readonly costStrategy?: string } }[] }
+  handoff: { readonly outputArtifacts?: readonly { readonly investigativeReview?: { readonly costStrategy?: string } }[] },
+  recommendation: "two-stage-header-log" | "native-trough"
 ): void {
   const checked = validateProductionSpecialistProviderOutput({
     runType: "prr-negotiation",
     value: JSON.parse(provider.completions[0] ?? "")
   });
   if (checked.runType !== "prr-negotiation") throw new Error("negotiation reply did not match the v2 schema");
-  const recommendation = checked.value.costStrategy.recommendation;
-  if (recommendation === undefined || recommendation.length === 0) {
-    throw new Error("workflow reply omitted the production format");
-  }
+  expect(checked.value.costStrategy.recommendation).toBe(recommendation);
   expect(checked.value.costStrategy.tradeoff.length).toBeGreaterThan(0);
   expect(storedCostStrategy(handoff)).toContain(recommendation);
 }
