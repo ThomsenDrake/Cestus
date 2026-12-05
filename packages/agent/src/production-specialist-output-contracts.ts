@@ -10,21 +10,41 @@ const normalizeAuthorityClaimText = (value: string) => value
   .replace(/\s+/g, " ")
   .trim()
   .toLowerCase()
-  .replace(/\bprr\s+\d+\b/g, "recordref");
+  .replace(/\bcorr\s+prr\s+\d+\b/g, "recordref");
 
-const governingNegation = /\b(?:no|not|never|neither|nor|without)\b|\b[\w]+n't\b/;
-const prenominalAccepted = /\baccepted\b(?!\s+(?:graph|ontology|assertion|assertions|relationship|relationships|entity|entities)\b)/;
-const resolvedOrPredicateAccepted = new RegExp(`\\bresolved\\b|${prenominalAccepted.source}`, prenominalAccepted.flags);
+const acceptedNotBeforeAssertion = /\baccepted\b(?!\s+assertion\b)/;
+const resolvedOrAccepted = new RegExp(`\\bresolved\\b|${acceptedNotBeforeAssertion.source}`, acceptedNotBeforeAssertion.flags);
+const auxiliaryWord = /^(?:was|were|is|are|be|been|has|have|had)$/;
+const negationWord = (word: string) => /^(?:no|not|never)$/.test(word) || /n't$/.test(word);
 
-const conjunctBefore = (clause: string, index: number) =>
-  clause.slice(0, index).split(/\b(?:and|or|but)\b/).at(-1) ?? "";
+const precedingWords = (clause: string, index: number) =>
+  clause.slice(0, index).trim().split(/\s+/).filter((word) => word.length > 0);
+
+const matchIsNegated = (clause: string, matchIndex: number) => {
+  const words = precedingWords(clause, matchIndex);
+  let index = words.length - 1;
+  if (index < 0) return false;
+  if (negationWord(words[index]!)) return true;
+  while (index >= 0 && auxiliaryWord.test(words[index]!)) {
+    const previous = index > 0 ? words[index - 1]! : "";
+    if (negationWord(previous)) return true;
+    index -= 1;
+  }
+  while (index >= 1 && !auxiliaryWord.test(words[index]!) && words[index] !== "only") {
+    const previous = words[index - 1]!;
+    if (negationWord(previous)) return true;
+    if (auxiliaryWord.test(previous) || previous === "only") return false;
+    index -= 1;
+  }
+  return false;
+};
 
 const hasUnnegatedMatch = (clause: string, action: RegExp) => {
   const flags = action.flags.includes("g") ? action.flags : `${action.flags}g`;
   const expression = new RegExp(action.source, flags);
   let match: RegExpExecArray | null;
   while ((match = expression.exec(clause)) !== null) {
-    if (!governingNegation.test(conjunctBefore(clause, match.index))) return true;
+    if (!matchIsNegated(clause, match.index)) return true;
     if (expression.lastIndex === match.index) expression.lastIndex += 1;
   }
   return false;
@@ -97,8 +117,8 @@ const hasAuthorityClaim = (value: string) => {
     hasAuthorityEffectUnlessInstruction(normalized, /\b(?:portal|sites?)\b/, /\b(?:crawled|scraped)\b/, hasDirectOrFirstPersonSubjectAction) ||
     hasAuthorityEffectUnlessInstruction(normalized, /\b(?:report|packet|publication|export|evidence)\b/, /\b(?:exported|published)\b/, hasDirectOrFirstPersonSubjectAction) ||
     hasAuthorityEffectUnlessInstruction(normalized, /\b(?:repair|remediation)\b/, /\b(?:performed|executed|ran successfully)\b/) ||
-    hasAuthorityEffectUnlessInstruction(normalized, /\b(?:graph|ontology|assertion|relationship)\b/, prenominalAccepted) ||
-    hasAuthorityEffectUnlessInstruction(normalized, /\b(?:entity|entities|relationship)\b/, resolvedOrPredicateAccepted) ||
+    hasAuthorityEffectUnlessInstruction(normalized, /\b(?:graph|ontology|assertion|relationship)\b/, acceptedNotBeforeAssertion) ||
+    hasAuthorityEffectUnlessInstruction(normalized, /\b(?:entity|entities|relationship)\b/, resolvedOrAccepted) ||
     hasAuthorityEffectUnlessInstruction(normalized, /\b(?:legal|export|governance )?lock\b/, /\bcleared\b/)
   );
 };
