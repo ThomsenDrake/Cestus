@@ -75,7 +75,8 @@ function liveMistralProvider(): LiveMistral {
   const inner = createByokModelProvider({
     provider: "mistral",
     model: liveModel,
-    secretStore: new StaticSecretStore({ [credentialRefId]: SecretMaterial.fromRuntimeValue(key) })
+    secretStore: new StaticSecretStore({ [credentialRefId]: SecretMaterial.fromRuntimeValue(key) }),
+    fetch: liveEvalFetch((url, init) => fetch(url, init))
   });
   const completions: string[] = [];
   const adapter: ModelProviderAdapter = {
@@ -89,28 +90,55 @@ function liveMistralProvider(): LiveMistral {
   return { adapter, completions };
 }
 
+function transientProviderStatus(status: number): boolean {
+  return status === 520 || (status >= 500 && status <= 599);
+}
+
+function liveEvalFetch(
+  base: (url: string, init: RequestInit) => Promise<Response>
+): (url: string, init: RequestInit) => Promise<Response> {
+  return async (url, init) => {
+    try {
+      const response = await base(url, init);
+      if (!transientProviderStatus(response.status)) return response;
+      await response.body?.cancel().catch(() => undefined);
+    } catch {
+      return await base(url, init);
+    }
+    return await base(url, init);
+  };
+}
+
 liveDescribe("live investigative workflows on synthetic corpora", () => {
-  it("reads the Florida mailbox and federal ledger replies", async () => {
+  it("reads the Florida mailbox reply", async () => {
     console.log(`MISTRAL_MODEL ${liveModel}`);
-    const floridaProvider = liveMistralProvider();
-    const federalProvider = liveMistralProvider();
-    const planner = liveMistralProvider();
-    const florida = await runLiveNegotiation(floridaProvider, "florida-mailbox");
-    const federal = await runLiveNegotiation(federalProvider, "federal-ledger");
-    const plannerResult = await runLivePlanner(planner);
-    console.log(`FLORIDA_COMPLETION ${floridaProvider.completions[0] ?? ""}`);
-    console.log(`FEDERAL_COMPLETION ${federalProvider.completions[0] ?? ""}`);
-    console.log(`PLANNER_COMPLETION ${planner.completions[0] ?? ""}`);
+    const provider = liveMistralProvider();
+    const florida = await runLiveNegotiation(provider, "florida-mailbox");
+    console.log(`FLORIDA_COMPLETION ${provider.completions[0] ?? ""}`);
     expect(florida.handoff.status).toBe("ready-for-review");
+    expectReplyMatchesSchema(provider, florida.handoff, "two-stage-header-log");
+    expect(provider.completions[0] ?? "").not.toMatch(/5 U\.S\.C|OGIS/);
+  }, 900_000);
+
+  it("reads the federal ledger reply", async () => {
+    console.log(`MISTRAL_MODEL ${liveModel}`);
+    const provider = liveMistralProvider();
+    const federal = await runLiveNegotiation(provider, "federal-ledger");
+    console.log(`FEDERAL_COMPLETION ${provider.completions[0] ?? ""}`);
     expect(federal.handoff.status).toBe("ready-for-review");
+    expectReplyMatchesSchema(provider, federal.handoff, "native-trough");
+    expect(provider.completions[0] ?? "").not.toMatch(/119\.|Chapter 119/);
+  }, 900_000);
+
+  it("reads the planner reply", async () => {
+    console.log(`MISTRAL_MODEL ${liveModel}`);
+    const provider = liveMistralProvider();
+    const plannerResult = await runLivePlanner(provider);
+    console.log(`PLANNER_COMPLETION ${provider.completions[0] ?? ""}`);
     expect(plannerResult.handoff.status).toBe("ready-for-review");
-    expectReplyMatchesSchema(floridaProvider, florida.handoff, "two-stage-header-log");
-    expectReplyMatchesSchema(federalProvider, federal.handoff, "native-trough");
-    expect(floridaProvider.completions[0] ?? "").not.toMatch(/5 U\.S\.C|OGIS/);
-    expect(federalProvider.completions[0] ?? "").not.toMatch(/119\.|Chapter 119/);
     const plannerChecked = validateProductionSpecialistProviderOutput({
       runType: "investigation-planner",
-      value: JSON.parse(planner.completions[0] ?? "")
+      value: JSON.parse(provider.completions[0] ?? "")
     });
     if (plannerChecked.runType !== "investigation-planner") throw new Error("planner reply did not match the v2 schema");
     expect(plannerChecked.value.planSummary.length).toBeGreaterThan(0);
