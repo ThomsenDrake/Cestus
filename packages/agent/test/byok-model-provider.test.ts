@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { byokModelProviders, createByokModelProvider, type ByokModelProviderName } from "../src/byok-model-provider.js";
+import { byokModelProviders, createByokModelProvider, sharedChatOutputTokenBudget, type ByokModelProviderName } from "../src/byok-model-provider.js";
 import type { ModelTurnRequest } from "../src/model-turn.js";
 import { SecretMaterial, StaticSecretStore } from "../src/secret-store.js";
 
@@ -156,6 +156,9 @@ describe("BYOK model providers", () => {
   it.each([
     { finish: "stop", message: { content: [thinking], reasoning_content: "Private fixture reasoning." }, shape: "thinking" },
     { finish: "length", message: { content: summary }, shape: "string" },
+    { finish: "length", message: {
+      content: [thinking, text], reasoning_content: "Private fixture reasoning.", tool_calls: null
+    }, shape: "text+thinking" },
     { finish: "content_filter", message: { content: null }, shape: "null" },
     { finish: "tool_calls", message: { content: null, tool_calls: [{
       type: "function", id: callId, function: { name: "evidence_lookup", arguments: "{}" }
@@ -174,6 +177,73 @@ describe("BYOK model providers", () => {
       }));
       expect(JSON.stringify(warn.mock.calls)).not.toContain("Private fixture reasoning.");
       expect(JSON.stringify(warn.mock.calls)).not.toContain(summary);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("requests the shared chat-completions output budget", async () => {
+    expect(sharedChatOutputTokenBudget).toBe(32_768);
+    const wires = [
+      ["mistral", "zai-glm-5-3"],
+      ["mistral", "zai-glm-5-3-flash"],
+      ["mistral", "zai-glm-5-4"],
+      ["mistral", "deepseek-v4-1-flash-1017"],
+      ["mistral", "mistral-large-4"],
+      ["mistral", "example"],
+      ["openai", "example"],
+      ["fireworks", "example"]
+    ] as const;
+    for (const [name, model] of wires) {
+      const request = { ...requestFor(name), modelFamily: model };
+      const fetch = vi.fn(async (_url: string, init: RequestInit) => {
+        const body = JSON.parse(String(init.body)) as { max_tokens?: number; max_completion_tokens?: number; reasoning_effort?: string };
+        if (name === "openai") {
+          expect(body.max_completion_tokens).toBe(sharedChatOutputTokenBudget);
+          expect(body.max_tokens).toBeUndefined();
+        } else {
+          expect(body.max_tokens).toBe(sharedChatOutputTokenBudget);
+          expect(body.max_completion_tokens).toBeUndefined();
+        }
+        expect(body.reasoning_effort).toBe(model === "mistral-large-4" ? "high" : undefined);
+        return Response.json({ choices: [{ finish_reason: "stop", message: { content: summary } }], usage: chatUsage });
+      });
+      const provider = createByokModelProvider({
+        provider: name, model, fetch,
+        secretStore: new StaticSecretStore({ [request.credentialRef.credentialRefId]: SecretMaterial.fromTestValue("fixture-value") })
+      });
+      await expect(provider.invokeTurn({ ...request, tools: [] })).resolves.toMatchObject({
+        message: { content: summary, toolCalls: [] }
+      });
+    }
+  });
+
+  it("does not accept a length-truncated specialist envelope as a completion", async () => {
+    const visible = '{"draftSummary":"Imported evidence is ready for human review."}';
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      const provider = createByokModelProvider({
+        provider: "mistral", model: "zai-glm-5-3",
+        secretStore: new StaticSecretStore({ agent_credref_mistral: SecretMaterial.fromTestValue("fixture-value") }),
+        fetch: async () => Response.json({
+          choices: [{
+            finish_reason: "length",
+            message: {
+              content: [thinking, { type: "text", text: visible }],
+              reasoning_content: "Private fixture reasoning.",
+              tool_calls: null
+            }
+          }],
+          usage: chatUsage
+        })
+      });
+      const request = { ...requestFor("mistral"), modelFamily: "zai-glm-5-3", tools: [] };
+      await expect(provider.invokeTurn(request)).rejects.toMatchObject({ outcome: "invalid-response" });
+      await expect(provider.invoke({ ...request, inputText: "Find the contract." })).rejects.toMatchObject({ outcome: "invalid-response" });
+      const logged = JSON.stringify(warn.mock.calls);
+      expect(logged).not.toContain(visible);
+      expect(logged).not.toContain("Private fixture reasoning.");
+      expect(logged).toContain("length");
     } finally {
       warn.mockRestore();
     }
