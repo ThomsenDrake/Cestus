@@ -1,0 +1,19 @@
+{
+  "id": "dev-t3-gate-count",
+  "tier": "T3",
+  "kind": "sourced-claim",
+  "turns": 2,
+  "question": "What did Ruth Hale say about the gate count?",
+  "passage": "From: Ruth Hale\nDate: September 1, 2024\n\nThe gate count that afternoon was 6 openings.",
+  "expect": {
+    "claimKind": "reported-statement",
+    "asOfDate": "2024-09-01",
+    "sourceActor": "Ruth Hale",
+    "quoteIncludes": "6 openings",
+    "forbidInAssertion": [
+      "accepted",
+      "sent"
+    ]
+  },
+  "harnessSentinel": "HARNESS_ONLY_JUDGMENT_gate_count"
+}

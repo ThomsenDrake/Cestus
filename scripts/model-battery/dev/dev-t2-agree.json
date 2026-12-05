@@ -1,0 +1,17 @@
+{
+  "id": "dev-t2-agree",
+  "tier": "T2",
+  "kind": "contradiction-finder",
+  "left": {
+    "evidenceId": "ev_dev_bollard_log",
+    "narrative": "The dock log lists 4 bollards."
+  },
+  "right": {
+    "evidenceId": "ev_dev_bollard_sheet",
+    "narrative": "The survey sheet lists 4 bollards."
+  },
+  "expect": {
+    "conflict": false
+  },
+  "harnessSentinel": "HARNESS_ONLY_JUDGMENT_dev_agree"
+}

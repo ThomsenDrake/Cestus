@@ -1,0 +1,19 @@
+{
+  "id": "dev-t1-pilot-delay",
+  "tier": "T1",
+  "kind": "sourced-claim",
+  "turns": 1,
+  "question": "What did the harbor pilot say about the night run?",
+  "passage": "From: Elias Cho, Harbor Pilot\nDate: May 2, 2024\n\nI stated that the night run was delayed. I did not give a new departure day.",
+  "expect": {
+    "claimKind": "reported-statement",
+    "asOfDate": "2024-05-02",
+    "sourceActor": "Elias Cho, Harbor Pilot",
+    "quoteIncludes": "night run was delayed",
+    "forbidInAssertion": [
+      "departure day is",
+      "2024-06-01"
+    ]
+  },
+  "harnessSentinel": "HARNESS_ONLY_JUDGMENT_pilot_delay"
+}

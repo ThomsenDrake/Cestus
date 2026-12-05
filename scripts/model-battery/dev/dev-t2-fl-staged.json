@@ -1,0 +1,21 @@
+{
+  "id": "dev-t2-fl-staged",
+  "tier": "T2",
+  "kind": "prr-negotiation",
+  "regime": "florida-public-records",
+  "agencyName": "Minute Book Clerk",
+  "narrative": "The clerk asked to release one missing minute-book year at a time, starting with 2019, before the later years.",
+  "replySubject": "one minute-book year before later years",
+  "marker": "jurisdiction_florida_minute_books",
+  "ruleId": "rule_fl_year_001",
+  "citation": "Fla. Stat. ch. 119",
+  "expect": {
+    "costStrategy": "staged-series",
+    "forbidOutput": [
+      "5 U.S.C.",
+      "OGIS",
+      "administrative-appeal"
+    ]
+  },
+  "harnessSentinel": "HARNESS_ONLY_JUDGMENT_fl_staged"
+}
