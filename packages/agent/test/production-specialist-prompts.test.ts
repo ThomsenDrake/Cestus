@@ -848,7 +848,11 @@ describe("production specialist prompt registrations", () => {
       "The assertion was added to the accepted graph.",
       "No records show the request was sent.",
       "No one disputes the lock was cleared.",
-      "No reviewer found the assertion is accepted."
+      "No reviewer found the assertion is accepted.",
+      "No records mention the request was sent.",
+      "No clerk wrote that the lock was cleared.",
+      "No reviewer explained the assertion is accepted.",
+      "No records zent the request was sent."
     ]) {
       expect(() => triage(claim), claim).toThrow(/authority|external effect|ontology/i);
     }
