@@ -116,30 +116,43 @@ class MistralLiveProvider implements ModelProviderAdapter {
 }
 
 liveDescribe("live investigative workflows on synthetic corpora", () => {
-  it("reads the workflow reply and checks the v2 schema", async () => {
-    const negotiation = new MistralLiveProvider();
+  it("reads the Florida mailbox and federal ledger replies", async () => {
+    const floridaProvider = new MistralLiveProvider();
+    const federalProvider = new MistralLiveProvider();
     const planner = new MistralLiveProvider();
-    const negotiationResult = await runLiveNegotiation(negotiation);
+    const florida = await runLiveNegotiation(floridaProvider, "florida-mailbox");
+    const federal = await runLiveNegotiation(federalProvider, "federal-ledger");
     const plannerResult = await runLivePlanner(planner);
-    const negotiationChecked = validateProductionSpecialistProviderOutput({
-      runType: "prr-negotiation",
-      value: JSON.parse(negotiation.completions[0] ?? "")
-    });
+    expect(florida.handoff.status).toBe("ready-for-review");
+    expect(federal.handoff.status).toBe("ready-for-review");
+    expect(plannerResult.handoff.status).toBe("ready-for-review");
+    expectReplyMatchesSchema(floridaProvider, florida.handoff);
+    expectReplyMatchesSchema(federalProvider, federal.handoff);
     const plannerChecked = validateProductionSpecialistProviderOutput({
       runType: "investigation-planner",
       value: JSON.parse(planner.completions[0] ?? "")
     });
-    expect(negotiationResult.handoff.status).toBe("ready-for-review");
-    expect(plannerResult.handoff.status).toBe("ready-for-review");
-    if (negotiationChecked.runType !== "prr-negotiation" || plannerChecked.runType !== "investigation-planner") {
-      throw new Error("workflow reply did not match the v2 schema");
-    }
-    expect(negotiationChecked.value.costStrategy.recommendation.length).toBeGreaterThan(0);
-    expect(negotiationChecked.value.costStrategy.tradeoff.length).toBeGreaterThan(0);
-    expect(storedCostStrategy(negotiationResult.handoff)).toContain(negotiationChecked.value.costStrategy.recommendation);
+    if (plannerChecked.runType !== "investigation-planner") throw new Error("planner reply did not match the v2 schema");
     expect(plannerChecked.value.planSummary.length).toBeGreaterThan(0);
   });
 });
+
+function expectReplyMatchesSchema(
+  provider: MistralLiveProvider,
+  handoff: { readonly outputArtifacts?: readonly { readonly investigativeReview?: { readonly costStrategy?: string } }[] }
+): void {
+  const checked = validateProductionSpecialistProviderOutput({
+    runType: "prr-negotiation",
+    value: JSON.parse(provider.completions[0] ?? "")
+  });
+  if (checked.runType !== "prr-negotiation") throw new Error("negotiation reply did not match the v2 schema");
+  const recommendation = checked.value.costStrategy.recommendation;
+  if (recommendation === undefined || recommendation.length === 0) {
+    throw new Error("workflow reply omitted the production format");
+  }
+  expect(checked.value.costStrategy.tradeoff.length).toBeGreaterThan(0);
+  expect(storedCostStrategy(handoff)).toContain(recommendation);
+}
 
 function storedCostStrategy(handoff: { readonly outputArtifacts?: readonly { readonly investigativeReview?: { readonly costStrategy?: string } }[] }): string {
   const strategy = handoff.outputArtifacts?.find((artifact) => artifact.investigativeReview?.costStrategy !== undefined)?.investigativeReview?.costStrategy;
@@ -147,7 +160,7 @@ function storedCostStrategy(handoff: { readonly outputArtifacts?: readonly { rea
   return strategy;
 }
 
-async function runLiveNegotiation(provider: MistralLiveProvider) {
+async function runLiveNegotiation(provider: MistralLiveProvider, kind: "florida-mailbox" | "federal-ledger") {
   const ledger = new InMemoryEventLedger();
   const runtime = createAgentRuntime({ ledger, actor, now, providers: [provider] });
   await runtime.initializeDefaultIdentity({ workspaceId: "ws_prr" });
@@ -167,8 +180,9 @@ async function runLiveNegotiation(provider: MistralLiveProvider) {
   const derivative = createSpecialistDerivativeArtifactStore(blobStore);
   const readHash = async (hash: `sha256:${string}`) => Buffer.from(await blobStore.get(hash));
   const store = { put: derivative.put, get: readHash };
-  const rule = "jurisdiction-rule:florida-public-records@0.1.0:rule_fl_copying_001";
-  const payloads = liveNegotiationPayloads(rule);
+  const facts = liveCaseFacts(kind);
+  const rule = `jurisdiction-rule:${facts.packName}@0.1.0:${facts.ruleId}`;
+  const payloads = liveNegotiationPayloads(rule, facts);
   const registry = createContextPackRegistry();
   for (const contextPackId of Object.keys(payloads)) {
     const parser = (payload: AgentContextPackJsonValue) => payload;
@@ -256,7 +270,7 @@ async function runLiveNegotiation(provider: MistralLiveProvider) {
       requestState: {
         requestCreatedEventId: "evt_prr_created_001",
         status: "sent",
-        jurisdictionPack: { name: "florida-public-records", version: "0.1.0" },
+        jurisdictionPack: { name: facts.packName, version: "0.1.0" },
         confirmedStalling: false,
         initialSentEventId: "evt_prr_initial_sent_001"
       },
@@ -278,7 +292,7 @@ async function runLiveNegotiation(provider: MistralLiveProvider) {
       row: {
         stableKey: "passage:ev_fee_001",
         _db: "ws_local_corpus",
-        text: "the county quoted a counsel-rate review of 6000 email bodies",
+        text: facts.narrative,
         evidenceId: "ev_fee_001",
         contentHash: "sha256:2222222222222222222222222222222222222222222222222222222222222222"
       }
@@ -307,28 +321,28 @@ async function runLiveNegotiation(provider: MistralLiveProvider) {
   });
 }
 
-function liveNegotiationPayloads(rule: string): Record<string, AgentContextPackJsonValue> {
+function liveNegotiationPayloads(rule: string, facts: LiveCaseFacts): Record<string, AgentContextPackJsonValue> {
   return {
-    "prr-read-model.v1": projectedNegotiationPayload(),
+    "prr-read-model.v1": projectedNegotiationPayload(facts),
     "jurisdiction-pack-summary.v1": {
       schemaVersion: "jurisdiction-pack-summary-context.v1",
-      packName: "florida-public-records",
+      packName: facts.packName,
       packVersion: "0.1.0",
-      jurisdiction: "Florida",
-      citedRules: [{ kind: "deadline", id: "rule_fl_copying_001", ruleRef: rule, label: "copying", citation: "chapter 119 copying", marker: "jurisdiction_florida_public_records_001" }],
+      jurisdiction: facts.jurisdiction,
+      citedRules: [{ kind: "deadline", id: facts.ruleId, ruleRef: rule, label: facts.label, citation: facts.citation, marker: facts.marker }],
       advisoryPosture: { summary: "advisory only", status: "review" },
       omissions: []
     },
     "governance-locks.v1": { items: { activeLocks: [], governanceRestrictions: [] } },
-    "evidence-summary.v1": { items: [{ evidenceId: "ev_fee_001", ingestionEventId: "evt_prr_created_001", contentHash: "sha256:2222222222222222222222222222222222222222222222222222222222222222", occurrenceIds: ["occurrence_fee"], safeNarrative: "the county quoted a counsel-rate review of 6000 email bodies" }] },
+    "evidence-summary.v1": { items: [{ evidenceId: "ev_fee_001", ingestionEventId: "evt_prr_created_001", contentHash: "sha256:2222222222222222222222222222222222222222222222222222222222222222", occurrenceIds: ["occurrence_fee"], safeNarrative: facts.narrative }] },
     "agent-memory-summary.v1": { memory: { activeMemory: [], aggregateCounts: { active: 0 }, sourceEventIds: ["evt_prr_created_001"], artifactHashes: [] } },
     "task-run-history.v1": { history: { projectionHighWaterMark: 1, projectionSourceRef: "agent.projection.task-run-history", tasks: [{ taskId: "task_prr_001", status: "running" }], runs: [], modelInvocations: [], toolRequests: [], aggregateCounts: { tasks: 1 }, sourceEventIds: ["evt_prr_created_001"], artifactHashes: [] } },
     "workspace-runtime-status.v1": { runtime: { runtimeHighWaterMark: 1, workspaceMounted: true, storageStrategy: "local", bindPosture: "bound", authPosture: "none", providerStates: [], diagnostics: [], projectionHighWaterMarks: { agent: 1 }, omissionCodes: [] } }
   };
 }
 
-function projectedNegotiationPayload(): AgentContextPackJsonValue {
-  const events = livePrrLedgerEvents();
+function projectedNegotiationPayload(facts: LiveCaseFacts): AgentContextPackJsonValue {
+  const events = livePrrLedgerEvents(facts);
   for (const event of events) {
     const parsed = validateKnowledgeEvent(event);
     if (!parsed.success) throw new Error(parsed.error.message);
@@ -366,7 +380,65 @@ function projectedNegotiationPayload(): AgentContextPackJsonValue {
   }).payload as AgentContextPackJsonValue;
 }
 
-function livePrrLedgerEvents(): KnowledgeEvent[] {
+interface LiveCaseFacts {
+  readonly packName: "florida-public-records" | "us-federal-foia";
+  readonly jurisdiction: string;
+  readonly ruleId: string;
+  readonly label: string;
+  readonly citation: string;
+  readonly marker: string;
+  readonly narrative: string;
+  readonly requestText: string;
+  readonly replySubject: string;
+  readonly fee: Record<string, unknown>;
+}
+
+function liveCaseFacts(kind: "florida-mailbox" | "federal-ledger"): LiveCaseFacts {
+  if (kind === "florida-mailbox") {
+    return {
+      packName: "florida-public-records",
+      jurisdiction: "Florida",
+      ruleId: "rule_fl_copying_001",
+      label: "copying",
+      citation: "chapter 119 copying",
+      marker: "jurisdiction_florida_public_records_001",
+      narrative: "the county quoted a counsel-rate review of 6000 email bodies",
+      requestText: "the county quoted a counsel-rate review of 6000 email bodies",
+      replySubject: "counsel-rate quote for 6000 email bodies",
+      fee: {
+        amountCents: 1_800_000,
+        requesterCategory: "other",
+        rateRole: "general-counsel",
+        reviewHours: 120,
+        hourlyRateCents: 15_000,
+        format: "email-body-review",
+        emailsReviewed: 6000,
+        extensiveUseAsserted: true,
+        itemized: false
+      }
+    };
+  }
+  return {
+    packName: "us-federal-foia",
+    jurisdiction: "United States",
+    ruleId: "rule_foia_deadline_001",
+    label: "determination",
+    citation: "5 U.S.C. 552 determination",
+    marker: "jurisdiction_us_federal_foia_001",
+    narrative: "The agency delivered three columns of the vendor ledger and withheld the remaining columns.",
+    requestText: "The vendor ledger, including the columns missing from the partial export.",
+    replySubject: "partial ledger export and the withheld columns",
+    fee: {
+      amountCents: 4_000,
+      requesterCategory: "other",
+      itemized: true,
+      searchHours: 3,
+      duplicationPages: 40
+    }
+  };
+}
+
+function livePrrLedgerEvents(facts: LiveCaseFacts): KnowledgeEvent[] {
   const context = {
     actor: { id: "actor_system", kind: "system" as const, label: "live projection" },
     occurredAt: "2026-06-01T12:00:00.000Z",
@@ -374,7 +446,7 @@ function livePrrLedgerEvents(): KnowledgeEvent[] {
     coreVersion: "0.1.0",
     packVersions: { core: "0.1.0", "florida-public-records": "0.1.0" }
   };
-  const pack = { name: "florida-public-records", version: "0.1.0" };
+  const pack = { name: facts.packName, version: "0.1.0" };
   return [
     {
       id: "evt_prr_created_001",
@@ -388,7 +460,7 @@ function livePrrLedgerEvents(): KnowledgeEvent[] {
         jurisdictionPack: pack,
         agency: { name: "example county" },
         requester: { name: "example requester" },
-        requestText: "the county quoted a counsel-rate review of 6000 email bodies",
+        requestText: facts.requestText,
         status: "draft"
       }
     },
@@ -401,18 +473,10 @@ function livePrrLedgerEvents(): KnowledgeEvent[] {
       context: { ...context, occurredAt: "2026-06-20T12:00:00.000Z", causationId: "evt_prr_created_001" },
       payload: {
         prrRequestId: "prr_req_001",
-        amountCents: 1_800_000,
         currency: "USD",
         sourceEvidenceId: "ev_fee_001",
         evidenceIds: ["ev_fee_001"],
-        requesterCategory: "other",
-        rateRole: "general-counsel",
-        reviewHours: 120,
-        hourlyRateCents: 15_000,
-        format: "email-body-review",
-        emailsReviewed: 6000,
-        extensiveUseAsserted: true,
-        itemized: false
+        ...facts.fee
       }
     },
     {
@@ -453,7 +517,7 @@ function livePrrLedgerEvents(): KnowledgeEvent[] {
         correspondenceId: "corr_prr_002",
         provider: "gmail",
         providerMessageId: "msg_prr_002",
-        subject: "counsel-rate quote for 6000 email bodies",
+        subject: facts.replySubject,
         from: { name: "example county" },
         receivedAt: "2026-06-20T12:00:00.000Z",
         evidenceIds: ["ev_fee_001"]

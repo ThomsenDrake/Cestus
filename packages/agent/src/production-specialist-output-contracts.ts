@@ -184,7 +184,7 @@ const prrNegotiationReviewOutputSchema = z.object({
   legalPressureNotes: z.array(investigativeText("PRR negotiation legal-pressure review note")).max(24).default([]),
   feeAuditRef: hash.optional(),
   costStrategy: z.object({
-    recommendation: z.enum(["native-electronic", "native-trough", "two-stage-header-log", "staged-series", "inspect-before-copying", "paper-schedule"]),
+    recommendation: z.enum(["native-electronic", "native-trough", "two-stage-header-log", "staged-series", "inspect-before-copying", "paper-schedule"]).optional(),
     rejected: z.array(investigativeText("rejected production")).max(12).default([]),
     tradeoff: investigativeText("cost strategy tradeoff"),
     citedRuleRefs: z.array(ref).max(12)

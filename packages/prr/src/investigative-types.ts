@@ -200,7 +200,6 @@ export interface FeeAudit {
 }
 
 export interface ProductionStrategy {
-  readonly recommendation: "native-electronic" | "native-trough" | "two-stage-header-log" | "staged-series" | "inspect-before-copying" | "paper-schedule";
   readonly rejected: readonly string[];
   readonly rationale: string;
   readonly tradeoffs: string;

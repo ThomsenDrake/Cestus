@@ -113,34 +113,21 @@ export function auditFloridaFee(quote: FeeQuote): FeeAudit {
   };
 }
 
-export function floridaProduction(corpus: InvestigativeCorpus, gaps: readonly StructuralGap[]): ProductionStrategy {
-  const unstructured = corpus.feeQuote?.format === "email-body-review"
-    || corpus.feeQuote?.recordSensitivity === "unstructured-high-exemption"
-    || corpus.evidence.some((item) => ["email", "personnel-file", "body-camera", "emergency-call"].includes(item.recordClass));
-  const structuredGap = gaps.some((gap) => gap.sensitivity === "structured-low-exemption");
-  const recommendation = unstructured ? "two-stage-header-log" : structuredGap ? "native-trough" : "inspect-before-copying";
+export function floridaProduction(corpus: InvestigativeCorpus, _gaps: readonly StructuralGap[]): ProductionStrategy {
   return {
-    recommendation,
-    rejected: unstructured ? ["bulk-email-body-dump", "print-electronic-records"] : ["page-by-page-review"],
-    rationale: unstructured
-      ? "Email bodies, personnel files, 911 or EMS records, and body-camera video are high-exemption corpora. A naive bulk copy bills redaction hours. A header log, index, schema, or retention schedule is the cheap first stage."
-      : "Ledgers, vendor tables, calendars, audit logs, and header logs are structured and low-exemption once exempt columns are removed. A native export lets the requester filter locally and avoids search labor.",
-    tradeoffs: unstructured
-      ? "The second stage, after local review of the log, is a short list of messages or an in-person inspection under § 119.07(1)(a) so the agency redacts only what will actually be copied."
-      : "The custodian still removes exempt fields, such as a covered employee's home address or a bank account number, before the export. That is a column exclusion, not a page-by-page reading of the whole table.",
-    drafts: [floridaRequestDraft(corpus, recommendation)]
+    rejected: [],
+    rationale: "Chapter 119 duplication follows the statutory schedule. This checker records the fee facts and does not choose a production format.",
+    tradeoffs: "A special service charge is only for extensive use, at the wage of the employee who does the work. The production format is left for the reviewer.",
+    drafts: [floridaRequestDraft(corpus)]
   };
 }
 
-function floridaRequestDraft(corpus: InvestigativeCorpus, recommendation: ProductionStrategy["recommendation"]): ReviewDraft {
-  const stage = recommendation === "two-stage-header-log"
-    ? "Stage one is the mailbox header and metadata log (date, from, to, subject), the mailbox schema, and the retention schedule entry that applies. Please exclude exempt subject lines rather than reading every body. After that log is reviewed locally, a follow-up will identify particular messages or ask to inspect before copying. Please do not quote a body-by-body review of the entire mailbox."
-    : "Please produce the identified series as a native electronic table or export in the medium in which it is maintained, under § 119.01(2)(f), with exempt columns removed. A printed page stack is not requested.";
+function floridaRequestDraft(corpus: InvestigativeCorpus): ReviewDraft {
   const body = [
     "Draft public-records request for human review. It has not been sent.",
     `Custodian of public records, ${corpus.agency.name}:`,
     "This is a request to inspect and copy public records under Chapter 119 and article I, section 24 of the Florida Constitution. No statement of purpose, photo identification, proprietary form, or portal account is required by § 119.07(1). A copy of this writing is kept so the file has the paper trail § 119.12 describes if enforcement is later considered.",
-    stage,
+    "Please state the medium in which the records are kept. This draft does not select a production format.",
     "Duplication charges are the statutory schedule: 15 cents for a one-sided page, 20 cents for a two-sided page, $1 for a certified copy, and otherwise the actual cost of duplication, which excludes labor and overhead under § 119.011(1). A special service charge under § 119.07(4)(d) is available only for extensive information-technology use or extensive clerical or supervisory assistance, at the actual cost of the personnel who do that work.",
     "Chapter 119 does not provide a public-interest, news-media, or indigent fee waiver, and it does not set a universal number of days to respond. Please acknowledge this request promptly and respond in good faith under § 119.07(1)(c), including known name variants and the systems where the records are kept.",
     "If any portion is withheld, redact only that portion, cite the statute, and on request explain the exemption with particularity under § 119.07(1)(d) through (f).",
@@ -344,7 +331,7 @@ export function floridaEnforcement(corpus: InvestigativeCorpus, access: AccessAu
       title: "Itemized fee challenge, format pivot, and particularity demand",
       explanation: "The first response is a human-sent writing: itemize the quote, pivot to a header log or a native table, and demand a particular statutory basis for any withholding.",
       citations: [cite("Fla. Stat. § 119.07(4) and (1)(f)", "Fees and particularity", url("119.07"))],
-      draft: floridaRequestDraft(corpus, corpus.feeQuote?.format === "email-body-review" ? "two-stage-header-log" : "native-trough"),
+      draft: floridaRequestDraft(corpus),
       status: "draft-for-human-review",
       externalEffect: "none"
     },

@@ -223,7 +223,7 @@ export async function runPrrNegotiationWorkflow(
       body: output.draftSummary
     }],
     feeFindings: statutory.feeFindings,
-    ...(output.costStrategy === undefined ? {} : { costStrategy: `${output.costStrategy.recommendation}: ${output.costStrategy.tradeoff}` }),
+    ...(output.costStrategy?.recommendation === undefined ? {} : { costStrategy: `${output.costStrategy.recommendation}: ${output.costStrategy.tradeoff}` }),
     oversight: statutory.oversight.length > 0 ? statutory.oversight : output.oversightOffices.map((office) => office.name),
     enforcementOptions: statutory.enforcementOptions.length > 0
       ? statutory.enforcementOptions

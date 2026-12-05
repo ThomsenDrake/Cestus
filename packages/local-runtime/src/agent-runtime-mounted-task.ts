@@ -5957,9 +5957,8 @@ function mountedPrrNegotiationOutput(
     unresolvedQuestions: ["Has the agency acknowledged the selected request?"],
     legalPressureNotes: ["Legal escalation remains a separate human-controlled decision."],
     costStrategy: {
-      recommendation: "paper-schedule",
       rejected: [],
-      tradeoff: "The skeleton field shows the shape. It is not a selection for this request.",
+      tradeoff: "No production format is selected on this local advisory.",
       citedRuleRefs: [citedRuleRef]
     },
     rounds: []

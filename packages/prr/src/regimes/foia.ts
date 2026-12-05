@@ -121,16 +121,11 @@ export function auditFoiaFee(quote: FeeQuote): FeeAudit {
 }
 
 export function foiaProduction(corpus: InvestigativeCorpus, gaps: readonly StructuralGap[]): ProductionStrategy {
-  const emailBody = corpus.feeQuote?.format === "email-body-review" || corpus.evidence.some((item) => item.recordClass === "email");
-  const structured = gaps.some((gap) => gap.sensitivity === "structured-low-exemption" && gap.code === "payment-without-instrument");
-  const paperTable = !emailBody && corpus.feeQuote?.format === "paper-print";
-  const recommendation = emailBody ? "native-electronic" : structured || paperTable ? "native-trough" : "staged-series";
   const dropped = corpus.correspondence.flatMap((round) => round.dropsRecordCodes ?? []);
   const drafts = [feeChallengeDraft(corpus), ...gaps.slice(0, 3).map((gap) => gapDraft(corpus, gap, dropped.includes(gap.code)))];
   return {
-    recommendation,
-    rejected: emailBody ? ["it-review-labor", "print-electronic-records"] : ["page-by-page-review"],
-    rationale: "FOIA fees follow the requester category and direct cost. A native electronic copy avoids a page charge and, for a news-media requester, removes the search and review line entirely.",
+    rejected: [],
+    rationale: "FOIA fees follow the requester category and direct cost. This checker records the fee facts and does not choose a production format.",
     tradeoffs: "A commercial requester still pays direct search and review costs, so splitting a commercial request can matter. A news-media requester does not pay those lines. Staging is a way to keep a missing instrument in the request when the agency offers a narrowing that drops it.",
     drafts
   };

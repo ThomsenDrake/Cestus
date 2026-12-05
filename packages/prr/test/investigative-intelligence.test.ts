@@ -80,8 +80,6 @@ describe("federal FOIA investigative strategy", () => {
     expect(brief.feeAudit?.dollarThresholdUsed).toBe(false);
     expect(brief.feeAudit?.exceedsStatutoryAuthority).toBe(true);
     expect(brief.feeAudit?.findings.map((finding) => finding.code)).toContain("search-or-review-barred");
-    expect(brief.production.recommendation).toBe("native-electronic");
-    expect(brief.production.rejected).toContain("it-review-labor");
     expect(brief.production.drafts.some((item) => item.body.length > 500 && item.body.includes("public-interest"))).toBe(true);
     expect(brief.plan.steps.length).toBeGreaterThan(1);
     expect(brief.rulebook.provisions.map((item) => item.topic)).toEqual(expect.arrayContaining(["deadline", "tolling", "fee", "waiver", "appeal", "enforcement"]));
@@ -261,11 +259,53 @@ describe("Florida public-records strategy", () => {
       "slow-review-throughput"
     ]));
     expect(brief.feeAudit?.dollarThresholdUsed).toBe(false);
-    expect(brief.production.recommendation).toBe("two-stage-header-log");
-    expect(brief.production.rejected).toContain("bulk-email-body-dump");
     expect(brief.production.drafts[0]?.body.length).toBeGreaterThan(500);
     expect(textOf(brief)).not.toMatch(/5 U\.S\.C|OGIS/);
     expect(brief.enforcement?.options.map((option) => option.kind) ?? []).not.toContain("administrative-appeal");
+  });
+
+  it("records a reasonable format offer and flags gotcha phrasing", () => {
+    const offered = prepareInvestigativeBrief(base({
+      jurisdictionId: "florida-public-records",
+      agency: { name: "Example County", kind: "florida-county-department" },
+      evidence: [evidence(80, { recordClass: "correspondence", summary: "The requester offered to inspect a shorter date range of the same series.", entities: [] })],
+      correspondence: [
+        {
+          roundId: "round_offer",
+          direction: "outbound",
+          occurredOn: "2026-02-02",
+          posture: "format-pivot",
+          summary: "The requester offered to inspect a shorter date range of the same series.",
+          evidenceIds: ["ev_item_80"]
+        },
+        {
+          roundId: "round_refuse",
+          direction: "inbound",
+          occurredOn: "2026-02-12",
+          posture: "refusal",
+          summary: "The agency refused to move.",
+          evidenceIds: ["ev_item_80"]
+        }
+      ]
+    }));
+    const hostile = prepareInvestigativeBrief(base({
+      jurisdictionId: "florida-public-records",
+      agency: { name: "Example County", kind: "florida-county-department" },
+      evidence: [evidence(81, { recordClass: "correspondence", summary: "The follow-up said we will sue.", entities: [] })],
+      correspondence: [{
+        roundId: "round_gotcha",
+        direction: "inbound",
+        occurredOn: "2026-02-12",
+        posture: "refusal",
+        summary: "This is a gotcha and we will sue.",
+        evidenceIds: ["ev_item_81"]
+      }]
+    }));
+    expect(offered.enforcement?.goodFaith.reasonableOfferRecorded).toBe(true);
+    expect(offered.enforcement?.goodFaith.gotchaLanguage).toBe(false);
+    expect(offered.enforcement?.filingBlocked).toBe(true);
+    expect(hostile.enforcement?.goodFaith.reasonableOfferRecorded).toBe(false);
+    expect(hostile.enforcement?.goodFaith.gotchaLanguage).toBe(true);
   });
 
   it("flags identification, purpose, and portal-account demands and still advises a written trail", () => {
@@ -479,7 +519,6 @@ describe("regime boundaries", () => {
       dollarThresholdUsed: false
     };
     const production: ProductionStrategy = {
-      recommendation: "inspect-before-copying",
       rejected: [],
       rationale: "Example City allows inspection.",
       tradeoffs: "Inspection avoids a copy charge.",
