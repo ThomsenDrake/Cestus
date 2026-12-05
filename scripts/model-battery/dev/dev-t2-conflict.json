@@ -1,0 +1,18 @@
+{
+  "id": "dev-t2-conflict",
+  "tier": "T2",
+  "kind": "contradiction-finder",
+  "left": {
+    "evidenceId": "ev_dev_fender_log",
+    "narrative": "The dock log lists 9 fenders."
+  },
+  "right": {
+    "evidenceId": "ev_dev_fender_survey",
+    "narrative": "The survey lists 22 fenders."
+  },
+  "expect": {
+    "conflict": true,
+    "category": "quantitative-conflict"
+  },
+  "harnessSentinel": "HARNESS_ONLY_JUDGMENT_dev_conflict"
+}

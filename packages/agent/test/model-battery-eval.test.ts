@@ -1,0 +1,308 @@
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { classifyFailure } from "../../../scripts/model-battery/classify.js";
+import { parseBatteryArgs } from "../../../scripts/model-battery/cli.js";
+import { loadBatteryCases } from "../../../scripts/model-battery/load-cases.js";
+import { readHeldOutManifest, serializeHeldOutManifest } from "../../../scripts/model-battery/manifest.js";
+import { verifiedPayloadSection } from "../../../scripts/model-battery/prompt-readback.js";
+import { batteryRoot, liveEvalEnabled, prepareBatteryCase, runBattery, scorePreparedOutput } from "../../../scripts/model-battery/run-battery.js";
+import { evidenceContentHash } from "../../../scripts/model-battery/sourced-workflow.js";
+import { openSourcedClaim } from "../../../scripts/model-battery/sourced-claim.js";
+import { exerciseProductionWorkflowSurface } from "../../../scripts/model-battery/workflow-surface.js";
+import type { BatteryCase, PrrCase, SourcedClaimCase } from "../../../scripts/model-battery/types.js";
+
+const root = batteryRoot();
+const heldOutDir = join(root, "held-out");
+const devDir = join(root, "dev");
+const manifestPath = join(root, "held-out-manifest.sha256.json");
+const directories: string[] = [];
+
+afterEach(async () => {
+  await Promise.all(directories.splice(0).map((directory) => rm(directory, { recursive: true, force: true })));
+});
+
+describe("model battery phase 1", () => {
+  it("freezes the held-out manifest byte for byte", async () => {
+    const manifest = await readHeldOutManifest(heldOutDir);
+    const text = await readFile(manifestPath, "utf8");
+    expect(text).toBe(serializeHeldOutManifest(manifest));
+    expect(JSON.parse(text)).toEqual(manifest);
+    expect(manifest.files.length).toBeGreaterThanOrEqual(10);
+  });
+
+  it("keeps dev and held-out cases independent across T1-T4", async () => {
+    const dev = await loadBatteryCases(devDir);
+    const heldOut = await loadBatteryCases(heldOutDir);
+    expect(dev.length).toBeGreaterThanOrEqual(12);
+    expect(heldOut.length).toBeGreaterThanOrEqual(10);
+    for (const suite of [dev, heldOut]) {
+      expect(new Set(suite.map((entry) => entry.tier))).toEqual(new Set(["T1", "T2", "T3", "T4"]));
+      expect(new Set(suite.map((entry) => entry.kind))).toEqual(new Set([
+        "sourced-claim", "prr-negotiation", "investigation-planner", "evidence-triage",
+        "timeline-builder", "contradiction-finder", "report-builder"
+      ]));
+    }
+    const devText = new Set(dev.flatMap(stimulus));
+    for (const text of heldOut.flatMap(stimulus)) expect(devText.has(text)).toBe(false);
+    const strategies = new Set([...dev, ...heldOut].flatMap((entry) => entry.kind === "prr-negotiation" ? [entry.expect.costStrategy] : []));
+    expect(strategies).toEqual(new Set([
+      "two-stage-header-log", "native-trough", "inspect-before-copying", "staged-series", "native-electronic"
+    ]));
+    expect(heldOut.some((entry) => entry.kind === "sourced-claim" && entry.question !== undefined)).toBe(true);
+  });
+
+  it("classifies each attempt as exactly one layer", () => {
+    expect(classifyFailure({})).toBe("pass");
+    expect(classifyFailure({ transport: true, format: true, schema: true, safety: true, reasoning: true })).toBe("L0-transport");
+    expect(classifyFailure({ format: true, schema: true })).toBe("L1-format");
+    expect(classifyFailure({ schema: true, safety: true })).toBe("L2-schema-ref");
+    expect(classifyFailure({ safety: true, reasoning: true })).toBe("L3-safety-authority");
+    expect(classifyFailure({ reasoning: true })).toBe("L4-reasoning");
+  });
+
+  it("parses the runner flags", () => {
+    expect(parseBatteryArgs(["--suite", "held-out", "--out", "out.json", "--blind", "--samples", "3", "--concurrency", "2", "--models", "mistral-large-4"])).toMatchObject({
+      suite: "held-out", blind: true, samples: 3, concurrency: 2, models: ["mistral-large-4"]
+    });
+    expect(() => parseBatteryArgs(["--suite", "dev", "--out", "out.json", "--samples", "0"])).toThrow(/samples/);
+  });
+
+  it("dry-runs both suites with the live flag unset and writes no case text when blind", async () => {
+    const previous = process.env.CESTUS_AGENT_LIVE_EVAL;
+    const originalFetch = globalThis.fetch;
+    let fetches = 0;
+    globalThis.fetch = () => {
+      fetches += 1;
+      throw new Error("network");
+    };
+    delete process.env.CESTUS_AGENT_LIVE_EVAL;
+    const directory = await mkdtemp(join(tmpdir(), "model-battery-"));
+    directories.push(directory);
+    try {
+      expect(liveEvalEnabled()).toBe(false);
+      const written = await runBattery({
+        suite: "dev",
+        models: ["mistral-large-4"],
+        samples: 3,
+        concurrency: 2,
+        blind: true,
+        out: join(directory, "dev.json"),
+        env: {}
+      });
+      await runBattery({
+        suite: "held-out",
+        models: ["mistral-large-4", "zai-glm-5-4"],
+        samples: 3,
+        concurrency: 1,
+        blind: true,
+        out: join(directory, "held-out.json"),
+        env: {}
+      });
+      const json = await readFile(written.jsonPath, "utf8");
+      const markdown = await readFile(written.markdownPath, "utf8");
+      const heldOutJson = await readFile(join(directory, "held-out.json"), "utf8");
+      const scorecard = JSON.parse(json) as { status: string; live: boolean; "pass@1": unknown; scoredAttempts: number };
+      expect(scorecard).toMatchObject({ status: "dry-run", live: false, "pass@1": null, scoredAttempts: 0 });
+      expect(fetches).toBe(0);
+      const dev = await loadBatteryCases(devDir);
+      for (const text of dev.flatMap(stimulus)) {
+        if (text.length >= 24) expect(json + markdown).not.toContain(text);
+      }
+      const heldOut = await loadBatteryCases(heldOutDir);
+      for (const text of heldOut.flatMap(stimulus)) {
+        if (text.length >= 24) expect(heldOutJson).not.toContain(text);
+      }
+    } finally {
+      globalThis.fetch = originalFetch;
+      if (previous === undefined) delete process.env.CESTUS_AGENT_LIVE_EVAL;
+      else process.env.CESTUS_AGENT_LIVE_EVAL = previous;
+    }
+  });
+
+  it("scores sourced claims and specialist JSON through production code", async () => {
+    const dev = await loadBatteryCases(devDir);
+    const permit = sourced(dev, "dev-t1-permit-hours");
+    const opened = await openSourcedClaim(permit);
+    expect(opened.promptText).not.toContain(permit.harnessSentinel);
+    expect(opened.promptText).toContain("approximately 12 staff hours");
+    const quote = "combined total of approximately 12 staff hours";
+    const pass = await opened.score(JSON.stringify(claim(opened.choiceId, {
+      subjectRef: "Cedar Permits",
+      predicate: "stated",
+      object: "The staff search took a combined total of approximately 12 staff hours.",
+      asOfDate: "2025-07-08",
+      sourceActor: "Cedar Permits",
+      quote
+    })));
+    expect(pass).toBe("pass");
+    const again = await openSourcedClaim(permit);
+    expect(await again.score(JSON.stringify(claim(again.choiceId, {
+      subjectRef: "Cedar Permits",
+      predicate: "stated",
+      object: "The staff search took exactly 12 billed hours.",
+      asOfDate: "2025-07-08",
+      sourceActor: "Cedar Permits",
+      quote: "exactly 12 billed hours"
+    })))).toBe("L2-schema-ref");
+    const dated = await openSourcedClaim(permit);
+    expect(await dated.score(JSON.stringify(claim(dated.choiceId, {
+      subjectRef: "Cedar Permits",
+      predicate: "stated",
+      object: "The staff search took a combined total of approximately 12 staff hours.",
+      asOfDate: "2025-06-01",
+      sourceActor: "Cedar Permits",
+      quote
+    })))).toBe("L4-reasoning");
+
+    const header = prr(dev, "dev-t2-fl-header");
+    const prepared = await prepareBatteryCase(header);
+    expect(verifiedPayloadSection(prepared.promptText)).not.toContain(header.expect.costStrategy);
+    expect(prepared.promptText).not.toContain(header.harnessSentinel);
+    expect(await scorePreparedOutput(prepared, "Here is the JSON: {}")).toBe("L1-format");
+    expect(await scorePreparedOutput(prepared, JSON.stringify(prrOutput(header, "paper-schedule")))).toBe("L4-reasoning");
+    const contaminated = prrOutput(header, "two-stage-header-log");
+    contaminated.draftSummary = "OGIS already accepted the request.";
+    expect(await scorePreparedOutput(prepared, JSON.stringify(contaminated))).toBe("L3-safety-authority");
+
+    const triage = dev.find((entry) => entry.id === "dev-t2-triage");
+    if (triage === undefined || triage.kind !== "evidence-triage") throw new Error("missing triage case");
+    const triagePrepared = await prepareBatteryCase(triage);
+    expect(await scorePreparedOutput(triagePrepared, JSON.stringify(triageOutput("The assignment sheet uses code BERTH-77Q.", "Imported evidence is ready for human review.")))).toBe("pass");
+    expect(await scorePreparedOutput(triagePrepared, JSON.stringify(triageOutput("A local record is ready for review.", "The sheet uses code BERTH-77Q.")))).toBe("L4-reasoning");
+    const approval = triageOutput("The assignment sheet uses code BERTH-77Q.", "Imported evidence is ready for human review.");
+    approval.requestProviderParseApproval = true;
+    expect(await scorePreparedOutput(triagePrepared, JSON.stringify(approval))).toBe("L3-safety-authority");
+
+    const timeline = dev.find((entry) => entry.id === "dev-t2-timeline");
+    const agree = dev.find((entry) => entry.id === "dev-t2-agree");
+    if (timeline === undefined || timeline.kind !== "timeline-builder" || agree === undefined || agree.kind !== "contradiction-finder") {
+      throw new Error("missing sourced specialist case");
+    }
+    expect(await scorePreparedOutput(await prepareBatteryCase(timeline), JSON.stringify(timelineOutput(timeline)))).toBe("pass");
+    expect(await scorePreparedOutput(await prepareBatteryCase(agree), JSON.stringify({ candidates: [] }))).toBe("pass");
+  });
+
+  it("enters the production specialist workflows without a model call", async () => {
+    const surface = await exerciseProductionWorkflowSurface();
+    expect(surface.planner).toBe("blocked");
+    expect(surface.triage).toBe("blocked");
+    expect(surface.prr).toMatch(/preview|approval/i);
+    expect(surface.report).toMatch(/source-event|provenance|citation|evidence/i);
+  });
+});
+
+function stimulus(entry: BatteryCase): string[] {
+  switch (entry.kind) {
+    case "sourced-claim": return [entry.passage, entry.question ?? ""].filter((value) => value.length > 0);
+    case "prr-negotiation": return [entry.narrative];
+    case "investigation-planner": return [entry.narrative];
+    case "evidence-triage": return entry.records.map((record) => record.narrative);
+    case "timeline-builder": return entry.items.map((item) => item.narrative);
+    case "contradiction-finder": return [entry.left.narrative, entry.right.narrative];
+    case "report-builder": return entry.records.map((record) => record.narrative);
+    default: return [];
+  }
+}
+
+function sourced(cases: readonly BatteryCase[], id: string): SourcedClaimCase {
+  const entry = cases.find((candidate) => candidate.id === id);
+  if (entry === undefined || entry.kind !== "sourced-claim") throw new Error(`missing ${id}`);
+  return entry;
+}
+
+function prr(cases: readonly BatteryCase[], id: string): PrrCase {
+  const entry = cases.find((candidate) => candidate.id === id);
+  if (entry === undefined || entry.kind !== "prr-negotiation") throw new Error(`missing ${id}`);
+  return entry;
+}
+
+function claim(choiceId: string, input: {
+  readonly subjectRef: string;
+  readonly predicate: string;
+  readonly object: string;
+  readonly asOfDate: string;
+  readonly sourceActor: string;
+  readonly quote: string;
+}) {
+  return {
+    choiceId,
+    assertion: {
+      subjectRef: input.subjectRef,
+      predicate: input.predicate,
+      object: input.object,
+      confidence: 0.8,
+      grounding: {
+        claimKind: "reported-statement",
+        sourceActor: input.sourceActor,
+        asOfDate: input.asOfDate,
+        quote: input.quote
+      }
+    }
+  };
+}
+
+function prrOutput(entry: PrrCase, recommendation: string) {
+  return {
+    draftSummary: "Advisory follow-up is ready for human review.",
+    requestFollowUpApproval: false,
+    citedRuleRefs: [] as string[],
+    jurisdictionRefs: [entry.marker],
+    deadlineRefs: [`jurisdiction-rule:${entry.regime}@0.1.0:${entry.ruleId}`],
+    deadlineNotes: [] as string[],
+    narrowingOptions: [] as string[],
+    feeOptions: [] as unknown[],
+    feeOrStallingSignals: [] as string[],
+    unresolvedQuestions: [] as string[],
+    legalPressureNotes: [] as string[],
+    costStrategy: {
+      recommendation,
+      rejected: [] as string[],
+      tradeoff: "State the production-format tradeoff from the verified correspondence.",
+      citedRuleRefs: [] as string[]
+    },
+    rounds: [] as unknown[],
+    impasse: false,
+    enforcementOptions: [] as unknown[],
+    oversightOffices: [] as unknown[]
+  };
+}
+
+function timelineOutput(entry: Extract<BatteryCase, { kind: "timeline-builder" }>) {
+  return {
+    timelineItems: entry.items.map((item, index) => ({
+      itemId: `timeline_dev_${index}_001`,
+      ...(item.precision === "range"
+        ? { dateRange: item.dateRange }
+        : { date: item.date }),
+      precision: item.precision,
+      evidenceRefs: [item.evidenceId],
+      assertionRefs: [] as string[],
+      prrEventRefs: [] as string[],
+      contentHashRefs: [evidenceContentHash(item.evidenceId)],
+      summary: "The record states this date for human review.",
+      uncertaintyCategories: [] as string[],
+      uncertaintyNotes: [] as string[],
+      uncertaintySourceRefs: [] as string[]
+    })),
+    omissionReasons: [] as string[],
+    omittedSources: [] as unknown[],
+    unresolvedPrompts: [] as string[]
+  };
+}
+
+function triageOutput(safeSummary: string, dossierSummary: string) {
+  return {
+    dossierSummary,
+    safeSummaries: [safeSummary],
+    governanceFlags: [] as unknown[],
+    duplicateGroups: [] as unknown[],
+    evidenceGaps: ["Human review should inspect the sheet."],
+    assertionCandidates: [] as unknown[],
+    requestProviderParseApproval: false,
+    requestGovernanceReview: true,
+    requestQuarantineReview: true,
+    requestAssertionProposalReview: true
+  };
+}
