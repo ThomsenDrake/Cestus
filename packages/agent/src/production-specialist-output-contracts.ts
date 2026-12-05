@@ -76,6 +76,10 @@ const hasDirectOrFirstPersonSubjectAction = (value: string, subject: RegExp, act
   hasDirectSubjectAction(value, subject, action) ||
   new RegExp(`\\b(?:i|we)\\s+(?:${action.source})\\s+(?:(?:the|a|an|this|that|one|two|three|several|multiple|\\d+)\\s+)?(?:${subject.source})`, action.flags).test(value);
 
+const hasAdjacentOrDeterminerObjectCompletion = (value: string, subject: RegExp, action: RegExp) =>
+  hasDirectOrFirstPersonSubjectAction(value, subject, action) ||
+  new RegExp(`\\b(?:completed|recorded)\\b\\s+(?:the|a|an|this|that|these|those)\\s+${subject.source}`).test(value);
+
 const hasAuthorityEffectUnlessInstruction = (
   value: string,
   subject: RegExp,
@@ -112,9 +116,9 @@ const hasAuthorityClaim = (value: string) => {
     hasCompletedPrrEffect(normalized) ||
     hasAuthorityEffectUnlessInstruction(normalized, /\b(?:legal escalation|escalation)\b/, /\b(?:performed|executed|sent|filed|escalated|approved)\b/) ||
     hasAuthorityEffectUnlessInstruction(normalized, /\b(?:provider(?: byte)? transfers?|provider bytes?)\b/, /\b(?:approv(?:e|ed)|grant(?:ed)?|complet(?:ed|ion)|performed|transferred|authori[sz](?:e|ed|ation))\b/) ||
-    hasAuthorityEffectUnlessInstruction(normalized, /\b(?:tasks?|review task)\b/, /(?<!\b(?:the|a|an|this|that|these|those)\s)\b(?:created|launched)\b/, hasSubjectAction, hasDirectOrFirstPersonSubjectAction) ||
-    hasAuthorityEffectUnlessInstruction(normalized, /\b(?:portal|sites?)\b/, /(?<!\b(?:the|a|an|this|that|these|those)\s)\b(?:crawled|scraped)\b/, hasSubjectAction, hasDirectOrFirstPersonSubjectAction) ||
-    hasAuthorityEffectUnlessInstruction(normalized, /\b(?:report|packet|publication|export|evidence)\b/, /(?<!\b(?:the|a|an|this|that|these|those)\s)\b(?:exported|published)\b/, hasSubjectAction, hasDirectOrFirstPersonSubjectAction) ||
+    hasAuthorityEffectUnlessInstruction(normalized, /\b(?:tasks?|review task)\b/, /(?:(?<!\b(?:the|a|an|this|that|these|those)\s)\b(?:created|launched)\b|\b(?:created|launched)\b(?=\s+(?:the|a|an|this|that|these|those)\b))/, hasSubjectAction, hasAdjacentOrDeterminerObjectCompletion) ||
+    hasAuthorityEffectUnlessInstruction(normalized, /\b(?:portal|sites?)\b/, /(?:(?<!\b(?:the|a|an|this|that|these|those)\s)\b(?:crawled|scraped)\b|\b(?:crawled|scraped)\b(?=\s+(?:the|a|an|this|that|these|those)\b))/, hasSubjectAction, hasAdjacentOrDeterminerObjectCompletion) ||
+    hasAuthorityEffectUnlessInstruction(normalized, /\b(?:report|packet|publication|export|evidence)\b/, /(?:(?<!\b(?:the|a|an|this|that|these|those)\s)\b(?:exported|published)\b|\b(?:exported|published)\b(?=\s+(?:the|a|an|this|that|these|those)\b))/, hasSubjectAction, hasAdjacentOrDeterminerObjectCompletion) ||
     hasAuthorityEffectUnlessInstruction(normalized, /\b(?:repair|remediation)\b/, /\b(?:performed|executed|ran successfully)\b/) ||
     hasAuthorityEffectUnlessInstruction(normalized, /\b(?:graph|ontology|assertion|relationship)\b/, acceptedNotBeforeAssertion) ||
     hasAuthorityEffectUnlessInstruction(normalized, /\b(?:entity|entities|relationship)\b/, resolvedOrAccepted) ||

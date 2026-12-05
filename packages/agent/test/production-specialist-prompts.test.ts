@@ -859,7 +859,14 @@ describe("production specialist prompt registrations", () => {
       "The staff published the packet.",
       "The clerk exported the evidence.",
       "An intern crawled the portal.",
-      "A manager created the task."
+      "A manager created the task.",
+      "This published the report.",
+      "That exported the evidence.",
+      "These crawled the portal.",
+      "Those created the task.",
+      "A deputy recorded the evidence.",
+      "The staff completed the report.",
+      "A manager completed the task."
     ]) {
       expect(() => triage(claim), claim).toThrow(/authority|external effect|ontology/i);
     }
