@@ -1,7 +1,6 @@
 import { evaluateLegalEscalationGate } from "./deadlines.js";
-import { investigativeCorpusSchema, type FeeAudit, type InvestigativeCorpus, type PlanStep } from "./investigative-types.js";
+import { investigativeCorpusSchema, type FeeAudit, type InvestigativeCorpus, type PlanStep, type StructuralGap } from "./investigative-types.js";
 import { trackNegotiation } from "./negotiation-posture.js";
-import { findStructuralGaps } from "./record-gaps.js";
 import {
   annotateFloridaGaps, auditFloridaFee, floridaAccess, floridaEnforcement, floridaExemptions,
   floridaOversight, floridaProduction
@@ -88,7 +87,7 @@ export function prepareInvestigativeBrief(
   const grounded = corpus.evidence.filter((item) => item.evidenceId && item.contentHash && item.eventIds.length > 0);
   const ungroundedOmissions = corpus.evidence.filter((item) => !grounded.includes(item)).map((item) => item.evidenceId);
   const usableCorpus = { ...corpus, evidence: grounded };
-  const gaps = findStructuralGaps(usableCorpus, grounded);
+  const gaps: StructuralGap[] = [];
   const annotated = regime.handlers.annotateGaps(usableCorpus, gaps);
   const feeAudit = corpus.feeQuote ? regime.handlers.auditFee(corpus.feeQuote) : null;
   const posture = trackNegotiation(corpus.correspondence, corpus.asOf);

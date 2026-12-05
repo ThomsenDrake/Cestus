@@ -7,7 +7,7 @@ import {
   type prepareSourcedInvestigationOntologyActions
 } from "./sourced-investigation-ontology-gateway.js";
 
-export const residentPlanChoiceSafetyCap = 16;
+export const residentPlanChoiceSafetyCap = 64;
 
 export function assertResidentPlanChoices(ids: readonly string[]): void {
   if (

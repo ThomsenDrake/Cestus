@@ -116,7 +116,7 @@ import {
   createSourcedInvestigationSpecialistRunner,
   type UntrustedSpecialistRunner
 } from "./agent-runtime-specialist-runners.js";
-import { createFixtureHelixReadClient } from "../../agent/fixtures/fixture-helix-read-client.js";
+import type { HelixReadClient } from "../../helix-contrib/src/index.js";
 import { registerLocalRuntimeSelectedPrrContextPacks } from "./agent-prr-context-packs.js";
 import { serializeMountedTaskArtifactEffect } from "./mounted-task-effect-coordination.js";
 import { createLocalAgentProviderConfiguration } from "./agent-provider-readiness.js";
@@ -1905,12 +1905,14 @@ async function runMountedAdvisoryTaskInternal(
   const prrRequestEvent = input.runType === "prr-negotiation"
     ? exactMountedPrrRequestEvent(contextEvents, input.prrRequestId!)
     : undefined;
+  const corpusPassages: { evidenceId: string; text: string; contentHash: string }[] = [];
   const contextRegistry = createMountedEvidenceTriageContextRegistry({
     authority,
     taskId: input.taskId,
     evidence,
     events: contextEvents,
-    now: operationNow
+    now: operationNow,
+    corpusPassages
   });
   if (input.runType === "investigation-planner") {
     if (priorTimelineDraft === undefined) {
@@ -2072,26 +2074,16 @@ async function runMountedAdvisoryTaskInternal(
     },
     mountedPromptReadbackWitness: promptReadback.witness
   });
-    return Object.freeze({ commonResolution, prrRequestEvent, contextEvents });
+    return Object.freeze({ commonResolution, prrRequestEvent, contextEvents, corpusPassages });
   };
   const mounted = input.runType === "investigation-planner"
     ? await createMountedInvestigationPlannerSpecialistRunner({
         resolve: async () => {
           const prepared = await prepareCommonResolution();
-          const mountedEvidenceNarrative = "Mounted evidence metadata is bound for local triage.";
           return Object.freeze({
             ...prepared.commonResolution,
             investigationId: input.investigationId!,
-            corpusClient: createFixtureHelixReadClient(evidence.map((item) => ({
-              label: "Passage",
-              row: {
-                stableKey: `passage:${item.evidenceId}`,
-                _db: "ws_local_corpus",
-                text: mountedEvidenceNarrative,
-                evidenceId: item.evidenceId,
-                contentHash: item.contentHash
-              }
-            })))
+            corpusClient: mountedEvidenceCorpusClient(prepared.corpusPassages)
           });
         }
       }).dispatch({ dispatch, retryGeneration, handoff: issued })
@@ -2100,7 +2092,7 @@ async function runMountedAdvisoryTaskInternal(
           const prepared = await prepareCommonResolution();
           return Object.freeze({
             ...prepared.commonResolution,
-            corpusClient: createFixtureHelixReadClient([]),
+            corpusClient: mountedEvidenceCorpusClient(prepared.corpusPassages),
             prrRequestId: input.prrRequestId!,
             correspondenceId: input.correspondenceId!,
             jurisdictionRuleRefs: Object.freeze([...(input.jurisdictionRuleRefs ?? [])]),
@@ -4951,12 +4943,48 @@ function sameExactStringSet(left: readonly string[], right: readonly string[]): 
     left.length === right.length && left.every((value) => right.includes(value));
 }
 
+async function mountedEvidencePassageText(
+  authority: { readSourceArtifact(contentHash: ContentHash): Promise<Buffer> },
+  contentHash: ContentHash,
+  evidenceId: string,
+  sink?: { evidenceId: string; text: string; contentHash: string }[]
+): Promise<string> {
+  let text = `Evidence ${evidenceId} is mounted for local triage.`;
+  try {
+    const decoded = (await authority.readSourceArtifact(contentHash)).toString("utf8").replace(/\u0000/g, "").replace(/\s+/g, " ").trim();
+    if (decoded.length >= 8 && !decoded.includes("\uFFFD")) text = decoded.slice(0, 2_000);
+  } catch {
+    text = `Evidence ${evidenceId} is mounted for local triage.`;
+  }
+  sink?.push({ evidenceId, text, contentHash });
+  return text;
+}
+
+function mountedEvidenceCorpusClient(
+  passages: readonly { evidenceId: string; text: string; contentHash: string }[]
+): HelixReadClient {
+  const rows = passages.map((passage) => ({
+    $label: "Passage",
+    stableKey: `passage:${passage.evidenceId}`,
+    _db: "ws_local_corpus",
+    text: passage.text,
+    evidenceId: passage.evidenceId,
+    contentHash: passage.contentHash
+  }));
+  return {
+    async executeRead<R>(): Promise<R> {
+      return { passages: rows, nodes: rows } as R;
+    }
+  };
+}
+
 function createMountedEvidenceTriageContextRegistry(input: {
   readonly authority: MountedTaskAuthority;
   readonly taskId: string;
   readonly evidence: readonly EvidenceBinding[];
   readonly events: readonly KnowledgeEvent[];
   readonly now: () => string;
+  readonly corpusPassages?: { evidenceId: string; text: string; contentHash: string }[];
 }) {
   const registry = createContextPackRegistry();
   const investigativeScope = Object.freeze({ kind: "task" as const, id: input.taskId });
@@ -5027,7 +5055,7 @@ function createMountedEvidenceTriageContextRegistry(input: {
     },
     evidenceReader: {
       readEvidenceByIds: async ({ evidenceIds, contentHashes }) => {
-        return evidenceIds.map((evidenceId, index): InvestigativeEvidenceRow => {
+        return Promise.all(evidenceIds.map(async (evidenceId, index): Promise<InvestigativeEvidenceRow> => {
           const binding = input.evidence.find((candidate) => candidate.evidenceId === evidenceId);
           if (binding === undefined || binding.contentHash !== contentHashes[index]) {
             throw mountedConflict("Evidence context no longer matches the mounted source binding.");
@@ -5043,9 +5071,9 @@ function createMountedEvidenceTriageContextRegistry(input: {
             occurrenceIds: binding.occurrenceIds,
             parseJobs: Object.freeze([]),
             governanceTags: Object.freeze([]),
-            safeNarrative: "Mounted evidence metadata is bound for local triage."
+            safeNarrative: await mountedEvidencePassageText(input.authority, binding.contentHash, binding.evidenceId, input.corpusPassages)
           });
-        });
+        }));
       }
     },
     graphReader: {

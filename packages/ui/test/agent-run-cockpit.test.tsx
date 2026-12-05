@@ -19,7 +19,9 @@ import {
   runPrrNegotiationWorkflow
 } from "../../agent/src/index.js";
 import { registerContextPackPayloadParserAuthority } from "../../agent/src/context-packs.js";
-import { withStatutoryAuditSignals } from "../../agent/src/investigative-specialist-tools.js";
+import { buildPrrReadModelContextPack } from "../../agent/src/prr-context-packs.js";
+import { validateKnowledgeEvent, type KnowledgeEvent } from "../../ontology/src/contracts.js";
+import { buildPrrProjection, projectPrrRequests } from "../../prr/src/projection.js";
 import {
   createMountedProductionPromptReadbackAuthority,
   issueMountedProductionPromptReadback
@@ -175,39 +177,7 @@ describe("AgentRunCockpit", () => {
     const materialStore = { get: readHash };
     const manifestStore = { get: async (hash: `sha256:${string}`) => Buffer.from(await blobStore.get(hash)) };
     const rule = "jurisdiction-rule:florida-public-records@0.1.0:rule_fl_copying_001";
-    const prrPayload = withStatutoryAuditSignals({
-      schemaVersion: "prr-read-model-context.v1",
-      scope: { kind: "prr-request", id: "prr_req_001" },
-      lifecycle: { status: "sent", agencyName: "example county", jurisdictionPack: { name: "florida-public-records", version: "0.1.0" } },
-      requestStream: { requestCreatedEventId: "evt_prr_created_001", streamHeadEventId: "evt_prr_initial_sent_001", streamHighWaterMark: 1, sourceEventIds: ["evt_prr_created_001", "evt_prr_initial_sent_001"] },
-      deadline: null,
-      fee: {
-        amountCents: 1_800_000,
-        currency: "usd",
-        challenged: true,
-        itemized: false,
-        requesterCategory: "other",
-        evidenceIds: ["ev_fee_001"],
-        rateRole: "general-counsel",
-        reviewHours: 120,
-        hourlyRateCents: 15_000,
-        format: "email-body-review",
-        emailsReviewed: 6000,
-        extensiveUseAsserted: true
-      },
-      narrowing: null,
-      correspondence: { outbound: [], inbound: [] },
-      correspondenceHistory: [
-        { eventId: "evt_prr_created_001", direction: "outbound", correspondenceId: "corr_prr_001", subject: "request for the mailbox export", occurredAt: "2026-06-01T12:00:00.000Z" },
-        { eventId: "evt_prr_initial_sent_001", direction: "inbound", correspondenceId: "corr_prr_002", subject: "counsel-rate quote for 6000 email bodies", occurredAt: "2026-06-20T12:00:00.000Z" }
-      ],
-      production: { batches: [], evidenceIds: ["ev_fee_001"], exemptions: [], denial: null, appeal: null, stalling: { possible: false, confirmed: false, signals: [] }, escalation: null },
-      diagnostics: [],
-      gates: [],
-      sourceRefs: { correspondence: [], evidence: [] },
-      omissions: [],
-      jurisdiction_florida_public_records_001: rule
-    }, "florida-public-records");
+    const prrPayload = projectedNegotiationReadModel();
     const payloads: Record<string, AgentContextPackJsonValue> = {
       "prr-read-model.v1": prrPayload as AgentContextPackJsonValue,
       "jurisdiction-pack-summary.v1": {
@@ -923,4 +893,139 @@ function cockpitFixtureWithOptions(input: {
     ],
     specialists: specialistsWithVisibleBlockers
   });
+}
+
+function projectedNegotiationReadModel() {
+  const events = cockpitPrrLedgerEvents();
+  for (const event of events) {
+    const parsed = validateKnowledgeEvent(event);
+    if (!parsed.success) throw new Error(parsed.error.message);
+  }
+  const projection = buildPrrProjection(events);
+  const request = projectPrrRequests(events).get("prr_req_001");
+  if (request === undefined) throw new Error("projected request missing");
+  const timeline = projection.timelineForRequest("prr_req_001");
+  const sourceEventIds = timeline.map((entry) => entry.eventId);
+  return buildPrrReadModelContextPack({
+    generatedAt: "2026-07-10T01:00:00.000Z",
+    scope: { kind: "prr-request", id: "prr_req_001" },
+    request,
+    timeline,
+    requestStream: {
+      requestCreatedEventId: sourceEventIds[0]!,
+      streamHeadEventId: sourceEventIds[sourceEventIds.length - 1]!,
+      streamHighWaterMark: timeline.length,
+      sourceEventIds
+    },
+    projectionHighWaterMark: timeline.length,
+    workspace: { totalPrrRequestCount: 1 },
+    correspondenceHashes: [{
+      id: "corr_prr_001_body",
+      contentHash: "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+      sourceEventId: "evt_prr_initial_sent_001"
+    }],
+    evidenceHashes: [{
+      id: "ev_fee_001",
+      contentHash: "sha256:3333333333333333333333333333333333333333333333333333333333333333",
+      sourceEventId: "evt_prr_reply_001"
+    }],
+    gates: [],
+    sizeBudgetBytes: 262_144
+  }).payload;
+}
+
+function cockpitPrrLedgerEvents(): KnowledgeEvent[] {
+  const context = {
+    actor: { id: "actor_system", kind: "system" as const, label: "cockpit projection" },
+    occurredAt: "2026-06-01T12:00:00.000Z",
+    correlationId: "corr_cockpit_prr",
+    coreVersion: "0.1.0",
+    packVersions: { core: "0.1.0", "florida-public-records": "0.1.0" }
+  };
+  const pack = { name: "florida-public-records", version: "0.1.0" };
+  return [
+    {
+      id: "evt_prr_created_001",
+      type: "prr.request.created",
+      version: 1,
+      streamId: "prr_req_001",
+      sequence: 1,
+      context,
+      payload: {
+        prrRequestId: "prr_req_001",
+        jurisdictionPack: pack,
+        agency: { name: "example county" },
+        requester: { name: "example requester" },
+        requestText: "the county quoted a counsel-rate review of 6000 email bodies",
+        status: "draft"
+      }
+    },
+    {
+      id: "evt_prr_fee_001",
+      type: "prr.fee.estimated",
+      version: 1,
+      streamId: "prr_req_001",
+      sequence: 2,
+      context: { ...context, occurredAt: "2026-06-20T12:00:00.000Z", causationId: "evt_prr_created_001" },
+      payload: {
+        prrRequestId: "prr_req_001",
+        amountCents: 1_800_000,
+        currency: "USD",
+        sourceEvidenceId: "ev_fee_001",
+        evidenceIds: ["ev_fee_001"],
+        requesterCategory: "other",
+        rateRole: "general-counsel",
+        reviewHours: 120,
+        hourlyRateCents: 15_000,
+        format: "email-body-review",
+        emailsReviewed: 6000,
+        extensiveUseAsserted: true,
+        itemized: false
+      }
+    },
+    {
+      id: "evt_prr_initial_sent_001",
+      type: "prr.request.sent",
+      version: 1,
+      streamId: "prr_req_001",
+      sequence: 3,
+      context: {
+        ...context,
+        actor: { id: "actor_investigator", kind: "human" as const, label: "investigator" },
+        occurredAt: "2026-06-01T12:00:00.000Z",
+        causationId: "evt_prr_created_001"
+      },
+      payload: {
+        prrRequestId: "prr_req_001",
+        correspondenceId: "corr_prr_001",
+        provider: "gmail",
+        providerMessageId: "msg_prr_001",
+        idempotencyKey: "idem_prr_001",
+        subject: "request for the mailbox export",
+        bodyHash: "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+        attachmentEvidenceIds: [],
+        sentAt: "2026-06-01T12:00:00.000Z",
+        approvedBy: "actor_investigator",
+        rawMetadata: {}
+      }
+    },
+    {
+      id: "evt_prr_reply_001",
+      type: "prr.correspondence.received",
+      version: 1,
+      streamId: "prr_req_001",
+      sequence: 4,
+      context: { ...context, occurredAt: "2026-06-20T12:00:00.000Z", causationId: "evt_prr_initial_sent_001" },
+      payload: {
+        prrRequestId: "prr_req_001",
+        correspondenceId: "corr_prr_002",
+        provider: "gmail",
+        providerMessageId: "msg_prr_002",
+        subject: "counsel-rate quote for 6000 email bodies",
+        from: { name: "example county" },
+        receivedAt: "2026-06-20T12:00:00.000Z",
+        evidenceIds: ["ev_fee_001"]
+      }
+    }
+  ] as KnowledgeEvent[];
 }

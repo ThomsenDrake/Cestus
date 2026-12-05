@@ -2,7 +2,8 @@ import { createHash } from "node:crypto";
 import type { HelixReadClient } from "../../helix-contrib/src/index.js";
 import { assertAgentSecretSafeText } from "./secret-safety.js";
 import { investigationHarnessReadRequest } from "./investigation-harness.js";
-import { queryHelixPassages, toHelixQueryReport, type HelixPassageHit } from "../../ontology/src/helix-text-query.js";
+import { queryHelixPassages, readHelixPassageTexts, toHelixQueryReport, type HelixPassageHit } from "../../ontology/src/helix-text-query.js";
+import { evaluateLegalEscalationGate, type CitedRule } from "../../prr/src/deadlines.js";
 import { floridaAccess, floridaEnforcement, floridaExemptions, floridaOversight, floridaProduction, auditFloridaFee } from "../../prr/src/regimes/florida.js";
 import { auditFoiaFee, foiaAccess, foiaEnforcement, foiaExemptions, foiaOversight, foiaProduction } from "../../prr/src/regimes/foia.js";
 import { investigativeCorpusSchema, type FeeAudit, type FeeQuote, type InvestigativeCorpus } from "../../prr/src/investigative-types.js";
@@ -58,11 +59,12 @@ export function bindDeterministicFeeAudit(
   return { regimeId: packName, feeAuditRef: hashAudit(audit), audit };
 }
 
-export function corpusReadWithoutSearchTerms(input: {
+export async function corpusReadWithoutSearchTerms(input: {
   readonly runId: string;
   readonly taskId: string;
   readonly databaseName: string;
-}): CorpusReadBinding {
+  readonly client: HelixReadClient;
+}): Promise<CorpusReadBinding> {
   const request = investigationHarnessReadRequest({
     toolRequestId: `toolreq_${input.runId}_corpus`,
     residentAgentId: "agent_default",
@@ -70,7 +72,18 @@ export function corpusReadWithoutSearchTerms(input: {
     runId: input.runId,
     databaseName: input.databaseName
   });
-  return { harnessToolId: request.toolId, helixReportHitCount: 0, hits: [] };
+  const passages = await readHelixPassageTexts(input.client, input.databaseName);
+  const hits: HelixPassageHit[] = passages.map((passage) => ({
+    passageId: passage.passageId,
+    locator: passage.locator,
+    snippet: passage.text,
+    documentId: null,
+    evidenceId: passage.evidenceId,
+    contentHash: passage.contentHash,
+    sourceCollectionId: null,
+    agencyName: null
+  }));
+  return { harnessToolId: request.toolId, helixReportHitCount: hits.length, hits };
 }
 
 export async function bindCorpusRead(input: {
@@ -135,9 +148,6 @@ export function withStatutoryAuditSignals<T extends object>(
   for (const finding of binding.audit.findings) {
     signals.push({ kind: `statutory-${finding.code}`, explanation: finding.explanation });
   }
-  if (binding.audit.recommendation.length > 0) {
-    signals.push({ kind: "statutory-fee-audit-recommendation", explanation: binding.audit.recommendation });
-  }
   return {
     ...payload,
     production: {
@@ -181,7 +191,12 @@ export function residentStatutoryReview(
       promptSentences: safeReviewLines(feeFindings),
       oversight: [],
       enforcementOptions: [],
-      blockedGates: blockedGates({ approvalWaiting: false, impasse: false, filingBlocked: florida, legalReady: false }),
+      blockedGates: blockedGates({
+        sendApproved: sendApprovedFromPacks(packs),
+        impasse: false,
+        filingBlocked: florida,
+        legalReady: legalReadyFromPacks(packs)
+      }),
       filingBlocked: florida,
       impasse: false,
       addressee: "records custodian"
@@ -198,16 +213,19 @@ export function residentStatutoryReview(
     ? (florida ? floridaOversight(corpus, posture) : foiaOversight(corpus, posture))
     : null;
   const filingBlocked = florida && enforcement?.filingBlocked === true;
+  const exemptionLines = exemptions.map((finding) => finding.explanation).filter((text) => text.length > 0);
+  const productionLines = [production.recommendation, production.rationale].filter((text) => text.length > 0);
+  const reviewFindings = safeReviewLines([...feeFindings, ...exemptionLines, ...productionLines]).slice(0, 12);
   return {
-    feeFindings: safeReviewLines(feeFindings),
+    feeFindings: reviewFindings,
     promptSentences: safeReviewLines(feeFindings),
     oversight: safeReviewLines(oversight?.offices.map((office) => office.office) ?? []).slice(0, 12),
     enforcementOptions: safeReviewLines(enforcement?.options.map((option) => option.title) ?? []).slice(0, 12),
     blockedGates: blockedGates({
-      approvalWaiting: false,
+      sendApproved: sendApprovedFromPacks(packs),
       impasse: access.impasse,
       filingBlocked,
-      legalReady: false
+      legalReady: legalReadyFromPacks(packs)
     }),
     filingBlocked,
     impasse: access.impasse,
@@ -227,16 +245,78 @@ function safeReviewLines(values: readonly string[]): string[] {
 }
 
 function blockedGates(input: {
-  readonly approvalWaiting: boolean;
+  readonly sendApproved: boolean;
   readonly impasse: boolean;
   readonly filingBlocked: boolean;
   readonly legalReady: boolean;
 }): readonly string[] {
-  const gates = ["send is blocked until a human approves."];
+  const gates: string[] = [];
+  if (!input.sendApproved) gates.push("send is blocked until a human approves.");
   if (!input.legalReady) gates.push("legal escalation is not ready.");
   if (input.impasse) gates.push("the file is at impasse and no external filing is authorized.");
   if (input.filingBlocked) gates.push("section 119.12 filing is blocked while improper purpose is unanswered.");
   return gates;
+}
+
+function gateReady(
+  packs: readonly { readonly ref: { readonly contextPackId: string }; readonly payload: unknown }[],
+  kind: "send" | "legal-escalation"
+): boolean | undefined {
+  const readModel = record(packs.find((pack) => pack.ref.contextPackId === "prr-read-model.v1")?.payload);
+  const gates = Array.isArray(readModel?.gates) ? readModel.gates : [];
+  const gate = gates.map((entry) => record(entry)).find((entry) => entry?.kind === kind);
+  if (gate === undefined) return undefined;
+  return gate.ready === true && gate.locked !== true;
+}
+
+function sendApprovedFromPacks(
+  packs: readonly { readonly ref: { readonly contextPackId: string }; readonly payload: unknown }[]
+): boolean {
+  return gateReady(packs, "send") === true;
+}
+
+function legalReadyFromPacks(
+  packs: readonly { readonly ref: { readonly contextPackId: string }; readonly payload: unknown }[]
+): boolean {
+  const recorded = gateReady(packs, "legal-escalation");
+  if (recorded !== undefined) return recorded;
+  const readModel = record(packs.find((pack) => pack.ref.contextPackId === "prr-read-model.v1")?.payload);
+  const scope = record(readModel?.scope);
+  const prrRequestId = typeof scope?.id === "string" ? scope.id : undefined;
+  if (prrRequestId === undefined || !/^prr_[A-Za-z0-9_-]+$/.test(prrRequestId)) return false;
+  const deadline = record(readModel?.deadline);
+  const stalling = record(record(readModel?.production)?.stalling);
+  const escalation = record(record(readModel?.production)?.escalation);
+  const evidenceIds = evidenceIdsOf(record(readModel?.fee)?.evidenceIds) ?? [];
+  const userConfirmedEscalation = escalation?.userConfirmed === true || escalation?.confirmed === true;
+  try {
+    return evaluateLegalEscalationGate({
+      prrRequestId,
+      hasConfirmedDeadlineBasis: deadline?.source === "confirmed",
+      hasUserConfirmedStalling: stalling?.confirmed === true,
+      citedRules: citedRulesFromPacks(packs),
+      evidenceIds: [...evidenceIds],
+      userConfirmedEscalation
+    }).ready;
+  } catch {
+    return false;
+  }
+}
+
+function citedRulesFromPacks(
+  packs: readonly { readonly ref: { readonly contextPackId: string }; readonly payload: unknown }[]
+): CitedRule[] {
+  const jurisdiction = record(packs.find((pack) => pack.ref.contextPackId === "jurisdiction-pack-summary.v1")?.payload);
+  const name = typeof jurisdiction?.packName === "string" ? jurisdiction.packName : "";
+  const version = typeof jurisdiction?.packVersion === "string" ? jurisdiction.packVersion : "";
+  const cited = Array.isArray(jurisdiction?.citedRules) ? jurisdiction.citedRules : [];
+  return cited.flatMap((entry) => {
+    const row = record(entry);
+    const label = typeof row?.label === "string" ? row.label : "";
+    const citation = typeof row?.citation === "string" ? row.citation : "";
+    if (name.length === 0 || version.length === 0 || label.length === 0 || citation.length === 0) return [];
+    return [{ jurisdictionPack: { name, version }, label, citation }];
+  });
 }
 
 function corpusFromPacks(
@@ -274,25 +354,34 @@ function corpusFromPacks(
     const row = record(entry);
     const occurredAt = typeof row?.occurredAt === "string" ? row.occurredAt.slice(0, 10) : undefined;
     const subject = typeof row?.subject === "string" ? row.subject : undefined;
-    if (occurredAt === undefined || subject === undefined || !/^\d{4}-\d{2}-\d{2}$/.test(occurredAt)) return [];
+    const posture = correspondencePosture(row?.posture);
+    if (occurredAt === undefined || subject === undefined || posture === undefined || !/^\d{4}-\d{2}-\d{2}$/.test(occurredAt)) return [];
     return [{
       roundId: `round_pack_${index + 1}`,
       direction: row?.direction === "outbound" ? "outbound" as const : "inbound" as const,
       occurredOn: occurredAt,
-      posture: "request" as const,
+      posture,
       summary: subject,
       evidenceIds: evidenceItems.slice(0, 1).map((item) => item.evidenceId)
     }];
   }).filter((round) => round.evidenceIds.length > 0);
-  const asOf = correspondence[0]?.occurredOn;
+  const recordedKind = typeof lifecycle?.agencyKind === "string"
+    ? lifecycle.agencyKind
+    : typeof record(readModel?.agency)?.kind === "string"
+      ? record(readModel?.agency)?.kind as string
+      : undefined;
+  const generatedAt = typeof readModel?.generatedAt === "string" && /^\d{4}-\d{2}-\d{2}/.test(readModel.generatedAt)
+    ? readModel.generatedAt.slice(0, 10)
+    : undefined;
+  const asOf = correspondence.map((round) => round.occurredOn).sort().at(-1) ?? generatedAt;
   const anchor = evidenceItems[0];
-  if (asOf === undefined || anchor === undefined) return undefined;
+  if (asOf === undefined || anchor === undefined || recordedKind === undefined) return undefined;
   const parsed = investigativeCorpusSchema.safeParse({
     investigationId: `inv_${anchor.evidenceId}`,
     jurisdictionId: packName,
     agency: {
       name: agencyName,
-      kind: packName === "florida-public-records" ? "florida-county-department" : "federal-agency"
+      kind: recordedKind
     },
     asOf,
     evidence: evidenceItems,
@@ -359,6 +448,18 @@ function rateRole(value: unknown): FeeQuote["rateRole"] | undefined {
 function format(value: unknown): FeeQuote["format"] | undefined {
   return value === "native-electronic" || value === "paper-print" || value === "pdf-review" || value === "email-body-review" || value === "email-header-log" || value === "unspecified"
     ? value
+    : undefined;
+}
+
+const correspondencePostureValues = new Set([
+  "request", "acknowledgment", "vague-delay", "fee-quote", "narrowing-offer", "exemption-claim",
+  "precondition", "refusal", "production", "contractor-deflection", "device-denial", "format-pivot",
+  "deadline-extension", "clarification"
+]);
+
+function correspondencePosture(value: unknown) {
+  return typeof value === "string" && correspondencePostureValues.has(value)
+    ? value as "fee-quote"
     : undefined;
 }
 

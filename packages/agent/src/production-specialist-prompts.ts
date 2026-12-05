@@ -130,6 +130,12 @@ const canonicalProductionPromptTemplateMaterial: CanonicalProductionPromptTempla
         feeOrStallingSignals: [],
         unresolvedQuestions: [],
         legalPressureNotes: [],
+        costStrategy: {
+          recommendation: "paper-schedule",
+          rejected: [],
+          tradeoff: "State the production-format tradeoff from the verified fee and correspondence.",
+          citedRuleRefs: ["rule_context_ref_001"]
+        },
         rounds: [],
         impasse: false,
         enforcementOptions: [],
@@ -137,7 +143,7 @@ const canonicalProductionPromptTemplateMaterial: CanonicalProductionPromptTempla
       },
       guidance: [
         "Use exact cited rule refs from verified jurisdiction-pack-summary.v1 context, preferring a Cited rule ruleRef value; leave citedRuleRefs empty rather than inventing or copying citation prose.",
-        "costStrategy is not in the skeleton because its recommendation has to be taken from the fee-audit recommendation. Include it in the returned object.",
+        "costStrategy is required. costStrategy.recommendation is required and is one of six production formats, chosen from the verified fee, correspondence, and evidence: native-electronic is a native electronic file; native-trough is the full native table the agency keeps; two-stage-header-log is headers before message bodies; staged-series is one missing series at a time; inspect-before-copying is inspection before copies; paper-schedule is a paper copy. Also record rejected, tradeoff, and citedRuleRefs. Replace the skeleton recommendation; it only shows the field.",
         "draftSummary must be advisory draft language for human review. Do not claim that a follow-up, send, or legal escalation occurred.",
         "requestFollowUpApproval is a boolean; set true only when verified context supports asking a human to approve the domain-supplied follow-up draft.",
         "The runtime binds feeAuditRef to the deterministic fee-audit hash. Do not invent that hash.",
@@ -145,10 +151,6 @@ const canonicalProductionPromptTemplateMaterial: CanonicalProductionPromptTempla
         "Bind jurisdictionRefs and deadlineRefs to verified canonical references; keep narrowingOptions, feeOptions, deadlineNotes, feeOrStallingSignals, unresolvedQuestions, and legalPressureNotes advisory.",
         "Legal-pressure material is review content only and must never claim that a legal gate was consumed, a lock was cleared, or legal action occurred.",
         "Array defaults: citedRuleRefs, jurisdictionRefs, deadlineRefs, deadlineNotes, narrowingOptions, feeOptions, feeOrStallingSignals, unresolvedQuestions, legalPressureNotes, rounds, enforcementOptions, and oversightOffices may be [] when no grounded context supports entries."
-      ],
-      trailer: [
-        "Add costStrategy to the returned object. recommendation must be one of native-electronic, native-trough, two-stage-header-log, staged-series, inspect-before-copying, or paper-schedule.",
-        "Set recommendation from the words in the fee-audit recommendation. Do not leave it out."
       ]
     }),
     "evidence-triage": outputInstruction({
@@ -289,7 +291,6 @@ const canonicalProductionPromptTemplateMaterial: CanonicalProductionPromptTempla
 function outputInstruction(input: {
   readonly skeleton: unknown;
   readonly guidance: readonly string[];
-  readonly trailer?: readonly string[];
 }): string {
   return [
     "Provider output requirements:",
@@ -300,8 +301,7 @@ function outputInstruction(input: {
     "Do not add unknown fields; when no verified context supports an array item, use [] as the safe default.",
     "Every narrative, identifier, and reference value must remain advisory and must not claim completed external effects or accepted ontology truth.",
     ...input.guidance,
-    `Skeleton JSON: ${JSON.stringify(input.skeleton, null, 2)}`,
-    ...(input.trailer ?? [])
+    `Skeleton JSON: ${JSON.stringify(input.skeleton, null, 2)}`
   ].join("\n");
 }
 

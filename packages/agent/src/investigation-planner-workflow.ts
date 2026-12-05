@@ -144,7 +144,12 @@ export async function runInvestigationPlannerWorkflow(
   }
   const corpusDatabaseName = input.corpusDatabaseName ?? "ws_local_corpus";
   const corpusRead = corpusTerms.length === 0
-    ? corpusReadWithoutSearchTerms({ runId: input.runId, taskId: input.taskId, databaseName: corpusDatabaseName })
+    ? await corpusReadWithoutSearchTerms({
+      runId: input.runId,
+      taskId: input.taskId,
+      databaseName: corpusDatabaseName,
+      client: input.corpusClient
+    })
     : await bindCorpusRead({
       runId: input.runId,
       taskId: input.taskId,

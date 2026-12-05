@@ -68,6 +68,7 @@ export interface PrrFeeEstimateReadModel {
   readonly twoSided?: boolean | undefined;
   readonly certifiedCopies?: number | undefined;
   readonly requesterCategory?: "news-media" | "educational-or-scientific" | "commercial" | "other" | undefined;
+  readonly recordSensitivity?: "structured-low-exemption" | "unstructured-high-exemption" | "unknown" | undefined;
   readonly evidenceIds?: readonly string[] | undefined;
 }
 
@@ -248,6 +249,10 @@ export function buildPrrProjection(events: readonly KnowledgeEvent[]): PrrProjec
   };
 }
 
+export function projectPrrRequests(events: readonly KnowledgeEvent[]) {
+  return buildPrrProjection(events).requests;
+}
+
 function createUncreatedRequestDiagnostic(event: KnowledgeEvent, prrRequestId: string): PrrDiagnostic {
   return createPrrDiagnostic({
     diagnosticId: `diag_prr_projection_${event.id}`,
@@ -300,7 +305,7 @@ function applyPrrEvent(
         evidenceIds: [],
         attachmentEvidenceIds: event.payload.attachmentEvidenceIds,
         approvedBy: event.payload.approvedBy,
-        rawMetadata: event.payload.rawMetadata
+        rawMetadata: Object.keys(event.payload.rawMetadata).length === 0 ? undefined : event.payload.rawMetadata
       });
       break;
 
@@ -352,13 +357,18 @@ function applyPrrEvent(
         searchHours: event.payload.searchHours,
         reviewHours: event.payload.reviewHours,
         duplicationPages: event.payload.duplicationPages,
+        twoSided: event.payload.twoSided,
+        certifiedCopies: event.payload.certifiedCopies,
         hourlyRateCents: event.payload.hourlyRateCents,
         rateRole: event.payload.rateRole,
         format: event.payload.format,
         emailsReviewed: event.payload.emailsReviewed,
         extensiveUseAsserted: event.payload.extensiveUseAsserted,
         itemized: event.payload.itemized,
-        depositCents: event.payload.depositCents
+        depositCents: event.payload.depositCents,
+        requesterCategory: event.payload.requesterCategory,
+        recordSensitivity: event.payload.recordSensitivity,
+        evidenceIds: event.payload.evidenceIds ?? (event.payload.sourceEvidenceId === undefined ? undefined : [event.payload.sourceEvidenceId])
       });
       break;
 
@@ -389,13 +399,18 @@ function applyPrrEvent(
         searchHours: request.feeEstimate.searchHours,
         reviewHours: request.feeEstimate.reviewHours,
         duplicationPages: request.feeEstimate.duplicationPages,
+        twoSided: request.feeEstimate.twoSided,
+        certifiedCopies: request.feeEstimate.certifiedCopies,
         hourlyRateCents: request.feeEstimate.hourlyRateCents,
         rateRole: request.feeEstimate.rateRole,
         format: request.feeEstimate.format,
         emailsReviewed: request.feeEstimate.emailsReviewed,
         extensiveUseAsserted: request.feeEstimate.extensiveUseAsserted,
         itemized: request.feeEstimate.itemized,
-        depositCents: request.feeEstimate.depositCents
+        depositCents: request.feeEstimate.depositCents,
+        requesterCategory: request.feeEstimate.requesterCategory,
+        recordSensitivity: request.feeEstimate.recordSensitivity,
+        evidenceIds: request.feeEstimate.evidenceIds
       });
       break;
 
@@ -753,6 +768,11 @@ function freezeFeeEstimate(input: {
   extensiveUseAsserted?: boolean | undefined;
   itemized?: boolean | undefined;
   depositCents?: number | undefined;
+  twoSided?: boolean | undefined;
+  certifiedCopies?: number | undefined;
+  requesterCategory?: PrrFeeEstimateReadModel["requesterCategory"];
+  recordSensitivity?: PrrFeeEstimateReadModel["recordSensitivity"];
+  evidenceIds?: readonly string[] | undefined;
 }): PrrFeeEstimateReadModel {
   return Object.freeze({
     amountCents: input.amountCents,
@@ -773,7 +793,12 @@ function freezeFeeEstimate(input: {
     ...(input.emailsReviewed === undefined ? {} : { emailsReviewed: input.emailsReviewed }),
     ...(input.extensiveUseAsserted === undefined ? {} : { extensiveUseAsserted: input.extensiveUseAsserted }),
     ...(input.itemized === undefined ? {} : { itemized: input.itemized }),
-    ...(input.depositCents === undefined ? {} : { depositCents: input.depositCents })
+    ...(input.depositCents === undefined ? {} : { depositCents: input.depositCents }),
+    ...(input.twoSided === undefined ? {} : { twoSided: input.twoSided }),
+    ...(input.certifiedCopies === undefined ? {} : { certifiedCopies: input.certifiedCopies }),
+    ...(input.requesterCategory === undefined ? {} : { requesterCategory: input.requesterCategory }),
+    ...(input.recordSensitivity === undefined ? {} : { recordSensitivity: input.recordSensitivity }),
+    ...(input.evidenceIds === undefined ? {} : { evidenceIds: Object.freeze([...input.evidenceIds]) })
   });
 }
 

@@ -3283,7 +3283,10 @@ const prrFeeEstimatedPayloadSchema = prrRequestRefSchema.extend({
   emailsReviewed: z.number().int().nonnegative().optional(),
   extensiveUseAsserted: z.boolean().optional(),
   itemized: z.boolean().optional(),
-  depositCents: z.number().int().nonnegative().optional()
+  depositCents: z.number().int().nonnegative().optional(),
+  requesterCategory: z.enum(["news-media", "educational-or-scientific", "commercial", "other"]).optional(),
+  recordSensitivity: z.enum(["structured-low-exemption", "unstructured-high-exemption", "unknown"]).optional(),
+  evidenceIds: z.array(z.string().regex(/^ev_[a-zA-Z0-9_-]+$/)).min(1).max(24).optional()
 }).strict();
 
 const prrFeeChallengedPayloadSchema = prrRequestRefSchema.extend({

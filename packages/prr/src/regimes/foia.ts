@@ -103,11 +103,9 @@ export function auditFoiaFee(quote: FeeQuote): FeeAudit {
     justifiedCeilingCents,
     overchargeCents: barredLabor && quote.itemized ? quote.amountCents : null,
     findings,
-    recommendation: quote.format === "paper-print"
-      ? "Itemize direct search and duplication costs, drop review charges the category does not allow, and ask for the native trough of columns the agency already keeps instead of a paper print of those rows."
-      : kind === "news-or-education"
-        ? "Ask for the record in the medium in which the agency keeps it, assert the news-media or educational category, and request a public-interest waiver for any remaining duplication charge."
-        : "Itemize direct search and duplication costs, drop review charges the category does not allow, and ask for the record in the medium in which the agency keeps it.",
+    recommendation: kind === "news-or-education"
+      ? "Ask for the native electronic record, assert the news-media or educational category, and request a public-interest waiver for any remaining duplication charge."
+      : "Itemize direct search and duplication costs, drop review charges the category does not allow, and use a native electronic format.",
     dollarThresholdUsed: false
   };
 }

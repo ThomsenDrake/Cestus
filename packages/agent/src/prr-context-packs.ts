@@ -180,10 +180,12 @@ const gateSchema = z.object({
 }).strict();
 const payloadSchema = z.object({
   schemaVersion: z.literal("prr-read-model-context.v1"),
+  generatedAt: z.string().optional(),
   scope: scopeSchema,
   lifecycle: z.object({
     status: z.string().min(1),
     agencyName: z.string().min(1),
+    agencyKind: z.string().min(1).optional(),
     jurisdictionPack: z.object({ name: z.string().min(1), version: z.string().min(1) }).strict()
   }).strict(),
   requestStream: z.object({
@@ -215,6 +217,7 @@ const payloadSchema = z.object({
     twoSided: z.boolean().optional(),
     certifiedCopies: z.number().int().nonnegative().optional(),
     requesterCategory: z.enum(["news-media", "educational-or-scientific", "commercial", "other"]).optional(),
+    recordSensitivity: z.enum(["structured-low-exemption", "unstructured-high-exemption", "unknown"]).optional(),
     evidenceIds: z.array(z.string().regex(/^ev_[a-zA-Z0-9_-]+$/)).min(1).max(24).optional()
   }).strict().nullable(),
   narrowing: z.object({ narrowingId: z.string(), proposedScope: z.string(), proposedBy: z.string(), acceptedScope: z.string().optional(), acceptedBy: z.string().optional() }).strict().nullable(),
@@ -729,9 +732,15 @@ export function buildPrrReadModelContextPack(input: BuildPrrReadModelContextPack
 function buildPayload(input: BuildPrrReadModelContextPackInput, stream: PrrSelectedRequestStreamProof, correspondence: readonly PrrContextPackHashRef[], evidence: readonly PrrContextPackHashRef[], gates: readonly PrrContextGateSnapshot[], omissions: readonly PrrOtherRequestsOmissionProof[]): PrrReadModelContextPackPayload {
   const request = input.request;
   const built = {
-    schemaVersion: "prr-read-model-context.v1",
+    schemaVersion: "prr-read-model-context.v1" as const,
     scope: input.scope,
-    lifecycle: { status: request.status, agencyName: request.agencyName, jurisdictionPack: request.jurisdictionPack },
+    generatedAt: input.generatedAt,
+    lifecycle: {
+      status: request.status,
+      agencyName: request.agencyName,
+      agencyKind: request.jurisdictionPack.name,
+      jurisdictionPack: request.jurisdictionPack
+    },
     requestStream: stream,
     gates,
     deadline: request.activeDeadline === undefined ? null : { ...request.activeDeadline, citedRules: request.activeDeadline.citedRules.map(safeRule) },
@@ -752,6 +761,7 @@ function buildPayload(input: BuildPrrReadModelContextPackInput, stream: PrrSelec
       ...(request.feeEstimate.twoSided === undefined ? {} : { twoSided: request.feeEstimate.twoSided }),
       ...(request.feeEstimate.certifiedCopies === undefined ? {} : { certifiedCopies: request.feeEstimate.certifiedCopies }),
       ...(request.feeEstimate.requesterCategory === undefined ? {} : { requesterCategory: request.feeEstimate.requesterCategory }),
+      ...(request.feeEstimate.recordSensitivity === undefined ? {} : { recordSensitivity: request.feeEstimate.recordSensitivity }),
       ...(request.feeEstimate.evidenceIds === undefined ? {} : { evidenceIds: [...request.feeEstimate.evidenceIds] })
     },
     narrowing: request.scopeNarrowing === undefined ? null : pick(request.scopeNarrowing, ["narrowingId", "proposedScope", "proposedBy", "acceptedScope", "acceptedBy"]),

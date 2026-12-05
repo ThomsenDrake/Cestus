@@ -107,7 +107,7 @@ export function auditFloridaFee(quote: FeeQuote): FeeAudit {
     overchargeCents: laborRejected ? quote.amountCents : paperCeiling !== null && quote.amountCents > paperCeiling ? quote.amountCents - paperCeiling : null,
     findings,
     recommendation: quote.format === "email-body-review" || quote.recordSensitivity === "unstructured-high-exemption"
-      ? "Do not answer this quote by asking for a larger dump of message bodies. Ask first for the header and metadata log, the retention schedule, and the mailbox schema, then target specific messages after that log is in hand."
+      ? "Do not answer this quote by asking for a larger dump of message bodies. Ask first for the header and metadata log, the retention schedule, and the mailbox schema, then target specific messages or inspect before copying."
       : "Ask for the native structured export with exempt fields removed, and confine any charge to the duplication schedule unless the agency itemizes extensive use at the wage of the employee who does the work.",
     dollarThresholdUsed: false
   };

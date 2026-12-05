@@ -5,7 +5,6 @@ export * from "./jurisdiction-packs.js";
 export * from "./statutory-rulebook.js";
 export * from "./investigative-types.js";
 export * from "./investigative-brief.js";
-export * from "./record-gaps.js";
 export * from "./negotiation-posture.js";
 export * from "./deadlines.js";
 export * from "./stalling.js";
