@@ -236,9 +236,10 @@ function prrPayload(entry: PrrCase, associated: string): AgentContextPackJsonVal
   };
 }
 
-function jurisdictionPayload(entry: PrrCase, associated: string): AgentContextPackJsonValue {
+export function jurisdictionPayload(entry: PrrCase, associated: string): AgentContextPackJsonValue {
   const ruleRef = `jurisdiction-rule:${entry.regime}@0.1.0:${entry.ruleId}`;
   return {
+    schemaVersion: "jurisdiction-pack-summary-context.v1",
     packName: entry.regime,
     packVersion: "0.1.0",
     jurisdiction: entry.regime === "florida-public-records" ? "Florida" : "United States",

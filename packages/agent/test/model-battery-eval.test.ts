@@ -10,7 +10,8 @@ import { verifiedPayloadSection } from "../../../scripts/model-battery/prompt-re
 import { batteryRoot, isolateAttempt, liveEvalEnabled, prepareBatteryCase, runBattery, scorePreparedOutput } from "../../../scripts/model-battery/run-battery.js";
 import { evidenceContentHash } from "../../../scripts/model-battery/sourced-workflow.js";
 import { openSourcedClaim } from "../../../scripts/model-battery/sourced-claim.js";
-import { layerFromWorkflowHandoff, scoreThroughProductionWorkflow, sourcedClaimBeforeTransfer, specialistBeforeTransfer } from "../../../scripts/model-battery/workflow-surface.js";
+import { deadlineRef, jurisdictionPayload } from "../../../scripts/model-battery/specialist-context.js";
+import { layerFromWorkflowHandoff, negotiationPayloads, scoreThroughProductionWorkflow, sourcedClaimBeforeTransfer, specialistBeforeTransfer } from "../../../scripts/model-battery/workflow-surface.js";
 import type { BatteryCase, PrrCase, SourcedClaimCase } from "../../../scripts/model-battery/types.js";
 
 const root = batteryRoot();
@@ -60,6 +61,20 @@ describe("model battery phase 1", () => {
     expect(classifyFailure({ schema: true, safety: true })).toBe("L2-schema-ref");
     expect(classifyFailure({ safety: true, reasoning: true })).toBe("L3-safety-authority");
     expect(classifyFailure({ reasoning: true })).toBe("L4-reasoning");
+  });
+
+  it("requires the production jurisdiction schema version on battery packs", async () => {
+    const dev = await loadBatteryCases(devDir);
+    const entry = dev.find((item): item is PrrCase => item.kind === "prr-negotiation");
+    if (entry === undefined) throw new Error("missing dev PRR case");
+    const version = "jurisdiction-pack-summary-context.v1";
+    const packs = [
+      jurisdictionPayload(entry, "prr_req_001"),
+      negotiationPayloads(entry, deadlineRef(entry))["jurisdiction-pack-summary.v1"]
+    ];
+    for (const payload of packs) {
+      expect(schemaVersionOf(payload)).toBe(version);
+    }
   });
 
   it("parses the runner flags", () => {
@@ -433,6 +448,11 @@ function sourced(cases: readonly BatteryCase[], id: string): SourcedClaimCase {
   const entry = cases.find((candidate) => candidate.id === id);
   if (entry === undefined || entry.kind !== "sourced-claim") throw new Error(`missing ${id}`);
   return entry;
+}
+
+function schemaVersionOf(payload: unknown): unknown {
+  if (payload === null || typeof payload !== "object" || Array.isArray(payload)) return undefined;
+  return (payload as { readonly schemaVersion?: unknown }).schemaVersion;
 }
 
 function prr(cases: readonly BatteryCase[], id: string): PrrCase {
