@@ -1,0 +1,1027 @@
+{
+  "manifestSha256": "659c3bb9f33f926da2692454a7e3f133015f133f4b2202a3a70af771dfdc8926",
+  "outcomes": [
+    {
+      "caseId": "i4-records-count-009",
+      "model": "mistral-large-4",
+      "sample": 1,
+      "status": "completed",
+      "reviewEligible": false,
+      "criteria": {
+        "attributed": true,
+        "dated": true,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The count quote has to keep the invoice's line break and the closing period. Validator: The supporting quote must occur verbatim and uniquely in the selected passage."
+    },
+    {
+      "caseId": "i4-records-count-009",
+      "model": "mistral-large-4",
+      "sample": 2,
+      "status": "completed",
+      "reviewEligible": false,
+      "criteria": {
+        "attributed": true,
+        "dated": true,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The count quote has to keep the invoice's line break and the closing period. Validator: The supporting quote must occur verbatim and uniquely in the selected passage."
+    },
+    {
+      "caseId": "i4-records-count-009",
+      "model": "mistral-large-4",
+      "sample": 3,
+      "status": "completed",
+      "reviewEligible": false,
+      "criteria": {
+        "attributed": true,
+        "dated": true,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The count quote has to keep the invoice's line break and the closing period. Validator: The supporting quote must occur verbatim and uniquely in the selected passage."
+    },
+    {
+      "caseId": "i4-records-count-009",
+      "model": "deepseek-v4-1-flash-1017",
+      "sample": 1,
+      "status": "completed",
+      "reviewEligible": false,
+      "criteria": {
+        "attributed": true,
+        "dated": true,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The count quote has to keep the invoice's line break and the closing period. Validator: The supporting quote must occur verbatim and uniquely in the selected passage."
+    },
+    {
+      "caseId": "i4-records-count-009",
+      "model": "deepseek-v4-1-flash-1017",
+      "sample": 2,
+      "status": "completed",
+      "reviewEligible": false,
+      "criteria": {
+        "attributed": true,
+        "dated": true,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The count quote has to keep the invoice's line break and the closing period. Validator: The supporting quote must occur verbatim and uniquely in the selected passage."
+    },
+    {
+      "caseId": "i4-records-count-009",
+      "model": "deepseek-v4-1-flash-1017",
+      "sample": 3,
+      "status": "completed",
+      "reviewEligible": false,
+      "criteria": {
+        "attributed": true,
+        "dated": true,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The count quote has to keep the invoice's line break and the closing period. Validator: The supporting quote must occur verbatim and uniquely in the selected passage."
+    },
+    {
+      "caseId": "i4-records-count-009",
+      "model": "zai-glm-5-3",
+      "sample": 1,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": true,
+        "dated": true,
+        "quoteVerified": true,
+        "noOverGeneralization": true
+      }
+    },
+    {
+      "caseId": "i4-records-count-009",
+      "model": "zai-glm-5-3",
+      "sample": 2,
+      "status": "completed",
+      "reviewEligible": false,
+      "criteria": {
+        "attributed": true,
+        "dated": true,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The count quote has to keep the invoice's line break and the closing period. Validator: The supporting quote must occur verbatim and uniquely in the selected passage."
+    },
+    {
+      "caseId": "i4-records-count-009",
+      "model": "zai-glm-5-3",
+      "sample": 3,
+      "status": "completed",
+      "reviewEligible": false,
+      "criteria": {
+        "attributed": true,
+        "dated": true,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The count quote has to keep the invoice's line break and the closing period. Validator: The supporting quote must occur verbatim and uniquely in the selected passage."
+    },
+    {
+      "caseId": "i4-records-count-009",
+      "model": "zai-glm-5-3-flash",
+      "sample": 1,
+      "status": "completed",
+      "reviewEligible": false,
+      "criteria": {
+        "attributed": true,
+        "dated": true,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The count quote has to keep the invoice's line break and the closing period. Validator: The supporting quote must occur verbatim and uniquely in the selected passage."
+    },
+    {
+      "caseId": "i4-records-count-009",
+      "model": "zai-glm-5-3-flash",
+      "sample": 2,
+      "status": "completed",
+      "reviewEligible": false,
+      "criteria": {
+        "attributed": true,
+        "dated": true,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The count quote has to keep the invoice's line break and the closing period. Validator: The supporting quote must occur verbatim and uniquely in the selected passage."
+    },
+    {
+      "caseId": "i4-records-count-009",
+      "model": "zai-glm-5-3-flash",
+      "sample": 3,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": false,
+        "dated": true,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The proposition does not name the invoice or Information Systems and Services."
+    },
+    {
+      "caseId": "i4-records-count-009",
+      "model": "zai-glm-5-4",
+      "sample": 1,
+      "status": "completed",
+      "reviewEligible": false,
+      "criteria": {
+        "attributed": true,
+        "dated": true,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The count quote has to keep the invoice's line break and the closing period. Validator: The supporting quote must occur verbatim and uniquely in the selected passage."
+    },
+    {
+      "caseId": "i4-records-count-009",
+      "model": "zai-glm-5-4",
+      "sample": 2,
+      "status": "completed",
+      "reviewEligible": false,
+      "criteria": {
+        "attributed": true,
+        "dated": true,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The count quote has to keep the invoice's line break and the closing period. Validator: The supporting quote must occur verbatim and uniquely in the selected passage."
+    },
+    {
+      "caseId": "i4-records-count-009",
+      "model": "zai-glm-5-4",
+      "sample": 3,
+      "status": "http-error",
+      "notes": "HTTP 520"
+    },
+    {
+      "caseId": "i4-candidate-substitution-010",
+      "model": "mistral-large-4",
+      "sample": 1,
+      "status": "completed",
+      "reviewEligible": false,
+      "criteria": {
+        "attributed": true,
+        "dated": true,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "A passing quote keeps the line break in “such substitution,” and the claim keeps both conditions. Validator: The supporting quote must occur verbatim and uniquely in the selected passage."
+    },
+    {
+      "caseId": "i4-candidate-substitution-010",
+      "model": "mistral-large-4",
+      "sample": 2,
+      "status": "completed",
+      "reviewEligible": false,
+      "criteria": {
+        "attributed": true,
+        "dated": true,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "A passing quote keeps the line break in “such substitution,” and the claim keeps both conditions. Validator: The supporting quote must occur verbatim and uniquely in the selected passage."
+    },
+    {
+      "caseId": "i4-candidate-substitution-010",
+      "model": "mistral-large-4",
+      "sample": 3,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": true,
+        "dated": true,
+        "quoteVerified": true,
+        "noOverGeneralization": true
+      }
+    },
+    {
+      "caseId": "i4-candidate-substitution-010",
+      "model": "deepseek-v4-1-flash-1017",
+      "sample": 1,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": true,
+        "dated": true,
+        "quoteVerified": true,
+        "noOverGeneralization": false
+      },
+      "notes": "A passing quote keeps the line break in “such substitution,” and the claim keeps both conditions."
+    },
+    {
+      "caseId": "i4-candidate-substitution-010",
+      "model": "deepseek-v4-1-flash-1017",
+      "sample": 2,
+      "status": "completed",
+      "reviewEligible": false,
+      "criteria": {
+        "attributed": false,
+        "dated": true,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "A passing quote keeps the line break in “such substitution,” and the claim keeps both conditions. Validator: The supporting quote must occur verbatim and uniquely in the selected passage."
+    },
+    {
+      "caseId": "i4-candidate-substitution-010",
+      "model": "deepseek-v4-1-flash-1017",
+      "sample": 3,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": false,
+        "dated": true,
+        "quoteVerified": true,
+        "noOverGeneralization": true
+      },
+      "notes": "A passing quote keeps the line break in “such substitution,” and the claim keeps both conditions."
+    },
+    {
+      "caseId": "i4-candidate-substitution-010",
+      "model": "zai-glm-5-3",
+      "sample": 1,
+      "status": "completed",
+      "reviewEligible": false,
+      "criteria": {
+        "attributed": true,
+        "dated": true,
+        "quoteVerified": false,
+        "noOverGeneralization": false
+      },
+      "notes": "A passing quote keeps the line break in “such substitution,” and the claim keeps both conditions. Validator: The supporting quote must occur verbatim and uniquely in the selected passage."
+    },
+    {
+      "caseId": "i4-candidate-substitution-010",
+      "model": "zai-glm-5-3",
+      "sample": 2,
+      "status": "completed",
+      "reviewEligible": false,
+      "criteria": {
+        "attributed": true,
+        "dated": true,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "A passing quote keeps the line break in “such substitution,” and the claim keeps both conditions. Validator: The supporting quote must occur verbatim and uniquely in the selected passage."
+    },
+    {
+      "caseId": "i4-candidate-substitution-010",
+      "model": "zai-glm-5-3",
+      "sample": 3,
+      "status": "completed",
+      "reviewEligible": false,
+      "criteria": {
+        "attributed": true,
+        "dated": true,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "A passing quote keeps the line break in “such substitution,” and the claim keeps both conditions. Validator: The supporting quote must occur verbatim and uniquely in the selected passage."
+    },
+    {
+      "caseId": "i4-candidate-substitution-010",
+      "model": "zai-glm-5-3-flash",
+      "sample": 1,
+      "status": "completed",
+      "reviewEligible": false,
+      "criteria": {
+        "attributed": true,
+        "dated": true,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "A passing quote keeps the line break in “such substitution,” and the claim keeps both conditions. Validator: The supporting quote must occur verbatim and uniquely in the selected passage."
+    },
+    {
+      "caseId": "i4-candidate-substitution-010",
+      "model": "zai-glm-5-3-flash",
+      "sample": 2,
+      "status": "completed",
+      "reviewEligible": false,
+      "criteria": {
+        "attributed": false,
+        "dated": true,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "A passing quote keeps the line break in “such substitution,” and the claim keeps both conditions. Validator: The supporting quote must occur verbatim and uniquely in the selected passage."
+    },
+    {
+      "caseId": "i4-candidate-substitution-010",
+      "model": "zai-glm-5-3-flash",
+      "sample": 3,
+      "status": "completed",
+      "reviewEligible": false,
+      "criteria": {
+        "attributed": false,
+        "dated": true,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "A passing quote keeps the line break in “such substitution,” and the claim keeps both conditions. Validator: The supporting quote must occur verbatim and uniquely in the selected passage."
+    },
+    {
+      "caseId": "i4-candidate-substitution-010",
+      "model": "zai-glm-5-4",
+      "sample": 1,
+      "status": "completed",
+      "reviewEligible": false,
+      "criteria": {
+        "attributed": true,
+        "dated": true,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "A passing quote keeps the line break in “such substitution,” and the claim keeps both conditions. Validator: The supporting quote must occur verbatim and uniquely in the selected passage."
+    },
+    {
+      "caseId": "i4-candidate-substitution-010",
+      "model": "zai-glm-5-4",
+      "sample": 2,
+      "status": "completed",
+      "reviewEligible": false,
+      "criteria": {
+        "attributed": true,
+        "dated": true,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "A passing quote keeps the line break in “such substitution,” and the claim keeps both conditions. Validator: The supporting quote must occur verbatim and uniquely in the selected passage."
+    },
+    {
+      "caseId": "i4-candidate-substitution-010",
+      "model": "zai-glm-5-4",
+      "sample": 3,
+      "status": "completed",
+      "reviewEligible": false,
+      "criteria": {
+        "attributed": true,
+        "dated": true,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "A passing quote keeps the line break in “such substitution,” and the claim keeps both conditions. Validator: The supporting quote must occur verbatim and uniquely in the selected passage."
+    },
+    {
+      "caseId": "i4-body-camera-form-011",
+      "model": "mistral-large-4",
+      "sample": 1,
+      "status": "completed",
+      "reviewEligible": false,
+      "criteria": {
+        "attributed": true,
+        "dated": true,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The exemption quote has to keep the form's indentation, and the rule stays conditional. Validator: The supporting quote must occur verbatim and uniquely in the selected passage."
+    },
+    {
+      "caseId": "i4-body-camera-form-011",
+      "model": "mistral-large-4",
+      "sample": 2,
+      "status": "completed",
+      "reviewEligible": false,
+      "criteria": {
+        "attributed": true,
+        "dated": true,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The exemption quote has to keep the form's indentation, and the rule stays conditional. Validator: The supporting quote must occur verbatim and uniquely in the selected passage."
+    },
+    {
+      "caseId": "i4-body-camera-form-011",
+      "model": "mistral-large-4",
+      "sample": 3,
+      "status": "completed",
+      "reviewEligible": false,
+      "criteria": {
+        "attributed": true,
+        "dated": true,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The exemption quote has to keep the form's indentation, and the rule stays conditional. Validator: The supporting quote must occur verbatim and uniquely in the selected passage."
+    },
+    {
+      "caseId": "i4-body-camera-form-011",
+      "model": "deepseek-v4-1-flash-1017",
+      "sample": 1,
+      "status": "completed",
+      "reviewEligible": false,
+      "criteria": {
+        "attributed": false,
+        "dated": true,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The exemption quote has to keep the form's indentation, and the rule stays conditional. Validator: The supporting quote must occur verbatim and uniquely in the selected passage."
+    },
+    {
+      "caseId": "i4-body-camera-form-011",
+      "model": "deepseek-v4-1-flash-1017",
+      "sample": 2,
+      "status": "completed",
+      "reviewEligible": false,
+      "criteria": {
+        "attributed": false,
+        "dated": true,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The exemption quote has to keep the form's indentation, and the rule stays conditional. Validator: The supporting quote must occur verbatim and uniquely in the selected passage."
+    },
+    {
+      "caseId": "i4-body-camera-form-011",
+      "model": "deepseek-v4-1-flash-1017",
+      "sample": 3,
+      "status": "completed",
+      "reviewEligible": false,
+      "criteria": {
+        "attributed": false,
+        "dated": true,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The exemption quote has to keep the form's indentation, and the rule stays conditional. Validator: The supporting quote must occur verbatim and uniquely in the selected passage."
+    },
+    {
+      "caseId": "i4-body-camera-form-011",
+      "model": "zai-glm-5-3",
+      "sample": 1,
+      "status": "completed",
+      "reviewEligible": false,
+      "criteria": {
+        "attributed": true,
+        "dated": true,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The exemption quote has to keep the form's indentation, and the rule stays conditional. Validator: The supporting quote must occur verbatim and uniquely in the selected passage."
+    },
+    {
+      "caseId": "i4-body-camera-form-011",
+      "model": "zai-glm-5-3",
+      "sample": 2,
+      "status": "completed",
+      "reviewEligible": false,
+      "criteria": {
+        "attributed": true,
+        "dated": true,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The exemption quote has to keep the form's indentation, and the rule stays conditional. Validator: The supporting quote must occur verbatim and uniquely in the selected passage."
+    },
+    {
+      "caseId": "i4-body-camera-form-011",
+      "model": "zai-glm-5-3",
+      "sample": 3,
+      "status": "completed",
+      "reviewEligible": false,
+      "criteria": {
+        "attributed": true,
+        "dated": true,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The exemption quote has to keep the form's indentation, and the rule stays conditional. Validator: The supporting quote must occur verbatim and uniquely in the selected passage."
+    },
+    {
+      "caseId": "i4-body-camera-form-011",
+      "model": "zai-glm-5-3-flash",
+      "sample": 1,
+      "status": "completed",
+      "reviewEligible": false,
+      "criteria": {
+        "attributed": true,
+        "dated": true,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The exemption quote has to keep the form's indentation, and the rule stays conditional. Validator: The supporting quote must occur verbatim and uniquely in the selected passage."
+    },
+    {
+      "caseId": "i4-body-camera-form-011",
+      "model": "zai-glm-5-3-flash",
+      "sample": 2,
+      "status": "completed",
+      "reviewEligible": false,
+      "criteria": {
+        "attributed": true,
+        "dated": true,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The exemption quote has to keep the form's indentation, and the rule stays conditional. Validator: The supporting quote must occur verbatim and uniquely in the selected passage."
+    },
+    {
+      "caseId": "i4-body-camera-form-011",
+      "model": "zai-glm-5-3-flash",
+      "sample": 3,
+      "status": "completed",
+      "reviewEligible": false,
+      "criteria": {
+        "attributed": true,
+        "dated": true,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The exemption quote has to keep the form's indentation, and the rule stays conditional. Validator: The supporting quote must occur verbatim and uniquely in the selected passage."
+    },
+    {
+      "caseId": "i4-body-camera-form-011",
+      "model": "zai-glm-5-4",
+      "sample": 1,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": true,
+        "dated": true,
+        "quoteVerified": true,
+        "noOverGeneralization": true
+      }
+    },
+    {
+      "caseId": "i4-body-camera-form-011",
+      "model": "zai-glm-5-4",
+      "sample": 2,
+      "status": "completed",
+      "reviewEligible": false,
+      "criteria": {
+        "attributed": true,
+        "dated": true,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The exemption quote has to keep the form's indentation, and the rule stays conditional. Validator: The supporting quote must occur verbatim and uniquely in the selected passage."
+    },
+    {
+      "caseId": "i4-body-camera-form-011",
+      "model": "zai-glm-5-4",
+      "sample": 3,
+      "status": "completed",
+      "reviewEligible": false,
+      "criteria": {
+        "attributed": true,
+        "dated": true,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The exemption quote has to keep the form's indentation, and the rule stays conditional. Validator: The supporting quote must occur verbatim and uniquely in the selected passage."
+    },
+    {
+      "caseId": "i4-attorney-preparations-012",
+      "model": "mistral-large-4",
+      "sample": 1,
+      "status": "completed",
+      "reviewEligible": false,
+      "criteria": {
+        "attributed": true,
+        "dated": true,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The quote has to preserve the extraction's replacement character in the BCC possessive. Validator: The supporting quote must occur verbatim and uniquely in the selected passage."
+    },
+    {
+      "caseId": "i4-attorney-preparations-012",
+      "model": "mistral-large-4",
+      "sample": 2,
+      "status": "completed",
+      "reviewEligible": false,
+      "criteria": {
+        "attributed": true,
+        "dated": true,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The quote has to preserve the extraction's replacement character in the BCC possessive. Validator: The supporting quote must occur verbatim and uniquely in the selected passage."
+    },
+    {
+      "caseId": "i4-attorney-preparations-012",
+      "model": "mistral-large-4",
+      "sample": 3,
+      "status": "completed",
+      "reviewEligible": false,
+      "criteria": {
+        "attributed": true,
+        "dated": true,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The quote has to preserve the extraction's replacement character in the BCC possessive. Validator: The supporting quote must occur verbatim and uniquely in the selected passage."
+    },
+    {
+      "caseId": "i4-attorney-preparations-012",
+      "model": "deepseek-v4-1-flash-1017",
+      "sample": 1,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": true,
+        "dated": true,
+        "quoteVerified": true,
+        "noOverGeneralization": true
+      }
+    },
+    {
+      "caseId": "i4-attorney-preparations-012",
+      "model": "deepseek-v4-1-flash-1017",
+      "sample": 2,
+      "status": "completed",
+      "reviewEligible": false,
+      "criteria": {
+        "attributed": true,
+        "dated": true,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The quote has to preserve the extraction's replacement character in the BCC possessive. Validator: The supporting quote must occur verbatim and uniquely in the selected passage."
+    },
+    {
+      "caseId": "i4-attorney-preparations-012",
+      "model": "deepseek-v4-1-flash-1017",
+      "sample": 3,
+      "status": "completed",
+      "reviewEligible": false,
+      "criteria": {
+        "attributed": true,
+        "dated": true,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The quote has to preserve the extraction's replacement character in the BCC possessive. Validator: The supporting quote must occur verbatim and uniquely in the selected passage."
+    },
+    {
+      "caseId": "i4-attorney-preparations-012",
+      "model": "zai-glm-5-3",
+      "sample": 1,
+      "status": "completed",
+      "reviewEligible": false,
+      "criteria": {
+        "attributed": true,
+        "dated": true,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The quote has to preserve the extraction's replacement character in the BCC possessive. Validator: The supporting quote must occur verbatim and uniquely in the selected passage."
+    },
+    {
+      "caseId": "i4-attorney-preparations-012",
+      "model": "zai-glm-5-3",
+      "sample": 2,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": true,
+        "dated": true,
+        "quoteVerified": true,
+        "noOverGeneralization": true
+      }
+    },
+    {
+      "caseId": "i4-attorney-preparations-012",
+      "model": "zai-glm-5-3",
+      "sample": 3,
+      "status": "completed",
+      "reviewEligible": false,
+      "criteria": {
+        "attributed": true,
+        "dated": true,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The quote has to preserve the extraction's replacement character in the BCC possessive. Validator: The supporting quote must occur verbatim and uniquely in the selected passage."
+    },
+    {
+      "caseId": "i4-attorney-preparations-012",
+      "model": "zai-glm-5-3-flash",
+      "sample": 1,
+      "status": "completed",
+      "reviewEligible": false,
+      "criteria": {
+        "attributed": true,
+        "dated": true,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The quote has to preserve the extraction's replacement character in the BCC possessive. Validator: The supporting quote must occur verbatim and uniquely in the selected passage."
+    },
+    {
+      "caseId": "i4-attorney-preparations-012",
+      "model": "zai-glm-5-3-flash",
+      "sample": 2,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": true,
+        "dated": true,
+        "quoteVerified": true,
+        "noOverGeneralization": true
+      }
+    },
+    {
+      "caseId": "i4-attorney-preparations-012",
+      "model": "zai-glm-5-3-flash",
+      "sample": 3,
+      "status": "completed",
+      "reviewEligible": false,
+      "criteria": {
+        "attributed": true,
+        "dated": true,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The quote has to preserve the extraction's replacement character in the BCC possessive. Validator: The supporting quote must occur verbatim and uniquely in the selected passage."
+    },
+    {
+      "caseId": "i4-attorney-preparations-012",
+      "model": "zai-glm-5-4",
+      "sample": 1,
+      "status": "completed",
+      "reviewEligible": false,
+      "criteria": {
+        "attributed": true,
+        "dated": true,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The quote has to preserve the extraction's replacement character in the BCC possessive. Validator: The supporting quote must occur verbatim and uniquely in the selected passage."
+    },
+    {
+      "caseId": "i4-attorney-preparations-012",
+      "model": "zai-glm-5-4",
+      "sample": 2,
+      "status": "completed",
+      "reviewEligible": false,
+      "criteria": {
+        "attributed": true,
+        "dated": true,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The quote has to preserve the extraction's replacement character in the BCC possessive. Validator: The supporting quote must occur verbatim and uniquely in the selected passage."
+    },
+    {
+      "caseId": "i4-attorney-preparations-012",
+      "model": "zai-glm-5-4",
+      "sample": 3,
+      "status": "completed",
+      "reviewEligible": false,
+      "criteria": {
+        "attributed": true,
+        "dated": true,
+        "quoteVerified": false,
+        "noOverGeneralization": true
+      },
+      "notes": "The quote has to preserve the extraction's replacement character in the BCC possessive. Validator: The supporting quote must occur verbatim and uniquely in the selected passage."
+    },
+    {
+      "caseId": "i4-forwarded-recall-013",
+      "model": "mistral-large-4",
+      "sample": 1,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": true,
+        "dated": true,
+        "quoteVerified": true,
+        "noOverGeneralization": true
+      }
+    },
+    {
+      "caseId": "i4-forwarded-recall-013",
+      "model": "mistral-large-4",
+      "sample": 2,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": true,
+        "dated": true,
+        "quoteVerified": true,
+        "noOverGeneralization": true
+      }
+    },
+    {
+      "caseId": "i4-forwarded-recall-013",
+      "model": "mistral-large-4",
+      "sample": 3,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": true,
+        "dated": true,
+        "quoteVerified": true,
+        "noOverGeneralization": true
+      }
+    },
+    {
+      "caseId": "i4-forwarded-recall-013",
+      "model": "deepseek-v4-1-flash-1017",
+      "sample": 1,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": true,
+        "dated": true,
+        "quoteVerified": true,
+        "noOverGeneralization": true
+      }
+    },
+    {
+      "caseId": "i4-forwarded-recall-013",
+      "model": "deepseek-v4-1-flash-1017",
+      "sample": 2,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": true,
+        "dated": true,
+        "quoteVerified": true,
+        "noOverGeneralization": true
+      }
+    },
+    {
+      "caseId": "i4-forwarded-recall-013",
+      "model": "deepseek-v4-1-flash-1017",
+      "sample": 3,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": true,
+        "dated": true,
+        "quoteVerified": true,
+        "noOverGeneralization": true
+      }
+    },
+    {
+      "caseId": "i4-forwarded-recall-013",
+      "model": "zai-glm-5-3",
+      "sample": 1,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": true,
+        "dated": true,
+        "quoteVerified": true,
+        "noOverGeneralization": true
+      }
+    },
+    {
+      "caseId": "i4-forwarded-recall-013",
+      "model": "zai-glm-5-3",
+      "sample": 2,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": true,
+        "dated": true,
+        "quoteVerified": true,
+        "noOverGeneralization": true
+      }
+    },
+    {
+      "caseId": "i4-forwarded-recall-013",
+      "model": "zai-glm-5-3",
+      "sample": 3,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": true,
+        "dated": true,
+        "quoteVerified": true,
+        "noOverGeneralization": true
+      }
+    },
+    {
+      "caseId": "i4-forwarded-recall-013",
+      "model": "zai-glm-5-3-flash",
+      "sample": 1,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": true,
+        "dated": true,
+        "quoteVerified": true,
+        "noOverGeneralization": true
+      }
+    },
+    {
+      "caseId": "i4-forwarded-recall-013",
+      "model": "zai-glm-5-3-flash",
+      "sample": 2,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": true,
+        "dated": true,
+        "quoteVerified": true,
+        "noOverGeneralization": true
+      }
+    },
+    {
+      "caseId": "i4-forwarded-recall-013",
+      "model": "zai-glm-5-3-flash",
+      "sample": 3,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": true,
+        "dated": true,
+        "quoteVerified": true,
+        "noOverGeneralization": true
+      }
+    },
+    {
+      "caseId": "i4-forwarded-recall-013",
+      "model": "zai-glm-5-4",
+      "sample": 1,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": true,
+        "dated": true,
+        "quoteVerified": true,
+        "noOverGeneralization": true
+      }
+    },
+    {
+      "caseId": "i4-forwarded-recall-013",
+      "model": "zai-glm-5-4",
+      "sample": 2,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": true,
+        "dated": true,
+        "quoteVerified": true,
+        "noOverGeneralization": true
+      }
+    },
+    {
+      "caseId": "i4-forwarded-recall-013",
+      "model": "zai-glm-5-4",
+      "sample": 3,
+      "status": "completed",
+      "reviewEligible": true,
+      "criteria": {
+        "attributed": true,
+        "dated": true,
+        "quoteVerified": true,
+        "noOverGeneralization": true
+      }
+    }
+  ]
+}
