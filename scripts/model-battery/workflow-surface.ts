@@ -543,7 +543,7 @@ function negotiationRegistry(entry: PrrCase, rule: string, evidence: TransferEvi
   return permissiveRegistry(payloads, evidence, { "prr-read-model.v1": { kind: "prr-request", id: "prr_req_001" } });
 }
 
-function negotiationPayloads(entry: PrrCase, rule: string): Record<string, AgentContextPackJsonValue> {
+export function negotiationPayloads(entry: PrrCase, rule: string): Record<string, AgentContextPackJsonValue> {
   const facts = {
     packName: entry.regime,
     jurisdiction: entry.regime === "florida-public-records" ? "Florida" : "United States",
@@ -557,6 +557,7 @@ function negotiationPayloads(entry: PrrCase, rule: string): Record<string, Agent
   return {
     "prr-read-model.v1": projectedNegotiationPayload(facts),
     "jurisdiction-pack-summary.v1": {
+      schemaVersion: "jurisdiction-pack-summary-context.v1",
       packName: entry.regime,
       packVersion: "0.1.0",
       jurisdiction: facts.jurisdiction,
