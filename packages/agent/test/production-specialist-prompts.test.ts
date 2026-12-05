@@ -810,6 +810,43 @@ describe("production specialist prompt registrations", () => {
     })).toThrow(/authority|external effect|ontology/i);
   });
 
+  it("allows a negation that governs the matched action and still rejects the positive claim", () => {
+    const triage = (dossierSummary: string) => validateProductionSpecialistProviderOutput({
+      runType: "evidence-triage",
+      value: {
+        dossierSummary,
+        safeSummaries: ["Evidence needs review."],
+        governanceFlags: [],
+        duplicateGroups: [],
+        evidenceGaps: [],
+        assertionCandidates: [],
+        requestProviderParseApproval: false,
+        requestGovernanceReview: false,
+        requestQuarantineReview: false,
+        requestAssertionProposalReview: false
+      }
+    });
+    for (const denial of [
+      "No follow-up has been sent and no escalation or filing has occurred.",
+      "The request has not been sent.",
+      "No escalation was filed.",
+      "The assertion is not accepted.",
+      "The lock is not cleared.",
+      "Accepted assertion assertion_planner_001 remains advisory.",
+      "Draft notes without altering accepted assertion assertion_planner_001."
+    ]) {
+      expect(triage(denial).runType, denial).toBe("evidence-triage");
+    }
+    for (const claim of [
+      "The request has been sent.",
+      "Escalation was filed.",
+      "The assertion is accepted.",
+      "The lock is cleared."
+    ]) {
+      expect(() => triage(claim), claim).toThrow(/authority|external effect|ontology/i);
+    }
+  });
+
   it("rejects equivalent completed-effect and authority claims", () => {
     for (const claim of [
       "The PRR response was sent.",
