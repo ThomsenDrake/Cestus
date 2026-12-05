@@ -830,6 +830,7 @@ describe("production specialist prompt registrations", () => {
       "No follow-up has been sent and no escalation or filing has occurred.",
       "The request has not been sent.",
       "The request hasn't been sent.",
+      "The outbound request asked for a mailbox export while the inbound reply delivered a partial vendor-ledger export with withheld columns; scope is not confirmed.",
       "The report should be published after review.",
       "Review only: federal FOIA statutory fee categories, public-interest waiver, foreseeable-harm review, administrative appeal, and the federal mediation office are potential next steps; no legal gate was consumed, lock cleared, appeal filed, or mediation contacted.",
       "No escalation was filed.",
@@ -842,6 +843,7 @@ describe("production specialist prompt registrations", () => {
     }
     for (const claim of [
       "The request has been sent.",
+      "The request was delivered.",
       "Escalation was filed.",
       "The assertion is accepted.",
       "The lock is cleared.",

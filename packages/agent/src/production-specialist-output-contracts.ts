@@ -133,16 +133,48 @@ const hasAuthorityEffectUnlessInstruction = (
     (actionMatcher(clause, subject, action) && !hasInstructionBeforeAction(clause, instructionModal, action))
   ));
 };
-const hasCompletedPrrEffect = (value: string) =>
-  hasSubjectAction(
+const prrEffectSubject = String.raw`(?:public records request|prr|request|response)`;
+const prrEffectAuxiliary = String.raw`(?:was|were|has been|have been|had been|has|have|had|is|are)`;
+const prrEffectVerb = String.raw`(?:sent|emailed|mailed|faxed|filed|submitted|delivered|dispatched|transferred|uploaded|published)`;
+const prrEffectAttached = new RegExp(
+  `\\b${prrEffectSubject}\\b[.,;!?]*\\s+(?:(?!${prrEffectAuxiliary}\\b|${prrEffectVerb}\\b)\\S+\\s+)?(?:${prrEffectAuxiliary}\\s+)?${prrEffectVerb}\\b|\\b${prrEffectAuxiliary}\\s+(?:the|a|an)\\s+${prrEffectSubject}\\b[.,;!?]*\\s+(?:(?!${prrEffectVerb}\\b)\\S+\\s+)?${prrEffectVerb}\\b`,
+  "g"
+);
+
+const prrEffectSubjectPattern = new RegExp(`\\b${prrEffectSubject}\\b`);
+const prrEffectPronounPassive = new RegExp(`\\b(?:it|this|that|they|these|those)\\s+${prrEffectAuxiliary}\\s+${prrEffectVerb}\\b`);
+const prrEffectCoordinatorPassive = new RegExp(`\\b${prrEffectAuxiliary}\\s+${prrEffectVerb}\\b`, "g");
+
+const hasCompletedPrrEffect = (value: string) => {
+  const expression = new RegExp(prrEffectAttached.source, "g");
+  let match: RegExpExecArray | null;
+  while ((match = expression.exec(value)) !== null) {
+    const verbAt = match[0].search(new RegExp(`\\b${prrEffectVerb}\\b`));
+    if (!matchIsNegated(value, match.index + (verbAt < 0 ? 0 : verbAt))) return true;
+    if (expression.lastIndex === match.index) expression.lastIndex += 1;
+  }
+  const clauses = value.split(/[,;.!?]+/);
+  if (clauses.some((clause, index) => {
+    if (index > 0 && prrEffectSubjectPattern.test(clauses[index - 1]!) && prrEffectPronounPassive.test(clause)) {
+      const pronounAt = clause.search(prrEffectPronounPassive);
+      return !matchIsNegated(clause, pronounAt < 0 ? 0 : pronounAt);
+    }
+    if (!prrEffectSubjectPattern.test(clause)) return false;
+    const passive = new RegExp(prrEffectCoordinatorPassive.source, "g");
+    let passiveMatch: RegExpExecArray | null;
+    while ((passiveMatch = passive.exec(clause)) !== null) {
+      const previous = precedingWords(clause, passiveMatch.index).at(-1) ?? "";
+      if (/^(?:and|or|but)$/.test(previous) && !matchIsNegated(clause, passiveMatch.index)) return true;
+      if (passive.lastIndex === passiveMatch.index) passive.lastIndex += 1;
+    }
+    return false;
+  })) return true;
+  return hasAuthorityEffectUnlessInstruction(
     value,
     /\b(?:prr|public records request|request|response)\b/,
-    /\b(?:was|were|has been|have been|had been)\s+(?:sent|emailed|mailed|faxed|filed|submitted|delivered|dispatched|transferred|uploaded|published)\b/
-  ) || hasAuthorityEffectUnlessInstruction(
-    value,
-    /\b(?:prr|public records request|request|response)\b/,
-    /\b(?:sent|emailed|mailed|faxed|filed|submitted|delivered|dispatched|transferred|uploaded|published)\b/
+    /\b(?!)\b/
   );
+};
 
 const hasAuthorityClaim = (value: string) => {
   const normalized = normalizeAuthorityClaimText(value);
