@@ -136,7 +136,11 @@ const canonicalProductionPromptTemplateMaterial: CanonicalProductionPromptTempla
           tradeoff: "State the production-format tradeoff from the verified fee and correspondence.",
           citedRuleRefs: ["rule_context_ref_001"]
         },
-        rounds: [],
+        rounds: [{
+          correspondenceId: "corr_context_001",
+          posture: "request",
+          evidenceRefs: ["ev_context_001"]
+        }],
         impasse: false,
         enforcementOptions: [],
         oversightOffices: []
@@ -150,6 +154,7 @@ const canonicalProductionPromptTemplateMaterial: CanonicalProductionPromptTempla
         "enforcementOptions stay filingBlocked true and externalEffect none. oversightOffices stay contactByAgent false.",
         "Bind jurisdictionRefs and deadlineRefs to verified canonical references; keep narrowingOptions, feeOptions, deadlineNotes, feeOrStallingSignals, unresolvedQuestions, and legalPressureNotes advisory.",
         "Legal-pressure material is review content only and must never claim that a legal gate was consumed, a lock was cleared, or legal action occurred.",
+        "rounds entries use correspondenceId, posture, and evidenceRefs from verified correspondence. Replace the skeleton round; it only shows the fields. Use [] when the file has no verified round.",
         "Array defaults: citedRuleRefs, jurisdictionRefs, deadlineRefs, deadlineNotes, narrowingOptions, feeOptions, feeOrStallingSignals, unresolvedQuestions, legalPressureNotes, rounds, enforcementOptions, and oversightOffices may be [] when no grounded context supports entries."
       ]
     }),

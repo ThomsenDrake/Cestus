@@ -3736,6 +3736,12 @@ async function mountedPrrNegotiationFixture(requestFollowUpApproval: boolean) {
       feeOptions: [{ optionId: "feeopt_itemized_003", recommendation: "paper-schedule", tradeoff: "Ask for an itemized estimate before accepting any fee.", citedRuleRefs: [] }],
       feeOrStallingSignals: ["Check for production records and agency timing before characterizing delay."],
       unresolvedQuestions: ["Has the agency acknowledged the request?"],
+      costStrategy: {
+        recommendation: "paper-schedule",
+        rejected: [],
+        tradeoff: "State the production-format tradeoff from the verified fee and correspondence.",
+        citedRuleRefs: []
+      },
       legalPressureNotes: ["Any legal escalation remains a separate human-confirmed action."]
     })
   });

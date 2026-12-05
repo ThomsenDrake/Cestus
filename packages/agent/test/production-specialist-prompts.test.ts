@@ -697,7 +697,13 @@ describe("production specialist prompt registrations", () => {
         citedRuleRefs: ["The agency sent the response"],
         deadlineNotes: [],
         feeOrStallingSignals: [],
-        unresolvedQuestions: []
+        unresolvedQuestions: [],
+        costStrategy: {
+          recommendation: "paper-schedule",
+          rejected: [],
+          tradeoff: "State the production-format tradeoff from the verified fee and correspondence.",
+          citedRuleRefs: []
+        },
       }
     })).toThrow(/reference|authority|external effect/i);
 

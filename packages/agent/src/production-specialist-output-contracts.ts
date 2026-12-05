@@ -188,11 +188,15 @@ const prrNegotiationReviewOutputSchema = z.object({
     rejected: z.array(investigativeText("rejected production")).max(12).default([]),
     tradeoff: investigativeText("cost strategy tradeoff"),
     citedRuleRefs: z.array(ref).max(12)
-  }).strict().optional(),
+  }).strict(),
   rounds: z.array(z.object({
-    roundId: id("round_"),
-    direction: z.enum(["inbound", "outbound"]),
-    summary: investigativeText("correspondence round summary")
+    correspondenceId: id("corr_"),
+    posture: z.enum([
+      "request", "acknowledgment", "vague-delay", "fee-quote", "narrowing-offer", "exemption-claim",
+      "precondition", "refusal", "production", "contractor-deflection", "device-denial", "format-pivot",
+      "deadline-extension", "clarification"
+    ]),
+    evidenceRefs: z.array(ref).max(24)
   }).strict()).max(24).default([]),
   impasse: z.boolean().default(false),
   enforcementOptions: z.array(z.object({

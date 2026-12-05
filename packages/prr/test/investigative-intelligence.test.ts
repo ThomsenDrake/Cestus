@@ -178,6 +178,62 @@ describe("federal FOIA investigative strategy", () => {
     expect(brief.plan.steps.map((step) => step.id)).toEqual(expect.arrayContaining(["read-gaps", "cost-strategy", "negotiation-posture", "stop-before-send"]));
     expect("candidateId" in brief.plan).toBe(false);
   });
+
+  it("charges commercial review and withholds review from the other category", () => {
+    const shared = {
+      amountCents: 12_000,
+      claimedSearchHours: 4,
+      claimedReviewHours: 3,
+      claimedDuplicationPages: 150,
+      itemized: true as const,
+      evidenceIds: ["ev_item_1" as const]
+    };
+    const commercial = prepareInvestigativeBrief(base({
+      jurisdictionId: "us-federal-foia",
+      agency: { name: "Example Administration", kind: "federal-agency" },
+      evidence: [evidence(1, { recordClass: "invoice", summary: "Itemized invoice for a commercial use request.", entities: [] })],
+      feeQuote: { ...shared, requesterCategory: "commercial" }
+    }));
+    const other = prepareInvestigativeBrief(base({
+      jurisdictionId: "us-federal-foia",
+      agency: { name: "Example Administration", kind: "federal-agency" },
+      evidence: [evidence(1, { recordClass: "invoice", summary: "Itemized invoice for a requester in the other category.", entities: [] })],
+      feeQuote: { ...shared, requesterCategory: "other" }
+    }));
+    const codes = (brief: ReturnType<typeof prepareInvestigativeBrief>) => brief.feeAudit?.findings.map((finding) => finding.code) ?? [];
+    for (const code of ["review-fee-barred", "search-or-review-barred", "free-search-allowance", "free-duplication-allowance"]) {
+      expect(codes(commercial)).not.toContain(code);
+    }
+    expect(codes(other)).toEqual(expect.arrayContaining(["review-fee-barred", "free-search-allowance", "free-duplication-allowance"]));
+    expect(codes(other)).not.toContain("search-or-review-barred");
+    expect(textOf(commercial)).not.toMatch(/119\.12/);
+    expect(textOf(other)).not.toMatch(/119\.12/);
+  });
+
+  it("keeps noncommercial search past two hours and duplication past 100 pages as the billable remainder", () => {
+    const quote = (searchHours: number, pages: number) => prepareInvestigativeBrief(base({
+      jurisdictionId: "us-federal-foia",
+      agency: { name: "Example Administration", kind: "federal-agency" },
+      evidence: [evidence(8, { recordClass: "ledger", summary: "Itemized search and duplication quote.", entities: [] })],
+      feeQuote: {
+        amountCents: 4_000,
+        requesterCategory: "other",
+        claimedSearchHours: searchHours,
+        claimedDuplicationPages: pages,
+        itemized: true,
+        evidenceIds: ["ev_item_8"]
+      }
+    }));
+    const within = quote(2, 100).feeAudit?.findings.map((finding) => finding.code) ?? [];
+    const over = quote(3, 101);
+    const overCodes = over.feeAudit?.findings.map((finding) => finding.code) ?? [];
+    expect(within).not.toContain("free-search-allowance");
+    expect(within).not.toContain("free-duplication-allowance");
+    expect(overCodes).toEqual(expect.arrayContaining(["free-search-allowance", "free-duplication-allowance"]));
+    expect(over.feeAudit?.findings.find((finding) => finding.code === "free-search-allowance")?.explanation).toMatch(/first two hours/);
+    expect(over.feeAudit?.findings.find((finding) => finding.code === "free-duplication-allowance")?.explanation).toMatch(/first 100 pages/);
+    expect(over.feeAudit?.findings.find((finding) => finding.code === "free-search-allowance")?.citation).toMatch(/552\(a\)\(4\)\(A\)\(iv\)/);
+  });
 });
 
 describe("Florida public-records strategy", () => {

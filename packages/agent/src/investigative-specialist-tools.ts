@@ -228,8 +228,7 @@ export function residentStatutoryReview(
     : null;
   const filingBlocked = florida && enforcement?.filingBlocked === true;
   const exemptionLines = exemptions.map((finding) => finding.explanation).filter((text) => text.length > 0);
-  const productionLines = [production.recommendation, production.rationale].filter((text) => text.length > 0);
-  const reviewFindings = safeReviewLines([...exemptionLines, ...productionLines, ...feeFindings]).slice(0, 12);
+  const reviewFindings = safeReviewLines([...exemptionLines, ...feeFindings]).slice(0, 12);
   return {
     feeFindings: reviewFindings,
     promptSentences: reviewFindings,
@@ -421,14 +420,22 @@ function statutoryPromptLines(
   const quote = feeQuoteFromRecord(record(readModel?.fee) ?? {});
   const corpus = corpusFromPacks(packs, quote);
   if (corpus === undefined) return [];
-  const gaps = missingMinutesRefGaps(corpus);
   const exemptions = florida ? floridaExemptions(corpus) : foiaExemptions(corpus);
-  const production = florida ? floridaProduction(corpus, gaps) : foiaProduction(corpus, gaps);
-  return safeReviewLines([
-    ...exemptions.map((finding) => finding.explanation),
-    production.recommendation,
-    production.rationale
-  ]);
+  return safeReviewLines(exemptions.map((finding) => finding.explanation));
+}
+
+export function residentProductionRecommendation(
+  packs: readonly { readonly ref: { readonly contextPackId: string }; readonly payload: unknown }[]
+): "native-electronic" | "native-trough" | "two-stage-header-log" | "staged-series" | "inspect-before-copying" | "paper-schedule" | undefined {
+  const packName = jurisdictionPackName(packs);
+  const florida = packName === "florida-public-records";
+  const federal = packName === "us-federal-foia";
+  if (!florida && !federal) return undefined;
+  const readModel = record(packs.find((pack) => pack.ref.contextPackId === "prr-read-model.v1")?.payload);
+  const corpus = corpusFromPacks(packs, feeQuoteFromRecord(record(readModel?.fee) ?? {}));
+  if (corpus === undefined) return undefined;
+  const gaps = missingMinutesRefGaps(corpus);
+  return (florida ? floridaProduction(corpus, gaps) : foiaProduction(corpus, gaps)).recommendation;
 }
 
 function feeAnchorEvidence(source: Record<string, unknown>): { items: readonly Record<string, unknown>[] } {

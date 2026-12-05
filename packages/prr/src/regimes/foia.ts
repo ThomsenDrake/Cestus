@@ -51,12 +51,20 @@ export function auditFoiaFee(quote: FeeQuote): FeeAudit {
       explanation: "A requester who is not commercial and not news-media or educational pays search and duplication, not review."
     });
   }
-  if (kind !== "news-or-education" && searchHours > 2 && quote.itemized) {
+  if (kind === "other" && searchHours > 2 && quote.itemized) {
     findings.push({
       code: "free-search-allowance",
       citation: "5 U.S.C. § 552(a)(4)(A)(iv)(II)",
       url,
       explanation: "The first two hours of search are not charged to a noncommercial requester. Hours above that are limited to the direct cost of the employee who searches."
+    });
+  }
+  if (kind !== "commercial" && (quote.claimedDuplicationPages ?? 0) > 100 && quote.itemized) {
+    findings.push({
+      code: "free-duplication-allowance",
+      citation: "5 U.S.C. § 552(a)(4)(A)(iv)",
+      url,
+      explanation: "The first 100 pages of duplication are not charged to a noncommercial requester. Pages above that are the billable remainder at direct cost."
     });
   }
   if ((quote.rateRole === "attorney" || quote.rateRole === "general-counsel") && reviewHours > 0) {
@@ -94,7 +102,9 @@ export function auditFoiaFee(quote: FeeQuote): FeeAudit {
   const barredLabor = findings.some((finding) =>
     finding.code === "search-or-review-barred" || finding.code === "review-fee-barred" || finding.code === "missed-deadline-fee-bar"
   );
-  const exceeds = findings.some((finding) => finding.code !== "unitemized-lump-sum" && finding.code !== "free-search-allowance");
+  const exceeds = findings.some((finding) =>
+    finding.code !== "unitemized-lump-sum" && finding.code !== "free-search-allowance" && finding.code !== "free-duplication-allowance"
+  );
   const justifiedCeilingCents = !quote.itemized ? null : barredLabor ? 0 : null;
   return {
     regimeId: "us-federal-foia",

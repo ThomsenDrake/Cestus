@@ -1,3 +1,4 @@
+import { residentProductionRecommendation } from "../../agent/src/investigative-specialist-tools.js";
 import { assertAgentSecretSafeText } from "../../agent/src/secret-safety.js";
 import { acceptedKnowledgeSource } from "../../ontology/src/accepted-knowledge-source.js";
 import { createHash } from "node:crypto";
@@ -5941,8 +5942,9 @@ function mountedPrrNegotiationOutput(
     contextPacks.find((pack) => pack.ref.contextPackId === "jurisdiction-pack-summary.v1")?.payload,
     "jurisdictionArtifactHash"
   );
-  if (citedRuleRef === undefined || jurisdictionRef === undefined || deadlineRef === undefined) {
-    throw mountedConflict("Mounted PRR advice requires exact jurisdiction and deadline context.");
+  const recommendation = residentProductionRecommendation(contextPacks);
+  if (citedRuleRef === undefined || jurisdictionRef === undefined || deadlineRef === undefined || recommendation === undefined) {
+    throw mountedConflict("Mounted PRR advice requires exact jurisdiction, deadline, and case context.");
   }
   return Object.freeze({
     draftSummary: "Review a narrow public-records follow-up draft before any external send.",
@@ -5952,10 +5954,17 @@ function mountedPrrNegotiationOutput(
     deadlineRefs: [deadlineRef],
     deadlineNotes: ["Confirm the current deadline against the selected request before taking action."],
     narrowingOptions: ["Limit any later follow-up to the selected request and records scope."],
-    feeOptions: [{ optionId: "feeopt_mounted_001", recommendation: "native-trough", tradeoff: "Request a reviewable fee estimate if the agency raises costs.", citedRuleRefs: [] }],
+    feeOptions: [],
     feeOrStallingSignals: ["Review the request stream before characterizing delay or fees."],
     unresolvedQuestions: ["Has the agency acknowledged the selected request?"],
-    legalPressureNotes: ["Legal escalation remains a separate human-controlled decision."]
+    legalPressureNotes: ["Legal escalation remains a separate human-controlled decision."],
+    costStrategy: {
+      recommendation,
+      rejected: [],
+      tradeoff: "The production format follows the verified fee, correspondence, and evidence for this request.",
+      citedRuleRefs: [citedRuleRef]
+    },
+    rounds: []
   });
 }
 
