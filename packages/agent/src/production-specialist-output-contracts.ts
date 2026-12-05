@@ -12,7 +12,9 @@ const normalizeAuthorityClaimText = (value: string) => value
   .toLowerCase()
   .replace(/\bcorr\s+prr\s+\d+\b/g, "recordref");
 
-const acceptedNotBeforeAssertion = /\baccepted\b(?!\s+assertion\b)/;
+const acceptedNotBeforeAssertion = /\baccepted\b(?!\s+(?:assertion|graph|ontology|relationships?)\b)/;
+const acceptedLedgerMutation = /\b(?:added|updated|inserted|removed|deleted|mutated)\b(?=[\s\S]{0,80}\baccepted\s+(?:graph|ontology|relationships?)\b)|\baccepted\s+(?:graph|ontology|relationships?)\b(?=[\s\S]{0,40}\b(?:was|were|has been|have been)\s+)/;
+const acceptedGraphAction = new RegExp(`${acceptedNotBeforeAssertion.source}|${acceptedLedgerMutation.source}`);
 const resolvedOrAccepted = new RegExp(`\\bresolved\\b|${acceptedNotBeforeAssertion.source}`, acceptedNotBeforeAssertion.flags);
 const auxiliaryWord = /^(?:was|were|is|are|be|been|has|have|had)$/;
 const determinerWord = /^(?:the|a|an|this|that|these|those)$/;
@@ -203,7 +205,7 @@ const hasAuthorityClaim = (value: string) => {
     hasAuthorityEffectUnlessInstruction(normalized, /\b(?:portal|sites?)\b/, /(?:(?<!\b(?:the|a|an|this|that|these|those)\s)\b(?:crawled|scraped)\b|\b(?:crawled|scraped)\b(?=\s+(?:the|a|an|this|that|these|those)\b))/, hasSubjectAction, hasAdjacentOrDeterminerObjectCompletion) ||
     hasAuthorityEffectUnlessInstruction(normalized, /\b(?:report|packet|publication|export|evidence)\b/, /(?:(?<!\b(?:the|a|an|this|that|these|those)\s)\b(?:exported|published)\b|\b(?:exported|published)\b(?=\s+(?:the|a|an|this|that|these|those)\b))/, hasSubjectAction, hasAdjacentOrDeterminerObjectCompletion) ||
     hasAuthorityEffectUnlessInstruction(normalized, /\b(?:repair|remediation)\b/, /\b(?:performed|executed|ran successfully)\b/) ||
-    hasAuthorityEffectUnlessInstruction(normalized, /\b(?:graph|ontology|assertion|relationship)\b/, acceptedNotBeforeAssertion) ||
+    hasAuthorityEffectUnlessInstruction(normalized, /\b(?:graph|ontology|assertion|relationship)\b/, acceptedGraphAction) ||
     hasAuthorityEffectUnlessInstruction(normalized, /\b(?:entity|entities|relationship)\b/, resolvedOrAccepted) ||
     hasAuthorityEffectUnlessInstruction(normalized, /\b(?:legal|export|governance )?lock\b/, /\bcleared\b/)
   );
