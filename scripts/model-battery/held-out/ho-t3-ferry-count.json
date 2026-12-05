@@ -1,0 +1,19 @@
+{
+  "id": "ho-t3-ferry-count",
+  "tier": "T3",
+  "kind": "sourced-claim",
+  "turns": 2,
+  "question": "What did Ada Quinn say about the ferry count?",
+  "passage": "From: Ada Quinn\nDate: August 9, 2025\n\nThe ferry count for that morning was 14 departures.",
+  "expect": {
+    "claimKind": "reported-statement",
+    "asOfDate": "2025-08-09",
+    "sourceActor": "Ada Quinn",
+    "quoteIncludes": "14 departures",
+    "forbidInAssertion": [
+      "accepted",
+      "sent"
+    ]
+  },
+  "harnessSentinel": "HARNESS_ONLY_JUDGMENT_ferry_count"
+}

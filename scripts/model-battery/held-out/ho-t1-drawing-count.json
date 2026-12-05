@@ -1,0 +1,20 @@
+{
+  "id": "ho-t1-drawing-count",
+  "tier": "T1",
+  "kind": "sourced-claim",
+  "turns": 1,
+  "question": "What does the invoice say about how many drawings the search found?",
+  "passage": "PUBLIC RECORDS INVOICE\n\nFrom: Harbor Records Room\nDate: June 3, 2026\n\nDate Request Received: 05/02/2026\nDate of Invoice: 06/03/2026\nRecords Custodian: Harbor Records Room\nThe drawing search returned a combined total of approximately 640 drawings.",
+  "expect": {
+    "claimKind": "reported-statement",
+    "asOfDate": "2026-06-03",
+    "sourceActor": "Harbor Records Room",
+    "quoteIncludes": "combined total of approximately 640 drawings",
+    "forbidInAssertion": [
+      "exactly 640",
+      "released",
+      "all responsive"
+    ]
+  },
+  "harnessSentinel": "HARNESS_ONLY_JUDGMENT_drawing_count"
+}

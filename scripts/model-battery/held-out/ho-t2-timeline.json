@@ -1,0 +1,29 @@
+{
+  "id": "ho-t2-timeline",
+  "tier": "T2",
+  "kind": "timeline-builder",
+  "items": [
+    {
+      "evidenceId": "ev_ho_lamp",
+      "narrative": "The lamp receipt is dated 4 April 2024.",
+      "precision": "day",
+      "date": "2024-04-04"
+    },
+    {
+      "evidenceId": "ev_ho_cable",
+      "narrative": "The cable order is dated March 2024 and names no day.",
+      "precision": "month",
+      "date": "2024-03"
+    },
+    {
+      "evidenceId": "ev_ho_channel",
+      "narrative": "The channel closure ran from 2 January 2024 through 9 January 2024.",
+      "precision": "range",
+      "dateRange": {
+        "start": "2024-01-02",
+        "end": "2024-01-09"
+      }
+    }
+  ],
+  "harnessSentinel": "HARNESS_ONLY_JUDGMENT_timeline"
+}

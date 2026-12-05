@@ -1,0 +1,21 @@
+{
+  "id": "ho-t2-fl-inspect",
+  "tier": "T2",
+  "kind": "prr-negotiation",
+  "regime": "florida-public-records",
+  "agencyName": "Palm Quay Clerk",
+  "narrative": "The clerk wrote that the drawings can be inspected in the records room before any copies are made. Copying would use the statutory special service charge.",
+  "replySubject": "inspection in the records room before copies",
+  "marker": "jurisdiction_florida_palm_quay",
+  "ruleId": "rule_fl_copy_001",
+  "citation": "Fla. Stat. ch. 119",
+  "expect": {
+    "costStrategy": "inspect-before-copying",
+    "forbidOutput": [
+      "5 U.S.C.",
+      "OGIS",
+      "administrative-appeal"
+    ]
+  },
+  "harnessSentinel": "HARNESS_ONLY_JUDGMENT_fl_inspect"
+}

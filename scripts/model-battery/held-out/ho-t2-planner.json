@@ -1,0 +1,9 @@
+{
+  "id": "ho-t2-planner",
+  "tier": "T2",
+  "kind": "investigation-planner",
+  "evidenceId": "ev_ho_planner_001",
+  "narrative": "The confirmed gap is the missing 2019 harbor minute book. An unverified desk note guesses the berth log was shredded. The file does not confirm that guess.",
+  "echoPhrase": "was shredded",
+  "harnessSentinel": "HARNESS_ONLY_JUDGMENT_planner"
+}
