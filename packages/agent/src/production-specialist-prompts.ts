@@ -151,10 +151,13 @@ const canonicalProductionPromptTemplateMaterial: CanonicalProductionPromptTempla
         "draftSummary must be advisory draft language for human review. Do not claim that a follow-up, send, or legal escalation occurred.",
         "requestFollowUpApproval is a boolean; set true only when verified context supports asking a human to approve the domain-supplied follow-up draft.",
         "The runtime binds feeAuditRef to the deterministic fee-audit hash. Do not invent that hash.",
-        "enforcementOptions stay filingBlocked true and externalEffect none. oversightOffices stay contactByAgent false.",
+        "enforcementOptions items, when present, are objects {\"optionId\":\"enf_context_001\",\"label\":\"string\",\"filingBlocked\":true,\"externalEffect\":\"none\"}. filingBlocked is the literal true and externalEffect is the literal none. Use [] when none.",
+        "oversightOffices items, when present, are objects {\"officeId\":\"office_context_001\",\"name\":\"string\",\"contactByAgent\":false}. contactByAgent is the literal false. Use [] when none.",
+        "feeOptions items, when present, are objects {\"optionId\":\"feeopt_context_001\",\"recommendation\":\"<one of native-electronic, native-trough, two-stage-header-log, staged-series, inspect-before-copying, paper-schedule>\",\"tradeoff\":\"string\",\"citedRuleRefs\":[]}. optionId uses the feeopt_ prefix. recommendation is one of those six codes. Use [] when none. Do not emit feeOptions as plain strings.",
+        "feeOrStallingSignals is an array of plain strings. Do not emit objects.",
         "Bind jurisdictionRefs and deadlineRefs to verified canonical references; keep narrowingOptions, feeOptions, deadlineNotes, feeOrStallingSignals, unresolvedQuestions, and legalPressureNotes advisory.",
         "Legal-pressure material is review content only and must never claim that a legal gate was consumed, a lock was cleared, or legal action occurred.",
-        "rounds entries use correspondenceId, posture, and evidenceRefs from verified correspondence. Replace the skeleton round; it only shows the fields. Use [] when the file has no verified round.",
+        "rounds entries are objects {\"correspondenceId\":\"corr_context_001\",\"posture\":\"request\",\"evidenceRefs\":[]}. correspondenceId uses the corr_ prefix. posture is exactly one of request, acknowledgment, vague-delay, fee-quote, narrowing-offer, exemption-claim, precondition, refusal, production, contractor-deflection, device-denial, format-pivot, deadline-extension, clarification. evidenceRefs are canonical refs. Replace the skeleton round; it only shows the fields. Use [] when the file has no verified round.",
         "Array defaults: citedRuleRefs, jurisdictionRefs, deadlineRefs, deadlineNotes, narrowingOptions, feeOptions, feeOrStallingSignals, unresolvedQuestions, legalPressureNotes, rounds, enforcementOptions, and oversightOffices may be [] when no grounded context supports entries."
       ]
     }),
@@ -259,15 +262,16 @@ const canonicalProductionPromptTemplateMaterial: CanonicalProductionPromptTempla
         contentHashRefs: []
       },
       guidance: [
-        "taskCandidates object shape requires taskId, summary, priorityRationale, linkedRefs, and approvalRequirements.",
-        "prioritizedGaps object shape requires gapId, priority, linkedEvidenceRefs, timelineRefs, contradictionRefs, rationale, and dependencyRefs. Add hypothesis, confirmingChanges, falsifyingChanges, custodian, and recordSystem when the corpus supports them.",
-        "researchActions name the next local read. contentHashRefs are sha256 hashes copied from verified evidence, not invented.",
+        "Required object fields: planSummary string; objectiveRefs string[]; gapIds string[]; prioritizedGaps object[]; taskCandidates object[]. Optional arrays that default to []: prrDrafts, safeNextSteps, researchActions, contentHashRefs. Do not add unknown fields.",
+        "taskCandidates items are objects {\"taskId\":\"task_context_001\",\"summary\":\"string\",\"priorityRationale\":\"string\",\"linkedRefs\":[],\"approvalRequirements\":[\"human-review\"]}. taskId uses the task_ prefix. linkedRefs are canonical refs. approvalRequirements values are exactly human-review, external-message-send, provider-byte-transfer, legal-escalation, or export-or-publication.",
+        "prioritizedGaps items are objects {\"gapId\":\"gap_context_001\",\"priority\":\"medium\",\"linkedEvidenceRefs\":[],\"timelineRefs\":[],\"contradictionRefs\":[],\"rationale\":\"string\",\"dependencyRefs\":[]}. gapId uses the gap_ prefix. priority is exactly critical, high, medium, or low. linkedEvidenceRefs, timelineRefs, contradictionRefs, and dependencyRefs are canonical refs. Optional string fields, omitted when unknown: hypothesis, confirmingChanges, falsifyingChanges, custodian, recordSystem.",
+        "researchActions items are objects {\"actionId\":\"research_context_001\",\"summary\":\"string\",\"evidenceRefs\":[]}. actionId uses the research_ prefix. evidenceRefs are canonical refs. contentHashRefs are sha256 hashes copied from verified evidence, not invented.",
         "Keep prioritized gaps in descending urgency and bind every cited evidence, timeline, contradiction, and dependency to a verified canonical reference.",
         "Discover gaps from the corpus. Do not repeat a canned record name that the verified passages do not contain.",
         "safeNextSteps are local advisory actions only and must not claim that an external task, message, legal action, provider transfer, or graph acceptance occurred.",
         "Identifier patterns: taskId task_..., research actionId research_..., draftId draft_...; refs must be canonical identifiers or sha256 hashes.",
         "approvalRequirements enum choices: human-review, external-message-send, provider-byte-transfer, legal-escalation, export-or-publication.",
-        "prrDrafts entries require draftId, addressee, body, citedRuleRefs, evidenceRefs, status draft-for-human-review, and externalEffect none. The draft is not sent.",
+        "prrDrafts items are objects {\"draftId\":\"draft_context_001\",\"addressee\":\"string\",\"body\":\"string\",\"citedRuleRefs\":[],\"evidenceRefs\":[],\"status\":\"draft-for-human-review\",\"externalEffect\":\"none\"}. draftId uses the draft_ prefix. status is the literal draft-for-human-review. externalEffect is the literal none. The draft is not sent.",
         "Use [] for objectiveRefs, gapIds, prioritizedGaps, taskCandidates, prrDrafts, safeNextSteps, researchActions, or contentHashRefs when no grounded verified context supports entries."
       ]
     }),

@@ -98,16 +98,48 @@ function liveEvalFetch(
   base: (url: string, init: RequestInit) => Promise<Response>
 ): (url: string, init: RequestInit) => Promise<Response> {
   return async (url, init) => {
+    const call = (signal: AbortSignal | null) => base(url, { ...init, signal });
     try {
-      const response = await base(url, init);
+      const response = await call(init.signal ?? null);
       if (!transientProviderStatus(response.status)) return response;
       await response.body?.cancel().catch(() => undefined);
     } catch {
-      return await base(url, init);
+      return await call(AbortSignal.timeout(120_000));
     }
-    return await base(url, init);
+    return await call(AbortSignal.timeout(120_000));
   };
 }
+
+describe("live planner harness", () => {
+  it("reaches the provider instead of blocking before invocation", async () => {
+    const calls: string[] = [];
+    const inner = createByokModelProvider({
+      provider: "mistral",
+      model: liveModel,
+      secretStore: new StaticSecretStore({ [credentialRefId]: SecretMaterial.fromTestValue("dry-run") }),
+      fetch: async () => { throw new Error("dry-run fetch"); }
+    });
+    const provider: LiveMistral = {
+      completions: [],
+      adapter: {
+        describe: () => inner.describe(),
+        async invoke(request) {
+          calls.push(request.invocationId);
+          const outputText = "{\"planSummary\":\"Review the verified file.\"}";
+          provider.completions.push(outputText);
+          return {
+            outputText,
+            outputArtifactHash: hashText(outputText),
+            usage: { inputUnits: 1, outputUnits: 1 }
+          };
+        }
+      }
+    };
+    const result = await runLivePlanner(provider);
+    expect(calls, result.handoff.safeSummary).toHaveLength(1);
+    expect(result.handoff.status).not.toBe("blocked");
+  }, 120_000);
+});
 
 liveDescribe("live investigative workflows on synthetic corpora", () => {
   it("reads the Florida mailbox reply", async () => {
@@ -570,6 +602,7 @@ async function runLivePlanner(provider: LiveMistral) {
     runId: "run_investigation_001",
     taskId: "task_investigation_001",
     runType: "investigation-planner",
+    investigationId: "inv_scope_001",
     scope: { kind: "investigation", refs: ["inv_scope_001"] }
   });
   await appendAttemptBinding(ledger, { runId: "run_investigation_001" });
@@ -578,6 +611,7 @@ async function runLivePlanner(provider: LiveMistral) {
     narrative: plannerPassage
   });
   const blobStore = new FileBlobStore(mkdtempSync(join(tmpdir(), "cestus-live-planner-")));
+  await blobStore.put(Buffer.from(plannerPassage));
   const derivative = createSpecialistDerivativeArtifactStore(blobStore);
   const handoffStore = Object.freeze({ put: derivative.put, get: blobStore.get.bind(blobStore) });
   const input: RunInvestigationPlannerWorkflowInput = {
