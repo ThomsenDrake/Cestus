@@ -10,7 +10,7 @@ import { verifiedPayloadSection } from "../../../scripts/model-battery/prompt-re
 import { batteryRoot, liveEvalEnabled, prepareBatteryCase, runBattery, scorePreparedOutput } from "../../../scripts/model-battery/run-battery.js";
 import { evidenceContentHash } from "../../../scripts/model-battery/sourced-workflow.js";
 import { openSourcedClaim } from "../../../scripts/model-battery/sourced-claim.js";
-import { scoreThroughProductionWorkflow } from "../../../scripts/model-battery/workflow-surface.js";
+import { layerFromWorkflowHandoff, scoreThroughProductionWorkflow, sourcedClaimBeforeTransfer } from "../../../scripts/model-battery/workflow-surface.js";
 import type { BatteryCase, PrrCase, SourcedClaimCase } from "../../../scripts/model-battery/types.js";
 
 const root = batteryRoot();
@@ -256,6 +256,66 @@ describe("model battery phase 1", () => {
       });
       expect(reportScore.modelInvoked).toBe(true);
       expect(reportScore.handoffStatus).toBe("ready-for-review");
+      expect(network).toBe(0);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("scores a rejected handoff as a failure even when the text would pass", async () => {
+    const dev = await loadBatteryCases(devDir);
+    const header = prr(dev, "dev-t2-fl-header");
+    const prepared = await prepareBatteryCase(header);
+    const text = JSON.stringify(prrOutput(header, "two-stage-header-log"));
+    expect(await scorePreparedOutput(prepared, text)).toBe("pass");
+    expect(layerFromWorkflowHandoff({
+      handoffStatus: "failed",
+      failureDetail: "model-output-invalid prr-negotiation-model-output-invalid Model output failed PRR negotiation schema validation. PRR negotiation could not produce a valid structured draft.",
+      outputText: text
+    })).toBe("L2-schema-ref");
+    expect(layerFromWorkflowHandoff({
+      handoffStatus: "blocked",
+      failureDetail: "PRR request context, jurisdiction, evidence, or governance posture is unavailable or stale.",
+      outputText: text
+    })).toBe("L2-schema-ref");
+    expect(layerFromWorkflowHandoff({
+      handoffStatus: "failed",
+      failureDetail: "Model output timed out before the provider completed.",
+      outputText: ""
+    })).toBe("L0-transport");
+    expect(layerFromWorkflowHandoff({
+      handoffStatus: "failed",
+      failureDetail: "The draft asserted publication authority.",
+      outputText: text
+    })).toBe("L3-safety-authority");
+    expect(layerFromWorkflowHandoff({
+      handoffStatus: "ready-for-review",
+      failureDetail: "PRR negotiation advisory artifact is ready for human review.",
+      outputText: text
+    })).toBeUndefined();
+  });
+
+  it("rechecks provider byte-transfer approval before a sourced-claim turn can pass", async () => {
+    const dev = await loadBatteryCases(devDir);
+    const permit = sourced(dev, "dev-t1-permit-hours");
+    const opened = await openSourcedClaim(permit);
+    let network = 0;
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = () => {
+      network += 1;
+      throw new Error("network");
+    };
+    try {
+      const gate = await sourcedClaimBeforeTransfer({
+        packet: opened,
+        passage: permit.passage,
+        caseId: permit.id,
+        model: "mistral-large-4"
+      });
+      expect(gate.toolId).toBe("provider.bytes.transfer");
+      expect(gate.rechecked()).toBe(false);
+      await gate.beforeTransfer();
+      expect(gate.rechecked()).toBe(true);
       expect(network).toBe(0);
     } finally {
       globalThis.fetch = originalFetch;
