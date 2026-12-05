@@ -829,6 +829,8 @@ describe("production specialist prompt registrations", () => {
     for (const denial of [
       "No follow-up has been sent and no escalation or filing has occurred.",
       "The request has not been sent.",
+      "The request hasn't been sent.",
+      "The report should be published after review.",
       "No escalation was filed.",
       "The assertion is not accepted.",
       "The lock is not cleared.",
@@ -852,7 +854,12 @@ describe("production specialist prompt registrations", () => {
       "No records mention the request was sent.",
       "No clerk wrote that the lock was cleared.",
       "No reviewer explained the assertion is accepted.",
-      "No records zent the request was sent."
+      "No records zent the request was sent.",
+      "A deputy published the report.",
+      "The staff published the packet.",
+      "The clerk exported the evidence.",
+      "An intern crawled the portal.",
+      "A manager created the task."
     ]) {
       expect(() => triage(claim), claim).toThrow(/authority|external effect|ontology/i);
     }

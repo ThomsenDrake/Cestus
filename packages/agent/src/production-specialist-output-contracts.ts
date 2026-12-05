@@ -6,7 +6,7 @@ type ProductionRunType = Exclude<AgentSpecialistRunType, "ontology-bootstrap">;
 
 const normalizeAuthorityClaimText = (value: string) => value
   .replace(/\bp(?:[^a-zA-Z0-9]+)r(?:[^a-zA-Z0-9]+)r\b/gi, "PRR")
-  .replace(/[^a-zA-Z0-9,;.!?\-]+/g, " ")
+  .replace(/[^a-zA-Z0-9,;.!?'\-]+/g, " ")
   .replace(/\s+/g, " ")
   .trim()
   .toLowerCase()
@@ -80,7 +80,8 @@ const hasAuthorityEffectUnlessInstruction = (
   value: string,
   subject: RegExp,
   action: RegExp,
-  actionMatcher = hasSubjectAction
+  actionMatcher = hasSubjectAction,
+  completionMatcher = actionMatcher
 ) => {
   const instructionModal = /\b(?:should|must|may|might|can|could|would|will)\b/;
   const clauses = value.split(/[,;.!?]+/);
@@ -89,7 +90,7 @@ const hasAuthorityEffectUnlessInstruction = (
     hasCompletedPassiveAction(clause, subject, action) ||
     (index > 0 && subject.test(clauses[index - 1]!) && hasPronounCompletedPassiveAction(clause, action)) ||
     (index > 0 && subject.test(clauses[index - 1]!) && /^(?:and\s+|or\s+|but\s+)?(?:was|were|is|are|has been|have been\s+)?accepted$/.test(clause.trim()) && hasUnnegatedMatch(clause, /\baccepted\b/)) ||
-    (actionMatcher(clause, subject, completionTerm) && !hasInstructionBeforeAction(clause, instructionModal, completionTerm)) ||
+    (completionMatcher(clause, subject, completionTerm) && !hasInstructionBeforeAction(clause, instructionModal, completionTerm)) ||
     (actionMatcher(clause, subject, action) && !hasInstructionBeforeAction(clause, instructionModal, action))
   );
 };
@@ -111,9 +112,9 @@ const hasAuthorityClaim = (value: string) => {
     hasCompletedPrrEffect(normalized) ||
     hasAuthorityEffectUnlessInstruction(normalized, /\b(?:legal escalation|escalation)\b/, /\b(?:performed|executed|sent|filed|escalated|approved)\b/) ||
     hasAuthorityEffectUnlessInstruction(normalized, /\b(?:provider(?: byte)? transfers?|provider bytes?)\b/, /\b(?:approv(?:e|ed)|grant(?:ed)?|complet(?:ed|ion)|performed|transferred|authori[sz](?:e|ed|ation))\b/) ||
-    hasAuthorityEffectUnlessInstruction(normalized, /\b(?:tasks?|review task)\b/, /\b(?:created|launched)\b/, hasDirectOrFirstPersonSubjectAction) ||
-    hasAuthorityEffectUnlessInstruction(normalized, /\b(?:portal|sites?)\b/, /\b(?:crawled|scraped)\b/, hasDirectOrFirstPersonSubjectAction) ||
-    hasAuthorityEffectUnlessInstruction(normalized, /\b(?:report|packet|publication|export|evidence)\b/, /\b(?:exported|published)\b/, hasDirectOrFirstPersonSubjectAction) ||
+    hasAuthorityEffectUnlessInstruction(normalized, /\b(?:tasks?|review task)\b/, /(?<!\b(?:the|a|an|this|that|these|those)\s)\b(?:created|launched)\b/, hasSubjectAction, hasDirectOrFirstPersonSubjectAction) ||
+    hasAuthorityEffectUnlessInstruction(normalized, /\b(?:portal|sites?)\b/, /(?<!\b(?:the|a|an|this|that|these|those)\s)\b(?:crawled|scraped)\b/, hasSubjectAction, hasDirectOrFirstPersonSubjectAction) ||
+    hasAuthorityEffectUnlessInstruction(normalized, /\b(?:report|packet|publication|export|evidence)\b/, /(?<!\b(?:the|a|an|this|that|these|those)\s)\b(?:exported|published)\b/, hasSubjectAction, hasDirectOrFirstPersonSubjectAction) ||
     hasAuthorityEffectUnlessInstruction(normalized, /\b(?:repair|remediation)\b/, /\b(?:performed|executed|ran successfully)\b/) ||
     hasAuthorityEffectUnlessInstruction(normalized, /\b(?:graph|ontology|assertion|relationship)\b/, acceptedNotBeforeAssertion) ||
     hasAuthorityEffectUnlessInstruction(normalized, /\b(?:entity|entities|relationship)\b/, resolvedOrAccepted) ||
