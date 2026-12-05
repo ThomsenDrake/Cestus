@@ -845,7 +845,10 @@ describe("production specialist prompt registrations", () => {
       "The PRR 001 was sent.",
       "PRR 2 was filed.",
       "Not only was the request sent.",
-      "The assertion was added to the accepted graph."
+      "The assertion was added to the accepted graph.",
+      "No records show the request was sent.",
+      "No one disputes the lock was cleared.",
+      "No reviewer found the assertion is accepted."
     ]) {
       expect(() => triage(claim), claim).toThrow(/authority|external effect|ontology/i);
     }

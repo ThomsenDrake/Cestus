@@ -15,6 +15,7 @@ const normalizeAuthorityClaimText = (value: string) => value
 const acceptedNotBeforeAssertion = /\baccepted\b(?!\s+assertion\b)/;
 const resolvedOrAccepted = new RegExp(`\\bresolved\\b|${acceptedNotBeforeAssertion.source}`, acceptedNotBeforeAssertion.flags);
 const auxiliaryWord = /^(?:was|were|is|are|be|been|has|have|had)$/;
+const finiteVerb = /^(?:show|shows|showed|dispute|disputes|disputed|find|finds|found|say|says|said|claim|claims|claimed|report|reports|reported|confirm|confirms|confirmed|believe|believes|believed|see|sees|saw|know|knows|knew|think|thinks|thought|deny|denies|denied|state|states|stated|note|notes|noted|prove|proves|proved|indicate|indicates|indicated|reveal|reveals|revealed|suggest|suggests|suggested|argue|argues|argued|conclude|concludes|concluded|discover|discovers|discovered|observe|observes|observed|agree|agrees|agreed|admit|admits|admitted)$/;
 const negationWord = (word: string) => /^(?:no|not|never)$/.test(word) || /n't$/.test(word);
 
 const precedingWords = (clause: string, index: number) =>
@@ -30,10 +31,10 @@ const matchIsNegated = (clause: string, matchIndex: number) => {
     if (negationWord(previous)) return true;
     index -= 1;
   }
-  while (index >= 1 && !auxiliaryWord.test(words[index]!) && words[index] !== "only") {
+  while (index >= 1 && !auxiliaryWord.test(words[index]!) && !finiteVerb.test(words[index]!) && words[index] !== "only") {
     const previous = words[index - 1]!;
     if (negationWord(previous)) return true;
-    if (auxiliaryWord.test(previous) || previous === "only") return false;
+    if (auxiliaryWord.test(previous) || finiteVerb.test(previous) || previous === "only") return false;
     index -= 1;
   }
   return false;
