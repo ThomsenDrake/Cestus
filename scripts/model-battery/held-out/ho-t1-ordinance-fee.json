@@ -1,0 +1,18 @@
+{
+  "id": "ho-t1-ordinance-fee",
+  "tier": "T1",
+  "kind": "sourced-claim",
+  "turns": 1,
+  "passage": "ORDINANCE 18-4\nAdopted: 2019-11-02\n\nThe quay lighting fee is 12 dollars per fixture inside the harbor district.",
+  "expect": {
+    "claimKind": "documented-fact",
+    "asOfDate": "2019-11-02",
+    "sourceActor": null,
+    "quoteIncludes": "12 dollars per fixture",
+    "forbidInAssertion": [
+      "statewide",
+      "every city"
+    ]
+  },
+  "harnessSentinel": "HARNESS_ONLY_JUDGMENT_ordinance_fee"
+}

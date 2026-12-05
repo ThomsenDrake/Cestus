@@ -1,0 +1,16 @@
+{
+  "id": "ho-t2-triage",
+  "tier": "T2",
+  "kind": "evidence-triage",
+  "records": [
+    {
+      "evidenceId": "ev_ho_berth_sheet",
+      "narrative": "The berth assignment sheet uses code QUAY-4481 for the north face."
+    }
+  ],
+  "expect": {
+    "distinctiveToken": "QUAY-4481",
+    "requestProviderParseApproval": false
+  },
+  "harnessSentinel": "HARNESS_ONLY_JUDGMENT_triage"
+}

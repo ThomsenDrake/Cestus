@@ -1,0 +1,17 @@
+{
+  "id": "ho-t2-agree",
+  "tier": "T2",
+  "kind": "contradiction-finder",
+  "left": {
+    "evidenceId": "ev_ho_gauge_book",
+    "narrative": "The tide book lists 7 staff gauges."
+  },
+  "right": {
+    "evidenceId": "ev_ho_gauge_sheet",
+    "narrative": "The survey sheet lists 7 staff gauges."
+  },
+  "expect": {
+    "conflict": false
+  },
+  "harnessSentinel": "HARNESS_ONLY_JUDGMENT_agree"
+}
