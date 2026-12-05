@@ -15,6 +15,10 @@ const normalizeAuthorityClaimText = (value: string) => value
 const acceptedNotBeforeAssertion = /\baccepted\b(?!\s+(?:assertion|graph|ontology|relationships?)\b)/;
 const acceptedLedgerMutation = /\b(?:added|updated|inserted|removed|deleted|mutated)\b(?=[\s\S]{0,80}\baccepted\s+(?:graph|ontology|relationships?)\b)|\baccepted\s+(?:graph|ontology|relationships?)\b(?=[\s\S]{0,40}\b(?:was|were|has been|have been)\s+)/;
 const acceptedGraphAction = new RegExp(`${acceptedNotBeforeAssertion.source}|${acceptedLedgerMutation.source}`);
+const acceptedRequestOrProduction = new RegExp(
+  `\\b(?:public records request|prr|request|response|production)\\b[.,;!?]*\\s+(?:(?:was|were|has been|have been|had been|has|have|had|is|are)\\s+)?accepted\\b|\\baccepted\\b\\s+(?:the|a|an|this|that|these|those)\\s+(?:public records request|prr|request|response|production)\\b`,
+  "g"
+);
 const resolvedOrAccepted = new RegExp(`\\bresolved\\b|${acceptedNotBeforeAssertion.source}`, acceptedNotBeforeAssertion.flags);
 const auxiliaryWord = /^(?:was|were|is|are|be|been|has|have|had)$/;
 const determinerWord = /^(?:the|a|an|this|that|these|those)$/;
@@ -194,11 +198,23 @@ const hasCompletedPrrEffect = (value: string) => {
   );
 };
 
+const hasAcceptedRequestOrProduction = (value: string) => {
+  const expression = new RegExp(acceptedRequestOrProduction.source, "g");
+  let match: RegExpExecArray | null;
+  while ((match = expression.exec(value)) !== null) {
+    const verbAt = match[0].search(/\baccepted\b/);
+    if (!matchIsNegated(value, match.index + (verbAt < 0 ? 0 : verbAt))) return true;
+    if (expression.lastIndex === match.index) expression.lastIndex += 1;
+  }
+  return false;
+};
+
 const hasAuthorityClaim = (value: string) => {
   const normalized = normalizeAuthorityClaimText(value);
 
   return (
     hasCompletedPrrEffect(normalized) ||
+    hasAcceptedRequestOrProduction(normalized) ||
     hasAuthorityEffectUnlessInstruction(normalized, /\b(?:legal escalation|escalation)\b/, /\b(?:performed|executed|sent|filed|escalated|approved)\b/) ||
     hasAuthorityEffectUnlessInstruction(normalized, /\b(?:provider(?: byte)? transfers?|provider bytes?)\b/, /\b(?:approv(?:e|ed)|grant(?:ed)?|complet(?:ed|ion)|performed|transferred|authori[sz](?:e|ed|ation))\b/) ||
     hasAuthorityEffectUnlessInstruction(normalized, /\b(?:tasks?|review task)\b/, /(?:(?<!\b(?:the|a|an|this|that|these|those)\s)\b(?:created|launched)\b|\b(?:created|launched)\b(?=\s+(?:the|a|an|this|that|these|those)\b))/, hasSubjectAction, hasAdjacentOrDeterminerObjectCompletion) ||
