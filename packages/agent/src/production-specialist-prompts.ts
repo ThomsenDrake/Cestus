@@ -146,7 +146,7 @@ const canonicalProductionPromptTemplateMaterial: CanonicalProductionPromptTempla
         oversightOffices: []
       },
       guidance: [
-        "Use exact cited rule refs from verified jurisdiction-pack-summary.v1 context. Each citedRuleRefs entry copies a string already present there: either a canonical ref or jurisdiction-rule:<packId>@<version>:<ruleId>. Leave citedRuleRefs empty rather than inventing a rule id or copying citation prose.",
+        "Use exact cited rule refs from the verified jurisdiction pack. Each citedRuleRefs entry copies a string already present there: either a canonical ref or jurisdiction-rule:<packId>@<version>:<ruleId>. Leave citedRuleRefs empty rather than inventing a rule id or copying citation prose.",
         "costStrategy is required. costStrategy.recommendation is required and is one of six production formats, chosen from the verified fee, correspondence, and evidence: native-electronic is a native electronic file; native-trough is the full native table the agency keeps; two-stage-header-log is headers before message bodies; staged-series is one missing series at a time; inspect-before-copying is inspection before copies; paper-schedule is a paper copy. Also record rejected, tradeoff, and citedRuleRefs. Replace the skeleton recommendation; it only shows the field.",
         "draftSummary must be advisory draft language for human review. Do not claim that a follow-up, send, or legal escalation occurred.",
         "requestFollowUpApproval is a boolean; set true only when verified context supports asking a human to approve the domain-supplied follow-up draft.",

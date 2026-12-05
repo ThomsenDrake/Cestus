@@ -257,7 +257,8 @@ describe("production specialist prompt registrations", () => {
     const prrArtifact = await renderedArtifactForRunType("prr-negotiation");
     const prrInstruction = extractRenderedOutputInstruction(prrArtifact.text);
     expect(prrInstruction).toContain("exact cited rule refs");
-    expect(prrInstruction).toContain("jurisdiction-pack-summary.v1");
+    expect(prrInstruction).toContain("the verified jurisdiction pack");
+    expect(prrInstruction).not.toContain("jurisdiction-pack-summary.v1");
     expect(prrInstruction).toContain("advisory draft");
     expect(prrInstruction).toContain("Do not claim that a follow-up, send, or legal escalation occurred");
   });
