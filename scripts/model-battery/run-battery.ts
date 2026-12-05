@@ -2,13 +2,12 @@ import { createHash } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { InMemoryEventLedger } from "../../packages/ontology/src/event-ledger.js";
 import { createByokModelProvider } from "../../packages/agent/src/byok-model-provider.js";
 import type { ModelTurnMessage, ModelTurnResult } from "../../packages/agent/src/model-turn.js";
 import { ProviderInvocationError } from "../../packages/agent/src/provider.js";
 import { SecretMaterial, StaticSecretStore } from "../../packages/agent/src/secret-store.js";
 import { sourcedGraphReviewTool } from "../../packages/agent/src/sourced-investigation-ontology-gateway.js";
-import { classifyFailure } from "./classify.js";
+import { classifyFailure, scoreRejection } from "./classify.js";
 import { loadBatteryCases } from "./load-cases.js";
 import { renderScorecard } from "./scorecard.js";
 import { scoreSpecialistText } from "./score-specialist.js";
@@ -118,13 +117,7 @@ async function scoreLive(
   ));
   return mapPool(jobs, concurrency, async (job) => {
     const started = Date.now();
-    let layer: FailureLayer;
-    try {
-      layer = await scoreJob(job.item, job.model, job.sample, env);
-    } catch (error) {
-      if (error instanceof ProviderInvocationError || isTransportError(error)) layer = classifyFailure({ transport: true });
-      else throw error;
-    }
+    const layer = await isolateAttempt(() => scoreJob(job.item, job.model, job.sample, env));
     return {
       caseId: job.item.entry.id,
       tier: job.item.entry.tier,
@@ -170,20 +163,26 @@ async function scoreJob(item: PreparedBatteryCase, model: string, sample: number
     if (rejected !== undefined) return rejected;
     return scorePreparedOutput(item, scored.outputText);
   }
-  const ledger = new InMemoryEventLedger();
+  const live = await prepareSourcedWorkflow({
+    caseId: item.entry.id,
+    runType: item.entry.kind,
+    evidence: item.sourced!.evidence.map((itemEvidence) => ({ evidenceId: itemEvidence.evidenceId, narrative: itemEvidence.narrative }))
+  });
+  if (live.promptText.includes(item.entry.harnessSentinel)) throw new Error(`Prompt planted a harness judgment for ${item.entry.id}.`);
   const beforeTransfer = await specialistBeforeTransfer({
-    ledger,
+    ledger: live.ledger,
     model,
-    promptArtifact: item.sourced!.promptArtifact,
-    evidenceId: item.sourced!.evidence[0]!.evidenceId,
-    narrative: item.sourced!.evidence[0]!.narrative,
-    runId: item.sourced!.runId,
-    taskId: item.sourced!.taskId
+    promptArtifact: live.promptArtifact,
+    evidenceId: live.transferEvidence[0]!.evidenceId,
+    narrative: live.evidence[0]!.narrative,
+    runId: live.runId,
+    taskId: live.taskId,
+    boundEvidence: live.transferEvidence
   });
   const result = await invoke(
     provider,
     model,
-    [{ role: "user", content: item.promptText }],
+    [{ role: "user", content: live.promptText }],
     [],
     `${item.entry.id}:${model}:${sample}`,
     beforeTransfer
@@ -229,6 +228,15 @@ function secretStore(env: NodeJS.ProcessEnv) {
   const key = env.MISTRAL_AI_API_KEY;
   if (key === undefined || key.length === 0) throw new Error("MISTRAL_AI_API_KEY is missing.");
   return new StaticSecretStore({ agent_credref_mistral: SecretMaterial.fromRuntimeValue(key) });
+}
+
+export async function isolateAttempt(run: () => Promise<FailureLayer>): Promise<FailureLayer> {
+  try {
+    return await run();
+  } catch (error) {
+    if (error instanceof ProviderInvocationError || isTransportError(error)) return classifyFailure({ transport: true });
+    return scoreRejection(error);
+  }
 }
 
 function isTransportError(error: unknown): boolean {
