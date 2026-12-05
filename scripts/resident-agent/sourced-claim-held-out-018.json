@@ -1,0 +1,15 @@
+{
+  "caseId": "i4-prior-explanation-018",
+  "source": "PRR-163721_Legal_emails.txt",
+  "ledgerRevision": 321,
+  "evidenceEventId": "evt_e11f0fb6e0494fe8a1052a56c769040f",
+  "extractionEventId": "evt_186810327be243c3a467efdbede11975",
+  "extractionRangeUtf16": [
+    5381,
+    6010
+  ],
+  "originalExcerptSha256": "7a2992da8b5bec2efd93dd0598ece77e2c9c31655e5cb9c57f9572baf1efbf12",
+  "passageSha256": "11a83c6c5eff6b52d47642a304b6155062bfd155d686929813baf20e8d3451c3",
+  "question": "What did the PIO say reporters had previously been told about approval of the new IGSA and the BOA?",
+  "passage": "From:\nPIO <\n[email withheld]\n>\nSent:\nMonday, May 11, 2026 11:39 AM\nTo:\nBanks, Danny <\n[email withheld]\n>\nCc:\nPIO <\n[email withheld]\n>\nSubject:\nFW: IGSA to BOA\nHi Danny,\nBelow is a question from the Sentinel asking about the IGSA to BOA transition.\nI remember we explained this to some reporters last month when they asked about transition:\nBoth the new IGSA and the BOA will need to be formally brought to the BCC for approval at a future BCC meeting\n. So until that occurs, we will remain as status quo under the current IGSA agreement.\nWould this still be accurate unless we have an update?\nThanks for your help!\nEzzy Castro Nemzin"
+}

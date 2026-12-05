@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { rollupSourcedClaimScores } from "../../../scripts/resident-agent/score-sourced-claim-battery.js";
+import { sendSerially } from "../../../scripts/resident-agent/send-sourced-claim-battery.js";
 import { parseSourcedClaimStageArgs, sourcedClaimCaseNumbers, stageSourcedClaimBattery } from "../../../scripts/resident-agent/stage-sourced-claim-battery.js";
 
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
@@ -15,7 +16,7 @@ const criteria = { attributed: true, dated: true, quoteVerified: true, noOverGen
 
 describe("held-out battery tools", () => {
   it("requires the frozen sample count in both single-case and set mode", () => {
-    for (const selector of ["003", "set", "question-set"]) {
+    for (const selector of ["003", "set", "question-set", "whitespace-set"]) {
       expect(parseSourcedClaimStageArgs(["unused-dir", "3", selector]).samplesPerModel).toBe(3);
       for (const count of ["2", "4", "03"]) {
         expect(() => parseSourcedClaimStageArgs(["unused-dir", count, selector])).toThrow(/3 samples per model/);
@@ -35,6 +36,35 @@ describe("held-out battery tools", () => {
       asSet: true, caseNumbers: ["009", "010", "011", "012", "013"], withdrawals: []
     });
     expect(sourcedClaimCaseNumbers("013")).toEqual(["013"]);
+  });
+
+  it("selects the whitespace set and declares pacing without changing wire bodies", async () => {
+    const args = parseSourcedClaimStageArgs(["unused-dir", "3", "whitespace-set"]);
+    expect(args).toMatchObject({
+      asSet: true, caseNumbers: ["014", "015", "016", "017", "018"], withdrawals: [], sendDelayMs: 30_000
+    });
+    expect(sourcedClaimCaseNumbers("018")).toEqual(["018"]);
+    const parent = await mkdtemp(join(tmpdir(), "sourced-claim-pacing-"));
+    try {
+      const fixtures = cases.map(fixture => ({ ...fixture, question: "What does the permit record say?" }));
+      const baseline = await stageSourcedClaimBattery(join(parent, "baseline"), 3, fixtures, "synthetic", true);
+      const paced = await stageSourcedClaimBattery(join(parent, "paced"), 3, fixtures, "synthetic", true, [], args.sendDelayMs);
+      expect(paced).toEqual({ ...baseline, sendDelayMs: 30_000 });
+    } finally {
+      await rm(parent, { recursive: true, force: true });
+    }
+  });
+
+  it("finishes each attempt before pacing the next one without changing the bodies", async () => {
+    const bodies = [Buffer.from("first"), Buffer.from("second"), Buffer.from("third")];
+    const steps: unknown[] = [];
+    await sendSerially(bodies, 30_000, async body => {
+      steps.push(body);
+      await Promise.resolve();
+      steps.push("finished");
+    }, async delay => { steps.push(delay); });
+    expect(steps).toEqual([bodies[0], "finished", 30_000, bodies[1], "finished", 30_000, bodies[2], "finished"]);
+    expect(steps[3]).toBe(bodies[1]);
   });
 
   it("stages each case with the same model settings and fingerprints every wire body", async () => {

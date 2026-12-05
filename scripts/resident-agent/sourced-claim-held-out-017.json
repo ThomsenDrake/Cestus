@@ -1,0 +1,15 @@
+{
+  "caseId": "i4-identity-notice-017",
+  "source": "26-14126_WILLIAMS, GINASIA.pdf",
+  "ledgerRevision": 321,
+  "evidenceEventId": "evt_fb4fab2e48064a8086c6ba081f06cdfa",
+  "extractionEventId": "evt_e851461524ab4d6ab17b7fba25d7b662",
+  "extractionRangeUtf16": [
+    8620,
+    8952
+  ],
+  "originalExcerptSha256": "b0aa0378952ec48711354d7e2683181e956f0ba860721fb7f3339aedc8ea6920",
+  "passageSha256": "b0aa0378952ec48711354d7e2683181e956f0ba860721fb7f3339aedc8ea6920",
+  "question": "What does the notice say about how the agency verifies identity?",
+  "passage": "Notice to Defendant Regarding Social Security Number: This Law Enforcement Agency has collected your social security number (SSN) as\n                                                                                                          required by FSS 119.071. This agency will use it for the purpose of confirming your identity,"
+}

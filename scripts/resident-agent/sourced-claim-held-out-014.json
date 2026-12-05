@@ -1,0 +1,15 @@
+{
+  "caseId": "i4-advance-deposit-014",
+  "source": "Cost_Estimate___Invoice-_PRR-___163721.pdf",
+  "ledgerRevision": 321,
+  "evidenceEventId": "evt_d7dd654d01114a6bafde9b7bd9826cf1",
+  "extractionEventId": "evt_8d61662b27ee460f9ffa9a1dbb801103",
+  "extractionRangeUtf16": [
+    3316,
+    4847
+  ],
+  "originalExcerptSha256": "593f1b23a9d6dafda4fb5488d3f33fa0858228e175849de3e6f93bf47a798cc0",
+  "passageSha256": "593f1b23a9d6dafda4fb5488d3f33fa0858228e175849de3e6f93bf47a798cc0",
+  "question": "What does the form say about deposits for requests estimated to cost more than $100?",
+  "passage": "requests that are less than $100, full payment will be required before work begins. Requests estimated to exceed $100 will require a\ndeposit of at least 50% before work begins. All payments of invoice deposits are non-refundable.\nOnce payment has been made, in a reasonable time, the records custodian’s best efforts will be made to retrieve the records you\nrequested based on the parameters specified and based on staff’s ability to locate the records using the indexing system in place at\nthe time of the request. Records may exist that are not included because they were not located using current indexing systems.\n\nGENERAL INSTRUCTIONS FOR PAYMENT\nBefore any record is compiled for release, all costs must be paid in advance. Requests may be paid in person at Finance\n201 South Rosalind Avenue, 4th floor, Orlando, FL 32801. If paying by check, please mail payment to Orange County\nGovernment, Office of Professional Standards/Public Records Unit, 450 East South Street, Suite 360, Orlando, FL 32801.\nPlease make check payable to Orange County Board of County Commissioners. Please include the Records Request\nReference Number on all checks and correspondence. After payment is received, please be aware that the records will be\nresearched, reviewed and made available to the requestor in a reasonable amount of time. To pay online, please access\nthe online payment link http://www.ocfl.net/PaymentCenter.aspx.\nFees are set by Florida Statute Section 119.07, and Orange County Admin Reg. 2.06               Form Revised 06/2023"
+}
