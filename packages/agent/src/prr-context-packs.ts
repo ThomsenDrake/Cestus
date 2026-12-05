@@ -227,7 +227,8 @@ const payloadSchema = z.object({
     direction: z.enum(["outbound", "inbound"]),
     correspondenceId: z.string().min(1),
     subject: z.string().min(1),
-    occurredAt: z.string().min(1)
+    occurredAt: z.string().min(1),
+    bodyHash: hashSchema.optional()
   }).strict()).default([]),
   production: z.object({ batches: z.array(z.object({ productionId: z.string(), label: z.string(), receivedAt: z.string(), evidenceIds: z.array(z.string()) }).strict()), evidenceIds: z.array(z.string()), exemptions: z.array(z.object({ exemptionId: z.string(), claimedBy: z.string(), citedRules: z.array(citedRuleSchema).min(1), sourceEvidenceId: z.string().regex(/^ev_[a-zA-Z0-9_-]+$/).optional() }).strict()), denial: z.object({ denialId: z.string(), receivedAt: z.string(), reason: z.string() }).strict().nullable(), appeal: z.object({ appealId: z.string(), correspondenceId: z.string(), filedAt: z.string(), approvedBy: z.string() }).strict().nullable(), stalling: z.object({ possible: z.boolean(), confirmed: z.boolean(), signals: z.array(z.object({ kind: z.string(), explanation: z.string() }).strict()) }).strict(), escalation: z.object({ confirmedBy: z.string(), rationale: z.string(), citedRules: z.array(citedRuleSchema).min(1), evidenceIds: z.array(z.string()) }).strict().nullable() }).strict(),
   diagnostics: z.array(z.object({ eventId: eventIdSchema, type: z.string(), occurredAt: z.string() }).strict()),
@@ -768,14 +769,18 @@ function buildPayload(input: BuildPrrReadModelContextPackInput, stream: PrrSelec
     correspondence: { outbound: request.latestOutboundCorrespondence === undefined ? [] : [safeCorrespondence(request.latestOutboundCorrespondence)], inbound: request.latestInboundCorrespondence === undefined ? [] : [safeCorrespondence(request.latestInboundCorrespondence)] },
     correspondenceHistory: input.timeline.flatMap((entry) => {
       if (entry.type !== "prr.request.sent" && entry.type !== "prr.correspondence.received") return [];
-      const payload = entry.payload as { correspondenceId?: string; subject?: string };
+      const payload = entry.payload as { correspondenceId?: string; subject?: string; bodyHash?: string };
       if (payload.correspondenceId === undefined || payload.subject === undefined) return [];
+      const bodyHash = typeof payload.bodyHash === "string" && /^sha256:[a-f0-9]{64}$/.test(payload.bodyHash)
+        ? payload.bodyHash
+        : undefined;
       return [{
         eventId: entry.eventId,
         direction: entry.type === "prr.request.sent" ? "outbound" as const : "inbound" as const,
         correspondenceId: payload.correspondenceId,
         subject: payload.subject,
-        occurredAt: entry.occurredAt
+        occurredAt: entry.occurredAt,
+        ...(bodyHash === undefined ? {} : { bodyHash })
       }];
     }),
     production: { batches: request.productionBatches.map((batch) => ({ ...batch, evidenceIds: [...batch.evidenceIds].sort() })), evidenceIds: [...request.productionEvidenceIds].sort(), exemptions: request.exemptions.map((item) => ({ exemptionId: item.exemptionId, claimedBy: item.claimedBy, citedRules: item.citedRules.map(safeRule), ...(item.sourceEvidenceId === undefined ? {} : { sourceEvidenceId: item.sourceEvidenceId }) })), denial: request.denial === undefined ? null : pick(request.denial, ["denialId", "receivedAt", "reason"]), appeal: request.appeal === undefined ? null : pick(request.appeal, ["appealId", "correspondenceId", "filedAt", "approvedBy"]), stalling: { possible: request.possibleStalling, confirmed: request.confirmedStalling, signals: request.stallingSignals.map((signal) => ({ ...signal })) }, escalation: request.legalEscalation === undefined ? null : { confirmedBy: request.legalEscalation.confirmedBy, rationale: request.legalEscalation.rationale, citedRules: request.legalEscalation.citedRules.map(safeRule), evidenceIds: [...request.legalEscalation.evidenceIds].sort() } },

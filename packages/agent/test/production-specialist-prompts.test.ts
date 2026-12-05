@@ -1645,6 +1645,54 @@ describe("production specialist prompt registrations", () => {
     expect(first.scopeApplicabilityHash).not.toBe(second.scopeApplicabilityHash);
   });
 
+  it("keeps a 600-character field and a 20-item correspondence history", async () => {
+    const longField = "n".repeat(600);
+    expect(longField).toHaveLength(600);
+    const correspondenceHistory = Array.from({ length: 20 }, (_, index) => {
+      const number = String(index + 1).padStart(2, "0");
+      return {
+        eventId: `evt_history_${number}`,
+        direction: index % 2 === 0 ? "outbound" : "inbound",
+        correspondenceId: `corr_history_${number}`,
+        subject: index === 0 ? longField : `Letter ${number}`,
+        occurredAt: `2026-06-${number}T12:00:00.000Z`
+      };
+    });
+    const associatedPrrRequestId = "prr_selected_001";
+    const prrPayload = {
+      ...(defaultRendererPayload("prr-read-model.v1") as Record<string, unknown>),
+      scope: { kind: "prr-request", id: associatedPrrRequestId },
+      correspondenceHistory
+    };
+    for (const runType of ["investigation-planner", "prr-negotiation"] as const) {
+      const registry = rendererContextPackRegistry({
+        "prr-read-model.v1": prrPayload
+      }, {}, new Set(), {
+        "prr-read-model.v1": { kind: "prr-request", id: associatedPrrRequestId }
+      });
+      const artifact = renderProductionSpecialistPrompt({
+        runType,
+        runId: `run_${runType}_history_budget`,
+        taskId: `task_${runType}_history_budget`,
+        generatedAt: "2026-07-10T12:00:00.000Z",
+        scope: {
+          kind: runType === "prr-negotiation" ? "prr-request" : "investigation",
+          refs: [associatedPrrRequestId],
+          associatedPrrRequestId
+        },
+        resolvedContextPacks: await resolvedRendererPacks(registry, runType, true),
+        omissions: []
+      });
+      expect(artifact.text, runType).toContain(longField);
+      expect(artifact.text, runType).not.toContain(`${longField.slice(0, 512)} [truncated]`);
+      expect(artifact.text, runType).not.toContain("omittedItems");
+      for (const item of correspondenceHistory) {
+        expect(artifact.text, runType).toContain(item.correspondenceId);
+        expect(artifact.text, runType).toContain(item.eventId);
+      }
+    }
+  });
+
   it("fails closed for PRR negotiation without a selected PRR and binds the selected PRR ref hash", async () => {
     const noAssociatedPrrRegistry = rendererContextPackRegistry();
     const noAssociatedPrrPacks = await resolvedRendererPacks(noAssociatedPrrRegistry, "prr-negotiation", true);
