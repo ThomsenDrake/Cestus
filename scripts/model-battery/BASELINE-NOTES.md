@@ -12,6 +12,8 @@ Target models, all through Mistral Cloud chat completions and `createByokModelPr
 
 Live calls stay gated on `CESTUS_AGENT_LIVE_EVAL=1`. `npm run verify` leaves that variable unset, so the harness dry-run makes no network call. A later live run also needs `MISTRAL_AI_API_KEY`. There is one prompt per case. Nothing forks the prompt by model.
 
+When the flag is set, PRR, planner, and triage attempts call `runPrrNegotiationWorkflow`, `runInvestigationPlannerWorkflow`, and `runEvidenceTriageWorkflow` through `createByokModelProvider`. Report attempts call that provider and then `executeLocalReportBuilderWorkflow`. `beforeTransfer` rechecks the stored approval with `rebuildProviderByteTransferCurrentPreview` and `assertSelectedSpecialistProviderByteTransferApproval`. Timeline and contradiction outputs still commit through `executeSourcedInvestigationWorkflow`. Sourced-claim turns still use `sourcedClaimTurnPacket`, `prepareSourcedInvestigationOntologyActions`, and `sourcedGraphReviewTool`, and their transfer callback rechecks `assertSourcedTurnReviewable`.
+
 ```bash
 tsx scripts/model-battery/cli.ts --suite dev|held-out --out scorecard.json --models mistral-large-4,zai-glm-5-3-flash,zai-glm-5-3,zai-glm-5-4,deepseek-v4-1-flash-1017 --samples 3 --concurrency 1
 ```

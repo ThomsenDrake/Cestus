@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { InMemoryEventLedger } from "../../packages/ontology/src/event-ledger.js";
 import { createByokModelProvider } from "../../packages/agent/src/byok-model-provider.js";
 import type { ModelTurnMessage, ModelTurnResult } from "../../packages/agent/src/model-turn.js";
 import { ProviderInvocationError } from "../../packages/agent/src/provider.js";
@@ -15,7 +16,7 @@ import { openSourcedClaim, queuedToolContent } from "./sourced-claim.js";
 import { prepareSpecialistPrompt } from "./specialist-context.js";
 import { prepareSourcedWorkflow, type PreparedSourcedWorkflow } from "./sourced-workflow.js";
 import { batteryModels, type AttemptScore, type BatteryCase, type FailureLayer } from "./types.js";
-import { exerciseProductionWorkflowSurface } from "./workflow-surface.js";
+import { isWorkflowCase, scoreThroughProductionWorkflow, sourcedTurnBeforeTransfer, specialistBeforeTransfer } from "./workflow-surface.js";
 
 export interface RunBatteryOptions {
   readonly suite: "dev" | "held-out";
@@ -74,7 +75,6 @@ export async function runBattery(options: RunBatteryOptions): Promise<{ readonly
   const cases = await loadBatteryCases(join(root, options.suite));
   const prepared = [];
   for (const entry of cases) prepared.push(await prepareBatteryCase(entry));
-  await exerciseProductionWorkflowSurface();
   const attempts = live
     ? await scoreLive(prepared, models, options.samples, options.concurrency, env)
     : [];
@@ -144,7 +144,8 @@ async function scoreJob(item: PreparedBatteryCase, model: string, sample: number
   });
   if (item.entry.kind === "sourced-claim") {
     const opened = await openSourcedClaim(item.entry);
-    const first = await invoke(provider, model, opened.messages, opened.tools, `${item.entry.id}:${model}:${sample}:1`);
+    const beforeTransfer = sourcedTurnBeforeTransfer(opened);
+    const first = await invoke(provider, model, opened.messages, opened.tools, `${item.entry.id}:${model}:${sample}:1`, beforeTransfer);
     const call = singleToolCall(first);
     if (typeof call !== "string") return call;
     const summary = opened.turns === 2
@@ -152,16 +153,32 @@ async function scoreJob(item: PreparedBatteryCase, model: string, sample: number
         ...opened.messages,
         first.message,
         { role: "tool", callId: first.message.toolCalls[0]!.id, content: queuedToolContent() }
-      ], opened.tools, `${item.entry.id}:${model}:${sample}:2`)).message.content
+      ], opened.tools, `${item.entry.id}:${model}:${sample}:2`, beforeTransfer)).message.content
       : undefined;
     return opened.score(call, summary);
   }
+  if (isWorkflowCase(item.entry)) {
+    const scored = await scoreThroughProductionWorkflow({ entry: item.entry, model, env });
+    if (!scored.modelInvoked) throw new Error(`${item.entry.id} workflow returned before the model call.`);
+    return scorePreparedOutput(item, scored.outputText);
+  }
+  const ledger = new InMemoryEventLedger();
+  const beforeTransfer = await specialistBeforeTransfer({
+    ledger,
+    model,
+    promptArtifact: item.sourced!.promptArtifact,
+    evidenceId: item.sourced!.evidence[0]!.evidenceId,
+    narrative: item.sourced!.evidence[0]!.narrative,
+    runId: item.sourced!.runId,
+    taskId: item.sourced!.taskId
+  });
   const result = await invoke(
     provider,
     model,
     [{ role: "user", content: item.promptText }],
     [],
-    `${item.entry.id}:${model}:${sample}`
+    `${item.entry.id}:${model}:${sample}`,
+    beforeTransfer
   );
   return scorePreparedOutput(item, result.message.content);
 }
@@ -180,7 +197,8 @@ async function invoke(
   model: string,
   messages: readonly ModelTurnMessage[],
   tools: readonly { readonly name: string; readonly description: string; readonly parametersJson: string }[],
-  sampleKey: string
+  sampleKey: string,
+  beforeTransfer: () => Promise<void>
 ): Promise<ModelTurnResult> {
   const fingerprint = JSON.stringify({ messages, tools });
   return provider.invokeTurn({
@@ -195,7 +213,7 @@ async function invoke(
     },
     messages,
     tools,
-    beforeTransfer: async () => undefined
+    beforeTransfer
   });
 }
 
