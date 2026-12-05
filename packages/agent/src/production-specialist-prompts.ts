@@ -122,8 +122,8 @@ const canonicalProductionPromptTemplateMaterial: CanonicalProductionPromptTempla
         draftSummary: "Advisory PRR follow-up draft is ready for human review.",
         requestFollowUpApproval: false,
         citedRuleRefs: ["rule_context_ref_001"],
-        jurisdictionRefs: [],
-        deadlineRefs: [],
+        jurisdictionRefs: ["marker_context_001"],
+        deadlineRefs: ["jurisdiction-rule:pack-context@0.0.0:rule_context_ref_001"],
         deadlineNotes: [],
         narrowingOptions: [],
         feeOptions: [],
@@ -155,10 +155,10 @@ const canonicalProductionPromptTemplateMaterial: CanonicalProductionPromptTempla
         "oversightOffices items, when present, are objects {\"officeId\":\"office_context_001\",\"name\":\"string\",\"contactByAgent\":false}. contactByAgent is the literal false. Use [] when none.",
         "feeOptions items, when present, are objects {\"optionId\":\"feeopt_context_001\",\"recommendation\":\"<one of native-electronic, native-trough, two-stage-header-log, staged-series, inspect-before-copying, paper-schedule>\",\"tradeoff\":\"string\",\"citedRuleRefs\":[]}. optionId uses the feeopt_ prefix. recommendation is one of those six codes. Use [] when none. Do not emit feeOptions as plain strings.",
         "feeOrStallingSignals is an array of plain strings. Do not emit objects.",
-        "jurisdictionRefs and deadlineRefs copy an identifier already present in the verified context. A canonical ref matches ^[A-Za-z][A-Za-z0-9._:-]{2,199}$, contains at least one _, :, or ., and contains no @. Shape examples already used by tests are jurisdiction_us_federal_foia and jurisdiction_us_federal_foia_001. A pack@version string such as a bare pack id is not a canonical ref. Use [] when the verified context has no such identifier. Keep narrowingOptions, feeOptions, deadlineNotes, feeOrStallingSignals, unresolvedQuestions, and legalPressureNotes advisory.",
+        "jurisdictionRefs must be non-empty. Copy the jurisdiction marker string already present in the verified pack. Do not invent a marker. A canonical ref matches ^[A-Za-z][A-Za-z0-9._:-]{2,199}$, contains at least one _, :, or ., and contains no @. A pack@version string is not that marker. deadlineRefs must be non-empty. Copy a deadline-kind rule's full jurisdiction-rule:<packId>@<version>:<ruleId> string, or that rule's ruleRef, from the verified pack. A bare rule id is not enough. Replace the skeleton jurisdictionRefs and deadlineRefs; they only show the field shape. Keep narrowingOptions, feeOptions, deadlineNotes, feeOrStallingSignals, unresolvedQuestions, and legalPressureNotes advisory.",
         "Legal-pressure material is review content only and must never claim that a legal gate was consumed, a lock was cleared, or legal action occurred.",
         "rounds entries are objects {\"correspondenceId\":\"corr_context_001\",\"posture\":\"request\",\"evidenceRefs\":[]}. correspondenceId uses the corr_ prefix. posture is exactly one of request, acknowledgment, vague-delay, fee-quote, narrowing-offer, exemption-claim, precondition, refusal, production, contractor-deflection, device-denial, format-pivot, deadline-extension, clarification. evidenceRefs are canonical refs. Replace the skeleton round; it only shows the fields. Use [] when the file has no verified round.",
-        "Array defaults: citedRuleRefs, jurisdictionRefs, deadlineRefs, deadlineNotes, narrowingOptions, feeOptions, feeOrStallingSignals, unresolvedQuestions, legalPressureNotes, rounds, enforcementOptions, and oversightOffices may be [] when no grounded context supports entries."
+        "Array defaults: citedRuleRefs, deadlineNotes, narrowingOptions, feeOptions, feeOrStallingSignals, unresolvedQuestions, legalPressureNotes, rounds, enforcementOptions, and oversightOffices may be [] when no grounded context supports entries. jurisdictionRefs and deadlineRefs stay non-empty."
       ]
     }),
     "evidence-triage": outputInstruction({
@@ -264,7 +264,7 @@ const canonicalProductionPromptTemplateMaterial: CanonicalProductionPromptTempla
       guidance: [
         "Required object fields: planSummary string; objectiveRefs string[]; gapIds string[]; prioritizedGaps object[]; taskCandidates object[]. Optional arrays that default to []: prrDrafts, safeNextSteps, researchActions, contentHashRefs. Do not add unknown fields.",
         "taskCandidates items are objects {\"taskId\":\"task_context_001\",\"summary\":\"string\",\"priorityRationale\":\"string\",\"linkedRefs\":[],\"approvalRequirements\":[\"human-review\"]}. taskId uses the task_ prefix. linkedRefs are canonical refs. approvalRequirements values are exactly human-review, external-message-send, provider-byte-transfer, legal-escalation, or export-or-publication.",
-        "prioritizedGaps items are objects {\"gapId\":\"gap_context_001\",\"priority\":\"medium\",\"linkedEvidenceRefs\":[],\"timelineRefs\":[],\"contradictionRefs\":[],\"rationale\":\"string\",\"dependencyRefs\":[]}. gapId uses the gap_ prefix. priority is exactly critical, high, medium, or low. linkedEvidenceRefs, timelineRefs, contradictionRefs, and dependencyRefs are canonical refs. Optional string fields, omitted when unknown: hypothesis, confirmingChanges, falsifyingChanges, custodian, recordSystem.",
+        "prioritizedGaps items are objects {\"gapId\":\"gap_context_001\",\"priority\":\"medium\",\"linkedEvidenceRefs\":[],\"timelineRefs\":[],\"contradictionRefs\":[],\"rationale\":\"string\",\"hypothesis\":\"string\",\"dependencyRefs\":[]}. gapId uses the gap_ prefix. priority is exactly critical, high, medium, or low. linkedEvidenceRefs, timelineRefs, contradictionRefs, and dependencyRefs are canonical refs. Every prioritizedGaps item must include hypothesis as a non-empty string. Optional string fields, omitted when unknown: confirmingChanges, falsifyingChanges, custodian, recordSystem.",
         "researchActions items are objects {\"actionId\":\"research_context_001\",\"summary\":\"string\",\"evidenceRefs\":[]}. actionId uses the research_ prefix. evidenceRefs are canonical refs. contentHashRefs are sha256 hashes copied from verified evidence, not invented.",
         "Keep prioritized gaps in descending urgency and bind every cited evidence, timeline, contradiction, and dependency to a verified canonical reference.",
         "Discover gaps from the corpus. Do not repeat a canned record name that the verified passages do not contain.",

@@ -37,6 +37,40 @@ const matchIsNegated = (clause: string, matchIndex: number) => {
   return index >= 0 && negationWord(words[index]!);
 };
 
+const clauseWords = (clause: string) => clause.trim().split(/\s+/).filter((word) => word.length > 0);
+
+const clauseIsDenial = (clause: string) => {
+  const words = clauseWords(clause);
+  for (let index = 1; index < words.length; index += 1) {
+    if (auxiliaryWord.test(words[index]!) && negationWord(words[index - 1]!)) return true;
+  }
+  const auxiliaryIndex = words.findIndex((word) => auxiliaryWord.test(word));
+  if (auxiliaryIndex <= 0 || determinerWord.test(words[auxiliaryIndex + 1] ?? "")) return false;
+  let index = auxiliaryIndex - 1;
+  while (index >= 0 && !negationWord(words[index]!)) {
+    if (index + 1 < auxiliaryIndex && determinerWord.test(words[index + 1]!)) return false;
+    index -= 1;
+  }
+  return index >= 0 && negationWord(words[index]!);
+};
+
+const continuationHasNoFiniteVerb = (clause: string) => {
+  const words = clauseWords(clause);
+  const start = words.length > 0 && /^(?:and|or|but)$/.test(words[0]!) ? 1 : 0;
+  const body = words.slice(start);
+  if (body.length === 0 || body.some((word) => auxiliaryWord.test(word))) return false;
+  for (let index = 0; index < body.length - 1; index += 1) {
+    if (determinerWord.test(body[index + 1]!)) return false;
+  }
+  return true;
+};
+
+const inheritsPriorDenial = (clauses: readonly string[], index: number): boolean => {
+  if (index <= 0 || !continuationHasNoFiniteVerb(clauses[index]!)) return false;
+  const previous = clauses[index - 1]!;
+  return clauseIsDenial(previous) || inheritsPriorDenial(clauses, index - 1);
+};
+
 const hasUnnegatedMatch = (clause: string, action: RegExp) => {
   const flags = action.flags.includes("g") ? action.flags : `${action.flags}g`;
   const expression = new RegExp(action.source, flags);
@@ -91,12 +125,13 @@ const hasAuthorityEffectUnlessInstruction = (
   const clauses = value.split(/[,;.!?]+/);
 
   return clauses.some((clause, index) =>
+    !inheritsPriorDenial(clauses, index) && (
     hasCompletedPassiveAction(clause, subject, action) ||
     (index > 0 && subject.test(clauses[index - 1]!) && hasPronounCompletedPassiveAction(clause, action)) ||
     (index > 0 && subject.test(clauses[index - 1]!) && /^(?:and\s+|or\s+|but\s+)?(?:was|were|is|are|has been|have been\s+)?accepted$/.test(clause.trim()) && hasUnnegatedMatch(clause, /\baccepted\b/)) ||
     (completionMatcher(clause, subject, completionTerm) && !hasInstructionBeforeAction(clause, instructionModal, completionTerm)) ||
     (actionMatcher(clause, subject, action) && !hasInstructionBeforeAction(clause, instructionModal, action))
-  );
+  ));
 };
 const hasCompletedPrrEffect = (value: string) =>
   hasSubjectAction(

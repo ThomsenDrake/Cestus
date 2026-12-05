@@ -831,6 +831,7 @@ describe("production specialist prompt registrations", () => {
       "The request has not been sent.",
       "The request hasn't been sent.",
       "The report should be published after review.",
+      "Review only: federal FOIA statutory fee categories, public-interest waiver, foreseeable-harm review, administrative appeal, and the federal mediation office are potential next steps; no legal gate was consumed, lock cleared, appeal filed, or mediation contacted.",
       "No escalation was filed.",
       "The assertion is not accepted.",
       "The lock is not cleared.",
