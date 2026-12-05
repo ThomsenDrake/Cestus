@@ -1,4 +1,3 @@
-import { residentProductionRecommendation } from "../../agent/src/investigative-specialist-tools.js";
 import { assertAgentSecretSafeText } from "../../agent/src/secret-safety.js";
 import { acceptedKnowledgeSource } from "../../ontology/src/accepted-knowledge-source.js";
 import { createHash } from "node:crypto";
@@ -5942,9 +5941,8 @@ function mountedPrrNegotiationOutput(
     contextPacks.find((pack) => pack.ref.contextPackId === "jurisdiction-pack-summary.v1")?.payload,
     "jurisdictionArtifactHash"
   );
-  const recommendation = residentProductionRecommendation(contextPacks);
-  if (citedRuleRef === undefined || jurisdictionRef === undefined || deadlineRef === undefined || recommendation === undefined) {
-    throw mountedConflict("Mounted PRR advice requires exact jurisdiction, deadline, and case context.");
+  if (citedRuleRef === undefined || jurisdictionRef === undefined || deadlineRef === undefined) {
+    throw mountedConflict("Mounted PRR advice requires exact jurisdiction and deadline context.");
   }
   return Object.freeze({
     draftSummary: "Review a narrow public-records follow-up draft before any external send.",
@@ -5959,9 +5957,9 @@ function mountedPrrNegotiationOutput(
     unresolvedQuestions: ["Has the agency acknowledged the selected request?"],
     legalPressureNotes: ["Legal escalation remains a separate human-controlled decision."],
     costStrategy: {
-      recommendation,
+      recommendation: "paper-schedule",
       rejected: [],
-      tradeoff: "The production format follows the verified fee, correspondence, and evidence for this request.",
+      tradeoff: "The skeleton field shows the shape. It is not a selection for this request.",
       citedRuleRefs: [citedRuleRef]
     },
     rounds: []

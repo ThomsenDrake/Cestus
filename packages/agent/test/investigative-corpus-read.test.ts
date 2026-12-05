@@ -3,6 +3,7 @@ import { createFixtureHelixReadClient } from "../fixtures/fixture-helix-read-cli
 import {
   bindCorpusRead,
   bindDeterministicFeeAudit,
+  corpusFromPacks,
   withStatutoryAuditSignals
 } from "../src/investigative-specialist-tools.js";
 import {
@@ -64,6 +65,38 @@ describe("resident corpus read and statutory audit prompt", () => {
     expect(hostile.replace(/rateRole: general-counsel/g, "")).toMatch(/lump-sum deposit or estimate cannot be checked/);
     expect(compliant).not.toMatch(/not at general-counsel or outside-attorney rates/);
     expect(hostile).toMatch(/twoSided: true|twoSided:true/);
+  });
+
+  it("keeps correspondence that has no posture and uses the latest letter date", () => {
+    const corpus = corpusFromPacks([
+      {
+        ref: { contextPackId: "prr-read-model.v1" },
+        payload: {
+          generatedAt: "2026-07-10T01:00:00.000Z",
+          lifecycle: { agencyName: "example county", agencyKind: "florida-public-records" },
+          correspondenceHistory: [
+            { eventId: "evt_sent_001", direction: "outbound", correspondenceId: "corr_sent_001", subject: "request", occurredAt: "2026-06-01T12:00:00.000Z" },
+            { eventId: "evt_reply_001", direction: "inbound", correspondenceId: "corr_reply_001", subject: "quote", occurredAt: "2026-06-20T12:00:00.000Z" }
+          ]
+        }
+      },
+      { ref: { contextPackId: "jurisdiction-pack-summary.v1" }, payload: { packName: "florida-public-records" } },
+      {
+        ref: { contextPackId: "evidence-summary.v1" },
+        payload: {
+          items: [{
+            evidenceId: "ev_fee_001",
+            ingestionEventId: "evt_fee_001",
+            contentHash: "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+            safeNarrative: "the county quoted a counsel-rate review"
+          }]
+        }
+      }
+    ], undefined);
+    expect(corpus?.correspondence).toHaveLength(2);
+    expect(corpus?.correspondence.map((round) => round.occurredOn).sort()).toEqual(["2026-06-01", "2026-06-20"]);
+    expect(corpus?.asOf).toBe("2026-06-20");
+    expect(corpus?.correspondence.every((round) => round.posture === undefined)).toBe(true);
   });
 });
 

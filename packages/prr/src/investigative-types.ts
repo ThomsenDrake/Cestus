@@ -71,7 +71,7 @@ export const correspondenceRoundSchema = z.object({
     "request", "acknowledgment", "vague-delay", "fee-quote", "narrowing-offer", "exemption-claim",
     "precondition", "refusal", "production", "contractor-deflection", "device-denial", "format-pivot",
     "deadline-extension", "clarification"
-  ]),
+  ]).optional(),
   summary: safeNarrative("correspondence summary"),
   evidenceIds: z.array(evidenceId).max(24),
   feeCents: z.number().int().nonnegative().optional(),

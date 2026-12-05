@@ -332,7 +332,7 @@ function citedRulesFromPacks(
   });
 }
 
-function corpusFromPacks(
+export function corpusFromPacks(
   packs: readonly { readonly ref: { readonly contextPackId: string }; readonly payload: unknown }[],
   quote: FeeQuote | undefined
 ): InvestigativeCorpus | undefined {
@@ -367,17 +367,17 @@ function corpusFromPacks(
     const row = record(entry);
     const occurredAt = typeof row?.occurredAt === "string" ? row.occurredAt.slice(0, 10) : undefined;
     const subject = typeof row?.subject === "string" ? row.subject : undefined;
+    if (occurredAt === undefined || subject === undefined || !/^\d{4}-\d{2}-\d{2}$/.test(occurredAt)) return [];
     const posture = correspondencePosture(row?.posture);
-    if (occurredAt === undefined || subject === undefined || posture === undefined || !/^\d{4}-\d{2}-\d{2}$/.test(occurredAt)) return [];
     return [{
       roundId: `round_pack_${index + 1}`,
       direction: row?.direction === "outbound" ? "outbound" as const : "inbound" as const,
       occurredOn: occurredAt,
-      posture,
+      ...(posture === undefined ? {} : { posture }),
       summary: subject,
       evidenceIds: evidenceItems.slice(0, 1).map((item) => item.evidenceId)
     }];
-  }).filter((round) => round.evidenceIds.length > 0);
+  });
   const recordedKind = typeof lifecycle?.agencyKind === "string"
     ? lifecycle.agencyKind
     : typeof record(readModel?.agency)?.kind === "string"
@@ -422,20 +422,6 @@ function statutoryPromptLines(
   if (corpus === undefined) return [];
   const exemptions = florida ? floridaExemptions(corpus) : foiaExemptions(corpus);
   return safeReviewLines(exemptions.map((finding) => finding.explanation));
-}
-
-export function residentProductionRecommendation(
-  packs: readonly { readonly ref: { readonly contextPackId: string }; readonly payload: unknown }[]
-): "native-electronic" | "native-trough" | "two-stage-header-log" | "staged-series" | "inspect-before-copying" | "paper-schedule" | undefined {
-  const packName = jurisdictionPackName(packs);
-  const florida = packName === "florida-public-records";
-  const federal = packName === "us-federal-foia";
-  if (!florida && !federal) return undefined;
-  const readModel = record(packs.find((pack) => pack.ref.contextPackId === "prr-read-model.v1")?.payload);
-  const corpus = corpusFromPacks(packs, feeQuoteFromRecord(record(readModel?.fee) ?? {}));
-  if (corpus === undefined) return undefined;
-  const gaps = missingMinutesRefGaps(corpus);
-  return (florida ? floridaProduction(corpus, gaps) : foiaProduction(corpus, gaps)).recommendation;
 }
 
 function feeAnchorEvidence(source: Record<string, unknown>): { items: readonly Record<string, unknown>[] } {

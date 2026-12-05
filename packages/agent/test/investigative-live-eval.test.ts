@@ -19,6 +19,7 @@ import {
   productionSpecialistPromptRegistrationFor,
   ProviderInvocationError,
   renderProductionSpecialistPrompt,
+  validateProductionSpecialistProviderOutput,
   runInvestigationPlannerWorkflow,
   runPrrNegotiationWorkflow,
   type AgentContextPackJsonValue,
@@ -55,6 +56,7 @@ afterEach(() => {
 
 class MistralLiveProvider implements ModelProviderAdapter {
   readonly calls: ModelInvocationRequest[] = [];
+  readonly completions: string[] = [];
 
   describe(): ProviderDescriptor {
     return {
@@ -101,6 +103,7 @@ class MistralLiveProvider implements ModelProviderAdapter {
     if (typeof content !== "string" || content.length === 0) {
       throw new ProviderInvocationError("invalid-response");
     }
+    this.completions.push(content);
     return {
       outputText: content,
       outputArtifactHash: `sha256:${createHash("sha256").update(content).digest("hex")}`,
@@ -113,20 +116,38 @@ class MistralLiveProvider implements ModelProviderAdapter {
 }
 
 liveDescribe("live investigative workflows on synthetic corpora", () => {
-  it("calls the resident planner and negotiation workflows", async () => {
+  it("reads the workflow reply and checks the v2 schema", async () => {
     const negotiation = new MistralLiveProvider();
     const planner = new MistralLiveProvider();
-    await runLiveNegotiation(negotiation);
-    await runLivePlanner(planner);
-    expect(negotiation.calls.length).toBeGreaterThanOrEqual(1);
-    expect(planner.calls.length).toBeGreaterThanOrEqual(1);
-    for (const call of [...negotiation.calls, ...planner.calls]) {
-      expect(call.inputText?.length).toBeGreaterThan(0);
+    const negotiationResult = await runLiveNegotiation(negotiation);
+    const plannerResult = await runLivePlanner(planner);
+    const negotiationChecked = validateProductionSpecialistProviderOutput({
+      runType: "prr-negotiation",
+      value: JSON.parse(negotiation.completions[0] ?? "")
+    });
+    const plannerChecked = validateProductionSpecialistProviderOutput({
+      runType: "investigation-planner",
+      value: JSON.parse(planner.completions[0] ?? "")
+    });
+    expect(negotiationResult.handoff.status).toBe("ready-for-review");
+    expect(plannerResult.handoff.status).toBe("ready-for-review");
+    if (negotiationChecked.runType !== "prr-negotiation" || plannerChecked.runType !== "investigation-planner") {
+      throw new Error("workflow reply did not match the v2 schema");
     }
+    expect(negotiationChecked.value.costStrategy.recommendation.length).toBeGreaterThan(0);
+    expect(negotiationChecked.value.costStrategy.tradeoff.length).toBeGreaterThan(0);
+    expect(storedCostStrategy(negotiationResult.handoff)).toContain(negotiationChecked.value.costStrategy.recommendation);
+    expect(plannerChecked.value.planSummary.length).toBeGreaterThan(0);
   });
 });
 
-async function runLiveNegotiation(provider: MistralLiveProvider): Promise<void> {
+function storedCostStrategy(handoff: { readonly outputArtifacts?: readonly { readonly investigativeReview?: { readonly costStrategy?: string } }[] }): string {
+  const strategy = handoff.outputArtifacts?.find((artifact) => artifact.investigativeReview?.costStrategy !== undefined)?.investigativeReview?.costStrategy;
+  if (strategy === undefined) throw new Error("workflow reply has no cost strategy");
+  return strategy;
+}
+
+async function runLiveNegotiation(provider: MistralLiveProvider) {
   const ledger = new InMemoryEventLedger();
   const runtime = createAgentRuntime({ ledger, actor, now, providers: [provider] });
   await runtime.initializeDefaultIdentity({ workspaceId: "ws_prr" });
@@ -200,7 +221,7 @@ async function runLiveNegotiation(provider: MistralLiveProvider): Promise<void> 
   });
   const started = (await ledger.readStream("agent_run_run_prr_001")).find((event) => event.type === "agent.specialist-run.started");
   if (started === undefined) throw new Error("negotiation run did not start");
-  await runPrrNegotiationWorkflow({
+  return await runPrrNegotiationWorkflow({
     ledger,
     actor,
     now,
@@ -441,7 +462,7 @@ function livePrrLedgerEvents(): KnowledgeEvent[] {
   ] as KnowledgeEvent[];
 }
 
-async function runLivePlanner(provider: MistralLiveProvider): Promise<void> {
+async function runLivePlanner(provider: MistralLiveProvider) {
   const ledger = new InMemoryEventLedger();
   const runtime = createAgentRuntime({ ledger, actor, now, providers: [provider] });
   await runtime.initializeDefaultIdentity({ workspaceId: "ws_investigation" });
@@ -484,7 +505,7 @@ async function runLivePlanner(provider: MistralLiveProvider): Promise<void> {
   );
   const highWaterEventId = (await ledger.readAll()).at(-1)?.id;
   if (claim === undefined || highWaterEventId === undefined) throw new Error("planner attempt missing");
-  await runInvestigationPlannerWorkflow({
+  return await runInvestigationPlannerWorkflow({
     ...input,
     mountedPromptReadbackWitness: await mountedPlannerPromptReadbackWitness(input),
     handoffAuthorityWitness: issueMountedSpecialistHandoffAuthorityWitness({

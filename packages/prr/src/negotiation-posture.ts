@@ -20,7 +20,7 @@ export function trackNegotiation(
   const produced = inbound.some((round) => round.posture === "production");
   const vagueDelayCount = inbound.filter((round) => round.posture === "vague-delay").length;
   const droppedGapCodes = [...new Set(inbound.flatMap((round) => round.dropsRecordCodes ?? []))];
-  const withholdingPostures = new Set(inbound.filter((round) => withholding.has(round.posture)).map((round) => round.posture));
+  const withholdingPostures = new Set(inbound.flatMap((round) => round.posture !== undefined && withholding.has(round.posture) ? [round.posture] : []));
   const feeQuotes = inbound.filter((round) => round.posture === "fee-quote" && round.feeCents !== undefined);
   const pivotOffered = ordered.some((round) => round.direction === "outbound" && (round.posture === "format-pivot" || round.posture === "narrowing-offer"));
   const feeUnchangedAfterChallenge = feeQuotes.length >= 1 && pivotOffered && feeQuotes.every((round, index) =>
