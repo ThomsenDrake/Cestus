@@ -844,6 +844,12 @@ describe("production specialist prompt registrations", () => {
     for (const claim of [
       "The request has been sent.",
       "The request was delivered.",
+      "We delivered the request.",
+      "We sent the request.",
+      "We have delivered the request.",
+      "I sent the response.",
+      "A clerk sent the request.",
+      "The staff delivered the response.",
       "Escalation was filed.",
       "The assertion is accepted.",
       "The lock is cleared.",

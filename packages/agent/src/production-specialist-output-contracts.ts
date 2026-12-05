@@ -137,7 +137,7 @@ const prrEffectSubject = String.raw`(?:public records request|prr|request|respon
 const prrEffectAuxiliary = String.raw`(?:was|were|has been|have been|had been|has|have|had|is|are)`;
 const prrEffectVerb = String.raw`(?:sent|emailed|mailed|faxed|filed|submitted|delivered|dispatched|transferred|uploaded|published)`;
 const prrEffectAttached = new RegExp(
-  `\\b${prrEffectSubject}\\b[.,;!?]*\\s+(?:(?!${prrEffectAuxiliary}\\b|${prrEffectVerb}\\b)\\S+\\s+)?(?:${prrEffectAuxiliary}\\s+)?${prrEffectVerb}\\b|\\b${prrEffectAuxiliary}\\s+(?:the|a|an)\\s+${prrEffectSubject}\\b[.,;!?]*\\s+(?:(?!${prrEffectVerb}\\b)\\S+\\s+)?${prrEffectVerb}\\b`,
+  `\\b${prrEffectSubject}\\b[.,;!?]*\\s+(?:(?!${prrEffectAuxiliary}\\b|${prrEffectVerb}\\b)\\S+\\s+)?(?:${prrEffectAuxiliary}\\s+)?${prrEffectVerb}\\b|\\b${prrEffectAuxiliary}\\s+(?:the|a|an)\\s+${prrEffectSubject}\\b[.,;!?]*\\s+(?:(?!${prrEffectVerb}\\b)\\S+\\s+)?${prrEffectVerb}\\b|\\b${prrEffectVerb}\\b\\s+(?:the|a|an|this|that|these|those)\\s+${prrEffectSubject}\\b`,
   "g"
 );
 
