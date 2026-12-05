@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { Buffer } from "node:buffer";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -192,8 +192,10 @@ export async function specialistBeforeTransfer(input: {
   readonly narrative: string;
   readonly runId: string;
   readonly taskId: string;
+  readonly boundEvidence?: readonly TransferEvidence[];
 }): Promise<() => Promise<void>> {
-  const evidence = await appendTransferEvidence(input.ledger, { evidenceId: input.evidenceId, narrative: input.narrative });
+  const evidence = input.boundEvidence ?? [await appendTransferEvidence(input.ledger, { evidenceId: input.evidenceId, narrative: input.narrative })];
+  if (evidence.length === 0) throw new Error("Provider byte transfer requires the case evidence binding.");
   const proof = await transferApproval({
     ledger: input.ledger,
     promptArtifact: input.promptArtifact,
@@ -744,6 +746,13 @@ function permissiveRegistry(
   return registry;
 }
 
+function uniqueReadbackMount(workspaceId: string): () => { readonly workspaceId: string; readonly rootDir: string; readonly blobRoot: string } {
+  const mountId = `${workspaceId}-${randomUUID()}`;
+  const rootDir = `/mounted/${mountId}`;
+  const blobRoot = `/mounted/${mountId}/blobs`;
+  return () => ({ workspaceId, rootDir, blobRoot });
+}
+
 async function readback(rendered: PromptArtifactEnvelope, workspaceId: string) {
   const serialized = Buffer.from(serializePromptArtifactEnvelope(rendered));
   return issueMountedProductionPromptReadback({
@@ -751,7 +760,7 @@ async function readback(rendered: PromptArtifactEnvelope, workspaceId: string) {
     authoritativeResolvedContextPacks: rendered.resolvedContextPacks,
     retainedRendererEnvelope: rendered,
     authority: createMountedProductionPromptReadbackAuthority({
-      currentMount: () => ({ workspaceId, rootDir: `/mounted/${workspaceId}`, blobRoot: `/mounted/${workspaceId}/blobs` })
+      currentMount: uniqueReadbackMount(workspaceId)
     }),
     rereadCanonicalBytes: async () => Buffer.from(serialized)
   });
@@ -791,8 +800,9 @@ async function transferApproval(input: {
   readonly model: string;
   readonly runId: string;
   readonly taskId: string;
-  readonly evidence: TransferEvidence;
+  readonly evidence: TransferEvidence | readonly TransferEvidence[];
 }): Promise<SpecialistRunnerProviderTransferApprovalProof> {
+  const evidence = Array.isArray(input.evidence) ? input.evidence : [input.evidence];
   const providerCapability = createProviderCapabilityDescriptor({
     providerId, label: "Mistral", adapterVersion: "byok-model-turn.v1", backendKind: "mistral-api",
     modelFamilies: [input.model], modalities: ["text"], toolSupport: "none", structuredOutputSupport: "unsupported",
@@ -824,14 +834,14 @@ async function transferApproval(input: {
     providerId,
     approvalEventId: approval.id,
     credentialRefId,
-    evidenceBindings: [{
-      evidenceId: input.evidence.evidenceId,
-      evidenceEventId: input.evidence.evidenceEventId,
-      linkEventId: input.evidence.linkEventId,
-      contentHash: input.evidence.contentHash,
-      byteCount: input.evidence.byteCount,
-      mediaType: "text/plain"
-    }],
+    evidenceBindings: evidence.map((item) => ({
+      evidenceId: item.evidenceId,
+      evidenceEventId: item.evidenceEventId,
+      linkEventId: item.linkEventId,
+      contentHash: item.contentHash,
+      byteCount: item.byteCount,
+      mediaType: "text/plain" as const
+    })),
     approvedProviderCapability: providerCapability,
     approvedProviderReadiness: card,
     approvedPromptArtifact: promptArtifactAuditMetadata(input.promptArtifact),

@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { Buffer } from "node:buffer";
 import type { PromptArtifactEnvelope } from "../../packages/agent/src/prompt-artifacts.js";
 import { serializePromptArtifactEnvelope } from "../../packages/agent/src/prompt-artifacts.js";
@@ -13,14 +14,17 @@ export async function issueProductionPromptReadback(artifact: PromptArtifactEnve
     authoritativeResolvedContextPacks: artifact.resolvedContextPacks,
     retainedRendererEnvelope: artifact,
     authority: createMountedProductionPromptReadbackAuthority({
-      currentMount: () => ({
-        workspaceId: "ws_model_battery",
-        rootDir: "/mounted/model-battery",
-        blobRoot: "/mounted/model-battery/blobs"
-      })
+      currentMount: mountedReadback("ws_model_battery")
     }),
     rereadCanonicalBytes: async () => Buffer.from(serialized)
   });
+}
+
+function mountedReadback(workspaceId: string): () => { readonly workspaceId: string; readonly rootDir: string; readonly blobRoot: string } {
+  const mountId = `${workspaceId}-${randomUUID()}`;
+  const rootDir = `/mounted/${mountId}`;
+  const blobRoot = `/mounted/${mountId}/blobs`;
+  return () => ({ workspaceId, rootDir, blobRoot });
 }
 
 export function verifiedPayloadSection(promptText: string): string {

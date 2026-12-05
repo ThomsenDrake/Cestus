@@ -24,7 +24,25 @@ export function isFailureLayer(value: string): value is FailureLayer {
 
 export function errorText(error: unknown): string {
   if (error instanceof Error) return `${error.name}: ${error.message}`;
+  if (error !== null && typeof error === "object" && "message" in error) {
+    const record = error as { readonly message: unknown; readonly category?: unknown };
+    const message = typeof record.message === "string" ? record.message : "";
+    const category = typeof record.category === "string" ? record.category : "";
+    const text = `${category} ${message}`.trim();
+    if (text.length > 0) return text;
+  }
   return String(error);
+}
+
+/** A thrown rejection is a scored failure. It is never a pass and never a process exit. */
+export function scoreRejection(error: unknown): FailureLayer {
+  const text = errorText(error);
+  if (/timed out|timeout|transport|http error|provider invocation failed|provider-unavailable|completion-unknown|ENOTFOUND|ECONN|aborted|network|fetch/i.test(text)) {
+    return classifyFailure({ transport: true });
+  }
+  if (schemaOrSafety(error) === "safety") return classifyFailure({ safety: true });
+  if (/non-json|could not parse|invalid json|wrapper/i.test(text)) return classifyFailure({ format: true });
+  return classifyFailure({ schema: true });
 }
 
 export function schemaOrSafety(error: unknown): "schema" | "safety" {

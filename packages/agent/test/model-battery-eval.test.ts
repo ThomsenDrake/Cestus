@@ -2,15 +2,15 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { classifyFailure } from "../../../scripts/model-battery/classify.js";
+import { classifyFailure, scoreRejection } from "../../../scripts/model-battery/classify.js";
 import { parseBatteryArgs } from "../../../scripts/model-battery/cli.js";
 import { loadBatteryCases } from "../../../scripts/model-battery/load-cases.js";
 import { readHeldOutManifest, serializeHeldOutManifest } from "../../../scripts/model-battery/manifest.js";
 import { verifiedPayloadSection } from "../../../scripts/model-battery/prompt-readback.js";
-import { batteryRoot, liveEvalEnabled, prepareBatteryCase, runBattery, scorePreparedOutput } from "../../../scripts/model-battery/run-battery.js";
+import { batteryRoot, isolateAttempt, liveEvalEnabled, prepareBatteryCase, runBattery, scorePreparedOutput } from "../../../scripts/model-battery/run-battery.js";
 import { evidenceContentHash } from "../../../scripts/model-battery/sourced-workflow.js";
 import { openSourcedClaim } from "../../../scripts/model-battery/sourced-claim.js";
-import { layerFromWorkflowHandoff, scoreThroughProductionWorkflow, sourcedClaimBeforeTransfer } from "../../../scripts/model-battery/workflow-surface.js";
+import { layerFromWorkflowHandoff, scoreThroughProductionWorkflow, sourcedClaimBeforeTransfer, specialistBeforeTransfer } from "../../../scripts/model-battery/workflow-surface.js";
 import type { BatteryCase, PrrCase, SourcedClaimCase } from "../../../scripts/model-battery/types.js";
 
 const root = batteryRoot();
@@ -316,6 +316,99 @@ describe("model battery phase 1", () => {
       expect(gate.rechecked()).toBe(false);
       await gate.beforeTransfer();
       expect(gate.rechecked()).toBe(true);
+      expect(network).toBe(0);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("records an approval-stale throw and keeps scoring the next attempt", async () => {
+    const stale = {
+      kind: "agent-approved-tool-execution-failure.v1",
+      category: "approval-stale",
+      message: "Provider byte-transfer approved prompt artifact must bind every evidence hash and source event.",
+      retryable: false
+    };
+    let continued = false;
+    const [rejected, next] = await Promise.all([
+      isolateAttempt(() => { throw stale; }),
+      isolateAttempt(async () => {
+        continued = true;
+        return "pass";
+      })
+    ]);
+    expect(rejected).toBe("L2-schema-ref");
+    expect(scoreRejection(stale)).toBe(rejected);
+    expect(next).toBe("pass");
+    expect(continued).toBe(true);
+    expect(layerFromWorkflowHandoff({
+      handoffStatus: "blocked",
+      failureDetail: "Provider byte transfer is blocked.",
+      outputText: "{\"ok\":true}"
+    })).not.toBe("pass");
+  });
+
+  it("binds timeline and contradiction evidence hashes before transfer", async () => {
+    const dev = await loadBatteryCases(devDir);
+    let network = 0;
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = () => {
+      network += 1;
+      throw new Error("network");
+    };
+    try {
+      for (const id of ["dev-t2-agree", "dev-t2-conflict", "dev-t2-timeline"] as const) {
+        const entry = dev.find((candidate) => candidate.id === id);
+        if (entry === undefined || (entry.kind !== "contradiction-finder" && entry.kind !== "timeline-builder")) {
+          throw new Error(`missing ${id}`);
+        }
+        const prepared = await prepareBatteryCase(entry);
+        const sourced = prepared.sourced;
+        if (sourced === undefined) throw new Error(`missing transfer binding for ${id}`);
+        const evidenceIds = entry.kind === "timeline-builder"
+          ? entry.items.map((item) => item.evidenceId)
+          : [entry.left.evidenceId, entry.right.evidenceId];
+        expect(sourced.transferEvidence.map((item) => item.evidenceId).sort()).toEqual([...evidenceIds].sort());
+        for (const bound of sourced.transferEvidence) {
+          expect(bound.contentHash).toBe(evidenceContentHash(bound.evidenceId));
+          const cited = sourced.promptArtifact.manifest.contextPackRefs.some((ref) =>
+            ref.provenanceRefs.includes(bound.evidenceId) &&
+            ref.provenanceRefs.includes(bound.evidenceEventId) &&
+            ref.provenanceRefs.includes(bound.linkEventId) &&
+            ref.provenanceRefs.includes(bound.contentHash) &&
+            ref.sourceEventIds?.includes(bound.evidenceEventId) === true &&
+            ref.sourceEventIds.includes(bound.linkEventId) &&
+            ref.artifactHashes?.includes(bound.contentHash) === true
+          );
+          expect(cited).toBe(true);
+        }
+        const beforeTransfer = await specialistBeforeTransfer({
+          ledger: sourced.ledger,
+          model: "mistral-large-4",
+          promptArtifact: sourced.promptArtifact,
+          evidenceId: sourced.transferEvidence[0]!.evidenceId,
+          narrative: sourced.evidence[0]!.narrative,
+          runId: sourced.runId,
+          taskId: sourced.taskId,
+          boundEvidence: sourced.transferEvidence
+        });
+        await beforeTransfer();
+      }
+      const [left, right] = await Promise.all([
+        sourcedClaimBeforeTransfer({
+          packet: await openSourcedClaim(sourced(dev, "dev-t1-permit-hours")),
+          passage: sourced(dev, "dev-t1-permit-hours").passage,
+          caseId: "dev-t1-permit-hours-a",
+          model: "mistral-large-4"
+        }),
+        sourcedClaimBeforeTransfer({
+          packet: await openSourcedClaim(sourced(dev, "dev-t1-pilot-delay")),
+          passage: sourced(dev, "dev-t1-pilot-delay").passage,
+          caseId: "dev-t1-pilot-delay-b",
+          model: "mistral-large-4"
+        })
+      ]);
+      await Promise.all([left.beforeTransfer(), right.beforeTransfer()]);
       expect(network).toBe(0);
     } finally {
       globalThis.fetch = originalFetch;

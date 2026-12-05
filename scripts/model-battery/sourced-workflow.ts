@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { Buffer } from "node:buffer";
+import { InMemoryEventLedger } from "../../packages/ontology/src/event-ledger.js";
 import { createContextPackRegistry, type ContextPackRegistry } from "../../packages/agent/src/context-packs.js";
 import {
   buildSelectionManifestHash,
@@ -43,6 +44,14 @@ export interface SourcedEvidenceFact {
   readonly narrative: string;
 }
 
+export interface SourcedTransferEvidence {
+  readonly evidenceId: string;
+  readonly evidenceEventId: string;
+  readonly linkEventId: string;
+  readonly contentHash: `sha256:${string}`;
+  readonly byteCount: number;
+}
+
 export interface PreparedSourcedWorkflow {
   readonly promptText: string;
   readonly runId: string;
@@ -51,6 +60,8 @@ export interface PreparedSourcedWorkflow {
   readonly registry: ContextPackRegistry;
   readonly promptArtifact: PromptArtifactEnvelope;
   readonly evidence: readonly (SourcedEvidenceFact & { readonly contentHash: `sha256:${string}` })[];
+  readonly ledger: InMemoryEventLedger;
+  readonly transferEvidence: readonly SourcedTransferEvidence[];
   commit(output: unknown): Promise<unknown>;
 }
 
@@ -65,10 +76,13 @@ export async function prepareSourcedWorkflow(input: {
   const investigationId = `investigation_${slug}`;
   const scope: ProductionRunScope = { kind: "investigation", refs: [investigationId] };
   const evidence = input.evidence.map((item) => ({ ...item, contentHash: evidenceContentHash(item.evidenceId) }));
+  const ledger = new InMemoryEventLedger();
+  const transferEvidence = await appendCaseEvidence(ledger, evidence);
   const registry = createContextPackRegistry();
   registerInvestigativeContextPacks(registry, investigativeRegistration({
     scopeId: investigationId,
     evidence,
+    transferEvidence,
     assertionId: `assertion_${slug}`
   }));
   registerOperationalContextPackBuilders(registry, operationalProvider());
@@ -107,6 +121,8 @@ export async function prepareSourcedWorkflow(input: {
     registry,
     promptArtifact,
     evidence,
+    ledger,
+    transferEvidence,
     commit(output: unknown) {
       return executeSourcedInvestigationWorkflow({
         runType: input.runType,
@@ -127,21 +143,26 @@ export async function prepareSourcedWorkflow(input: {
 function investigativeRegistration(input: {
   readonly scopeId: string;
   readonly evidence: readonly (SourcedEvidenceFact & { readonly contentHash: `sha256:${string}` })[];
+  readonly transferEvidence: readonly SourcedTransferEvidence[];
   readonly assertionId: string;
 }) {
   const scope = { kind: "investigation" as const, id: input.scopeId };
   const first = input.evidence[0];
   if (first === undefined) throw new Error("Sourced workflow evidence is empty.");
   const assertionRowHash = sha256(`assertion:${input.assertionId}`);
-  const evidenceRows: readonly InvestigativeEvidenceRow[] = input.evidence.map((item, index) => ({
-    evidenceId: item.evidenceId,
-    ingestionEventId: `evt_ing_${index}_${item.evidenceId.replace(/^ev_/, "")}`,
-    contentHash: item.contentHash,
-    occurrenceIds: [],
-    parseJobs: [],
-    governanceTags: [],
-    safeNarrative: item.narrative
-  }));
+  const evidenceRows: readonly InvestigativeEvidenceRow[] = input.evidence.map((item) => {
+    const bound = input.transferEvidence.find((candidate) => candidate.evidenceId === item.evidenceId);
+    if (bound === undefined) throw new Error(`Missing transfer binding for ${item.evidenceId}.`);
+    return {
+      evidenceId: item.evidenceId,
+      ingestionEventId: bound.evidenceEventId,
+      contentHash: item.contentHash,
+      occurrenceIds: [],
+      parseJobs: [],
+      governanceTags: [],
+      safeNarrative: item.narrative
+    };
+  });
   const proposed = "evt_proposed_anchor_001";
   const accepted = "evt_accepted_anchor_001";
   const includedRefs: InvestigativeSelectionManifestBody["includedRefs"] = [
@@ -153,14 +174,18 @@ function investigativeRegistration(input: {
       sourceEventIds: [proposed, accepted],
       mandatory: true
     },
-    ...evidenceRows.map((row) => ({
-      refKind: "evidence" as const,
-      refId: row.evidenceId,
-      sortKey: `evidence/${row.evidenceId}/${row.contentHash}`,
-      contentHash: row.contentHash,
-      sourceEventIds: [row.ingestionEventId],
-      mandatory: true
-    }))
+    ...evidenceRows.map((row) => {
+      const bound = input.transferEvidence.find((candidate) => candidate.evidenceId === row.evidenceId);
+      if (bound === undefined) throw new Error(`Missing transfer binding for ${row.evidenceId}.`);
+      return {
+        refKind: "evidence" as const,
+        refId: row.evidenceId,
+        sortKey: `evidence/${row.evidenceId}/${row.contentHash}`,
+        contentHash: row.contentHash,
+        sourceEventIds: [bound.evidenceEventId, bound.linkEventId],
+        mandatory: true
+      };
+    })
   ].sort((left, right) => left.sortKey.localeCompare(right.sortKey));
   const body: InvestigativeSelectionManifestBody = {
     manifestVersion: "investigative-selection-manifest.v1",
@@ -279,6 +304,38 @@ function operationalProvider(): OperationalContextPackProvider {
       };
     }
   };
+}
+
+async function appendCaseEvidence(
+  ledger: InMemoryEventLedger,
+  evidence: readonly (SourcedEvidenceFact & { readonly contentHash: `sha256:${string}` })[]
+): Promise<readonly SourcedTransferEvidence[]> {
+  const bound: SourcedTransferEvidence[] = [];
+  for (const item of evidence) {
+    const byteCount = Buffer.byteLength(item.narrative);
+    const evidenceEvent = await ledger.append({
+      type: "evidence.ingested",
+      version: 1,
+      streamId: `evidence_${item.evidenceId}`,
+      context: { actor: { id: "actor_ingestion", kind: "system", label: "Ingestion" }, occurredAt: generatedAt, correlationId: `corr_${item.evidenceId}`, coreVersion: "0.1.0", packVersions: { core: "0.1.0", ingestion: "0.1.0" } },
+      payload: { evidenceId: item.evidenceId, source: { kind: "file", label: "battery.txt" }, contentHash: item.contentHash, mediaType: "text/plain", sizeBytes: byteCount }
+    });
+    const linkEvent = await ledger.append({
+      type: "ingestion.evidence.linked",
+      version: 1,
+      streamId: `ingestion_evidence_link_src_live_transfer_${item.evidenceId}`,
+      context: { actor: { id: "actor_ingestion", kind: "system", label: "Ingestion" }, occurredAt: generatedAt, causationId: evidenceEvent.id, correlationId: `corr_imp_${item.evidenceId}`, coreVersion: "0.1.0", packVersions: { core: "0.1.0", ingestion: "0.1.0" } },
+      payload: { evidenceId: item.evidenceId, importBatchId: "imp_live_transfer", sourceCollectionId: "src_live_transfer", contentHash: item.contentHash, occurrenceIds: [`occ_${item.evidenceId}`] }
+    });
+    bound.push({
+      evidenceId: item.evidenceId,
+      evidenceEventId: evidenceEvent.id,
+      linkEventId: linkEvent.id,
+      contentHash: item.contentHash,
+      byteCount
+    });
+  }
+  return bound;
 }
 
 function memoryStore(): SourcedInvestigationArtifactStore {
