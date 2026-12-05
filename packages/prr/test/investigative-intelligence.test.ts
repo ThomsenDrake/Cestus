@@ -110,6 +110,10 @@ describe("federal FOIA investigative strategy", () => {
       }]
     }));
     expect(brief.gaps.some((item) => item.code === "payment-without-instrument")).toBe(false);
+    const minutesGap = brief.gaps.find((item) => item.evidenceIds.includes("ev_item_3"));
+    expect(minutesGap?.hypothesis).toContain("ev_item_3");
+    expect(minutesGap?.hypothesis.toLowerCase()).toContain("minutes");
+    expect(minutesGap?.sourceSummaries.join(" ")).toContain("no minutes ref");
     expect(textOf(brief)).toContain("Check 4419");
     expect(brief.access.impasseReasons.join(" ")).toMatch(/narrowing/i);
   });

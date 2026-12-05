@@ -6,7 +6,8 @@ import { queryHelixPassages, readHelixPassageTexts, toHelixQueryReport, type Hel
 import { evaluateLegalEscalationGate, type CitedRule } from "../../prr/src/deadlines.js";
 import { floridaAccess, floridaEnforcement, floridaExemptions, floridaOversight, floridaProduction, auditFloridaFee } from "../../prr/src/regimes/florida.js";
 import { auditFoiaFee, foiaAccess, foiaEnforcement, foiaExemptions, foiaOversight, foiaProduction } from "../../prr/src/regimes/foia.js";
-import { investigativeCorpusSchema, type FeeAudit, type FeeQuote, type InvestigativeCorpus } from "../../prr/src/investigative-types.js";
+import { missingMinutesRefGaps } from "../../prr/src/investigative-brief.js";
+import { investigativeCorpusSchema, recordClassSchema, type FeeAudit, type FeeQuote, type InvestigativeCorpus } from "../../prr/src/investigative-types.js";
 import { trackNegotiation } from "../../prr/src/negotiation-posture.js";
 
 export interface DeterministicFeeBinding {
@@ -141,13 +142,25 @@ export function withStatutoryAuditSignals<T extends object>(
     { ref: { contextPackId: "prr-read-model.v1" }, payload: source },
     { ref: { contextPackId: "jurisdiction-pack-summary.v1" }, payload: { packName } }
   ]);
-  if (binding === undefined) return payload;
-  const production = record(source.production) ?? {};
-  const stalling = record(production.stalling) ?? { possible: false, confirmed: false, signals: [] };
+  const production = record(source.production);
+  if (production === undefined && binding === undefined) return payload;
+  const stalling = record(production?.stalling) ?? { possible: false, confirmed: false, signals: [] };
   const signals = Array.isArray(stalling.signals) ? [...stalling.signals] : [];
-  for (const finding of binding.audit.findings) {
-    signals.push({ kind: `statutory-${finding.code}`, explanation: finding.explanation });
+  if (binding !== undefined) {
+    for (const finding of binding.audit.findings) {
+      signals.push({ kind: `statutory-${finding.code}`, explanation: finding.explanation });
+    }
   }
+  for (const line of statutoryPromptLines([
+    { ref: { contextPackId: "prr-read-model.v1" }, payload: source },
+    { ref: { contextPackId: "jurisdiction-pack-summary.v1" }, payload: { packName } },
+    { ref: { contextPackId: "evidence-summary.v1" }, payload: feeAnchorEvidence(source) }
+  ])) {
+    if (!signals.some((signal) => record(signal)?.explanation === line)) {
+      signals.push({ kind: "statutory-review", explanation: line });
+    }
+  }
+  if (production === undefined) return payload;
   return {
     ...payload,
     production: {
@@ -204,8 +217,9 @@ export function residentStatutoryReview(
   }
   const posture = trackNegotiation(corpus.correspondence, corpus.asOf);
   const access = florida ? floridaAccess(corpus, posture) : foiaAccess(corpus, posture);
+  const gaps = missingMinutesRefGaps(corpus);
   const exemptions = florida ? floridaExemptions(corpus) : foiaExemptions(corpus);
-  const production = florida ? floridaProduction(corpus, []) : foiaProduction(corpus, []);
+  const production = florida ? floridaProduction(corpus, gaps) : foiaProduction(corpus, gaps);
   const enforcement = access.impasse || florida
     ? (florida ? floridaEnforcement(corpus, access, posture) : foiaEnforcement(corpus, access, posture))
     : null;
@@ -215,10 +229,10 @@ export function residentStatutoryReview(
   const filingBlocked = florida && enforcement?.filingBlocked === true;
   const exemptionLines = exemptions.map((finding) => finding.explanation).filter((text) => text.length > 0);
   const productionLines = [production.recommendation, production.rationale].filter((text) => text.length > 0);
-  const reviewFindings = safeReviewLines([...feeFindings, ...exemptionLines, ...productionLines]).slice(0, 12);
+  const reviewFindings = safeReviewLines([...exemptionLines, ...productionLines, ...feeFindings]).slice(0, 12);
   return {
     feeFindings: reviewFindings,
-    promptSentences: safeReviewLines(feeFindings),
+    promptSentences: reviewFindings,
     oversight: safeReviewLines(oversight?.offices.map((office) => office.office) ?? []).slice(0, 12),
     enforcementOptions: safeReviewLines(enforcement?.options.map((option) => option.title) ?? []).slice(0, 12),
     blockedGates: blockedGates({
@@ -344,7 +358,7 @@ function corpusFromPacks(
       evidenceId,
       eventIds: [eventId],
       contentHash,
-      recordClass: "other" as const,
+      recordClass: recordClassOf(row?.recordClass),
       summary,
       entities: []
     }];
@@ -376,6 +390,7 @@ function corpusFromPacks(
   const asOf = correspondence.map((round) => round.occurredOn).sort().at(-1) ?? generatedAt;
   const anchor = evidenceItems[0];
   if (asOf === undefined || anchor === undefined || recordedKind === undefined) return undefined;
+  const exemptionClaims = exemptionClaimsFromPacks(readModel, evidenceItems);
   const parsed = investigativeCorpusSchema.safeParse({
     investigationId: `inv_${anchor.evidenceId}`,
     jurisdictionId: packName,
@@ -389,9 +404,94 @@ function corpusFromPacks(
     contradictions: [],
     graph: [],
     correspondence,
-    ...(quote === undefined ? {} : { feeQuote: quote })
+    ...(quote === undefined ? {} : { feeQuote: quote }),
+    ...(exemptionClaims.length === 0 ? {} : { exemptionClaims })
   });
   return parsed.success ? parsed.data : undefined;
+}
+
+function statutoryPromptLines(
+  packs: readonly { readonly ref: { readonly contextPackId: string }; readonly payload: unknown }[]
+): string[] {
+  const packName = jurisdictionPackName(packs);
+  const florida = packName === "florida-public-records";
+  const federal = packName === "us-federal-foia";
+  if (!florida && !federal) return [];
+  const readModel = record(packs.find((pack) => pack.ref.contextPackId === "prr-read-model.v1")?.payload);
+  const quote = feeQuoteFromRecord(record(readModel?.fee) ?? {});
+  const corpus = corpusFromPacks(packs, quote);
+  if (corpus === undefined) return [];
+  const gaps = missingMinutesRefGaps(corpus);
+  const exemptions = florida ? floridaExemptions(corpus) : foiaExemptions(corpus);
+  const production = florida ? floridaProduction(corpus, gaps) : foiaProduction(corpus, gaps);
+  return safeReviewLines([
+    ...exemptions.map((finding) => finding.explanation),
+    production.recommendation,
+    production.rationale
+  ]);
+}
+
+function feeAnchorEvidence(source: Record<string, unknown>): { items: readonly Record<string, unknown>[] } {
+  const evidenceId = evidenceIdsOf(record(source.fee)?.evidenceIds)?.[0] ?? "ev_statutory_line";
+  return {
+    items: [{
+      evidenceId,
+      ingestionEventId: "evt_statutory_line",
+      contentHash: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      safeNarrative: "Fee evidence anchor.",
+      recordClass: "other"
+    }]
+  };
+}
+
+function exemptionClaimsFromPacks(
+  readModel: Record<string, unknown> | undefined,
+  evidenceItems: readonly { readonly evidenceId: string }[]
+) {
+  const known = new Set(evidenceItems.map((item) => item.evidenceId));
+  const exemptions = Array.isArray(record(readModel?.production)?.exemptions)
+    ? record(readModel?.production)?.exemptions as unknown[]
+    : [];
+  return exemptions.flatMap((entry) => {
+    const row = record(entry);
+    if (row === undefined) return [];
+    const claimId = claimIdFromExemption(typeof row.exemptionId === "string" ? row.exemptionId : "");
+    const source = typeof row.sourceEvidenceId === "string" && known.has(row.sourceEvidenceId)
+      ? row.sourceEvidenceId
+      : evidenceItems[0]?.evidenceId;
+    if (claimId === undefined || source === undefined) return [];
+    const cited = Array.isArray(row.citedRules) ? row.citedRules : [];
+    const citation = cited.map((rule) => record(rule)?.citation).find((value): value is string => typeof value === "string" && value.length > 0);
+    const basis = exemptionBasis(row.basis);
+    return [{
+      claimId,
+      basis,
+      evidenceIds: [source],
+      blanketRecord: row.blanketRecord === true,
+      ...(citation === undefined ? {} : { citation: citation.slice(0, 500) })
+    }];
+  });
+}
+
+const exemptionBasisValues = new Set([
+  "deliberative-process", "executive-privilege", "marsy-law-names", "litigation-work-product",
+  "criminal-investigative", "personnel-address", "trade-secret", "body-camera", "other"
+]);
+
+function exemptionBasis(value: unknown) {
+  return typeof value === "string" && exemptionBasisValues.has(value)
+    ? value as "other"
+    : "other";
+}
+
+function claimIdFromExemption(exemptionId: string): string | undefined {
+  const body = exemptionId.replace(/^exemption_/, "").replace(/[^a-zA-Z0-9_-]/g, "");
+  const claimId = body.startsWith("ex_") ? body : `ex_${body}`;
+  return /^ex_[a-zA-Z0-9_-]+$/.test(claimId) ? claimId : undefined;
+}
+
+function recordClassOf(value: unknown): InvestigativeCorpus["evidence"][number]["recordClass"] {
+  return recordClassSchema.safeParse(value).success ? value as InvestigativeCorpus["evidence"][number]["recordClass"] : "other";
 }
 
 function feeQuoteFromRecord(fee: Record<string, unknown> | undefined): FeeQuote | undefined {

@@ -1,49 +1,713 @@
-import { describe, expect, it } from "vitest";
+import { createHash } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { createFixtureHelixReadClient } from "../fixtures/fixture-helix-read-client.js";
+import { FileBlobStore } from "../../ontology/src/blob-store.js";
+import { InMemoryEventLedger, type EventLedger } from "../../ontology/src/event-ledger.js";
+import { validateKnowledgeEvent, type KnowledgeEvent, type KnowledgeEventOf } from "../../ontology/src/contracts.js";
+import { buildPrrProjection, projectPrrRequests } from "../../prr/src/projection.js";
+import { createPortableWorkspace } from "../../workspace/src/index.js";
+import { resolveLocalRuntimeConfig } from "../../local-runtime/src/config.js";
+import { createMountedPromptArtifactStore } from "../../local-runtime/src/mounted-prompt-artifact-store.js";
+import { createSqlitePrrRuntime, type LocalRuntimeHandle } from "../../local-runtime/src/runtime-factory.js";
 import {
+  createAgentRuntime,
+  createContextPackRegistry,
+  createSpecialistDerivativeArtifactStore,
+  productionSpecialistPromptRegistrationFor,
+  ProviderInvocationError,
+  renderProductionSpecialistPrompt,
   runInvestigationPlannerWorkflow,
   runPrrNegotiationWorkflow,
-  validateProductionSpecialistProviderOutput
+  type AgentContextPackJsonValue,
+  type ModelInvocationRequest,
+  type ModelInvocationResult,
+  type ModelProviderAdapter,
+  type ProviderDescriptor,
+  type ProviderReadinessDto
 } from "../src/index.js";
+import { registerContextPackPayloadParserAuthority } from "../src/context-packs.js";
+import { buildPrrReadModelContextPack } from "../src/prr-context-packs.js";
+import {
+  createMountedProductionPromptReadbackAuthority,
+  issueMountedProductionPromptReadback
+} from "../src/production-prompt-readback.js";
+import { serializePromptArtifactEnvelope } from "../src/prompt-artifacts.js";
+import { issueMountedSpecialistHandoffAuthorityWitness } from "../src/specialist-handoff-authority.js";
+import { buildTaskAttemptId, taskOrchestrationStreamId } from "../src/task-orchestrator-events.js";
+import type { RunInvestigationPlannerWorkflowInput } from "../src/investigation-planner-workflow.js";
 
 const liveEval = process.env.CESTUS_AGENT_LIVE_EVAL === "1";
 const liveDescribe = liveEval ? describe : describe.skip;
 const liveModel = process.env.MISTRAL_MODEL ?? "mistral-large-4";
+const now = () => "2026-07-10T01:00:00.000Z";
+const actor = { id: "actor_agent", kind: "agent" as const, label: "Cestus Agent" };
+const providerId = "provider_mistral_live";
+const mountedDirs: string[] = [];
+const mountedHandles: LocalRuntimeHandle[] = [];
+
+afterEach(() => {
+  for (const handle of mountedHandles.splice(0)) handle.close();
+  for (const dir of mountedDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+class MistralLiveProvider implements ModelProviderAdapter {
+  readonly calls: ModelInvocationRequest[] = [];
+
+  describe(): ProviderDescriptor {
+    return {
+      providerId,
+      label: "Mistral live eval",
+      adapterVersion: "mistral-live-eval.v1",
+      endpointKind: "local-engine",
+      modelFamilies: [liveModel],
+      credentialKinds: ["local-no-secret"],
+      supportsStructuredOutput: false,
+      supportsToolCalling: false,
+      safeDataNotes: "Live eval calls the configured Mistral chat model with the rendered resident prompt."
+    };
+  }
+
+  async invoke(request: ModelInvocationRequest): Promise<ModelInvocationResult> {
+    this.calls.push(request);
+    const inputText = request.inputText;
+    const key = process.env.MISTRAL_AI_API_KEY;
+    if (inputText === undefined || inputText.length === 0 || key === undefined || key.length === 0) {
+      throw new ProviderInvocationError("rejected");
+    }
+    const response = await fetch("https://api.mistral.ai/v1/chat/completions", {
+      method: "POST",
+      redirect: "error",
+      headers: {
+        Authorization: `Bearer ${key}`,
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({
+        model: liveModel,
+        temperature: 0,
+        messages: [{ role: "user", content: inputText }]
+      })
+    });
+    if (!response.ok) {
+      throw new ProviderInvocationError(response.status >= 500 ? "completion-unknown" : "rejected");
+    }
+    const body = await response.json() as {
+      choices?: readonly { message?: { content?: unknown } }[];
+      usage?: { prompt_tokens?: number; completion_tokens?: number };
+    };
+    const content = body.choices?.[0]?.message?.content;
+    if (typeof content !== "string" || content.length === 0) {
+      throw new ProviderInvocationError("invalid-response");
+    }
+    return {
+      outputText: content,
+      outputArtifactHash: `sha256:${createHash("sha256").update(content).digest("hex")}`,
+      usage: {
+        inputUnits: body.usage?.prompt_tokens ?? 0,
+        outputUnits: body.usage?.completion_tokens ?? 0
+      }
+    };
+  }
+}
 
 liveDescribe("live investigative workflows on synthetic corpora", () => {
-  it("runs the resident workflows and validates specialist output", async () => {
-    expect(liveModel.length).toBeGreaterThan(0);
-    expect(runInvestigationPlannerWorkflow).toBeTypeOf("function");
-    expect(runPrrNegotiationWorkflow).toBeTypeOf("function");
-    const negotiation = validateProductionSpecialistProviderOutput({
-      runType: "prr-negotiation",
-      value: {
-        draftSummary: "Advisory draft for human review. The send has not happened.",
-        requestFollowUpApproval: false,
-        citedRuleRefs: ["jurisdiction-rule:florida-public-records@0.1.0:rule_fl_copying_001"],
-        feeOrStallingSignals: [],
-        unresolvedQuestions: [],
-        costStrategy: {
-          recommendation: "two-stage-header-log",
-          rejected: [],
-          tradeoff: "headers before bodies",
-          citedRuleRefs: ["jurisdiction-rule:florida-public-records@0.1.0:rule_fl_copying_001"]
-        }
-      }
-    });
-    const planner = validateProductionSpecialistProviderOutput({
-      runType: "investigation-planner",
-      value: {
-        planSummary: "Read the northwind payment and the missing instrument.",
-        gaps: [],
-        prrDrafts: [],
-        safeNextSteps: ["Review the missing instrument before any send."]
-      }
-    });
-    expect(negotiation.runType).toBe("prr-negotiation");
-    expect(planner.runType).toBe("investigation-planner");
-    if (negotiation.runType === "prr-negotiation" && negotiation.value.costStrategy !== undefined) {
-      expect(["native-electronic", "native-trough", "two-stage-header-log", "staged-series", "inspect-before-copying", "paper-schedule"])
-        .toContain(negotiation.value.costStrategy.recommendation);
+  it("calls the resident planner and negotiation workflows", async () => {
+    const negotiation = new MistralLiveProvider();
+    const planner = new MistralLiveProvider();
+    await runLiveNegotiation(negotiation);
+    await runLivePlanner(planner);
+    expect(negotiation.calls.length).toBeGreaterThanOrEqual(1);
+    expect(planner.calls.length).toBeGreaterThanOrEqual(1);
+    for (const call of [...negotiation.calls, ...planner.calls]) {
+      expect(call.inputText?.length).toBeGreaterThan(0);
     }
   });
 });
+
+async function runLiveNegotiation(provider: MistralLiveProvider): Promise<void> {
+  const ledger = new InMemoryEventLedger();
+  const runtime = createAgentRuntime({ ledger, actor, now, providers: [provider] });
+  await runtime.initializeDefaultIdentity({ workspaceId: "ws_prr" });
+  await runtime.createTask({
+    taskId: "task_prr_001",
+    title: "Review the mailbox quote",
+    requestedBy: "actor_investigator",
+    priority: "normal"
+  });
+  await runtime.startRun({
+    runId: "run_prr_001",
+    taskId: "task_prr_001",
+    runType: "prr-negotiation",
+    scope: { kind: "workspace", refs: ["ws_prr"] }
+  });
+  const blobStore = new FileBlobStore(mkdtempSync(join(tmpdir(), "cestus-live-prr-")));
+  const derivative = createSpecialistDerivativeArtifactStore(blobStore);
+  const readHash = async (hash: `sha256:${string}`) => Buffer.from(await blobStore.get(hash));
+  const store = { put: derivative.put, get: readHash };
+  const rule = "jurisdiction-rule:florida-public-records@0.1.0:rule_fl_copying_001";
+  const payloads = liveNegotiationPayloads(rule);
+  const registry = createContextPackRegistry();
+  for (const contextPackId of Object.keys(payloads)) {
+    const parser = (payload: AgentContextPackJsonValue) => payload;
+    Object.defineProperty(parser, "cestusContextPackParserId", { value: contextPackId });
+    registerContextPackPayloadParserAuthority(parser);
+    registry.register({
+      descriptor: {
+        contextPackId,
+        version: 1,
+        label: contextPackId,
+        maxBytes: 262_144,
+        requiredProvenanceKinds: ["event"],
+        redactionPolicy: "safe-summary-only",
+        sourceProjection: "live-eval"
+      },
+      parsePayload: parser,
+      build: () => ({
+        contextPackId,
+        version: 1,
+        generatedAt: now(),
+        payload: payloads[contextPackId]!,
+        safeSummary: "synthetic florida corpus for live review",
+        provenanceRefs: ["event:evt_prr_created_001"],
+        ...(contextPackId === "prr-read-model.v1" ? { scope: { kind: "prr-request" as const, id: "prr_req_001" } } : {}),
+        sizeBudgetBytes: 262_144
+      })
+    });
+  }
+  const registration = productionSpecialistPromptRegistrationFor("prr-negotiation");
+  const resolvedContextPacks = await Promise.all(registration.contextRequirements.map(async (requirement) =>
+    await registry.buildResolved(requirement.contextPackId)
+  ));
+  const scope = { kind: "prr-request" as const, refs: ["prr_req_001"], associatedPrrRequestId: "prr_req_001" };
+  const rendered = renderProductionSpecialistPrompt({
+    taskId: "task_prr_001",
+    runId: "run_prr_001",
+    runType: "prr-negotiation",
+    generatedAt: now(),
+    scope,
+    resolvedContextPacks
+  });
+  const serialized = Buffer.from(serializePromptArtifactEnvelope(rendered));
+  const mountedPromptReadbackWitness = await issueMountedProductionPromptReadback({
+    serializedEnvelope: serialized,
+    authoritativeResolvedContextPacks: rendered.resolvedContextPacks,
+    authority: createMountedProductionPromptReadbackAuthority({
+      currentMount: () => ({ workspaceId: "ws_prr", rootDir: "/mounted/prr", blobRoot: "/mounted/prr/blobs" })
+    }),
+    rereadCanonicalBytes: async () => Buffer.from(serialized)
+  });
+  const started = (await ledger.readStream("agent_run_run_prr_001")).find((event) => event.type === "agent.specialist-run.started");
+  if (started === undefined) throw new Error("negotiation run did not start");
+  await runPrrNegotiationWorkflow({
+    ledger,
+    actor,
+    now,
+    contextPacks: registry,
+    runtime,
+    providerReadiness: liveReadiness(),
+    runId: "run_prr_001",
+    taskId: "task_prr_001",
+    providerId,
+    modelFamily: liveModel,
+    credentialRef: { credentialRefId: "agent_credref_mistral_live", providerId, kind: "local-no-secret" },
+    derivativeStore: store,
+    handoffStore: store,
+    prrRequestId: "prr_req_001",
+    correspondenceId: "corr_prr_001",
+    jurisdictionRuleRefs: [rule],
+    followUpApprovalPreview: {
+      provider: "gmail",
+      messageSourceEventId: "evt_prr_created_001",
+      message: {
+        from: "investigator@example.org",
+        to: ["records@example.gov"],
+        cc: [],
+        subject: "synthetic follow-up",
+        subjectHash: hashText("synthetic follow-up"),
+        bodyHash: hashText("body"),
+        renderedBodyHash: hashText("rendered"),
+        attachments: [],
+        requiresLegalConfirmation: false,
+        providerIdempotencyKey: "followup_prr_req_001_corr_prr_001"
+      },
+      requestState: {
+        requestCreatedEventId: "evt_prr_created_001",
+        status: "sent",
+        jurisdictionPack: { name: "florida-public-records", version: "0.1.0" },
+        confirmedStalling: false,
+        initialSentEventId: "evt_prr_initial_sent_001"
+      },
+      providerCapability: {
+        provider: "gmail",
+        canSend: true,
+        canSync: true,
+        canFetchAttachments: false,
+        capabilityRef: hashText("gmail")
+      },
+      legalGateChecks: [{ id: "legal-confirmation-not-required", ready: true, locked: false, detail: "Routine follow-up does not require legal escalation confirmation." }],
+      legalEvidenceBindings: [],
+      lockSnapshot: [],
+      projectionHighWaterMark: 1
+    },
+    scope,
+    corpusClient: createFixtureHelixReadClient([{
+      label: "Passage",
+      row: {
+        stableKey: "passage:ev_fee_001",
+        _db: "ws_local_corpus",
+        text: "the county quoted a counsel-rate review of 6000 email bodies",
+        evidenceId: "ev_fee_001",
+        contentHash: "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+      }
+    }]),
+    promptArtifact: rendered,
+    mountedPromptReadbackWitness,
+    handoffAuthorityWitness: issueMountedSpecialistHandoffAuthorityWitness({
+      authorityBinding: {
+        workspaceIdentityHash: hashText("prr mounted workspace"),
+        mountGeneration: "prr-mounted-generation-001",
+        ledgerStoreIdentity: "prr-mounted-ledger-001",
+        artifactStoreIdentity: "prr-mounted-artifacts-001",
+        ledgerHighWaterEventId: started.id,
+        policyHash: hashText("prr mounted policy"),
+        activeLocksHash: hashText("prr mounted locks")
+      },
+      taskLifecycle: {
+        taskId: "task_prr_001",
+        attemptId: buildTaskAttemptId({ taskId: "task_prr_001", runType: "prr-negotiation", retryGeneration: 0 }),
+        runId: "run_prr_001",
+        runType: "prr-negotiation",
+        retryGeneration: 0
+      },
+      revalidateCurrent: async () => undefined
+    })
+  });
+}
+
+function liveNegotiationPayloads(rule: string): Record<string, AgentContextPackJsonValue> {
+  return {
+    "prr-read-model.v1": projectedNegotiationPayload(),
+    "jurisdiction-pack-summary.v1": {
+      schemaVersion: "jurisdiction-pack-summary-context.v1",
+      packName: "florida-public-records",
+      packVersion: "0.1.0",
+      jurisdiction: "Florida",
+      citedRules: [{ kind: "deadline", id: "rule_fl_copying_001", ruleRef: rule, label: "copying", citation: "chapter 119 copying", marker: "jurisdiction_florida_public_records_001" }],
+      advisoryPosture: { summary: "advisory only", status: "review" },
+      omissions: []
+    },
+    "governance-locks.v1": { items: { activeLocks: [], governanceRestrictions: [] } },
+    "evidence-summary.v1": { items: [{ evidenceId: "ev_fee_001", ingestionEventId: "evt_prr_created_001", contentHash: "sha256:2222222222222222222222222222222222222222222222222222222222222222", occurrenceIds: ["occurrence_fee"], safeNarrative: "the county quoted a counsel-rate review of 6000 email bodies" }] },
+    "agent-memory-summary.v1": { memory: { activeMemory: [], aggregateCounts: { active: 0 }, sourceEventIds: ["evt_prr_created_001"], artifactHashes: [] } },
+    "task-run-history.v1": { history: { projectionHighWaterMark: 1, projectionSourceRef: "agent.projection.task-run-history", tasks: [{ taskId: "task_prr_001", status: "running" }], runs: [], modelInvocations: [], toolRequests: [], aggregateCounts: { tasks: 1 }, sourceEventIds: ["evt_prr_created_001"], artifactHashes: [] } },
+    "workspace-runtime-status.v1": { runtime: { runtimeHighWaterMark: 1, workspaceMounted: true, storageStrategy: "local", bindPosture: "bound", authPosture: "none", providerStates: [], diagnostics: [], projectionHighWaterMarks: { agent: 1 }, omissionCodes: [] } }
+  };
+}
+
+function projectedNegotiationPayload(): AgentContextPackJsonValue {
+  const events = livePrrLedgerEvents();
+  for (const event of events) {
+    const parsed = validateKnowledgeEvent(event);
+    if (!parsed.success) throw new Error(parsed.error.message);
+  }
+  const projection = buildPrrProjection(events);
+  const request = projectPrrRequests(events).get("prr_req_001");
+  if (request === undefined) throw new Error("projected request missing");
+  const timeline = projection.timelineForRequest("prr_req_001");
+  const sourceEventIds = timeline.map((entry) => entry.eventId);
+  return buildPrrReadModelContextPack({
+    generatedAt: "2026-07-10T01:00:00.000Z",
+    scope: { kind: "prr-request", id: "prr_req_001" },
+    request,
+    timeline,
+    requestStream: {
+      requestCreatedEventId: sourceEventIds[0]!,
+      streamHeadEventId: sourceEventIds[sourceEventIds.length - 1]!,
+      streamHighWaterMark: timeline.length,
+      sourceEventIds
+    },
+    projectionHighWaterMark: timeline.length,
+    workspace: { totalPrrRequestCount: 1 },
+    correspondenceHashes: [{
+      id: "corr_prr_001_body",
+      contentHash: "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+      sourceEventId: "evt_prr_initial_sent_001"
+    }],
+    evidenceHashes: [{
+      id: "ev_fee_001",
+      contentHash: "sha256:3333333333333333333333333333333333333333333333333333333333333333",
+      sourceEventId: "evt_prr_reply_001"
+    }],
+    gates: [],
+    sizeBudgetBytes: 262_144
+  }).payload as AgentContextPackJsonValue;
+}
+
+function livePrrLedgerEvents(): KnowledgeEvent[] {
+  const context = {
+    actor: { id: "actor_system", kind: "system" as const, label: "live projection" },
+    occurredAt: "2026-06-01T12:00:00.000Z",
+    correlationId: "corr_live_prr",
+    coreVersion: "0.1.0",
+    packVersions: { core: "0.1.0", "florida-public-records": "0.1.0" }
+  };
+  const pack = { name: "florida-public-records", version: "0.1.0" };
+  return [
+    {
+      id: "evt_prr_created_001",
+      type: "prr.request.created",
+      version: 1,
+      streamId: "prr_req_001",
+      sequence: 1,
+      context,
+      payload: {
+        prrRequestId: "prr_req_001",
+        jurisdictionPack: pack,
+        agency: { name: "example county" },
+        requester: { name: "example requester" },
+        requestText: "the county quoted a counsel-rate review of 6000 email bodies",
+        status: "draft"
+      }
+    },
+    {
+      id: "evt_prr_fee_001",
+      type: "prr.fee.estimated",
+      version: 1,
+      streamId: "prr_req_001",
+      sequence: 2,
+      context: { ...context, occurredAt: "2026-06-20T12:00:00.000Z", causationId: "evt_prr_created_001" },
+      payload: {
+        prrRequestId: "prr_req_001",
+        amountCents: 1_800_000,
+        currency: "USD",
+        sourceEvidenceId: "ev_fee_001",
+        evidenceIds: ["ev_fee_001"],
+        requesterCategory: "other",
+        rateRole: "general-counsel",
+        reviewHours: 120,
+        hourlyRateCents: 15_000,
+        format: "email-body-review",
+        emailsReviewed: 6000,
+        extensiveUseAsserted: true,
+        itemized: false
+      }
+    },
+    {
+      id: "evt_prr_initial_sent_001",
+      type: "prr.request.sent",
+      version: 1,
+      streamId: "prr_req_001",
+      sequence: 3,
+      context: {
+        ...context,
+        actor: { id: "actor_investigator", kind: "human" as const, label: "investigator" },
+        occurredAt: "2026-06-01T12:00:00.000Z",
+        causationId: "evt_prr_created_001"
+      },
+      payload: {
+        prrRequestId: "prr_req_001",
+        correspondenceId: "corr_prr_001",
+        provider: "gmail",
+        providerMessageId: "msg_prr_001",
+        idempotencyKey: "idem_prr_001",
+        subject: "request for the mailbox export",
+        bodyHash: "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+        attachmentEvidenceIds: [],
+        sentAt: "2026-06-01T12:00:00.000Z",
+        approvedBy: "actor_investigator",
+        rawMetadata: {}
+      }
+    },
+    {
+      id: "evt_prr_reply_001",
+      type: "prr.correspondence.received",
+      version: 1,
+      streamId: "prr_req_001",
+      sequence: 4,
+      context: { ...context, occurredAt: "2026-06-20T12:00:00.000Z", causationId: "evt_prr_initial_sent_001" },
+      payload: {
+        prrRequestId: "prr_req_001",
+        correspondenceId: "corr_prr_002",
+        provider: "gmail",
+        providerMessageId: "msg_prr_002",
+        subject: "counsel-rate quote for 6000 email bodies",
+        from: { name: "example county" },
+        receivedAt: "2026-06-20T12:00:00.000Z",
+        evidenceIds: ["ev_fee_001"]
+      }
+    }
+  ] as KnowledgeEvent[];
+}
+
+async function runLivePlanner(provider: MistralLiveProvider): Promise<void> {
+  const ledger = new InMemoryEventLedger();
+  const runtime = createAgentRuntime({ ledger, actor, now, providers: [provider] });
+  await runtime.initializeDefaultIdentity({ workspaceId: "ws_investigation" });
+  await runtime.createTask({
+    taskId: "task_investigation_001",
+    title: "Plan investigation",
+    requestedBy: "actor_investigator",
+    priority: "normal"
+  });
+  await runtime.startRun({
+    runId: "run_investigation_001",
+    taskId: "task_investigation_001",
+    runType: "investigation-planner",
+    scope: { kind: "investigation", refs: ["inv_scope_001"] }
+  });
+  await appendAttemptBinding(ledger, { runId: "run_investigation_001" });
+  const blobStore = new FileBlobStore(mkdtempSync(join(tmpdir(), "cestus-live-planner-")));
+  const derivative = createSpecialistDerivativeArtifactStore(blobStore);
+  const handoffStore = Object.freeze({ put: derivative.put, get: blobStore.get.bind(blobStore) });
+  const input: RunInvestigationPlannerWorkflowInput = {
+    ledger,
+    actor,
+    now,
+    contextPacks: createPlannerContextPacks((await ledger.readAll()).map((event) => event.id)),
+    runtime,
+    providerReadiness: liveReadiness(),
+    runId: "run_investigation_001",
+    taskId: "task_investigation_001",
+    providerId,
+    modelFamily: liveModel,
+    credentialRef: { credentialRefId: "agent_credref_mistral_live", providerId, kind: "local-no-secret" },
+    derivativeStore: handoffStore,
+    handoffStore,
+    investigationId: "inv_scope_001",
+    corpusClient: createFixtureHelixReadClient([]),
+    scope: { kind: "investigation", refs: ["inv_scope_001"] }
+  };
+  const claim = (await ledger.readAll()).findLast((event): event is KnowledgeEventOf<"agent.task.orchestration.claimed"> =>
+    event.type === "agent.task.orchestration.claimed" && event.payload.taskId === input.taskId
+  );
+  const highWaterEventId = (await ledger.readAll()).at(-1)?.id;
+  if (claim === undefined || highWaterEventId === undefined) throw new Error("planner attempt missing");
+  await runInvestigationPlannerWorkflow({
+    ...input,
+    mountedPromptReadbackWitness: await mountedPlannerPromptReadbackWitness(input),
+    handoffAuthorityWitness: issueMountedSpecialistHandoffAuthorityWitness({
+      authorityBinding: {
+        workspaceIdentityHash: hashText("planner workspace"),
+        mountGeneration: "mount_generation_investigation_001",
+        ledgerStoreIdentity: "ledger_store_investigation_001",
+        artifactStoreIdentity: "artifact_store_investigation_001",
+        ledgerHighWaterEventId: highWaterEventId,
+        policyHash: hashText("planner policy"),
+        activeLocksHash: hashText("planner locks")
+      },
+      taskLifecycle: {
+        taskId: input.taskId,
+        attemptId: claim.payload.attemptId,
+        runId: input.runId,
+        runType: "investigation-planner",
+        retryGeneration: claim.payload.retryGeneration
+      },
+      revalidateCurrent: async () => undefined
+    })
+  });
+}
+
+async function mountedPlannerPromptReadbackWitness(input: RunInvestigationPlannerWorkflowInput) {
+  const scope = input.scope ?? { kind: "task" as const, refs: [input.taskId] };
+  const registration = productionSpecialistPromptRegistrationFor("investigation-planner");
+  const resolvedContextPacks = await Promise.all(registration.contextRequirements
+    .filter((requirement) => requirement.requirementMode === "always" || scope.associatedPrrRequestId !== undefined)
+    .map(async (requirement) => await input.contextPacks.buildResolved(requirement.contextPackId)));
+  const rendered = renderProductionSpecialistPrompt({
+    taskId: input.taskId,
+    runId: input.runId,
+    runType: "investigation-planner",
+    generatedAt: input.now(),
+    scope,
+    resolvedContextPacks
+  });
+  const store = await createMountedPromptArtifactStore({ handle: mountedPlannerHandle("ws_investigation") });
+  await store.put(rendered);
+  const readback = await store.read({
+    inputArtifactHash: rendered.manifest.inputArtifactHash as `sha256:${string}`,
+    authoritativeResolvedContextPacks: rendered.resolvedContextPacks
+  });
+  if (readback.witness === undefined) throw new Error("Expected mounted investigation planner prompt witness.");
+  return readback.witness;
+}
+
+function mountedPlannerHandle(workspaceId: string): LocalRuntimeHandle {
+  const root = mkdtempSync(join(tmpdir(), "cestus-live-planner-mounted-"));
+  const cwd = mkdtempSync(join(tmpdir(), "cestus-live-planner-mounted-cwd-"));
+  mountedDirs.push(root, cwd);
+  createPortableWorkspace({
+    rootDir: root,
+    workspaceId,
+    label: "Live planner mounted prompt",
+    createdAt: now(),
+    createdBy: "actor_investigation_planner_test"
+  });
+  const handle = createSqlitePrrRuntime({
+    config: {
+      ...resolveLocalRuntimeConfig({ cwd, env: {} }),
+      storage: {
+        strategy: "portable-workspace",
+        workspaceRoot: root,
+        expectedWorkspaceId: workspaceId,
+        sqlitePath: join(root, "ledger", "ontology.sqlite")
+      }
+    },
+    actor: { id: "actor_investigation_planner_test", kind: "system", label: "Live Planner" },
+    now
+  });
+  mountedHandles.push(handle);
+  return handle;
+}
+
+async function appendAttemptBinding(ledger: EventLedger, input: { readonly runId: string }) {
+  const taskId = "task_investigation_001";
+  const runType = "investigation-planner" as const;
+  const retryGeneration = 0;
+  const leaseClaimGeneration = 1;
+  const attemptId = buildTaskAttemptId({ taskId, runType, retryGeneration });
+  const streamId = taskOrchestrationStreamId(taskId, runType);
+  const claimStream = await ledger.readStream(streamId);
+  const taskStream = await ledger.readStream(`agent_task_${taskId}`);
+  const claim = await ledger.append({
+    type: "agent.task.orchestration.claimed",
+    version: 1,
+    streamId,
+    context: {
+      actor,
+      occurredAt: now(),
+      correlationId: `corr_${taskId}`,
+      coreVersion: "0.1.0",
+      packVersions: { core: "0.1.0", agent: "0.1.0" },
+      causationId: taskStream.at(-1)!.id
+    },
+    payload: {
+      taskId,
+      runType,
+      attemptId,
+      retryGeneration,
+      leaseClaimGeneration,
+      workerId: actor.id,
+      claimedAt: now(),
+      leaseExpiresAt: "2026-07-10T02:00:00.000Z",
+      idempotencyKey: `task-orchestrator:${taskId}:${runType}:${retryGeneration}:${attemptId}:claim`,
+      selectedOrderingPosition: { priorityRank: 0, queuedAt: now(), taskId, runType, retryGeneration },
+      activeBudgetSnapshot: {
+        maxProviderInvocations: 1,
+        remainingProviderInvocations: 1,
+        contextByteBudget: 65_536,
+        promptByteBudget: 65_536,
+        derivativeArtifactByteBudget: 65_536,
+        wallClockBudgetMs: 120_000
+      },
+      causationEventId: taskStream.at(-1)!.id
+    }
+  }, { expectedNextSequence: claimStream.length + 1 }) as KnowledgeEventOf<"agent.task.orchestration.claimed">;
+  const checkpointStream = await ledger.readStream(streamId);
+  await ledger.append({
+    type: "agent.task.orchestration.checkpointed",
+    version: 1,
+    streamId,
+    context: {
+      actor: claim.context.actor,
+      occurredAt: now(),
+      causationId: claim.id,
+      correlationId: `corr_${taskId}`,
+      coreVersion: "0.1.0",
+      packVersions: { core: "0.1.0", agent: "0.1.0" }
+    },
+    payload: {
+      taskId,
+      runType,
+      attemptId,
+      retryGeneration,
+      leaseClaimGeneration,
+      checkpointKind: "runner-dispatching",
+      checkpointedAt: now(),
+      runId: input.runId,
+      resumeIdempotencyKey: `task-orchestrator:${taskId}:${runType}:${retryGeneration}:${attemptId}:runner-dispatching`,
+      contextBindings: [],
+      safeNextActions: ["wait for durable specialist handoff readback"]
+    }
+  }, { expectedNextSequence: checkpointStream.length + 1 });
+}
+
+function createPlannerContextPacks(sourceEventIds: readonly string[]) {
+  const registry = createContextPackRegistry();
+  for (const contextPackId of [
+    "accepted-graph-projection.v1", "evidence-summary.v1", "prr-read-model.v1",
+    "timeline-draft-summary.v1", "contradiction-candidate-summary.v1", "governance-locks.v1",
+    "agent-memory-summary.v1", "task-run-history.v1", "workspace-runtime-status.v1"
+  ]) {
+    registry.register({
+      descriptor: {
+        contextPackId,
+        version: 1,
+        label: `${contextPackId} summary`,
+        maxBytes: 16_384,
+        requiredProvenanceKinds: ["event"],
+        redactionPolicy: "safe-summary-only",
+        sourceProjection: "live-eval"
+      },
+      parsePayload: plannerContextPackParser(contextPackId),
+      build: () => ({
+        contextPackId,
+        version: 1,
+        generatedAt: now(),
+        payload: plannerContextPayload(contextPackId),
+        safeSummary: `${contextPackId} is safe for planning.`,
+        provenanceRefs: ["event:evt_context_001"],
+        sourceEventIds,
+        sizeBudgetBytes: 16_384
+      })
+    });
+  }
+  return registry;
+}
+
+function plannerContextPackParser(contextPackId: string) {
+  const parser = (payload: AgentContextPackJsonValue) => payload;
+  Object.defineProperty(parser, "cestusContextPackParserId", { value: contextPackId });
+  registerContextPackPayloadParserAuthority(parser);
+  return parser;
+}
+
+function plannerContextPayload(contextPackId: string): AgentContextPackJsonValue {
+  switch (contextPackId) {
+    case "accepted-graph-projection.v1": return { items: { assertions: [{ assertionId: "assertion_planner_001", evidenceId: "ev_planner_001", evidenceContentHash: "sha256:1111111111111111111111111111111111111111111111111111111111111111", proposedByEventId: "evt_planner_context_001", acceptedByEventId: "evt_planner_context_001", sourceEventIds: ["evt_planner_context_001"], rowHash: "sha256:1111111111111111111111111111111111111111111111111111111111111111", safeStatement: "Verified planning graph statement." }], entities: [{ entityId: "objective_procurement_001" }], relationships: [] } };
+    case "evidence-summary.v1": return { items: [{ evidenceId: "ev_planner_001", ingestionEventId: "evt_planner_context_001", contentHash: "sha256:1111111111111111111111111111111111111111111111111111111111111111", occurrenceIds: ["occurrence_planner_001"], safeNarrative: "Verified planning evidence." }] };
+    case "timeline-draft-summary.v1": return { items: [{ itemId: "timeline_procurement_001", summary: "Verified timeline item." }], omissions: [] };
+    case "contradiction-candidate-summary.v1": return { items: [{ candidateId: "contradiction_procurement_001", rationale: "Verified contradiction candidate." }], omissions: [] };
+    case "governance-locks.v1": return { items: { activeLocks: [], governanceRestrictions: [{ restrictionId: "restriction_planner_001", restrictionKind: "review", affectedRef: "inv_scope_001", sourceEventIds: ["evt_planner_context_001"], projectionProvenanceRefs: ["evt_planner_context_001"], policyVersion: "v1", safeReasonCode: "review-required" }] } };
+    case "agent-memory-summary.v1": return { memory: { activeMemory: [{ memoryId: "memory_planner_001", scope: "investigation", memoryKind: "summary", summary: "Verified planning memory.", confidence: 1, sourceEventIds: ["evt_planner_context_001"], artifactHashes: [] }], aggregateCounts: { active: 1 }, sourceEventIds: ["evt_planner_context_001"], artifactHashes: [] } };
+    case "task-run-history.v1": return { history: { projectionHighWaterMark: 1, projectionSourceRef: "agent.projection.task-run-history", tasks: [{ taskId: "task_investigation_001", status: "running", priority: "normal", statusReasonCode: "Planning context prepared." }], runs: [], modelInvocations: [], toolRequests: [], aggregateCounts: { tasks: 1 }, sourceEventIds: ["evt_planner_context_001"], artifactHashes: [] } };
+    case "workspace-runtime-status.v1": return { runtime: { runtimeHighWaterMark: 1, workspaceMounted: true, storageStrategy: "local", bindPosture: "bound", authPosture: "none", providerStates: [], diagnostics: [], projectionHighWaterMarks: { agent: 1 }, omissionCodes: [] } };
+    case "prr-read-model.v1": return { lifecycle: {}, requestStream: {}, diagnostics: [], gates: [], omissions: [] };
+    default: throw new Error(`Unknown planner context pack ${contextPackId}`);
+  }
+}
+
+function liveReadiness(): ProviderReadinessDto {
+  return {
+    schemaVersion: "agent-provider-readiness.v1",
+    generatedAt: now(),
+    cards: [{
+      providerId,
+      label: "Mistral live eval",
+      backendKind: "local-engine",
+      capabilitySummary: ["text"],
+      credentialKindSummary: ["local-no-secret"],
+      state: "works-locally",
+      requiredApprovalClass: "none",
+      credentialHealth: "not-required",
+      dataHandlingPosture: "local-only",
+      safeActionIds: ["action_use_local_provider"]
+    }],
+    diagnostics: []
+  };
+}
+
+function hashText(text: string): `sha256:${string}` {
+  return `sha256:${createHash("sha256").update(text).digest("hex")}`;
+}

@@ -72,6 +72,30 @@ export function withInvestigativeRegime(
   return [...existing, registration];
 }
 
+const meetingOrAgenda = new Set(["meeting", "agenda", "agenda-packet"]);
+
+/** Reports a meeting or agenda evidence ref that has no minutes ref. The checker does not supply the statute. */
+export function missingMinutesRefGaps(corpus: InvestigativeCorpus): StructuralGap[] {
+  const cited = corpus.evidence.filter((item) => meetingOrAgenda.has(item.recordClass));
+  if (cited.length === 0 || corpus.evidence.some((item) => item.recordClass === "minutes")) return [];
+  const evidenceIds = cited.map((item) => item.evidenceId);
+  const missing = evidenceIds.join(", ");
+  return [{
+    id: "gap_missing_minutes_ref",
+    code: "missing-minutes-ref",
+    hypothesis: `No minutes ref for ${missing}.`,
+    confirmingChanges: `A minutes record linked to ${missing} is in the file.`,
+    falsifyingChanges: `${missing} is not a meeting or agenda that requires minutes.`,
+    custodianHint: corpus.agency.custodianOffice ?? corpus.agency.name,
+    recordSystem: "minutes",
+    evidenceIds,
+    eventIds: [...new Set(cited.flatMap((item) => [...item.eventIds]))],
+    contentHashes: cited.map((item) => item.contentHash),
+    sourceSummaries: cited.map((item) => `${item.evidenceId} has no minutes ref`),
+    sensitivity: "unknown"
+  }];
+}
+
 export function prepareInvestigativeBrief(
   input: unknown,
   regimes: readonly InvestigativeRegimeRegistration[] = builtinRegimes
@@ -87,7 +111,7 @@ export function prepareInvestigativeBrief(
   const grounded = corpus.evidence.filter((item) => item.evidenceId && item.contentHash && item.eventIds.length > 0);
   const ungroundedOmissions = corpus.evidence.filter((item) => !grounded.includes(item)).map((item) => item.evidenceId);
   const usableCorpus = { ...corpus, evidence: grounded };
-  const gaps: StructuralGap[] = [];
+  const gaps = missingMinutesRefGaps(usableCorpus);
   const annotated = regime.handlers.annotateGaps(usableCorpus, gaps);
   const feeAudit = corpus.feeQuote ? regime.handlers.auditFee(corpus.feeQuote) : null;
   const posture = trackNegotiation(corpus.correspondence, corpus.asOf);
