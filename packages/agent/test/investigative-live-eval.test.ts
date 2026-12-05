@@ -170,6 +170,10 @@ async function runLiveNegotiation(provider: LiveMistral, kind: "florida-mailbox"
   const readHash = async (hash: `sha256:${string}`) => Buffer.from(await blobStore.get(hash));
   const store = { put: derivative.put, get: readHash };
   const facts = liveCaseFacts(kind);
+  const transferEvidence = await appendLiveTransferEvidence(ledger, {
+    evidenceId: "ev_fee_001",
+    narrative: facts.narrative
+  });
   const rule = `jurisdiction-rule:${facts.packName}@0.1.0:${facts.ruleId}`;
   const payloads = liveNegotiationPayloads(rule, facts);
   const registry = createContextPackRegistry();
@@ -194,7 +198,7 @@ async function runLiveNegotiation(provider: LiveMistral, kind: "florida-mailbox"
         generatedAt: now(),
         payload: payloads[contextPackId]!,
         safeSummary: "synthetic florida corpus for live review",
-        provenanceRefs: ["event:evt_prr_created_001"],
+        ...liveTransferPackBinding(transferEvidence, ["event:evt_prr_created_001"]),
         ...(contextPackId === "prr-read-model.v1" ? { scope: { kind: "prr-request" as const, id: "prr_req_001" } } : {}),
         sizeBudgetBytes: 262_144
       })
@@ -293,7 +297,7 @@ async function runLiveNegotiation(provider: LiveMistral, kind: "florida-mailbox"
       promptArtifact: rendered,
       taskId: "task_prr_001",
       runId: "run_prr_001",
-      narrative: facts.narrative
+      transferEvidence
     }),
     mountedPromptReadbackWitness,
     handoffAuthorityWitness: issueMountedSpecialistHandoffAuthorityWitness({
@@ -541,6 +545,10 @@ async function runLivePlanner(provider: LiveMistral) {
     scope: { kind: "investigation", refs: ["inv_scope_001"] }
   });
   await appendAttemptBinding(ledger, { runId: "run_investigation_001" });
+  const transferEvidence = await appendLiveTransferEvidence(ledger, {
+    evidenceId: "ev_planner_001",
+    narrative: plannerPassage
+  });
   const blobStore = new FileBlobStore(mkdtempSync(join(tmpdir(), "cestus-live-planner-")));
   const derivative = createSpecialistDerivativeArtifactStore(blobStore);
   const handoffStore = Object.freeze({ put: derivative.put, get: blobStore.get.bind(blobStore) });
@@ -548,7 +556,7 @@ async function runLivePlanner(provider: LiveMistral) {
     ledger,
     actor,
     now,
-    contextPacks: createPlannerContextPacks((await ledger.readAll()).map((event) => event.id)),
+    contextPacks: createPlannerContextPacks((await ledger.readAll()).map((event) => event.id), transferEvidence),
     runtime,
     providerReadiness: liveReadiness(),
     runId: "run_investigation_001",
@@ -585,7 +593,7 @@ async function runLivePlanner(provider: LiveMistral) {
       promptArtifact: mountedPrompt.rendered,
       taskId: "task_investigation_001",
       runId: "run_investigation_001",
-      narrative: plannerPassage
+      transferEvidence
     }),
     mountedPromptReadbackWitness: mountedPrompt.witness,
     handoffAuthorityWitness: issueMountedSpecialistHandoffAuthorityWitness({
@@ -734,7 +742,7 @@ async function appendAttemptBinding(ledger: EventLedger, input: { readonly runId
   }, { expectedNextSequence: checkpointStream.length + 1 });
 }
 
-function createPlannerContextPacks(sourceEventIds: readonly string[]) {
+function createPlannerContextPacks(sourceEventIds: readonly string[], transferEvidence: LiveTransferEvidence) {
   const registry = createContextPackRegistry();
   for (const contextPackId of [
     "accepted-graph-projection.v1", "evidence-summary.v1", "prr-read-model.v1",
@@ -758,8 +766,8 @@ function createPlannerContextPacks(sourceEventIds: readonly string[]) {
         generatedAt: now(),
         payload: plannerContextPayload(contextPackId),
         safeSummary: `${contextPackId} is safe for planning.`,
-        provenanceRefs: ["event:evt_context_001"],
-        sourceEventIds,
+        ...liveTransferPackBinding(transferEvidence, ["event:evt_context_001"]),
+        sourceEventIds: [...new Set([...sourceEventIds, transferEvidence.evidenceEventId, transferEvidence.linkEventId])],
         sizeBudgetBytes: 16_384
       })
     });
@@ -818,55 +826,83 @@ function hashText(text: string): `sha256:${string}` {
   return `sha256:${createHash("sha256").update(text).digest("hex")}`;
 }
 
-async function mistralTransferApproval(input: {
-  readonly ledger: InMemoryEventLedger;
-  readonly promptArtifact: ReturnType<typeof renderProductionSpecialistPrompt>;
-  readonly taskId: string;
-  readonly runId: string;
+interface LiveTransferEvidence {
+  readonly evidenceId: string;
+  readonly evidenceEventId: string;
+  readonly linkEventId: string;
+  readonly contentHash: `sha256:${string}`;
+  readonly byteCount: number;
+}
+
+function liveTransferPackBinding(evidence: LiveTransferEvidence, provenanceRefs: readonly string[]) {
+  return {
+    provenanceRefs: [...provenanceRefs, evidence.evidenceId, evidence.evidenceEventId, evidence.contentHash],
+    sourceEventIds: [evidence.evidenceEventId, evidence.linkEventId],
+    artifactHashes: [evidence.contentHash]
+  };
+}
+
+async function appendLiveTransferEvidence(ledger: InMemoryEventLedger, input: {
+  readonly evidenceId: string;
   readonly narrative: string;
-}) {
-  const evidenceId = "ev_live_transfer_001";
+}): Promise<LiveTransferEvidence> {
   const contentHash = hashText(input.narrative);
   const byteCount = Buffer.byteLength(input.narrative);
-  const evidenceEvent = await input.ledger.append({
+  const evidenceEvent = await ledger.append({
     type: "evidence.ingested",
     version: 1,
-    streamId: `evidence_${evidenceId}`,
+    streamId: `evidence_${input.evidenceId}`,
     context: {
       actor: { id: "actor_ingestion", kind: "system", label: "Ingestion" },
       occurredAt: now(),
-      correlationId: `corr_${evidenceId}`,
+      correlationId: `corr_${input.evidenceId}`,
       coreVersion: "0.1.0",
       packVersions: { core: "0.1.0", ingestion: "0.1.0" }
     },
     payload: {
-      evidenceId,
+      evidenceId: input.evidenceId,
       source: { kind: "file", label: "live-transfer.txt" },
       contentHash,
       mediaType: "text/plain",
       sizeBytes: byteCount
     }
   });
-  const linkEvent = await input.ledger.append({
+  const linkEvent = await ledger.append({
     type: "ingestion.evidence.linked",
     version: 1,
-    streamId: "ingestion_evidence_link_src_live_transfer_imp_live_transfer",
+    streamId: `ingestion_evidence_link_src_live_transfer_${input.evidenceId}`,
     context: {
       actor: { id: "actor_ingestion", kind: "system", label: "Ingestion" },
       occurredAt: now(),
       causationId: evidenceEvent.id,
-      correlationId: "corr_imp_live_transfer",
+      correlationId: `corr_imp_${input.evidenceId}`,
       coreVersion: "0.1.0",
       packVersions: { core: "0.1.0", ingestion: "0.1.0" }
     },
     payload: {
-      evidenceId,
+      evidenceId: input.evidenceId,
       importBatchId: "imp_live_transfer",
       sourceCollectionId: "src_live_transfer",
       contentHash,
       occurrenceIds: ["occ_live_transfer_001"]
     }
   });
+  return {
+    evidenceId: input.evidenceId,
+    evidenceEventId: evidenceEvent.id,
+    linkEventId: linkEvent.id,
+    contentHash,
+    byteCount
+  };
+}
+
+async function mistralTransferApproval(input: {
+  readonly ledger: InMemoryEventLedger;
+  readonly promptArtifact: ReturnType<typeof renderProductionSpecialistPrompt>;
+  readonly taskId: string;
+  readonly runId: string;
+  readonly transferEvidence: LiveTransferEvidence;
+}) {
   const providerCapability = createProviderCapabilityDescriptor({
     providerId,
     label: "Mistral",
@@ -908,11 +944,11 @@ async function mistralTransferApproval(input: {
     approvalEventId: approval.id,
     credentialRefId,
     evidenceBindings: [{
-      evidenceId,
-      evidenceEventId: evidenceEvent.id,
-      linkEventId: linkEvent.id,
-      contentHash,
-      byteCount,
+      evidenceId: input.transferEvidence.evidenceId,
+      evidenceEventId: input.transferEvidence.evidenceEventId,
+      linkEventId: input.transferEvidence.linkEventId,
+      contentHash: input.transferEvidence.contentHash,
+      byteCount: input.transferEvidence.byteCount,
       mediaType: "text/plain"
     }],
     approvedProviderCapability: providerCapability,
