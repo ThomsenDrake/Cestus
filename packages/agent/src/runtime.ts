@@ -16,7 +16,6 @@ import type {
   ProviderDescriptor
 } from "./provider.js";
 import { assertCredentialReferenceIsSafe, ProviderInvocationError, providerDescriptorSchema } from "./provider.js";
-import { isAgentSecretSafeText } from "./secret-safety.js";
 import {
   assertPromptArtifactCanTransferToRemoteProvider,
   promptArtifactAuditMetadata,
@@ -689,12 +688,6 @@ export function createAgentRuntime(input: CreateAgentRuntimeInput) {
         }
 
         providerInputText = command.promptArtifact.text;
-      } else if (
-        command.returnOutputText === true &&
-        command.promptArtifact !== undefined &&
-        isAgentSecretSafeText(command.promptArtifact.text)
-      ) {
-        providerInputText = command.promptArtifact.text;
       }
 
       try {
@@ -738,7 +731,7 @@ export function createAgentRuntime(input: CreateAgentRuntimeInput) {
           inputArtifactHash: command.inputArtifactHash,
           credentialRef: command.credentialRef,
           ...optionalValue("inputText", providerInputText),
-          ...(providerInputText === undefined || command.promptArtifact === undefined || !requiresPromptArtifactForProvider(descriptor) ? {} : {
+          ...(providerInputText === undefined || command.promptArtifact === undefined ? {} : {
             beforeTransfer: async () => {
               assertPromptArtifactCanTransferToRemoteProvider(command.promptArtifact!);
               const current = auditPromptArtifact(command.promptArtifact);

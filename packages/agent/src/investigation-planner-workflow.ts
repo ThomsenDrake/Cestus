@@ -12,7 +12,6 @@ import type { HelixReadClient } from "../../helix-contrib/src/index.js";
 import {
   assertSpecialistHandoffGates,
   bindCorpusRead,
-  corpusHitIsInPrompt,
   corpusReadWithoutSearchTerms,
   corpusTermsFromPacks,
   jurisdictionPackName,
@@ -157,9 +156,6 @@ export async function runInvestigationPlannerWorkflow(
       terms: corpusTerms,
       client: input.corpusClient
     });
-  if (corpusRead.hits.some((hit) => !corpusHitIsInPrompt(hit, prepared.promptArtifact.text))) {
-    return blockedHandoff(input, "Local corpus hits are not in the rendered specialist prompt.");
-  }
   const invocation = await invokeSpecialistModel(input, prepared, invocationId);
   const output = parseModelOutput(invocation.outputText);
   if (output === undefined) {

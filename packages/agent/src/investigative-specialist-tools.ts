@@ -4,9 +4,8 @@ import { assertAgentSecretSafeText } from "./secret-safety.js";
 import { investigationHarnessReadRequest } from "./investigation-harness.js";
 import { queryHelixPassages, readHelixPassageTexts, toHelixQueryReport, type HelixPassageHit } from "../../ontology/src/helix-text-query.js";
 import { evaluateLegalEscalationGate, type CitedRule } from "../../prr/src/deadlines.js";
-import { floridaAccess, floridaEnforcement, floridaExemptions, floridaOversight, floridaProduction, auditFloridaFee } from "../../prr/src/regimes/florida.js";
-import { auditFoiaFee, foiaAccess, foiaEnforcement, foiaExemptions, foiaOversight, foiaProduction } from "../../prr/src/regimes/foia.js";
-import { missingMinutesRefGaps } from "../../prr/src/investigative-brief.js";
+import { floridaAccess, floridaEnforcement, floridaExemptions, floridaOversight, auditFloridaFee } from "../../prr/src/regimes/florida.js";
+import { auditFoiaFee, foiaAccess, foiaEnforcement, foiaExemptions, foiaOversight } from "../../prr/src/regimes/foia.js";
 import { investigativeCorpusSchema, recordClassSchema, type FeeAudit, type FeeQuote, type InvestigativeCorpus } from "../../prr/src/investigative-types.js";
 import { trackNegotiation } from "../../prr/src/negotiation-posture.js";
 
@@ -151,15 +150,6 @@ export function withStatutoryAuditSignals<T extends object>(
       signals.push({ kind: `statutory-${finding.code}`, explanation: finding.explanation });
     }
   }
-  for (const line of statutoryPromptLines([
-    { ref: { contextPackId: "prr-read-model.v1" }, payload: source },
-    { ref: { contextPackId: "jurisdiction-pack-summary.v1" }, payload: { packName } },
-    { ref: { contextPackId: "evidence-summary.v1" }, payload: feeAnchorEvidence(source) }
-  ])) {
-    if (!signals.some((signal) => record(signal)?.explanation === line)) {
-      signals.push({ kind: "statutory-review", explanation: line });
-    }
-  }
   if (production === undefined) return payload;
   return {
     ...payload,
@@ -217,9 +207,7 @@ export function residentStatutoryReview(
   }
   const posture = trackNegotiation(corpus.correspondence, corpus.asOf);
   const access = florida ? floridaAccess(corpus, posture) : foiaAccess(corpus, posture);
-  const gaps = missingMinutesRefGaps(corpus);
   const exemptions = florida ? floridaExemptions(corpus) : foiaExemptions(corpus);
-  const production = florida ? floridaProduction(corpus, gaps) : foiaProduction(corpus, gaps);
   const enforcement = access.impasse || florida
     ? (florida ? floridaEnforcement(corpus, access, posture) : foiaEnforcement(corpus, access, posture))
     : null;
@@ -231,7 +219,7 @@ export function residentStatutoryReview(
   const reviewFindings = safeReviewLines([...exemptionLines, ...feeFindings]).slice(0, 12);
   return {
     feeFindings: reviewFindings,
-    promptSentences: reviewFindings,
+    promptSentences: safeReviewLines(feeFindings),
     oversight: safeReviewLines(oversight?.offices.map((office) => office.office) ?? []).slice(0, 12),
     enforcementOptions: safeReviewLines(enforcement?.options.map((option) => option.title) ?? []).slice(0, 12),
     blockedGates: blockedGates({
@@ -407,34 +395,6 @@ export function corpusFromPacks(
     ...(exemptionClaims.length === 0 ? {} : { exemptionClaims })
   });
   return parsed.success ? parsed.data : undefined;
-}
-
-function statutoryPromptLines(
-  packs: readonly { readonly ref: { readonly contextPackId: string }; readonly payload: unknown }[]
-): string[] {
-  const packName = jurisdictionPackName(packs);
-  const florida = packName === "florida-public-records";
-  const federal = packName === "us-federal-foia";
-  if (!florida && !federal) return [];
-  const readModel = record(packs.find((pack) => pack.ref.contextPackId === "prr-read-model.v1")?.payload);
-  const quote = feeQuoteFromRecord(record(readModel?.fee) ?? {});
-  const corpus = corpusFromPacks(packs, quote);
-  if (corpus === undefined) return [];
-  const exemptions = florida ? floridaExemptions(corpus) : foiaExemptions(corpus);
-  return safeReviewLines(exemptions.map((finding) => finding.explanation));
-}
-
-function feeAnchorEvidence(source: Record<string, unknown>): { items: readonly Record<string, unknown>[] } {
-  const evidenceId = evidenceIdsOf(record(source.fee)?.evidenceIds)?.[0] ?? "ev_statutory_line";
-  return {
-    items: [{
-      evidenceId,
-      ingestionEventId: "evt_statutory_line",
-      contentHash: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      safeNarrative: "Fee evidence anchor.",
-      recordClass: "other"
-    }]
-  };
 }
 
 function exemptionClaimsFromPacks(

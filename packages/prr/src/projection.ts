@@ -140,6 +140,7 @@ export interface PrrRequestReadModel {
   readonly prrRequestId: string;
   readonly status: PrrStatus;
   readonly agencyName: string;
+  readonly agencyKind?: string;
   readonly jurisdictionPack: PrrJurisdictionPackRef;
   readonly agency: PrrContactReadModel;
   readonly requester: PrrContactReadModel;
@@ -178,6 +179,7 @@ interface MutablePrrRequestReadModel {
   prrRequestId: string;
   status: PrrStatus;
   agencyName: string;
+  agencyKind?: string;
   jurisdictionPack: PrrJurisdictionPackRef;
   agency: PrrContactReadModel;
   requester: PrrContactReadModel;
@@ -215,6 +217,7 @@ export function buildPrrProjection(events: readonly KnowledgeEvent[]): PrrProjec
         prrRequestId,
         status: "draft",
         agencyName: event.payload.agency.name,
+        ...(event.payload.agencyKind === undefined ? {} : { agencyKind: event.payload.agencyKind }),
         jurisdictionPack: cloneJurisdictionPackRef(event.payload.jurisdictionPack),
         agency: cloneContact(event.payload.agency),
         requester: cloneContact(event.payload.requester),
@@ -630,6 +633,7 @@ function cloneRequest(request: MutablePrrRequestReadModel): PrrRequestReadModel 
     prrRequestId: request.prrRequestId,
     status: request.status,
     agencyName: request.agencyName,
+    ...(request.agencyKind === undefined ? {} : { agencyKind: request.agencyKind }),
     jurisdictionPack: cloneJurisdictionPackRef(request.jurisdictionPack),
     agency: cloneContact(request.agency),
     requester: cloneContact(request.requester),

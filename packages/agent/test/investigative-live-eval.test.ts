@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { ProviderParseApprovalService } from "../../ingestion/src/provider-adapter.js";
 import { createFixtureHelixReadClient } from "../fixtures/fixture-helix-read-client.js";
 import { FileBlobStore } from "../../ontology/src/blob-store.js";
 import { InMemoryEventLedger, type EventLedger } from "../../ontology/src/event-ledger.js";
@@ -13,21 +14,27 @@ import { resolveLocalRuntimeConfig } from "../../local-runtime/src/config.js";
 import { createMountedPromptArtifactStore } from "../../local-runtime/src/mounted-prompt-artifact-store.js";
 import { createSqlitePrrRuntime, type LocalRuntimeHandle } from "../../local-runtime/src/runtime-factory.js";
 import {
+  SecretMaterial,
+  StaticSecretStore,
   createAgentRuntime,
+  createAgentToolGateway,
+  createByokModelProvider,
   createContextPackRegistry,
+  createProviderCapabilityDescriptor,
   createSpecialistDerivativeArtifactStore,
+  hashAgentToolPreview,
   productionSpecialistPromptRegistrationFor,
-  ProviderInvocationError,
+  promptArtifactAuditMetadata,
+  rebuildProviderByteTransferCurrentPreview,
   renderProductionSpecialistPrompt,
   validateProductionSpecialistProviderOutput,
   runInvestigationPlannerWorkflow,
   runPrrNegotiationWorkflow,
   type AgentContextPackJsonValue,
-  type ModelInvocationRequest,
-  type ModelInvocationResult,
   type ModelProviderAdapter,
-  type ProviderDescriptor,
-  type ProviderReadinessDto
+  type ProviderReadinessDto,
+  type ProviderSetupCard,
+  type RebuildProviderByteTransferCurrentPreviewInput
 } from "../src/index.js";
 import { registerContextPackPayloadParserAuthority } from "../src/context-packs.js";
 import { buildPrrReadModelContextPack } from "../src/prr-context-packs.js";
@@ -45,7 +52,10 @@ const liveDescribe = liveEval ? describe : describe.skip;
 const liveModel = process.env.MISTRAL_MODEL ?? "mistral-large-4";
 const now = () => "2026-07-10T01:00:00.000Z";
 const actor = { id: "actor_agent", kind: "agent" as const, label: "Cestus Agent" };
-const providerId = "provider_mistral_live";
+const providerId = "provider_mistral";
+const credentialRefId = "agent_credref_mistral";
+const plannerPassage = "The county file includes a vendor payment list dated March and a public meeting notice for the same month.";
+const human = { id: "actor_provider_reviewer", kind: "human" as const, label: "Provider Reviewer" };
 const mountedDirs: string[] = [];
 const mountedHandles: LocalRuntimeHandle[] = [];
 
@@ -54,73 +64,37 @@ afterEach(() => {
   for (const dir of mountedDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
-class MistralLiveProvider implements ModelProviderAdapter {
-  readonly calls: ModelInvocationRequest[] = [];
-  readonly completions: string[] = [];
+interface LiveMistral {
+  readonly adapter: ModelProviderAdapter;
+  readonly completions: string[];
+}
 
-  describe(): ProviderDescriptor {
-    return {
-      providerId,
-      label: "Mistral live eval",
-      adapterVersion: "mistral-live-eval.v1",
-      endpointKind: "local-engine",
-      modelFamilies: [liveModel],
-      credentialKinds: ["local-no-secret"],
-      supportsStructuredOutput: false,
-      supportsToolCalling: false,
-      safeDataNotes: "Live eval calls the configured Mistral chat model with the rendered resident prompt."
-    };
-  }
-
-  async invoke(request: ModelInvocationRequest): Promise<ModelInvocationResult> {
-    this.calls.push(request);
-    const inputText = request.inputText;
-    const key = process.env.MISTRAL_AI_API_KEY;
-    if (inputText === undefined || inputText.length === 0 || key === undefined || key.length === 0) {
-      throw new ProviderInvocationError("rejected");
+function liveMistralProvider(): LiveMistral {
+  const key = process.env.MISTRAL_AI_API_KEY;
+  if (key === undefined || key.length === 0) throw new Error("MISTRAL_AI_API_KEY is missing.");
+  const inner = createByokModelProvider({
+    provider: "mistral",
+    model: liveModel,
+    secretStore: new StaticSecretStore({ [credentialRefId]: SecretMaterial.fromRuntimeValue(key) })
+  });
+  const completions: string[] = [];
+  const adapter: ModelProviderAdapter = {
+    describe: () => inner.describe(),
+    async invoke(request) {
+      const result = await inner.invoke(request);
+      completions.push(result.outputText);
+      return result;
     }
-    const response = await fetch("https://api.mistral.ai/v1/chat/completions", {
-      method: "POST",
-      redirect: "error",
-      headers: {
-        Authorization: `Bearer ${key}`,
-        "Content-Type": "application/json"
-      },
-      body: JSON.stringify({
-        model: liveModel,
-        temperature: 0,
-        messages: [{ role: "user", content: inputText }]
-      })
-    });
-    if (!response.ok) {
-      throw new ProviderInvocationError(response.status >= 500 ? "completion-unknown" : "rejected");
-    }
-    const body = await response.json() as {
-      choices?: readonly { message?: { content?: unknown } }[];
-      usage?: { prompt_tokens?: number; completion_tokens?: number };
-    };
-    const content = body.choices?.[0]?.message?.content;
-    if (typeof content !== "string" || content.length === 0) {
-      throw new ProviderInvocationError("invalid-response");
-    }
-    this.completions.push(content);
-    return {
-      outputText: content,
-      outputArtifactHash: `sha256:${createHash("sha256").update(content).digest("hex")}`,
-      usage: {
-        inputUnits: body.usage?.prompt_tokens ?? 0,
-        outputUnits: body.usage?.completion_tokens ?? 0
-      }
-    };
-  }
+  };
+  return { adapter, completions };
 }
 
 liveDescribe("live investigative workflows on synthetic corpora", () => {
   it("reads the Florida mailbox and federal ledger replies", async () => {
     console.log(`MISTRAL_MODEL ${liveModel}`);
-    const floridaProvider = new MistralLiveProvider();
-    const federalProvider = new MistralLiveProvider();
-    const planner = new MistralLiveProvider();
+    const floridaProvider = liveMistralProvider();
+    const federalProvider = liveMistralProvider();
+    const planner = liveMistralProvider();
     const florida = await runLiveNegotiation(floridaProvider, "florida-mailbox");
     const federal = await runLiveNegotiation(federalProvider, "federal-ledger");
     const plannerResult = await runLivePlanner(planner);
@@ -132,6 +106,8 @@ liveDescribe("live investigative workflows on synthetic corpora", () => {
     expect(plannerResult.handoff.status).toBe("ready-for-review");
     expectReplyMatchesSchema(floridaProvider, florida.handoff, "two-stage-header-log");
     expectReplyMatchesSchema(federalProvider, federal.handoff, "native-trough");
+    expect(floridaProvider.completions[0] ?? "").not.toMatch(/5 U\.S\.C|OGIS/);
+    expect(federalProvider.completions[0] ?? "").not.toMatch(/119\.|Chapter 119/);
     const plannerChecked = validateProductionSpecialistProviderOutput({
       runType: "investigation-planner",
       value: JSON.parse(planner.completions[0] ?? "")
@@ -139,11 +115,11 @@ liveDescribe("live investigative workflows on synthetic corpora", () => {
     if (plannerChecked.runType !== "investigation-planner") throw new Error("planner reply did not match the v2 schema");
     expect(plannerChecked.value.planSummary.length).toBeGreaterThan(0);
     const fixtureNames = [
-      "Verified planning evidence.",
-      "Verified planning graph statement.",
-      "Verified timeline item.",
-      "Verified contradiction candidate.",
-      "Verified planning memory."
+      plannerPassage,
+      "The March payment list names a vendor and an amount.",
+      "A meeting notice is dated the same month as the payment list.",
+      "The notice and the payment list do not share a document title.",
+      "The file is a county vendor payment list and a meeting notice."
     ];
     expect(plannerChecked.value.prioritizedGaps.some((gap) => {
       const hypothesis = gap.hypothesis ?? "";
@@ -153,7 +129,7 @@ liveDescribe("live investigative workflows on synthetic corpora", () => {
 });
 
 function expectReplyMatchesSchema(
-  provider: MistralLiveProvider,
+  provider: LiveMistral,
   handoff: { readonly outputArtifacts?: readonly { readonly investigativeReview?: { readonly costStrategy?: string } }[] },
   recommendation: "two-stage-header-log" | "native-trough"
 ): void {
@@ -173,9 +149,9 @@ function storedCostStrategy(handoff: { readonly outputArtifacts?: readonly { rea
   return strategy;
 }
 
-async function runLiveNegotiation(provider: MistralLiveProvider, kind: "florida-mailbox" | "federal-ledger") {
+async function runLiveNegotiation(provider: LiveMistral, kind: "florida-mailbox" | "federal-ledger") {
   const ledger = new InMemoryEventLedger();
-  const runtime = createAgentRuntime({ ledger, actor, now, providers: [provider] });
+  const runtime = createAgentRuntime({ ledger, actor, now, providers: [provider.adapter] });
   await runtime.initializeDefaultIdentity({ workspaceId: "ws_prr" });
   await runtime.createTask({
     taskId: "task_prr_001",
@@ -241,6 +217,7 @@ async function runLiveNegotiation(provider: MistralLiveProvider, kind: "florida-
   const mountedPromptReadbackWitness = await issueMountedProductionPromptReadback({
     serializedEnvelope: serialized,
     authoritativeResolvedContextPacks: rendered.resolvedContextPacks,
+    retainedRendererEnvelope: rendered,
     authority: createMountedProductionPromptReadbackAuthority({
       currentMount: () => ({ workspaceId: "ws_prr", rootDir: "/mounted/prr", blobRoot: "/mounted/prr/blobs" })
     }),
@@ -259,7 +236,7 @@ async function runLiveNegotiation(provider: MistralLiveProvider, kind: "florida-
     taskId: "task_prr_001",
     providerId,
     modelFamily: liveModel,
-    credentialRef: { credentialRefId: "agent_credref_mistral_live", providerId, kind: "local-no-secret" },
+    credentialRef: { credentialRefId, providerId, kind: "api-key-bearer" },
     derivativeStore: store,
     handoffStore: store,
     prrRequestId: "prr_req_001",
@@ -311,6 +288,13 @@ async function runLiveNegotiation(provider: MistralLiveProvider, kind: "florida-
       }
     }]),
     promptArtifact: rendered,
+    providerTransferApproval: await mistralTransferApproval({
+      ledger,
+      promptArtifact: rendered,
+      taskId: "task_prr_001",
+      runId: "run_prr_001",
+      narrative: facts.narrative
+    }),
     mountedPromptReadbackWitness,
     handoffAuthorityWitness: issueMountedSpecialistHandoffAuthorityWitness({
       authorityBinding: {
@@ -471,6 +455,7 @@ function livePrrLedgerEvents(facts: LiveCaseFacts): KnowledgeEvent[] {
       payload: {
         prrRequestId: "prr_req_001",
         jurisdictionPack: pack,
+        agencyKind: facts.packName === "florida-public-records" ? "county-department" : "federal-agency",
         agency: { name: "example county" },
         requester: { name: "example requester" },
         requestText: facts.requestText,
@@ -539,9 +524,9 @@ function livePrrLedgerEvents(facts: LiveCaseFacts): KnowledgeEvent[] {
   ] as KnowledgeEvent[];
 }
 
-async function runLivePlanner(provider: MistralLiveProvider) {
+async function runLivePlanner(provider: LiveMistral) {
   const ledger = new InMemoryEventLedger();
-  const runtime = createAgentRuntime({ ledger, actor, now, providers: [provider] });
+  const runtime = createAgentRuntime({ ledger, actor, now, providers: [provider.adapter] });
   await runtime.initializeDefaultIdentity({ workspaceId: "ws_investigation" });
   await runtime.createTask({
     taskId: "task_investigation_001",
@@ -570,11 +555,20 @@ async function runLivePlanner(provider: MistralLiveProvider) {
     taskId: "task_investigation_001",
     providerId,
     modelFamily: liveModel,
-    credentialRef: { credentialRefId: "agent_credref_mistral_live", providerId, kind: "local-no-secret" },
+    credentialRef: { credentialRefId, providerId, kind: "api-key-bearer" },
     derivativeStore: handoffStore,
     handoffStore,
     investigationId: "inv_scope_001",
-    corpusClient: createFixtureHelixReadClient([]),
+    corpusClient: createFixtureHelixReadClient([{
+      label: "Passage",
+      row: {
+        stableKey: "passage:ev_planner_001",
+        _db: "ws_local_corpus",
+        text: plannerPassage,
+        evidenceId: "ev_planner_001",
+        contentHash: "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+      }
+    }]),
     scope: { kind: "investigation", refs: ["inv_scope_001"] }
   };
   const claim = (await ledger.readAll()).findLast((event): event is KnowledgeEventOf<"agent.task.orchestration.claimed"> =>
@@ -582,9 +576,18 @@ async function runLivePlanner(provider: MistralLiveProvider) {
   );
   const highWaterEventId = (await ledger.readAll()).at(-1)?.id;
   if (claim === undefined || highWaterEventId === undefined) throw new Error("planner attempt missing");
+  const mountedPrompt = await mountedPlannerPromptReadback(input);
   return await runInvestigationPlannerWorkflow({
     ...input,
-    mountedPromptReadbackWitness: await mountedPlannerPromptReadbackWitness(input),
+    promptArtifact: mountedPrompt.rendered,
+    providerTransferApproval: await mistralTransferApproval({
+      ledger,
+      promptArtifact: mountedPrompt.rendered,
+      taskId: "task_investigation_001",
+      runId: "run_investigation_001",
+      narrative: plannerPassage
+    }),
+    mountedPromptReadbackWitness: mountedPrompt.witness,
     handoffAuthorityWitness: issueMountedSpecialistHandoffAuthorityWitness({
       authorityBinding: {
         workspaceIdentityHash: hashText("planner workspace"),
@@ -607,7 +610,7 @@ async function runLivePlanner(provider: MistralLiveProvider) {
   });
 }
 
-async function mountedPlannerPromptReadbackWitness(input: RunInvestigationPlannerWorkflowInput) {
+async function mountedPlannerPromptReadback(input: RunInvestigationPlannerWorkflowInput) {
   const scope = input.scope ?? { kind: "task" as const, refs: [input.taskId] };
   const registration = productionSpecialistPromptRegistrationFor("investigation-planner");
   const resolvedContextPacks = await Promise.all(registration.contextRequirements
@@ -628,7 +631,7 @@ async function mountedPlannerPromptReadbackWitness(input: RunInvestigationPlanne
     authoritativeResolvedContextPacks: rendered.resolvedContextPacks
   });
   if (readback.witness === undefined) throw new Error("Expected mounted investigation planner prompt witness.");
-  return readback.witness;
+  return { rendered, witness: readback.witness };
 }
 
 function mountedPlannerHandle(workspaceId: string): LocalRuntimeHandle {
@@ -773,12 +776,12 @@ function plannerContextPackParser(contextPackId: string) {
 
 function plannerContextPayload(contextPackId: string): AgentContextPackJsonValue {
   switch (contextPackId) {
-    case "accepted-graph-projection.v1": return { items: { assertions: [{ assertionId: "assertion_planner_001", evidenceId: "ev_planner_001", evidenceContentHash: "sha256:1111111111111111111111111111111111111111111111111111111111111111", proposedByEventId: "evt_planner_context_001", acceptedByEventId: "evt_planner_context_001", sourceEventIds: ["evt_planner_context_001"], rowHash: "sha256:1111111111111111111111111111111111111111111111111111111111111111", safeStatement: "Verified planning graph statement." }], entities: [{ entityId: "objective_procurement_001" }], relationships: [] } };
-    case "evidence-summary.v1": return { items: [{ evidenceId: "ev_planner_001", ingestionEventId: "evt_planner_context_001", contentHash: "sha256:1111111111111111111111111111111111111111111111111111111111111111", occurrenceIds: ["occurrence_planner_001"], safeNarrative: "Verified planning evidence." }] };
-    case "timeline-draft-summary.v1": return { items: [{ itemId: "timeline_procurement_001", summary: "Verified timeline item." }], omissions: [] };
-    case "contradiction-candidate-summary.v1": return { items: [{ candidateId: "contradiction_procurement_001", rationale: "Verified contradiction candidate." }], omissions: [] };
+    case "accepted-graph-projection.v1": return { items: { assertions: [{ assertionId: "assertion_planner_001", evidenceId: "ev_planner_001", evidenceContentHash: "sha256:1111111111111111111111111111111111111111111111111111111111111111", proposedByEventId: "evt_planner_context_001", acceptedByEventId: "evt_planner_context_001", sourceEventIds: ["evt_planner_context_001"], rowHash: "sha256:1111111111111111111111111111111111111111111111111111111111111111", safeStatement: "The March payment list names a vendor and an amount." }], entities: [{ entityId: "objective_procurement_001" }], relationships: [] } };
+    case "evidence-summary.v1": return { items: [{ evidenceId: "ev_planner_001", ingestionEventId: "evt_planner_context_001", contentHash: "sha256:1111111111111111111111111111111111111111111111111111111111111111", occurrenceIds: ["occurrence_planner_001"], safeNarrative: plannerPassage }] };
+    case "timeline-draft-summary.v1": return { items: [{ itemId: "timeline_procurement_001", summary: "A meeting notice is dated the same month as the payment list." }], omissions: [] };
+    case "contradiction-candidate-summary.v1": return { items: [{ candidateId: "contradiction_procurement_001", rationale: "The notice and the payment list do not share a document title." }], omissions: [] };
     case "governance-locks.v1": return { items: { activeLocks: [], governanceRestrictions: [{ restrictionId: "restriction_planner_001", restrictionKind: "review", affectedRef: "inv_scope_001", sourceEventIds: ["evt_planner_context_001"], projectionProvenanceRefs: ["evt_planner_context_001"], policyVersion: "v1", safeReasonCode: "review-required" }] } };
-    case "agent-memory-summary.v1": return { memory: { activeMemory: [{ memoryId: "memory_planner_001", scope: "investigation", memoryKind: "summary", summary: "Verified planning memory.", confidence: 1, sourceEventIds: ["evt_planner_context_001"], artifactHashes: [] }], aggregateCounts: { active: 1 }, sourceEventIds: ["evt_planner_context_001"], artifactHashes: [] } };
+    case "agent-memory-summary.v1": return { memory: { activeMemory: [{ memoryId: "memory_planner_001", scope: "investigation", memoryKind: "summary", summary: "The file is a county vendor payment list and a meeting notice.", confidence: 1, sourceEventIds: ["evt_planner_context_001"], artifactHashes: [] }], aggregateCounts: { active: 1 }, sourceEventIds: ["evt_planner_context_001"], artifactHashes: [] } };
     case "task-run-history.v1": return { history: { projectionHighWaterMark: 1, projectionSourceRef: "agent.projection.task-run-history", tasks: [{ taskId: "task_investigation_001", status: "running", priority: "normal", statusReasonCode: "Planning context prepared." }], runs: [], modelInvocations: [], toolRequests: [], aggregateCounts: { tasks: 1 }, sourceEventIds: ["evt_planner_context_001"], artifactHashes: [] } };
     case "workspace-runtime-status.v1": return { runtime: { runtimeHighWaterMark: 1, workspaceMounted: true, storageStrategy: "local", bindPosture: "bound", authPosture: "none", providerStates: [], diagnostics: [], projectionHighWaterMarks: { agent: 1 }, omissionCodes: [] } };
     case "prr-read-model.v1": return { lifecycle: {}, requestStream: {}, diagnostics: [], gates: [], omissions: [] };
@@ -790,22 +793,160 @@ function liveReadiness(): ProviderReadinessDto {
   return {
     schemaVersion: "agent-provider-readiness.v1",
     generatedAt: now(),
-    cards: [{
-      providerId,
-      label: "Mistral live eval",
-      backendKind: "local-engine",
-      capabilitySummary: ["text"],
-      credentialKindSummary: ["local-no-secret"],
-      state: "works-locally",
-      requiredApprovalClass: "none",
-      credentialHealth: "not-required",
-      dataHandlingPosture: "local-only",
-      safeActionIds: ["action_use_local_provider"]
-    }],
+    cards: [liveReadinessCard()],
     diagnostics: []
+  };
+}
+
+function liveReadinessCard(): ProviderSetupCard {
+  return {
+    providerId,
+    label: "Mistral",
+    backendKind: "mistral-api",
+    capabilitySummary: ["text", liveModel],
+    credentialKindSummary: ["api-key-bearer"],
+    state: "requires-byte-transfer-approval",
+    requiredApprovalClass: "provider-byte-transfer",
+    credentialHealth: "local-binding-healthy",
+    dataHandlingPosture: "remote-prompt-byte-transfer-gated",
+    credentialRefId,
+    safeActionIds: ["action_request_provider_byte_transfer_approval"]
   };
 }
 
 function hashText(text: string): `sha256:${string}` {
   return `sha256:${createHash("sha256").update(text).digest("hex")}`;
+}
+
+async function mistralTransferApproval(input: {
+  readonly ledger: InMemoryEventLedger;
+  readonly promptArtifact: ReturnType<typeof renderProductionSpecialistPrompt>;
+  readonly taskId: string;
+  readonly runId: string;
+  readonly narrative: string;
+}) {
+  const evidenceId = "ev_live_transfer_001";
+  const contentHash = hashText(input.narrative);
+  const byteCount = Buffer.byteLength(input.narrative);
+  const evidenceEvent = await input.ledger.append({
+    type: "evidence.ingested",
+    version: 1,
+    streamId: `evidence_${evidenceId}`,
+    context: {
+      actor: { id: "actor_ingestion", kind: "system", label: "Ingestion" },
+      occurredAt: now(),
+      correlationId: `corr_${evidenceId}`,
+      coreVersion: "0.1.0",
+      packVersions: { core: "0.1.0", ingestion: "0.1.0" }
+    },
+    payload: {
+      evidenceId,
+      source: { kind: "file", label: "live-transfer.txt" },
+      contentHash,
+      mediaType: "text/plain",
+      sizeBytes: byteCount
+    }
+  });
+  const linkEvent = await input.ledger.append({
+    type: "ingestion.evidence.linked",
+    version: 1,
+    streamId: "ingestion_evidence_link_src_live_transfer_imp_live_transfer",
+    context: {
+      actor: { id: "actor_ingestion", kind: "system", label: "Ingestion" },
+      occurredAt: now(),
+      causationId: evidenceEvent.id,
+      correlationId: "corr_imp_live_transfer",
+      coreVersion: "0.1.0",
+      packVersions: { core: "0.1.0", ingestion: "0.1.0" }
+    },
+    payload: {
+      evidenceId,
+      importBatchId: "imp_live_transfer",
+      sourceCollectionId: "src_live_transfer",
+      contentHash,
+      occurrenceIds: ["occ_live_transfer_001"]
+    }
+  });
+  const providerCapability = createProviderCapabilityDescriptor({
+    providerId,
+    label: "Mistral",
+    adapterVersion: "byok-model-turn.v1",
+    backendKind: "mistral-api",
+    modelFamilies: [liveModel],
+    modalities: ["text"],
+    toolSupport: "none",
+    structuredOutputSupport: "unsupported",
+    contextLimits: { maxInputTokens: 32768, maxOutputTokens: 32768 },
+    credentialRequirements: [{ credentialKind: "api-key-bearer", required: true }],
+    dataHandlingNotes: "Approved conversation text is sent to this remote model.",
+    costPolicy: "metered-api",
+    workspaceScopes: ["workspace"],
+    approvalProfile: "remote-byte-transfer-gated",
+    diagnosticContract: ["requires-byte-transfer-approval"],
+    fakeSupport: false
+  });
+  const approval = await new ProviderParseApprovalService({ ledger: input.ledger, actor: human }).approveProviderBatch({
+    providerJobId: `provider_live_${input.runId}`,
+    sourceCollectionId: "src_live_transfer",
+    importBatchId: "imp_live_transfer",
+    provider: { name: providerId, version: providerCapability.adapterVersion },
+    approvedBy: human.id,
+    approvedAt: now(),
+    eligibleMediaTypes: ["text/plain"],
+    maxBytesPerFile: 10_000
+  });
+  const card = liveReadinessCard();
+  const currentPreviewInput: RebuildProviderByteTransferCurrentPreviewInput = {
+    ledger: input.ledger,
+    reviewer: human,
+    residentAgentId: "agent_default",
+    taskId: input.taskId,
+    providerJobId: `provider_live_${input.runId}`,
+    sourceCollectionId: "src_live_transfer",
+    importBatchId: "imp_live_transfer",
+    providerId,
+    approvalEventId: approval.id,
+    credentialRefId,
+    evidenceBindings: [{
+      evidenceId,
+      evidenceEventId: evidenceEvent.id,
+      linkEventId: linkEvent.id,
+      contentHash,
+      byteCount,
+      mediaType: "text/plain"
+    }],
+    approvedProviderCapability: providerCapability,
+    approvedProviderReadiness: card,
+    approvedPromptArtifact: promptArtifactAuditMetadata(input.promptArtifact),
+    excerptPolicy: "send-full-technically-eligible",
+    providerRegistry: { require: () => providerCapability },
+    readProviderReadiness: async () => liveReadiness(),
+    readPromptArtifactAudit: async () => promptArtifactAuditMetadata(input.promptArtifact),
+    toolRequestId: `toolreq_provider_transfer_${input.runId}`,
+    toolId: "provider.bytes.transfer",
+    toolVersion: "0.1.0",
+    runId: input.runId
+  };
+  const current = await rebuildProviderByteTransferCurrentPreview(currentPreviewInput);
+  const approvedPreviewHash = hashAgentToolPreview(current.preview);
+  const gateway = createAgentToolGateway({ ledger: input.ledger, actor, now });
+  await gateway.requestTool({
+    toolRequestId: currentPreviewInput.toolRequestId,
+    residentAgentId: "agent_default",
+    taskId: input.taskId,
+    runId: input.runId,
+    toolId: currentPreviewInput.toolId,
+    toolVersion: currentPreviewInput.toolVersion,
+    sideEffectClass: "external-byte-transfer",
+    requiredApprovalClass: "provider-byte-transfer",
+    preview: current.preview,
+    inputArtifactHashes: current.inputArtifactHashes
+  });
+  await gateway.approveTool({
+    toolRequestId: currentPreviewInput.toolRequestId,
+    approvedPreviewHash,
+    actor: human,
+    rationale: "Approve provider byte transfer for the live specialist prompt."
+  });
+  return { currentPreviewInput, approvedPreviewHash };
 }

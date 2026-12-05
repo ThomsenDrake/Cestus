@@ -16,7 +16,6 @@ import {
   bindCorpusRead,
   corpusReadWithoutSearchTerms,
   bindDeterministicFeeAudit,
-  corpusHitIsInPrompt,
   corpusTermsFromPacks,
   jurisdictionPackName,
   residentStatutoryReview,
@@ -139,9 +138,6 @@ export async function runPrrNegotiationWorkflow(
       terms: corpusTerms,
       client: input.corpusClient
     });
-  if (corpusRead.hits.some((hit) => !corpusHitIsInPrompt(hit, prepared.promptArtifact.text))) {
-    return blockedPrrContextHandoff(input, prepared.contextPackRefs);
-  }
   const invocation = await invokeSpecialistModel(runnerInput, prepared, invocationId);
   const output = parseModelOutput(invocation.outputText);
   if (output === undefined) {

@@ -3195,7 +3195,8 @@ const prrRequestCreatedPayloadSchema = z.object({
   agency: prrContactSchema,
   requester: prrContactSchema,
   requestText: z.string().min(1),
-  status: z.literal("draft")
+  status: z.literal("draft"),
+  agencyKind: z.string().regex(/^[a-z][a-z0-9-]{0,80}$/).optional()
 }).strict();
 
 const prrRequestSentPayloadSchema = z.object({

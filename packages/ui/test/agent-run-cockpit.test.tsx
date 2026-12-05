@@ -954,6 +954,7 @@ function cockpitPrrLedgerEvents(): KnowledgeEvent[] {
       payload: {
         prrRequestId: "prr_req_001",
         jurisdictionPack: pack,
+        agencyKind: "county-department",
         agency: { name: "example county" },
         requester: { name: "example requester" },
         requestText: "the county quoted a counsel-rate review of 6000 email bodies",

@@ -738,7 +738,7 @@ function buildPayload(input: BuildPrrReadModelContextPackInput, stream: PrrSelec
     lifecycle: {
       status: request.status,
       agencyName: request.agencyName,
-      agencyKind: request.jurisdictionPack.name,
+      ...(request.agencyKind === undefined ? {} : { agencyKind: request.agencyKind }),
       jurisdictionPack: request.jurisdictionPack
     },
     requestStream: stream,
