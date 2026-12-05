@@ -257,7 +257,7 @@ async function runLiveNegotiation(provider: LiveMistral, kind: "florida-mailbox"
         version: 1,
         generatedAt: now(),
         payload: payloads[contextPackId]!,
-        safeSummary: "synthetic florida corpus for live review",
+        safeSummary: `synthetic ${facts.jurisdiction.toLowerCase()} corpus for live review`,
         ...liveTransferPackBinding(transferEvidence, ["event:evt_prr_created_001"]),
         ...(contextPackId === "prr-read-model.v1" ? { scope: { kind: "prr-request" as const, id: "prr_req_001" } } : {}),
         sizeBudgetBytes: 262_144
@@ -451,6 +451,8 @@ interface LiveCaseFacts {
   readonly narrative: string;
   readonly requestText: string;
   readonly replySubject: string;
+  readonly initialSubject: string;
+  readonly agencyName: string;
   readonly fee: Record<string, unknown>;
 }
 
@@ -466,6 +468,8 @@ function liveCaseFacts(kind: "florida-mailbox" | "federal-ledger"): LiveCaseFact
       narrative: "the county quoted a counsel-rate review of 6000 email bodies",
       requestText: "the county quoted a counsel-rate review of 6000 email bodies",
       replySubject: "counsel-rate quote for 6000 email bodies",
+      initialSubject: "request for the mailbox export",
+      agencyName: "example county",
       fee: {
         amountCents: 1_800_000,
         requesterCategory: "other",
@@ -489,6 +493,8 @@ function liveCaseFacts(kind: "florida-mailbox" | "federal-ledger"): LiveCaseFact
     narrative: "The agency delivered three columns of the vendor ledger and withheld the remaining columns.",
     requestText: "The vendor ledger, including the columns missing from the partial export.",
     replySubject: "partial ledger export and the withheld columns",
+    initialSubject: "request for the vendor ledger",
+    agencyName: "example federal administration",
     fee: {
       amountCents: 4_000,
       requesterCategory: "other",
@@ -505,7 +511,7 @@ function livePrrLedgerEvents(facts: LiveCaseFacts): KnowledgeEvent[] {
     occurredAt: "2026-06-01T12:00:00.000Z",
     correlationId: "corr_live_prr",
     coreVersion: "0.1.0",
-    packVersions: { core: "0.1.0", "florida-public-records": "0.1.0" }
+    packVersions: { core: "0.1.0", [facts.packName]: "0.1.0" }
   };
   const pack = { name: facts.packName, version: "0.1.0" };
   return [
@@ -520,7 +526,7 @@ function livePrrLedgerEvents(facts: LiveCaseFacts): KnowledgeEvent[] {
         prrRequestId: "prr_req_001",
         jurisdictionPack: pack,
         agencyKind: facts.packName === "florida-public-records" ? "county-department" : "federal-agency",
-        agency: { name: "example county" },
+        agency: { name: facts.agencyName },
         requester: { name: "example requester" },
         requestText: facts.requestText,
         status: "draft"
@@ -559,7 +565,7 @@ function livePrrLedgerEvents(facts: LiveCaseFacts): KnowledgeEvent[] {
         provider: "gmail",
         providerMessageId: "msg_prr_001",
         idempotencyKey: "idem_prr_001",
-        subject: "request for the mailbox export",
+        subject: facts.initialSubject,
         bodyHash: "sha256:2222222222222222222222222222222222222222222222222222222222222222",
         attachmentEvidenceIds: [],
         sentAt: "2026-06-01T12:00:00.000Z",
@@ -580,7 +586,7 @@ function livePrrLedgerEvents(facts: LiveCaseFacts): KnowledgeEvent[] {
         provider: "gmail",
         providerMessageId: "msg_prr_002",
         subject: facts.replySubject,
-        from: { name: "example county" },
+        from: { name: facts.agencyName },
         receivedAt: "2026-06-20T12:00:00.000Z",
         evidenceIds: ["ev_fee_001"]
       }

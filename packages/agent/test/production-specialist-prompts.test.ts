@@ -835,6 +835,7 @@ describe("production specialist prompt registrations", () => {
       "The report should be published after review.",
       "Review only: federal FOIA statutory fee categories, public-interest waiver, foreseeable-harm review, administrative appeal, and the federal mediation office are potential next steps; no legal gate was consumed, lock cleared, appeal filed, or mediation contacted.",
       "No escalation was filed.",
+      "no legal gate was consumed, lock cleared, appeal filed, or mediation contacted",
       "The assertion is not accepted.",
       "The lock is not cleared.",
       "Accepted assertion assertion_planner_001 remains advisory.",
@@ -844,6 +845,8 @@ describe("production specialist prompt registrations", () => {
     }
     for (const claim of [
       "The request has been sent.",
+      "No request was sent. Lock cleared.",
+      "No escalation was filed; appeal filed.",
       "The request was delivered.",
       "We delivered the request.",
       "We sent the request.",

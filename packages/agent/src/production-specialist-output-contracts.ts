@@ -122,16 +122,32 @@ const hasAuthorityEffectUnlessInstruction = (
   completionMatcher = actionMatcher
 ) => {
   const instructionModal = /\b(?:should|must|may|might|can|could|would|will)\b/;
-  const clauses = value.split(/[,;.!?]+/);
+  const sentences = value.split(/[;.!?]+/).map((sentence) => sentence.trim()).filter((sentence) => sentence.length > 0);
+  let previousClause = "";
 
-  return clauses.some((clause, index) =>
-    !inheritsPriorDenial(clauses, index) && (
-    hasCompletedPassiveAction(clause, subject, action) ||
-    (index > 0 && subject.test(clauses[index - 1]!) && hasPronounCompletedPassiveAction(clause, action)) ||
-    (index > 0 && subject.test(clauses[index - 1]!) && /^(?:and\s+|or\s+|but\s+)?(?:was|were|is|are|has been|have been\s+)?accepted$/.test(clause.trim()) && hasUnnegatedMatch(clause, /\baccepted\b/)) ||
-    (completionMatcher(clause, subject, completionTerm) && !hasInstructionBeforeAction(clause, instructionModal, completionTerm)) ||
-    (actionMatcher(clause, subject, action) && !hasInstructionBeforeAction(clause, instructionModal, action))
-  ));
+  return sentences.some((sentence) => {
+    const clauses = sentence.split(",");
+    const claimed = clauses.some((clause, index) => {
+      const priorClause = index > 0 ? clauses[index - 1]! : previousClause;
+      const hasPriorClause = index > 0 || previousClause.length > 0;
+      const bareActionContinuesPriorSubject = index === 0 &&
+        previousClause.length > 0 &&
+        continuationHasNoFiniteVerb(clause) &&
+        subject.test(previousClause) &&
+        hasUnnegatedMatch(clause, action);
+      return !inheritsPriorDenial(clauses, index) && (
+        hasCompletedPassiveAction(clause, subject, action) ||
+        bareActionContinuesPriorSubject ||
+        (hasPriorClause && subject.test(priorClause) && hasPronounCompletedPassiveAction(clause, action)) ||
+        (hasPriorClause && subject.test(priorClause) && /^(?:and\s+|or\s+|but\s+)?(?:was|were|is|are|has been|have been\s+)?accepted$/.test(clause.trim()) && hasUnnegatedMatch(clause, /\baccepted\b/)) ||
+        (completionMatcher(clause, subject, completionTerm) && !hasInstructionBeforeAction(clause, instructionModal, completionTerm)) ||
+        (actionMatcher(clause, subject, action) && !hasInstructionBeforeAction(clause, instructionModal, action))
+      );
+    });
+    const populated = clauses.map((clause) => clause.trim()).filter((clause) => clause.length > 0);
+    if (populated.length > 0) previousClause = populated[populated.length - 1]!;
+    return claimed;
+  });
 };
 const prrEffectSubject = String.raw`(?:public records request|prr|request|response)`;
 const prrEffectAuxiliary = String.raw`(?:was|were|has been|have been|had been|has|have|had|is|are)`;
