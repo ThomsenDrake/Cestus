@@ -138,19 +138,37 @@ export async function findCrossAgencyBridges(scope: InvestigativeReadScope, quer
     const hits = [...groups.values()].filter(group =>
       new Set(group.sources.map(source => normalizeBridgeValue("organization", source.agency))).size >= 2)
       .sort((a, b) => a.kind.localeCompare(b.kind) || a.normalizedValue.localeCompare(b.normalizedValue));
-    const reviews = hits.flatMap(({ kind, normalizedValue, sources }) => {
-      if (kind === "date") return [];
-      return sources.flatMap((left, index) => sources.slice(index + 1).flatMap(right => {
-        if (normalizeBridgeValue("organization", left.agency) === normalizeBridgeValue("organization", right.agency) ||
-            (left.mentionId !== null && left.mentionId === right.mentionId)) return [];
-        const signal = left.boundEntityId && right.boundEntityId
-          ? left.boundEntityId === right.boundEntityId ? "same" as const : "not-same" as const
-          : "unresolved" as const;
-        return [{ kind, normalizedValue, signal, score: signal === "unresolved" ? 1 : 2, left, right }];
-      }));
-    }).sort((a, b) => b.score - a.score);
+    const reviews = rankBridgeReviews(hits);
     return { hits: hits.slice(0, limit), reviews: reviews.slice(0, limit), truncated: hits.length > limit || reviews.length > limit };
   });
+}
+
+function rankBridgeReviews(hits: readonly { kind: BridgeKind; normalizedValue: string; sources: readonly BridgeSource[] }[]) {
+  const reviews = new Map<string, {
+    kind: Exclude<BridgeKind, "date">; normalizedValue: string; signal: "same" | "not-same" | "unresolved";
+    score: number; left: BridgeSource; right: BridgeSource;
+  }>();
+  for (const { kind, normalizedValue, sources } of hits) {
+    if (kind === "date") continue;
+    const references = sources.map(source => ({
+      source, agency: normalizeBridgeValue("organization", source.agency),
+      identity: source.mentionId === null ? `assertion:${source.assertionId}` : `mention:${source.mentionId}`
+    }));
+    for (const [index, left] of references.entries()) {
+      for (let i = index + 1; i < references.length; i += 1) {
+        const right = references[i]!;
+        if (left.agency === right.agency || left.identity === right.identity) continue;
+        const key = JSON.stringify([kind, ...[left.identity, right.identity].sort()]);
+        const leftEntity = left.source.boundEntityId;
+        const rightEntity = right.source.boundEntityId;
+        const signal = leftEntity && rightEntity ? leftEntity === rightEntity ? "same" : "not-same" : "unresolved";
+        const score = signal === "unresolved" ? 1 : 2;
+        if (score > (reviews.get(key)?.score ?? 0))
+          reviews.set(key, { kind, normalizedValue, signal, score, left: left.source, right: right.source });
+      }
+    }
+  }
+  return [...reviews.values()].sort((a, b) => b.score - a.score);
 }
 
 function bridgeVerifier(scope: InvestigativeReadScope, events: readonly KnowledgeEvent[], hidden: ReadonlySet<string>) {
