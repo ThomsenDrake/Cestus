@@ -358,6 +358,33 @@ describe.runIf(Boolean(url))("Milestone 3 on pinned Helix", () => {
     }
   });
 
+  it("filters retired name rows before applying the source budget", async () => {
+    const original = input;
+    input = await fixture();
+    try {
+      const citation = input.citations[0]!;
+      for (let index = 0; index < 201; index += 1) {
+        const assertionId = `as_retired_${index}`;
+        const proposed = await input.ledger.append({
+          type: "knowledge.proposed", version: 2, streamId: "knowledge", context,
+          payload: { assertionId, workspaceId, schemaId: "investigation.fixture", evidence: [citation], provenance: { kind: "manual" },
+            kind: "entity", predicate: "name", entityType: "person", mentionId: `mention_retired_${index}`,
+            value: { type: "string", value: "Alex Silva" } }
+        });
+        for (const action of index === 0 ? ["accept", "withdraw"] as const : ["reject"] as const) {
+          await input.ledger.append({ type: "knowledge.reviewed", version: 2, streamId: "knowledge", context,
+            payload: { assertionId, proposalEventId: proposed.id, action, rationale: "Synthetic review", decisionId: `${action}_${assertionId}` } });
+        }
+      }
+      await rebuild();
+      const result = await findCrossAgencyBridges(scope(), { kinds: ["person"], value: "Alex Silva" });
+      expect(result.hits[0]?.sources.map(source => source.assertionId).sort()).toEqual(["as_alpha_name", "as_beta_name", "as_gamma_name"]);
+    } finally {
+      input = original;
+      await rebuild();
+    }
+  });
+
   it("refuses stale reads and excludes quarantined and tombstoned originals after rebuild", async () => {
     await input.ledger.append({ type: "evidence.quarantined", version: 1, streamId: "ev_beta", context,
       payload: { evidenceId: "ev_beta", quarantineId: "quarantine_beta", quarantinedBy: actor.id, reason: "Synthetic quarantine", lockLevel: "all" } });
