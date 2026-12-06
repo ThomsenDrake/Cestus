@@ -202,6 +202,61 @@ describe("production specialist prompt registrations", () => {
     }
   });
 
+  it("keeps exact-copy guidance on the planner and contradiction prompts only", async () => {
+    const plannerSentence = "objectiveRefs, gapIds, linkedEvidenceRefs, timelineRefs, contradictionRefs, and dependencyRefs must be copied character-for-character from verified context. Do not invent a gap identifier.";
+    const contradictionSentence = "assertionIds, prrEventRefs, and timelineItemIds stay [] unless each value is one of comparedSourceRefs and is copied character-for-character. evidenceContentHashes must exactly match the contentHash of the cited evidence ids.";
+    const sharedSentence = "Copy every identifier and content hash character-for-character from verified context. Do not invent an identifier or hash.";
+    const scoped = new Set(["investigation-planner", "contradiction-finder"]);
+    for (const registration of productionSpecialistPromptRegistrations) {
+      const artifact = await renderedArtifactForRunType(registration.runType);
+      const instruction = extractRenderedOutputInstruction(artifact.text);
+      expect(instruction).toContain("Replace example prose and IDs with grounded context values rather than copying them blindly.");
+      expect(instruction).not.toContain(sharedSentence);
+      if (registration.runType === "investigation-planner") expect(instruction).toContain(plannerSentence);
+      else expect(instruction).not.toContain(plannerSentence);
+      if (registration.runType === "contradiction-finder") expect(instruction).toContain(contradictionSentence);
+      else expect(instruction).not.toContain(contradictionSentence);
+      if (!scoped.has(registration.runType)) {
+        expect(instruction).not.toContain("Do not invent a gap identifier.");
+        expect(instruction).not.toContain("evidenceContentHashes must exactly match the contentHash");
+      }
+    }
+  });
+
+  it("does not coerce an omitted dependency list or an object unresolved prompt into a valid result", async () => {
+    const planner = await renderedArtifactForRunType("investigation-planner");
+    const plannerSkeleton = extractSkeletonJson(extractRenderedOutputInstruction(planner.text));
+    if (plannerSkeleton === null || typeof plannerSkeleton !== "object" || Array.isArray(plannerSkeleton)) {
+      throw new Error("planner skeleton required");
+    }
+    const plannerRecord = plannerSkeleton as { prioritizedGaps?: unknown[] };
+    expect(() => validateProductionSpecialistProviderOutput({
+      runType: "investigation-planner",
+      value: {
+        ...plannerRecord,
+        prioritizedGaps: [{
+          gapId: "gap_context_001",
+          priority: "medium",
+          linkedEvidenceRefs: ["ev_context_001"],
+          timelineRefs: [],
+          contradictionRefs: [],
+          rationale: "Review the verified evidence gap.",
+          hypothesis: "The gap affects next-step planning."
+        }]
+      }
+    })).toThrow(/dependencyRefs|array|expected/i);
+
+    const timeline = await renderedArtifactForRunType("timeline-builder");
+    const timelineSkeleton = extractSkeletonJson(extractRenderedOutputInstruction(timeline.text));
+    if (timelineSkeleton === null || typeof timelineSkeleton !== "object" || Array.isArray(timelineSkeleton)) {
+      throw new Error("timeline skeleton required");
+    }
+    expect(() => validateProductionSpecialistProviderOutput({
+      runType: "timeline-builder",
+      value: { ...timelineSkeleton, unresolvedPrompts: [{ prompt: "Need a clearer date." }] }
+    })).toThrow(/string/i);
+  });
+
   it("delimits every payload section before post-context controlling instructions", async () => {
     for (const registration of productionSpecialistPromptRegistrations) {
       const artifact = await renderedArtifactForRunType(registration.runType);
