@@ -222,10 +222,11 @@ function bridgeVerifier(scope: InvestigativeReadScope, events: readonly Knowledg
     if (!proposal || proposal.workspaceId !== scope.workspaceId ||
         typeof index !== "number" || !Number.isInteger(index) || typeof p.role !== "string")
       throw new Error("Helix bridge has no current review authority.");
-    if (proposal.reviewState !== "proposed" && proposal.reviewState !== "accepted") return undefined;
+    const { reviewState } = proposal;
+    if (reviewState !== "proposed" && reviewState !== "accepted") return undefined;
     const citation = proposal.evidence[index];
     const authorityId = p.role === "name" ? proposal.proposalEventId :
-      proposal.reviewState === "accepted" ? proposal.history.findLast(item => item.action === "accept")?.eventId : undefined;
+      reviewState === "accepted" ? proposal.history.findLast(item => item.action === "accept")?.eventId : undefined;
     if (!citation || citation.workspaceId !== scope.workspaceId || !authorityId || p.authorityId !== authorityId ||
         row.stableKey !== `bridge:${authorityId}:${p.role}:${index}` ||
         p.evidenceId !== citation.evidenceId || p.sourceId !== citation.evidenceId ||
@@ -274,7 +275,7 @@ function bridgeVerifier(scope: InvestigativeReadScope, events: readonly Knowledg
     const mentionId = value.kind !== "date" ? proposal.mentionId ?? null : null;
     const binding = mentionId === null ? undefined : bindings.get(mentionId);
     const sources = producers.map((producer): BridgeSource => ({
-      ...producer, assertionId: proposal.assertionId, reviewState: proposal.reviewState, value: value.value, mentionId,
+      ...producer, assertionId: proposal.assertionId, reviewState, value: value.value, mentionId,
       boundEntityId: binding?.assertionId === proposal.assertionId ? binding.entityId : null,
       evidenceId: citation.evidenceId, contentHash: sourceContentHash, extractionId: citation.extractionId,
       locator: citation.locator, quote: citation.quote
