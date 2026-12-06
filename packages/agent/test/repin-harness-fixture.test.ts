@@ -1,8 +1,9 @@
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { ReadBatch } from "@helix-db/helix-db";
 import { afterEach, describe, expect, it } from "vitest";
-import { InMemoryHelixGraphTransport, WATERMARK_NODE_LABEL, sha256ContentHash } from "../../helix-contrib/src/index.js";
+import { InMemoryHelixGraphTransport, WATERMARK_NODE_LABEL, sha256ContentHash, type HelixReadClient } from "../../helix-contrib/src/index.js";
 import { createFixtureHelixReadClient } from "../fixtures/fixture-helix-read-client.js";
 import "../../../scripts/helix/repin-harness-fixture.js";
 import { selectHarnessEval } from "../../../scripts/helix/harness-eval.js";
