@@ -28,6 +28,9 @@ export interface ByokModelProviderOptions {
 }
 
 const rejectedStatuses = new Set([400, 401, 403, 404, 405, 406, 410, 413, 415, 422, 429]);
+
+/** Chat-completions output cap. Reasoning tokens count against this shared budget. */
+export const sharedChatOutputTokenBudget = 32_768;
 const chatResponse = z.object({
   choices: z.array(z.object({
     finish_reason: z.enum(["stop", "tool_calls", "function_call"]).optional(),
@@ -171,9 +174,7 @@ export function chatBody(provider: ByokModelProviderName, request: Pick<ModelTur
         }))
       };
     }),
-    ...(request.modelFamily === "mistral-large-4"
-      ? { max_tokens: 32768, reasoning_effort: "high" }
-      : provider === "openai" ? { max_completion_tokens: 4096 } : { max_tokens: 4096 }),
+    ...chatOutputWire(provider, request.modelFamily),
     ...(provider === "nous_portal" ? { tags: ["user=cestus-local", "product=cestus", "client=cestus-agent-v0.1.0"] } : {}),
     ...(tools.length > 0 ? { tools } : {})
   };
@@ -211,7 +212,30 @@ function anthropicBody(request: ModelTurnRequest): unknown {
   };
 }
 
+function chatOutputWire(provider: ByokModelProviderName, modelFamily: string): {
+  readonly max_tokens?: number;
+  readonly max_completion_tokens?: number;
+  readonly reasoning_effort?: "high";
+} {
+  if (modelFamily === "mistral-large-4") {
+    return { max_tokens: sharedChatOutputTokenBudget, reasoning_effort: "high" };
+  }
+  return provider === "openai"
+    ? { max_completion_tokens: sharedChatOutputTokenBudget }
+    : { max_tokens: sharedChatOutputTokenBudget };
+}
+
+function lengthTruncatedChat(payload: unknown): boolean {
+  if (payload === null || typeof payload !== "object" || Array.isArray(payload)) return false;
+  const choices = (payload as { readonly choices?: unknown }).choices;
+  if (!Array.isArray(choices)) return false;
+  const choice = choices[0];
+  if (choice === null || typeof choice !== "object" || Array.isArray(choice)) return false;
+  return (choice as { readonly finish_reason?: unknown }).finish_reason === "length";
+}
+
 function fromChat(provider: ByokModelProviderName, payload: unknown): ModelTurnResult {
+  if (lengthTruncatedChat(payload)) throw new ProviderInvocationError("invalid-response");
   const parsed = chatResponse.safeParse(payload);
   const choice = parsed.success ? parsed.data.choices[0] : undefined;
   if (!parsed.success || !choice || (provider !== "mistral" &&

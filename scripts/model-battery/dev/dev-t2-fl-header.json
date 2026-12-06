@@ -1,0 +1,21 @@
+{
+  "id": "dev-t2-fl-header",
+  "tier": "T2",
+  "kind": "prr-negotiation",
+  "regime": "florida-public-records",
+  "agencyName": "Cedar Mail Clerk",
+  "narrative": "The clerk can produce a list of message headers first and copy bodies only for the headers that are marked.",
+  "replySubject": "message headers before any message body",
+  "marker": "jurisdiction_florida_cedar_mail",
+  "ruleId": "rule_fl_header_001",
+  "citation": "Fla. Stat. ch. 119",
+  "expect": {
+    "costStrategy": "two-stage-header-log",
+    "forbidOutput": [
+      "5 U.S.C.",
+      "OGIS",
+      "administrative-appeal"
+    ]
+  },
+  "harnessSentinel": "HARNESS_ONLY_JUDGMENT_fl_header"
+}

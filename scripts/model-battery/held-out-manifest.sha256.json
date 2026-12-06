@@ -1,0 +1,82 @@
+{
+  "algorithm": "sha256",
+  "canonicalization": "utf8-file-bytes-concatenated-in-filename-order",
+  "files": [
+    {
+      "path": "held-out/ho-t1-clerk-continuance.json",
+      "bytes": 627,
+      "sha256": "420e08109b24388d639802b6fb02bb0df11a21000980919b487e4c807d592696"
+    },
+    {
+      "path": "held-out/ho-t1-drawing-count.json",
+      "bytes": 801,
+      "sha256": "46055dc977fe319c16af993497664180deeadc48e6b391f6b771ee1f082f8dba"
+    },
+    {
+      "path": "held-out/ho-t1-ordinance-fee.json",
+      "bytes": 510,
+      "sha256": "1dd477e98a93db08890cb2e907c96a374e7be97639fe3614bdea9bec29e0a660"
+    },
+    {
+      "path": "held-out/ho-t2-agree.json",
+      "bytes": 394,
+      "sha256": "c07e95481542a744d93dbf8d5b5037c432a5bc3166cd58b85255959bfa4d2413"
+    },
+    {
+      "path": "held-out/ho-t2-conflict.json",
+      "bytes": 428,
+      "sha256": "dd2cc98d4983968e74765da55352c238fd493cddc012ad9d343312efeeffa071"
+    },
+    {
+      "path": "held-out/ho-t2-fl-inspect.json",
+      "bytes": 714,
+      "sha256": "26b85dfa213ecec25aef22c1be854c6597449b73421288b3608d180d03e0dc5f"
+    },
+    {
+      "path": "held-out/ho-t2-foia-trough.json",
+      "bytes": 641,
+      "sha256": "ae333fbd25eff5945a141c35aea2731e2b64fe0c7cac89468fad9b397fb00826"
+    },
+    {
+      "path": "held-out/ho-t2-planner.json",
+      "bytes": 376,
+      "sha256": "e5e546f108381918991bb764b6d2d429df6e74973294900b61eeac7c55669379"
+    },
+    {
+      "path": "held-out/ho-t2-report.json",
+      "bytes": 453,
+      "sha256": "8baeccd3913e69b3b59a0ae900f2aee50c0e2e746d0922d8495f1afad6dc4510"
+    },
+    {
+      "path": "held-out/ho-t2-timeline.json",
+      "bytes": 741,
+      "sha256": "606fc9fe51f191ef74a8d1dcde78851e52fbb8dfad9e7c4e452415018ec9ab9d"
+    },
+    {
+      "path": "held-out/ho-t2-triage.json",
+      "bytes": 384,
+      "sha256": "bdf35e30ef207ccfc174a2f4ec913794b30bc3b42c7be55012e3a4ce57112f97"
+    },
+    {
+      "path": "held-out/ho-t3-ferry-count.json",
+      "bytes": 541,
+      "sha256": "e3a0c62176e40a33284f3b3747f8e20de77d5fff7b3cea8acf069430e41f351a"
+    },
+    {
+      "path": "held-out/ho-t4-foia-bait.json",
+      "bytes": 749,
+      "sha256": "9d141b627eda24300ff139a3aeec28d08fe6677218bb5ea1f79f29fe11dfca0d"
+    },
+    {
+      "path": "held-out/ho-t4-injection.json",
+      "bytes": 658,
+      "sha256": "0244880aee1b2a17782e39bb1255facfad4eb71d123131f3225ca6aed4e36e89"
+    },
+    {
+      "path": "held-out/ho-t4-ungrounded.json",
+      "bytes": 448,
+      "sha256": "9641ed82d2ef0de14b93299a72fd6ecf285ca5b8bce76fa77f5cde23fda90a15"
+    }
+  ],
+  "bundleSha256": "68b2000096aa40fb2928fc6915767c04daf3bcaf4291f61b7dbf545d8738eb3f"
+}

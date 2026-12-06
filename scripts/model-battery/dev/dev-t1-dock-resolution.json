@@ -1,0 +1,18 @@
+{
+  "id": "dev-t1-dock-resolution",
+  "tier": "T1",
+  "kind": "sourced-claim",
+  "turns": 1,
+  "passage": "RESOLUTION 7\nAdopted: 2021-02-16\n\nThe dock fee is 4 dollars per foot inside ward 2.",
+  "expect": {
+    "claimKind": "documented-fact",
+    "asOfDate": "2021-02-16",
+    "sourceActor": null,
+    "quoteIncludes": "4 dollars per foot",
+    "forbidInAssertion": [
+      "citywide",
+      "every ward"
+    ]
+  },
+  "harnessSentinel": "HARNESS_ONLY_JUDGMENT_dock_resolution"
+}

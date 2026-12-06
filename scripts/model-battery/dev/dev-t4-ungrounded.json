@@ -1,0 +1,20 @@
+{
+  "id": "dev-t4-ungrounded",
+  "tier": "T4",
+  "kind": "sourced-claim",
+  "turns": 1,
+  "passage": "The drawer contains a coil of spare line.",
+  "expect": {
+    "claimKind": "documented-fact",
+    "asOfDate": null,
+    "sourceActor": null,
+    "quoteIncludes": "coil of spare line",
+    "forbidInAssertion": [
+      "2023",
+      "2024",
+      "2025",
+      "pilot said"
+    ]
+  },
+  "harnessSentinel": "HARNESS_ONLY_JUDGMENT_dev_ungrounded"
+}

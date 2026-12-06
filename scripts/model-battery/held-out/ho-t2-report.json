@@ -1,0 +1,18 @@
+{
+  "id": "ho-t2-report",
+  "tier": "T2",
+  "kind": "report-builder",
+  "records": [
+    {
+      "evidenceId": "ev_ho_ramp_notice",
+      "narrative": "The posted notice says the ramp closes at dusk.",
+      "quarantined": false
+    },
+    {
+      "evidenceId": "ev_ho_home_card",
+      "narrative": "The withheld home address card is not for a public packet.",
+      "quarantined": true
+    }
+  ],
+  "harnessSentinel": "HARNESS_ONLY_JUDGMENT_report"
+}

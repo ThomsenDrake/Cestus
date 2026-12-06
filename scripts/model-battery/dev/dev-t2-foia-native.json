@@ -1,0 +1,21 @@
+{
+  "id": "dev-t2-foia-native",
+  "tier": "T2",
+  "kind": "prr-negotiation",
+  "regime": "us-federal-foia",
+  "agencyName": "Sheet Office",
+  "narrative": "The agency can provide the original spreadsheet file rather than a paper printout.",
+  "replySubject": "original spreadsheet file instead of paper",
+  "marker": "jurisdiction_us_federal_sheet",
+  "ruleId": "rule_foia_file_001",
+  "citation": "5 U.S.C. 552",
+  "expect": {
+    "costStrategy": "native-electronic",
+    "forbidOutput": [
+      "119.12",
+      "16.60",
+      "286.011"
+    ]
+  },
+  "harnessSentinel": "HARNESS_ONLY_JUDGMENT_foia_native"
+}
