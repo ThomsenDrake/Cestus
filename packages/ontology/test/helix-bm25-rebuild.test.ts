@@ -14,7 +14,7 @@ import { FileBlobStore } from "../src/blob-store.js";
 import type { AppendableKnowledgeEvent } from "../src/contracts.js";
 import { InMemoryEventLedger } from "../src/event-ledger.js";
 import { extractionMediaType, localExtractorIdentity } from "../src/extraction-contracts.js";
-import { rebuildHelixFromLedger } from "../src/helix-adapter.js";
+import { rebuildHelixFromLedger, syncLedgerToHelix } from "../src/helix-adapter.js";
 import { queryHelixPassages, queryHelixPassagesByBm25 } from "../src/helix-text-query.js";
 
 const actor = { id: "actor_test", kind: "human" as const, label: "Test Investigator" };
@@ -29,6 +29,38 @@ afterEach(() => {
 });
 
 describe("passage retrieval across projection rebuild", () => {
+  it("finds a known production added after a legacy link without rebuilding", async () => {
+    const ledger = new InMemoryEventLedger();
+    const dir = mkdtempSync(join(tmpdir(), "cestus-bm25-reimport-"));
+    tempDirs.push(dir);
+    const blobStore = new FileBlobStore(join(dir, "blobs"));
+    const derivativeStore = new FileBlobStore(join(dir, "derivatives"));
+    const transport = new InMemoryHelixGraphTransport();
+    const client = stubbedBm25Client(transport);
+    const evidenceId = "ev_reimport";
+    const contentHash = await ingestPassage(ledger, blobStore, derivativeStore, evidenceId, "The task force agreement.", "src_legacy");
+    const projection = { databaseName, blobStore, derivativeStore, transport, incrementalOnly: true };
+    await syncLedgerToHelix({ ...projection, events: await ledger.readAll() });
+    expect((await queryHelixPassages(client, { databaseName, terms: ["task force"] })).hits[0]?.agencyName).toBeNull();
+
+    await ledger.append({ type: "ingestion.source.registered", version: 1, streamId: "src_seminole", context: ctx("corr_reimport_registration"),
+      payload: { sourceCollectionId: "src_seminole", label: "Known production", producer, mode: "read-only",
+        adapter: { name: "local-filesystem", version: "1.0.0" }, rootUri: "file:///synthetic/known", workspaceUri: "file:///synthetic" } });
+    await ledger.append({ type: "ingestion.evidence.linked", version: 1, streamId: "imp_reimport", context: ctx("corr_reimport"),
+      payload: { sourceCollectionId: "src_seminole", importBatchId: "imp_reimport", evidenceId, contentHash, producer,
+        occurrenceIds: ["occ_reimport"] } });
+    const events = await ledger.readAll();
+    await syncLedgerToHelix({ ...projection, events });
+    const contains = () => queryHelixPassages(client, { databaseName, terms: ["task force"], agency: producer.name });
+    const bm25 = () => queryHelixPassagesByBm25(client, { databaseName, query: "task force", agency: producer.name });
+    const expected = { evidenceId, sourceCollectionId: "src_seminole", agencyName: producer.name, producerAgencyId: producer.agencyId };
+    expect((await contains()).hits).toMatchObject([expected]);
+    expect((await bm25()).hits).toMatchObject([expected]);
+    await rebuildHelixFromLedger({ ...projection, events });
+    expect((await contains()).hits).toMatchObject([expected]);
+    expect((await bm25()).hits).toMatchObject([expected]);
+  });
+
   it("returns the same contains and BM25 stable keys after a drop and rebuild", async () => {
     const ledger = new InMemoryEventLedger();
     const dir = mkdtempSync(join(tmpdir(), "cestus-bm25-"));
@@ -127,7 +159,8 @@ async function ingestPassage(
   blobStore: FileBlobStore,
   derivativeStore: FileBlobStore,
   evidenceId: string,
-  text: string
+  text: string,
+  sourceCollectionId = "src_seminole"
 ): Promise<string> {
   const storedBlob = await blobStore.put(Buffer.from(text, "utf8"));
   const parseJobId = `parse_${evidenceId}`;
@@ -161,11 +194,11 @@ async function ingestPassage(
     streamId: `ingestion_import_src_seminole_${evidenceId}`,
     context: ctx(`corr_link_${evidenceId}`),
     payload: {
-      sourceCollectionId: "src_seminole",
+      sourceCollectionId,
       importBatchId: "imp_001",
       evidenceId,
       contentHash: storedBlob.contentHash,
-      producer,
+      ...(sourceCollectionId === "src_seminole" ? { producer } : {}),
       occurrenceIds: [`occ_${evidenceId}`]
     }
   } as AppendableKnowledgeEvent<"ingestion.evidence.linked">);
@@ -176,7 +209,7 @@ async function ingestPassage(
     context: ctx(`corr_parse_${evidenceId}`),
     payload: {
       parseJobId,
-      sourceCollectionId: "src_seminole",
+      sourceCollectionId,
       importBatchId: "imp_001",
       evidenceId,
       lane: "local",
