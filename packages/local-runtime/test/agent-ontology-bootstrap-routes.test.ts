@@ -306,7 +306,7 @@ describe("ontology-bootstrap agent routes", () => {
     expect(response.body).not.toContain("privateRawValue");
   });
 
-  it("launches and reads a resident ontology-bootstrap run without approval decisions", async () => {
+  it("marks bootstrap launch deprecated and reads the stored run after restart without approval decisions", async () => {
     handler = createLocalRuntimeHttpHandler({
       config,
       actor: { id: "actor_route_owner", kind: "human", label: "Route Owner" },
@@ -330,6 +330,7 @@ describe("ontology-bootstrap agent routes", () => {
     });
 
     expect(launch.status).toBe(200);
+    expect(launch.headers?.deprecation).toBe("@1796515200");
     const body = JSON.parse(launch.body);
     expect(body).toMatchObject({
       schemaVersion: "agent-ontology-bootstrap-route.v1",
@@ -343,17 +344,28 @@ describe("ontology-bootstrap agent routes", () => {
     expect(JSON.stringify(body)).not.toMatch(/api key|authorization|bearer|password|secret/i);
     expect(JSON.stringify(body)).not.toContain(sourceRoot);
 
+    await handler.close();
+    handler = createLocalRuntimeHttpHandler({
+      config,
+      actor: { id: "actor_route_owner", kind: "human", label: "Route Owner" },
+      now: () => "2026-07-08T16:00:00.000Z",
+      agentRuntimeFactory: ontologyBootstrapRouteRuntimeFactory
+    });
+    const eventsBeforeRead = await eventTypes(config);
     const read = await handler({
       method: "GET",
       url: "/api/agent/specialists/ontology-bootstrap/runs/run_ontology_bootstrap_route"
     });
     expect(read.status).toBe(200);
+    expect(read.headers?.deprecation).toBeUndefined();
     expect(JSON.parse(read.body)).toMatchObject({
       schemaVersion: "agent-ontology-bootstrap-route.v1",
       runId: "run_ontology_bootstrap_route",
       taskId: "task_ontology_bootstrap_route",
       pendingApprovalToolRequestIds: ["toolreq_ontology_bootstrap_raw_import_approval"]
     });
+    expect(JSON.parse(read.body).reviewBundleHash).toBe(body.reviewBundleHash);
+    expect(await eventTypes(config)).toEqual(eventsBeforeRead);
 
     const status = await handler({ method: "GET", url: "/api/agent/status" });
     expect(JSON.parse(status.body).runs.map((run: { readonly runId: string }) => run.runId)).toContain(
