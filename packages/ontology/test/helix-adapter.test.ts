@@ -251,7 +251,7 @@ describe("ontology helix adapter", () => {
     expect((await ledger.readAll()).length).toBe(events.length);
   });
 
-  it("keeps a completed derivative when a later parse job fails", async () => {
+  it("syncs a completed retry without rebuilding and favors it over failed parse jobs", async () => {
     const ledger = new InMemoryEventLedger();
     const { blobStore, derivativeStore } = makeStores();
     const rawBytes = Buffer.from("Visible agreement text\n", "utf8");
@@ -273,6 +273,19 @@ describe("ontology helix adapter", () => {
       payload: { evidenceId: "ev_keep_001", source: { kind: "file", label: "keep.pdf" }, contentHash: storedBlob.contentHash, mediaType: "application/pdf", sizeBytes: storedBlob.sizeBytes }
     } as AppendableKnowledgeEvent<"evidence.ingested">);
     await ledger.append({
+      type: "ingestion.parse.failed", version: 1, streamId: "ingestion_parse_parse_retry_001", context: ctx("corr_initial_failure"),
+      payload: {
+        parseJobId: "parse_local_001", sourceCollectionId: "src_keep", importBatchId: "imp_keep", evidenceId: "ev_keep_001",
+        lane: "local", parser: { ...localExtractorIdentity }, failedAt: "2026-11-28T00:01:00.000Z",
+        message: "Synthetic first attempt failed.", retryable: true
+      }
+    } as AppendableKnowledgeEvent<"ingestion.parse.failed">);
+    const transport = new InMemoryHelixGraphTransport();
+    const sync = async () => syncLedgerToHelix({
+      transport, databaseName: "ws_keep", events: await ledger.readAll(), blobStore, derivativeStore
+    });
+    await sync();
+    await ledger.append({
       type: "ingestion.parse.completed", version: 1, streamId: "ingestion_parse_parse_local_001", context: ctx("corr_keep_parse"),
       payload: {
         parseJobId: "parse_local_001", sourceCollectionId: "src_keep", importBatchId: "imp_keep", evidenceId: "ev_keep_001",
@@ -288,8 +301,11 @@ describe("ontology helix adapter", () => {
         message: "Mistral OCR response failed validation. No derivative was published.", retryable: false
       }
     } as AppendableKnowledgeEvent<"ingestion.parse.failed">);
-    const transport = new InMemoryHelixGraphTransport();
     const events = await ledger.readAll();
+    const synced = await sync();
+    expect(synced.documents[0]).toMatchObject({ extractionStatus: "extracted" });
+    const syncedRead = await readOntologyWorkspaceFromHelix({ transport, databaseName: "ws_keep", ledger });
+    expect(syncedRead.documents?.[0]).toMatchObject({ extractionStatus: "extracted" });
     await rebuildHelixFromLedger({ transport, databaseName: "ws_keep", events, blobStore, derivativeStore });
     const dto = await readOntologyWorkspaceFromHelix({ transport, databaseName: "ws_keep", ledger });
     expect(dto.documents?.[0]).toMatchObject({ evidenceId: "ev_keep_001", extractionStatus: "extracted", passageCount: 1 });
