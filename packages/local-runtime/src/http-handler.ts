@@ -229,7 +229,7 @@ export function createLocalRuntimeHttpHandler(
       ledger: mount.workspace.ledger, derivativeStore: mount.workspace.derivativeStore, workspaceId: mount.workspace.workspaceId,
       resolveComparison: (caseIds, actor) => resolveCaseComparison(mount.workspace, actor, caseIds, readKnowledge),
       resolveSelection: (selection, actor) => resolveExternalDocumentSelection(mount.workspace, actor, selection),
-      ...(readKnowledge && syncWorkspace ? { afterLedgerCommit: () => syncWorkspace(mount.workspace) } : {})
+      ...((readKnowledge || specialistGraph) && syncWorkspace ? { afterLedgerCommit: () => syncWorkspace(mount.workspace) } : {})
     });
     await service.recoverInterrupted();
     return service;
