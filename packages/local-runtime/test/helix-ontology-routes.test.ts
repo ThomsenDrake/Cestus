@@ -328,6 +328,56 @@ describe("Helix-backed ontology HTTP routes (Milestone 2)", () => {
         caseIds: ["case_synthetic"], supporting: [], contradicting: [], citations: [] }
     })).toMatchObject({ ok: true, helixSync: { ok: true, stale: false } });
 
+    const originalEvidenceId = ingestedEvent.payload.evidenceId;
+    await api("/api/evidence/governance-reviews", { evidenceRef: originalEvidenceId,
+      tag: "public_safe", action: "remove", rationale: "Original name is local-only." }, 201);
+    const aliasRoot = join(dir, "alias");
+    mkdirSync(aliasRoot);
+    writeFileSync(join(aliasRoot, "alias.txt"), "Facility Alpha is another name for the facility.\n", "utf8");
+    const aliasBatch = { sourceCollectionId: "src_alias", scanBatchId: "scan_alias" };
+    await api("/api/ingestion/sources", { sourceCollectionId: aliasBatch.sourceCollectionId,
+      label: "Synthetic alias production", rootUri: pathToFileURL(aliasRoot).href, sourceRoot: aliasRoot });
+    await api("/api/ingestion/scans/dry-run", aliasBatch);
+    const aliasImport = { ...aliasBatch, importBatchId: "imp_alias" };
+    await api("/api/ingestion/imports/approve", aliasImport);
+    await api("/api/ingestion/imports/run", aliasImport);
+    await api("/api/ingestion/parse/run", { sourceCollectionId: aliasBatch.sourceCollectionId });
+    const aliasEvidenceId = (await api("/api/ontology/workspace")).documents
+      .find((doc: { evidenceId: string }) => doc.evidenceId !== originalEvidenceId).evidenceId;
+    const aliasCitations = (await api(`/api/evidence/${aliasEvidenceId}/content`)).citations;
+    const alias = { ...proposal, assertionId: "as_facility_alias", mentionId: "mention_facility_alias",
+      value: { type: "string", value: "Facility Alpha" }, evidence: aliasCitations };
+    const command = async (decision: Record<string, unknown>) => api("/api/ontology/commands",
+      { expectedRevision: (await api("/api/ontology/knowledge")).revision, ...decision });
+    await command({ decisionId: "propose_alias", action: "propose", proposals: [alias] });
+    const aliasProposal = (await api("/api/ontology/knowledge")).proposals
+      .find((item: { assertionId: string }) => item.assertionId === alias.assertionId);
+    await command({ decisionId: "accept_alias", action: "review",
+      reviews: [{ assertionId: alias.assertionId, proposalEventId: aliasProposal.proposalEventId,
+        action: "accept", rationale: "Reviewed alternate name.", entityId: "ent_facility" }]
+    });
+    const aliasLedger = new SQLiteEventLedger(ledgerPath);
+    try {
+      await rebuildHelixFromLedger({ transport, databaseName: "ws_helix_m2", events: await aliasLedger.readAll(),
+        blobStore, derivativeStore: new FileBlobStore(join(rootDir, "derivatives")) });
+    } finally {
+      aliasLedger.close();
+    }
+    await command({ decisionId: "include_alias", action: "membership", caseId: "case_synthetic",
+      targetKind: "knowledge", targetId: alias.assertionId, included: true });
+    await api("/api/evidence/initial-classification", { evidenceRef: aliasEvidenceId,
+      tag: "public_safe", rationale: "The synthetic alias is transferable." }, 201);
+    expect((await api("/api/ontology/knowledge")).entities).toEqual([
+      expect.objectContaining({ entityId: "ent_facility", canonicalLabel: "Facility A" })
+    ]);
+    expect((await api("/api/investigation")).context?.entities).toEqual([
+      { entityId: "ent_facility", canonicalLabel: "Facility Alpha", entityType: "organization" }
+    ]);
+    await api("/api/evidence/governance-reviews", { evidenceRef: originalEvidenceId,
+      tag: "public_safe", action: "add", rationale: "Restore the synthetic original transfer review." }, 201);
+    await api("/api/evidence/governance-reviews", { evidenceRef: aliasEvidenceId,
+      tag: "credential_risk", action: "add", rationale: "Revoke access to the synthetic alias." }, 201);
+
     duringGraphRead = async () => {
       await api("/api/evidence/governance-reviews", { evidenceRef: ingestedEvent.payload.evidenceId,
         tag: "credential_risk", action: "add", rationale: "Synthetic transfer revocation." }, 201);

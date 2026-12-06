@@ -64,11 +64,16 @@ export function createKnowledgeGraphGateway(
         ])));
       });
       const accepted = new Set(proposals.filter(p => p.reviewState === "accepted").map(p => p.assertionId));
+      const graphBindings = authorized.bindings.filter(binding => accepted.has(binding.assertionId) &&
+        mentions.some(row => row.fromStableKey === `mention:${binding.mentionId}` &&
+          row.toStableKey === `entity:${binding.entityId}` && row.properties.assertionId === binding.assertionId));
       const entityById = new Map(entities.map(row => [row.properties.entityId, row]));
       const namedEntities = authorized.entities.filter(entity => {
         const node = entityById.get(entity.entityId);
-        return node?.properties.canonicalLabel === entity.canonicalLabel && node.properties.entityType === entity.entityType &&
-          entity.assertionIds.some(id => accepted.has(id) || !authorized.proposals.some(p => p.assertionId === id));
+        return node?.stableKey === `entity:${entity.entityId}` && node.properties.entityType === entity.entityType &&
+          (graphBindings.some(binding => binding.entityId === entity.entityId && binding.label === entity.canonicalLabel) ||
+            (node.properties.canonicalLabel === entity.canonicalLabel &&
+              entity.assertionIds.some(id => accepted.has(id) || !authorized.proposals.some(p => p.assertionId === id))));
       });
       const entityIds = new Set(namedEntities.map(entity => entity.entityId));
       const cases = authorized.cases.filter(matter => matters.some(row =>
@@ -86,9 +91,7 @@ export function createKnowledgeGraphGateway(
         return target && event && memberships.some(row => row.stableKey === `membership:${event.id}` &&
           row.fromStableKey === `matter:${member.caseId}` && row.toStableKey === target);
       });
-      const bindings = authorized.bindings.filter(binding => accepted.has(binding.assertionId) && entityIds.has(binding.entityId) &&
-        mentions.some(row => row.fromStableKey === `mention:${binding.mentionId}` &&
-          row.toStableKey === `entity:${binding.entityId}` && row.properties.assertionId === binding.assertionId));
+      const bindings = graphBindings.filter(binding => entityIds.has(binding.entityId));
       const allowedBindings = new Set(bindings.map(binding => binding.mentionId));
       return {
         ...authorized,
