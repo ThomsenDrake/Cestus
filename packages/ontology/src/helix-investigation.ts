@@ -129,10 +129,10 @@ export async function findCrossAgencyBridges(scope: InvestigativeReadScope, quer
     for (const row of rows) {
       const candidate = await verify(row);
       if (candidate === undefined) continue;
-      const { kind, normalizedValue, source } = candidate;
+      const { kind, normalizedValue, sources } = candidate;
       const key = JSON.stringify([kind, normalizedValue]);
       const group = groups.get(key) ?? { kind, normalizedValue, sources: [] };
-      group.sources.push(source);
+      for (const source of sources) group.sources.push(source);
       groups.set(key, group);
     }
     const hits = [...groups.values()].filter(group =>
@@ -158,13 +158,19 @@ function bridgeVerifier(scope: InvestigativeReadScope, events: readonly Knowledg
   const proposals = new Map(knowledge.proposals.map(item => [item.assertionId, item]));
   const bindings = new Map(knowledge.bindings.map(item => [item.mentionId, item]));
   const originals = new Map<string, Extract<KnowledgeEvent, { type: "evidence.ingested" }>>();
-  const productions = new Map<string, string>();
+  const productions = new Map<string, Map<string, Set<string>>>();
   const agencies = new Map<string, string>();
   const extractions = new Map<string, Extract<KnowledgeEvent, { type: "ingestion.parse.completed" }>>();
   for (const event of events) {
     if (event.type === "evidence.ingested") originals.set(event.payload.evidenceId, event);
-    if (event.type === "ingestion.evidence.linked" && !productions.has(event.payload.evidenceId))
-      productions.set(event.payload.evidenceId, event.payload.sourceCollectionId);
+    if (event.type === "ingestion.evidence.linked") {
+      const { evidenceId, sourceCollectionId, contentHash } = event.payload;
+      const byHash = productions.get(evidenceId) ?? new Map<string, Set<string>>();
+      const collections = byHash.get(contentHash) ?? new Set<string>();
+      collections.add(sourceCollectionId);
+      byHash.set(contentHash, collections);
+      productions.set(evidenceId, byHash);
+    }
     if (event.type === "ingestion.source.registered" || event.type === "ingestion.source.label.updated")
       agencies.set(event.payload.sourceCollectionId, event.payload.label);
     if (event.type === "ingestion.parse.completed")
@@ -193,9 +199,12 @@ function bridgeVerifier(scope: InvestigativeReadScope, events: readonly Knowledg
     const value = bridgeValue(proposal, p.role, citation, index);
     if (!value || p.kind !== value.kind || p.normalizedValue !== normalizeBridgeValue(value.kind, value.value))
       throw new Error("Helix bridge value is not grounded by its citation.");
-    const sourceCollectionId = productions.get(citation.evidenceId);
-    const agency = sourceCollectionId === undefined ? undefined : agencies.get(sourceCollectionId);
-    if (!sourceCollectionId || !agency || !normalizeBridgeValue("organization", agency)) return undefined;
+    const producers = [...(productions.get(citation.evidenceId)?.get(citation.sourceContentHash) ?? [])].sort()
+      .flatMap(sourceCollectionId => {
+        const agency = agencies.get(sourceCollectionId);
+        return agency && normalizeBridgeValue("organization", agency) ? [{ sourceCollectionId, agency }] : [];
+      });
+    if (!producers.length) return undefined;
     const original = originals.get(citation.evidenceId);
     const extraction = extractions.get(JSON.stringify([citation.evidenceId, citation.extractionId]));
     if (!original || original.payload.contentHash !== citation.sourceContentHash ||
@@ -223,13 +232,13 @@ function bridgeVerifier(scope: InvestigativeReadScope, events: readonly Knowledg
       throw new Error("Helix bridge quote and locator do not match the canonical passage.");
     const mentionId = value.kind !== "date" ? proposal.mentionId ?? null : null;
     const binding = mentionId === null ? undefined : bindings.get(mentionId);
-    const source: BridgeSource = {
-      assertionId: proposal.assertionId, reviewState: proposal.reviewState, agency, sourceCollectionId, value: value.value, mentionId,
+    const sources = producers.map((producer): BridgeSource => ({
+      ...producer, assertionId: proposal.assertionId, reviewState: proposal.reviewState, value: value.value, mentionId,
       boundEntityId: binding?.assertionId === proposal.assertionId ? binding.entityId : null,
       evidenceId: citation.evidenceId, contentHash: sourceContentHash, extractionId: citation.extractionId,
       locator: citation.locator, quote: citation.quote
-    };
-    return { kind: value.kind, normalizedValue: normalizeBridgeValue(value.kind, value.value), source };
+    }));
+    return { kind: value.kind, normalizedValue: normalizeBridgeValue(value.kind, value.value), sources };
   };
 }
 
