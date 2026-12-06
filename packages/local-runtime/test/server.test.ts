@@ -26,6 +26,35 @@ afterEach(async () => {
 });
 
 describe("startLocalRuntimeServer", () => {
+  it("serves the bootstrap launch deprecation header alongside HTTP security headers", async () => {
+    const workspaceRoot = tempDir();
+    createPortableWorkspace({
+      rootDir: workspaceRoot,
+      workspaceId: "ws_bootstrap_deprecation_server",
+      label: "Bootstrap deprecation server",
+      createdBy: "server-test",
+      createdAt: "2026-07-07T00:20:00.000Z"
+    });
+    const handle = await startTestServer(portableWorkspaceConfig(workspaceRoot));
+
+    const response = await fetch(`http://127.0.0.1:${serverPort(handle)}/api/agent/specialists/ontology-bootstrap/runs`, {
+      method: "POST",
+      headers: {
+        authorization: "Bearer secret-local-token",
+        "content-type": "application/json"
+      },
+      body: "{}"
+    });
+
+    expect(response.status).toBe(400);
+    expect(response.headers.get("content-type")).toBe("application/json; charset=utf-8");
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    expect(response.headers.get("referrer-policy")).toBe("no-referrer");
+    expect(response.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(response.headers.get("x-frame-options")).toBe("DENY");
+    expect(response.headers.get("deprecation")).toBe("@1796515200");
+  });
+
   it("accepts browser-normalized IPv6 loopback origins", async () => {
     const base = authRequiredConfig();
     const handle = await startTestServer({ ...base, http: { ...base.http, host: "0:0:0:0:0:0:0:1" } });
