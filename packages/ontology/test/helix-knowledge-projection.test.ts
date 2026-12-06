@@ -621,7 +621,7 @@ describe("version-2 knowledge projection", () => {
       await rebuildHelixFromLedger({ ...input, transport: rebuilt });
       expect(await graphSnapshot(rebuilt)).toEqual(snapshot);
     }
-    await expectRebuildParity(true);
+    await expectRebuildParity();
     const entity = (await writer.findNodesByLabel("Person")).find((node) => node.properties.entityId === "ent_sync_ada");
     expect(String(entity?.properties.acceptedFactsJson)).toContain("\"value\":48");
 

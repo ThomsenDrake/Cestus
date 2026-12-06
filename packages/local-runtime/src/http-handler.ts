@@ -8,8 +8,9 @@ import {
 } from "../../ontology/src/helix-adapter.js";
 import type { OntologyWorkspaceReadDto } from "../../ontology/src/ontology-workspace-read.js";
 import type { EventLedger } from "../../ontology/src/event-ledger.js";
-import { createIngestionRuntime } from "../../ingestion/src/runtime.js";
+import { createIngestionRuntime, runAfterLedgerCommit, type CreateIngestionRuntimeInput } from "../../ingestion/src/runtime.js";
 import { handleInvestigationHttpRoute, resolveCaseComparison } from "./investigation-http-routes.js";
+import { createKnowledgeGraphGateway } from "./knowledge-graph-gateway.js";
 import type { KnowledgeEvent } from "../../ontology/src/contracts.js";
 import { type ActorRef, type CreateDraftRequestInput } from "../../prr/src/draft-events.js";
 import type { DeadlineCalculator, PrrRuntimeNow } from "../../prr/src/runtime.js";
@@ -118,16 +119,6 @@ export function createLocalRuntimeHttpHandler(
       : { residentIdentityBootstrapForTest: input.residentIdentityBootstrapForTest })
   });
   const humanMountResolver = humanIngestionMountResolver(handle, input.actor);
-  const documentProcessing = humanMountResolver?.resolve({}).then(async mount => {
-    if (!mount.ok) return undefined;
-    const service = createDocumentProcessingService({
-      ledger: mount.workspace.ledger, derivativeStore: mount.workspace.derivativeStore, workspaceId: mount.workspace.workspaceId,
-      resolveComparison: (caseIds, actor) => resolveCaseComparison(mount.workspace, actor, caseIds),
-      resolveSelection: (selection, actor) => resolveExternalDocumentSelection(mount.workspace, actor, selection)
-    });
-    await service.recoverInterrupted();
-    return service;
-  }).catch(() => undefined);
   const seedEvents = input.seedEvents ?? prrWorkspaceSeedEvents;
   const runtimeNow = localRuntimeNow(input.now);
   const sourcedInvestigationExecution = createMountedSourcedInvestigationExecutionPort({
@@ -205,32 +196,47 @@ export function createLocalRuntimeHttpHandler(
   const helixTransport = input.helixTransportForTest ?? ownedHelixTransport;
   const resolveHelixDatabaseName = (workspace?: MountedWorkspace): string =>
     input.config.helix?.databaseName ?? workspace?.workspaceId ?? handle.mountedWorkspace?.workspaceId ?? "cestus";
+  const readKnowledge = input.config.helix?.primaryReads && helixTransport
+    ? createKnowledgeGraphGateway(helixTransport, resolveHelixDatabaseName) : undefined;
+  const syncProjection = helixTransport === undefined ? undefined :
+    async (workspace: MountedWorkspace, incrementalOnly: boolean) => {
+      const synced = await syncLedgerToHelix({
+        transport: helixTransport,
+        databaseName: resolveHelixDatabaseName(workspace),
+        events: await workspace.ledger.readAll(),
+        blobStore: workspace.blobStore,
+        derivativeStore: workspace.derivativeStore,
+        incrementalOnly
+      });
+      return {
+        ok: true as const, stale: false as const, databaseName: synced.databaseName,
+        endpoint: synced.endpoint, ledgerEventCount: synced.ledgerEventCount
+      };
+    };
+  const afterLedgerCommit: CreateIngestionRuntimeInput["afterLedgerCommit"] =
+    syncProjection && ((workspace) => syncProjection(workspace, false));
+  const syncWorkspace = syncProjection === undefined ? undefined :
+    (workspace: MountedWorkspace) => runAfterLedgerCommit(mount => syncProjection(mount, true), workspace);
+  const documentProcessing = humanMountResolver?.resolve({}).then(async mount => {
+    if (!mount.ok) return undefined;
+    const service = createDocumentProcessingService({
+      ledger: mount.workspace.ledger, derivativeStore: mount.workspace.derivativeStore, workspaceId: mount.workspace.workspaceId,
+      resolveComparison: (caseIds, actor) => resolveCaseComparison(mount.workspace, actor, caseIds, readKnowledge),
+      resolveSelection: (selection, actor) => resolveExternalDocumentSelection(mount.workspace, actor, selection),
+      ...(readKnowledge && syncWorkspace ? { afterLedgerCommit: () => syncWorkspace(mount.workspace) } : {})
+    });
+    await service.recoverInterrupted();
+    return service;
+  }).catch(() => undefined);
   const effectiveIngestionRuntimeFactory: LocalIngestionRuntimeFactory | undefined =
     input.ingestionRuntimeFactory ??
-    (helixTransport === undefined
+    (afterLedgerCommit === undefined
       ? undefined
       : ({ mountedWorkspace, actor }) =>
           createIngestionRuntime({
             mountedWorkspace,
             actor,
-            afterLedgerCommit: async (workspace) => {
-              const databaseName = resolveHelixDatabaseName(workspace);
-              const events = await workspace.ledger.readAll();
-              const synced = await syncLedgerToHelix({
-                transport: helixTransport,
-                databaseName,
-                events,
-                blobStore: workspace.blobStore,
-                derivativeStore: workspace.derivativeStore
-              });
-              return {
-                ok: true,
-                stale: false,
-                databaseName: synced.databaseName,
-                endpoint: synced.endpoint,
-                ledgerEventCount: synced.ledgerEventCount
-              };
-            }
+            afterLedgerCommit
           }));
 
   const defaultOperatorStatusProviders = createDefaultOperatorStatusProviders({
@@ -314,6 +320,7 @@ export function createLocalRuntimeHttpHandler(
       const response = await handleIngestionHttpRoute({
         request,
         actor: input.actor,
+        syncWorkspace,
         ...(ingestionMountResolver === undefined ? {} : { ingestionMountResolver }),
         ...(effectiveIngestionRuntimeFactory === undefined
           ? {}
@@ -326,7 +333,7 @@ export function createLocalRuntimeHttpHandler(
 
     if (path === "/api/investigation" || path.startsWith("/api/investigation/")) {
       const mount = await humanMountResolver?.resolve({});
-      return handleInvestigationHttpRoute({request, actor: input.actor, workspace: mount?.ok ? mount.workspace : undefined, processing: await documentProcessing});
+      return handleInvestigationHttpRoute({request, actor: input.actor, workspace: mount?.ok ? mount.workspace : undefined, processing: await documentProcessing, syncWorkspace, readKnowledge});
     }
 
     if (path.startsWith("/api/document-processing/")) {
@@ -340,6 +347,7 @@ export function createLocalRuntimeHttpHandler(
         ledger: handle.ledger,
         actor: input.actor,
         mountedWorkspace: evidenceMount?.ok ? evidenceMount.workspace : undefined,
+        syncWorkspace,
         now: localRuntimeNow(input.now)
       });
       if (response !== undefined) {
@@ -350,7 +358,7 @@ export function createLocalRuntimeHttpHandler(
     if (path.startsWith("/api/ontology/")) {
       const knowledgeMount = await humanMountResolver?.resolve({});
       const knowledgeResponse = await handleKnowledgeHttpRoute({ request, actor: input.actor,
-        workspace: knowledgeMount?.ok ? knowledgeMount.workspace : undefined, processing: await documentProcessing });
+        workspace: knowledgeMount?.ok ? knowledgeMount.workspace : undefined, processing: await documentProcessing, syncWorkspace, readKnowledge });
       if (knowledgeResponse) return knowledgeResponse;
       const readAuthorized = input.ontologyReaderForTest !== undefined
         ? () => input.ontologyReaderForTest!({
@@ -390,7 +398,10 @@ export function createLocalRuntimeHttpHandler(
         return json(400, invalidDraftRequestBodyDiagnostic());
       }
 
-      return json(200, await handle.runtime.createDraftRequest(draftInput));
+      const result = await handle.runtime.createDraftRequest(draftInput);
+      const mount = syncWorkspace && result.committedEventIds.length ? await humanMountResolver?.resolve({}) : undefined;
+      const helixSync = mount?.ok ? await syncWorkspace?.(mount.workspace) : undefined;
+      return json(200, helixSync === undefined ? result : { ...result, helixSync });
     }
 
     if (request.method === "POST" && path === "/api/dev/seed-prr") {

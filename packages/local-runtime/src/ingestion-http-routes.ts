@@ -5,6 +5,7 @@ import type {
 } from "../../ingestion/src/mount-contract.js";
 import type { IngestionErrorCode, IngestionRuntimeError } from "../../ingestion/src/runtime-types.js";
 import type { LocalRuntimeRequest, LocalRuntimeResponse } from "./http-handler.js";
+import type { WorkspaceProjectionSync } from "./knowledge-http-routes.js";
 import {
   createResidentSourceBoundaryService,
   type ResidentSourceBoundaryService
@@ -29,6 +30,7 @@ export interface HandleIngestionHttpRouteInput {
   readonly actor: CreateIngestionRuntimeInput["actor"];
   readonly ingestionMountResolver?: IngestionWorkspaceMountResolver;
   readonly ingestionRuntimeFactory?: LocalIngestionRuntimeFactory;
+  readonly syncWorkspace?: WorkspaceProjectionSync | undefined;
 }
 
 export async function handleIngestionHttpRoute(
@@ -147,7 +149,13 @@ export async function handleIngestionHttpRoute(
   }
 
   try {
-    return json(200, await method(runtimePayload(route, payload.value, input.actor) as never));
+    const result = await method(runtimePayload(route, payload.value, input.actor) as never);
+    if (result.ok && (route.runtimeMethod === "dryRunScan" || route.runtimeMethod === "approveRawImport" ||
+        route.runtimeMethod === "approveProviderParsing")) {
+      const helixSync = await input.syncWorkspace?.(mount.workspace);
+      if (helixSync !== undefined) return json(200, { ...result, helixSync });
+    }
+    return json(200, result);
   } catch {
     return json(
       500,
