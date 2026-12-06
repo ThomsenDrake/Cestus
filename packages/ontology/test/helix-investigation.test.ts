@@ -71,7 +71,7 @@ function memoryStore() {
   };
 }
 
-async function fixture({ factDates = true, duplicatePersonCitation = false } = {}) {
+async function fixture({ factDates = true, duplicatePersonCitation = false, proposedName = false } = {}) {
   const ledger = new InMemoryEventLedger();
   const blobStore = memoryStore();
   const derivativeStore = memoryStore();
@@ -124,6 +124,10 @@ async function fixture({ factDates = true, duplicatePersonCitation = false } = {
         payload: { assertionId, proposalEventId: proposal.id, action: "accept", rationale: "Synthetic evidence review", decisionId: `accept_${assertionId}` } });
     };
     const person = `mention_${suffix}`;
+    if (proposedName && suffix !== "gamma") await accept({
+      kind: "entity", predicate: "name", mentionId: `proposed_${suffix}`, entityType: "person",
+      value: { type: "string", value: "2025" }
+    }, "proposed_name", undefined, false);
     await accept({ kind: "entity", predicate: "name", mentionId: person, entityType: "person",
       value: { type: "string", value: suffix === "beta" ? "ALEX SILVA" : "Alex Silva" },
       ...(suffix === "alpha" && duplicatePersonCitation ? { evidence: [citation, { ...citation, quote: "Alex Silva visited North Gate" }] } : {})
@@ -240,6 +244,23 @@ describe.runIf(Boolean(url))("Milestone 3 on pinned Helix", () => {
     expect(result.reviews.filter(review => review.signal === "unresolved").flatMap(review => [review.left.boundEntityId, review.right.boundEntityId])).toContain(null);
     await expect(findCrossAgencyBridges(scope(), { kinds, value: "2025", limit: 1 })).resolves.toMatchObject({ hits: [] });
     await expect(findCrossAgencyBridges(scope(), { kinds, limit: 1 })).resolves.toMatchObject({ truncated: true });
+  });
+
+  it("limits accepted bridge hits after removing proposed sources", async () => {
+    const original = input;
+    input = await fixture({ proposedName: true });
+    try {
+      await rebuild();
+      const query = { kinds: ["person"] as const, limit: 1 };
+      expect((await findCrossAgencyBridges(scope(), query)).hits[0]?.normalizedValue).toBe("2025");
+      const result = await findCrossAgencyBridges(scope(), { ...query, acceptedOnly: true });
+      expect(result.hits[0]?.normalizedValue).toBe("alex silva");
+      expect(result.hits[0]?.sources.map(source => source.reviewState)).toEqual(["accepted", "accepted"]);
+      expect(result.truncated).toBe(false);
+    } finally {
+      input = original;
+      await rebuild();
+    }
   });
 
   it("does a bounded multi-hop traversal and keeps payments, dates and unbound names out of employment", async () => {
