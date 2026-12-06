@@ -227,6 +227,7 @@ describe.runIf(Boolean(url))("Milestone 3 on pinned Helix", () => {
 
   it("returns exact, source-checkable hits for the three bridges and the contract extension", async () => {
     const result = await findCrossAgencyBridges(scope(), { kinds });
+    const events = await input.ledger.readAll();
     expect(result.hits.map(hit => [hit.kind, hit.normalizedValue, hit.sources.length])).toEqual([
       ["contract", "ct-15", 2], ["date", "2025-03-14", 2], ["facility", "north gate", 2], ["person", "alex silva", 3]
     ]);
@@ -241,6 +242,15 @@ describe.runIf(Boolean(url))("Milestone 3 on pinned Helix", () => {
     expect(result.reviews.map(review => review.signal)).toEqual(["same", "not-same", "unresolved", "unresolved", "unresolved"]);
     expect(result.hits.find(hit => hit.kind === "person")?.sources.find(source => source.evidenceId === "ev_gamma"))
       .toMatchObject({ reviewState: "proposed", boundEntityId: null });
+    const accepted = result.hits.find(hit => hit.kind === "person")!.sources.find(source => source.evidenceId === "ev_alpha")!;
+    const supports = events.filter(event =>
+      (event.type === "knowledge.proposed" && event.payload.assertionId === accepted.assertionId) ||
+      (event.type === "knowledge.reviewed" && event.payload.assertionId === accepted.assertionId && event.payload.action === "accept") ||
+      (event.type === "ingestion.source.registered" && event.payload.sourceCollectionId === accepted.sourceCollectionId) ||
+      (event.type === "ingestion.evidence.linked" && event.payload.sourceCollectionId === accepted.sourceCollectionId &&
+        event.payload.evidenceId === accepted.evidenceId));
+    expect(supports).toHaveLength(4);
+    expect(accepted.sourceEventIds).toEqual(expect.arrayContaining(supports.map(event => event.id)));
     expect(result.reviews.filter(review => review.signal === "unresolved").flatMap(review => [review.left.boundEntityId, review.right.boundEntityId])).toContain(null);
     await expect(findCrossAgencyBridges(scope(), { kinds, value: "2025", limit: 1 })).resolves.toMatchObject({ hits: [] });
     await expect(findCrossAgencyBridges(scope(), { kinds, limit: 1 })).resolves.toMatchObject({ truncated: true });
