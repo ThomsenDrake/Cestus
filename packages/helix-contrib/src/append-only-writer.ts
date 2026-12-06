@@ -9,9 +9,9 @@ import {
   isValidContentHash,
   provenanceRecordsEqual,
   sha256ContentHash,
-  validateProvenanceRecord,
+  validateElementProvenance,
   type ContentHash,
-  type ProvenanceRecord
+  type ElementProvenance
 } from "./provenance.js";
 import {
   prepareTextSpanNode,
@@ -27,6 +27,7 @@ export const PROVENANCE_PROPERTY_KEYS = Object.freeze([
   "_db",
   "stableKey",
   "sourceId",
+  "sourceEventId",
   "contentHash",
   "authorityId",
   "locator"
@@ -55,7 +56,7 @@ export class HelixWatermarkReadError extends Error {
 export interface AppendNodeInput {
   readonly label: string;
   readonly stableKey: string;
-  readonly provenance: ProvenanceRecord;
+  readonly provenance: ElementProvenance;
   readonly properties?: Readonly<Record<string, ScalarPropertyValue>>;
   readonly supersedesAuthorityIds?: readonly string[];
 }
@@ -71,7 +72,7 @@ export interface AppendEdgeInput {
     readonly label: string;
     readonly stableKey: string;
   };
-  readonly provenance: ProvenanceRecord;
+  readonly provenance: ElementProvenance;
   readonly properties?: Readonly<Record<string, ScalarPropertyValue>>;
 }
 
@@ -90,7 +91,7 @@ export interface WatermarkRecordInput {
   readonly revision: number;
   readonly lastAuthorityId: string;
   readonly logDigest: ContentHash;
-  readonly provenance: ProvenanceRecord;
+  readonly provenance: ElementProvenance;
 }
 
 export interface StoredWatermarkRecord {
@@ -151,12 +152,14 @@ export class AppendOnlyHelixWriter {
     if (input.label === WATERMARK_NODE_LABEL) {
       throw new HelixAppendOnlyError("Use appendWatermark() for watermark records.");
     }
-    const provenance = validateProvenanceRecord(input.provenance);
+    const provenance = validateElementProvenance(input.provenance);
+    const properties = buildElementProperties(provenance, input.properties);
     const supersedes = validateSupersedesAuthorityIds(input.supersedesAuthorityIds, provenance.authorityId);
     const existing = await this.transport.findNode(this.databaseName, input.label, input.stableKey);
     if (existing !== undefined) {
-      const existingProvenance = extractProvenance(existing.properties);
+      const existingProvenance = extractElementProvenance(existing.properties);
       if (existingProvenance !== undefined && provenanceRecordsEqual(existingProvenance, provenance)) {
+        assertReplayProperties(existing.properties, properties);
         return Object.freeze({ inserted: false, superseded: false, record: existing });
       }
       if (
@@ -165,7 +168,6 @@ export class AppendOnlyHelixWriter {
         existingProvenance.authorityId !== provenance.authorityId &&
         supersedes.includes(existingProvenance.authorityId)
       ) {
-        const properties = buildElementProperties(provenance, input.properties);
         const stalePropertyKeys = Object.keys(existing.properties).filter(
           (key) => key !== "_db" && key !== "stableKey" && !Object.hasOwn(properties, key)
         );
@@ -182,7 +184,6 @@ export class AppendOnlyHelixWriter {
         `Refusing to overwrite recorded node (${input.label}:${input.stableKey}) with conflicting provenance.`
       );
     }
-    const properties = buildElementProperties(provenance, input.properties);
     const inserted = await this.transport.insertNode(
       this.databaseName,
       input.label,
@@ -212,11 +213,12 @@ export class AppendOnlyHelixWriter {
     assertNonEmpty("to.stableKey", input.to.stableKey);
 
     this.allowlist.assertAllowed(input.from.label, input.edgeLabel, input.to.label);
-    const provenance = validateProvenanceRecord(input.provenance);
+    const provenance = validateElementProvenance(input.provenance);
+    const properties = buildElementProperties(provenance, input.properties);
 
     const existing = await this.transport.findEdge(this.databaseName, input.edgeLabel, input.stableKey);
     if (existing !== undefined) {
-      const existingProvenance = extractProvenance(existing.properties);
+      const existingProvenance = extractElementProvenance(existing.properties);
       if (
         existingProvenance === undefined ||
         !provenanceRecordsEqual(existingProvenance, provenance) ||
@@ -227,10 +229,10 @@ export class AppendOnlyHelixWriter {
           `Refusing to overwrite recorded edge (${input.edgeLabel}:${input.stableKey}) with conflicting provenance or endpoints.`
         );
       }
+      assertReplayProperties(existing.properties, properties);
       return Object.freeze({ inserted: false, record: existing });
     }
 
-    const properties = buildElementProperties(provenance, input.properties);
     const inserted = await this.transport.insertEdge({
       databaseName: this.databaseName,
       fromLabel: input.from.label,
@@ -249,7 +251,7 @@ export class AppendOnlyHelixWriter {
     if (!Number.isSafeInteger(input.revision) || input.revision < 0) {
       throw new HelixAppendOnlyError("Watermark revision must be a non-negative safe integer.");
     }
-    const provenance = validateProvenanceRecord(input.provenance);
+    const provenance = validateElementProvenance(input.provenance);
     const stableKey = `watermark:${input.revision}:${input.lastAuthorityId}:${input.logDigest}`;
     const existing = await this.transport.findNode(this.databaseName, WATERMARK_NODE_LABEL, stableKey);
     if (existing !== undefined) {
@@ -531,7 +533,7 @@ function formatRevision(revision: number | undefined): string {
 }
 
 function buildElementProperties(
-  provenance: ProvenanceRecord,
+  provenance: ElementProvenance,
   extra?: Readonly<Record<string, ScalarPropertyValue>>
 ): Readonly<Record<string, ScalarPropertyValue>> {
   const merged: Record<string, ScalarPropertyValue> = {};
@@ -544,7 +546,8 @@ function buildElementProperties(
     }
   }
   merged.sourceId = provenance.sourceId;
-  merged.contentHash = provenance.contentHash;
+  if ("sourceEventId" in provenance) merged.sourceEventId = provenance.sourceEventId;
+  else merged.contentHash = provenance.contentHash;
   merged.authorityId = provenance.authorityId;
   if (provenance.locator !== undefined) {
     merged.locator = provenance.locator;
@@ -552,13 +555,27 @@ function buildElementProperties(
   return Object.freeze(merged);
 }
 
-function extractProvenance(
+function assertReplayProperties(
+  stored: Readonly<Record<string, ScalarPropertyValue>>,
+  expected: Readonly<Record<string, ScalarPropertyValue>>
+): void {
+  if (Object.entries(expected).some(([key, value]) => stored[key] !== value)) {
+    throw new HelixAppendOnlyError("Refusing to replay a stable key with conflicting properties.");
+  }
+}
+
+export function extractElementProvenance(
   properties: Readonly<Record<string, ScalarPropertyValue>>
-): ProvenanceRecord | undefined {
+): ElementProvenance | undefined {
   const sourceId = properties.sourceId;
   const contentHash = properties.contentHash;
   const authorityId = properties.authorityId;
   const locator = properties.locator;
+  const sourceEventId = properties.sourceEventId;
+  if (contentHash === undefined && typeof sourceEventId === "string" &&
+      typeof sourceId === "string" && typeof authorityId === "string") {
+    return { sourceId, authorityId, sourceEventId };
+  }
   if (
     typeof sourceId !== "string" ||
     typeof contentHash !== "string" ||
@@ -583,10 +600,10 @@ function recordProvenanceLine(
   kind: "node" | "edge",
   label: string,
   stableKey: string,
-  provenance: ProvenanceRecord
+  provenance: ElementProvenance
 ): void {
   sourceIds.add(provenance.sourceId);
-  contentHashes.add(provenance.contentHash);
+  if (provenance.contentHash !== undefined) contentHashes.add(provenance.contentHash);
   authorityIds.add(provenance.authorityId);
   lines.push(
     JSON.stringify([
@@ -594,9 +611,10 @@ function recordProvenanceLine(
       label,
       stableKey,
       provenance.sourceId,
-      provenance.contentHash,
+      provenance.contentHash ?? null,
       provenance.authorityId,
-      provenance.locator ?? null
+      provenance.locator ?? null,
+      ...("sourceEventId" in provenance ? [provenance.sourceEventId] : [])
     ])
   );
 }

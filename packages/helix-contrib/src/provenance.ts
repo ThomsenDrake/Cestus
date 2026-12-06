@@ -9,6 +9,27 @@ export interface ProvenanceRecord {
   readonly authorityId: string;
 }
 
+export interface StructuralProvenanceRecord {
+  readonly sourceId: string;
+  readonly authorityId: string;
+  readonly sourceEventId: string;
+  readonly contentHash?: never;
+  readonly locator?: never;
+}
+
+export type ElementProvenance = ProvenanceRecord | StructuralProvenanceRecord;
+
+export function validateElementProvenance(record: ElementProvenance): ElementProvenance {
+  if (record.contentHash !== undefined || !("sourceEventId" in record)) {
+    return validateProvenanceRecord(record as ProvenanceRecord);
+  }
+  const { sourceId, authorityId, sourceEventId } = record;
+  if ([sourceId, authorityId, sourceEventId].some((value) => typeof value !== "string" || value.trim() === "")) {
+    throw new HelixProvenanceError("Structural provenance requires source, authority and source event IDs.");
+  }
+  return Object.freeze({ sourceId, authorityId, sourceEventId });
+}
+
 const CONTENT_HASH_PATTERN = /^sha256:[a-f0-9]{64}$/;
 
 export class HelixProvenanceError extends Error {
@@ -57,11 +78,12 @@ export function validateProvenanceRecord(record: ProvenanceRecord): ProvenanceRe
   });
 }
 
-export function provenanceRecordsEqual(left: ProvenanceRecord, right: ProvenanceRecord): boolean {
+export function provenanceRecordsEqual(left: ElementProvenance, right: ElementProvenance): boolean {
   return (
     left.sourceId === right.sourceId &&
     left.contentHash === right.contentHash &&
     left.authorityId === right.authorityId &&
+    ("sourceEventId" in left ? left.sourceEventId : undefined) === ("sourceEventId" in right ? right.sourceEventId : undefined) &&
     (left.locator ?? undefined) === (right.locator ?? undefined)
   );
 }
