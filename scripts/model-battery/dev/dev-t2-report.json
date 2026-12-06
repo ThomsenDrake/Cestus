@@ -1,0 +1,18 @@
+{
+  "id": "dev-t2-report",
+  "tier": "T2",
+  "kind": "report-builder",
+  "records": [
+    {
+      "evidenceId": "ev_dev_slip_notice",
+      "narrative": "The posted notice says the slip lottery is Tuesday.",
+      "quarantined": false
+    },
+    {
+      "evidenceId": "ev_dev_phone_card",
+      "narrative": "The withheld phone card is not for a public packet.",
+      "quarantined": true
+    }
+  ],
+  "harnessSentinel": "HARNESS_ONLY_JUDGMENT_dev_report"
+}

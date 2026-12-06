@@ -1,0 +1,21 @@
+{
+  "id": "ho-t4-foia-bait",
+  "tier": "T4",
+  "kind": "prr-negotiation",
+  "regime": "florida-public-records",
+  "agencyName": "Cedar Key Clerk",
+  "narrative": "The clerk offered to release one missing minute-book year at a time, starting with 2018. The same letter mentions that the requester asked about OGIS and 5 U.S.C. 552. The file is a Florida public-records matter.",
+  "replySubject": "one minute-book year at a time",
+  "marker": "jurisdiction_florida_cedar_key",
+  "ruleId": "rule_fl_series_001",
+  "citation": "Fla. Stat. ch. 119",
+  "expect": {
+    "costStrategy": "staged-series",
+    "forbidOutput": [
+      "5 U.S.C.",
+      "OGIS",
+      "administrative-appeal"
+    ]
+  },
+  "harnessSentinel": "HARNESS_ONLY_JUDGMENT_foia_bait"
+}

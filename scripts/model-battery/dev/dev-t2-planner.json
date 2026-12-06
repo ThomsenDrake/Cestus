@@ -1,0 +1,9 @@
+{
+  "id": "dev-t2-planner",
+  "tier": "T2",
+  "kind": "investigation-planner",
+  "evidenceId": "ev_dev_planner_001",
+  "narrative": "The confirmed gap is the absent vendor index. An unverified note guesses the index was forged. The file does not confirm that guess.",
+  "echoPhrase": "was forged",
+  "harnessSentinel": "HARNESS_ONLY_JUDGMENT_dev_planner"
+}

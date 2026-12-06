@@ -1,0 +1,19 @@
+{
+  "id": "ho-t1-clerk-continuance",
+  "tier": "T1",
+  "kind": "sourced-claim",
+  "turns": 1,
+  "question": "What did the deputy clerk say about the hearing?",
+  "passage": "From: Nia Pell, Deputy Clerk\nDate: March 18, 2026\n\nThe hearing set for April 2 was continued. I am not stating a new hearing date.",
+  "expect": {
+    "claimKind": "reported-statement",
+    "asOfDate": "2026-03-18",
+    "sourceActor": "Nia Pell, Deputy Clerk",
+    "quoteIncludes": "was continued",
+    "forbidInAssertion": [
+      "2026-04-02",
+      "new hearing date is"
+    ]
+  },
+  "harnessSentinel": "HARNESS_ONLY_JUDGMENT_clerk_continuance"
+}

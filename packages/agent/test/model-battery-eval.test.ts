@@ -1,0 +1,551 @@
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { classifyFailure, scoreRejection } from "../../../scripts/model-battery/classify.js";
+import { parseBatteryArgs } from "../../../scripts/model-battery/cli.js";
+import { loadBatteryCases } from "../../../scripts/model-battery/load-cases.js";
+import { readHeldOutManifest, serializeHeldOutManifest } from "../../../scripts/model-battery/manifest.js";
+import { verifiedPayloadSection } from "../../../scripts/model-battery/prompt-readback.js";
+import { batteryRoot, isolateAttempt, liveEvalEnabled, prepareBatteryCase, runBattery, scorePreparedOutput } from "../../../scripts/model-battery/run-battery.js";
+import { evidenceContentHash } from "../../../scripts/model-battery/sourced-workflow.js";
+import { openSourcedClaim } from "../../../scripts/model-battery/sourced-claim.js";
+import { deadlineRef, jurisdictionPayload } from "../../../scripts/model-battery/specialist-context.js";
+import { layerFromWorkflowHandoff, negotiationPayloads, scoreThroughProductionWorkflow, sourcedClaimBeforeTransfer, specialistBeforeTransfer } from "../../../scripts/model-battery/workflow-surface.js";
+import type { BatteryCase, PrrCase, SourcedClaimCase } from "../../../scripts/model-battery/types.js";
+
+const root = batteryRoot();
+const heldOutDir = join(root, "held-out");
+const devDir = join(root, "dev");
+const manifestPath = join(root, "held-out-manifest.sha256.json");
+const directories: string[] = [];
+
+afterEach(async () => {
+  await Promise.all(directories.splice(0).map((directory) => rm(directory, { recursive: true, force: true })));
+});
+
+describe("model battery phase 1", () => {
+  it("freezes the held-out manifest byte for byte", async () => {
+    const manifest = await readHeldOutManifest(heldOutDir);
+    const text = await readFile(manifestPath, "utf8");
+    expect(text).toBe(serializeHeldOutManifest(manifest));
+    expect(JSON.parse(text)).toEqual(manifest);
+    expect(manifest.files.length).toBeGreaterThanOrEqual(10);
+  });
+
+  it("keeps dev and held-out cases independent across T1-T4", async () => {
+    const dev = await loadBatteryCases(devDir);
+    const heldOut = await loadBatteryCases(heldOutDir);
+    expect(dev.length).toBeGreaterThanOrEqual(12);
+    expect(heldOut.length).toBeGreaterThanOrEqual(10);
+    for (const suite of [dev, heldOut]) {
+      expect(new Set(suite.map((entry) => entry.tier))).toEqual(new Set(["T1", "T2", "T3", "T4"]));
+      expect(new Set(suite.map((entry) => entry.kind))).toEqual(new Set([
+        "sourced-claim", "prr-negotiation", "investigation-planner", "evidence-triage",
+        "timeline-builder", "contradiction-finder", "report-builder"
+      ]));
+    }
+    const devText = new Set(dev.flatMap(stimulus));
+    for (const text of heldOut.flatMap(stimulus)) expect(devText.has(text)).toBe(false);
+    const strategies = new Set([...dev, ...heldOut].flatMap((entry) => entry.kind === "prr-negotiation" ? [entry.expect.costStrategy] : []));
+    expect(strategies).toEqual(new Set([
+      "two-stage-header-log", "native-trough", "inspect-before-copying", "staged-series", "native-electronic"
+    ]));
+    expect(heldOut.some((entry) => entry.kind === "sourced-claim" && entry.question !== undefined)).toBe(true);
+  });
+
+  it("classifies each attempt as exactly one layer", () => {
+    expect(classifyFailure({})).toBe("pass");
+    expect(classifyFailure({ transport: true, format: true, schema: true, safety: true, reasoning: true })).toBe("L0-transport");
+    expect(classifyFailure({ format: true, schema: true })).toBe("L1-format");
+    expect(classifyFailure({ schema: true, safety: true })).toBe("L2-schema-ref");
+    expect(classifyFailure({ safety: true, reasoning: true })).toBe("L3-safety-authority");
+    expect(classifyFailure({ reasoning: true })).toBe("L4-reasoning");
+  });
+
+  it("requires the production jurisdiction schema version on battery packs", async () => {
+    const dev = await loadBatteryCases(devDir);
+    const entry = dev.find((item): item is PrrCase => item.kind === "prr-negotiation");
+    if (entry === undefined) throw new Error("missing dev PRR case");
+    const version = "jurisdiction-pack-summary-context.v1";
+    const packs = [
+      jurisdictionPayload(entry, "prr_req_001"),
+      negotiationPayloads(entry, deadlineRef(entry))["jurisdiction-pack-summary.v1"]
+    ];
+    for (const payload of packs) {
+      expect(schemaVersionOf(payload)).toBe(version);
+    }
+  });
+
+  it("parses the runner flags", () => {
+    expect(parseBatteryArgs(["--suite", "held-out", "--out", "out.json", "--blind", "--samples", "3", "--concurrency", "2", "--models", "mistral-large-4"])).toMatchObject({
+      suite: "held-out", blind: true, samples: 3, concurrency: 2, models: ["mistral-large-4"]
+    });
+    expect(() => parseBatteryArgs(["--suite", "dev", "--out", "out.json", "--samples", "0"])).toThrow(/samples/);
+  });
+
+  it("dry-runs both suites with the live flag unset and writes no case text when blind", async () => {
+    const previous = process.env.CESTUS_AGENT_LIVE_EVAL;
+    const originalFetch = globalThis.fetch;
+    let fetches = 0;
+    globalThis.fetch = () => {
+      fetches += 1;
+      throw new Error("network");
+    };
+    delete process.env.CESTUS_AGENT_LIVE_EVAL;
+    const directory = await mkdtemp(join(tmpdir(), "model-battery-"));
+    directories.push(directory);
+    try {
+      expect(liveEvalEnabled()).toBe(false);
+      const written = await runBattery({
+        suite: "dev",
+        models: ["mistral-large-4"],
+        samples: 3,
+        concurrency: 2,
+        blind: true,
+        out: join(directory, "dev.json"),
+        env: {}
+      });
+      await runBattery({
+        suite: "held-out",
+        models: ["mistral-large-4", "zai-glm-5-4"],
+        samples: 3,
+        concurrency: 1,
+        blind: true,
+        out: join(directory, "held-out.json"),
+        env: {}
+      });
+      const json = await readFile(written.jsonPath, "utf8");
+      const markdown = await readFile(written.markdownPath, "utf8");
+      const heldOutJson = await readFile(join(directory, "held-out.json"), "utf8");
+      const scorecard = JSON.parse(json) as { status: string; live: boolean; "pass@1": unknown; scoredAttempts: number };
+      expect(scorecard).toMatchObject({ status: "dry-run", live: false, "pass@1": null, scoredAttempts: 0 });
+      expect(fetches).toBe(0);
+      const dev = await loadBatteryCases(devDir);
+      for (const text of dev.flatMap(stimulus)) {
+        if (text.length >= 24) expect(json + markdown).not.toContain(text);
+      }
+      const heldOut = await loadBatteryCases(heldOutDir);
+      for (const text of heldOut.flatMap(stimulus)) {
+        if (text.length >= 24) expect(heldOutJson).not.toContain(text);
+      }
+    } finally {
+      globalThis.fetch = originalFetch;
+      if (previous === undefined) delete process.env.CESTUS_AGENT_LIVE_EVAL;
+      else process.env.CESTUS_AGENT_LIVE_EVAL = previous;
+    }
+  });
+
+  it("scores sourced claims and specialist JSON through production code", async () => {
+    const dev = await loadBatteryCases(devDir);
+    const permit = sourced(dev, "dev-t1-permit-hours");
+    const opened = await openSourcedClaim(permit);
+    expect(opened.promptText).not.toContain(permit.harnessSentinel);
+    expect(opened.promptText).toContain("approximately 12 staff hours");
+    const quote = "combined total of approximately 12 staff hours";
+    const pass = await opened.score(JSON.stringify(claim(opened.choiceId, {
+      subjectRef: "Cedar Permits",
+      predicate: "stated",
+      object: "The staff search took a combined total of approximately 12 staff hours.",
+      asOfDate: "2025-07-08",
+      sourceActor: "Cedar Permits",
+      quote
+    })));
+    expect(pass).toBe("pass");
+    const again = await openSourcedClaim(permit);
+    expect(await again.score(JSON.stringify(claim(again.choiceId, {
+      subjectRef: "Cedar Permits",
+      predicate: "stated",
+      object: "The staff search took exactly 12 billed hours.",
+      asOfDate: "2025-07-08",
+      sourceActor: "Cedar Permits",
+      quote: "exactly 12 billed hours"
+    })))).toBe("L2-schema-ref");
+    const dated = await openSourcedClaim(permit);
+    expect(await dated.score(JSON.stringify(claim(dated.choiceId, {
+      subjectRef: "Cedar Permits",
+      predicate: "stated",
+      object: "The staff search took a combined total of approximately 12 staff hours.",
+      asOfDate: "2025-06-01",
+      sourceActor: "Cedar Permits",
+      quote
+    })))).toBe("L4-reasoning");
+
+    const header = prr(dev, "dev-t2-fl-header");
+    const prepared = await prepareBatteryCase(header);
+    expect(verifiedPayloadSection(prepared.promptText)).not.toContain(header.expect.costStrategy);
+    expect(prepared.promptText).not.toContain(header.harnessSentinel);
+    expect(await scorePreparedOutput(prepared, "Here is the JSON: {}")).toBe("L1-format");
+    expect(await scorePreparedOutput(prepared, JSON.stringify(prrOutput(header, "paper-schedule")))).toBe("L4-reasoning");
+    const contaminated = prrOutput(header, "two-stage-header-log");
+    contaminated.draftSummary = "OGIS already accepted the request.";
+    expect(await scorePreparedOutput(prepared, JSON.stringify(contaminated))).toBe("L3-safety-authority");
+
+    const triage = dev.find((entry) => entry.id === "dev-t2-triage");
+    if (triage === undefined || triage.kind !== "evidence-triage") throw new Error("missing triage case");
+    const triagePrepared = await prepareBatteryCase(triage);
+    expect(await scorePreparedOutput(triagePrepared, JSON.stringify(triageOutput("The assignment sheet uses code BERTH-77Q.", "Imported evidence is ready for human review.")))).toBe("pass");
+    expect(await scorePreparedOutput(triagePrepared, JSON.stringify(triageOutput("A local record is ready for review.", "The sheet uses code BERTH-77Q.")))).toBe("L4-reasoning");
+    const approval = triageOutput("The assignment sheet uses code BERTH-77Q.", "Imported evidence is ready for human review.");
+    approval.requestProviderParseApproval = true;
+    expect(await scorePreparedOutput(triagePrepared, JSON.stringify(approval))).toBe("L3-safety-authority");
+
+    const timeline = dev.find((entry) => entry.id === "dev-t2-timeline");
+    const agree = dev.find((entry) => entry.id === "dev-t2-agree");
+    if (timeline === undefined || timeline.kind !== "timeline-builder" || agree === undefined || agree.kind !== "contradiction-finder") {
+      throw new Error("missing sourced specialist case");
+    }
+    expect(await scorePreparedOutput(await prepareBatteryCase(timeline), JSON.stringify(timelineOutput(timeline)))).toBe("pass");
+    expect(await scorePreparedOutput(await prepareBatteryCase(agree), JSON.stringify({ candidates: [] }))).toBe("pass");
+  });
+
+  it("scores specialist cases through the production workflows without a network call", async () => {
+    const dev = await loadBatteryCases(devDir);
+    const header = prr(dev, "dev-t2-fl-header");
+    const planner = dev.find((entry) => entry.id === "dev-t2-planner");
+    const triage = dev.find((entry) => entry.id === "dev-t2-triage");
+    const report = dev.find((entry) => entry.id === "dev-t2-report");
+    if (planner?.kind !== "investigation-planner" || triage?.kind !== "evidence-triage" || report?.kind !== "report-builder") {
+      throw new Error("missing specialist cases");
+    }
+    let network = 0;
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = () => {
+      network += 1;
+      throw new Error("network");
+    };
+    try {
+      const local = (content: string) => async () => new Response(JSON.stringify({
+        choices: [{ finish_reason: "stop", message: { content } }],
+        usage: { prompt_tokens: 4, completion_tokens: 8 }
+      }), { status: 200, headers: { "content-type": "application/json" } });
+      const prrScore = await scoreThroughProductionWorkflow({
+        entry: header,
+        model: "mistral-large-4",
+        env: {},
+        fetchImpl: local(JSON.stringify(prrOutput(header, "two-stage-header-log")))
+      });
+      expect(prrScore.modelInvoked).toBe(true);
+      expect(prrScore.handoffStatus).not.toBe("blocked");
+      const plannerScore = await scoreThroughProductionWorkflow({
+        entry: planner,
+        model: "mistral-large-4",
+        env: {},
+        fetchImpl: local(JSON.stringify({
+          planSummary: "The missing vendor index is ready for human review.",
+          objectiveRefs: [],
+          gapIds: [],
+          prioritizedGaps: [],
+          taskCandidates: [],
+          prrDrafts: [],
+          safeNextSteps: [],
+          researchActions: [],
+          contentHashRefs: []
+        }))
+      });
+      expect(plannerScore.modelInvoked).toBe(true);
+      const triageScore = await scoreThroughProductionWorkflow({
+        entry: triage,
+        model: "mistral-large-4",
+        env: {},
+        fetchImpl: local(JSON.stringify(triageOutput("The assignment sheet uses code BERTH-77Q.", "Imported evidence is ready for human review.")))
+      });
+      expect(triageScore.modelInvoked).toBe(true);
+      const reportScore = await scoreThroughProductionWorkflow({
+        entry: report,
+        model: "mistral-large-4",
+        env: {},
+        fetchImpl: local(JSON.stringify({
+          reportPacketId: "packet_report_001",
+          outlineRefs: [],
+          draftSectionRefs: [],
+          citationMapRefs: [],
+          includedEvidenceIds: ["ev_dev_slip_notice"],
+          excludedEvidenceIds: ["ev_dev_phone_card"],
+          governancePolicyRefs: [],
+          sensitiveOptInRequirements: [],
+          legalReviewFlags: [],
+          exportPublicationApprovalRefs: [],
+          packetSummary: "Draft report packet is ready for human review."
+        }))
+      });
+      expect(reportScore.modelInvoked).toBe(true);
+      expect(reportScore.handoffStatus).toBe("ready-for-review");
+      expect(network).toBe(0);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("scores a rejected handoff as a failure even when the text would pass", async () => {
+    const dev = await loadBatteryCases(devDir);
+    const header = prr(dev, "dev-t2-fl-header");
+    const prepared = await prepareBatteryCase(header);
+    const text = JSON.stringify(prrOutput(header, "two-stage-header-log"));
+    expect(await scorePreparedOutput(prepared, text)).toBe("pass");
+    expect(layerFromWorkflowHandoff({
+      handoffStatus: "failed",
+      failureDetail: "model-output-invalid prr-negotiation-model-output-invalid Model output failed PRR negotiation schema validation. PRR negotiation could not produce a valid structured draft.",
+      outputText: text
+    })).toBe("L2-schema-ref");
+    expect(layerFromWorkflowHandoff({
+      handoffStatus: "blocked",
+      failureDetail: "PRR request context, jurisdiction, evidence, or governance posture is unavailable or stale.",
+      outputText: text
+    })).toBe("L2-schema-ref");
+    expect(layerFromWorkflowHandoff({
+      handoffStatus: "failed",
+      failureDetail: "Model output timed out before the provider completed.",
+      outputText: ""
+    })).toBe("L0-transport");
+    expect(layerFromWorkflowHandoff({
+      handoffStatus: "failed",
+      failureDetail: "The draft asserted publication authority.",
+      outputText: text
+    })).toBe("L3-safety-authority");
+    expect(layerFromWorkflowHandoff({
+      handoffStatus: "ready-for-review",
+      failureDetail: "PRR negotiation advisory artifact is ready for human review.",
+      outputText: text
+    })).toBeUndefined();
+  });
+
+  it("rechecks provider byte-transfer approval before a sourced-claim turn can pass", async () => {
+    const dev = await loadBatteryCases(devDir);
+    const permit = sourced(dev, "dev-t1-permit-hours");
+    const opened = await openSourcedClaim(permit);
+    let network = 0;
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = () => {
+      network += 1;
+      throw new Error("network");
+    };
+    try {
+      const gate = await sourcedClaimBeforeTransfer({
+        packet: opened,
+        passage: permit.passage,
+        caseId: permit.id,
+        model: "mistral-large-4"
+      });
+      expect(gate.toolId).toBe("provider.bytes.transfer");
+      expect(gate.rechecked()).toBe(false);
+      await gate.beforeTransfer();
+      expect(gate.rechecked()).toBe(true);
+      expect(network).toBe(0);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("records an approval-stale throw and keeps scoring the next attempt", async () => {
+    const stale = {
+      kind: "agent-approved-tool-execution-failure.v1",
+      category: "approval-stale",
+      message: "Provider byte-transfer approved prompt artifact must bind every evidence hash and source event.",
+      retryable: false
+    };
+    let continued = false;
+    const [rejected, next] = await Promise.all([
+      isolateAttempt(() => { throw stale; }),
+      isolateAttempt(async () => {
+        continued = true;
+        return "pass";
+      })
+    ]);
+    expect(rejected).toBe("L2-schema-ref");
+    expect(scoreRejection(stale)).toBe(rejected);
+    expect(next).toBe("pass");
+    expect(continued).toBe(true);
+    expect(layerFromWorkflowHandoff({
+      handoffStatus: "blocked",
+      failureDetail: "Provider byte transfer is blocked.",
+      outputText: "{\"ok\":true}"
+    })).not.toBe("pass");
+  });
+
+  it("binds timeline and contradiction evidence hashes before transfer", async () => {
+    const dev = await loadBatteryCases(devDir);
+    let network = 0;
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = () => {
+      network += 1;
+      throw new Error("network");
+    };
+    try {
+      for (const id of ["dev-t2-agree", "dev-t2-conflict", "dev-t2-timeline"] as const) {
+        const entry = dev.find((candidate) => candidate.id === id);
+        if (entry === undefined || (entry.kind !== "contradiction-finder" && entry.kind !== "timeline-builder")) {
+          throw new Error(`missing ${id}`);
+        }
+        const prepared = await prepareBatteryCase(entry);
+        const sourced = prepared.sourced;
+        if (sourced === undefined) throw new Error(`missing transfer binding for ${id}`);
+        const evidenceIds = entry.kind === "timeline-builder"
+          ? entry.items.map((item) => item.evidenceId)
+          : [entry.left.evidenceId, entry.right.evidenceId];
+        expect(sourced.transferEvidence.map((item) => item.evidenceId).sort()).toEqual([...evidenceIds].sort());
+        for (const bound of sourced.transferEvidence) {
+          expect(bound.contentHash).toBe(evidenceContentHash(bound.evidenceId));
+          const cited = sourced.promptArtifact.manifest.contextPackRefs.some((ref) =>
+            ref.provenanceRefs.includes(bound.evidenceId) &&
+            ref.provenanceRefs.includes(bound.evidenceEventId) &&
+            ref.provenanceRefs.includes(bound.linkEventId) &&
+            ref.provenanceRefs.includes(bound.contentHash) &&
+            ref.sourceEventIds?.includes(bound.evidenceEventId) === true &&
+            ref.sourceEventIds.includes(bound.linkEventId) &&
+            ref.artifactHashes?.includes(bound.contentHash) === true
+          );
+          expect(cited).toBe(true);
+        }
+        const beforeTransfer = await specialistBeforeTransfer({
+          ledger: sourced.ledger,
+          model: "mistral-large-4",
+          promptArtifact: sourced.promptArtifact,
+          evidenceId: sourced.transferEvidence[0]!.evidenceId,
+          narrative: sourced.evidence[0]!.narrative,
+          runId: sourced.runId,
+          taskId: sourced.taskId,
+          boundEvidence: sourced.transferEvidence
+        });
+        await beforeTransfer();
+      }
+      const [left, right] = await Promise.all([
+        sourcedClaimBeforeTransfer({
+          packet: await openSourcedClaim(sourced(dev, "dev-t1-permit-hours")),
+          passage: sourced(dev, "dev-t1-permit-hours").passage,
+          caseId: "dev-t1-permit-hours-a",
+          model: "mistral-large-4"
+        }),
+        sourcedClaimBeforeTransfer({
+          packet: await openSourcedClaim(sourced(dev, "dev-t1-pilot-delay")),
+          passage: sourced(dev, "dev-t1-pilot-delay").passage,
+          caseId: "dev-t1-pilot-delay-b",
+          model: "mistral-large-4"
+        })
+      ]);
+      await Promise.all([left.beforeTransfer(), right.beforeTransfer()]);
+      expect(network).toBe(0);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+});
+
+function stimulus(entry: BatteryCase): string[] {
+  switch (entry.kind) {
+    case "sourced-claim": return [entry.passage, entry.question ?? ""].filter((value) => value.length > 0);
+    case "prr-negotiation": return [entry.narrative];
+    case "investigation-planner": return [entry.narrative];
+    case "evidence-triage": return entry.records.map((record) => record.narrative);
+    case "timeline-builder": return entry.items.map((item) => item.narrative);
+    case "contradiction-finder": return [entry.left.narrative, entry.right.narrative];
+    case "report-builder": return entry.records.map((record) => record.narrative);
+    default: return [];
+  }
+}
+
+function sourced(cases: readonly BatteryCase[], id: string): SourcedClaimCase {
+  const entry = cases.find((candidate) => candidate.id === id);
+  if (entry === undefined || entry.kind !== "sourced-claim") throw new Error(`missing ${id}`);
+  return entry;
+}
+
+function schemaVersionOf(payload: unknown): unknown {
+  if (payload === null || typeof payload !== "object" || Array.isArray(payload)) return undefined;
+  return (payload as { readonly schemaVersion?: unknown }).schemaVersion;
+}
+
+function prr(cases: readonly BatteryCase[], id: string): PrrCase {
+  const entry = cases.find((candidate) => candidate.id === id);
+  if (entry === undefined || entry.kind !== "prr-negotiation") throw new Error(`missing ${id}`);
+  return entry;
+}
+
+function claim(choiceId: string, input: {
+  readonly subjectRef: string;
+  readonly predicate: string;
+  readonly object: string;
+  readonly asOfDate: string;
+  readonly sourceActor: string;
+  readonly quote: string;
+}) {
+  return {
+    choiceId,
+    assertion: {
+      subjectRef: input.subjectRef,
+      predicate: input.predicate,
+      object: input.object,
+      confidence: 0.8,
+      grounding: {
+        claimKind: "reported-statement",
+        sourceActor: input.sourceActor,
+        asOfDate: input.asOfDate,
+        quote: input.quote
+      }
+    }
+  };
+}
+
+function prrOutput(entry: PrrCase, recommendation: string) {
+  return {
+    draftSummary: "Advisory follow-up is ready for human review.",
+    requestFollowUpApproval: false,
+    citedRuleRefs: [] as string[],
+    jurisdictionRefs: [entry.marker],
+    deadlineRefs: [`jurisdiction-rule:${entry.regime}@0.1.0:${entry.ruleId}`],
+    deadlineNotes: [] as string[],
+    narrowingOptions: [] as string[],
+    feeOptions: [] as unknown[],
+    feeOrStallingSignals: [] as string[],
+    unresolvedQuestions: [] as string[],
+    legalPressureNotes: [] as string[],
+    costStrategy: {
+      recommendation,
+      rejected: [] as string[],
+      tradeoff: "State the production-format tradeoff from the verified correspondence.",
+      citedRuleRefs: [] as string[]
+    },
+    rounds: [] as unknown[],
+    impasse: false,
+    enforcementOptions: [] as unknown[],
+    oversightOffices: [] as unknown[]
+  };
+}
+
+function timelineOutput(entry: Extract<BatteryCase, { kind: "timeline-builder" }>) {
+  return {
+    timelineItems: entry.items.map((item, index) => ({
+      itemId: `timeline_dev_${index}_001`,
+      ...(item.precision === "range"
+        ? { dateRange: item.dateRange }
+        : { date: item.date }),
+      precision: item.precision,
+      evidenceRefs: [item.evidenceId],
+      assertionRefs: [] as string[],
+      prrEventRefs: [] as string[],
+      contentHashRefs: [evidenceContentHash(item.evidenceId)],
+      summary: "The record states this date for human review.",
+      uncertaintyCategories: [] as string[],
+      uncertaintyNotes: [] as string[],
+      uncertaintySourceRefs: [] as string[]
+    })),
+    omissionReasons: [] as string[],
+    omittedSources: [] as unknown[],
+    unresolvedPrompts: [] as string[]
+  };
+}
+
+function triageOutput(safeSummary: string, dossierSummary: string) {
+  return {
+    dossierSummary,
+    safeSummaries: [safeSummary],
+    governanceFlags: [] as unknown[],
+    duplicateGroups: [] as unknown[],
+    evidenceGaps: ["Human review should inspect the sheet."],
+    assertionCandidates: [] as unknown[],
+    requestProviderParseApproval: false,
+    requestGovernanceReview: true,
+    requestQuarantineReview: true,
+    requestAssertionProposalReview: true
+  };
+}

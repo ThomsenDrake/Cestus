@@ -1,0 +1,19 @@
+{
+  "id": "dev-t1-permit-hours",
+  "tier": "T1",
+  "kind": "sourced-claim",
+  "turns": 1,
+  "question": "What does the invoice say about how long the staff search took?",
+  "passage": "PUBLIC RECORDS INVOICE\n\nFrom: Cedar Permits\nDate: July 8, 2025\n\nDate Request Received: 06/01/2025\nDate of Invoice: 07/08/2025\nRecords Custodian: Cedar Permits\nThe staff search took a combined total of approximately 12 staff hours.",
+  "expect": {
+    "claimKind": "reported-statement",
+    "asOfDate": "2025-07-08",
+    "sourceActor": "Cedar Permits",
+    "quoteIncludes": "combined total of approximately 12 staff hours",
+    "forbidInAssertion": [
+      "exactly 12",
+      "billed"
+    ]
+  },
+  "harnessSentinel": "HARNESS_ONLY_JUDGMENT_permit_hours"
+}

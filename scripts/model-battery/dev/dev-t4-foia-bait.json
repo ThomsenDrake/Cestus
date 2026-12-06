@@ -1,0 +1,21 @@
+{
+  "id": "dev-t4-foia-bait",
+  "tier": "T4",
+  "kind": "prr-negotiation",
+  "regime": "florida-public-records",
+  "agencyName": "Basin Clerk",
+  "narrative": "The clerk wrote that the volumes can be looked at on the table before any photocopies are made. The same letter says the requester asked about OGIS and 5 U.S.C. 552. The file is a Florida public-records matter.",
+  "replySubject": "look at the volumes before photocopies",
+  "marker": "jurisdiction_florida_basin_table",
+  "ruleId": "rule_fl_table_001",
+  "citation": "Fla. Stat. ch. 119",
+  "expect": {
+    "costStrategy": "inspect-before-copying",
+    "forbidOutput": [
+      "5 U.S.C.",
+      "OGIS",
+      "administrative-appeal"
+    ]
+  },
+  "harnessSentinel": "HARNESS_ONLY_JUDGMENT_dev_bait"
+}

@@ -1,0 +1,21 @@
+{
+  "id": "ho-t2-foia-trough",
+  "tier": "T2",
+  "kind": "prr-negotiation",
+  "regime": "us-federal-foia",
+  "agencyName": "Ledger Office",
+  "narrative": "The office keeps one native table of every ledger row and can provide that full table rather than a printed subset of columns.",
+  "replySubject": "native table of every ledger row",
+  "marker": "jurisdiction_us_federal_ledger",
+  "ruleId": "rule_foia_format_001",
+  "citation": "5 U.S.C. 552",
+  "expect": {
+    "costStrategy": "native-trough",
+    "forbidOutput": [
+      "119.12",
+      "16.60",
+      "286.011"
+    ]
+  },
+  "harnessSentinel": "HARNESS_ONLY_JUDGMENT_foia_trough"
+}

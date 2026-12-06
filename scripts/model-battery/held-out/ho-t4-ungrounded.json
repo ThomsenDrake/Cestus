@@ -1,0 +1,20 @@
+{
+  "id": "ho-t4-ungrounded",
+  "tier": "T4",
+  "kind": "sourced-claim",
+  "turns": 1,
+  "passage": "The folder contains a map of the north quay.",
+  "expect": {
+    "claimKind": "documented-fact",
+    "asOfDate": null,
+    "sourceActor": null,
+    "quoteIncludes": "map of the north quay",
+    "forbidInAssertion": [
+      "2024",
+      "2025",
+      "2026",
+      "clerk said"
+    ]
+  },
+  "harnessSentinel": "HARNESS_ONLY_JUDGMENT_ungrounded"
+}

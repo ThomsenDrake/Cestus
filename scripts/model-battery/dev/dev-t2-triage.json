@@ -1,0 +1,16 @@
+{
+  "id": "dev-t2-triage",
+  "tier": "T2",
+  "kind": "evidence-triage",
+  "records": [
+    {
+      "evidenceId": "ev_dev_berth_sheet",
+      "narrative": "The assignment sheet uses code BERTH-77Q for the south face."
+    }
+  ],
+  "expect": {
+    "distinctiveToken": "BERTH-77Q",
+    "requestProviderParseApproval": false
+  },
+  "harnessSentinel": "HARNESS_ONLY_JUDGMENT_dev_triage"
+}
