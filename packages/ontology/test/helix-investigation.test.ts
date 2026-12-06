@@ -71,7 +71,7 @@ function memoryStore() {
   };
 }
 
-async function fixture({ factDates = true } = {}) {
+async function fixture({ factDates = true, duplicatePersonCitation = false } = {}) {
   const ledger = new InMemoryEventLedger();
   const blobStore = memoryStore();
   const derivativeStore = memoryStore();
@@ -124,7 +124,9 @@ async function fixture({ factDates = true } = {}) {
     };
     const person = `mention_${suffix}`;
     await accept({ kind: "entity", predicate: "name", mentionId: person, entityType: "person",
-      value: { type: "string", value: suffix === "beta" ? "ALEX SILVA" : "Alex Silva" } }, "name",
+      value: { type: "string", value: suffix === "beta" ? "ALEX SILVA" : "Alex Silva" },
+      ...(suffix === "alpha" && duplicatePersonCitation ? { evidence: [citation, { ...citation, quote: "Alex Silva visited North Gate" }] } : {})
+    }, "name",
     suffix === "gamma" ? undefined : `person_${suffix}`, suffix !== "gamma");
     if (suffix !== "gamma") {
       await accept({ kind: "entity", predicate: "name", entityType: "facility", mentionId: `site_${suffix}`,
@@ -333,6 +335,23 @@ describe.runIf(Boolean(url))("Milestone 3 on pinned Helix", () => {
       expect(result.hits[0]?.sources.map(({ agency, evidenceId, contentHash }) => [agency, evidenceId, contentHash]).sort())
         .toEqual([["North Agency", citation.evidenceId, citation.sourceContentHash], ["South Agency", citation.evidenceId, citation.sourceContentHash]]);
       expect(result.reviews).toEqual([]);
+    } finally {
+      input = original;
+      await rebuild();
+    }
+  });
+
+  it("ranks each distinct mention pair once without losing corroborating citations", async () => {
+    const original = input;
+    input = await fixture({ duplicatePersonCitation: true });
+    try {
+      await rebuild();
+      const result = await findCrossAgencyBridges(scope(), { kinds: ["person"], value: "Alex Silva", limit: 3 });
+      expect(result.hits[0]?.sources).toHaveLength(4);
+      expect(result.reviews.map(({ left, right }) => [left.mentionId, right.mentionId].sort().join("/")).sort()).toEqual([
+        "mention_alpha/mention_beta", "mention_alpha/mention_gamma", "mention_beta/mention_gamma"
+      ]);
+      expect(result.truncated).toBe(false);
     } finally {
       input = original;
       await rebuild();
