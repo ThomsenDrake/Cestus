@@ -72,6 +72,19 @@ async function fixture(options: { delay?: number; timeout?: number; content?: st
 }
 
 describe("bounded external document processing (synthetic loopback protocol tests)", () => {
+  it("notifies the graph after durable preview and approval without sending", async () => {
+    const f = await fixture();
+    const revisions: number[] = [];
+    const service = createDocumentProcessingService({
+      ...f.dependencies,
+      afterLedgerCommit: async () => { revisions.push((await f.ledger.readAll()).length); }
+    });
+    const preview = await service.preview({ selection, budgetUsd: 0.05 }, actor);
+    await service.approve({ manifestHash: preview.manifestHash }, actor);
+    expect(revisions).toEqual([1, 2]);
+    expect(f.requestCount()).toBe(0);
+  });
+
   it("fails closed without explicit configuration and exposes no credential in readiness", async () => {
     const f = await fixture();
     expect(JSON.stringify(await f.service.readiness())).not.toContain(f.env.CESTUS_DOCUMENT_PROVIDER_API_KEY);

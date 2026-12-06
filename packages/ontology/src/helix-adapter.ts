@@ -123,6 +123,7 @@ export interface PlanHelixReplayInput {
 
 export interface SyncHelixInput extends PlanHelixReplayInput {
   readonly transport: HelixGraphTransport;
+  readonly incrementalOnly?: boolean;
 }
 
 export interface ReadOntologyFromHelixInput {
@@ -804,6 +805,9 @@ async function applyLedgerToHelix(input: SyncHelixInput): Promise<HelixSyncResul
     throw new HelixAppendOnlyError("Helix projection changes require an explicit ledger rebuild.");
   }
   if (reconcilesVisibility) {
+    if (input.incrementalOnly) {
+      throw new HelixAppendOnlyError("Helix visibility changes require an explicit ledger rebuild.");
+    }
     const rebuilt = await writer.rebuild(input.databaseName, plan.entries, plan.watermark);
     return Object.freeze({
       databaseName: input.databaseName,

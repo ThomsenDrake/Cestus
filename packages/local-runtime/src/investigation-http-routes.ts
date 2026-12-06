@@ -14,6 +14,8 @@ import {
 import type { MountedWorkspace } from "../../ingestion/src/mount-contract.js";
 import type { ActorRef } from "../../ontology/src/contracts.js";
 import type { DocumentProcessingService } from "./document-processing.js";
+import type { WorkspaceProjectionSync } from "./knowledge-http-routes.js";
+import { KnowledgeGraphUnavailable, type ReadWorkspaceKnowledge } from "./knowledge-graph-gateway.js";
 import type {
   LocalRuntimeRequest,
   LocalRuntimeResponse,
@@ -40,9 +42,11 @@ export async function resolveCaseComparison(
   workspace: MountedWorkspace,
   actor: ActorRef,
   caseIds?: string[],
+  readKnowledge?: ReadWorkspaceKnowledge,
 ) {
+  const authority = comparisonKnowledgeService(workspace);
   return prepareCaseComparison(
-    await comparisonKnowledgeService(workspace).read(actor),
+    readKnowledge ? await readKnowledge(workspace, actor, authority) : await authority.read(actor),
     caseIds,
   );
 }
@@ -51,6 +55,8 @@ export async function handleInvestigationHttpRoute(input: {
   workspace?: MountedWorkspace | undefined;
   actor: ActorRef;
   processing?: DocumentProcessingService | undefined;
+  syncWorkspace?: WorkspaceProjectionSync | undefined;
+  readKnowledge?: ReadWorkspaceKnowledge | undefined;
 }): Promise<LocalRuntimeResponse> {
   const { workspace, actor, request, processing } = input;
   if (
@@ -84,7 +90,8 @@ export async function handleInvestigationHttpRoute(input: {
               .array(z.string().min(1).max(200))
               .max(12)
               .parse(selected ? selected.split(",") : []);
-      const dto = await comparisonKnowledgeService(workspace).read(actor);
+      const authority = comparisonKnowledgeService(workspace);
+      const dto = input.readKnowledge ? await input.readKnowledge(workspace, actor, authority) : await authority.read(actor);
       const eligible = dto.cases.filter((c) =>
         dto.proposals.some(
           (p) =>
@@ -195,6 +202,7 @@ export async function handleInvestigationHttpRoute(input: {
           workspace,
           actor,
           command.record.caseIds,
+          input.readKnowledge,
         );
         if (
           command.record.scopeFingerprint &&
@@ -244,10 +252,12 @@ export async function handleInvestigationHttpRoute(input: {
             );
       }
       await records.execute(command, actor);
-      return json(200, { ok: true });
+      const helixSync = await input.syncWorkspace?.(workspace);
+      return json(200, { ok: true, ...(helixSync === undefined ? {} : { helixSync }) });
     }
     return json(404, { message: "Investigation operation unavailable." });
   } catch (error) {
+    if (error instanceof KnowledgeGraphUnavailable) return json(503, { message: error.message });
     return json(409, {
       message:
         error instanceof InvestigationRecordError
