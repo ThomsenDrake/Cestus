@@ -260,6 +260,9 @@ function appendInvestigativeStructure(
     const stableKey = `occurrence:${proposal.occurrenceId}`;
     const occurrence = { label: "Occurrence", stableKey };
     const provenance = provenanceFor(citations[0]!);
+    edges.push({ kind: "edge", edgeLabel: "SUPPORTS_OCCURRENCE",
+      stableKey: `supports_occurrence:${proposal.assertionId}`,
+      from: { label: "Assertion", stableKey: assertionKey }, to: occurrence, provenance });
     if (!seenOccurrences.has(stableKey)) {
       seenOccurrences.add(stableKey);
       entries.push({ kind: "node", ...occurrence, provenance, properties: {

@@ -34,6 +34,7 @@ for (const predicate of investigationVocabulary.predicates) {
 }
 allow("HAS_DATE", [...helixEntityLabels, "Assertion", "Occurrence"], ["Date"]);
 allow("PARTICIPATED_IN", helixEntityLabels, ["Occurrence"]);
-allow("MATTER_INCLUDES", ["Matter"], [...helixEntityLabels, "Document", "Assertion", "Occurrence"]);
+allow("SUPPORTS_OCCURRENCE", ["Assertion"], ["Occurrence"]);
+allow("MATTER_INCLUDES", ["Matter"], [...helixEntityLabels, "Document", "Assertion"]);
 
 export const CESTUS_HELIX_ALLOWLIST = new EndpointAllowlist(rules);

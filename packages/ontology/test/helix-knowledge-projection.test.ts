@@ -211,6 +211,7 @@ describe("version-2 knowledge projection", () => {
     await decide({ action: "review", reviews: [reviewOf("as_occurrence", "accept")] });
     await decide({ action: "createCase", caseId: "case_fixture", title: "Fixture", question: "What was awarded?", scope: "Synthetic", notes: "" });
     await decide({ action: "membership", caseId: "case_fixture", targetKind: "evidence", targetId: evidenceId, included: true });
+    await decide({ action: "membership", caseId: "case_fixture", targetKind: "knowledge", targetId: "as_occurrence", included: true });
     await decide({ action: "hypothesis", caseId: "case_fixture", hypothesisId: "hyp_fixture",
       statement: "There may be a related award.", supporting: [], contradicting: [] });
     const first = await rebuildHelixFromLedger({ ...rebuildInput, events: await ledger.readAll() });
@@ -232,8 +233,18 @@ describe("version-2 knowledge projection", () => {
     expect(first.fingerprint.nodeCountsByLabel).toMatchObject({
       Person: 1, Agency: 1, Contract: 1, Date: 2, Occurrence: 1, Matter: 1, Hypothesis: 1
     });
-    expect(first.fingerprint.edgeCountsByLabel).toMatchObject({ HAS_DATE: 2, PARTICIPATED_IN: 1, MATTER_INCLUDES: 1 });
+    expect(first.fingerprint.edgeCountsByLabel).toMatchObject({ HAS_DATE: 2, PARTICIPATED_IN: 1, MATTER_INCLUDES: 2 });
     const writer = createCestusHelixWriter(transport, "ws_fixture");
+    const members = await writer.findEdgesByLabel("MATTER_INCLUDES");
+    const membership = members.find((edge) => edge.toStableKey?.startsWith("assertion:as_occurrence:"));
+    expect(membership?.fromStableKey).toBe("matter:case_fixture");
+    expect(await writer.findEdgesByLabel("SUPPORTS_OCCURRENCE")).toEqual([
+      expect.objectContaining({
+        fromStableKey: membership?.toStableKey,
+        toStableKey: "occurrence:occ_award",
+        properties: expect.objectContaining({ evidenceId, contentHash: storedBlob.contentHash, authorityId: expect.any(String) })
+      })
+    ]);
     for (const label of ["Matter", "Hypothesis"]) {
       const [node] = await writer.findNodesByLabel(label);
       expect(node?.properties).toMatchObject({ authorityId: expect.any(String), sourceEventId: node?.properties.authorityId });
