@@ -209,19 +209,28 @@ function bridgeVerifier(scope: InvestigativeReadScope, events: readonly Knowledg
   const proposals = new Map(knowledge.proposals.map(item => [item.assertionId, item]));
   const bindings = new Map(knowledge.bindings.map(item => [item.mentionId, item]));
   const originals = new Map<string, Extract<KnowledgeEvent, { type: "evidence.ingested" }>>();
-  type Producer = Pick<BridgeSource, "sourceCollectionId" | "agencyId" | "agency">;
+  type Producer = Pick<BridgeSource, "sourceCollectionId" | "agencyId" | "agency" | "sourceEventIds">;
   const productions = new Map<string, Map<string, Map<string, Producer>>>();
-  const { byLink } = projectIngestionProducers(events);
+  const { agencies, byLink } = projectIngestionProducers(events);
+  const registrationIds = new Map<string, string>();
   const extractions = new Map<string, Extract<KnowledgeEvent, { type: "ingestion.parse.completed" }>>();
   for (const event of events) {
     if (event.type === "evidence.ingested") originals.set(event.payload.evidenceId, event);
+    if (event.type === "ingestion.source.registered") registrationIds.set(event.payload.sourceCollectionId, event.id);
     if (event.type === "ingestion.evidence.linked") {
       const { evidenceId, sourceCollectionId, contentHash } = event.payload;
       const producer = byLink.get(event.id);
       if (!producer) continue;
+      const registrationId = registrationIds.get(sourceCollectionId);
+      const agencyRegistrationId = agencies.get(producer.agencyId)?.registration.id;
+      if (registrationId === undefined || agencyRegistrationId === undefined)
+        throw new Error("Helix bridge producer has no canonical registration.");
       const byHash = productions.get(evidenceId) ?? new Map<string, Map<string, Producer>>();
       const collections = byHash.get(contentHash) ?? new Map<string, Producer>();
-      collections.set(sourceCollectionId, { sourceCollectionId, agencyId: producer.agencyId, agency: producer.name });
+      if (!collections.has(sourceCollectionId)) collections.set(sourceCollectionId, {
+        sourceCollectionId, agencyId: producer.agencyId, agency: producer.name,
+        sourceEventIds: [registrationId, agencyRegistrationId, event.id]
+      });
       byHash.set(contentHash, collections);
       productions.set(evidenceId, byHash);
     }
@@ -240,8 +249,10 @@ function bridgeVerifier(scope: InvestigativeReadScope, events: readonly Knowledg
     const { reviewState } = proposal;
     if (reviewState !== "proposed" && reviewState !== "accepted") return undefined;
     const citation = proposal.evidence[index];
-    const authorityId = p.role === "name" ? proposal.proposalEventId :
-      reviewState === "accepted" ? proposal.history.findLast(item => item.action === "accept")?.eventId : undefined;
+    const acceptanceId = reviewState === "accepted" ? proposal.history.findLast(item => item.action === "accept")?.eventId : undefined;
+    if (reviewState === "accepted" && acceptanceId === undefined)
+      throw new Error("Helix bridge has no acceptance decision.");
+    const authorityId = p.role === "name" ? proposal.proposalEventId : acceptanceId;
     if (!citation || citation.workspaceId !== scope.workspaceId || !authorityId || p.authorityId !== authorityId ||
         row.stableKey !== `bridge:${authorityId}:${p.role}:${index}` ||
         p.evidenceId !== citation.evidenceId || p.sourceId !== citation.evidenceId ||
@@ -290,7 +301,10 @@ function bridgeVerifier(scope: InvestigativeReadScope, events: readonly Knowledg
       boundEntityId: binding?.assertionId === proposal.assertionId ? binding.entityId : null,
       evidenceId: citation.evidenceId, contentHash: sourceContentHash, extractionId: citation.extractionId,
       locator: citation.locator, quote: citation.quote,
-      sourceEventIds: [authorityId, ...citation.provenanceEventIds]
+      sourceEventIds: [...new Set([
+        proposal.proposalEventId, ...(acceptanceId === undefined ? [] : [acceptanceId]),
+        ...citation.provenanceEventIds, ...producer.sourceEventIds
+      ])]
     }));
     return { kind: value.kind, normalizedValue: normalizeBridgeValue(value.kind, value.value), sources };
   };
