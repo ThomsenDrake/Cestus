@@ -583,6 +583,51 @@ export async function assembleRepinCorpus(input: {
   const passages: CorpusPassage[] = [];
   const extractions: CorpusExtraction[] = [];
   const seenPassageIds = new Set<string>();
+  const helixPassageById = new Map(helixPassages.map((passage) => [passage.passageId, passage]));
+
+  const loadExtraction = async (
+    event: KnowledgeEvent & { type: "ingestion.parse.completed" }, evidenceId: string, contentHash: ContentHash
+  ) => {
+    const outputHash = asContentHash(event.payload.outputHash, evidenceId);
+    let raw: Buffer;
+    try {
+      raw = await input.derivativeStore.get(outputHash);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      throw new HarnessRepinError(`Ledger derivative ${outputHash} for ${evidenceId} is not readable. ${message}`);
+    }
+    let artifact: ReturnType<typeof extractionArtifactSchema.parse>;
+    try {
+      artifact = extractionArtifactSchema.parse(JSON.parse(raw.toString("utf8")));
+    } catch {
+      throw new HarnessRepinError(`Extraction derivative for ${evidenceId} is not a valid evidence-extraction.v1 artifact.`);
+    }
+    if (artifact.evidenceId !== evidenceId ||
+        artifact.sourceContentHash !== contentHash ||
+        artifact.extractionId !== event.payload.parseJobId) {
+      throw new HarnessRepinError(`Extraction derivative provenance does not match evidence ${evidenceId}.`);
+    }
+    return artifact;
+  };
+
+  const validatePassage = (
+    passage: (typeof helixPassages)[number], evidenceId: string, extractionId: string,
+    text: string, spanHash: ContentHash, locator: EvidenceLocator
+  ) => {
+    const { passageId } = passage;
+    if (passage.text !== text || passage.spanHash !== spanHash) {
+      throw new HarnessRepinError(`Helix passage ${passageId} does not match the ledger derivative text or span hash.`);
+    }
+    if (passage.evidenceId !== evidenceId || passage.extractionId !== extractionId) {
+      throw new HarnessRepinError(`Helix passage ${passageId} points at a different evidence or extraction.`);
+    }
+    const helixLocator = passage.locator ?? "";
+    if (!sameLocator(JSON.stringify(locator), helixLocator)) {
+      throw new HarnessRepinError(`Helix passage ${passageId} locator does not match the ledger derivative.`);
+    }
+    seenPassageIds.add(passageId);
+    return helixLocator;
+  };
 
   for (const evidenceId of [...ingested.keys()].sort((left, right) => left.localeCompare(right))) {
     if (hidden.has(evidenceId)) {
@@ -596,7 +641,7 @@ export async function assembleRepinCorpus(input: {
       continue;
     }
     const link = links.get(evidenceId);
-    let completed: { ordinal: number; event: KnowledgeEvent & { type: "ingestion.parse.completed" } } | undefined;
+    const completedExtractions: { ordinal: number; event: KnowledgeEvent & { type: "ingestion.parse.completed" } }[] = [];
     let failed: { ordinal: number; event: KnowledgeEvent & { type: "ingestion.parse.failed" } } | undefined;
     for (const jobId of jobIdsByEvidence.get(evidenceId) ?? []) {
       const terminal = jobTerminal.get(jobId);
@@ -604,13 +649,13 @@ export async function assembleRepinCorpus(input: {
         continue;
       }
       if (terminal.event.type === "ingestion.parse.completed") {
-        if (completed === undefined || terminal.ordinal >= completed.ordinal) {
-          completed = { ordinal: terminal.ordinal, event: terminal.event };
-        }
+        completedExtractions.push({ ordinal: terminal.ordinal, event: terminal.event });
       } else if (terminal.event.type === "ingestion.parse.failed" && (failed === undefined || terminal.ordinal >= failed.ordinal)) {
         failed = { ordinal: terminal.ordinal, event: terminal.event };
       }
     }
+    completedExtractions.sort((a, b) => b.ordinal - a.ordinal);
+    const [completed, ...historical] = completedExtractions;
     const terminalEvent = completed?.event ?? failed?.event;
     if (terminalEvent === undefined) {
       continue;
@@ -638,27 +683,7 @@ export async function assembleRepinCorpus(input: {
     if (completed !== undefined) {
       extractionId = completed.event.payload.parseJobId;
       if (completed.event.payload.outputMediaType === extractionMediaType) {
-        const outputHash = asContentHash(completed.event.payload.outputHash, evidenceId);
-        let raw: Buffer;
-        try {
-          raw = await input.derivativeStore.get(outputHash);
-        } catch (error) {
-          const message = error instanceof Error ? error.message : String(error);
-          throw new HarnessRepinError(`Ledger derivative ${outputHash} for ${evidenceId} is not readable. ${message}`);
-        }
-        let artifact: ReturnType<typeof extractionArtifactSchema.parse>;
-        try {
-          artifact = extractionArtifactSchema.parse(JSON.parse(raw.toString("utf8")));
-        } catch {
-          throw new HarnessRepinError(`Extraction derivative for ${evidenceId} is not a valid evidence-extraction.v1 artifact.`);
-        }
-        if (
-          artifact.evidenceId !== evidenceId ||
-          artifact.sourceContentHash !== contentHash ||
-          artifact.extractionId !== extractionId
-        ) {
-          throw new HarnessRepinError(`Extraction derivative provenance does not match evidence ${evidenceId}.`);
-        }
+        const artifact = await loadExtraction(completed.event, evidenceId, contentHash);
         coveragePartial = artifact.pdfCoverage?.status === "partial";
         artifact.passages.forEach((passage, passageIndex) => {
           artifactPassages.push({ passageIndex, locator: passage.locator, text: passage.text });
@@ -708,22 +733,12 @@ export async function assembleRepinCorpus(input: {
         throw new HarnessRepinError(`Evidence ${evidenceId} has an empty passage at index ${artifactPassage.passageIndex}.`);
       }
       const passageId = helixPassageStableKey(evidenceId, extractionId, artifactPassage.passageIndex);
-      const artifactLocator = JSON.stringify(artifactPassage.locator);
       const spanHash = sha256ContentHash(artifactPassage.text);
-      const helixPassage = helixPassages.find((candidate) => candidate.passageId === passageId);
+      const helixPassage = helixPassageById.get(passageId);
       if (helixPassage === undefined) {
         throw new HarnessRepinError(`Passage ${passageId} is in the ledger derivative and missing from Helix.`);
       }
-      if (helixPassage.text !== artifactPassage.text || helixPassage.spanHash !== spanHash) {
-        throw new HarnessRepinError(`Helix passage ${passageId} does not match the ledger derivative text or span hash.`);
-      }
-      if (helixPassage.evidenceId !== evidenceId || helixPassage.extractionId !== extractionId) {
-        throw new HarnessRepinError(`Helix passage ${passageId} points at a different evidence or extraction.`);
-      }
-      const helixLocator = helixPassage.locator ?? "";
-      if (!sameLocator(artifactLocator, helixLocator)) {
-        throw new HarnessRepinError(`Helix passage ${passageId} locator does not match the ledger derivative.`);
-      }
+      const helixLocator = validatePassage(helixPassage, evidenceId, extractionId, artifactPassage.text, spanHash, artifactPassage.locator);
       const page = artifactPassage.locator.kind === "pdf" ? artifactPassage.locator.page : null;
       passages.push({
         passageId,
@@ -742,7 +757,16 @@ export async function assembleRepinCorpus(input: {
         quoteHash: spanHash,
         matchText
       });
-      seenPassageIds.add(passageId);
+    }
+    for (const { event } of historical) {
+      const id = event.payload.parseJobId;
+      if (event.payload.outputMediaType !== extractionMediaType ||
+          !helixPassages.some((passage) => passage.evidenceId === evidenceId && passage.extractionId === id)) continue;
+      const artifact = await loadExtraction(event, evidenceId, contentHash);
+      artifact.passages.forEach(({ text, locator }, index) => {
+        const passage = helixPassageById.get(helixPassageStableKey(evidenceId, id, index));
+        if (passage !== undefined) validatePassage(passage, evidenceId, id, text, sha256ContentHash(text), locator);
+      });
     }
   }
 
