@@ -1,6 +1,7 @@
 import {
   HelixError,
   IndexSpec,
+  Predicate,
   g,
   parseIndexDdlReceipt,
   parseIndexOperationStatus,
@@ -57,6 +58,7 @@ export interface NodeTextSearchQuery {
   readonly k: number;
   readonly binding?: string;
   readonly properties?: readonly string[];
+  readonly candidates?: { readonly property: string; readonly values: readonly string[] };
 }
 
 export interface HelixTextIndexReader {
@@ -212,13 +214,13 @@ export function buildCreateNodeTextIndexBatch(spec: NodeTextIndexSpec): WriteBat
 export function buildNodeTextSearchBatch(query: NodeTextSearchQuery): ReadBatch {
   const checked = checkedSearchQuery(query);
   const properties = searchProperties(checked);
+  const ranked = checked.candidates === undefined
+    ? g().textSearchNodes(checked.label, checked.property, checked.queryText, checked.k, checked.tenantValue)
+    : g().nWithLabel(checked.label).has("_db", checked.tenantValue)
+      .where(Predicate.isIn(checked.candidates.property, [...checked.candidates.values]))
+      .textSearch(checked.label, checked.property, checked.queryText, checked.k, checked.tenantValue);
   return readBatch()
-    .varAs(
-      checked.binding,
-      g()
-        .textSearchNodes(checked.label, checked.property, checked.queryText, checked.k, checked.tenantValue)
-        .valueMap(properties)
-    )
+    .varAs(checked.binding, ranked.valueMap(properties))
     .returning([checked.binding]);
 }
 
@@ -391,6 +393,7 @@ function checkedSearchQuery(query: NodeTextSearchQuery): NodeTextSearchQuery & {
   }
   const binding = query.binding ?? "hits";
   assertToken("binding", binding);
+  if (query.candidates !== undefined) assertToken("candidates.property", query.candidates.property);
   return Object.freeze({
     label: query.label,
     property: query.property,
@@ -398,7 +401,8 @@ function checkedSearchQuery(query: NodeTextSearchQuery): NodeTextSearchQuery & {
     queryText: query.queryText,
     k: query.k,
     binding,
-    ...(query.properties === undefined ? {} : { properties: query.properties })
+    ...(query.properties === undefined ? {} : { properties: query.properties }),
+    ...(query.candidates === undefined ? {} : { candidates: query.candidates })
   });
 }
 

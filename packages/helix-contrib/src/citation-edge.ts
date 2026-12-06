@@ -30,7 +30,7 @@ export interface CitationEdgeInput {
  * the UTF-8 quote so a later read can confirm the cited span without this
  * helper learning a domain type.
  */
-export function buildCitationEdge(input: CitationEdgeInput): AppendEdgeInput {
+export function buildCitationEdge(input: CitationEdgeInput): AppendEdgeInput & { readonly provenance: ProvenanceRecord } {
   if (input.quote.length === 0) {
     throw new HelixProvenanceError("Citation quote must be a non-empty string.");
   }

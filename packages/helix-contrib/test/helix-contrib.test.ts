@@ -159,6 +159,13 @@ describe("helix-contrib append-only writer", () => {
     expect(duplicateNode.inserted).toBe(false);
     expect(await writer.findNodesByLabel("Record")).toHaveLength(1);
 
+    await expect(writer.appendNode({
+      label: "Record",
+      stableKey: "rec:1",
+      provenance: BASE_PROVENANCE,
+      properties: { title: "Conflicting title" }
+    })).rejects.toThrow(/conflicting properties/);
+
     await expect(
       writer.appendNode({
         label: "Record",
@@ -202,6 +209,26 @@ describe("helix-contrib append-only writer", () => {
         provenance: BASE_PROVENANCE
       })
     ).rejects.toThrow(HelixAllowlistError);
+  });
+
+  it("stores and replays structural provenance without an evidence hash", async () => {
+    const writer = new AppendOnlyHelixWriter({
+      transport: new InMemoryHelixGraphTransport(),
+      databaseName: "db_structural",
+      allowlist: ALLOWLIST
+    });
+    const input = {
+      label: "Batch",
+      stableKey: "batch:1",
+      provenance: { sourceId: "batch_1", authorityId: "authority_1", sourceEventId: "event_1" }
+    };
+    const { record } = await writer.appendNode(input);
+    expect(record.properties).toMatchObject(input.provenance);
+    expect(record.properties).not.toHaveProperty("contentHash");
+    expect((await writer.appendNode(input)).inserted).toBe(false);
+    await expect(writer.appendNode({
+      ...input, provenance: { ...input.provenance, sourceEventId: "event_2" }
+    })).rejects.toThrow(/conflicting provenance/);
   });
 
   it("allows provenance-chained node supersession while refusing conflicting or forged overwrites", async () => {
