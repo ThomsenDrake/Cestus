@@ -318,6 +318,27 @@ describe.runIf(Boolean(url))("Milestone 3 on pinned Helix", () => {
     }
   });
 
+  it("credits each agency that produced the same canonical evidence without repeating a producer", async () => {
+    const original = input;
+    input = await fixture();
+    try {
+      const citation = input.citations[0]!;
+      for (const suffix of ["copy", "repeat"]) {
+        await input.ledger.append({ type: "ingestion.evidence.linked", version: 1, streamId: `imp_${suffix}`, context,
+          payload: { sourceCollectionId: "src_beta", importBatchId: `imp_${suffix}`, evidenceId: citation.evidenceId,
+            contentHash: citation.sourceContentHash, occurrenceIds: [`occ_${suffix}`] } });
+      }
+      await rebuild();
+      const result = await findCrossAgencyBridges(scope(), { kinds: ["person"], value: "Quinn Doe" });
+      expect(result.hits[0]?.sources.map(({ agency, evidenceId, contentHash }) => [agency, evidenceId, contentHash]).sort())
+        .toEqual([["North Agency", citation.evidenceId, citation.sourceContentHash], ["South Agency", citation.evidenceId, citation.sourceContentHash]]);
+      expect(result.reviews).toEqual([]);
+    } finally {
+      input = original;
+      await rebuild();
+    }
+  });
+
   it("refuses stale reads and excludes quarantined and tombstoned originals after rebuild", async () => {
     await input.ledger.append({ type: "evidence.quarantined", version: 1, streamId: "ev_beta", context,
       payload: { evidenceId: "ev_beta", quarantineId: "quarantine_beta", quarantinedBy: actor.id, reason: "Synthetic quarantine", lockLevel: "all" } });
