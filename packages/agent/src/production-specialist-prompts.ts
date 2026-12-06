@@ -208,6 +208,7 @@ const canonicalProductionPromptTemplateMaterial: CanonicalProductionPromptTempla
       },
       guidance: [
         "timelineItems object shape requires itemId, date or dateRange, precision, evidenceRefs, assertionRefs, prrEventRefs, contentHashRefs, summary, uncertaintyCategories, uncertaintyNotes, and uncertaintySourceRefs.",
+        "dateRange is an object {\"start\":\"<normalized date>\",\"end\":\"<normalized date>\"}, not a string. start and end use the same year, year-month, or year-month-day form as date, start is not after end, and precision is \"range\". A non-range item sets date and omits dateRange. Each item includes exactly one of date or dateRange.",
         "Identifier patterns: itemId timeline_...; refs must be canonical identifiers or sha256 hashes.",
         "Precision enum choices: year, month, day, range, unknown. Uncertainty enum choices: date-uncertain, source-conflict, incomplete-source, inference-required.",
         "Every item must cite at least one exact source and all contentHashRefs must come from those verified sources. Uncertainty must cite the exact item sources it qualifies.",
