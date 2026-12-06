@@ -7,6 +7,7 @@ import {
 } from "../../helix-contrib/src/index.js";
 import type { KnowledgeEvent } from "./contracts.js";
 import { buildGraphProjection } from "./graph-projection.js";
+import { bridgeEntry, mentionBridgeKind, quoteNamesBridge } from "./helix-bridge.js";
 import { isGroundedDate } from "./knowledge-dates.js";
 import type { ReviewedKnowledgeProposal } from "./knowledge-projection.js";
 
@@ -208,11 +209,23 @@ function appendInvestigativeStructure(
   const matterKeys = new Set<string>();
   const emittedOccurrences = new Set<string>();
   for (const proposal of [...knowledge.proposals].reverse()) {
-    if (proposal.reviewState !== "accepted") continue;
     const citations = groundedCitations(proposal, input);
+    if (!citations.length) continue;
+    // Retain immutable name references outside the accepted graph. Readback checks review state.
+    const mentionKind = proposal.kind === "entity" ? mentionBridgeKind(proposal.entityType) : undefined;
+    if (mentionKind && proposal.value.type === "string") {
+      for (const citation of citations) {
+        if (!quoteNamesBridge(mentionKind, proposal.value.value, citation.quote)) continue;
+        entries.push(bridgeEntry({
+          kind: mentionKind, value: proposal.value.value, assertionId: proposal.assertionId,
+          authorityId: proposal.proposalEventId, citation, citationIndex: citation.citationIndex, role: "name"
+        }));
+      }
+    }
+    if (proposal.reviewState !== "accepted") continue;
     const authorityId = proposal.history.findLast((item) => item.action === "accept")?.eventId;
     const assertionKey = assertionStableKey(entries, proposal.assertionId);
-    if (!citations.length || !authorityId || !assertionKey) continue;
+    if (!assertionKey || !authorityId) continue;
 
     const provenanceFor = (citation: (typeof citations)[number]) => ({
       sourceId: citation.evidenceId,
@@ -238,17 +251,23 @@ function appendInvestigativeStructure(
       value: string,
       normalization?: NonNullable<ReviewedKnowledgeProposal["occurredTime"]>["startNormalization"]
     ) => {
-      const grounded = citations.find((citation) =>
+      const grounded = citations.filter((citation) =>
         (normalization === undefined || citation.citationIndex === normalization.citationIndex) &&
         isGroundedDate(value, citation.quote, normalization)
       );
-      if (!grounded) return;
+      if (!grounded.length) return;
       const stableKey = `date:${proposal.assertionId}:${role}`;
-      const provenance = provenanceFor(grounded);
+      const provenance = provenanceFor(grounded[0]!);
       entries.push({ kind: "node", label: "Date", stableKey, provenance, properties: { date: value, role } });
       edges.push({ kind: "edge", edgeLabel: "HAS_DATE", stableKey: `has:${stableKey}`, from,
         to: { label: "Date", stableKey }, provenance });
-      cite("Date", stableKey, grounded, citations.indexOf(grounded));
+      for (const citation of grounded) {
+        cite("Date", stableKey, citation, citations.indexOf(citation));
+        entries.push(bridgeEntry({
+          kind: "date", value, assertionId: proposal.assertionId, authorityId,
+          citation, citationIndex: citation.citationIndex, role
+        }));
+      }
     };
 
     if (proposal.kind === "fact" && proposal.value.type === "date") {
