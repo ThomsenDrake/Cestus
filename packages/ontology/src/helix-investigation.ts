@@ -120,6 +120,7 @@ export async function findCrossAgencyBridges(scope: InvestigativeReadScope, quer
   readonly kinds: readonly BridgeKind[];
   readonly value?: string;
   readonly limit?: number;
+  readonly acceptedOnly?: boolean;
 }) {
   const limit = limitFor(query.limit);
   const kinds = [...new Set(query.kinds)];
@@ -133,7 +134,7 @@ export async function findCrossAgencyBridges(scope: InvestigativeReadScope, quer
       if (scope.evidenceIds && proposal.evidence.some(citation => !scope.evidenceIds!.includes(citation.evidenceId))) return [];
       const mentionKind = proposal.kind === "entity" ? mentionBridgeKind(proposal.entityType) : undefined;
       if (mentionKind && kinds.includes(mentionKind) && proposal.value.type === "string" &&
-          (proposal.reviewState === "proposed" || proposal.reviewState === "accepted") &&
+          (proposal.reviewState === "accepted" || (!query.acceptedOnly && proposal.reviewState === "proposed")) &&
           (query.value === undefined || normalizeBridgeValue(mentionKind, proposal.value.value) === normalizeBridgeValue(mentionKind, query.value)))
         return [proposal.proposalEventId];
       if (kinds.includes("date") && proposal.reviewState === "accepted" &&
@@ -159,6 +160,8 @@ export async function findCrossAgencyBridges(scope: InvestigativeReadScope, quer
       const candidate = await verify(row, remainingSources);
       if (candidate === undefined) continue;
       const { kind, normalizedValue, sources } = candidate;
+      if (query.acceptedOnly && sources.some(source => source.reviewState !== "accepted"))
+        throw new Error("Helix bridge is outside the requested review state.");
       remainingSources -= sources.length;
       const key = JSON.stringify([kind, normalizedValue]);
       const group = groups.get(key) ?? { kind, normalizedValue, sources: [] };
