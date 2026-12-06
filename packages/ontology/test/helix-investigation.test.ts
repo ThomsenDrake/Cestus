@@ -71,7 +71,7 @@ function memoryStore() {
   };
 }
 
-async function fixture() {
+async function fixture({ factDates = true } = {}) {
   const ledger = new InMemoryEventLedger();
   const blobStore = memoryStore();
   const derivativeStore = memoryStore();
@@ -131,7 +131,7 @@ async function fixture() {
         value: { type: "string", value: suffix === "beta" ? "NORTH GATE" : "North Gate" } }, "site", "facility_shared");
       await accept({ kind: "entity", predicate: "name", entityType: "contract", mentionId: `contract_${suffix}`,
         value: { type: "string", value: suffix === "beta" ? "CT‑15" : "CT-15" } }, "contract");
-      await accept({ kind: "fact", predicate: "date", subjectMentionId: person, value: {
+      if (factDates) await accept({ kind: "fact", predicate: "date", subjectMentionId: person, value: {
         type: "date", value: "2025-03-14",
         ...(suffix === "beta" ? { normalization: { sourceExpression: "March 14, 2025", citationIndex: 0, method: "written-date.v1" } } : {})
       } }, "date");
@@ -285,6 +285,37 @@ describe.runIf(Boolean(url))("Milestone 3 on pinned Helix", () => {
     const before = await findCrossAgencyBridges(scope(), { kinds });
     await rebuild();
     expect(await findCrossAgencyBridges(scope(), { kinds })).toEqual(before);
+  });
+
+  it("indexes both dated sources for a shared occurrence without replacing the chosen occurrence details", async () => {
+    const original = input;
+    input = await fixture({ factDates: false });
+    try {
+      for (const [index, citation] of input.citations.slice(0, 2).entries()) {
+        const assertionId = `as_shared_${index}`;
+        const proposed = await input.ledger.append({
+          type: "knowledge.proposed", version: 2, streamId: "knowledge", context,
+          payload: { assertionId, workspaceId, schemaId: "investigation.fixture", evidence: [citation], provenance: { kind: "manual" },
+            kind: "occurrence", predicate: "meeting", value: { type: "string", value: "Shared meeting" }, occurrenceId: "occ_shared",
+            occurredTime: { start: "2025-03-14", uncertain: false,
+              ...(index === 1 ? { startNormalization: { method: "written-date.v1", sourceExpression: "March 14, 2025", citationIndex: 0 } } : {}) } }
+        });
+        await input.ledger.append({ type: "knowledge.reviewed", version: 2, streamId: "knowledge", context,
+          payload: { assertionId, proposalEventId: proposed.id, action: "accept", rationale: "Synthetic review", decisionId: `accept_${assertionId}` } });
+      }
+      await rebuild();
+      const dates = await findCrossAgencyBridges(scope(), { kinds: ["date"], value: "2025-03-14" });
+      expect(dates.hits[0]?.sources.map(source => source.evidenceId).sort()).toEqual(["ev_alpha", "ev_beta"]);
+      await expect(findInvestigativeGaps(scope(), { kind: "missing-grounded-date" })).resolves.toMatchObject({ gaps: [{ evidenceId: "ev_gamma" }] });
+      const datesOnOccurrence = await readInvestigativeNeighborhood(scope(), {
+        start: { label: "Occurrence", stableKey: "occurrence:occ_shared" },
+        hops: [{ edge: "HAS_DATE", direction: "out", toLabel: "Date" }]
+      });
+      expect(datesOnOccurrence.layers).toEqual([[{ label: "Date", stableKey: "date:as_shared_1:occurred-start" }]]);
+    } finally {
+      input = original;
+      await rebuild();
+    }
   });
 
   it("refuses stale reads and excludes quarantined and tombstoned originals after rebuild", async () => {

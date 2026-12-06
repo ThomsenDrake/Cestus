@@ -283,7 +283,14 @@ function appendInvestigativeStructure(
       stableKey: `supports_occurrence:${proposal.assertionId}`,
       from: { label: "Assertion", stableKey: assertionKey }, to: occurrence, provenance });
     citations.forEach((citation, index) => cite("Occurrence", stableKey, citation, index));
-    if (emittedOccurrences.has(stableKey)) continue;
+    const selected = !emittedOccurrences.has(stableKey);
+    const dateSubject = selected ? occurrence : { label: "Assertion", stableKey: assertionKey };
+    for (const [role, time] of [["occurred", proposal.occurredTime], ["published", proposal.publicationTime]] as const) {
+      if (!time) continue;
+      addDate(dateSubject, `${role}-start`, time.start, time.startNormalization);
+      if (time.end) addDate(dateSubject, `${role}-end`, time.end, time.endNormalization);
+    }
+    if (!selected) continue;
     emittedOccurrences.add(stableKey);
     entries.push({ kind: "node", ...occurrence, provenance, properties: {
       occurrenceId: proposal.occurrenceId,
@@ -300,11 +307,6 @@ function appendInvestigativeStructure(
         stableKey: `participant:${proposal.assertionId}:${index}`,
         from: { label, stableKey: `entity:${binding.entityId}` }, to: occurrence, provenance,
         properties: { role: participant.role } });
-    }
-    for (const [role, time] of [["occurred", proposal.occurredTime], ["published", proposal.publicationTime]] as const) {
-      if (!time) continue;
-      addDate(occurrence, `${role}-start`, time.start, time.startNormalization);
-      if (time.end) addDate(occurrence, `${role}-end`, time.end, time.endNormalization);
     }
   }
 
