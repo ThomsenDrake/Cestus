@@ -117,14 +117,31 @@ export async function findCrossAgencyBridges(scope: InvestigativeReadScope, quer
       (query.value !== undefined && (query.value.length > 200 || kinds.some(kind => !normalizeBridgeValue(kind, query.value!)))))
     throw new Error("Invalid bridge query.");
   return currentRead(scope, async (events, graph) => {
+    const knowledge = buildGraphProjection(events).knowledge;
+    const eligibleAuthorities = knowledge.proposals.flatMap(proposal => {
+      if (proposal.workspaceId !== scope.workspaceId || proposal.evidence.some(citation => graph.hidden.has(citation.evidenceId))) return [];
+      const mentionKind = proposal.kind === "entity" ? mentionBridgeKind(proposal.entityType) : undefined;
+      if (mentionKind && kinds.includes(mentionKind) && proposal.value.type === "string" &&
+          (proposal.reviewState === "proposed" || proposal.reviewState === "accepted") &&
+          (query.value === undefined || normalizeBridgeValue(mentionKind, proposal.value.value) === normalizeBridgeValue(mentionKind, query.value)))
+        return [proposal.proposalEventId];
+      if (kinds.includes("date") && proposal.reviewState === "accepted" &&
+          (proposal.kind === "occurrence" || (proposal.kind === "fact" && proposal.value.type === "date"))) {
+        const accepted = proposal.history.findLast(item => item.action === "accept");
+        if (accepted) return [accepted.eventId];
+      }
+      return [];
+    });
+    if (!eligibleAuthorities.length) return { hits: [], reviews: [], truncated: false };
     const matches = kinds.map(kind => query.value === undefined ? Predicate.eq("kind", kind) : Predicate.and([
       Predicate.eq("kind", kind), Predicate.eq("normalizedValue", normalizeBridgeValue(kind, query.value))
     ]));
     const batch = readBatch().varAs("bridges", ordered(graph.start(investigativeBridgeLabel)
+      .where(Predicate.isIn("authorityId", eligibleAuthorities))
       .where(matches.length === 1 ? matches[0]! : Predicate.or(matches)), rowBudget + 1).valueMap()).returning(["bridges"]);
     const rows = decode(await scope.client.executeRead(batch), "bridges", scope, investigativeBridgeLabel, rowBudget + 1);
     if (rows.length > rowBudget) throw new Error("Bridge query exceeds the source budget; narrow it by normalized value.");
-    const verify = bridgeVerifier(scope, events, graph.hidden);
+    const verify = bridgeVerifier(scope, events, graph.hidden, knowledge);
     const groups = new Map<string, { kind: BridgeKind; normalizedValue: string; sources: BridgeSource[] }>();
     for (const row of rows) {
       const candidate = await verify(row);
@@ -171,8 +188,8 @@ function rankBridgeReviews(hits: readonly { kind: BridgeKind; normalizedValue: s
   return [...reviews.values()].sort((a, b) => b.score - a.score);
 }
 
-function bridgeVerifier(scope: InvestigativeReadScope, events: readonly KnowledgeEvent[], hidden: ReadonlySet<string>) {
-  const knowledge = buildGraphProjection(events).knowledge;
+function bridgeVerifier(scope: InvestigativeReadScope, events: readonly KnowledgeEvent[], hidden: ReadonlySet<string>,
+  knowledge: ReturnType<typeof buildGraphProjection>["knowledge"]) {
   const proposals = new Map(knowledge.proposals.map(item => [item.assertionId, item]));
   const bindings = new Map(knowledge.bindings.map(item => [item.mentionId, item]));
   const originals = new Map<string, Extract<KnowledgeEvent, { type: "evidence.ingested" }>>();
