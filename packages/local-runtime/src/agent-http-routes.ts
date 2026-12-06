@@ -48,6 +48,7 @@ import {
   type MountedEvidenceTriageProviderMode
 } from "./agent-runtime-mounted-task.js";
 import type { LocalRuntimeHandle } from "./runtime-factory.js";
+import type { MountedSpecialistGraph } from "./specialist-graph-context.js";
 import { serializeMountedTaskArtifactEffect } from "./mounted-task-effect-coordination.js";
 import { decideResidentGraphApproval, readResidentGraphGrounding, readResumableSourcedGraphApproval, residentGraphApprovalCockpitInput } from "./resident-graph-approval.js";
 import { evidenceAccess } from "./evidence-content.js";
@@ -81,6 +82,7 @@ export interface HandleAgentHttpRouteInput {
   readonly actor: ActorRef;
   readonly now: () => string;
   readonly supervision?: ResidentSupervisionRuntime | undefined;
+  readonly specialistGraph?: MountedSpecialistGraph | undefined;
   readonly sourcedTurnApproval?: (
     request: Extract<KnowledgeEvent, { type: "agent.tool.requested" }>, actor: ActorRef, decision: "approve" | "deny" | "preview"
   ) => Promise<(() => Promise<unknown>) | undefined>;
@@ -163,6 +165,7 @@ export async function handleAgentHttpRoute(
           if (command === undefined) return json(400, invalidMountedEvidenceTriageBodyDiagnostic());
           const executionInput = {
             handle: input.handle,
+            specialistGraph: input.specialistGraph,
             runtime: mountedRuntime,
             now: input.now,
             taskId: mountedEvidenceTriageRoute.taskId,

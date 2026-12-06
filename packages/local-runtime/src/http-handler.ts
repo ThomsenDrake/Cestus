@@ -1,4 +1,5 @@
 import {
+  HelixClient,
   HttpHelixGraphTransport,
   type HelixGraphTransport
 } from "../../helix-contrib/src/index.js";
@@ -121,8 +122,12 @@ export function createLocalRuntimeHttpHandler(
   const humanMountResolver = humanIngestionMountResolver(handle, input.actor);
   const seedEvents = input.seedEvents ?? prrWorkspaceSeedEvents;
   const runtimeNow = localRuntimeNow(input.now);
+  const specialistGraph = input.config.helix?.specialistGraphContext && handle.mountedWorkspace ? {
+    client: new HelixClient({ url: input.config.helix.url }),
+    databaseName: input.config.helix.databaseName
+  } : undefined;
   const sourcedInvestigationExecution = createMountedSourcedInvestigationExecutionPort({
-    handle, now: runtimeNow, operator: input.actor
+    handle, now: runtimeNow, operator: input.actor, specialistGraph
   });
   const residentSupervision = createResidentSupervisionRuntime({
     runtimeHandle: handle,
@@ -164,6 +169,7 @@ export function createLocalRuntimeHttpHandler(
     backgroundExecution: input.residentBackgroundExecutionForTest ??
       createMountedEvidenceTriageBackgroundExecutionPort({
         handle,
+        specialistGraph,
         now: runtimeNow,
         ...(input.mountedTaskBeforeCompletionMemoryForTest === undefined
           ? {}
@@ -299,6 +305,7 @@ export function createLocalRuntimeHttpHandler(
         actor: input.actor,
         now: localRuntimeNow(input.now),
         supervision: residentSupervision,
+        specialistGraph,
         sourcedTurnApproval: sourcedInvestigationExecution.sourcedTurnApproval,
         sourcedGraphApproval: sourcedInvestigationExecution.sourcedGraphApproval,
         agentRuntimeFactory: input.agentRuntimeFactory ?? contextFreeLocalAgentRuntimeFactory,

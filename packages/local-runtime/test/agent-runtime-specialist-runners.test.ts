@@ -1,4 +1,7 @@
 import { createFixtureHelixReadClient } from "../../agent/fixtures/fixture-helix-read-client.js";
+import { HelixClient, HttpHelixGraphTransport } from "../../helix-contrib/src/index.js";
+import { rebuildHelixFromLedger } from "../../ontology/src/helix-adapter.js";
+import type { MountedSpecialistGraph } from "../src/specialist-graph-context.js";
 import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, unlinkSync } from "node:fs";
@@ -119,6 +122,41 @@ afterEach(async () => {
 });
 
 describe("untrusted specialist runner", () => {
+  it.runIf(Boolean(process.env.HELIX_LIVE_TEST_URL))("uses a scoped graph date gap instead of the flat planner rationale", async () => {
+    const client = new HelixClient({
+      url: process.env.HELIX_LIVE_TEST_URL!,
+      env: { DO_NOT_TRACK: "1", HELIX_TELEMETRY_LEVEL: "off" }
+    });
+    const transport = new HttpHelixGraphTransport(client);
+    const databaseName = `ws_specialist_graph_${Date.now()}`;
+    try {
+      for (const graph of [undefined, { client, databaseName }]) {
+        const fixture = await mountedSourcedResidentFactoryFixture({ specialistGraph: graph });
+        const mount = fixture.handle.mountedWorkspace!;
+        if (graph) await rebuildHelixFromLedger({
+          databaseName, transport, events: await fixture.handle.ledger.readAll(),
+          blobStore: new FileBlobStore(mount.paths.blobRoot),
+          derivativeStore: new FileBlobStore(mount.paths.derivativeRoot)
+        });
+        const result = await fixture.supervision.executeSourcedInvestigation({
+          taskId: fixture.plannerTaskId, runId: fixture.plannerRunId,
+          runType: "investigation-planner", investigationId: "inv_sourced_factory_001"
+        }) as { recorded: { handoff: { outputArtifacts: readonly { artifactKind: string; artifactHash: `sha256:${string}` }[] } } };
+        const artifact = result.recorded.handoff.outputArtifacts.find(item => item.artifactKind === "investigation-plan-artifact");
+        expect(artifact).toBeDefined();
+        const plan = await readMountedSourcedOutputArtifact(fixture.handle, artifact!.artifactHash);
+        expect(plan).toMatchObject({
+          prioritizedGaps: [expect.objectContaining({
+            linkedEvidenceRefs: [fixture.evidenceId],
+            rationale: graph ? expect.stringContaining("no grounded date") : expect.stringContaining("bounded question")
+          })],
+          prrDrafts: []
+        });
+      }
+    } finally {
+      await transport.dropDatabase(databaseName);
+    }
+  }, mountedSourcedMultiWorkflowTimeoutMs);
   it("records mounted provider provenance from the first approved turn without reusing its byte approval", async () => {
     const fixture = await mountedSourcedResidentFactoryFixture();
     const { ledger, mountedWorkspace } = fixture.handle;
@@ -3169,6 +3207,7 @@ async function waitForMountedLedgerEvent(
 }
 
 async function mountedSourcedResidentFactoryFixture(options: {
+  readonly specialistGraph?: MountedSpecialistGraph | undefined;
   readonly ontologyReviewEvidence?: boolean;
   readonly mediaType?: string;
   readonly sourceBytes?: Buffer;
@@ -3658,6 +3697,7 @@ async function mountedSourcedResidentFactoryFixture(options: {
     sourcedInvestigationExecution: createMountedSourcedInvestigationExecutionPort({
       handle,
       now,
+      specialistGraph: options.specialistGraph,
       ...(options.beforePromptArtifactWriteForTest === undefined
         ? {}
         : { beforePromptArtifactWriteForTest: options.beforePromptArtifactWriteForTest })
