@@ -84,6 +84,7 @@ describe("version-2 knowledge projection", () => {
       quote,
       passageIndex: 0
     };
+    const sourceHashes = new Map([[evidenceId, storedBlob.contentHash]]);
     const service = new KnowledgeService({
       ledger,
       workspaceId: "ws_fixture",
@@ -91,7 +92,7 @@ describe("version-2 knowledge projection", () => {
         expect(id).toBe(evidenceId);
       },
       resolveCitation: async (ref) => {
-        if (ref.evidenceId !== evidenceId || ref.sourceContentHash !== storedBlob.contentHash || !quote.includes(ref.quote)) {
+        if (sourceHashes.get(ref.evidenceId) !== ref.sourceContentHash || !quote.includes(ref.quote)) {
           throw new Error("Citation is not in the stored passage.");
         }
       }
@@ -282,13 +283,33 @@ describe("version-2 knowledge projection", () => {
     await rebuildHelixFromLedger(ocrInput);
     expect(await graphSnapshot(transport)).toEqual(afterOcr);
 
+    const revisedEvidenceId = "ev_occurrence_revised";
+    const revisedSource = await blobStore.put(Buffer.from(quote + "\n"));
+    sourceHashes.set(revisedEvidenceId, revisedSource.contentHash);
+    const revisedExtractionId = "parse_occurrence_revised";
+    const revisedOutput = await derivativeStore.put(Buffer.from(JSON.stringify({
+      ...extractionArtifact, evidenceId: revisedEvidenceId, sourceContentHash: revisedSource.contentHash,
+      extractionId: revisedExtractionId
+    })));
+    await ledger.append({
+      type: "evidence.ingested", version: 1, streamId: "evidence_occurrence_revised", context: ctx("corr_occurrence_source"),
+      payload: { evidenceId: revisedEvidenceId, source: { kind: "file", label: "second-source.txt" },
+        contentHash: revisedSource.contentHash, mediaType: "text/plain", sizeBytes: revisedSource.sizeBytes }
+    } as AppendableKnowledgeEvent<"evidence.ingested">);
+    const revisedParse = await ledger.append({
+      type: "ingestion.parse.completed", version: 1, streamId: "ingestion_parse_occurrence_revised", context: ctx("corr_occurrence_parse"),
+      payload: { parseJobId: revisedExtractionId, sourceCollectionId: "src_fixture", importBatchId: "imp_fixture", evidenceId: revisedEvidenceId,
+        lane: "local", parser: { ...localExtractorIdentity }, outputHash: revisedOutput.contentHash,
+        outputMediaType: extractionMediaType, completedAt: "2026-11-28T00:03:00.000Z" }
+    } as AppendableKnowledgeEvent<"ingestion.parse.completed">);
     await decide({
       action: "propose",
       proposals: [proposal("as_occurrence_revised", {
         kind: "occurrence", predicate: "award", occurrenceId: "occ_award",
         value: { type: "string", value: "awarded" }, provenance: { kind: "manual" },
         participants: [{ role: "recipient", mentionId: "m_ada" }]
-      }, citation)]
+      }, { ...citation, evidenceId: revisedEvidenceId, sourceContentHash: revisedSource.contentHash,
+        extractionId: revisedExtractionId, extractionContentHash: revisedOutput.contentHash, provenanceEventIds: [revisedParse.id] })]
     });
     const revised = (await service.read()).proposals.find((item) => item.assertionId === "as_occurrence_revised")!;
     await decide({
@@ -305,6 +326,19 @@ describe("version-2 knowledge projection", () => {
       .toEqual([["entity:ent_ada", "recipient"]]);
     expect((await writer.findEdgesByLabel("HAS_DATE")).filter((edge) => edge.fromStableKey === "occurrence:occ_award")).toEqual([]);
     expect(await writer.findEdgesByLabel("SUPPORTS_OCCURRENCE")).toHaveLength(2);
+
+    await ledger.append({
+      type: "evidence.quarantined", version: 1, streamId: "governance_occurrence_revised", context: ctx("corr_hidden_occurrence_source"),
+      payload: { evidenceId: revisedEvidenceId, quarantineId: "quarantine_occurrence_revised", quarantinedBy: actor.id,
+        reason: "Second source is under review.", lockLevel: "all" }
+    } as AppendableKnowledgeEvent<"evidence.quarantined">);
+    await rebuildHelixFromLedger({ ...rebuildInput, events: await ledger.readAll() });
+    expect((await writer.findNodesByLabel("Occurrence")).map((node) => node.properties.evidenceId)).toEqual([evidenceId]);
+    expect((await writer.findEdgesByLabel("PARTICIPATED_IN")).map((edge) => [edge.fromStableKey, edge.properties.role]))
+      .toEqual([["entity:ent_igsa", "agreement"]]);
+    expect((await writer.findEdgesByLabel("HAS_DATE")).filter((edge) => edge.fromStableKey === "occurrence:occ_award"))
+      .toHaveLength(1);
+    expect((await writer.findEdgesByLabel("SUPPORTS_OCCURRENCE")).map((edge) => edge.properties.evidenceId)).toEqual([evidenceId]);
   });
 
   it("projects an accepted facility from a reviewed schema addition", async () => {
