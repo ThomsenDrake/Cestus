@@ -1,0 +1,422 @@
+import { g, NodeRef, readBatch, writeBatch } from "@helix-db/helix-db";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import {
+  HelixClient, HttpHelixGraphTransport, InMemoryHelixGraphTransport, sha256ContentHash, WATERMARK_NODE_LABEL, type ContentHash
+} from "../../helix-contrib/src/index.js";
+import { InMemoryEventLedger } from "../src/event-ledger.js";
+import { extractionMediaType, localExtractorIdentity } from "../src/extraction-contracts.js";
+import { CESTUS_PASSAGE_TEXT_INDEX, planHelixReplayFromLedger, rebuildHelixFromLedger } from "../src/helix-adapter.js";
+import { findCrossAgencyBridges, findInvestigativeGaps, readInvestigativeNeighborhood } from "../src/helix-investigation.js";
+import { queryHelixPassages, queryHelixPassagesByBm25 } from "../src/helix-text-query.js";
+import { investigationVocabulary, type KnowledgeCitation, type KnowledgeProposal } from "../src/knowledge-contracts.js";
+
+const url = process.env.HELIX_LIVE_TEST_URL;
+const env = { DO_NOT_TRACK: "1", HELIX_TELEMETRY_LEVEL: "off" };
+
+it.runIf(Boolean(url))("runs scoped multi-hop bindings and a missing-edge anti-join on pinned Helix", async () => {
+  const client = new HelixClient({ url: url!, env });
+  const transport = new HttpHelixGraphTransport(client);
+  const database = `ws_m3_shape_${Date.now()}`;
+  try {
+    await transport.insertNode(database, "Person", "person:one", {});
+    await transport.insertNode(database, "Person", "person:two", {});
+    await transport.insertNode(database, "Organization", "org:one", {});
+    await transport.insertNode(database, "Passage", "passage:one", {});
+    for (const [edgeLabel, fromLabel, fromStableKey, toLabel, toStableKey] of [
+      ["employed_by", "Person", "person:one", "Organization", "org:one"],
+      ["CITES", "Organization", "org:one", "Passage", "passage:one"]
+    ] as const) {
+      await transport.insertEdge({ databaseName: database, edgeLabel, stableKey: edgeLabel,
+        fromLabel, fromStableKey, toLabel, toStableKey, properties: {} });
+    }
+    const people = g().nWithLabel("Person").has("_db", database);
+    const first = people.outE("employed_by").edgeHas("_db", database).outN().has("_db", database);
+    const batch = readBatch()
+      .varAs("employers", first.limit(2))
+      .varAs("passages", g().n(NodeRef.var("employers")).out("CITES").has("_db", database).limit(2).values(["stableKey"]))
+      .varAs("employed", first.in("employed_by").has("_db", database))
+      .varAs("gaps", people.without("employed").limit(2).values(["stableKey"]))
+      .returning(["passages", "gaps"]);
+    const result = await client.executeRead(batch);
+    expect(result.passages).toEqual([{ stableKey: "passage:one" }]);
+    expect(result.gaps).toEqual([{ stableKey: "person:two" }]);
+  } finally {
+    await transport.dropDatabase(database);
+  }
+});
+
+const workspaceId = "ws_synthetic_m3";
+const actor = { id: "actor_fixture", kind: "human" as const, label: "Synthetic investigator" };
+const context = { actor, occurredAt: "2026-11-28T00:00:00.000Z", correlationId: "corr_fixture", coreVersion: "2", packVersions: { knowledge: "investigation.v1" } };
+const sources = [
+  ["alpha", "North Agency", "Alex Silva visited North Gate and reviewed CT-15 on 2025-03-14. Roster. Quinn Doe works for North Agency, which Alex Silva paid."],
+  ["beta", "South Agency", "ALEX SILVA visited NORTH GATE and reviewed CT‑15 on March 14, 2025. Roster."],
+  ["gamma", "West Agency", "Alex Silva signed a receipt in 2025. Roster."]
+] as const;
+
+function memoryStore() {
+  const records = new Map<string, Buffer>();
+  return {
+    put(bytes: string) {
+      const buffer = Buffer.from(bytes);
+      const hash = sha256ContentHash(buffer);
+      records.set(hash, buffer);
+      return hash;
+    },
+    async get(hash: ContentHash) {
+      const bytes = records.get(hash);
+      if (!bytes) throw new Error("Missing fixture bytes");
+      return bytes;
+    }
+  };
+}
+
+async function fixture({ factDates = true, duplicatePersonCitation = false } = {}) {
+  const ledger = new InMemoryEventLedger();
+  const blobStore = memoryStore();
+  const derivativeStore = memoryStore();
+  const citations: KnowledgeCitation[] = [];
+  await ledger.append({ type: "knowledge.schema.recorded", version: 2, streamId: "knowledge", context, payload: investigationVocabulary });
+  const schemaId = "investigation.fixture";
+  await ledger.append({
+    type: "knowledge.schema.extended", version: 2, streamId: "knowledge", context,
+    payload: { baseSchemaId: investigationVocabulary.schemaId, schemaId, addition: { kind: "entityType", name: "facility" },
+      rationale: "Synthetic site", decisionId: "extend_fixture" }
+  });
+  await ledger.append({ type: "knowledge.schema.recorded", version: 2, streamId: "knowledge", context,
+    payload: { ...investigationVocabulary, schemaId, entityTypes: [...investigationVocabulary.entityTypes, "facility"] } });
+  for (const [suffix, label, text] of sources) {
+    const evidenceId = `ev_${suffix}`;
+    const sourceCollectionId = `src_${suffix}`;
+    const importBatchId = `imp_${suffix}`;
+    const extractionId = `parse_${suffix}`;
+    const rootUri = `file:///synthetic/${suffix}`;
+    const contentHash = blobStore.put(text);
+    const locator = { kind: "text" as const, block: 1, start: 0, end: text.length };
+    const extractionContentHash = derivativeStore.put(JSON.stringify({
+      schemaVersion: "evidence-extraction.v1", extractionId, evidenceId, sourceContentHash: contentHash,
+      extractor: localExtractorIdentity, format: "text", text, passages: [{ locator, text }]
+    }));
+    await ledger.append({ type: "ingestion.source.registered", version: 1, streamId: sourceCollectionId, context,
+      payload: { sourceCollectionId, label, mode: "read-only", adapter: { name: "local-filesystem", version: "1.0.0" }, rootUri, workspaceUri: "file:///synthetic" } });
+    const ingested = await ledger.append({ type: "evidence.ingested", version: 1, streamId: evidenceId, context,
+      payload: { evidenceId, source: { kind: "file", label, uri: `${rootUri}/roster.txt` }, contentHash,
+        mediaType: "text/plain", sizeBytes: Buffer.byteLength(text) } });
+    await ledger.append({ type: "ingestion.evidence.linked", version: 1, streamId: importBatchId, context,
+      payload: { sourceCollectionId, importBatchId, evidenceId, contentHash, occurrenceIds: [`occ_${suffix}`] } });
+    const parsed = await ledger.append({ type: "ingestion.parse.completed", version: 1, streamId: extractionId, context,
+      payload: { sourceCollectionId, importBatchId, evidenceId, parseJobId: extractionId, lane: "local",
+        parser: localExtractorIdentity, outputHash: extractionContentHash, outputMediaType: extractionMediaType, completedAt: context.occurredAt } });
+    const citation = { workspaceId, evidenceId, sourceContentHash: contentHash, extractionId,
+      extractionContentHash, locator, quote: text, passageIndex: 0, provenanceEventIds: [ingested.id, parsed.id] };
+    citations.push(citation);
+    const accept = async (input: Pick<KnowledgeProposal, "kind" | "predicate" | "value"> & Partial<KnowledgeProposal>, name: string, entityId?: string, review = true) => {
+      const assertionId = `as_${suffix}_${name}`;
+      const proposal = await ledger.append({ type: "knowledge.proposed", version: 2, streamId: "knowledge", context,
+        payload: { assertionId, workspaceId, schemaId, evidence: [citation], provenance: { kind: "manual" }, ...input } });
+      if (entityId && input.mentionId && input.entityType && input.value.type === "string") {
+        await ledger.append({ type: "knowledge.mention.bound", version: 2, streamId: "knowledge", context,
+          payload: { assertionId, entityId: `ent_${entityId}`, mentionId: input.mentionId, entityType: input.entityType, label: input.value.value,
+            previousEntityId: null, rationale: "Synthetic evidence review", decisionId: `bind_${assertionId}` } });
+      }
+      if (review) await ledger.append({ type: "knowledge.reviewed", version: 2, streamId: "knowledge", context,
+        payload: { assertionId, proposalEventId: proposal.id, action: "accept", rationale: "Synthetic evidence review", decisionId: `accept_${assertionId}` } });
+    };
+    const person = `mention_${suffix}`;
+    await accept({ kind: "entity", predicate: "name", mentionId: person, entityType: "person",
+      value: { type: "string", value: suffix === "beta" ? "ALEX SILVA" : "Alex Silva" },
+      ...(suffix === "alpha" && duplicatePersonCitation ? { evidence: [citation, { ...citation, quote: "Alex Silva visited North Gate" }] } : {})
+    }, "name",
+    suffix === "gamma" ? undefined : `person_${suffix}`, suffix !== "gamma");
+    if (suffix !== "gamma") {
+      await accept({ kind: "entity", predicate: "name", entityType: "facility", mentionId: `site_${suffix}`,
+        value: { type: "string", value: suffix === "beta" ? "NORTH GATE" : "North Gate" } }, "site", "facility_shared");
+      await accept({ kind: "entity", predicate: "name", entityType: "contract", mentionId: `contract_${suffix}`,
+        value: { type: "string", value: suffix === "beta" ? "CT‑15" : "CT-15" } }, "contract");
+      if (factDates) await accept({ kind: "fact", predicate: "date", subjectMentionId: person, value: {
+        type: "date", value: "2025-03-14",
+        ...(suffix === "beta" ? { normalization: { sourceExpression: "March 14, 2025", citationIndex: 0, method: "written-date.v1" } } : {})
+      } }, "date");
+    } else {
+      await accept({ kind: "fact", predicate: "date", value: { type: "date", value: "2025-03-14" } }, "ungrounded_date");
+    }
+    if (suffix === "alpha") {
+      await accept({ kind: "entity", predicate: "name", entityType: "person", mentionId: "mention_quinn",
+        value: { type: "string", value: "Quinn Doe" } }, "employee", "person_quinn");
+      await accept({ kind: "entity", predicate: "name", entityType: "agency", mentionId: "mention_north",
+        value: { type: "string", value: "North Agency" } }, "employer", "agency_north");
+      await accept({ kind: "relationship", predicate: "employed_by", subjectMentionId: "mention_quinn",
+        value: { type: "entity", mentionId: "mention_north" } }, "affiliation");
+      await accept({ kind: "relationship", predicate: "paid", subjectMentionId: person,
+        value: { type: "entity", mentionId: "mention_north" } }, "paid");
+      await accept({ kind: "occurrence", predicate: "payment", value: { type: "string", value: "receipt review" },
+        occurrenceId: "occ_payment", participants: [{ role: "place", mentionId: "site_alpha" }] }, "payment");
+    }
+    if (suffix === "beta") {
+      await accept({ kind: "occurrence", predicate: "meeting", value: { type: "string", value: "site visit" },
+        occurrenceId: "occ_meeting", participants: [{ role: "place", mentionId: person }] }, "meeting");
+    }
+  }
+  return { ledger, blobStore, derivativeStore, citations };
+}
+
+it("projects grounded review bridges without writing bindings for unbound mentions", async () => {
+  const { ledger, blobStore, derivativeStore } = await fixture();
+  const plan = await planHelixReplayFromLedger({ databaseName: workspaceId, events: await ledger.readAll(), blobStore, derivativeStore });
+  const bridges = plan.entries.filter(entry => entry.kind === "node" && entry.label === "InvestigativeBridge");
+  expect(bridges.map(entry => entry.properties?.assertionId)).toEqual(expect.arrayContaining(["as_gamma_name", "as_alpha_date", "as_beta_date"]));
+  expect(bridges.map(entry => entry.properties?.assertionId)).not.toContain("as_gamma_ungrounded_date");
+  expect(plan.entries.some(entry => entry.kind === "edge" && entry.edgeLabel === "BOUND_TO" && entry.from.stableKey === "mention:mention_gamma")).toBe(false);
+});
+
+describe.runIf(Boolean(url))("Milestone 3 on pinned Helix", () => {
+  const databaseName = `ws_m3_queries_${Date.now()}`;
+  const foreignDatabase = `${databaseName}_foreign`;
+  const client = new HelixClient({ url: url ?? "http://127.0.0.1", env });
+  const transport = new HttpHelixGraphTransport(client);
+  let input: Awaited<ReturnType<typeof fixture>>;
+  const authorizeLocalRead = vi.fn();
+  const scope = () => ({ ...input, client, databaseName, workspaceId, readEvents: () => input.ledger.readAll(), authorizeLocalRead });
+  const rebuild = async () => {
+    const replay = new InMemoryHelixGraphTransport();
+    const { fingerprint } = await rebuildHelixFromLedger({
+      ...input, transport: replay, databaseName, events: await input.ledger.readAll()
+    });
+    await transport.dropDatabase(databaseName);
+    await transport.ensureNodeTextIndex(CESTUS_PASSAGE_TEXT_INDEX);
+    // Bulk-load the production writer's exact replay rows so the test spends its time on pinned-engine reads.
+    let nodes = writeBatch();
+    const labels = [...Object.keys(fingerprint.nodeCountsByLabel), WATERMARK_NODE_LABEL];
+    const bindings = new Map<string, string>();
+    let edges = writeBatch();
+    for (const label of new Set(labels)) {
+      for (const node of await replay.findNodesByLabel(databaseName, label)) {
+        const name = `node${bindings.size}`;
+        bindings.set(node.engineId!, name);
+        nodes = nodes.varAs(name, g().addN(label, { ...node.properties }));
+        edges = edges.varAs(name, g().nWithLabel(label).has("_db", databaseName).has("stableKey", node.stableKey));
+      }
+    }
+    await client.executeWrite(nodes.returning(["node0"]));
+    let index = 0;
+    for (const label of Object.keys(fingerprint.edgeCountsByLabel)) {
+      for (const edge of await replay.findEdgesByLabel(databaseName, label)) {
+        edges = edges.varAs(`edge${index++}`, g().n(NodeRef.var(bindings.get(edge.fromEngineId!)!))
+          .addE(label, NodeRef.var(bindings.get(edge.toEngineId!)!), { ...edge.properties }));
+      }
+    }
+    if (index) await client.executeWrite(edges.returning(["node0"]));
+  };
+  const kinds = ["person", "facility", "date", "contract"] as const;
+
+  beforeAll(async () => {
+    input = await fixture();
+    await rebuild();
+    await transport.insertNode(foreignDatabase, "Person", "entity:foreign", {});
+  });
+  afterAll(async () => {
+    await transport.dropDatabase(databaseName);
+    await transport.dropDatabase(foreignDatabase);
+  });
+
+  it("returns exact, source-checkable hits for the three bridges and the contract extension", async () => {
+    const result = await findCrossAgencyBridges(scope(), { kinds });
+    expect(result.hits.map(hit => [hit.kind, hit.normalizedValue, hit.sources.length])).toEqual([
+      ["contract", "ct-15", 2], ["date", "2025-03-14", 2], ["facility", "north gate", 2], ["person", "alex silva", 3]
+    ]);
+    for (const hit of result.hits) {
+      expect(new Set(hit.sources.map(source => source.agency)).size).toBeGreaterThanOrEqual(2);
+      for (const ref of hit.sources) {
+        const citation = input.citations.find(item => item.evidenceId === ref.evidenceId)!;
+        expect(ref).toMatchObject({ quote: citation.quote, locator: citation.locator, contentHash: citation.sourceContentHash });
+        expect((await input.blobStore.get(ref.contentHash)).toString()).toContain(ref.quote);
+      }
+    }
+    expect(result.reviews.map(review => review.signal)).toEqual(["same", "not-same", "unresolved", "unresolved", "unresolved"]);
+    expect(result.hits.find(hit => hit.kind === "person")?.sources.find(source => source.evidenceId === "ev_gamma"))
+      .toMatchObject({ reviewState: "proposed", boundEntityId: null });
+    expect(result.reviews.filter(review => review.signal === "unresolved").flatMap(review => [review.left.boundEntityId, review.right.boundEntityId])).toContain(null);
+    await expect(findCrossAgencyBridges(scope(), { kinds, value: "2025", limit: 1 })).resolves.toMatchObject({ hits: [] });
+    await expect(findCrossAgencyBridges(scope(), { kinds, limit: 1 })).resolves.toMatchObject({ truncated: true });
+  });
+
+  it("does a bounded multi-hop traversal and keeps payments, dates and unbound names out of employment", async () => {
+    const start = { label: "Agency", stableKey: "agency:src_alpha" };
+    const hops = [
+      { direction: "out", edge: "PRODUCED", toLabel: "Production" },
+      { direction: "out", edge: "INCLUDES", toLabel: "Document" },
+      { direction: "out", edge: "HAS_PASSAGE", toLabel: "Passage" }
+    ] as const;
+    await expect(readInvestigativeNeighborhood(scope(), { start, hops, limit: 1 })).resolves.toEqual({
+      truncated: false, layers: [[{ label: "Production", stableKey: "production:imp_alpha" }],
+        [{ label: "Document", stableKey: "doc:ev_alpha" }], [{ label: "Passage", stableKey: "passage:ev_alpha:parse_alpha:0" }]]
+    });
+    await expect(readInvestigativeNeighborhood(scope(), { start, hops: [...hops, hops[2]] })).rejects.toThrow("one to three hops");
+    await expect(readInvestigativeNeighborhood(scope(), { start, hops: [{ edge: "hypothetical", direction: "out", toLabel: "Hypothesis" }] })).rejects.toThrow("accepted graph schema");
+    await expect(findInvestigativeGaps(scope(), { kind: "missing-employment", limit: 1 })).resolves.toMatchObject({
+      gaps: [{ label: "Person", stableKey: "entity:ent_person_alpha", evidenceId: "ev_alpha", contentHash: input.citations[0]!.sourceContentHash }], truncated: true
+    });
+    await expect(findInvestigativeGaps(scope(), { kind: "missing-employment" })).resolves.toMatchObject({
+      gaps: [{ label: "Person", stableKey: "entity:ent_person_alpha" }, { label: "Person", stableKey: "entity:ent_person_beta" }], truncated: false
+    });
+    await expect(findInvestigativeGaps(scope(), { kind: "missing-grounded-date" })).resolves.toMatchObject({
+      gaps: [{ stableKey: "doc:ev_gamma", evidenceId: "ev_gamma" }]
+    });
+    await expect(findInvestigativeGaps(scope(), { kind: "missing-place" })).resolves.toMatchObject({
+      gaps: [{ stableKey: "occurrence:occ_meeting", evidenceId: "ev_beta" }]
+    });
+  });
+
+  it("refuses a foreign watermark, a corrupt original and authority changes mid-read", async () => {
+    await expect(findCrossAgencyBridges({ ...scope(), databaseName: "ws_unrelated" }, { kinds })).rejects.toThrow("projection");
+    await expect(findCrossAgencyBridges({ ...scope(), blobStore: { get: async () => Buffer.from("other bytes") } }, { kinds })).rejects.toThrow("canonical hashes");
+    let checks = 0;
+    await expect(findCrossAgencyBridges({ ...scope(), authorizeLocalRead: () => {
+      if (++checks === 2) throw new Error("Access revoked");
+    } }, { kinds })).rejects.toThrow("Access revoked");
+  });
+
+  it("keeps exact substring and BM25 retrieval intact", async () => {
+    const exact = await queryHelixPassages(client, { databaseName, terms: ["reviewed CT-15"] });
+    expect(exact.hits.map(hit => hit.evidenceId)).toEqual(["ev_alpha"]);
+    const bm25 = await queryHelixPassagesByBm25(client, { databaseName, query: "Roster", k: 3 });
+    expect(bm25.hits.map(hit => hit.evidenceId).sort()).toEqual(["ev_alpha", "ev_beta", "ev_gamma"]);
+  });
+
+  it("rebuilds the same source hits without relying on server-assigned IDs", async () => {
+    const before = await findCrossAgencyBridges(scope(), { kinds });
+    await rebuild();
+    expect(await findCrossAgencyBridges(scope(), { kinds })).toEqual(before);
+  });
+
+  it("indexes both dated sources for a shared occurrence without replacing the chosen occurrence details", async () => {
+    const original = input;
+    input = await fixture({ factDates: false });
+    try {
+      for (const [index, citation] of input.citations.slice(0, 2).entries()) {
+        const assertionId = `as_shared_${index}`;
+        const proposed = await input.ledger.append({
+          type: "knowledge.proposed", version: 2, streamId: "knowledge", context,
+          payload: { assertionId, workspaceId, schemaId: "investigation.fixture", evidence: [citation], provenance: { kind: "manual" },
+            kind: "occurrence", predicate: "meeting", value: { type: "string", value: "Shared meeting" }, occurrenceId: "occ_shared",
+            occurredTime: { start: "2025-03-14", uncertain: false,
+              ...(index === 1 ? { startNormalization: { method: "written-date.v1", sourceExpression: "March 14, 2025", citationIndex: 0 } } : {}) } }
+        });
+        await input.ledger.append({ type: "knowledge.reviewed", version: 2, streamId: "knowledge", context,
+          payload: { assertionId, proposalEventId: proposed.id, action: "accept", rationale: "Synthetic review", decisionId: `accept_${assertionId}` } });
+      }
+      await rebuild();
+      const dates = await findCrossAgencyBridges(scope(), { kinds: ["date"], value: "2025-03-14" });
+      expect(dates.hits[0]?.sources.map(source => source.evidenceId).sort()).toEqual(["ev_alpha", "ev_beta"]);
+      await expect(findInvestigativeGaps(scope(), { kind: "missing-grounded-date" })).resolves.toMatchObject({ gaps: [{ evidenceId: "ev_gamma" }] });
+      const datesOnOccurrence = await readInvestigativeNeighborhood(scope(), {
+        start: { label: "Occurrence", stableKey: "occurrence:occ_shared" },
+        hops: [{ edge: "HAS_DATE", direction: "out", toLabel: "Date" }]
+      });
+      expect(datesOnOccurrence.layers).toEqual([[{ label: "Date", stableKey: "date:as_shared_1:occurred-start" }]]);
+    } finally {
+      input = original;
+      await rebuild();
+    }
+  });
+
+  it("credits each agency that produced the same canonical evidence without repeating a producer", async () => {
+    const original = input;
+    input = await fixture();
+    try {
+      const citation = input.citations[0]!;
+      for (const suffix of ["copy", "repeat"]) {
+        await input.ledger.append({ type: "ingestion.evidence.linked", version: 1, streamId: `imp_${suffix}`, context,
+          payload: { sourceCollectionId: "src_beta", importBatchId: `imp_${suffix}`, evidenceId: citation.evidenceId,
+            contentHash: citation.sourceContentHash, occurrenceIds: [`occ_${suffix}`] } });
+      }
+      await rebuild();
+      const result = await findCrossAgencyBridges(scope(), { kinds: ["person"], value: "Quinn Doe" });
+      expect(result.hits[0]?.sources.map(({ agency, evidenceId, contentHash }) => [agency, evidenceId, contentHash]).sort())
+        .toEqual([["North Agency", citation.evidenceId, citation.sourceContentHash], ["South Agency", citation.evidenceId, citation.sourceContentHash]]);
+      expect(result.reviews).toEqual([]);
+    } finally {
+      input = original;
+      await rebuild();
+    }
+  });
+
+  it("ranks each distinct mention pair once without losing corroborating citations", async () => {
+    const original = input;
+    input = await fixture({ duplicatePersonCitation: true });
+    try {
+      await rebuild();
+      const result = await findCrossAgencyBridges(scope(), { kinds: ["person"], value: "Alex Silva", limit: 3 });
+      expect(result.hits[0]?.sources).toHaveLength(4);
+      expect(result.reviews.map(({ left, right }) => [left.mentionId, right.mentionId].sort().join("/")).sort()).toEqual([
+        "mention_alpha/mention_beta", "mention_alpha/mention_gamma", "mention_beta/mention_gamma"
+      ]);
+      expect(result.truncated).toBe(false);
+    } finally {
+      input = original;
+      await rebuild();
+    }
+  });
+
+  it("rejects a bridge whose citation expands beyond the source budget", async () => {
+    const original = input;
+    input = await fixture();
+    try {
+      const citation = input.citations[0]!;
+      for (let index = 0; index < 200; index += 1) {
+        const sourceCollectionId = `src_extra_${index}`;
+        await input.ledger.append({ type: "ingestion.source.registered", version: 1, streamId: sourceCollectionId, context,
+          payload: { sourceCollectionId, label: `Agency ${index}`, mode: "read-only",
+            adapter: { name: "local-filesystem", version: "1.0.0" }, rootUri: `file:///synthetic/extra_${index}`, workspaceUri: "file:///synthetic" } });
+        await input.ledger.append({ type: "ingestion.evidence.linked", version: 1, streamId: `imp_extra_${index}`, context,
+          payload: { sourceCollectionId, importBatchId: `imp_extra_${index}`, evidenceId: citation.evidenceId,
+            contentHash: citation.sourceContentHash, occurrenceIds: [`occ_extra_${index}`] } });
+      }
+      await rebuild();
+      await expect(findCrossAgencyBridges(scope(), { kinds: ["person"], value: "Quinn Doe" }))
+        .rejects.toThrow("Bridge query exceeds the source budget");
+    } finally {
+      input = original;
+      await rebuild();
+    }
+  });
+
+  it("filters retired name rows before applying the source budget", async () => {
+    const original = input;
+    input = await fixture();
+    try {
+      const citation = input.citations[0]!;
+      for (let index = 0; index < 201; index += 1) {
+        const assertionId = `as_retired_${index}`;
+        const proposed = await input.ledger.append({
+          type: "knowledge.proposed", version: 2, streamId: "knowledge", context,
+          payload: { assertionId, workspaceId, schemaId: "investigation.fixture", evidence: [citation], provenance: { kind: "manual" },
+            kind: "entity", predicate: "name", entityType: "person", mentionId: `mention_retired_${index}`,
+            value: { type: "string", value: "Alex Silva" } }
+        });
+        for (const action of index === 0 ? ["accept", "withdraw"] as const : ["reject"] as const) {
+          await input.ledger.append({ type: "knowledge.reviewed", version: 2, streamId: "knowledge", context,
+            payload: { assertionId, proposalEventId: proposed.id, action, rationale: "Synthetic review", decisionId: `${action}_${assertionId}` } });
+        }
+      }
+      await rebuild();
+      const result = await findCrossAgencyBridges(scope(), { kinds: ["person"], value: "Alex Silva" });
+      expect(result.hits[0]?.sources.map(source => source.assertionId).sort()).toEqual(["as_alpha_name", "as_beta_name", "as_gamma_name"]);
+    } finally {
+      input = original;
+      await rebuild();
+    }
+  });
+
+  it("refuses stale reads and excludes quarantined and tombstoned originals after rebuild", async () => {
+    await input.ledger.append({ type: "evidence.quarantined", version: 1, streamId: "ev_beta", context,
+      payload: { evidenceId: "ev_beta", quarantineId: "quarantine_beta", quarantinedBy: actor.id, reason: "Synthetic quarantine", lockLevel: "all" } });
+    await input.ledger.append({ type: "evidence.tombstoned", version: 1, streamId: "ev_gamma", context,
+      payload: { evidenceId: "ev_gamma", tombstoneId: "tombstone_gamma", tombstonedBy: actor.id, reason: "Synthetic tombstone" } });
+    await expect(findCrossAgencyBridges(scope(), { kinds })).rejects.toThrow("HELIX_PROJECTION_LAG");
+    await rebuild();
+    await expect(findCrossAgencyBridges(scope(), { kinds })).resolves.toMatchObject({ hits: [], reviews: [] });
+    await expect(findInvestigativeGaps(scope(), { kind: "missing-grounded-date" })).resolves.toMatchObject({ gaps: [] });
+    expect((await queryHelixPassagesByBm25(client, { databaseName, query: "Roster", k: 3 })).hits.map(hit => hit.evidenceId)).toEqual(["ev_alpha"]);
+  });
+});
