@@ -49,6 +49,7 @@ export interface ResolvedLocalRuntimeConfig {
     readonly url: string;
     readonly databaseName?: string;
     readonly primaryReads?: true;
+    readonly specialistGraphContext?: true;
   };
 }
 
@@ -239,8 +240,10 @@ function resolveHelixConfig(
 ): ResolvedLocalRuntimeConfig["helix"] {
   const url = normalizeOptional(env.CESTUS_HELIX_URL) ?? configFile?.helix?.url;
   const primaryReads = env.CESTUS_HELIX_PRIMARY_READS === "1";
+  const specialistGraphContext = env.CESTUS_HELIX_SPECIALIST_CONTEXT === "1";
   if (url === undefined) {
     if (primaryReads) throw new Error("CESTUS_HELIX_PRIMARY_READS requires a configured Helix URL.");
+    if (specialistGraphContext) throw new Error("CESTUS_HELIX_SPECIALIST_CONTEXT requires a configured Helix URL.");
     return undefined;
   }
   let parsed: URL;
@@ -256,6 +259,7 @@ function resolveHelixConfig(
   return Object.freeze({
     url: parsed.toString().replace(/\/+$/, ""),
     ...(primaryReads ? { primaryReads: true as const } : {}),
+    ...(specialistGraphContext ? { specialistGraphContext: true as const } : {}),
     ...(databaseName === undefined ? {} : { databaseName })
   });
 }

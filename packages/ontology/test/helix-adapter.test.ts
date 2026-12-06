@@ -485,6 +485,7 @@ describe("ontology helix adapter", () => {
     const { blobStore } = makeStores();
     const blobFirst = await blobStore.put(Buffer.from("Osceola batch 1 document.\n", "utf8"));
     const blobSecond = await blobStore.put(Buffer.from("Osceola batch 2 document.\n", "utf8"));
+    const producer = { agencyId: "agency_osceola_county", name: "Osceola County" };
 
     const registered = await ledger.append({
       type: "ingestion.source.registered",
@@ -494,6 +495,7 @@ describe("ontology helix adapter", () => {
       payload: {
         sourceCollectionId: "src_osceola_county",
         label: "Osceola County",
+        producer,
         mode: "read-only",
         adapter: { name: "local-filesystem", version: "0.1.0" },
         rootUri: "file:///synthetic/osceola",
@@ -526,7 +528,8 @@ describe("ontology helix adapter", () => {
         importBatchId: "imp_001",
         evidenceId: "ev_doc_zzz",
         contentHash: blobFirst.contentHash,
-        occurrenceIds: ["occ_001"]
+        occurrenceIds: ["occ_001"],
+        producer
       }
     } as AppendableKnowledgeEvent<"ingestion.evidence.linked">);
 
@@ -564,7 +567,8 @@ describe("ontology helix adapter", () => {
         importBatchId: "imp_002",
         evidenceId: "ev_doc_aaa",
         contentHash: blobSecond.contentHash,
-        occurrenceIds: ["occ_002"]
+        occurrenceIds: ["occ_002"],
+        producer
       }
     } as AppendableKnowledgeEvent<"ingestion.evidence.linked">);
 
@@ -610,14 +614,14 @@ describe("ontology helix adapter", () => {
       events: await ledger.readAll(),
       blobStore
     });
-    expect(sync3.nodesSuperseded).toBe(1);
+    expect(sync3.nodesSuperseded).toBe(0);
 
     const writer = createCestusHelixWriter(transport, "ws_osceola");
-    const agencyNode = await writer.findNodeByStableKey("Agency", "agency:src_osceola_county");
-    expect(agencyNode?.properties.name).toBe("Osceola County Sheriff's Office");
-    expect(agencyNode?.properties.authorityId).toBe(labelUpdated.id);
-    expect(agencyNode?.properties.previousName).toBe("Osceola County");
-    expect(agencyNode?.properties.labelRevision).toBe(2);
+    const agencyNode = await writer.findNodeByStableKey("Agency", "agency:agency_osceola_county");
+    expect(agencyNode?.properties.name).toBe("Osceola County");
+    expect(agencyNode?.properties.authorityId).toBe(registered.id);
+    expect(agencyNode?.properties.authorityId).not.toBe(labelUpdated.id);
+    expect(agencyNode?.properties.producerAgencyId).toBe(producer.agencyId);
 
     // Document keeps ingest-time sourceLabel snapshot; read DTO resolves agencyName via Agency node.
     const docNode = await writer.findNodeByStableKey("Document", "doc:ev_doc_zzz");
@@ -630,13 +634,13 @@ describe("ontology helix adapter", () => {
       ledger
     });
     expect(dtoAfterLabelUpdate.status).toBe("ready");
-    expect(dtoAfterLabelUpdate.documents?.every((d) => d.agencyName === "Osceola County Sheriff's Office")).toBe(true);
+    expect(dtoAfterLabelUpdate.documents?.every((d) => d.agencyName === "Osceola County")).toBe(true);
 
     // Genuine conflicting overwrite on the Agency node is still refused.
     await expect(
       writer.appendNode({
         label: "Agency",
-        stableKey: "agency:src_osceola_county",
+        stableKey: "agency:agency_osceola_county",
         provenance: {
           sourceId: "src_osceola_county",
           contentHash: sha256ContentHash("forged-agency-update"),
@@ -662,8 +666,8 @@ describe("ontology helix adapter", () => {
     });
     expect(rebuild2.fingerprint).toEqual(rebuild1.fingerprint);
     expect(rebuild2.documents).toEqual(rebuild1.documents);
-    expect((await writer.findNodeByStableKey("Agency", "agency:src_osceola_county"))?.properties.name).toBe(
-      "Osceola County Sheriff's Office"
+    expect((await writer.findNodeByStableKey("Agency", "agency:agency_osceola_county"))?.properties.name).toBe(
+      "Osceola County"
     );
   });
 });

@@ -32,6 +32,7 @@ import {
   helixPassageStableKey
 } from "./helix-knowledge-replay.js";
 import { CESTUS_HELIX_ALLOWLIST, helixEntityLabel, helixEntityLabels } from "./helix-schema.js";
+import { projectIngestionProducers } from "./ingestion-producer.js";
 import {
   assertHelixWatermarkCurrent,
   ledgerLogDigest,
@@ -169,17 +170,10 @@ export async function planHelixReplayFromLedger(
     }
   }
 
-  const sourceChainsById = new Map<
-    string,
-    {
-      readonly registered: KnowledgeEventOf<"ingestion.source.registered">;
-      readonly labelUpdates: KnowledgeEventOf<"ingestion.source.label.updated">[];
-    }
-  >();
   const importApprovalByBatchKey = new Map<string, KnowledgeEventOf<"ingestion.import.approved">>();
   const firstLinkByBatchKey = new Map<string, KnowledgeEventOf<"ingestion.evidence.linked">>();
-  const firstLinkBySourceId = new Map<string, KnowledgeEventOf<"ingestion.evidence.linked">>();
-  const linkByEvidenceId = new Map<string, KnowledgeEventOf<"ingestion.evidence.linked">>();
+  const linksByEvidenceId = new Map<string, KnowledgeEventOf<"ingestion.evidence.linked">[]>();
+  const { agencies, byLink } = projectIngestionProducers(events);
   const ingestedByEvidenceId = new Map<string, KnowledgeEventOf<"evidence.ingested">>();
   const jobTerminalById = new Map<string, {
     readonly ordinal: number;
@@ -190,28 +184,18 @@ export async function planHelixReplayFromLedger(
 
   for (let ordinal = 0; ordinal < events.length; ordinal += 1) {
     const event = events[ordinal]!;
-    if (event.type === "ingestion.source.registered") {
-      sourceChainsById.set(event.payload.sourceCollectionId, {
-        registered: event,
-        labelUpdates: []
-      });
-    } else if (event.type === "ingestion.source.label.updated") {
-      sourceChainsById.get(event.payload.sourceCollectionId)?.labelUpdates.push(event);
-    } else if (event.type === "ingestion.import.approved") {
+    if (event.type === "ingestion.import.approved") {
       const batchKey = `${event.payload.sourceCollectionId}\u0000${event.payload.importBatchId}`;
       if (!importApprovalByBatchKey.has(batchKey)) {
         importApprovalByBatchKey.set(batchKey, event);
       }
     } else if (event.type === "ingestion.evidence.linked") {
-      if (!linkByEvidenceId.has(event.payload.evidenceId)) {
-        linkByEvidenceId.set(event.payload.evidenceId, event);
-      }
+      const links = linksByEvidenceId.get(event.payload.evidenceId) ?? [];
+      links.push(event);
+      linksByEvidenceId.set(event.payload.evidenceId, links);
       const batchKey = `${event.payload.sourceCollectionId}\u0000${event.payload.importBatchId}`;
       if (!firstLinkByBatchKey.has(batchKey)) {
         firstLinkByBatchKey.set(batchKey, event);
-      }
-      if (!firstLinkBySourceId.has(event.payload.sourceCollectionId)) {
-        firstLinkBySourceId.set(event.payload.sourceCollectionId, event);
       }
     } else if (event.type === "evidence.ingested") {
       ingestedByEvidenceId.set(event.payload.evidenceId, event);
@@ -235,50 +219,22 @@ export async function planHelixReplayFromLedger(
 
   const entries: ReplayLogEntry[] = [];
   const documents: HelixDocumentSummary[] = [];
-  const emittedAgencies = new Set<string>();
   const emittedProductions = new Set<string>();
-  const agencyNameBySourceId = new Map<string, string>();
-
-  // Agency is authoritative for the producing agency label; provenance is deterministic
-  // per sourceCollectionId and advances via provenance-chained supersession on label updates.
-  const orderedSourceIds = [...sourceChainsById.keys()].sort((a, b) => a.localeCompare(b));
-  for (const sourceCollectionId of orderedSourceIds) {
-    const chain = sourceChainsById.get(sourceCollectionId)!;
-    const latestUpdate = chain.labelUpdates.at(-1);
-    const latestEvent = latestUpdate ?? chain.registered;
-    const currentLabel = latestEvent.payload.label;
-    const agencyStableKey = `agency:${sourceCollectionId}`;
-    const supersedesAuthorityIds =
-      latestUpdate === undefined
-        ? undefined
-        : [chain.registered.id, ...chain.labelUpdates.slice(0, -1).map((update) => update.id)];
-
-    emittedAgencies.add(agencyStableKey);
-    agencyNameBySourceId.set(sourceCollectionId, currentLabel);
+  const emittedInclusions = new Set<string>();
+  for (const { producer, registration } of agencies.values()) {
     entries.push({
       kind: "node",
       label: "Agency",
-      stableKey: agencyStableKey,
+      stableKey: `agency:${producer.agencyId}`,
       provenance: {
-        sourceId: sourceCollectionId,
-        sourceEventId: latestEvent.id,
-        authorityId: latestEvent.id
+        sourceId: producer.agencyId,
+        sourceEventId: registration.id,
+        authorityId: registration.id
       },
-      ...(supersedesAuthorityIds === undefined ? {} : { supersedesAuthorityIds }),
       properties: {
         role: "producer",
-        sourceCollectionId,
-        name: currentLabel,
-        labelRevision: 1 + chain.labelUpdates.length,
-        registeredEventId: chain.registered.id,
-        ...(latestUpdate === undefined
-          ? {}
-          : {
-              previousName: latestUpdate.payload.previousLabel,
-              ...(latestUpdate.payload.rationale === undefined
-                ? {}
-                : { labelUpdateRationale: latestUpdate.payload.rationale })
-            })
+        producerAgencyId: producer.agencyId,
+        name: producer.name
       }
     });
   }
@@ -299,7 +255,9 @@ export async function planHelixReplayFromLedger(
       await input.blobStore.get(contentHash);
     }
 
-    const link = linkByEvidenceId.get(evidenceId);
+    const links = (linksByEvidenceId.get(evidenceId) ?? []).filter(link => link.payload.contentHash === contentHash);
+    const link = links[0];
+    const documentProducer = link === undefined ? undefined : byLink.get(link.id);
     const sourceCollectionId = link?.payload.sourceCollectionId;
     const importBatchId = link?.payload.importBatchId;
 
@@ -310,8 +268,6 @@ export async function planHelixReplayFromLedger(
       authorityId: ingested.id
     };
 
-    // Document.sourceLabel preserves the immutable ingest-time snapshot from evidence.ingested;
-    // queries must resolve the authoritative producing agency label via the Agency node.
     const docProps: Record<string, ScalarPropertyValue> = {
       evidenceId,
       mediaType: ingested.payload.mediaType,
@@ -324,6 +280,7 @@ export async function planHelixReplayFromLedger(
     if (importBatchId !== undefined) {
       docProps.importBatchId = importBatchId;
     }
+    if (documentProducer) docProps.producerAgencyId = documentProducer.agencyId;
 
     entries.push({
       kind: "node",
@@ -333,39 +290,25 @@ export async function planHelixReplayFromLedger(
       properties: docProps
     });
 
-    if (sourceCollectionId !== undefined && importBatchId !== undefined && link !== undefined) {
-      const agencyStableKey = `agency:${sourceCollectionId}`;
-      if (!emittedAgencies.has(agencyStableKey)) {
-        const fallbackLink = firstLinkBySourceId.get(sourceCollectionId) ?? link;
-        const fallbackIngested = ingestedByEvidenceId.get(fallbackLink.payload.evidenceId) ?? ingested;
-        const fallbackLabel = fallbackIngested.payload.source.label;
-        emittedAgencies.add(agencyStableKey);
-        agencyNameBySourceId.set(sourceCollectionId, fallbackLabel);
-        entries.push({
-          kind: "node",
-          label: "Agency",
-          stableKey: agencyStableKey,
-          provenance: {
-            sourceId: sourceCollectionId,
-            sourceEventId: fallbackLink.id,
-            authorityId: fallbackLink.id
-          },
-          properties: {
-            role: "producer",
-            sourceCollectionId,
-            name: fallbackLabel,
-            labelRevision: 1
-          }
-        });
-      }
-
-      const productionStableKey = `production:${importBatchId}`;
+    for (const link of links) {
+      const { sourceCollectionId, importBatchId } = link.payload;
+      const linkedProducer = byLink.get(link.id);
+      if (linkedProducer) entries.push({
+        kind: "node",
+        label: "EvidenceProducer",
+        stableKey: `evidence-producer:${link.id}`,
+        provenance: { sourceId: evidenceId, contentHash, authorityId: link.id },
+        properties: { evidenceId, sourceCollectionId, producerAgencyId: linkedProducer.agencyId }
+      });
+      const productionStableKey = `production:${sourceCollectionId}:${importBatchId}`;
       if (!emittedProductions.has(productionStableKey)) {
         emittedProductions.add(productionStableKey);
         const batchKey = `${sourceCollectionId}\u0000${importBatchId}`;
+        const firstLink = firstLinkByBatchKey.get(batchKey) ?? link;
+        const producer = byLink.get(firstLink.id);
         const batchAuthorityId =
           importApprovalByBatchKey.get(batchKey)?.id ??
-          (firstLinkByBatchKey.get(batchKey) ?? link).id;
+          firstLink.id;
         const batchProvenance = {
           sourceId: importBatchId,
           sourceEventId: batchAuthorityId,
@@ -378,23 +321,27 @@ export async function planHelixReplayFromLedger(
           provenance: batchProvenance,
           properties: {
             importBatchId,
-            sourceCollectionId
+            sourceCollectionId,
+            ...(producer === undefined ? {} : { producerAgencyId: producer.agencyId })
           }
         });
-        entries.push({
+        if (producer) entries.push({
           kind: "edge",
           edgeLabel: "PRODUCED",
           stableKey: `produced:${sourceCollectionId}:${importBatchId}`,
-          from: { label: "Agency", stableKey: agencyStableKey },
+          from: { label: "Agency", stableKey: `agency:${producer.agencyId}` },
           to: { label: "Production", stableKey: productionStableKey },
           provenance: batchProvenance
         });
       }
 
+      const inclusionKey = `includes:${sourceCollectionId}:${importBatchId}:${evidenceId}`;
+      if (emittedInclusions.has(inclusionKey)) continue;
+      emittedInclusions.add(inclusionKey);
       entries.push({
         kind: "edge",
         edgeLabel: "INCLUDES",
-        stableKey: `includes:${importBatchId}:${evidenceId}`,
+        stableKey: inclusionKey,
         from: { label: "Production", stableKey: productionStableKey },
         to: { label: "Document", stableKey: docStableKey },
         provenance: {
@@ -561,8 +508,7 @@ export async function planHelixReplayFromLedger(
       });
     }
 
-    const agencyName =
-      sourceCollectionId === undefined ? undefined : agencyNameBySourceId.get(sourceCollectionId);
+    const agencyName = documentProducer?.name;
     documents.push(
       Object.freeze({
         evidenceId,
@@ -806,6 +752,9 @@ async function applyLedgerToHelix(input: SyncHelixInput): Promise<HelixSyncResul
     const prefix = (input.events as readonly KnowledgeEvent[]).slice(0, current.revision);
     assertHelixWatermarkCurrent(input.databaseName, ledgerWatermarkFromEvents(prefix), current);
   }
+  if (await writer.findNodeByStableKey(investigativeProjectionLabel, "investigative:v1")) {
+    throw new HelixAppendOnlyError("Helix producer identity changes require an explicit ledger rebuild.");
+  }
 
   const reconcilesVisibility = plan.hiddenEvidenceIds.length > 0 &&
     (current === undefined || input.events.slice(current.revision).some((event) =>
@@ -951,16 +900,16 @@ export async function readOntologyWorkspaceFromHelix(
   assertHelixWatermarkCurrent(input.databaseName, ledgerWatermarkFromEvents(ledgerEvents), finalWatermark);
   if (entityNodes.some((node) => typeof node.properties.entityType === "string" &&
       node.label !== helixEntityLabel(node.properties.entityType)) ||
-      agencyNodes.some((node) => node.properties.role === "producer" && node.properties.sourceEventId === undefined)) {
+      agencyNodes.some((node) => node.properties.role === "producer" && typeof node.properties.producerAgencyId !== "string")) {
     throw new HelixUnavailableError("The Helix ontology uses an older schema and requires a ledger rebuild.");
   }
 
-  const agencyNameBySourceId = new Map<string, string>();
+  const agencyNameById = new Map<string, string>();
   for (const agencyNode of agencyNodes) {
-    const sourceCollectionId = stringProp(agencyNode.properties.sourceCollectionId);
+    const agencyId = stringProp(agencyNode.properties.producerAgencyId);
     const name = stringProp(agencyNode.properties.name);
-    if (sourceCollectionId !== undefined && name !== undefined) {
-      agencyNameBySourceId.set(sourceCollectionId, name);
+    if (agencyId !== undefined && name !== undefined) {
+      agencyNameById.set(agencyId, name);
     }
   }
 
@@ -1048,8 +997,8 @@ export async function readOntologyWorkspaceFromHelix(
         ? latestExtraction.properties.unextracted
         : rawPassages.length === 0;
     const sourceCollectionId = stringProp(docNode.properties.sourceCollectionId);
-    const agencyName =
-      sourceCollectionId === undefined ? undefined : agencyNameBySourceId.get(sourceCollectionId);
+    const agencyId = stringProp(docNode.properties.producerAgencyId);
+    const agencyName = agencyId === undefined ? undefined : agencyNameById.get(agencyId);
     const importBatchId = stringProp(docNode.properties.importBatchId);
     const parseFailureMessage =
       latestExtraction === undefined ? undefined : stringProp(latestExtraction.properties.parseFailureMessage);

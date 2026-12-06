@@ -117,6 +117,7 @@ import {
   type UntrustedSpecialistRunner
 } from "./agent-runtime-specialist-runners.js";
 import type { HelixReadClient } from "../../helix-contrib/src/index.js";
+import { readMountedSpecialistGraph, type MountedSpecialistGraph, type MountedSpecialistGraphContext, type SpecialistGraphFindingSummary } from "./specialist-graph-context.js";
 import { registerLocalRuntimeSelectedPrrContextPacks } from "./agent-prr-context-packs.js";
 import { serializeMountedTaskArtifactEffect } from "./mounted-task-effect-coordination.js";
 import { createLocalAgentProviderConfiguration } from "./agent-provider-readiness.js";
@@ -241,6 +242,7 @@ export type MountedEvidenceTriageProviderMode = "local-fake" | "remote-gated";
 
 export interface RunMountedEvidenceTriageTaskInput {
   readonly handle: LocalRuntimeHandle;
+  readonly specialistGraph?: MountedSpecialistGraph | undefined;
   readonly runtime: LocalAgentRuntime;
   readonly now: () => string;
   readonly taskId: string;
@@ -284,6 +286,7 @@ export interface MountedTaskBackgroundExecutionObservation {
 
 export function createMountedEvidenceTriageBackgroundExecutionPort(input: {
   readonly handle: LocalRuntimeHandle;
+  readonly specialistGraph?: MountedSpecialistGraph | undefined;
   readonly now: () => string;
   readonly beforeCompletionMemoryForTest?: (() => void | Promise<void>) | undefined;
   readonly beforeLocalEffectForTest?: (() => void | Promise<void>) | undefined;
@@ -383,6 +386,7 @@ export function createMountedEvidenceTriageBackgroundExecutionPort(input: {
         });
         await runMountedEvidenceTriageTask({
           handle: input.handle,
+          specialistGraph: input.specialistGraph,
           runtime,
           now: input.now,
           taskId: admission.payload.taskId,
@@ -755,6 +759,7 @@ type MountedResidentSpecialistRunType = MountedSourcedInvestigationRunType | Mou
 
 export interface RunMountedSourcedInvestigationTaskInput {
   readonly handle: LocalRuntimeHandle;
+  readonly specialistGraph?: MountedSpecialistGraph | undefined;
   readonly now: () => string;
   readonly taskId: string;
   readonly runId: string;
@@ -766,6 +771,7 @@ export interface RunMountedSourcedInvestigationTaskInput {
 
 interface RunMountedAdvisoryTaskInput {
   readonly handle: LocalRuntimeHandle;
+  readonly specialistGraph?: MountedSpecialistGraph | undefined;
   readonly now: () => string;
   readonly taskId: string;
   readonly runId: string;
@@ -858,6 +864,7 @@ export async function projectCanonicalMountedReportPreviews(input: {
  */
 export function createMountedSourcedInvestigationExecutionPort(input: {
   readonly handle: LocalRuntimeHandle;
+  readonly specialistGraph?: MountedSpecialistGraph | undefined;
   readonly now: () => string;
   readonly beforePromptArtifactWriteForTest?: (() => void | Promise<void>) | undefined;
   readonly operator?: ActorRef;
@@ -873,6 +880,7 @@ export function createMountedSourcedInvestigationExecutionPort(input: {
       if (task.runType === "investigation-planner") {
         return await runMountedAdvisoryTaskInternal({
           handle: input.handle,
+          specialistGraph: input.specialistGraph,
           now: input.now,
           taskId: task.taskId,
           runId: task.runId,
@@ -886,6 +894,7 @@ export function createMountedSourcedInvestigationExecutionPort(input: {
       if (task.runType === "prr-negotiation") {
         return await runMountedAdvisoryTaskInternal({
           handle: input.handle,
+          specialistGraph: input.specialistGraph,
           now: input.now,
           taskId: task.taskId,
           runId: task.runId,
@@ -901,6 +910,7 @@ export function createMountedSourcedInvestigationExecutionPort(input: {
       const model = configuredSourcedTurn(input.handle, input.now, input.operator);
       return await runMountedSourcedInvestigationTaskInternal({
         handle: input.handle,
+        specialistGraph: input.specialistGraph,
         now: input.now,
         taskId: task.taskId,
         runId: task.runId,
@@ -1207,6 +1217,10 @@ async function runMountedSourcedInvestigationTaskInternal(
     attemptId,
     approvedRunId: input.runId
   });
+  const graphContext = "request" in execution ? undefined : await mountedSpecialistFindings(
+    input, authority, evidence, execution.model !== undefined
+  );
+  const graphFindings = graphContext?.findings;
   if (execution.model !== undefined) {
     const model = execution.model;
     const workspace = input.handle.mountedWorkspace;
@@ -1246,7 +1260,10 @@ async function runMountedSourcedInvestigationTaskInternal(
         if (!(error instanceof Error)) throw error;
         throw mountedConflict(error.message);
       }
-      const packet = sourcedClaimTurnPacket(actions.choices, passages);
+      const packet = sourcedClaimTurnPacket(actions.choices, passages, undefined,
+        graphFindings === undefined ? undefined : Object.fromEntries(
+          [...graphFindings].map(([id, finding]) => [id, finding.narrative])
+        ));
       const turn = {
         ...packet, runId: input.runId, invocationId: `inv_sourced_${createHash("sha256").update(input.runId).digest("hex")}`,
         modelFamily: model.modelFamily, credentialRef: model.credentialRef,
@@ -1258,7 +1275,7 @@ async function runMountedSourcedInvestigationTaskInternal(
         if (!(error instanceof Error)) throw error;
         throw mountedConflict(error.message);
       }
-      const claim = await appendMountedSourcedInvestigationClaim({ handle: input.handle, authority, now: operationNow, dispatch });
+      const claim = await appendMountedSourcedInvestigationClaim({ handle: input.handle, authority, now: operationNow, dispatch, graphContext });
       try {
         return await transfer.suspend(turn, claim.id);
       } catch (error) {
@@ -1549,6 +1566,7 @@ async function runMountedSourcedInvestigationTaskInternal(
     });
 
     const contextEvents = Object.freeze(await input.handle.ledger.readAll());
+    graphContext?.assertCurrent(contextEvents);
     const timelineDraft = input.runType === "contradiction-finder"
       ? await readMountedTimelineDraftContext(authority, contextEvents, evidence, input.investigationId)
       : input.runType === "report-builder"
@@ -1566,6 +1584,7 @@ async function runMountedSourcedInvestigationTaskInternal(
       evidence,
       events: contextEvents,
       now: operationNow,
+      graphFindings,
       ...(associatedPrrRequestId === undefined ? {} : { associatedPrrRequestId }),
       ...(timelineDraft === undefined ? {} : { timelineDraft }),
       ...(contradictionDraft === undefined ? {} : { contradictionDraft })
@@ -1862,6 +1881,8 @@ async function runMountedAdvisoryTaskInternal(
     throw mountedConflict("Mounted resident task is not an untouched queued advisory task.");
   }
   await verifyMountedEvidenceSourceBytes(authority, evidence);
+  const graphContext = await mountedSpecialistFindings(input, authority, evidence);
+  const graphFindings = graphContext?.findings;
   const [priorTimelineDraft, priorContradictionDraft] = input.runType === "investigation-planner"
     ? await Promise.all([
         readOptionalMountedTimelineDraftContext(authority, eventsBeforeRun, evidence, input.investigationId),
@@ -1902,6 +1923,7 @@ async function runMountedAdvisoryTaskInternal(
   });
 
   const contextEvents = Object.freeze(await input.handle.ledger.readAll());
+  graphContext?.assertCurrent(contextEvents);
   const prrRequestEvent = input.runType === "prr-negotiation"
     ? exactMountedPrrRequestEvent(contextEvents, input.prrRequestId!)
     : undefined;
@@ -1912,7 +1934,8 @@ async function runMountedAdvisoryTaskInternal(
     evidence,
     events: contextEvents,
     now: operationNow,
-    corpusPassages
+    corpusPassages,
+    graphFindings
   });
   if (input.runType === "investigation-planner") {
     if (priorTimelineDraft === undefined) {
@@ -2039,7 +2062,7 @@ async function runMountedAdvisoryTaskInternal(
   await seedContextProvenanceArtifacts(manifestStore, contextPacks, contextEvents);
 
   const localOutput = input.runType === "investigation-planner"
-    ? mountedInvestigationPlannerOutput(input, evidence, contextPacks)
+    ? mountedInvestigationPlannerOutput(input, evidence, contextPacks, graphFindings)
     : mountedPrrNegotiationOutput(input, contextPacks);
   const advisoryRuntime = createAgentRuntime({
     ledger: executionLedger,
@@ -2263,6 +2286,7 @@ export async function runMountedEvidenceTriageTask(
     throw mountedConflict("Mounted resident task is not an untouched queued evidence-triage task.");
   }
   await verifyMountedEvidenceSourceBytes(authority, evidence);
+  const graphContext = await mountedSpecialistFindings(input, authority, evidence, input.providerMode === "remote-gated");
   const handoffAuthority = input.providerMode === "local-fake"
     ? await acquireMountedTaskHandoffAuthority({
         handle: input.handle,
@@ -2307,11 +2331,13 @@ export async function runMountedEvidenceTriageTask(
     const contextEvents = resumeLocalRun
       ? mountedRunInitialContextEvents(allContextEvents, input.taskId, input.runId)
       : allContextEvents;
+    graphContext?.assertCurrent(allContextEvents);
     const contextRegistry = createMountedEvidenceTriageContextRegistry({
       authority,
       taskId: input.taskId,
       evidence,
       events: contextEvents,
+      graphFindings: graphContext?.findings,
       now: operationNow
     });
     const scope = Object.freeze({ kind: "task", refs: Object.freeze([input.taskId]) });
@@ -2576,11 +2602,30 @@ async function verifyMountedEvidenceSourceBytes(
   }
 }
 
+async function mountedSpecialistFindings(
+  input: { handle: LocalRuntimeHandle; specialistGraph?: MountedSpecialistGraph | undefined; runType?: string },
+  authority: MountedTaskAuthority,
+  evidence: readonly EvidenceBinding[],
+  exportableOnly = false
+) {
+  if (!input.specialistGraph) return undefined;
+  try {
+    return await readMountedSpecialistGraph({
+      graph: input.specialistGraph, handle: input.handle, evidence, revalidate: authority.revalidate,
+      readSourceArtifact: authority.readSourceArtifact,
+      planner: input.runType === "investigation-planner", exportableOnly
+    });
+  } catch {
+    throw mountedConflict("Mounted specialist graph is unavailable for the current evidence scope.");
+  }
+}
+
 async function appendMountedSourcedInvestigationClaim(input: {
   readonly handle: LocalRuntimeHandle;
   readonly authority: MountedTaskAuthority;
   readonly now: () => string;
   readonly dispatch: TaskOrchestratorRunnerDispatchInput;
+  readonly graphContext?: MountedSpecialistGraphContext | undefined;
 }): Promise<KnowledgeEventOf<"agent.task.orchestration.claimed">> {
   return await serializeMountedTaskArtifactEffect({
     handle: input.handle,
@@ -2592,6 +2637,7 @@ async function appendMountedSourcedInvestigationClaim(input: {
         input.dispatch.taskId,
         input.dispatch.approvedRunId
       );
+      input.graphContext?.assertCurrent(events);
       const retryGeneration = 0;
       const ledger = revalidatingMountedLedger(input.handle, input.authority);
       const taskStream = events.filter(event => event.streamId === `agent_task_${input.dispatch.taskId}`);
@@ -4321,6 +4367,7 @@ function createMountedSourcedInvestigationContextRegistry(input: {
   readonly runType: MountedSourcedInvestigationRunType;
   readonly evidence: readonly EvidenceBinding[];
   readonly events: readonly KnowledgeEvent[];
+  readonly graphFindings?: ReadonlyMap<string, SpecialistGraphFindingSummary> | undefined;
   readonly now: () => string;
   readonly associatedPrrRequestId?: string | undefined;
   readonly timelineDraft?: MountedTimelineDraftContext | undefined;
@@ -4985,6 +5032,7 @@ function createMountedEvidenceTriageContextRegistry(input: {
   readonly events: readonly KnowledgeEvent[];
   readonly now: () => string;
   readonly corpusPassages?: { evidenceId: string; text: string; contentHash: string }[];
+  readonly graphFindings?: ReadonlyMap<string, SpecialistGraphFindingSummary> | undefined;
 }) {
   const registry = createContextPackRegistry();
   const investigativeScope = Object.freeze({ kind: "task" as const, id: input.taskId });
@@ -5002,7 +5050,10 @@ function createMountedEvidenceTriageContextRegistry(input: {
       refId: binding.evidenceId,
       sortKey: `evidence/${binding.evidenceId}/${binding.contentHash}`,
       contentHash: binding.contentHash,
-      sourceEventIds: Object.freeze([binding.evidenceEventId, binding.linkEventId]),
+      sourceEventIds: Object.freeze([...new Set([
+        binding.evidenceEventId, binding.linkEventId,
+        ...(contextPackId === "evidence-summary.v1" ? input.graphFindings?.get(binding.evidenceId)?.sourceEventIds ?? [] : [])
+      ])]),
       mandatory: true
     }));
     const includedRefs = contextPackId === "evidence-summary.v1"
@@ -5071,7 +5122,10 @@ function createMountedEvidenceTriageContextRegistry(input: {
             occurrenceIds: binding.occurrenceIds,
             parseJobs: Object.freeze([]),
             governanceTags: Object.freeze([]),
-            safeNarrative: await mountedEvidencePassageText(input.authority, binding.contentHash, binding.evidenceId, input.corpusPassages)
+            safeNarrative: [
+              input.graphFindings?.get(evidenceId)?.narrative,
+              await mountedEvidencePassageText(input.authority, binding.contentHash, binding.evidenceId, input.corpusPassages)
+            ].filter(Boolean).join(" ")
           });
         }));
       }
@@ -5867,7 +5921,8 @@ async function resolveMountedAdvisoryContextPacks(
 function mountedInvestigationPlannerOutput(
   input: RunMountedAdvisoryTaskInput,
   evidence: readonly EvidenceBinding[],
-  contextPacks: readonly VerifiedResolvedContextPack[]
+  contextPacks: readonly VerifiedResolvedContextPack[],
+  graphFindings?: ReadonlyMap<string, SpecialistGraphFindingSummary>
 ) {
   const evidenceIds = evidence.map((binding) => binding.evidenceId);
   if (input.investigationId === undefined || evidenceIds.length === 0) {
@@ -5887,6 +5942,7 @@ function mountedInvestigationPlannerOutput(
   );
   const suffix = input.taskId.replace(/^task_/, "");
   const gapId = `gap_${suffix}`;
+  const dateGapEvidence = evidenceIds.filter(id => graphFindings?.get(id)?.missingGroundedDate);
   return Object.freeze({
     planSummary: "Review the evidence-bound investigation gap and decide the next local task.",
     objectiveRefs: [input.investigationId],
@@ -5894,10 +5950,11 @@ function mountedInvestigationPlannerOutput(
     prioritizedGaps: [{
       gapId,
       priority: "high" as const,
-      linkedEvidenceRefs: evidenceIds,
+      linkedEvidenceRefs: dateGapEvidence.length ? dateGapEvidence : evidenceIds,
       timelineRefs,
       contradictionRefs,
-      rationale: "The selected evidence leaves a bounded question for investigator review.",
+      rationale: dateGapEvidence.length ? "The graph has no grounded date for these selected documents; review the sources." :
+        "The selected evidence leaves a bounded question for investigator review.",
       dependencyRefs: [input.investigationId]
     }],
     taskCandidates: [{

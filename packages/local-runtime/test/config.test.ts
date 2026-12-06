@@ -7,6 +7,16 @@ import { resolveLocalRuntimeConfig } from "../src/config.js";
 const cwd = "/tmp/cestus-runtime-test";
 
 describe("resolveLocalRuntimeConfig", () => {
+  it("opts into specialist graph context without enabling primary reads", () => {
+    const env = { CESTUS_HELIX_URL: "http://127.0.0.1:8080" };
+    expect(resolveLocalRuntimeConfig({ cwd, env }).helix).toEqual({ url: env.CESTUS_HELIX_URL });
+    expect(resolveLocalRuntimeConfig({
+      cwd, env: { ...env, CESTUS_HELIX_SPECIALIST_CONTEXT: "1" }
+    }).helix).toEqual({ url: env.CESTUS_HELIX_URL, specialistGraphContext: true });
+    expect(() => resolveLocalRuntimeConfig({ cwd, env: { CESTUS_HELIX_SPECIALIST_CONTEXT: "1" } }))
+      .toThrow("CESTUS_HELIX_SPECIALIST_CONTEXT requires a configured Helix URL.");
+  });
+
   it("defaults to repo-local SQLite storage and loopback bind", () => {
     const config = resolveLocalRuntimeConfig({ cwd, env: {} });
 

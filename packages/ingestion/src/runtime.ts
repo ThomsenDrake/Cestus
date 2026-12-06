@@ -10,6 +10,7 @@ import type { z } from "zod";
 import {
   actorRefSchema,
   type AppendableKnowledgeEvent,
+  type IngestionProducer,
   type KnowledgeEventOf
 } from "../../ontology/src/contracts.js";
 import { IngestionImportService } from "./import-service.js";
@@ -63,6 +64,7 @@ export interface RegisterSourceInput {
   readonly label: string;
   readonly rootUri: string;
   readonly sourceRoot: string;
+  readonly producer?: IngestionProducer;
 }
 
 export interface UpdateSourceInput {
@@ -170,6 +172,7 @@ export function createIngestionRuntime(input: CreateIngestionRuntimeInput) {
         const event = await registry.registerLocalSource({
           sourceCollectionId: command.sourceCollectionId,
           label: command.label,
+          ...(command.producer === undefined ? {} : { producer: command.producer }),
           rootUri: command.rootUri,
           workspaceUri: `cestus-workspace://${workspace.workspace.workspaceId}`
         });
