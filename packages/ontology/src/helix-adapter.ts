@@ -628,6 +628,7 @@ export async function planHelixReplayFromLedger(
     }
 
     const entityLabels = new Map<string, string>();
+    const eventOrder = new Map(events.map((event, index) => [event.id, index]));
     for (const entity of pureDto.entities) {
       if (entity.evidenceIds.some((id) => hiddenEvidenceIds.has(id)) ||
           entity.supportingAssertionIds.some((id) => hiddenAssertions.has(id))) {
@@ -641,6 +642,9 @@ export async function planHelixReplayFromLedger(
       }
       const label = helixEntityLabel(entity.entityType);
       entityLabels.set(entity.entityId, label);
+      const authorityHistory = entity.eventIds.filter((id) => eventOrder.has(id))
+        .sort((left, right) => eventOrder.get(left)! - eventOrder.get(right)!);
+      const authorityId = authorityHistory.pop() ?? evidenceEvent.id;
       entries.push({
         kind: "node",
         label,
@@ -648,8 +652,9 @@ export async function planHelixReplayFromLedger(
         provenance: {
           sourceId: primaryEvidenceId,
           contentHash: evidenceEvent.payload.contentHash as ContentHash,
-          authorityId: entity.eventIds.at(-1) ?? evidenceEvent.id
+          authorityId
         },
+        supersedesAuthorityIds: authorityHistory,
         properties: {
           entityId: entity.entityId,
           canonicalLabel: entity.canonicalLabel,
