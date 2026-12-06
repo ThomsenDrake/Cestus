@@ -143,10 +143,12 @@ export async function findCrossAgencyBridges(scope: InvestigativeReadScope, quer
     if (rows.length > rowBudget) throw new Error("Bridge query exceeds the source budget; narrow it by normalized value.");
     const verify = bridgeVerifier(scope, events, graph.hidden, knowledge);
     const groups = new Map<string, { kind: BridgeKind; normalizedValue: string; sources: BridgeSource[] }>();
+    let remainingSources = rowBudget;
     for (const row of rows) {
-      const candidate = await verify(row);
+      const candidate = await verify(row, remainingSources);
       if (candidate === undefined) continue;
       const { kind, normalizedValue, sources } = candidate;
+      remainingSources -= sources.length;
       const key = JSON.stringify([kind, normalizedValue]);
       const group = groups.get(key) ?? { kind, normalizedValue, sources: [] };
       for (const source of sources) group.sources.push(source);
@@ -213,7 +215,7 @@ function bridgeVerifier(scope: InvestigativeReadScope, events: readonly Knowledg
     if (event.type === "ingestion.parse.failed")
       extractions.delete(JSON.stringify([event.payload.evidenceId, event.payload.parseJobId]));
   }
-  return async (row: StoredHelixNode) => {
+  return async (row: StoredHelixNode, remainingSources: number) => {
     const p = row.properties;
     const proposal = typeof p.assertionId === "string" ? proposals.get(p.assertionId) : undefined;
     const index = p.citationIndex;
@@ -234,12 +236,16 @@ function bridgeVerifier(scope: InvestigativeReadScope, events: readonly Knowledg
     const value = bridgeValue(proposal, p.role, citation, index);
     if (!value || p.kind !== value.kind || p.normalizedValue !== normalizeBridgeValue(value.kind, value.value))
       throw new Error("Helix bridge value is not grounded by its citation.");
-    const producers = [...(productions.get(citation.evidenceId)?.get(citation.sourceContentHash) ?? [])].sort()
-      .flatMap(sourceCollectionId => {
-        const agency = agencies.get(sourceCollectionId);
-        return agency && normalizeBridgeValue("organization", agency) ? [{ sourceCollectionId, agency }] : [];
-      });
+    const producers: Pick<BridgeSource, "sourceCollectionId" | "agency">[] = [];
+    for (const sourceCollectionId of productions.get(citation.evidenceId)?.get(citation.sourceContentHash) ?? []) {
+      const agency = agencies.get(sourceCollectionId);
+      if (!agency || !normalizeBridgeValue("organization", agency)) continue;
+      if (producers.length === remainingSources)
+        throw new Error("Bridge query exceeds the source budget; narrow it by normalized value.");
+      producers.push({ sourceCollectionId, agency });
+    }
     if (!producers.length) return undefined;
+    producers.sort((a, b) => a.sourceCollectionId < b.sourceCollectionId ? -1 : a.sourceCollectionId > b.sourceCollectionId ? 1 : 0);
     const original = originals.get(citation.evidenceId);
     const extraction = extractions.get(JSON.stringify([citation.evidenceId, citation.extractionId]));
     if (!original || original.payload.contentHash !== citation.sourceContentHash ||
