@@ -1,8 +1,9 @@
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { ReadBatch } from "@helix-db/helix-db";
 import { afterEach, describe, expect, it } from "vitest";
-import { InMemoryHelixGraphTransport, WATERMARK_NODE_LABEL, sha256ContentHash } from "../../helix-contrib/src/index.js";
+import { InMemoryHelixGraphTransport, WATERMARK_NODE_LABEL, sha256ContentHash, type HelixReadClient } from "../../helix-contrib/src/index.js";
 import { createFixtureHelixReadClient } from "../fixtures/fixture-helix-read-client.js";
 import "../../../scripts/helix/repin-harness-fixture.js";
 import { selectHarnessEval } from "../../../scripts/helix/harness-eval.js";
@@ -209,6 +210,23 @@ describe("eval:repin", () => {
     expect(readFileSync(synthetic.ledgerPath).equals(before)).toBe(true);
   });
 
+  it("validates retained historical passages without adding them to the repin corpus", async () => {
+    const synthetic = await buildSyntheticLedger(undefined, undefined, undefined, "ev_osceola_moa");
+    const input = { databaseName, events: synthetic.events, derivativeStore: synthetic.derivativeStore, client: synthetic.transport };
+    const corpus = await assembleRepinCorpus(input);
+    expect(corpus.passages.filter((passage) => passage.evidenceId === "ev_osceola_moa")
+      .map((passage) => passage.extractionId)).toEqual(Array(4).fill("parse_ocr_revision"));
+    const drifted: HelixReadClient = {
+      async executeRead<R>(batch: ReadBatch): Promise<R> {
+        const response = await synthetic.transport.executeRead<{ nodes?: Record<string, unknown>[] }>(batch);
+        if (!batch.toQueryJson().includes('"string":"Passage"') || response.nodes === undefined) return response as R;
+        return { nodes: response.nodes.map((row) => row.evidenceId === "ev_osceola_moa" &&
+          row.extractionId !== "parse_ocr_revision" ? { ...row, text: "drifted" } : row) } as R;
+      }
+    };
+    await expect(assembleRepinCorpus({ ...input, client: drifted })).rejects.toThrow(/does not match the ledger derivative/);
+  });
+
   it.each([
     { name: "missing", pages: [] },
     { name: "split into separate passages", pages: [{ page: 1, text: ocsoMoaHeading }, { page: 1, text: ocsoMoaIntro }] }
@@ -376,7 +394,8 @@ const prr163721EmailBody = "We plan to place both the IGSA and BOA agreements on
 async function buildSyntheticLedger(
   marshalPages: readonly { page: number; text: string }[] = [],
   ocsoMoaPages: readonly { page: number; text: string }[] = [{ page: 1, text: `${ocsoMoaHeading}\n\n${ocsoMoaIntro}` }],
-  prr163721EmailText: string | null = prr163721EmailBody
+  prr163721EmailText: string | null = prr163721EmailBody,
+  reextractEvidenceId?: string
 ): Promise<{
   readonly dir: string;
   readonly ledgerPath: string;
@@ -531,6 +550,19 @@ async function buildSyntheticLedger(
     text: "api_key=supersecretvalue"
   });
 
+  if (reextractEvidenceId !== undefined) {
+    const prior = (await ledger.readAll()).find((event) =>
+      event.type === "ingestion.parse.completed" && event.payload.evidenceId === reextractEvidenceId);
+    if (prior?.type !== "ingestion.parse.completed") throw new Error("Missing synthetic extraction");
+    const parseJobId = "parse_ocr_revision";
+    const artifact = JSON.parse((await derivativeStore.get(prior.payload.outputHash as `sha256:${string}`)).toString("utf8"));
+    const revised = await derivativeStore.put(Buffer.from(JSON.stringify({ ...artifact, extractionId: parseJobId })));
+    await ledger.append({
+      type: "ingestion.parse.completed", version: 1, streamId: `ingestion_parse_${parseJobId}`,
+      context: context("corr_ocr_revision"),
+      payload: { ...prior.payload, parseJobId, outputHash: revised.contentHash, completedAt: "2026-11-28T00:03:00.000Z" }
+    } as AppendableKnowledgeEvent<"ingestion.parse.completed">);
+  }
   const events = await ledger.readAll();
   ledger.close();
   const transport = new InMemoryHelixGraphTransport();

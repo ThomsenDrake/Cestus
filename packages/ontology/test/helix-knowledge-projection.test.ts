@@ -11,8 +11,9 @@ import { FileBlobStore } from "../src/blob-store.js";
 import type { AppendableKnowledgeEvent } from "../src/contracts.js";
 import { InMemoryEventLedger } from "../src/event-ledger.js";
 import { extractionMediaType, localExtractorIdentity } from "../src/extraction-contracts.js";
-import { createCestusHelixWriter, rebuildHelixFromLedger, syncLedgerToHelix } from "../src/helix-adapter.js";
+import { CESTUS_HELIX_ALLOWLIST, createCestusHelixWriter, readOntologyWorkspaceFromHelix, rebuildHelixFromLedger, syncLedgerToHelix } from "../src/helix-adapter.js";
 import { helixPassageStableKey } from "../src/helix-knowledge-replay.js";
+import { helixEntityLabels } from "../src/helix-schema.js";
 import { i4EntityTypeAdditions, type KnowledgeCitation, type KnowledgeProposal } from "../src/knowledge-contracts.js";
 import { KnowledgeService } from "../src/knowledge-service.js";
 
@@ -83,11 +84,15 @@ describe("version-2 knowledge projection", () => {
       quote,
       passageIndex: 0
     };
+    const sourceHashes = new Map([[evidenceId, storedBlob.contentHash]]);
     const service = new KnowledgeService({
       ledger,
       workspaceId: "ws_fixture",
+      authorizeEvidence: async (id) => {
+        expect(id).toBe(evidenceId);
+      },
       resolveCitation: async (ref) => {
-        if (ref.evidenceId !== evidenceId || ref.sourceContentHash !== storedBlob.contentHash || !quote.includes(ref.quote)) {
+        if (sourceHashes.get(ref.evidenceId) !== ref.sourceContentHash || !quote.includes(ref.quote)) {
           throw new Error("Citation is not in the stored passage.");
         }
       }
@@ -115,7 +120,7 @@ describe("version-2 knowledge projection", () => {
     const rebuildInput = { transport, databaseName: "ws_fixture", events: await ledger.readAll(), blobStore, derivativeStore };
     await rebuildHelixFromLedger(rebuildInput);
     const beforeAccept = createCestusHelixWriter(transport, "ws_fixture");
-    expect((await beforeAccept.findNodesByLabel("Entity")).map((node) => node.properties.entityId)).toEqual([]);
+    expect((await beforeAccept.findNodesByLabel("Person")).map((node) => node.properties.entityId)).toEqual([]);
     expect(await beforeAccept.findNodesByLabel("Assertion")).toEqual([]);
     expect(await beforeAccept.findEdgesByLabel("CITES")).toEqual([]);
 
@@ -172,6 +177,12 @@ describe("version-2 knowledge projection", () => {
           kind: "relationship", predicate: "awarded", subjectMentionId: "m_baker",
           value: { type: "entity", mentionId: "m_igsa" }, provenance: { kind: "manual" }
         }, citation),
+        proposal("as_occurrence", {
+          kind: "occurrence", predicate: "award", occurrenceId: "occ_award",
+          value: { type: "string", value: "awarded" }, provenance: { kind: "manual" },
+          participants: [{ role: "agreement", mentionId: "m_igsa" }],
+          occurredTime: { start: "2024-03-14", uncertain: false }
+        }, citation),
         proposal("as_rate", {
           kind: "fact", predicate: "amount", subjectMentionId: "m_igsa",
           value: { type: "number", value: 48, unit: "per diem" },
@@ -198,6 +209,12 @@ describe("version-2 knowledge projection", () => {
     expect(accepted.proposals.find((item) => item.assertionId === "as_wrong_person")?.reviewState).toBe("rejected");
 
     const passageKey = helixPassageStableKey(evidenceId, parseJobId, 0);
+    await decide({ action: "review", reviews: [reviewOf("as_occurrence", "accept")] });
+    await decide({ action: "createCase", caseId: "case_fixture", title: "Fixture", question: "What was awarded?", scope: "Synthetic", notes: "" });
+    await decide({ action: "membership", caseId: "case_fixture", targetKind: "evidence", targetId: evidenceId, included: true });
+    await decide({ action: "membership", caseId: "case_fixture", targetKind: "knowledge", targetId: "as_occurrence", included: true });
+    await decide({ action: "hypothesis", caseId: "case_fixture", hypothesisId: "hyp_fixture",
+      statement: "There may be a related award.", supporting: [], contradicting: [] });
     const first = await rebuildHelixFromLedger({ ...rebuildInput, events: await ledger.readAll() });
     const firstSignature = await projectionSignature(transport, storedBlob.contentHash);
     const second = await rebuildHelixFromLedger({ ...rebuildInput, events: await ledger.readAll() });
@@ -214,6 +231,114 @@ describe("version-2 knowledge projection", () => {
     expect(secondSignature.facts).toContainEqual(expect.objectContaining({ predicate: "amount", value: 48 }));
     expect(secondSignature.facts.some((fact) => "unit" in fact && fact.unit === "per diem")).toBe(false);
     expect(secondSignature.quoteHashes).toContain(sha256ContentHash(quote));
+    expect(first.fingerprint.nodeCountsByLabel).toMatchObject({
+      Person: 1, Agency: 1, Contract: 1, Date: 2, Occurrence: 1, Matter: 1, Hypothesis: 1
+    });
+    expect(first.fingerprint.edgeCountsByLabel).toMatchObject({ HAS_DATE: 2, PARTICIPATED_IN: 1, MATTER_INCLUDES: 2 });
+    const writer = createCestusHelixWriter(transport, "ws_fixture");
+    const members = await writer.findEdgesByLabel("MATTER_INCLUDES");
+    const membership = members.find((edge) => edge.toStableKey?.startsWith("assertion:as_occurrence:"));
+    expect(membership?.fromStableKey).toBe("matter:case_fixture");
+    expect(await writer.findEdgesByLabel("SUPPORTS_OCCURRENCE")).toEqual([
+      expect.objectContaining({
+        fromStableKey: membership?.toStableKey,
+        toStableKey: "occurrence:occ_award",
+        properties: expect.objectContaining({ evidenceId, contentHash: storedBlob.contentHash, authorityId: expect.any(String) })
+      })
+    ]);
+    for (const label of ["Matter", "Hypothesis"]) {
+      const [node] = await writer.findNodesByLabel(label);
+      expect(node?.properties).toMatchObject({ authorityId: expect.any(String), sourceEventId: node?.properties.authorityId });
+      expect(node?.properties).not.toHaveProperty("evidenceId");
+      expect(node?.properties).not.toHaveProperty("contentHash");
+    }
+    expect(CESTUS_HELIX_ALLOWLIST.isAllowed("Hypothesis", "RELATES_TO", "Person")).toBe(false);
+    expect(CESTUS_HELIX_ALLOWLIST.isAllowed("Matter", "MATTER_INCLUDES", "Hypothesis")).toBe(false);
+    expect(CESTUS_HELIX_ALLOWLIST.isAllowed("Contract", "awarded", "Person")).toBe(false);
+    expect((await readOntologyWorkspaceFromHelix({ transport, databaseName: "ws_fixture", ledger })).entities
+      .map((entity) => entity.entityId)).toEqual(secondSignature.entityIds);
+    for (const edge of await writer.findEdgesByLabel("HAS_DATE")) {
+      expect(edge.properties).toMatchObject({ authorityId: expect.any(String), evidenceId, contentHash: storedBlob.contentHash });
+    }
+
+    const extractionId = "parse_ocr_fixture";
+    const ocr = await derivativeStore.put(Buffer.from(JSON.stringify({ ...extractionArtifact, extractionId })));
+    await ledger.append({
+      type: "ingestion.parse.completed", version: 1, streamId: `ingestion_parse_${extractionId}`, context: ctx("corr_ocr"),
+      payload: {
+        parseJobId: extractionId, sourceCollectionId: "src_fixture", importBatchId: "imp_fixture", evidenceId,
+        lane: "provider", parser: { name: "synthetic-ocr", version: "1.0.0" },
+        outputHash: ocr.contentHash, outputMediaType: extractionMediaType, completedAt: "2026-11-28T00:02:00.000Z"
+      }
+    } as AppendableKnowledgeEvent<"ingestion.parse.completed">);
+    const ocrInput = { ...rebuildInput, events: await ledger.readAll() };
+    const ocrSync = await syncLedgerToHelix(ocrInput);
+    expect(await projectionSignature(transport, storedBlob.contentHash)).toEqual(secondSignature);
+    expect(await writer.findNodesByLabel("Occurrence")).toHaveLength(1);
+    expect(await writer.findNodesByLabel("Date")).toHaveLength(2);
+    expect(ocrSync).toMatchObject({ nodesInserted: 2, edgesInserted: 2 });
+    expect((await readOntologyWorkspaceFromHelix({ transport, databaseName: "ws_fixture", ledger })).documents?.[0]?.passages)
+      .toMatchObject([{ extractionId }]);
+    const afterOcr = await graphSnapshot(transport);
+    await rebuildHelixFromLedger(ocrInput);
+    expect(await graphSnapshot(transport)).toEqual(afterOcr);
+
+    const revisedEvidenceId = "ev_occurrence_revised";
+    const revisedSource = await blobStore.put(Buffer.from(quote + "\n"));
+    sourceHashes.set(revisedEvidenceId, revisedSource.contentHash);
+    const revisedExtractionId = "parse_occurrence_revised";
+    const revisedOutput = await derivativeStore.put(Buffer.from(JSON.stringify({
+      ...extractionArtifact, evidenceId: revisedEvidenceId, sourceContentHash: revisedSource.contentHash,
+      extractionId: revisedExtractionId
+    })));
+    await ledger.append({
+      type: "evidence.ingested", version: 1, streamId: "evidence_occurrence_revised", context: ctx("corr_occurrence_source"),
+      payload: { evidenceId: revisedEvidenceId, source: { kind: "file", label: "second-source.txt" },
+        contentHash: revisedSource.contentHash, mediaType: "text/plain", sizeBytes: revisedSource.sizeBytes }
+    } as AppendableKnowledgeEvent<"evidence.ingested">);
+    const revisedParse = await ledger.append({
+      type: "ingestion.parse.completed", version: 1, streamId: "ingestion_parse_occurrence_revised", context: ctx("corr_occurrence_parse"),
+      payload: { parseJobId: revisedExtractionId, sourceCollectionId: "src_fixture", importBatchId: "imp_fixture", evidenceId: revisedEvidenceId,
+        lane: "local", parser: { ...localExtractorIdentity }, outputHash: revisedOutput.contentHash,
+        outputMediaType: extractionMediaType, completedAt: "2026-11-28T00:03:00.000Z" }
+    } as AppendableKnowledgeEvent<"ingestion.parse.completed">);
+    await decide({
+      action: "propose",
+      proposals: [proposal("as_occurrence_revised", {
+        kind: "occurrence", predicate: "award", occurrenceId: "occ_award",
+        value: { type: "string", value: "awarded" }, provenance: { kind: "manual" },
+        participants: [{ role: "recipient", mentionId: "m_ada" }]
+      }, { ...citation, evidenceId: revisedEvidenceId, sourceContentHash: revisedSource.contentHash,
+        extractionId: revisedExtractionId, extractionContentHash: revisedOutput.contentHash, provenanceEventIds: [revisedParse.id] })]
+    });
+    const revised = (await service.read()).proposals.find((item) => item.assertionId === "as_occurrence_revised")!;
+    await decide({
+      action: "review",
+      reviews: [{ assertionId: revised.assertionId, proposalEventId: revised.proposalEventId, action: "accept", rationale: "The quote identifies the recipient." }]
+    });
+    const [canonicalOccurrence] = (await service.read()).occurrences;
+    expect(canonicalOccurrence).toMatchObject({
+      assertionIds: ["as_occurrence", "as_occurrence_revised"],
+      participants: [{ role: "recipient", entityId: "ent_ada" }]
+    });
+    await rebuildHelixFromLedger({ ...rebuildInput, events: await ledger.readAll() });
+    expect((await writer.findEdgesByLabel("PARTICIPATED_IN")).map((edge) => [edge.fromStableKey, edge.properties.role]))
+      .toEqual([["entity:ent_ada", "recipient"]]);
+    expect((await writer.findEdgesByLabel("HAS_DATE")).filter((edge) => edge.fromStableKey === "occurrence:occ_award")).toEqual([]);
+    expect(await writer.findEdgesByLabel("SUPPORTS_OCCURRENCE")).toHaveLength(2);
+
+    await ledger.append({
+      type: "evidence.quarantined", version: 1, streamId: "governance_occurrence_revised", context: ctx("corr_hidden_occurrence_source"),
+      payload: { evidenceId: revisedEvidenceId, quarantineId: "quarantine_occurrence_revised", quarantinedBy: actor.id,
+        reason: "Second source is under review.", lockLevel: "all" }
+    } as AppendableKnowledgeEvent<"evidence.quarantined">);
+    await rebuildHelixFromLedger({ ...rebuildInput, events: await ledger.readAll() });
+    expect((await writer.findNodesByLabel("Occurrence")).map((node) => node.properties.evidenceId)).toEqual([evidenceId]);
+    expect((await writer.findEdgesByLabel("PARTICIPATED_IN")).map((edge) => [edge.fromStableKey, edge.properties.role]))
+      .toEqual([["entity:ent_igsa", "agreement"]]);
+    expect((await writer.findEdgesByLabel("HAS_DATE")).filter((edge) => edge.fromStableKey === "occurrence:occ_award"))
+      .toHaveLength(1);
+    expect((await writer.findEdgesByLabel("SUPPORTS_OCCURRENCE")).map((edge) => edge.properties.evidenceId)).toEqual([evidenceId]);
   });
 
   it("projects an accepted facility from a reviewed schema addition", async () => {
@@ -393,7 +518,7 @@ describe("version-2 knowledge projection", () => {
     expect(again.fingerprint).toEqual(first.fingerprint);
   });
 
-  it("keeps syncing edges and the watermark when an entity fact conflicts", async () => {
+  it("fails closed on a typed entity conflict and matches rebuild across corrections, visibility changes, and retry", async () => {
     const ledger = new InMemoryEventLedger();
     const dir = mkdtempSync(join(tmpdir(), "cestus-entity-sync-"));
     tempDirs.push(dir);
@@ -459,6 +584,7 @@ describe("version-2 knowledge projection", () => {
       transport, databaseName: "ws_fixture", events: await ledger.readAll(), blobStore, derivativeStore
     });
     await syncLedgerToHelix(await syncInput());
+    const beforeConflict = (await ledger.readAll()).length;
     await decide({
       action: "propose",
       proposals: [proposal("as_sync_paid", {
@@ -469,15 +595,60 @@ describe("version-2 knowledge projection", () => {
     const amount = (await service.read()).proposals.find((item) => item.assertionId === "as_sync_paid")!;
     await decide({ action: "review", reviews: [{ assertionId: amount.assertionId, proposalEventId: amount.proposalEventId, action: "accept", rationale: "48 is the quoted amount." }] });
     const events = await ledger.readAll();
-    await syncLedgerToHelix({ ...(await syncInput()), transport: withStaleEntityAuthority(transport), events });
+    await expect(syncLedgerToHelix({ ...(await syncInput()), transport: withStaleEntityAuthority(transport), events }))
+      .rejects.toThrow(/conflicting replay provenance/);
     const writer = createCestusHelixWriter(transport, "ws_fixture");
-    expect((await writer.readLatestWatermark())?.revision).toBe(events.length);
-    expect((await writer.findEdgesByLabel("CITES")).some((edge) => edge.properties.assertionId === "as_sync_paid")).toBe(true);
-    const stale = (await writer.findNodesByLabel("Entity")).find((node) => node.properties.entityId === "ent_sync_ada");
+    expect((await writer.readLatestWatermark())?.revision).toBe(beforeConflict);
+    expect((await writer.findEdgesByLabel("CITES")).some((edge) => edge.properties.assertionId === "as_sync_paid")).toBe(false);
+    const stale = (await writer.findNodesByLabel("Person")).find((node) => node.properties.entityId === "ent_sync_ada");
     expect(stale?.properties.acceptedFactsJson).toBeUndefined();
-    await rebuildHelixFromLedger({ ...(await syncInput()), events });
-    const entity = (await writer.findNodesByLabel("Entity")).find((node) => node.properties.entityId === "ent_sync_ada");
+    async function expectRebuildParity(requiresRebuild = false) {
+      const input = await syncInput();
+      if (requiresRebuild) {
+        const before = await graphSnapshot(transport);
+        const watermark = await writer.readLatestWatermark();
+        await expect(syncLedgerToHelix(input)).rejects.toThrow(/explicit ledger rebuild/);
+        expect(await graphSnapshot(transport)).toEqual(before);
+        expect(await writer.readLatestWatermark()).toEqual(watermark);
+        await rebuildHelixFromLedger(input);
+      } else {
+        await syncLedgerToHelix(input);
+      }
+      const snapshot = await graphSnapshot(transport);
+      expect(await syncLedgerToHelix(input)).toMatchObject({ nodesInserted: 0, edgesInserted: 0 });
+      expect(await graphSnapshot(transport)).toEqual(snapshot);
+      const rebuilt = new InMemoryHelixGraphTransport();
+      await rebuildHelixFromLedger({ ...input, transport: rebuilt });
+      expect(await graphSnapshot(rebuilt)).toEqual(snapshot);
+    }
+    await expectRebuildParity(true);
+    const entity = (await writer.findNodesByLabel("Person")).find((node) => node.properties.entityId === "ent_sync_ada");
     expect(String(entity?.properties.acceptedFactsJson)).toContain("\"value\":48");
+
+    await decide({ action: "bind", assertionId: person.assertionId, mentionId: "m_sync_ada",
+      entityId: "ent_sync_corrected", previousEntityId: "ent_sync_ada", rationale: "Correct the source identity." });
+    await expectRebuildParity(true);
+    expect((await writer.findEdgesByLabel("BOUND_TO")).map((edge) => edge.properties.entityId)).toEqual(["ent_sync_corrected"]);
+    await decide({ action: "review", reviews: [{ assertionId: amount.assertionId,
+      proposalEventId: amount.proposalEventId, action: "withdraw", rationale: "The amount is no longer accepted." }] });
+    await expectRebuildParity(true);
+    expect((await writer.findEdgesByLabel("CITES")).some((edge) => edge.properties.assertionId === amount.assertionId)).toBe(false);
+    await ledger.append({
+      type: "evidence.quarantined", version: 1, streamId: "governance_ev_sync", context: ctx("corr_quarantine_sync"),
+      payload: { evidenceId: syncEvidenceId, quarantineId: "quarantine_sync", quarantinedBy: actor.id,
+        reason: "Quarantine the evidence.", lockLevel: "all" }
+    } as AppendableKnowledgeEvent<"evidence.quarantined">);
+    await expectRebuildParity();
+    expect(await writer.findNodesByLabel("Passage")).toEqual([]);
+    expect(await writer.findNodesByLabel("Person")).toEqual([]);
+    expect(await writer.findEdgesByLabel("CITES")).toEqual([]);
+    await ledger.append({
+      type: "evidence.tombstoned", version: 1, streamId: "governance_ev_sync", context: ctx("corr_tombstone_sync"),
+      payload: { evidenceId: syncEvidenceId, tombstoneId: "tombstone_sync", tombstonedBy: actor.id,
+        reason: "Tombstone the evidence." }
+    } as AppendableKnowledgeEvent<"evidence.tombstoned">);
+    await expectRebuildParity();
+    expect(await writer.findNodesByLabel("Document")).toEqual([]);
   });
 });
 
@@ -487,7 +658,7 @@ function withStaleEntityAuthority(inner: InMemoryHelixGraphTransport): InMemoryH
       if (property === "findNode") {
         return async (databaseName: string, label: string, stableKey: string) => {
           const node = await target.findNode(databaseName, label, stableKey);
-          if (label !== "Entity" || node === undefined) return node;
+          if (label !== "Person" || node === undefined) return node;
           return { ...node, properties: { ...node.properties, authorityId: "auth_stale_entity" } };
         };
       }
@@ -509,7 +680,8 @@ function proposal(
 async function projectionSignature(transport: InMemoryHelixGraphTransport, contentHash: ContentHash) {
   const writer = createCestusHelixWriter(transport, "ws_fixture");
   const [entities, cites, bound, awarded, relates] = await Promise.all([
-    writer.findNodesByLabel("Entity"),
+    Promise.all(helixEntityLabels.map((label) => writer.findNodesByLabel(label))).then((rows) =>
+      rows.flat().filter((node) => typeof node.properties.entityId === "string")),
     writer.findEdgesByLabel("CITES"),
     writer.findEdgesByLabel("BOUND_TO"),
     writer.findEdgesByLabel("awarded"),
@@ -531,5 +703,20 @@ async function projectionSignature(transport: InMemoryHelixGraphTransport, conte
     relates: relates.length,
     facts: facts.sort((left, right) => String(left.assertionId).localeCompare(String(right.assertionId))),
     contentHash
+  };
+}
+
+async function graphSnapshot(transport: InMemoryHelixGraphTransport) {
+  const writer = createCestusHelixWriter(transport, "ws_fixture");
+  const [nodes, edges] = await Promise.all([
+    Promise.all([...helixEntityLabels, "Production", "Document", "Passage", "ExtractionRecord",
+      "Mention", "Assertion", "Occurrence", "Date", "Matter", "Hypothesis"].map((label) => writer.findNodesByLabel(label))),
+    Promise.all([...new Set(CESTUS_HELIX_ALLOWLIST.rules.map((rule) => rule.edgeLabel))]
+      .map((label) => writer.findEdgesByLabel(label)))
+  ]);
+  return {
+    nodes: nodes.flat().map(({ label, stableKey, properties }) => [label, stableKey, properties]).sort(),
+    edges: edges.flat().map(({ label, stableKey, properties, fromStableKey, toStableKey }) =>
+      [label, stableKey, properties, fromStableKey, toStableKey]).sort()
   };
 }
