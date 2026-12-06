@@ -277,11 +277,31 @@ describe("Helix-backed ontology HTTP routes (Milestone 2)", () => {
     expect((await api("/api/ontology/commands", decision)).events).toEqual(committed.events);
     expect((await api("/api/ontology/knowledge")).revision).toBe(restored.revision);
 
+    const secondScan = await api("/api/ingestion/scans/dry-run", {
+      sourceCollectionId: "src_seminole_synth", scanBatchId: "scan_m2_retry"
+    });
+    const afterScan = await fetch(origin + "/api/ontology/knowledge", {
+      headers: { authorization: "Bearer synthetic-token" }
+    });
+    expect(afterScan.status).toBe(200);
+    expect(secondScan.helixSync).toMatchObject({ ok: true, stale: false });
+    const draft = await api("/api/requests/drafts", {
+      jurisdictionPack: { name: "florida-public-records", version: "0.1.0" },
+      agency: { name: "Synthetic Clerk" }, requester: { name: "Synthetic Investigator" },
+      requestText: "Synthetic facility records"
+    });
+    const afterDraft = await fetch(origin + "/api/investigation", {
+      headers: { authorization: "Bearer synthetic-token" }
+    });
+    expect(afterDraft.status).toBe(200);
+    expect(draft).toMatchObject({ ok: true, helixSync: { ok: true, stale: false } });
+    const afterNonGraphWrites = await api("/api/ontology/knowledge");
+
     const { citations } = await api(`/api/evidence/${ingestedEvent.payload.evidenceId}/content`);
     const proposal = { assertionId: "as_facility", workspaceId: "ws_helix_m2", kind: "entity",
       predicate: "name", value: { type: "string", value: "Facility A" }, entityType: "organization",
       mentionId: "mention_facility", evidence: citations, schemaId: "investigation.v1", provenance: { kind: "manual" } };
-    expect(await api("/api/ontology/commands", { decisionId: "propose_facility", expectedRevision: restored.revision,
+    expect(await api("/api/ontology/commands", { decisionId: "propose_facility", expectedRevision: afterNonGraphWrites.revision,
       action: "propose", proposals: [proposal] })).toMatchObject({ helixSync: { ok: true } });
     const queue = await api("/api/ontology/knowledge");
     expect(await api("/api/ontology/commands", { decisionId: "accept_facility", expectedRevision: queue.revision,

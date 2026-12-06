@@ -320,6 +320,7 @@ export function createLocalRuntimeHttpHandler(
       const response = await handleIngestionHttpRoute({
         request,
         actor: input.actor,
+        syncWorkspace,
         ...(ingestionMountResolver === undefined ? {} : { ingestionMountResolver }),
         ...(effectiveIngestionRuntimeFactory === undefined
           ? {}
@@ -397,7 +398,10 @@ export function createLocalRuntimeHttpHandler(
         return json(400, invalidDraftRequestBodyDiagnostic());
       }
 
-      return json(200, await handle.runtime.createDraftRequest(draftInput));
+      const result = await handle.runtime.createDraftRequest(draftInput);
+      const mount = syncWorkspace && result.committedEventIds.length ? await humanMountResolver?.resolve({}) : undefined;
+      const helixSync = mount?.ok ? await syncWorkspace?.(mount.workspace) : undefined;
+      return json(200, helixSync === undefined ? result : { ...result, helixSync });
     }
 
     if (request.method === "POST" && path === "/api/dev/seed-prr") {
