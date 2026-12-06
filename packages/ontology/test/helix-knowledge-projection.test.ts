@@ -533,9 +533,18 @@ describe("version-2 knowledge projection", () => {
     expect((await writer.findEdgesByLabel("CITES")).some((edge) => edge.properties.assertionId === "as_sync_paid")).toBe(false);
     const stale = (await writer.findNodesByLabel("Person")).find((node) => node.properties.entityId === "ent_sync_ada");
     expect(stale?.properties.acceptedFactsJson).toBeUndefined();
-    async function expectRebuildParity() {
+    async function expectRebuildParity(requiresRebuild = false) {
       const input = await syncInput();
-      await syncLedgerToHelix(input);
+      if (requiresRebuild) {
+        const before = await graphSnapshot(transport);
+        const watermark = await writer.readLatestWatermark();
+        await expect(syncLedgerToHelix(input)).rejects.toThrow(/explicit ledger rebuild/);
+        expect(await graphSnapshot(transport)).toEqual(before);
+        expect(await writer.readLatestWatermark()).toEqual(watermark);
+        await rebuildHelixFromLedger(input);
+      } else {
+        await syncLedgerToHelix(input);
+      }
       const snapshot = await graphSnapshot(transport);
       expect(await syncLedgerToHelix(input)).toMatchObject({ nodesInserted: 0, edgesInserted: 0 });
       expect(await graphSnapshot(transport)).toEqual(snapshot);
@@ -543,17 +552,17 @@ describe("version-2 knowledge projection", () => {
       await rebuildHelixFromLedger({ ...input, transport: rebuilt });
       expect(await graphSnapshot(rebuilt)).toEqual(snapshot);
     }
-    await expectRebuildParity();
+    await expectRebuildParity(true);
     const entity = (await writer.findNodesByLabel("Person")).find((node) => node.properties.entityId === "ent_sync_ada");
     expect(String(entity?.properties.acceptedFactsJson)).toContain("\"value\":48");
 
     await decide({ action: "bind", assertionId: person.assertionId, mentionId: "m_sync_ada",
       entityId: "ent_sync_corrected", previousEntityId: "ent_sync_ada", rationale: "Correct the source identity." });
-    await expectRebuildParity();
+    await expectRebuildParity(true);
     expect((await writer.findEdgesByLabel("BOUND_TO")).map((edge) => edge.properties.entityId)).toEqual(["ent_sync_corrected"]);
     await decide({ action: "review", reviews: [{ assertionId: amount.assertionId,
       proposalEventId: amount.proposalEventId, action: "withdraw", rationale: "The amount is no longer accepted." }] });
-    await expectRebuildParity();
+    await expectRebuildParity(true);
     expect((await writer.findEdgesByLabel("CITES")).some((edge) => edge.properties.assertionId === amount.assertionId)).toBe(false);
     await ledger.append({
       type: "evidence.quarantined", version: 1, streamId: "governance_ev_sync", context: ctx("corr_quarantine_sync"),

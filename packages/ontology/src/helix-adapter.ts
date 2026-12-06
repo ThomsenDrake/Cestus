@@ -183,6 +183,7 @@ export async function planHelixReplayFromLedger(
     readonly ordinal: number;
     readonly event: KnowledgeEventOf<"ingestion.parse.completed"> | KnowledgeEventOf<"ingestion.parse.failed">;
   }>();
+  const failuresByEvidenceId = new Map<string, { readonly ordinal: number; readonly event: KnowledgeEventOf<"ingestion.parse.failed"> }[]>();
   const jobIdsByEvidenceId = new Map<string, string[]>();
 
   for (let ordinal = 0; ordinal < events.length; ordinal += 1) {
@@ -213,6 +214,11 @@ export async function planHelixReplayFromLedger(
     } else if (event.type === "evidence.ingested") {
       ingestedByEvidenceId.set(event.payload.evidenceId, event);
     } else if (event.type === "ingestion.parse.completed" || event.type === "ingestion.parse.failed") {
+      if (event.type === "ingestion.parse.failed") {
+        const failures = failuresByEvidenceId.get(event.payload.evidenceId) ?? [];
+        failures.push({ ordinal, event });
+        failuresByEvidenceId.set(event.payload.evidenceId, failures);
+      }
       const previous = jobTerminalById.get(event.payload.parseJobId);
       if (previous === undefined || ordinal >= previous.ordinal) {
         jobTerminalById.set(event.payload.parseJobId, { ordinal, event });
@@ -398,14 +404,11 @@ export async function planHelixReplayFromLedger(
     }
 
     const completed: { readonly ordinal: number; readonly event: KnowledgeEventOf<"ingestion.parse.completed"> }[] = [];
-    let failed: { readonly ordinal: number; readonly event: KnowledgeEventOf<"ingestion.parse.failed"> } | undefined;
     for (const jobId of jobIdsByEvidenceId.get(evidenceId) ?? []) {
       const terminal = jobTerminalById.get(jobId);
       if (terminal === undefined) continue;
       if (terminal.event.type === "ingestion.parse.completed") {
         completed.push({ ordinal: terminal.ordinal, event: terminal.event });
-      } else if (failed === undefined || terminal.ordinal >= failed.ordinal) {
-        failed = { ordinal: terminal.ordinal, event: terminal.event };
       }
     }
 
@@ -517,11 +520,11 @@ export async function planHelixReplayFromLedger(
         });
       }
     }
-    if (completed.length === 0 && failed !== undefined) {
-      extractionStatus = "parse-failed";
-      unextracted = true;
-      passageCount = 0;
-      parseFailureMessage = failed.event.payload.message;
+    for (const failed of failuresByEvidenceId.get(evidenceId) ?? []) {
+      if (completed.length === 0) {
+        extractionStatus = "parse-failed";
+        parseFailureMessage = failed.event.payload.message;
+      }
       const extractionStableKey = `extraction_failed:${evidenceId}:${failed.event.payload.parseJobId}:${failed.ordinal}`;
       entries.push({
         kind: "node",
@@ -797,7 +800,10 @@ async function applyLedgerToHelix(input: SyncHelixInput): Promise<HelixSyncResul
       (event as KnowledgeEvent).type === "evidence.quarantined" || (event as KnowledgeEvent).type === "evidence.tombstoned"));
   const previous = reconcilesVisibility || current === undefined || current.revision === plan.ledgerEventCount ? undefined
     : await planHelixReplayFromLedger({ ...input, events: input.events.slice(0, current.revision) });
-  if (reconcilesVisibility || previous !== undefined && await replayRequiresRebuild(writer, previous, plan)) {
+  if (previous !== undefined && await replayRequiresRebuild(writer, previous, plan)) {
+    throw new HelixAppendOnlyError("Helix projection changes require an explicit ledger rebuild.");
+  }
+  if (reconcilesVisibility) {
     const rebuilt = await writer.rebuild(input.databaseName, plan.entries, plan.watermark);
     return Object.freeze({
       databaseName: input.databaseName,
@@ -950,7 +956,9 @@ export async function readOntologyWorkspaceFromHelix(
     const ordinal = numberProp(extractionNode.properties.ordinal) ?? 0;
     const prev = latestExtractionByEvidence.get(evidenceId);
     const prevOrdinal = prev === undefined ? -1 : (numberProp(prev.properties.ordinal) ?? 0);
-    if (prev === undefined || ordinal >= prevOrdinal) {
+    const failed = extractionNode.properties.extractionStatus === "parse-failed";
+    const prevFailed = prev?.properties.extractionStatus === "parse-failed";
+    if (prev === undefined || (failed === prevFailed ? ordinal >= prevOrdinal : !failed)) {
       latestExtractionByEvidence.set(evidenceId, extractionNode);
     }
   }
