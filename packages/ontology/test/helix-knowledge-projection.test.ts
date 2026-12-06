@@ -281,6 +281,30 @@ describe("version-2 knowledge projection", () => {
     const afterOcr = await graphSnapshot(transport);
     await rebuildHelixFromLedger(ocrInput);
     expect(await graphSnapshot(transport)).toEqual(afterOcr);
+
+    await decide({
+      action: "propose",
+      proposals: [proposal("as_occurrence_revised", {
+        kind: "occurrence", predicate: "award", occurrenceId: "occ_award",
+        value: { type: "string", value: "awarded" }, provenance: { kind: "manual" },
+        participants: [{ role: "recipient", mentionId: "m_ada" }]
+      }, citation)]
+    });
+    const revised = (await service.read()).proposals.find((item) => item.assertionId === "as_occurrence_revised")!;
+    await decide({
+      action: "review",
+      reviews: [{ assertionId: revised.assertionId, proposalEventId: revised.proposalEventId, action: "accept", rationale: "The quote identifies the recipient." }]
+    });
+    const [canonicalOccurrence] = (await service.read()).occurrences;
+    expect(canonicalOccurrence).toMatchObject({
+      assertionIds: ["as_occurrence", "as_occurrence_revised"],
+      participants: [{ role: "recipient", entityId: "ent_ada" }]
+    });
+    await rebuildHelixFromLedger({ ...rebuildInput, events: await ledger.readAll() });
+    expect((await writer.findEdgesByLabel("PARTICIPATED_IN")).map((edge) => [edge.fromStableKey, edge.properties.role]))
+      .toEqual([["entity:ent_ada", "recipient"]]);
+    expect((await writer.findEdgesByLabel("HAS_DATE")).filter((edge) => edge.fromStableKey === "occurrence:occ_award")).toEqual([]);
+    expect(await writer.findEdgesByLabel("SUPPORTS_OCCURRENCE")).toHaveLength(2);
   });
 
   it("projects an accepted facility from a reviewed schema addition", async () => {

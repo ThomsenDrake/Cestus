@@ -206,7 +206,10 @@ function appendInvestigativeStructure(
 ): void {
   const { entries, events, entityLabels } = input;
   const matterKeys = new Set<string>();
-  const seenOccurrences = new Set<string>();
+  const occurrenceAuthority = new Map(knowledge.occurrences.map((occurrence) =>
+    [occurrence.occurrenceId, occurrence.assertionIds.at(-1)]));
+  const emittedOccurrences = new Set<string>();
+  const occurrenceLinks: (ReplayLogEntry & { readonly kind: "edge" })[] = [];
   for (const proposal of [...knowledge.proposals].reverse()) {
     if (proposal.reviewState !== "accepted") continue;
     const citations = groundedCitations(proposal, input);
@@ -222,7 +225,7 @@ function appendInvestigativeStructure(
     });
     const cite = (label: string, stableKey: string, citation: (typeof citations)[number], index: number) => {
       const passageKey = helixPassageStableKey(citation.evidenceId, citation.extractionId, citation.passageIndex);
-      edges.push({ kind: "edge", ...buildCitationEdge({
+      const edge = { kind: "edge" as const, ...buildCitationEdge({
         edgeLabel: "CITES",
         stableKey: `cites:${stableKey}:${proposal.assertionId}:${index}`,
         from: { label, stableKey },
@@ -230,7 +233,8 @@ function appendInvestigativeStructure(
         provenance: provenanceFor(citation),
         quote: citation.quote,
         properties: { assertionId: proposal.assertionId, passageKey }
-      }) });
+      }) };
+      (label === "Occurrence" ? occurrenceLinks : edges).push(edge);
     };
     const addDate = (
       from: { label: string; stableKey: string },
@@ -260,20 +264,19 @@ function appendInvestigativeStructure(
     const stableKey = `occurrence:${proposal.occurrenceId}`;
     const occurrence = { label: "Occurrence", stableKey };
     const provenance = provenanceFor(citations[0]!);
-    edges.push({ kind: "edge", edgeLabel: "SUPPORTS_OCCURRENCE",
+    occurrenceLinks.push({ kind: "edge", edgeLabel: "SUPPORTS_OCCURRENCE",
       stableKey: `supports_occurrence:${proposal.assertionId}`,
       from: { label: "Assertion", stableKey: assertionKey }, to: occurrence, provenance });
-    if (!seenOccurrences.has(stableKey)) {
-      seenOccurrences.add(stableKey);
-      entries.push({ kind: "node", ...occurrence, provenance, properties: {
-        occurrenceId: proposal.occurrenceId,
-        occurrenceType: proposal.predicate,
-        value: factValue(proposal),
-        ...(proposal.occurredTime ? { occurredTimeJson: JSON.stringify(proposal.occurredTime) } : {}),
-        ...(proposal.publicationTime ? { publicationTimeJson: JSON.stringify(proposal.publicationTime) } : {})
-      } });
-    }
     citations.forEach((citation, index) => cite("Occurrence", stableKey, citation, index));
+    if (occurrenceAuthority.get(proposal.occurrenceId) !== proposal.assertionId) continue;
+    emittedOccurrences.add(stableKey);
+    entries.push({ kind: "node", ...occurrence, provenance, properties: {
+      occurrenceId: proposal.occurrenceId,
+      occurrenceType: proposal.predicate,
+      value: factValue(proposal),
+      ...(proposal.occurredTime ? { occurredTimeJson: JSON.stringify(proposal.occurredTime) } : {}),
+      ...(proposal.publicationTime ? { publicationTimeJson: JSON.stringify(proposal.publicationTime) } : {})
+    } });
     for (const [index, participant] of (proposal.participants ?? []).entries()) {
       const binding = knowledge.bindings.find((item) => item.mentionId === participant.mentionId);
       const label = binding && entityLabels.get(binding.entityId);
@@ -289,6 +292,9 @@ function appendInvestigativeStructure(
       if (time.end) addDate(occurrence, `${role}-end`, time.end, time.endNormalization);
     }
   }
+  edges.push(...occurrenceLinks.filter((edge) => emittedOccurrences.has(
+    edge.from.label === "Occurrence" ? edge.from.stableKey : edge.to.stableKey
+  )));
 
   for (const matter of knowledge.cases) {
     const event = events.findLast((item) => item.type === "investigation.created" && item.payload.caseId === matter.caseId);
