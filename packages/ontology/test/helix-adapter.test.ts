@@ -457,6 +457,11 @@ describe("ontology helix adapter", () => {
       (lagError as HelixProjectionLagError).helixHighWaterMark
     );
 
+    await expect(syncLedgerToHelix({
+      transport, databaseName: "ws_gov", events: await ledger.readAll(), blobStore, incrementalOnly: true
+    })).rejects.toThrow("Helix visibility changes require an explicit ledger rebuild.");
+    expect(await transport.findNodesByLabel("ws_gov", "Document")).toHaveLength(1);
+
     // Rebuilding hides the tombstoned evidence completely.
     const rebuilt = await rebuildHelixFromLedger({
       transport,

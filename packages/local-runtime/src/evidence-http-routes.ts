@@ -18,6 +18,7 @@ import { assertSecretSafeText, governanceTags } from "../../ontology/src/governa
 import { GovernanceService } from "../../ontology/src/governance-service.js";
 import type { LocalRuntimeRequest, LocalRuntimeResponse } from "./http-handler.js";
 import type { MountedWorkspace } from "../../ingestion/src/mount-contract.js";
+import type { WorkspaceProjectionSync } from "./knowledge-http-routes.js";
 import { authorizeEvidence, EvidenceContentError, readEvidenceContent, readEvidenceOriginal, searchEvidence } from "./evidence-content.js";
 
 const proposalTextSchema = z.string().min(1).refine(
@@ -85,6 +86,7 @@ export interface HandleEvidenceHttpRouteInput {
   readonly actor: ActorRef;
   readonly now?: () => string;
   readonly mountedWorkspace?: MountedWorkspace | undefined;
+  readonly syncWorkspace?: WorkspaceProjectionSync | undefined;
 }
 
 type RuntimeEvidenceWorkspaceDto = EvidenceWorkspaceDto & {
@@ -142,7 +144,7 @@ export async function handleEvidenceHttpRoute(
         tags: [{ tag: parsed.data.tag, confidence: 1, rationale: parsed.data.rationale }] });
       await service.reviewEvidenceGovernance({ evidenceId: parsed.data.evidenceRef, policy, reviewedBy: input.actor.id,
         decisions: [{ tag: parsed.data.tag, action: "affirm", rationale: parsed.data.rationale }] });
-      return json(201, { ok: true });
+      return json(201, { ok: true, ...(await evidenceProjectionStatus(input)) });
     } catch { return json(409, { ok: false, message: "Initial classification is unavailable. Reopen evidence and use the existing Governance review if a classification was already saved." }); }
   }
 
@@ -197,6 +199,7 @@ export async function handleEvidenceHttpRoute(
   }
   return json(201, {
     ok: true,
+    ...(await evidenceProjectionStatus(input)),
     candidate: {
       assertionId: prepared.assertionId,
       evidenceReferences: prepared.evidenceReferences,
@@ -248,7 +251,12 @@ async function appendGovernanceReview(
   } catch {
     workspace = unavailableEvidenceWorkspaceDto();
   }
-  return json(201, { ok: true, workspace });
+  return json(201, { ok: true, workspace, ...(await evidenceProjectionStatus(input)) });
+}
+
+async function evidenceProjectionStatus(input: HandleEvidenceHttpRouteInput) {
+  const helixSync = input.mountedWorkspace === undefined ? undefined : await input.syncWorkspace?.(input.mountedWorkspace);
+  return helixSync === undefined ? {} : { helixSync };
 }
 
 function invalidGovernanceReviewInput(): LocalRuntimeResponse {

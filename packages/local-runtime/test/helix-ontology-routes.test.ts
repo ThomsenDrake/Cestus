@@ -6,12 +6,13 @@ import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   HttpHelixGraphTransport,
-  InMemoryHelixGraphTransport
+  InMemoryHelixGraphTransport,
+  WATERMARK_NODE_LABEL
 } from "../../helix-contrib/src/index.js";
 import { createPortableIngestionMountResolver } from "../../ingestion/src/portable-mount.js";
 import { createIngestionRuntime } from "../../ingestion/src/runtime.js";
 import { FileBlobStore } from "../../ontology/src/blob-store.js";
-import { syncLedgerToHelix } from "../../ontology/src/helix-adapter.js";
+import { rebuildHelixFromLedger, syncLedgerToHelix } from "../../ontology/src/helix-adapter.js";
 import { SQLiteEventLedger } from "../../ontology/src/sqlite-event-ledger.js";
 import { createPortableWorkspace } from "../../workspace/src/index.js";
 import { runNodeWorkspaceOperation } from "../../workspace-ops/src/node-runner.js";
@@ -87,13 +88,27 @@ describe("Helix-backed ontology HTTP routes (Milestone 2)", () => {
 
   it("ingests a document into Helix, serves it from /api/ontology/workspace, fails closed when Helix stops, and rebuilds identically", async () => {
     const { dir, rootDir, sourceRoot, sampleText } = createTestWorkspace("cestus-helix-route-");
-    const transport = new InMemoryHelixGraphTransport();
+    let duringGraphRead: (() => Promise<void>) | undefined;
+    let hideCitations = false;
+    const transport = new class extends InMemoryHelixGraphTransport {
+      override async findEdgesByLabel(databaseName: string, edgeLabel: string) {
+        if (edgeLabel === "CITES" && hideCitations) return [];
+        if (edgeLabel === "CITES" && duringGraphRead) {
+          const change = duringGraphRead;
+          duringGraphRead = undefined;
+          await change();
+        }
+        return super.findEdgesByLabel(databaseName, edgeLabel);
+      }
+    }();
     const base = resolveLocalRuntimeConfig({
       cwd: dir,
       env: {
         CESTUS_LOCAL_STORAGE: "portable-workspace",
         CESTUS_WORKSPACE_ROOT: rootDir,
-        CESTUS_LOCAL_AUTH_TOKEN: "synthetic-token"
+        CESTUS_LOCAL_AUTH_TOKEN: "synthetic-token",
+        CESTUS_HELIX_URL: "http://127.0.0.1:6969",
+        CESTUS_HELIX_PRIMARY_READS: "1"
       }
     });
     activeServer = await startLocalRuntimeServer({
@@ -242,6 +257,79 @@ describe("Helix-backed ontology HTTP routes (Milestone 2)", () => {
     } finally {
       ledgerAfter.close();
     }
+
+    const knowledge = await api("/api/ontology/knowledge");
+    const decision = { decisionId: "create_during_outage", expectedRevision: knowledge.revision,
+      action: "createCase", caseId: "case_synthetic", title: "Synthetic case", question: "What happened?",
+      scope: "Synthetic production", notes: "" };
+    transport.setHealthy(false);
+    const committed = await api("/api/ontology/commands", decision);
+    expect(committed).toMatchObject({ events: expect.arrayContaining([expect.objectContaining({ type: "investigation.created" })]),
+      helixSync: { ok: false, stale: true } });
+    await api("/api/ontology/knowledge", undefined, 503);
+    await api("/api/investigation", undefined, 503);
+    transport.setHealthy(true);
+    await api("/api/ontology/knowledge", undefined, 503);
+    expect(await api("/api/ontology/sync", {})).toMatchObject({ helixSync: { ok: true, stale: false } });
+    const restored = await api("/api/ontology/knowledge");
+    expect(restored.revision).toBe(knowledge.revision + committed.events.length);
+    expect(restored.cases).toEqual([expect.objectContaining({ caseId: "case_synthetic" })]);
+    expect((await api("/api/ontology/commands", decision)).events).toEqual(committed.events);
+    expect((await api("/api/ontology/knowledge")).revision).toBe(restored.revision);
+
+    const { citations } = await api(`/api/evidence/${ingestedEvent.payload.evidenceId}/content`);
+    const proposal = { assertionId: "as_facility", workspaceId: "ws_helix_m2", kind: "entity",
+      predicate: "name", value: { type: "string", value: "Facility A" }, entityType: "organization",
+      mentionId: "mention_facility", evidence: citations, schemaId: "investigation.v1", provenance: { kind: "manual" } };
+    expect(await api("/api/ontology/commands", { decisionId: "propose_facility", expectedRevision: restored.revision,
+      action: "propose", proposals: [proposal] })).toMatchObject({ helixSync: { ok: true } });
+    const queue = await api("/api/ontology/knowledge");
+    expect(await api("/api/ontology/commands", { decisionId: "accept_facility", expectedRevision: queue.revision,
+      action: "review", reviews: [{ assertionId: proposal.assertionId, proposalEventId: queue.proposals[0].proposalEventId,
+        action: "accept", rationale: "Verified literal facility name.", entityId: "ent_facility" }]
+    })).toMatchObject({ helixSync: { ok: true } });
+    const accepted = await api("/api/ontology/knowledge");
+    expect(accepted.proposals).toEqual([expect.objectContaining({ reviewState: "accepted" })]);
+    expect(accepted.entities).toEqual([expect.objectContaining({ entityId: "ent_facility" })]);
+    hideCitations = true;
+    expect((await api("/api/ontology/knowledge")).proposals).toEqual([]);
+    hideCitations = false;
+
+    expect(await api("/api/ontology/commands", { decisionId: "include_facility", expectedRevision: accepted.revision,
+      action: "membership", caseId: "case_synthetic", targetKind: "knowledge", targetId: "as_facility", included: true
+    })).toMatchObject({ helixSync: { ok: true } });
+    expect((await api("/api/investigation")).eligibleCases).toEqual([]);
+    await api("/api/evidence/initial-classification", { evidenceRef: ingestedEvent.payload.evidenceId,
+      tag: "public_safe", rationale: "Synthetic source is public safe." }, 201);
+    const eligible = await api("/api/investigation");
+    expect(eligible.eligibleCases).toEqual([{ caseId: "case_synthetic", title: "Synthetic case" }]);
+    expect(await api("/api/investigation/records", { decisionId: "synthetic_note", expectedRevision: eligible.revision,
+      record: { recordId: "note_synthetic", kind: "note", status: "saved", title: "Synthetic note", body: "Review the facility.",
+        caseIds: ["case_synthetic"], supporting: [], contradicting: [], citations: [] }
+    })).toMatchObject({ ok: true, helixSync: { ok: true, stale: false } });
+
+    duringGraphRead = async () => {
+      await api("/api/evidence/governance-reviews", { evidenceRef: ingestedEvent.payload.evidenceId,
+        tag: "credential_risk", action: "add", rationale: "Synthetic transfer revocation." }, 201);
+    };
+    await api("/api/investigation", undefined, 503);
+    expect((await api("/api/investigation")).eligibleCases).toEqual([]);
+    expect((await api("/api/ontology/knowledge")).proposals).toEqual([]);
+
+    const current = await api("/api/ontology/knowledge");
+    await transport.dropDatabase("ws_helix_m2");
+    await transport.insertNode("ws_helix_m2", WATERMARK_NODE_LABEL, "watermark:foreign",
+      { revision: current.revision, lastAuthorityId: "evt_foreign", logDigest: `sha256:${"f".repeat(64)}` });
+    await api("/api/ontology/knowledge", undefined, 503);
+    await api("/api/investigation", undefined, 503);
+    const canonical = new SQLiteEventLedger(ledgerPath);
+    try {
+      await rebuildHelixFromLedger({ transport, databaseName: "ws_helix_m2", events: await canonical.readAll(),
+        blobStore, derivativeStore: new FileBlobStore(join(rootDir, "derivatives")) });
+    } finally {
+      canonical.close();
+    }
+    expect(await api("/api/ontology/knowledge")).toEqual(current);
   });
 
   it("syncs a second import into an existing source and an append-only source label update with zero lag", async () => {

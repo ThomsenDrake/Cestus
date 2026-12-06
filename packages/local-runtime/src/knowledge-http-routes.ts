@@ -3,10 +3,12 @@ import { KnowledgeService, KnowledgeCommandError } from "../../ontology/src/know
 import { knowledgeProposalSchema } from "../../ontology/src/knowledge-contracts.js";
 import type { ActorRef } from "../../ontology/src/contracts.js";
 import type { MountedWorkspace } from "../../ingestion/src/mount-contract.js";
+import type { runAfterLedgerCommit } from "../../ingestion/src/runtime.js";
 import { buildGovernanceProjection } from "../../ontology/src/governance-projection.js";
 import { resolveKnowledgeCitation } from "./evidence-content.js";
 import type { DocumentProcessingService } from "./document-processing.js";
 import type { LocalRuntimeRequest, LocalRuntimeResponse } from "./http-handler.js";
+import { KnowledgeGraphUnavailable, type ReadWorkspaceKnowledge } from "./knowledge-graph-gateway.js";
 
 export function createWorkspaceKnowledgeService(workspace: MountedWorkspace) {
   return new KnowledgeService({ ledger: workspace.ledger, workspaceId: workspace.workspaceId,
@@ -22,15 +24,28 @@ export function createWorkspaceKnowledgeService(workspace: MountedWorkspace) {
   });
 }
 
-export async function handleKnowledgeHttpRoute(input: { request: LocalRuntimeRequest; workspace: MountedWorkspace | undefined; actor: ActorRef; processing: DocumentProcessingService | undefined }): Promise<LocalRuntimeResponse | undefined> {
+export type WorkspaceProjectionSync = (workspace: MountedWorkspace) => ReturnType<typeof runAfterLedgerCommit>;
+
+export async function handleKnowledgeHttpRoute(input: { request: LocalRuntimeRequest; workspace: MountedWorkspace | undefined; actor: ActorRef; processing: DocumentProcessingService | undefined; syncWorkspace?: WorkspaceProjectionSync | undefined; readKnowledge?: ReadWorkspaceKnowledge | undefined }): Promise<LocalRuntimeResponse | undefined> {
   const path = new URL(input.request.url, "http://localhost").pathname;
-  if (!["/api/ontology/knowledge", "/api/ontology/commands", "/api/ontology/import-provider"].includes(path)) return undefined;
+  if (!["/api/ontology/knowledge", "/api/ontology/commands", "/api/ontology/import-provider", "/api/ontology/sync"].includes(path)) return undefined;
   if (!input.workspace?.capabilities.canReadLedger || !input.workspace.capabilities.canAppendLedger || input.actor.kind !== "human") return json(503, { ok: false, message: "Mount a writable portable workspace and sign in as its investigator." });
   const workspace = input.workspace;
   const service = createWorkspaceKnowledgeService(workspace);
+  const commit = async (body: unknown) => {
+    const events = await service.execute(body, input.actor);
+    const helixSync = await input.syncWorkspace?.(workspace);
+    return json(200, helixSync === undefined ? events : { events, helixSync });
+  };
   try {
-    if (input.request.method === "GET" && path === "/api/ontology/knowledge") return json(200, await service.read(input.actor));
+    if (input.request.method === "GET" && path === "/api/ontology/knowledge") return json(200, input.readKnowledge
+      ? await input.readKnowledge(workspace, input.actor, service) : await service.read(input.actor));
     if (input.request.method !== "POST") return json(405, { ok: false, message: "Use the displayed review controls." });
+    if (path === "/api/ontology/sync") {
+      if (!input.syncWorkspace) return json(503, { ok: false, message: "Helix projection is not configured." });
+      const helixSync = await input.syncWorkspace(workspace);
+      return json(helixSync?.ok ? 200 : 503, { helixSync });
+    }
     const body: unknown = JSON.parse(input.request.body ?? "{}");
     // Provider proposals enter only from a completed knowledge-extraction.v1 output.
     // That operation still requires public_safe. A local-only extraction authorization cannot reach this path.
@@ -38,14 +53,15 @@ export async function handleKnowledgeHttpRoute(input: { request: LocalRuntimeReq
       const parsed = z.object({ invocationId: z.string().regex(/^inv_[A-Za-z0-9_-]+$/), decisionId: z.string().min(1).max(200), expectedRevision: z.number().int().nonnegative() }).strict().parse(body);
       if (!input.processing) throw new Error("Provider processing output unavailable.");
       const output = z.object({ schemaVersion: z.literal("knowledge-extraction.v1"), output: z.object({ proposals: z.array(knowledgeProposalSchema).min(1).max(40) }) }).passthrough().parse(await input.processing.output(parsed.invocationId, input.actor));
-      return json(200, await service.execute({ action: "propose", decisionId: parsed.decisionId, expectedRevision: parsed.expectedRevision, proposals: output.output.proposals }, input.actor));
+      return await commit({ action: "propose", decisionId: parsed.decisionId, expectedRevision: parsed.expectedRevision, proposals: output.output.proposals });
     }
     if (typeof body === "object" && body !== null && "action" in body && body.action === "propose") {
       const manual = z.object({ proposals: z.array(knowledgeProposalSchema).min(1).max(40) }).passthrough().parse(body);
       if (manual.proposals.some(proposal => proposal.provenance.kind !== "manual" || Object.keys(proposal.provenance).length !== 1 || proposal.modelScore !== undefined)) throw new Error("Manual proposals cannot claim provider provenance.");
     }
-    return json(200, await service.execute(body, input.actor));
+    return await commit(body);
   } catch (error) {
+    if (error instanceof KnowledgeGraphUnavailable) return json(503, { ok: false, message: error.message });
     if (error instanceof KnowledgeCommandError) return json(409, { ok: false, message: error.message });
     return json(409, { ok: false, message: "Decision blocked. Refresh the ontology, check the selected source passage, vocabulary, identity endpoints and current review state, then submit a fresh decision. Nothing from this decision was partially accepted." });
   }

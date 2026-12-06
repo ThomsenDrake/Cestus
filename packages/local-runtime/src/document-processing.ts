@@ -27,6 +27,7 @@ export interface DocumentProcessingOptions {
   /** Production boundary must authorize originals AND extraction using current governance. */
   resolveSelection(selection: DocumentSelection, actor: ActorRef): Promise<ResolvedDocumentSelection>;
   resolveComparison?: (caseIds: string[] | undefined, actor: ActorRef) => Promise<CaseComparisonContext>;
+  afterLedgerCommit?: () => Promise<unknown>;
   env?: NodeJS.ProcessEnv;
   timeoutMs?: number;
   subscriptionProvider?: Pick<CodexDocumentProvider, "prepare" | "invoke">;
@@ -415,10 +416,12 @@ export class DocumentProcessingService {
     }
   }
   private async append(id: string, type: string, payload: unknown, actor: ActorRef, sequence: number, globalCount?: number) {
-    return this.options.ledger.append({
+    const event = await this.options.ledger.append({
       streamId: stream(id), type, version: 1, payload,
       context: { actor, occurredAt: new Date().toISOString(), correlationId: id, coreVersion: "0.1.0", packVersions: {} }
     } as AppendableKnowledgeEvent, { expectedNextSequence: sequence, ...(globalCount === undefined ? {} : { expectedGlobalEventCount: globalCount }) });
+    await this.options.afterLedgerCommit?.();
+    return event;
   }
 }
 

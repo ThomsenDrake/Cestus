@@ -1366,7 +1366,7 @@ function validateImportBatchId(importBatchId: string): IngestionRuntimeResult<ne
   });
 }
 
-async function runAfterLedgerCommit(
+export async function runAfterLedgerCommit(
   hook: CreateIngestionRuntimeInput["afterLedgerCommit"],
   workspace: MountedWorkspace
 ): Promise<IngestionHelixSyncStatus | undefined> {
