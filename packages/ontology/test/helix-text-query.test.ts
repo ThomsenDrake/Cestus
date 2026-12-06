@@ -5,7 +5,9 @@ import type { ReadBatch } from "@helix-db/helix-db";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   buildPropertyContainsAnyBatch,
+  HelixClient,
   HelixTextIndexError,
+  HttpHelixGraphTransport,
   type HelixReadClient
 } from "../../helix-contrib/src/index.js";
 import { computeLedgerLogDigest } from "../src/helix-adapter.js";
@@ -663,6 +665,9 @@ describe("helix:query cli runner", () => {
           if (json.includes('"string":"Document"')) {
             return { nodes: documentRows() } as R;
           }
+          if (json.includes('"string":"ExtractionRecord"')) {
+            return { nodes: [] } as R;
+          }
           if (json.includes('"string":"Agency"')) {
             return { nodes: agencyRows() } as R;
           }
@@ -731,6 +736,9 @@ describe("helix:query cli runner", () => {
         if (json.includes('"string":"Document"')) {
           return { nodes: documentRows() } as R;
         }
+        if (json.includes('"string":"ExtractionRecord"')) {
+          return { nodes: [] } as R;
+        }
         if (json.includes('"string":"Agency"')) {
           return { nodes: agencyRows() } as R;
         }
@@ -747,6 +755,30 @@ describe("helix:query cli runner", () => {
     expect(result.summary.truncated).toBe(true);
     expect(result.summary.spansMinAgencies).toBeNull();
     expect(result.summary.hitCount).toBe(1);
+  });
+
+  it.runIf(Boolean(process.env.HELIX_LIVE_TEST_URL))("ranks only current passages before applying the BM25 limit", async () => {
+    const env = { DO_NOT_TRACK: "1", HELIX_TELEMETRY_LEVEL: "off" };
+    const client = new HelixClient({ url: process.env.HELIX_LIVE_TEST_URL!, env });
+    const transport = new HttpHelixGraphTransport(client);
+    const databaseName = `ws_bm25_revisions_${Date.now()}`;
+    await transport.ensureNodeTextIndex({ label: "Passage", property: "text", tenantProperty: "_db" });
+    try {
+      for (const [evidenceId, extractionId, ordinal, text] of [
+        ["ev_one", "parse_old", 1, "task task task force"],
+        ["ev_one", "parse_latest", 2, "task task task force"],
+        ["ev_two", "parse_other", 3, "task force other relevant words"]
+      ] as const) {
+        await transport.insertNode(databaseName, "ExtractionRecord", `extraction:${extractionId}`, {
+          evidenceId, extractionId, ordinal, extractionStatus: "extracted"
+        });
+        await transport.insertNode(databaseName, "Passage", `passage:${extractionId}`, { evidenceId, extractionId, text });
+      }
+      const result = await queryHelixPassagesByBm25(client, { databaseName, query: "task force", k: 2 });
+      expect(result.hits.map((hit) => hit.passageId)).toEqual(["passage:parse_latest", "passage:parse_other"]);
+    } finally {
+      await transport.dropDatabase(databaseName);
+    }
   });
 
   it("does not turn a missing text index into an empty BM25 hit list", async () => {

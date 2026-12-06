@@ -142,6 +142,13 @@ export async function queryHelixPassagesByBm25(
     throw new Error("minAgencies must be an integer greater than or equal to 1.");
   }
   const k = input.k ?? HELIX_TEXT_SEARCH_LIMIT;
+  const extractions = await readHelixExtractionRecords(client, input.databaseName);
+  const latestByEvidence = new Map<string, string>();
+  for (const extraction of extractions) {
+    if (extraction.extractionStatus !== "parse-failed" && extraction.extractionId !== null) {
+      latestByEvidence.set(extraction.evidenceId, extraction.extractionId);
+    }
+  }
   const [ranked, documents, agencies] = await Promise.all([
     searchNodeTextIndex(client, {
       label: "Passage",
@@ -150,7 +157,10 @@ export async function queryHelixPassagesByBm25(
       queryText: input.query,
       k,
       binding: "passages",
-      properties: PASSAGE_BM25_PROPERTIES
+      properties: PASSAGE_BM25_PROPERTIES,
+      ...(extractions.length === 0 ? {} : {
+        candidates: { property: "extractionId", values: [...latestByEvidence.values()] }
+      })
     }),
     readNodesByLabel(client, input.databaseName, "Document"),
     readNodesByLabel(client, input.databaseName, "Agency")
