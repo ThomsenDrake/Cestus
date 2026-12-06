@@ -292,6 +292,14 @@ export async function planHelixReplayFromLedger(
 
     for (const link of links) {
       const { sourceCollectionId, importBatchId } = link.payload;
+      const linkedProducer = byLink.get(link.id);
+      if (linkedProducer) entries.push({
+        kind: "node",
+        label: "EvidenceProducer",
+        stableKey: `evidence-producer:${link.id}`,
+        provenance: { sourceId: evidenceId, contentHash, authorityId: link.id },
+        properties: { evidenceId, sourceCollectionId, producerAgencyId: linkedProducer.agencyId }
+      });
       const productionStableKey = `production:${sourceCollectionId}:${importBatchId}`;
       if (!emittedProductions.has(productionStableKey)) {
         emittedProductions.add(productionStableKey);

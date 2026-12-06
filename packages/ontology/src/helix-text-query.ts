@@ -115,6 +115,7 @@ export async function queryHelixPassages(
     passages.map((node) => ({ node })),
     documents,
     agencies,
+    await readEvidenceProducers(client, input.databaseName, agencies),
     input.terms,
     input.agency,
     true
@@ -171,6 +172,7 @@ export async function queryHelixPassagesByBm25(
     ranked.map((hit) => ({ node: hit.node, score: hit.score })),
     documents,
     agencies,
+    await readEvidenceProducers(client, input.databaseName, agencies),
     snippetTerms.length > 0 ? snippetTerms : [input.query],
     input.agency,
     false
@@ -214,16 +216,31 @@ export function toHelixQueryReport(
   });
 }
 
+function readEvidenceProducers(client: HelixReadClient, databaseName: string, agencies: readonly StoredHelixNode[]) {
+  return agencies.some(agency => typeof agency.properties.producerAgencyId === "string")
+    ? readNodesByLabel(client, databaseName, "EvidenceProducer")
+    : [];
+}
+
 function shapePassageHits(
   passages: readonly { readonly node: StoredHelixNode | RankedTextNode; readonly score?: number }[],
   documents: readonly StoredHelixNode[],
   agencies: readonly StoredHelixNode[],
+  producers: readonly StoredHelixNode[],
   terms: readonly string[],
   agencyFilter: string | undefined,
   matchCase: boolean
 ): HelixPassageHit[] {
   const documentsByEvidence = indexDocuments(documents);
   const agenciesBySource = indexAgencies(agencies);
+  const producersByEvidence = new Map<string, StoredHelixNode[]>();
+  for (const producer of producers) {
+    const evidenceId = stringProp(producer.properties.evidenceId);
+    if (evidenceId === undefined || producer.properties.sourceId !== evidenceId) continue;
+    const entries = producersByEvidence.get(evidenceId) ?? [];
+    entries.push(producer);
+    producersByEvidence.set(evidenceId, entries);
+  }
   const hits: HelixPassageHit[] = [];
   for (const passage of passages) {
     const node = passage.node;
@@ -233,11 +250,34 @@ function shapePassageHits(
     }
     const evidenceId = stringProp(node.properties.evidenceId) ?? stringProp(node.properties.sourceId) ?? null;
     const document = evidenceId === null ? undefined : documentsByEvidence.get(evidenceId);
-    const sourceCollectionId =
+    let sourceCollectionId =
       document === undefined ? null : (stringProp(document.properties.sourceCollectionId) ?? null);
-    const producerAgencyId = document === undefined ? undefined : stringProp(document.properties.producerAgencyId);
-    const agency = producerAgencyId !== undefined ? agenciesBySource.get(`producer:${producerAgencyId}`) :
+    let producerAgencyId = document === undefined ? undefined : stringProp(document.properties.producerAgencyId);
+    let agency = producerAgencyId !== undefined ? agenciesBySource.get(`producer:${producerAgencyId}`) :
       sourceCollectionId === null ? undefined : agenciesBySource.get(`legacy:${sourceCollectionId}`);
+    const matchesPrimary = agencyFilter !== undefined && agencyMatches({
+      sourceCollectionId, agencyName: stringProp(agency?.properties.name) ?? null,
+      ...(producerAgencyId === undefined ? {} : { producerAgencyId })
+    }, agencyFilter);
+    if (document && evidenceId !== null && (agencyFilter === undefined ? agency === undefined : !matchesPrimary)) {
+      const attributions = (producersByEvidence.get(evidenceId) ?? [])
+        .filter(producer => producer.properties._db === document.databaseName &&
+          producer.properties.contentHash === document.properties.contentHash)
+        .sort((a, b) => a.stableKey.localeCompare(b.stableKey));
+      for (const attribution of attributions) {
+        const id = stringProp(attribution.properties.producerAgencyId);
+        const collection = stringProp(attribution.properties.sourceCollectionId);
+        const candidate = id === undefined ? undefined : agenciesBySource.get(`producer:${id}`);
+        if (id === undefined || candidate === undefined || collection === undefined ||
+            (agencyFilter !== undefined && !agencyMatches({
+              producerAgencyId: id, sourceCollectionId: collection, agencyName: stringProp(candidate.properties.name) ?? null
+            }, agencyFilter))) continue;
+        producerAgencyId = id;
+        sourceCollectionId = collection;
+        agency = candidate;
+        break;
+      }
+    }
     // Agency.name is the producing-agency label. The document's ingest-time label snapshot is not read.
     const agencyName = agency === undefined ? null : (stringProp(agency.properties.name) ?? null);
     const contentHash =
@@ -456,8 +496,8 @@ function summarize(hits: readonly HelixPassageHit[], minAgencies: number | null)
   });
 }
 
-function agencyMatches(hit: HelixPassageHit, filter: string): boolean {
-  if (hit.sourceCollectionId === filter) {
+function agencyMatches(hit: Pick<HelixPassageHit, "sourceCollectionId" | "agencyName" | "producerAgencyId">, filter: string): boolean {
+  if (hit.sourceCollectionId === filter || hit.producerAgencyId === filter) {
     return true;
   }
   if (hit.agencyName === null) {
