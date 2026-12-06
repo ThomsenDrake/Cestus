@@ -158,7 +158,7 @@ export function applyVersion2KnowledgeProjection(input: Version2KnowledgeReplayI
   for (const entry of input.entries) {
     if (entry.kind !== "node") continue;
     const entityId = typeof entry.properties?.entityId === "string" ? entry.properties.entityId : undefined;
-    if (entityId === undefined) continue;
+    if (entityId === undefined || entry.stableKey !== `entity:${entityId}`) continue;
     const facts = factsByEntity.get(entityId);
     if (facts === undefined || facts.length === 0 || entry.properties === undefined) continue;
     facts.sort((left, right) =>
