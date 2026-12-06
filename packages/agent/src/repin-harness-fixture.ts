@@ -15,6 +15,7 @@ import {
   type LedgerWatermarkView
 } from "../../ontology/src/helix-watermark.js";
 import { isKnowledgeValueGrounded } from "../../ontology/src/knowledge-contracts.js";
+import { projectIngestionProducers } from "../../ontology/src/ingestion-producer.js";
 import { openReadOnlyEventLedger } from "../../ontology/src/sqlite-event-ledger.js";
 import { portableWorkspacePaths, readPortableWorkspaceManifest } from "../../workspace/src/index.js";
 import { createFixtureHelixReadClient, type FixtureHelixRow } from "../fixtures/fixture-helix-read-client.js";
@@ -525,7 +526,7 @@ export async function assembleRepinCorpus(input: {
 
   const occurrencePathsByHash = new Map<string, string[]>();
   const occurrencePathById = new Map<string, string>();
-  const agencyLabels = new Map<string, string>();
+  const { byLink: producers } = projectIngestionProducers(input.events);
   const ingested = new Map<string, KnowledgeEvent & { type: "evidence.ingested" }>();
   const links = new Map<string, KnowledgeEvent & { type: "ingestion.evidence.linked" }>();
   const jobTerminal = new Map<string, { ordinal: number; event: KnowledgeEvent }>();
@@ -541,12 +542,6 @@ export async function assembleRepinCorpus(input: {
       list.push(event.payload.sourcePath);
       occurrencePathsByHash.set(event.payload.contentHash, list);
       occurrencePathById.set(event.payload.occurrenceId, event.payload.sourcePath);
-    } else if (event.type === "ingestion.source.registered") {
-      if (!agencyLabels.has(event.payload.sourceCollectionId)) {
-        agencyLabels.set(event.payload.sourceCollectionId, event.payload.label);
-      }
-    } else if (event.type === "ingestion.source.label.updated") {
-      agencyLabels.set(event.payload.sourceCollectionId, event.payload.label);
     } else if (event.type === "evidence.ingested") {
       ingested.set(event.payload.evidenceId, event);
     } else if (event.type === "ingestion.evidence.linked") {
@@ -573,10 +568,10 @@ export async function assembleRepinCorpus(input: {
   ]);
   const helixAgencyName = new Map<string, string>();
   for (const node of agencyNodes) {
-    const sourceCollectionId = stringProperty(node.properties.sourceCollectionId);
+    const agencyId = stringProperty(node.properties.producerAgencyId);
     const name = stringProperty(node.properties.name);
-    if (sourceCollectionId !== undefined && name !== undefined) {
-      helixAgencyName.set(sourceCollectionId, name);
+    if (agencyId !== undefined && name !== undefined) {
+      helixAgencyName.set(agencyId, name);
     }
   }
 
@@ -664,14 +659,13 @@ export async function assembleRepinCorpus(input: {
     const rawPaths = rawSourcePaths(evidence, link, occurrencePathById, occurrencePathsByHash);
     const matchText = rawPaths.join("\n").toLowerCase();
     const sourcePath = choosePublicPath(rawPaths);
-    const ledgerAgency = agencyLabels.get(sourceCollectionId) ?? evidence.payload.source.label;
-    const projectedAgency = helixAgencyName.get(sourceCollectionId);
-    if (projectedAgency !== undefined && projectedAgency !== ledgerAgency) {
+    const producer = link?.payload.contentHash === evidence.payload.contentHash ? producers.get(link.id) : undefined;
+    if (producer && helixAgencyName.get(producer.agencyId) !== producer.name) {
       throw new HarnessRepinError(
-        `Helix agency name for ${sourceCollectionId} is ${projectedAgency}, ledger label is ${ledgerAgency}.`
+        `Helix producer identity for ${sourceCollectionId} does not match the ledger.`
       );
     }
-    const agencyName = projectedAgency ?? ledgerAgency;
+    const agencyName = producer?.name ?? "Unknown producer";
     const contentHash = asContentHash(evidence.payload.contentHash, evidenceId);
 
     let extractionId = terminalEvent.payload.parseJobId;

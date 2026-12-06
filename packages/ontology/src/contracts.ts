@@ -2730,9 +2730,16 @@ const legacyReportTotalsSchema = z.object({
   unresolvedReferences: z.number().int().nonnegative()
 }).strict();
 
+export const ingestionProducerSchema = z.object({
+  agencyId: z.string().regex(/^agency_[a-zA-Z0-9_-]+$/),
+  name: secretSafeTextSchema.refine(name => name.trim().length > 0 && name.length <= 200)
+}).strict();
+export type IngestionProducer = z.infer<typeof ingestionProducerSchema>;
+
 const ingestionSourceRegisteredPayloadSchema = z.object({
   sourceCollectionId: sourceCollectionIdSchema,
   label: z.string().min(1),
+  producer: ingestionProducerSchema.optional(),
   mode: z.literal("read-only"),
   adapter: ingestionAdapterRefSchema,
   rootUri: z.string().min(1),
@@ -2833,6 +2840,7 @@ const ingestionEvidenceLinkedPayloadSchema = z.object({
   importBatchId: importBatchIdSchema,
   sourceCollectionId: sourceCollectionIdSchema,
   contentHash: contentHashSchema,
+  producer: ingestionProducerSchema.optional(),
   occurrenceIds: z.array(occurrenceIdSchema).min(1)
 }).strict();
 

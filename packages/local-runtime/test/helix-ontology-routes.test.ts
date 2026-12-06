@@ -442,6 +442,7 @@ describe("Helix-backed ontology HTTP routes (Milestone 2)", () => {
     await api("/api/ingestion/sources", {
       sourceCollectionId: "src_osceola_county",
       label: "Osceola County",
+      producer: { agencyId: "agency_osceola_county", name: "Osceola County" },
       rootUri: pathToFileURL(sourceRoot).href,
       sourceRoot
     });
@@ -509,7 +510,7 @@ describe("Helix-backed ontology HTTP routes (Milestone 2)", () => {
     expect(dtoAfterUpdate.documents).toHaveLength(2);
     expect(
       dtoAfterUpdate.documents.every(
-        (doc: { agencyName?: string }) => doc.agencyName === "Osceola County Sheriff's Office"
+        (doc: { agencyName?: string }) => doc.agencyName === "Osceola County"
       )
     ).toBe(true);
   });

@@ -19,6 +19,7 @@ export interface HelixPassageHit {
   readonly contentHash: string | null;
   readonly sourceCollectionId: string | null;
   readonly agencyName: string | null;
+  readonly producerAgencyId?: string;
   readonly score?: number;
 }
 
@@ -234,7 +235,9 @@ function shapePassageHits(
     const document = evidenceId === null ? undefined : documentsByEvidence.get(evidenceId);
     const sourceCollectionId =
       document === undefined ? null : (stringProp(document.properties.sourceCollectionId) ?? null);
-    const agency = sourceCollectionId === null ? undefined : agenciesBySource.get(sourceCollectionId);
+    const producerAgencyId = document === undefined ? undefined : stringProp(document.properties.producerAgencyId);
+    const agency = producerAgencyId !== undefined ? agenciesBySource.get(`producer:${producerAgencyId}`) :
+      sourceCollectionId === null ? undefined : agenciesBySource.get(`legacy:${sourceCollectionId}`);
     // Agency.name is the producing-agency label. The document's ingest-time label snapshot is not read.
     const agencyName = agency === undefined ? null : (stringProp(agency.properties.name) ?? null);
     const contentHash =
@@ -250,6 +253,7 @@ function shapePassageHits(
       contentHash,
       sourceCollectionId,
       agencyName,
+      ...(agency === undefined || producerAgencyId === undefined ? {} : { producerAgencyId }),
       ...(passage.score === undefined ? {} : { score: passage.score })
     };
     if (agencyFilter !== undefined && !agencyMatches(hit, agencyFilter)) {
@@ -394,13 +398,16 @@ function indexDocuments(nodes: readonly StoredHelixNode[]): Map<string, StoredHe
 function indexAgencies(nodes: readonly StoredHelixNode[]): Map<string, StoredHelixNode> {
   const bySource = new Map<string, StoredHelixNode>();
   for (const agency of nodes) {
+    const producerAgencyId = stringProp(agency.properties.producerAgencyId);
     const sourceCollectionId = stringProp(agency.properties.sourceCollectionId);
-    if (sourceCollectionId === undefined) {
+    const key = producerAgencyId !== undefined ? `producer:${producerAgencyId}` :
+      agency.properties.role !== "producer" && sourceCollectionId !== undefined ? `legacy:${sourceCollectionId}` : undefined;
+    if (key === undefined) {
       continue;
     }
-    const existing = bySource.get(sourceCollectionId);
+    const existing = bySource.get(key);
     if (existing === undefined || labelRevision(agency) >= labelRevision(existing)) {
-      bySource.set(sourceCollectionId, agency);
+      bySource.set(key, agency);
     }
   }
   return bySource;
@@ -414,21 +421,20 @@ function labelRevision(node: StoredHelixNode): number {
 function summarize(hits: readonly HelixPassageHit[], minAgencies: number | null): HelixPassageQuerySummary {
   const buckets = new Map<string, { agencyName: string | null; sourceCollectionId: string | null; hitCount: number }>();
   for (const hit of hits) {
-    const key =
-      hit.sourceCollectionId !== null
-        ? `id:${hit.sourceCollectionId}`
-        : hit.agencyName !== null
-          ? `name:${hit.agencyName}`
-          : "unknown";
+    const key = hit.producerAgencyId !== undefined ? `producer:${hit.producerAgencyId}` :
+      hit.agencyName === null ? "unknown" : `historical:${hit.sourceCollectionId ?? hit.agencyName}`;
     const existing = buckets.get(key);
     if (existing === undefined) {
       buckets.set(key, {
         agencyName: hit.agencyName,
-        sourceCollectionId: hit.sourceCollectionId,
+        sourceCollectionId: hit.agencyName === null ? null : hit.sourceCollectionId,
         hitCount: 1
       });
     } else {
       existing.hitCount += 1;
+      if (hit.producerAgencyId !== undefined && existing.sourceCollectionId !== hit.sourceCollectionId) {
+        existing.sourceCollectionId = null;
+      }
       if (existing.agencyName === null && hit.agencyName !== null) {
         existing.agencyName = hit.agencyName;
       }
@@ -441,7 +447,7 @@ function summarize(hits: readonly HelixPassageHit[], minAgencies: number | null)
         compareNullable(left.agencyName, right.agencyName) ||
         compareNullable(left.sourceCollectionId, right.sourceCollectionId)
     );
-  const agencyCount = hitsByAgency.filter((row) => row.sourceCollectionId !== null || row.agencyName !== null).length;
+  const agencyCount = hitsByAgency.filter((row) => row.agencyName !== null).length;
   return Object.freeze({
     hitCount: hits.length,
     agencyCount,

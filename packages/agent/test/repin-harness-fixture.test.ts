@@ -22,7 +22,7 @@ import {
   type RepinCorpus
 } from "../src/repin-harness-fixture.js";
 import { FileBlobStore } from "../../ontology/src/blob-store.js";
-import type { AppendableKnowledgeEvent } from "../../ontology/src/contracts.js";
+import type { AppendableKnowledgeEvent, KnowledgeEventOf } from "../../ontology/src/contracts.js";
 import { InMemoryEventLedger } from "../../ontology/src/event-ledger.js";
 import { extractionMediaType, localExtractorIdentity } from "../../ontology/src/extraction-contracts.js";
 import { rebuildHelixFromLedger } from "../../ontology/src/helix-adapter.js";
@@ -413,11 +413,12 @@ async function buildSyntheticLedger(
     ["src_osceola_county", "Osceola County Sheriff's Office"],
     ["src_seminole_sheriff", "Seminole County Sheriff"],
     ["src_orange_county", "Orange County"],
+    ["src_orange_prr_163721_emails", "Orange County", "agency_src_orange_county"],
     ["src_ocso_287g", "OCSO Task Force Model MOA"],
     ["src_osceola_corrections", "Osceola County Corrections"],
     ["src_operator_notes", "Operator Notes"]
   ] as const;
-  for (const [sourceCollectionId, label] of sources) {
+  for (const [sourceCollectionId, label, agencyId = `agency_${sourceCollectionId}`] of sources) {
     await ledger.append({
       type: "ingestion.source.registered",
       version: 1,
@@ -426,6 +427,7 @@ async function buildSyntheticLedger(
       payload: {
         sourceCollectionId,
         label,
+        producer: { agencyId, name: label },
         mode: "read-only",
         adapter: { name: "local-filesystem", version: "1.0.0" },
         rootUri: `file:///productions/${sourceCollectionId}`,
@@ -570,6 +572,13 @@ async function buildSyntheticLedger(
   return { dir, ledgerPath, derivativeStore, transport, events };
 }
 
+async function fixtureProducer(ledger: SQLiteEventLedger, sourceCollectionId: string) {
+  const registered = (await ledger.readStream(`ingestion_source_${sourceCollectionId}`))
+    .find((event): event is KnowledgeEventOf<"ingestion.source.registered"> => event.type === "ingestion.source.registered");
+  if (registered?.payload.producer === undefined) throw new Error("Missing synthetic producer.");
+  return registered.payload.producer;
+}
+
 async function addPdf(
   ledger: SQLiteEventLedger,
   blobStore: FileBlobStore,
@@ -661,7 +670,8 @@ async function addPdf(
       importBatchId: input.importBatchId,
       evidenceId: input.evidenceId,
       contentHash: storedBlob.contentHash,
-      occurrenceIds: [`occ_${input.evidenceId}`]
+      occurrenceIds: [`occ_${input.evidenceId}`],
+      producer: await fixtureProducer(ledger, input.sourceCollectionId)
     }
   } as AppendableKnowledgeEvent<"ingestion.evidence.linked">);
   await ledger.append({
@@ -720,7 +730,8 @@ async function addFailed(
       importBatchId: input.importBatchId,
       evidenceId: input.evidenceId,
       contentHash: storedBlob.contentHash,
-      occurrenceIds: [`occ_${input.evidenceId}`]
+      occurrenceIds: [`occ_${input.evidenceId}`],
+      producer: await fixtureProducer(ledger, input.sourceCollectionId)
     }
   } as AppendableKnowledgeEvent<"ingestion.evidence.linked">);
   await ledger.append({
@@ -796,7 +807,8 @@ async function addText(
       importBatchId: input.importBatchId,
       evidenceId: input.evidenceId,
       contentHash: storedBlob.contentHash,
-      occurrenceIds: [`occ_${input.evidenceId}`]
+      occurrenceIds: [`occ_${input.evidenceId}`],
+      producer: await fixtureProducer(ledger, input.sourceCollectionId)
     }
   } as AppendableKnowledgeEvent<"ingestion.evidence.linked">);
   await ledger.append({

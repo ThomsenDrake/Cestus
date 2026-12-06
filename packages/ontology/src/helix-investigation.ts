@@ -12,6 +12,7 @@ import { bridgeKinds, investigativeBridgeLabel, investigativeProjectionKey, inve
   normalizeBridgeValue, quoteNamesBridge, type BridgeKind } from "./helix-bridge.js";
 import { CESTUS_HELIX_ALLOWLIST } from "./helix-schema.js";
 import { assertHelixWatermarkCurrent, ledgerWatermarkFromEvents, readHelixWatermark } from "./helix-watermark.js";
+import { projectIngestionProducers } from "./ingestion-producer.js";
 import type { KnowledgeCitation } from "./knowledge-contracts.js";
 import { isGroundedDate } from "./knowledge-dates.js";
 import type { ReviewedKnowledgeProposal } from "./knowledge-projection.js";
@@ -26,6 +27,8 @@ export interface InvestigativeReadScope {
   readonly readEvents: () => Promise<readonly KnowledgeEvent[]>;
   readonly blobStore: ReadOnlyBlobStore;
   readonly derivativeStore: ReadOnlyBlobStore;
+  readonly evidenceIds?: readonly string[];
+  readonly allowAgentLedgerTail?: boolean;
   /** Trusted local callers must enforce workspace-wide read access. Not an export or transfer grant. */
   readonly authorizeLocalRead: (events: readonly KnowledgeEvent[]) => void | Promise<void>;
 }
@@ -34,6 +37,7 @@ export interface BridgeSource {
   readonly assertionId: string;
   readonly reviewState: "proposed" | "accepted";
   readonly agency: string;
+  readonly agencyId: string;
   readonly sourceCollectionId: string;
   readonly value: string;
   readonly mentionId: string | null;
@@ -43,6 +47,7 @@ export interface BridgeSource {
   readonly extractionId: string;
   readonly locator: KnowledgeCitation["locator"];
   readonly quote: string;
+  readonly sourceEventIds: readonly string[];
 }
 
 const rowBudget = 200;
@@ -56,7 +61,12 @@ async function currentRead<T>(scope: InvestigativeReadScope, run: (events: reado
   const events = await scope.readEvents();
   await scope.authorizeLocalRead(events);
   const head = ledgerWatermarkFromEvents(events);
-  assertHelixWatermarkCurrent(scope.databaseName, head, await readHelixWatermark(scope.client, scope.databaseName));
+  const watermark = await readHelixWatermark(scope.client, scope.databaseName);
+  const projectionEvents = scope.allowAgentLedgerTail && watermark && watermark.revision > 0 &&
+    watermark.revision < events.length && events.slice(watermark.revision).every(event => event.type.startsWith("agent."))
+    ? events.slice(0, watermark.revision) : events;
+  const projectionHead = ledgerWatermarkFromEvents(projectionEvents);
+  assertHelixWatermarkCurrent(scope.databaseName, projectionHead, watermark);
   const graph = scopedGraph(scope.databaseName, events);
   const marker = readBatch().varAs("marker", graph.start(investigativeProjectionLabel)
     .has("stableKey", investigativeProjectionKey).limit(2).valueMap()).returning(["marker"]);
@@ -64,7 +74,7 @@ async function currentRead<T>(scope: InvestigativeReadScope, run: (events: reado
   if (markers.length !== 1 || markers[0]!.properties.authorityId !== events[0]?.id)
     throw new Error("Investigative projection is not initialized; sync the ledger before querying.");
   const result = await run(events, graph);
-  assertHelixWatermarkCurrent(scope.databaseName, head, await readHelixWatermark(scope.client, scope.databaseName));
+  assertHelixWatermarkCurrent(scope.databaseName, projectionHead, await readHelixWatermark(scope.client, scope.databaseName));
   const current = await scope.readEvents();
   await scope.authorizeLocalRead(current);
   assertHelixWatermarkCurrent(scope.databaseName, ledgerWatermarkFromEvents(current), {
@@ -120,6 +130,7 @@ export async function findCrossAgencyBridges(scope: InvestigativeReadScope, quer
     const knowledge = buildGraphProjection(events).knowledge;
     const eligibleAuthorities = knowledge.proposals.flatMap(proposal => {
       if (proposal.workspaceId !== scope.workspaceId || proposal.evidence.some(citation => graph.hidden.has(citation.evidenceId))) return [];
+      if (scope.evidenceIds && proposal.evidence.some(citation => !scope.evidenceIds!.includes(citation.evidenceId))) return [];
       const mentionKind = proposal.kind === "entity" ? mentionBridgeKind(proposal.entityType) : undefined;
       if (mentionKind && kinds.includes(mentionKind) && proposal.value.type === "string" &&
           (proposal.reviewState === "proposed" || proposal.reviewState === "accepted") &&
@@ -155,7 +166,7 @@ export async function findCrossAgencyBridges(scope: InvestigativeReadScope, quer
       groups.set(key, group);
     }
     const hits = [...groups.values()].filter(group =>
-      new Set(group.sources.map(source => normalizeBridgeValue("organization", source.agency))).size >= 2)
+      new Set(group.sources.map(source => source.agencyId)).size >= 2)
       .sort((a, b) => a.kind.localeCompare(b.kind) || a.normalizedValue.localeCompare(b.normalizedValue));
     const reviews = rankBridgeReviews(hits);
     return { hits: hits.slice(0, limit), reviews: reviews.slice(0, limit), truncated: hits.length > limit || reviews.length > limit };
@@ -170,7 +181,7 @@ function rankBridgeReviews(hits: readonly { kind: BridgeKind; normalizedValue: s
   for (const { kind, normalizedValue, sources } of hits) {
     if (kind === "date") continue;
     const references = sources.map(source => ({
-      source, agency: normalizeBridgeValue("organization", source.agency),
+      source, agency: source.agencyId,
       identity: source.mentionId === null ? `assertion:${source.assertionId}` : `mention:${source.mentionId}`
     }));
     for (const [index, left] of references.entries()) {
@@ -195,21 +206,22 @@ function bridgeVerifier(scope: InvestigativeReadScope, events: readonly Knowledg
   const proposals = new Map(knowledge.proposals.map(item => [item.assertionId, item]));
   const bindings = new Map(knowledge.bindings.map(item => [item.mentionId, item]));
   const originals = new Map<string, Extract<KnowledgeEvent, { type: "evidence.ingested" }>>();
-  const productions = new Map<string, Map<string, Set<string>>>();
-  const agencies = new Map<string, string>();
+  type Producer = Pick<BridgeSource, "sourceCollectionId" | "agencyId" | "agency">;
+  const productions = new Map<string, Map<string, Map<string, Producer>>>();
+  const { byLink } = projectIngestionProducers(events);
   const extractions = new Map<string, Extract<KnowledgeEvent, { type: "ingestion.parse.completed" }>>();
   for (const event of events) {
     if (event.type === "evidence.ingested") originals.set(event.payload.evidenceId, event);
     if (event.type === "ingestion.evidence.linked") {
       const { evidenceId, sourceCollectionId, contentHash } = event.payload;
-      const byHash = productions.get(evidenceId) ?? new Map<string, Set<string>>();
-      const collections = byHash.get(contentHash) ?? new Set<string>();
-      collections.add(sourceCollectionId);
+      const producer = byLink.get(event.id);
+      if (!producer) continue;
+      const byHash = productions.get(evidenceId) ?? new Map<string, Map<string, Producer>>();
+      const collections = byHash.get(contentHash) ?? new Map<string, Producer>();
+      collections.set(sourceCollectionId, { sourceCollectionId, agencyId: producer.agencyId, agency: producer.name });
       byHash.set(contentHash, collections);
       productions.set(evidenceId, byHash);
     }
-    if (event.type === "ingestion.source.registered" || event.type === "ingestion.source.label.updated")
-      agencies.set(event.payload.sourceCollectionId, event.payload.label);
     if (event.type === "ingestion.parse.completed")
       extractions.set(JSON.stringify([event.payload.evidenceId, event.payload.parseJobId]), event);
     if (event.type === "ingestion.parse.failed")
@@ -237,15 +249,11 @@ function bridgeVerifier(scope: InvestigativeReadScope, events: readonly Knowledg
     const value = bridgeValue(proposal, p.role, citation, index);
     if (!value || p.kind !== value.kind || p.normalizedValue !== normalizeBridgeValue(value.kind, value.value))
       throw new Error("Helix bridge value is not grounded by its citation.");
-    const producers: Pick<BridgeSource, "sourceCollectionId" | "agency">[] = [];
-    for (const sourceCollectionId of productions.get(citation.evidenceId)?.get(citation.sourceContentHash) ?? []) {
-      const agency = agencies.get(sourceCollectionId);
-      if (!agency || !normalizeBridgeValue("organization", agency)) continue;
-      if (producers.length === remainingSources)
-        throw new Error("Bridge query exceeds the source budget; narrow it by normalized value.");
-      producers.push({ sourceCollectionId, agency });
-    }
-    if (!producers.length) return undefined;
+    const production = productions.get(citation.evidenceId)?.get(citation.sourceContentHash);
+    if (!production?.size) return undefined;
+    if (production.size > remainingSources)
+      throw new Error("Bridge query exceeds the source budget; narrow it by normalized value.");
+    const producers = [...production.values()];
     producers.sort((a, b) => a.sourceCollectionId < b.sourceCollectionId ? -1 : a.sourceCollectionId > b.sourceCollectionId ? 1 : 0);
     const original = originals.get(citation.evidenceId);
     const extraction = extractions.get(JSON.stringify([citation.evidenceId, citation.extractionId]));
@@ -278,7 +286,8 @@ function bridgeVerifier(scope: InvestigativeReadScope, events: readonly Knowledg
       ...producer, assertionId: proposal.assertionId, reviewState, value: value.value, mentionId,
       boundEntityId: binding?.assertionId === proposal.assertionId ? binding.entityId : null,
       evidenceId: citation.evidenceId, contentHash: sourceContentHash, extractionId: citation.extractionId,
-      locator: citation.locator, quote: citation.quote
+      locator: citation.locator, quote: citation.quote,
+      sourceEventIds: [authorityId, ...citation.provenanceEventIds]
     }));
     return { kind: value.kind, normalizedValue: normalizeBridgeValue(value.kind, value.value), sources };
   };
@@ -376,17 +385,21 @@ export async function findInvestigativeGaps(scope: InvestigativeReadScope, query
       }
       default: throw new Error("Unknown investigative gap.");
     }
+    const candidates = scope.evidenceIds ? start(label).where(Predicate.isIn("sourceId", [...scope.evidenceIds])) : start(label);
     const batch: ReadBatch = readBatch().varAs("grounded", grounded)
-      .varAs("gaps", ordered(start(label).without("grounded"), limit + 1).valueMap()).returning(["gaps"]);
+      .varAs("gaps", ordered(candidates.without("grounded"), limit + 1).valueMap()).returning(["gaps"]);
     const rows = decode(await scope.client.executeRead(batch), "gaps", scope, label, limit + 1);
     const originals = new Map(events.flatMap(event =>
-      event.type === "evidence.ingested" ? [[event.payload.evidenceId, event.payload.contentHash] as const] : []));
+      event.type === "evidence.ingested" ? [[event.payload.evidenceId, event] as const] : []));
     const gaps = rows.slice(0, limit).map(row => {
       const { evidenceId, sourceId, contentHash } = row.properties;
+      const original = typeof evidenceId === "string" ? originals.get(evidenceId) : undefined;
       if (typeof evidenceId !== "string" || evidenceId !== sourceId || graph.hidden.has(evidenceId) ||
-          typeof contentHash !== "string" || !isValidContentHash(contentHash) || originals.get(evidenceId) !== contentHash)
+          (scope.evidenceIds && !scope.evidenceIds.includes(evidenceId)) ||
+          typeof contentHash !== "string" || !isValidContentHash(contentHash) ||
+          original?.payload.contentHash !== contentHash || (label === "Document" && row.properties.authorityId !== original.id))
         throw new Error("Helix gap has no current evidence provenance.");
-      return { label: row.label, stableKey: row.stableKey, evidenceId, contentHash };
+      return { label: row.label, stableKey: row.stableKey, evidenceId, contentHash, sourceEventId: original.id };
     });
     return { gaps, truncated: rows.length > limit };
   });

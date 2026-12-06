@@ -5,6 +5,7 @@ import type { FileBlobStore } from "../../ontology/src/blob-store.js";
 import {
   actorRefSchema,
   type AppendableKnowledgeEvent,
+  type IngestionProducer,
   type KnowledgeEventOf
 } from "../../ontology/src/contracts.js";
 import type { EventLedger } from "../../ontology/src/event-ledger.js";
@@ -153,6 +154,9 @@ export class IngestionImportService {
 
     const groups = this.groupOccurrencesByContentHash(input.occurrences);
     const existingEvents = await this.dependencies.ledger.readAll();
+    const registration = existingEvents.find(event =>
+      event.type === "ingestion.source.registered" && event.payload.sourceCollectionId === input.sourceCollectionId);
+    const producer = registration?.type === "ingestion.source.registered" ? registration.payload.producer : undefined;
     const existingCompletion = this.findCompletedImport(existingEvents, input);
 
     if (existingCompletion !== undefined) {
@@ -182,7 +186,7 @@ export class IngestionImportService {
       const unlinkedOccurrenceIds = this.unlinkedOccurrenceIds(existingEvents, input, group);
 
       if (unlinkedOccurrenceIds.length > 0) {
-        const linked = await this.appendEvidenceLinked(input, group, evidenceId, unlinkedOccurrenceIds, approval.id);
+        const linked = await this.appendEvidenceLinked(input, group, evidenceId, unlinkedOccurrenceIds, approval.id, producer);
         existingEvents.push(linked);
       }
     }
@@ -353,7 +357,8 @@ export class IngestionImportService {
     group: OccurrenceGroup,
     evidenceId: string,
     occurrenceIds: string[],
-    approvalEventId: string
+    approvalEventId: string,
+    producer: IngestionProducer | undefined
   ): Promise<KnowledgeEventOf<"ingestion.evidence.linked">> {
     const event: AppendableKnowledgeEvent<"ingestion.evidence.linked"> = {
       type: "ingestion.evidence.linked",
@@ -365,6 +370,7 @@ export class IngestionImportService {
         importBatchId: input.importBatchId,
         sourceCollectionId: input.sourceCollectionId,
         contentHash: group.contentHash,
+        ...(producer === undefined ? {} : { producer }),
         occurrenceIds
       }
     };

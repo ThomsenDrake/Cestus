@@ -154,9 +154,11 @@ describe("IngestionRuntime core workflows", () => {
       expect(readFileSync(secondPath)).toEqual(sourceBytes);
     };
 
+    const producer = { agencyId: "agency_fixture", name: "Fixture Agency" };
     await runtime.registerSource({
       sourceCollectionId: "src_corpus_001",
       label: "Portable fixture corpus",
+      producer,
       rootUri: `file://${sourceRoot}`,
       sourceRoot
     });
@@ -229,6 +231,10 @@ describe("IngestionRuntime core workflows", () => {
     expectReadOnlyFixture();
 
     const firstImportEvents = await workspace.ledger.readAll();
+    expect(firstImportEvents.find(event => event.type === "ingestion.source.registered")?.payload)
+      .toMatchObject({ producer });
+    expect(firstImportEvents.find(event => event.type === "ingestion.evidence.linked")?.payload)
+      .toMatchObject({ producer });
     expect(firstImportEvents.filter((event) => event.type === "evidence.ingested")).toHaveLength(1);
     expect(firstImportEvents.filter((event) => event.type === "ingestion.evidence.linked")).toHaveLength(1);
     expect(firstImportEvents.filter((event) => event.type === "ingestion.import.completed")).toHaveLength(1);

@@ -19,6 +19,7 @@ import { queryHelixPassages, queryHelixPassagesByBm25 } from "../src/helix-text-
 
 const actor = { id: "actor_test", kind: "human" as const, label: "Test Investigator" };
 const databaseName = "ws_bm25";
+const producer = { agencyId: "agency_seminole", name: "Seminole County Sheriff" };
 const tempDirs: string[] = [];
 
 afterEach(() => {
@@ -44,6 +45,7 @@ describe("passage retrieval across projection rebuild", () => {
       payload: {
         sourceCollectionId: "src_seminole",
         label: "Seminole County Sheriff",
+        producer,
         mode: "read-only",
         adapter: { name: "local-filesystem", version: "1.0.0" },
         rootUri: "file:///synthetic/seminole",
@@ -163,6 +165,7 @@ async function ingestPassage(
       importBatchId: "imp_001",
       evidenceId,
       contentHash: storedBlob.contentHash,
+      producer,
       occurrenceIds: [`occ_${evidenceId}`]
     }
   } as AppendableKnowledgeEvent<"ingestion.evidence.linked">);
