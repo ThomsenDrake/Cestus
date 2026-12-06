@@ -397,13 +397,13 @@ export async function planHelixReplayFromLedger(
       });
     }
 
-    let completed: { readonly ordinal: number; readonly event: KnowledgeEventOf<"ingestion.parse.completed"> } | undefined;
+    const completed: { readonly ordinal: number; readonly event: KnowledgeEventOf<"ingestion.parse.completed"> }[] = [];
     let failed: { readonly ordinal: number; readonly event: KnowledgeEventOf<"ingestion.parse.failed"> } | undefined;
     for (const jobId of jobIdsByEvidenceId.get(evidenceId) ?? []) {
       const terminal = jobTerminalById.get(jobId);
       if (terminal === undefined) continue;
       if (terminal.event.type === "ingestion.parse.completed") {
-        if (completed === undefined || terminal.ordinal >= completed.ordinal) completed = { ordinal: terminal.ordinal, event: terminal.event };
+        completed.push({ ordinal: terminal.ordinal, event: terminal.event });
       } else if (failed === undefined || terminal.ordinal >= failed.ordinal) {
         failed = { ordinal: terminal.ordinal, event: terminal.event };
       }
@@ -414,21 +414,22 @@ export async function planHelixReplayFromLedger(
     let passageCount = 0;
     let parseFailureMessage: string | undefined;
 
-    // A later failure of a different parse job does not hide a completed derivative.
-    if (completed !== undefined) {
+    // Historical passages remain canonical citation targets; the workspace shows the latest completion.
+    completed.sort((a, b) => a.ordinal - b.ordinal);
+    for (const extraction of completed) {
       let artifact: ExtractionArtifact | undefined;
       if (
-        completed.event.payload.outputMediaType === extractionMediaType &&
+        extraction.event.payload.outputMediaType === extractionMediaType &&
         input.derivativeStore !== undefined
       ) {
         const rawBytes = await input.derivativeStore.get(
-          completed.event.payload.outputHash as ContentHash
+          extraction.event.payload.outputHash as ContentHash
         );
         artifact = extractionArtifactSchema.parse(JSON.parse(rawBytes.toString("utf8")));
         if (
           artifact.evidenceId !== evidenceId ||
           artifact.sourceContentHash !== contentHash ||
-          artifact.extractionId !== completed.event.payload.parseJobId
+          artifact.extractionId !== extraction.event.payload.parseJobId
         ) {
           throw new Error(
             `Extraction derivative provenance mismatch for evidence ${evidenceId}.`
@@ -447,7 +448,7 @@ export async function planHelixReplayFromLedger(
         unextracted = true;
       }
 
-      const extractionStableKey = `extraction:${evidenceId}:${completed.event.payload.parseJobId}`;
+      const extractionStableKey = `extraction:${evidenceId}:${extraction.event.payload.parseJobId}`;
       entries.push({
         kind: "node",
         label: "ExtractionRecord",
@@ -455,41 +456,41 @@ export async function planHelixReplayFromLedger(
         provenance: {
           sourceId: evidenceId,
           contentHash,
-          authorityId: completed.event.id
+          authorityId: extraction.event.id
         },
         properties: {
           evidenceId,
-          extractionId: completed.event.payload.parseJobId,
-          extractionHash: completed.event.payload.outputHash,
+          extractionId: extraction.event.payload.parseJobId,
+          extractionHash: extraction.event.payload.outputHash,
           extractionStatus,
           unextracted,
           passageCount,
-          ordinal: completed.ordinal
+          ordinal: extraction.ordinal
         }
       });
       entries.push({
         kind: "edge",
         edgeLabel: "HAS_EXTRACTION",
-        stableKey: `has_extraction:${evidenceId}:${completed.event.payload.parseJobId}`,
+        stableKey: `has_extraction:${evidenceId}:${extraction.event.payload.parseJobId}`,
         from: { label: "Document", stableKey: docStableKey },
         to: { label: "ExtractionRecord", stableKey: extractionStableKey },
         provenance: {
           sourceId: evidenceId,
           contentHash,
-          authorityId: completed.event.id
+          authorityId: extraction.event.id
         }
       });
 
       for (let passageIndex = 0; passageIndex < passages.length; passageIndex += 1) {
         const passage = passages[passageIndex]!;
         const locatorText = JSON.stringify(passage.locator);
-        const passageStableKey = helixPassageStableKey(evidenceId, completed.event.payload.parseJobId, passageIndex);
+        const passageStableKey = helixPassageStableKey(evidenceId, extraction.event.payload.parseJobId, passageIndex);
         passageStableKeys.add(passageStableKey);
         const passageProvenance = {
           sourceId: evidenceId,
           contentHash,
           locator: locatorText,
-          authorityId: completed.event.id
+          authorityId: extraction.event.id
         };
         entries.push({
           kind: "text-span",
@@ -500,8 +501,8 @@ export async function planHelixReplayFromLedger(
           provenance: passageProvenance,
           properties: {
             evidenceId,
-            extractionId: completed.event.payload.parseJobId,
-            extractionContentHash: completed.event.payload.outputHash,
+            extractionId: extraction.event.payload.parseJobId,
+            extractionContentHash: extraction.event.payload.outputHash,
             passageIndex,
             locatorKind: passage.locator.kind
           }
@@ -509,13 +510,14 @@ export async function planHelixReplayFromLedger(
         entries.push({
           kind: "edge",
           edgeLabel: "HAS_PASSAGE",
-          stableKey: `has_passage:${evidenceId}:${completed.event.payload.parseJobId}:${passageIndex}`,
+          stableKey: `has_passage:${evidenceId}:${extraction.event.payload.parseJobId}:${passageIndex}`,
           from: { label: "Document", stableKey: docStableKey },
           to: { label: "Passage", stableKey: passageStableKey },
           provenance: passageProvenance
         });
       }
-    } else if (failed !== undefined) {
+    }
+    if (completed.length === 0 && failed !== undefined) {
       extractionStatus = "parse-failed";
       unextracted = true;
       passageCount = 0;

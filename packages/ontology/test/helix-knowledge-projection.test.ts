@@ -248,6 +248,28 @@ describe("version-2 knowledge projection", () => {
     for (const edge of await writer.findEdgesByLabel("HAS_DATE")) {
       expect(edge.properties).toMatchObject({ authorityId: expect.any(String), evidenceId, contentHash: storedBlob.contentHash });
     }
+
+    const extractionId = "parse_ocr_fixture";
+    const ocr = await derivativeStore.put(Buffer.from(JSON.stringify({ ...extractionArtifact, extractionId })));
+    await ledger.append({
+      type: "ingestion.parse.completed", version: 1, streamId: `ingestion_parse_${extractionId}`, context: ctx("corr_ocr"),
+      payload: {
+        parseJobId: extractionId, sourceCollectionId: "src_fixture", importBatchId: "imp_fixture", evidenceId,
+        lane: "provider", parser: { name: "synthetic-ocr", version: "1.0.0" },
+        outputHash: ocr.contentHash, outputMediaType: extractionMediaType, completedAt: "2026-11-28T00:02:00.000Z"
+      }
+    } as AppendableKnowledgeEvent<"ingestion.parse.completed">);
+    const ocrInput = { ...rebuildInput, events: await ledger.readAll() };
+    const ocrSync = await syncLedgerToHelix(ocrInput);
+    expect(await projectionSignature(transport, storedBlob.contentHash)).toEqual(secondSignature);
+    expect(await writer.findNodesByLabel("Occurrence")).toHaveLength(1);
+    expect(await writer.findNodesByLabel("Date")).toHaveLength(2);
+    expect(ocrSync).toMatchObject({ nodesInserted: 2, edgesInserted: 2 });
+    expect((await readOntologyWorkspaceFromHelix({ transport, databaseName: "ws_fixture", ledger })).documents?.[0]?.passages)
+      .toMatchObject([{ extractionId }]);
+    const afterOcr = await graphSnapshot(transport);
+    await rebuildHelixFromLedger(ocrInput);
+    expect(await graphSnapshot(transport)).toEqual(afterOcr);
   });
 
   it("projects an accepted facility from a reviewed schema addition", async () => {
