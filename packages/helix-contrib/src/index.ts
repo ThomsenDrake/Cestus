@@ -9,6 +9,7 @@ export {
   HelixWatermarkReadError,
   PROVENANCE_PROPERTY_KEYS,
   WATERMARK_NODE_LABEL,
+  extractElementProvenance,
   latestStoredWatermark,
   type AppendEdgeInput,
   type AppendNodeInput,
@@ -75,6 +76,7 @@ export {
   sha256ContentHash,
   validateProvenanceRecord,
   type ContentHash,
+  type ElementProvenance,
   type ProvenanceRecord
 } from "./provenance.js";
 export {

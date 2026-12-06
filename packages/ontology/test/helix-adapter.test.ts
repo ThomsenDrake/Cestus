@@ -72,6 +72,36 @@ describe("ontology helix adapter", () => {
     ).toThrow(HelixProjectionLagError);
   });
 
+  it("fails closed when the ledger advances during a workspace graph read", async () => {
+    const ledger = new InMemoryEventLedger();
+    class AdvancingTransport extends InMemoryHelixGraphTransport {
+      override async findNodesByLabel(databaseName: string, label: string) {
+        const rows = await super.findNodesByLabel(databaseName, label);
+        if (label === "Document") {
+          await ledger.append({
+            type: "ingestion.source.registered",
+            version: 1,
+            streamId: "ingestion_source_src_race",
+            context: ctx("corr_race"),
+            payload: {
+              sourceCollectionId: "src_race",
+              label: "Synthetic source",
+              mode: "read-only",
+              adapter: { name: "local-filesystem", version: "1.0.0" },
+              rootUri: "file:///synthetic/race",
+              workspaceUri: "file:///synthetic/workspace"
+            }
+          } as AppendableKnowledgeEvent<"ingestion.source.registered">);
+        }
+        return rows;
+      }
+    }
+    const transport = new AdvancingTransport();
+    await syncLedgerToHelix({ transport, databaseName: "ws_race", events: [] });
+    await expect(readOntologyWorkspaceFromHelix({ transport, databaseName: "ws_race", ledger }))
+      .rejects.toMatchObject({ code: "HELIX_PROJECTION_LAG", ledgerHighWaterMark: 1, helixHighWaterMark: 0 });
+  });
+
   it("syncs ingested and parsed documents with matching evidenceId, contentHash, and passages", async () => {
     const ledger = new InMemoryEventLedger();
     const { blobStore, derivativeStore } = makeStores();

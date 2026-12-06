@@ -7,6 +7,7 @@ import {
 } from "../../helix-contrib/src/index.js";
 import type { KnowledgeEvent } from "./contracts.js";
 import { buildGraphProjection } from "./graph-projection.js";
+import { isGroundedDate } from "./knowledge-dates.js";
 import type { ReviewedKnowledgeProposal } from "./knowledge-projection.js";
 
 export function helixPassageStableKey(evidenceId: string, extractionId: string, passageIndex: number): string {
@@ -18,13 +19,12 @@ export interface Version2KnowledgeReplayInput {
   readonly events: readonly KnowledgeEvent[];
   readonly passageStableKeys: ReadonlySet<string>;
   readonly contentHashByEvidenceId: ReadonlyMap<string, ContentHash>;
+  readonly entityLabels: ReadonlyMap<string, string>;
 }
 
 /**
  * Projects accepted version-2 proposals onto the replay log.
  * Unaccepted proposals stay in the ledger and are not written as nodes.
- * Mention, entity, and citation labels are chosen by the caller allowlist;
- * this module does not teach Helix a new domain label set.
  */
 export function applyVersion2KnowledgeProjection(input: Version2KnowledgeReplayInput): void {
   const knowledge = buildGraphProjection(input.events).knowledge;
@@ -32,14 +32,16 @@ export function applyVersion2KnowledgeProjection(input: Version2KnowledgeReplayI
   const mentions = new Map<string, MentionWrite>();
   const edges: ReplayLogEntry[] = [];
 
-  for (const binding of knowledge.bindingHistory) {
+  for (const binding of knowledge.bindings) {
     const proposal = knowledge.proposals.find((item) => item.assertionId === binding.assertionId);
     if (proposal?.reviewState !== "accepted") continue;
     const citation = primaryCitation(proposal, input);
     if (citation === undefined) continue;
     const entityKey = `entity:${binding.entityId}`;
-    if (!hasNode(input.entries, "Entity", entityKey)) continue;
-    const prior = mentions.get(binding.mentionId);
+    const entityLabel = input.entityLabels.get(binding.entityId);
+    const history = knowledge.bindingHistory.filter((item) => item.mentionId === binding.mentionId);
+    const authority = history.at(-1);
+    if (entityLabel === undefined || authority === undefined) continue;
     const write: MentionWrite = {
       mentionId: binding.mentionId,
       entityId: binding.entityId,
@@ -48,21 +50,21 @@ export function applyVersion2KnowledgeProjection(input: Version2KnowledgeReplayI
       assertionId: binding.assertionId,
       evidenceId: citation.evidenceId,
       contentHash: citation.contentHash,
-      authorityId: binding.eventId,
+      authorityId: authority.eventId,
       locator: JSON.stringify(citation.locator),
-      supersedes: prior === undefined ? [] : [...prior.supersedes, prior.authorityId]
+      supersedes: history.slice(0, -1).map((item) => item.eventId)
     };
     mentions.set(binding.mentionId, write);
     edges.push({
       kind: "edge",
       edgeLabel: "BOUND_TO",
-      stableKey: `bound:${binding.mentionId}:${binding.entityId}:${binding.eventId}`,
+      stableKey: `bound:${binding.mentionId}:${binding.entityId}:${authority.eventId}`,
       from: { label: "Mention", stableKey: `mention:${binding.mentionId}` },
-      to: { label: "Entity", stableKey: entityKey },
+      to: { label: entityLabel, stableKey: entityKey },
       provenance: {
         sourceId: citation.evidenceId,
         contentHash: citation.contentHash,
-        authorityId: binding.eventId,
+        authorityId: authority.eventId,
         locator: JSON.stringify(citation.locator)
       },
       properties: {
@@ -98,7 +100,7 @@ export function applyVersion2KnowledgeProjection(input: Version2KnowledgeReplayI
   }
 
   for (const proposal of knowledge.proposals) {
-    if (proposal.reviewState !== "accepted") continue;
+    if (proposal.reviewState !== "accepted" || groundedCitations(proposal, input).length === 0) continue;
     const acceptEventId = proposal.history.findLast((item) => item.action === "accept")?.eventId;
     if (acceptEventId === undefined) continue;
     for (const [citationIndex, citation] of proposal.evidence.entries()) {
@@ -129,7 +131,7 @@ export function applyVersion2KnowledgeProjection(input: Version2KnowledgeReplayI
         });
         factsByEntity.set(proposal.subjectEntityId, records);
       }
-      for (const from of citationSources(proposal, input.entries, mentions)) {
+      for (const from of citationSources(proposal, input, mentions)) {
         const citationEdge = buildCitationEdge({
           edgeLabel: "CITES",
           stableKey: `cites:${from.stableKey}:${proposal.assertionId}:${citationIndex}:${quoteHash}`,
@@ -154,7 +156,7 @@ export function applyVersion2KnowledgeProjection(input: Version2KnowledgeReplayI
   }
 
   for (const entry of input.entries) {
-    if (entry.kind !== "node" || entry.label !== "Entity") continue;
+    if (entry.kind !== "node") continue;
     const entityId = typeof entry.properties?.entityId === "string" ? entry.properties.entityId : undefined;
     if (entityId === undefined) continue;
     const facts = factsByEntity.get(entityId);
@@ -167,6 +169,7 @@ export function applyVersion2KnowledgeProjection(input: Version2KnowledgeReplayI
     (entry.properties as Record<string, ScalarPropertyValue>).acceptedFactsJson = JSON.stringify(facts);
   }
 
+  appendInvestigativeStructure(input, knowledge, edges);
   input.entries.push(...edges);
 }
 
@@ -196,23 +199,150 @@ interface AcceptedFactRecord {
   authorityId: string;
 }
 
+function appendInvestigativeStructure(
+  input: Version2KnowledgeReplayInput,
+  knowledge: ReturnType<typeof buildGraphProjection>["knowledge"],
+  edges: ReplayLogEntry[]
+): void {
+  const { entries, events, entityLabels } = input;
+  const matterKeys = new Set<string>();
+  const seenOccurrences = new Set<string>();
+  for (const proposal of [...knowledge.proposals].reverse()) {
+    if (proposal.reviewState !== "accepted") continue;
+    const citations = groundedCitations(proposal, input);
+    const authorityId = proposal.history.findLast((item) => item.action === "accept")?.eventId;
+    const assertionKey = assertionStableKey(entries, proposal.assertionId);
+    if (!citations.length || !authorityId || !assertionKey) continue;
+
+    const provenanceFor = (citation: (typeof citations)[number]) => ({
+      sourceId: citation.evidenceId,
+      contentHash: citation.contentHash,
+      authorityId,
+      locator: JSON.stringify(citation.locator)
+    });
+    const cite = (label: string, stableKey: string, citation: (typeof citations)[number], index: number) => {
+      const passageKey = helixPassageStableKey(citation.evidenceId, citation.extractionId, citation.passageIndex);
+      edges.push({ kind: "edge", ...buildCitationEdge({
+        edgeLabel: "CITES",
+        stableKey: `cites:${stableKey}:${proposal.assertionId}:${index}`,
+        from: { label, stableKey },
+        to: { label: "Passage", stableKey: passageKey },
+        provenance: provenanceFor(citation),
+        quote: citation.quote,
+        properties: { assertionId: proposal.assertionId, passageKey }
+      }) });
+    };
+    const addDate = (
+      from: { label: string; stableKey: string },
+      role: string,
+      value: string,
+      normalization?: NonNullable<ReviewedKnowledgeProposal["occurredTime"]>["startNormalization"]
+    ) => {
+      const grounded = citations.find((citation) =>
+        (normalization === undefined || citation.citationIndex === normalization.citationIndex) &&
+        isGroundedDate(value, citation.quote, normalization)
+      );
+      if (!grounded) return;
+      const stableKey = `date:${proposal.assertionId}:${role}`;
+      const provenance = provenanceFor(grounded);
+      entries.push({ kind: "node", label: "Date", stableKey, provenance, properties: { date: value, role } });
+      edges.push({ kind: "edge", edgeLabel: "HAS_DATE", stableKey: `has:${stableKey}`, from,
+        to: { label: "Date", stableKey }, provenance });
+      cite("Date", stableKey, grounded, citations.indexOf(grounded));
+    };
+
+    if (proposal.kind === "fact" && proposal.value.type === "date") {
+      const label = proposal.subjectEntityId ? entityLabels.get(proposal.subjectEntityId) : undefined;
+      addDate(label ? { label, stableKey: `entity:${proposal.subjectEntityId}` } : { label: "Assertion", stableKey: assertionKey },
+        "fact", proposal.value.value, proposal.value.normalization);
+    }
+    if (proposal.kind !== "occurrence" || !proposal.occurrenceId) continue;
+    const stableKey = `occurrence:${proposal.occurrenceId}`;
+    const occurrence = { label: "Occurrence", stableKey };
+    const provenance = provenanceFor(citations[0]!);
+    if (!seenOccurrences.has(stableKey)) {
+      seenOccurrences.add(stableKey);
+      entries.push({ kind: "node", ...occurrence, provenance, properties: {
+        occurrenceId: proposal.occurrenceId,
+        occurrenceType: proposal.predicate,
+        value: factValue(proposal),
+        ...(proposal.occurredTime ? { occurredTimeJson: JSON.stringify(proposal.occurredTime) } : {}),
+        ...(proposal.publicationTime ? { publicationTimeJson: JSON.stringify(proposal.publicationTime) } : {})
+      } });
+    }
+    citations.forEach((citation, index) => cite("Occurrence", stableKey, citation, index));
+    for (const [index, participant] of (proposal.participants ?? []).entries()) {
+      const binding = knowledge.bindings.find((item) => item.mentionId === participant.mentionId);
+      const label = binding && entityLabels.get(binding.entityId);
+      if (!label || !binding) continue;
+      edges.push({ kind: "edge", edgeLabel: "PARTICIPATED_IN",
+        stableKey: `participant:${proposal.assertionId}:${index}`,
+        from: { label, stableKey: `entity:${binding.entityId}` }, to: occurrence, provenance,
+        properties: { role: participant.role } });
+    }
+    for (const [role, time] of [["occurred", proposal.occurredTime], ["published", proposal.publicationTime]] as const) {
+      if (!time) continue;
+      addDate(occurrence, `${role}-start`, time.start, time.startNormalization);
+      if (time.end) addDate(occurrence, `${role}-end`, time.end, time.endNormalization);
+    }
+  }
+
+  for (const matter of knowledge.cases) {
+    const event = events.findLast((item) => item.type === "investigation.created" && item.payload.caseId === matter.caseId);
+    if (!event) continue;
+    const stableKey = `matter:${matter.caseId}`;
+    matterKeys.add(stableKey);
+    entries.push({ kind: "node", label: "Matter", stableKey, properties: { ...matter },
+      provenance: { sourceId: matter.caseId, authorityId: event.id, sourceEventId: event.id } });
+  }
+  for (const member of knowledge.memberships) {
+    const event = events.findLast((item) => item.type === "investigation.membership.changed" &&
+      item.payload.caseId === member.caseId && item.payload.targetKind === member.targetKind && item.payload.targetId === member.targetId);
+    const from = { label: "Matter", stableKey: `matter:${member.caseId}` };
+    const targetKey = member.targetKind === "evidence" ? `doc:${member.targetId}`
+      : member.targetKind === "entity" ? `entity:${member.targetId}` : assertionStableKey(entries, member.targetId);
+    const target = entries.find((entry) => entry.kind === "node" && entry.stableKey === targetKey);
+    if (!event || !matterKeys.has(from.stableKey) || target?.kind !== "node" || target.provenance.contentHash === undefined) continue;
+    edges.push({ kind: "edge", edgeLabel: "MATTER_INCLUDES", stableKey: `membership:${event.id}`,
+      from, to: { label: target.label, stableKey: target.stableKey },
+      provenance: { ...target.provenance, authorityId: event.id } });
+  }
+  for (const hypothesis of knowledge.hypotheses) {
+    const references = new Set([...hypothesis.supporting, ...hypothesis.contradicting]);
+    const referenced = knowledge.proposals.filter((proposal) => references.has(proposal.assertionId));
+    if (referenced.some((proposal) => !groundedCitations(proposal, input).length)) continue;
+    const event = events.findLast((item) => item.type === "investigation.hypothesis.recorded" &&
+      item.payload.hypothesisId === hypothesis.hypothesisId);
+    if (!event || !matterKeys.has(`matter:${hypothesis.caseId}`)) continue;
+    const citation = referenced.flatMap((proposal) => groundedCitations(proposal, input))[0];
+    const provenance = citation
+      ? { sourceId: citation.evidenceId, authorityId: event.id, contentHash: citation.contentHash }
+      : { sourceId: hypothesis.hypothesisId, authorityId: event.id, sourceEventId: event.id };
+    entries.push({ kind: "node", label: "Hypothesis", stableKey: `hypothesis:${hypothesis.hypothesisId}`, provenance,
+      properties: { hypothesisId: hypothesis.hypothesisId, caseId: hypothesis.caseId, statement: hypothesis.statement,
+        supportingJson: JSON.stringify(hypothesis.currentSupporting.filter((id) => assertionStableKey(entries, id))),
+        contradictingJson: JSON.stringify(hypothesis.currentContradicting.filter((id) => assertionStableKey(entries, id))) } });
+  }
+}
+
 function citationSources(
   proposal: ReviewedKnowledgeProposal,
-  entries: readonly ReplayLogEntry[],
+  input: Version2KnowledgeReplayInput,
   mentions: ReadonlyMap<string, MentionWrite>
-): Array<{ label: "Entity" | "Mention" | "Assertion"; stableKey: string; mentionId?: string }> {
-  const sources: Array<{ label: "Entity" | "Mention" | "Assertion"; stableKey: string; mentionId?: string }> = [];
+): Array<{ label: string; stableKey: string; mentionId?: string }> {
+  const sources: Array<{ label: string; stableKey: string; mentionId?: string }> = [];
   const entityId = proposal.kind === "entity"
     ? mentions.get(proposal.mentionId ?? "")?.entityId
     : proposal.subjectEntityId;
-  if (entityId !== undefined && hasNode(entries, "Entity", `entity:${entityId}`)) {
-    sources.push({ label: "Entity", stableKey: `entity:${entityId}` });
+  const label = entityId === undefined ? undefined : input.entityLabels.get(entityId);
+  if (label !== undefined) {
+    sources.push({ label, stableKey: `entity:${entityId}` });
   }
   if (proposal.kind === "entity" && proposal.mentionId && mentions.has(proposal.mentionId)) {
     sources.push({ label: "Mention", stableKey: `mention:${proposal.mentionId}`, mentionId: proposal.mentionId });
   }
   if (sources.length === 0) {
-    const assertionKey = assertionStableKey(entries, proposal.assertionId);
+    const assertionKey = assertionStableKey(input.entries, proposal.assertionId);
     if (assertionKey !== undefined) sources.push({ label: "Assertion", stableKey: assertionKey });
   }
   return sources;
@@ -221,12 +351,13 @@ function citationSources(
 function groundedCitations(
   proposal: ReviewedKnowledgeProposal,
   input: Version2KnowledgeReplayInput
-): Array<ReviewedKnowledgeProposal["evidence"][number] & { contentHash: ContentHash }> {
+): Array<ReviewedKnowledgeProposal["evidence"][number] & { contentHash: ContentHash; citationIndex: number }> {
   const citations = [];
-  for (const citation of proposal.evidence) {
+  for (const [citationIndex, citation] of proposal.evidence.entries()) {
     const recorded = input.contentHashByEvidenceId.get(citation.evidenceId);
-    if (recorded === undefined || recorded !== citation.sourceContentHash) continue;
-    citations.push({ ...citation, contentHash: recorded });
+    if (recorded === undefined || recorded !== citation.sourceContentHash) return [];
+    if (!input.passageStableKeys.has(helixPassageStableKey(citation.evidenceId, citation.extractionId, citation.passageIndex))) continue;
+    citations.push({ ...citation, contentHash: recorded, citationIndex });
   }
   return citations;
 }
@@ -241,10 +372,6 @@ function primaryCitation(
 function factValue(proposal: ReviewedKnowledgeProposal): string | number | boolean {
   if (proposal.value.type === "entity") return proposal.value.mentionId;
   return proposal.value.value;
-}
-
-function hasNode(entries: readonly ReplayLogEntry[], label: string, stableKey: string): boolean {
-  return entries.some((entry) => entry.kind === "node" && entry.label === label && entry.stableKey === stableKey);
 }
 
 function assertionStableKey(entries: readonly ReplayLogEntry[], assertionId: string): string | undefined {
