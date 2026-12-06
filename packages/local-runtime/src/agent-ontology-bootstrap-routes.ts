@@ -26,6 +26,7 @@ import {
 } from "./portable-mounted-agent-artifact-stores.js";
 
 const routeSchemaVersion = "agent-ontology-bootstrap-route.v1" as const;
+const bootstrapLaunchDeprecation = "@1796515200";
 const residentAgentId = "agent_default";
 const residentAgentActor = { id: residentAgentId, kind: "agent" as const, label: "Cestus Agent" };
 
@@ -44,17 +45,11 @@ export async function handleAgentOntologyBootstrapRoute(
   const path = url.pathname;
 
   if (input.request.method === "POST" && path === "/api/agent/specialists/ontology-bootstrap/runs") {
-    const payload = parseJsonObjectBody(input.request.body);
-    if (!payload.ok) {
-      return json(400, payload.body);
-    }
-
-    const launchInput = launchInputFromBody(payload.value);
-    if (launchInput === undefined) {
-      return json(400, invalidLaunchBodyDiagnostic());
-    }
-
-    return await launchOntologyBootstrapRun(input, launchInput);
+    const response = await handleBootstrapLaunch(input);
+    return Object.freeze({
+      ...response,
+      headers: Object.freeze({ ...response.headers, deprecation: bootstrapLaunchDeprecation })
+    });
   }
 
   const readMatch = path.match(/^\/api\/agent\/specialists\/ontology-bootstrap\/runs\/([^/]+)$/);
@@ -67,6 +62,13 @@ export async function handleAgentOntologyBootstrapRoute(
   }
 
   return undefined;
+}
+
+async function handleBootstrapLaunch(input: HandleAgentOntologyBootstrapRouteInput): Promise<LocalRuntimeResponse> {
+  const payload = parseJsonObjectBody(input.request.body);
+  if (!payload.ok) return json(400, payload.body);
+  const launchInput = launchInputFromBody(payload.value);
+  return launchInput === undefined ? json(400, invalidLaunchBodyDiagnostic()) : launchOntologyBootstrapRun(input, launchInput);
 }
 
 interface LaunchInput {
