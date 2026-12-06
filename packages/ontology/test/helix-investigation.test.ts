@@ -358,6 +358,29 @@ describe.runIf(Boolean(url))("Milestone 3 on pinned Helix", () => {
     }
   });
 
+  it("rejects a bridge whose citation expands beyond the source budget", async () => {
+    const original = input;
+    input = await fixture();
+    try {
+      const citation = input.citations[0]!;
+      for (let index = 0; index < 200; index += 1) {
+        const sourceCollectionId = `src_extra_${index}`;
+        await input.ledger.append({ type: "ingestion.source.registered", version: 1, streamId: sourceCollectionId, context,
+          payload: { sourceCollectionId, label: `Agency ${index}`, mode: "read-only",
+            adapter: { name: "local-filesystem", version: "1.0.0" }, rootUri: `file:///synthetic/extra_${index}`, workspaceUri: "file:///synthetic" } });
+        await input.ledger.append({ type: "ingestion.evidence.linked", version: 1, streamId: `imp_extra_${index}`, context,
+          payload: { sourceCollectionId, importBatchId: `imp_extra_${index}`, evidenceId: citation.evidenceId,
+            contentHash: citation.sourceContentHash, occurrenceIds: [`occ_extra_${index}`] } });
+      }
+      await rebuild();
+      await expect(findCrossAgencyBridges(scope(), { kinds: ["person"], value: "Quinn Doe" }))
+        .rejects.toThrow("Bridge query exceeds the source budget");
+    } finally {
+      input = original;
+      await rebuild();
+    }
+  });
+
   it("filters retired name rows before applying the source budget", async () => {
     const original = input;
     input = await fixture();
