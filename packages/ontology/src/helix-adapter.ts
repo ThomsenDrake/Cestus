@@ -26,6 +26,7 @@ import {
   type ExtractionArtifact
 } from "./extraction-contracts.js";
 import { buildGovernanceProjection } from "./governance-projection.js";
+import { investigativeProjectionKey, investigativeProjectionLabel } from "./helix-bridge.js";
 import {
   applyVersion2KnowledgeProjection,
   helixPassageStableKey
@@ -745,6 +746,11 @@ export async function planHelixReplayFromLedger(
     });
   }
 
+  const firstEventId = events[0]?.id;
+  if (firstEventId !== undefined) entries.push({
+    kind: "node", label: investigativeProjectionLabel, stableKey: investigativeProjectionKey,
+    provenance: { sourceId: input.databaseName, sourceEventId: firstEventId, authorityId: firstEventId }
+  });
   const lastEventId = events.at(-1)?.id ?? null;
   const logDigest = computeLedgerLogDigest(events);
   const watermark: WatermarkRecordInput = {
