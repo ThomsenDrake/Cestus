@@ -2,6 +2,12 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { WATERMARK_NODE_LABEL, sha256ContentHash } from "../../helix-contrib/src/index.js";
+import { readMountedSpecialistGraph } from "../../local-runtime/src/specialist-graph-context.js";
+import { InMemoryEventLedger } from "../../ontology/src/event-ledger.js";
+import { investigativeProjectionKey, investigativeProjectionLabel } from "../../ontology/src/helix-bridge.js";
+import { ledgerWatermarkFromEvents } from "../../ontology/src/helix-watermark.js";
+import { createFixtureHelixReadClient } from "../fixtures/fixture-helix-read-client.js";
 import { classifyFailure, scoreRejection } from "../../../scripts/model-battery/classify.js";
 import { parseBatteryArgs } from "../../../scripts/model-battery/cli.js";
 import { loadBatteryCases } from "../../../scripts/model-battery/load-cases.js";
@@ -10,7 +16,7 @@ import { verifiedPayloadSection } from "../../../scripts/model-battery/prompt-re
 import { batteryRoot, isolateAttempt, liveEvalEnabled, prepareBatteryCase, runBattery, scorePreparedOutput } from "../../../scripts/model-battery/run-battery.js";
 import { evidenceContentHash } from "../../../scripts/model-battery/sourced-workflow.js";
 import { openSourcedClaim } from "../../../scripts/model-battery/sourced-claim.js";
-import { deadlineRef, jurisdictionPayload } from "../../../scripts/model-battery/specialist-context.js";
+import { deadlineRef, jurisdictionPayload, prepareSpecialistPrompt } from "../../../scripts/model-battery/specialist-context.js";
 import { layerFromWorkflowHandoff, negotiationPayloads, scoreThroughProductionWorkflow, sourcedClaimBeforeTransfer, specialistBeforeTransfer } from "../../../scripts/model-battery/workflow-surface.js";
 import type { BatteryCase, PrrCase, SourcedClaimCase } from "../../../scripts/model-battery/types.js";
 
@@ -31,6 +37,44 @@ describe("model battery phase 1", () => {
     expect(text).toBe(serializeHeldOutManifest(manifest));
     expect(JSON.parse(text)).toEqual(manifest);
     expect(manifest.files.length).toBeGreaterThanOrEqual(10);
+  });
+
+  it("compares flat and graph-backed planner prompts offline", async () => {
+    const planner = (await loadBatteryCases(devDir)).find(entry => entry.kind === "investigation-planner");
+    if (planner === undefined) throw new Error("missing planner case");
+    const ledger = new InMemoryEventLedger();
+    const workspaceId = "ws_battery_planner";
+    const bytes = Buffer.from(planner.narrative);
+    const contentHash = sha256ContentHash(bytes);
+    const event = await ledger.append({
+      type: "evidence.ingested", version: 1, streamId: planner.evidenceId,
+      context: { actor: { id: "actor_ingestion", kind: "system", label: "Ingestion" },
+        occurredAt: "2026-08-03T12:00:00.000Z", correlationId: "corr_battery_graph", coreVersion: "0.1.0",
+        packVersions: { core: "0.1.0", ingestion: "0.1.0" } },
+      payload: { evidenceId: planner.evidenceId, source: { kind: "file", label: "battery.txt" },
+        contentHash, mediaType: "text/plain", sizeBytes: bytes.length }
+    });
+    const { revision, lastEventId, logDigest } = ledgerWatermarkFromEvents([event]);
+    const client = createFixtureHelixReadClient([
+      { label: WATERMARK_NODE_LABEL, row: { _db: workspaceId, stableKey: "watermark:1", revision, lastAuthorityId: lastEventId, logDigest } },
+      { label: investigativeProjectionLabel, row: { _db: workspaceId, stableKey: investigativeProjectionKey, authorityId: event.id } },
+      { label: "Document", row: { _db: workspaceId, stableKey: `doc:${planner.evidenceId}`,
+        evidenceId: planner.evidenceId, sourceId: planner.evidenceId, authorityId: event.id, contentHash } }
+    ]);
+    const result = await readMountedSpecialistGraph({
+      graph: { client }, handle: { ledger, mountedWorkspace: {
+        workspaceId, paths: { derivativeRoot: "" }
+      } },
+      evidence: [{ evidenceId: planner.evidenceId, contentHash }], revalidate: async () => undefined,
+      readSourceArtifact: async () => bytes, exportableOnly: false, planner: true
+    });
+    const flat = await prepareSpecialistPrompt(planner);
+    const graph = await prepareSpecialistPrompt(planner, result.findings);
+    expect(verifiedPayloadSection(flat.promptText)).not.toContain("no grounded date");
+    expect(verifiedPayloadSection(graph.promptText)).toContain("no grounded date");
+    const evidenceRef = (prompt: typeof graph) => prompt.resolvedContextPacks.find(pack => pack.ref.contextPackId === "evidence-summary.v1")?.ref;
+    expect(evidenceRef(graph)?.contentHash).not.toBe(evidenceRef(flat)?.contentHash);
+    expect(evidenceRef(graph)?.sourceEventIds).toEqual([event.id]);
   });
 
   it("keeps dev and held-out cases independent across T1-T4", async () => {

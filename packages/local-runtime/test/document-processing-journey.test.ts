@@ -5,6 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, expect, it, vi } from "vitest";
+import { InMemoryHelixGraphTransport } from "../../helix-contrib/src/index.js";
+import { readHelixWatermark } from "../../ontology/src/helix-watermark.js";
 import { SQLiteEventLedger } from "../../ontology/src/sqlite-event-ledger.js";
 import { createPortableWorkspace } from "../../workspace/src/index.js";
 import { resolveLocalRuntimeConfig } from "../src/config.js";
@@ -64,11 +66,14 @@ it("gates real production document transfer, preserves exact approval, and reope
   writeFileSync(join(sourceRoot, "record.txt"), "The cobalt lantern connects the two incidents.\n");
   const base = resolveLocalRuntimeConfig({ cwd, env: {
     CESTUS_LOCAL_STORAGE: "portable-workspace", CESTUS_WORKSPACE_ROOT: rootDir,
-    CESTUS_LOCAL_AUTH_TOKEN: "synthetic-http-session-value"
+    CESTUS_LOCAL_AUTH_TOKEN: "synthetic-http-session-value",
+    CESTUS_HELIX_URL: "http://127.0.0.1:6969",
+    CESTUS_HELIX_SPECIALIST_CONTEXT: "1"
   } });
+  const transport = new InMemoryHelixGraphTransport();
   const config = { ...base, operator: { id: "operator_processing_test", kind: "human" as const, label: "Synthetic reviewer" }, http: { ...base.http, port: 0 } };
   async function start() {
-    const runtime = await startLocalRuntimeServer({ config });
+    const runtime = await startLocalRuntimeServer({ config, helixTransportForTest: transport });
     runtimes.push(runtime);
     const address = runtime.server.address();
     if (!address || typeof address === "string") throw new Error("Production runtime failed to bind");
@@ -103,6 +108,16 @@ it("gates real production document transfer, preserves exact approval, and reope
   expect(bodies).toHaveLength(0);
   await active.request("/api/evidence/initial-classification", { evidenceRef: evidenceId, tag: "public_safe", rationale: "Human-reviewed synthetic evidence for explicit protocol evaluation" }, 201);
   const first = await active.request("/api/document-processing/preview", previewInput);
+  const ledger = new SQLiteEventLedger(join(rootDir, "ledger/ontology.sqlite"));
+  try {
+    const events = await ledger.readAll();
+    expect(events.at(-1)?.type).toBe("document.processing.previewed");
+    expect(await readHelixWatermark(transport, "ws_processing_journey")).toMatchObject({
+      revision: events.length, lastAuthorityId: events.at(-1)?.id
+    });
+  } finally {
+    ledger.close();
+  }
   expect(first.manifest.resolved.passages[0].text).toContain("cobalt lantern");
   await active.request(`/api/document-processing/jobs/${first.invocationId}/run`, {}, 409);
   expect(bodies).toHaveLength(0);

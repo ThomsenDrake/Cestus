@@ -196,7 +196,7 @@ export function formatIngestionCliUsage(executableName = "cestus-ingest"): strin
     "",
     "Commands:",
     "  summary-json        Print a stable JSON ingestion review DTO.",
-    "  register-source     Register a read-only source collection.",
+    "  register-source     Register a read-only source collection (optional paired --agency-id and --agency-name).",
     "  update-source       Append a label correction for a registered source collection.",
     "  dry-run             Run a hash-computing dry-run inventory.",
     "  approve-import      Approve a dry-run batch for raw import (batch id must start with imp_).",
@@ -463,12 +463,18 @@ function callLegacyRuntime(
 
 function registerSourceInput(argv: ParsedArgv): RegisterSourceInput {
   const sourceRoot = requiredOption(argv, "source");
+  const agencyId = optionValue(argv, "agency-id");
+  const agencyName = optionValue(argv, "agency-name");
+  if ((agencyId === undefined) !== (agencyName === undefined)) {
+    throw new Error("--agency-id and --agency-name must be provided together.");
+  }
 
   return {
     sourceCollectionId: requiredOption(argv, "source-id"),
     label: requiredOption(argv, "label"),
     rootUri: pathToFileURL(sourceRoot).href,
-    sourceRoot
+    sourceRoot,
+    ...(agencyId === undefined || agencyName === undefined ? {} : { producer: { agencyId, name: agencyName } })
   };
 }
 

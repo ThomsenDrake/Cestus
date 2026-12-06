@@ -1,5 +1,5 @@
 import type { z } from "zod";
-import { actorRefSchema, type AppendableKnowledgeEvent, type KnowledgeEventOf } from "../../ontology/src/contracts.js";
+import { actorRefSchema, type AppendableKnowledgeEvent, type IngestionProducer, type KnowledgeEventOf } from "../../ontology/src/contracts.js";
 import type { EventLedger } from "../../ontology/src/event-ledger.js";
 
 type ActorRef = z.infer<typeof actorRefSchema>;
@@ -16,6 +16,7 @@ export interface RegisterLocalSourceInput {
   label: string;
   rootUri: string;
   workspaceUri: string;
+  producer?: IngestionProducer;
 }
 
 export interface UpdateSourceLabelInput {
@@ -49,6 +50,7 @@ export class IngestionSourceRegistry {
       payload: {
         sourceCollectionId: input.sourceCollectionId,
         label: input.label,
+        ...(input.producer === undefined ? {} : { producer: input.producer }),
         mode: "read-only",
         adapter: localFilesystemAdapter,
         rootUri: input.rootUri,

@@ -71,7 +71,7 @@ function memoryStore() {
   };
 }
 
-async function fixture({ factDates = true, duplicatePersonCitation = false } = {}) {
+async function fixture({ factDates = true, duplicatePersonCitation = false, proposedName = false } = {}) {
   const ledger = new InMemoryEventLedger();
   const blobStore = memoryStore();
   const derivativeStore = memoryStore();
@@ -88,6 +88,7 @@ async function fixture({ factDates = true, duplicatePersonCitation = false } = {
   for (const [suffix, label, text] of sources) {
     const evidenceId = `ev_${suffix}`;
     const sourceCollectionId = `src_${suffix}`;
+    const producer = { agencyId: `agency_${suffix}`, name: label };
     const importBatchId = `imp_${suffix}`;
     const extractionId = `parse_${suffix}`;
     const rootUri = `file:///synthetic/${suffix}`;
@@ -98,12 +99,12 @@ async function fixture({ factDates = true, duplicatePersonCitation = false } = {
       extractor: localExtractorIdentity, format: "text", text, passages: [{ locator, text }]
     }));
     await ledger.append({ type: "ingestion.source.registered", version: 1, streamId: sourceCollectionId, context,
-      payload: { sourceCollectionId, label, mode: "read-only", adapter: { name: "local-filesystem", version: "1.0.0" }, rootUri, workspaceUri: "file:///synthetic" } });
+      payload: { sourceCollectionId, label, producer, mode: "read-only", adapter: { name: "local-filesystem", version: "1.0.0" }, rootUri, workspaceUri: "file:///synthetic" } });
     const ingested = await ledger.append({ type: "evidence.ingested", version: 1, streamId: evidenceId, context,
       payload: { evidenceId, source: { kind: "file", label, uri: `${rootUri}/roster.txt` }, contentHash,
         mediaType: "text/plain", sizeBytes: Buffer.byteLength(text) } });
     await ledger.append({ type: "ingestion.evidence.linked", version: 1, streamId: importBatchId, context,
-      payload: { sourceCollectionId, importBatchId, evidenceId, contentHash, occurrenceIds: [`occ_${suffix}`] } });
+      payload: { sourceCollectionId, importBatchId, evidenceId, contentHash, producer, occurrenceIds: [`occ_${suffix}`] } });
     const parsed = await ledger.append({ type: "ingestion.parse.completed", version: 1, streamId: extractionId, context,
       payload: { sourceCollectionId, importBatchId, evidenceId, parseJobId: extractionId, lane: "local",
         parser: localExtractorIdentity, outputHash: extractionContentHash, outputMediaType: extractionMediaType, completedAt: context.occurredAt } });
@@ -123,6 +124,10 @@ async function fixture({ factDates = true, duplicatePersonCitation = false } = {
         payload: { assertionId, proposalEventId: proposal.id, action: "accept", rationale: "Synthetic evidence review", decisionId: `accept_${assertionId}` } });
     };
     const person = `mention_${suffix}`;
+    if (proposedName && suffix !== "gamma") await accept({
+      kind: "entity", predicate: "name", mentionId: `proposed_${suffix}`, entityType: "person",
+      value: { type: "string", value: "2025" }
+    }, "proposed_name", undefined, false);
     await accept({ kind: "entity", predicate: "name", mentionId: person, entityType: "person",
       value: { type: "string", value: suffix === "beta" ? "ALEX SILVA" : "Alex Silva" },
       ...(suffix === "alpha" && duplicatePersonCitation ? { evidence: [citation, { ...citation, quote: "Alex Silva visited North Gate" }] } : {})
@@ -177,10 +182,11 @@ describe.runIf(Boolean(url))("Milestone 3 on pinned Helix", () => {
   let input: Awaited<ReturnType<typeof fixture>>;
   const authorizeLocalRead = vi.fn();
   const scope = () => ({ ...input, client, databaseName, workspaceId, readEvents: () => input.ledger.readAll(), authorizeLocalRead });
-  const rebuild = async () => {
+  const rebuild = async (fixtureInput = input, databaseNameOverride = databaseName) => {
+    const databaseName = databaseNameOverride;
     const replay = new InMemoryHelixGraphTransport();
     const { fingerprint } = await rebuildHelixFromLedger({
-      ...input, transport: replay, databaseName, events: await input.ledger.readAll()
+      ...fixtureInput, transport: replay, databaseName, events: await fixtureInput.ledger.readAll()
     });
     await transport.dropDatabase(databaseName);
     await transport.ensureNodeTextIndex(CESTUS_PASSAGE_TEXT_INDEX);
@@ -221,6 +227,7 @@ describe.runIf(Boolean(url))("Milestone 3 on pinned Helix", () => {
 
   it("returns exact, source-checkable hits for the three bridges and the contract extension", async () => {
     const result = await findCrossAgencyBridges(scope(), { kinds });
+    const events = await input.ledger.readAll();
     expect(result.hits.map(hit => [hit.kind, hit.normalizedValue, hit.sources.length])).toEqual([
       ["contract", "ct-15", 2], ["date", "2025-03-14", 2], ["facility", "north gate", 2], ["person", "alex silva", 3]
     ]);
@@ -235,20 +242,46 @@ describe.runIf(Boolean(url))("Milestone 3 on pinned Helix", () => {
     expect(result.reviews.map(review => review.signal)).toEqual(["same", "not-same", "unresolved", "unresolved", "unresolved"]);
     expect(result.hits.find(hit => hit.kind === "person")?.sources.find(source => source.evidenceId === "ev_gamma"))
       .toMatchObject({ reviewState: "proposed", boundEntityId: null });
+    const accepted = result.hits.find(hit => hit.kind === "person")!.sources.find(source => source.evidenceId === "ev_alpha")!;
+    const supports = events.filter(event =>
+      (event.type === "knowledge.proposed" && event.payload.assertionId === accepted.assertionId) ||
+      (event.type === "knowledge.reviewed" && event.payload.assertionId === accepted.assertionId && event.payload.action === "accept") ||
+      (event.type === "ingestion.source.registered" && event.payload.sourceCollectionId === accepted.sourceCollectionId) ||
+      (event.type === "ingestion.evidence.linked" && event.payload.sourceCollectionId === accepted.sourceCollectionId &&
+        event.payload.evidenceId === accepted.evidenceId));
+    expect(supports).toHaveLength(4);
+    expect(accepted.sourceEventIds).toEqual(expect.arrayContaining(supports.map(event => event.id)));
     expect(result.reviews.filter(review => review.signal === "unresolved").flatMap(review => [review.left.boundEntityId, review.right.boundEntityId])).toContain(null);
     await expect(findCrossAgencyBridges(scope(), { kinds, value: "2025", limit: 1 })).resolves.toMatchObject({ hits: [] });
     await expect(findCrossAgencyBridges(scope(), { kinds, limit: 1 })).resolves.toMatchObject({ truncated: true });
   });
 
+  it("limits accepted bridge hits after removing proposed sources", async () => {
+    const original = input;
+    input = await fixture({ proposedName: true });
+    try {
+      await rebuild();
+      const query = { kinds: ["person"] as const, limit: 1 };
+      expect((await findCrossAgencyBridges(scope(), query)).hits[0]?.normalizedValue).toBe("2025");
+      const result = await findCrossAgencyBridges(scope(), { ...query, acceptedOnly: true });
+      expect(result.hits[0]?.normalizedValue).toBe("alex silva");
+      expect(result.hits[0]?.sources.map(source => source.reviewState)).toEqual(["accepted", "accepted"]);
+      expect(result.truncated).toBe(false);
+    } finally {
+      input = original;
+      await rebuild();
+    }
+  });
+
   it("does a bounded multi-hop traversal and keeps payments, dates and unbound names out of employment", async () => {
-    const start = { label: "Agency", stableKey: "agency:src_alpha" };
+    const start = { label: "Agency", stableKey: "agency:agency_alpha" };
     const hops = [
       { direction: "out", edge: "PRODUCED", toLabel: "Production" },
       { direction: "out", edge: "INCLUDES", toLabel: "Document" },
       { direction: "out", edge: "HAS_PASSAGE", toLabel: "Passage" }
     ] as const;
     await expect(readInvestigativeNeighborhood(scope(), { start, hops, limit: 1 })).resolves.toEqual({
-      truncated: false, layers: [[{ label: "Production", stableKey: "production:imp_alpha" }],
+      truncated: false, layers: [[{ label: "Production", stableKey: "production:src_alpha:imp_alpha" }],
         [{ label: "Document", stableKey: "doc:ev_alpha" }], [{ label: "Passage", stableKey: "passage:ev_alpha:parse_alpha:0" }]]
     });
     await expect(readInvestigativeNeighborhood(scope(), { start, hops: [...hops, hops[2]] })).rejects.toThrow("one to three hops");
@@ -328,6 +361,7 @@ describe.runIf(Boolean(url))("Milestone 3 on pinned Helix", () => {
       for (const suffix of ["copy", "repeat"]) {
         await input.ledger.append({ type: "ingestion.evidence.linked", version: 1, streamId: `imp_${suffix}`, context,
           payload: { sourceCollectionId: "src_beta", importBatchId: `imp_${suffix}`, evidenceId: citation.evidenceId,
+            producer: { agencyId: "agency_beta", name: "South Agency" },
             contentHash: citation.sourceContentHash, occurrenceIds: [`occ_${suffix}`] } });
       }
       await rebuild();
@@ -335,6 +369,37 @@ describe.runIf(Boolean(url))("Milestone 3 on pinned Helix", () => {
       expect(result.hits[0]?.sources.map(({ agency, evidenceId, contentHash }) => [agency, evidenceId, contentHash]).sort())
         .toEqual([["North Agency", citation.evidenceId, citation.sourceContentHash], ["South Agency", citation.evidenceId, citation.sourceContentHash]]);
       expect(result.reviews).toEqual([]);
+    } finally {
+      input = original;
+      await rebuild();
+    }
+  });
+
+  it("does not count an alias collection or an unknown legacy producer as another agency", async () => {
+    const original = input;
+    input = await fixture();
+    try {
+      const citation = input.citations[0]!;
+      const known = { agencyId: "agency_alpha", name: "North Agency" };
+      for (const [suffix, producer] of [["archive", known], ["legacy", undefined]] as const) {
+        const sourceCollectionId = `src_${suffix}`;
+        const identity = producer === undefined ? {} : { producer };
+        await input.ledger.append({ type: "ingestion.source.registered", version: 1, streamId: sourceCollectionId, context,
+          payload: { ...identity, sourceCollectionId, label: `North Agency ${suffix}`, mode: "read-only",
+            adapter: { name: "local-filesystem", version: "1.0.0" }, rootUri: `file:///synthetic/${suffix}`, workspaceUri: "file:///synthetic" } });
+        await input.ledger.append({ type: "ingestion.evidence.linked", version: 1, streamId: `imp_${suffix}`, context,
+          payload: { ...identity, sourceCollectionId, importBatchId: `imp_${suffix}`, evidenceId: citation.evidenceId,
+            contentHash: citation.sourceContentHash, occurrenceIds: [`occ_${suffix}`] } });
+      }
+      await rebuild();
+      await expect(findCrossAgencyBridges(scope(), { kinds: ["person"], value: "Quinn Doe" }))
+        .resolves.toMatchObject({ hits: [], reviews: [] });
+      await expect(readInvestigativeNeighborhood(scope(), {
+        start: { label: "Agency", stableKey: "agency:agency_alpha" },
+        hops: [{ edge: "PRODUCED", direction: "out", toLabel: "Production" }]
+      })).resolves.toMatchObject({ layers: [[
+        { stableKey: "production:src_alpha:imp_alpha" }, { stableKey: "production:src_archive:imp_archive" }
+      ]] });
     } finally {
       input = original;
       await rebuild();
@@ -359,25 +424,27 @@ describe.runIf(Boolean(url))("Milestone 3 on pinned Helix", () => {
   });
 
   it("rejects a bridge whose citation expands beyond the source budget", async () => {
-    const original = input;
-    input = await fixture();
+    const input = await fixture();
+    const budgetDatabase = `${databaseName}_budget`;
     try {
       const citation = input.citations[0]!;
       for (let index = 0; index < 200; index += 1) {
         const sourceCollectionId = `src_extra_${index}`;
+        const producer = { agencyId: `agency_extra_${index}`, name: `Agency ${index}` };
         await input.ledger.append({ type: "ingestion.source.registered", version: 1, streamId: sourceCollectionId, context,
-          payload: { sourceCollectionId, label: `Agency ${index}`, mode: "read-only",
+          payload: { sourceCollectionId, label: `Agency ${index}`, producer, mode: "read-only",
             adapter: { name: "local-filesystem", version: "1.0.0" }, rootUri: `file:///synthetic/extra_${index}`, workspaceUri: "file:///synthetic" } });
         await input.ledger.append({ type: "ingestion.evidence.linked", version: 1, streamId: `imp_extra_${index}`, context,
-          payload: { sourceCollectionId, importBatchId: `imp_extra_${index}`, evidenceId: citation.evidenceId,
+          payload: { sourceCollectionId, importBatchId: `imp_extra_${index}`, evidenceId: citation.evidenceId, producer,
             contentHash: citation.sourceContentHash, occurrenceIds: [`occ_extra_${index}`] } });
       }
-      await rebuild();
-      await expect(findCrossAgencyBridges(scope(), { kinds: ["person"], value: "Quinn Doe" }))
+      await rebuild(input, budgetDatabase);
+      await expect(findCrossAgencyBridges({
+        ...scope(), ...input, databaseName: budgetDatabase, readEvents: () => input.ledger.readAll()
+      }, { kinds: ["person"], value: "Quinn Doe" }))
         .rejects.toThrow("Bridge query exceeds the source budget");
     } finally {
-      input = original;
-      await rebuild();
+      await transport.dropDatabase(budgetDatabase);
     }
   });
 

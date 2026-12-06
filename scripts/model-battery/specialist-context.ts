@@ -13,6 +13,7 @@ import {
 } from "../../packages/agent/src/production-specialist-prompts.js";
 import type { ProductionRunScope } from "../../packages/agent/src/production-specialist-registration-metadata.js";
 import { bindDeterministicFeeAudit } from "../../packages/agent/src/investigative-specialist-tools.js";
+import type { SpecialistGraphFindingSummary } from "../../packages/local-runtime/src/specialist-graph-context.js";
 import { issueProductionPromptReadback, verifiedPayloadSection } from "./prompt-readback.js";
 import type { PlannerCase, PrrCase, ReportCase, TriageCase } from "./types.js";
 
@@ -25,7 +26,10 @@ export interface PreparedSpecialistPrompt {
   readonly resolvedContextPacks: readonly VerifiedResolvedContextPack[];
 }
 
-export async function prepareSpecialistPrompt(entry: PrrCase | PlannerCase | TriageCase | ReportCase): Promise<PreparedSpecialistPrompt> {
+export async function prepareSpecialistPrompt(
+  entry: PrrCase | PlannerCase | TriageCase | ReportCase,
+  graphFindings?: ReadonlyMap<string, SpecialistGraphFindingSummary>
+): Promise<PreparedSpecialistPrompt> {
   const slug = entry.id.replaceAll("-", "_");
   const runId = `run_${slug}`;
   const taskId = `task_${slug}`;
@@ -34,7 +38,7 @@ export async function prepareSpecialistPrompt(entry: PrrCase | PlannerCase | Tri
     ? { kind: "prr-request", refs: [`prr_${slug}`], associatedPrrRequestId: `prr_${slug}` }
     : { kind: "imported-evidence", refs: evidenceRefs(entry) };
   const associated = entry.kind === "prr-negotiation" ? `prr_${slug}` : undefined;
-  const payloads = payloadsFor(entry, associated);
+  const payloads = payloadsFor(entry, associated, graphFindings);
   const registry = createContextPackRegistry();
   for (const [contextPackId, payload] of Object.entries(payloads)) {
     const parser = (value: AgentContextPackJsonValue) => value;
@@ -63,6 +67,9 @@ export async function prepareSpecialistPrompt(entry: PrrCase | PlannerCase | Tri
         payload,
         safeSummary: "Battery review context.",
         provenanceRefs: ["evt_battery_001"],
+        ...(contextPackId === "evidence-summary.v1" && graphFindings !== undefined
+          ? { sourceEventIds: [...new Set([...graphFindings.values()].flatMap(finding => finding.sourceEventIds))] }
+          : {}),
         ...(contextPackId === "prr-read-model.v1" && associated !== undefined
           ? { scope: { kind: "prr-request" as const, id: associated } }
           : {})
@@ -92,8 +99,17 @@ function evidenceRefs(entry: PlannerCase | TriageCase | ReportCase): readonly st
   return entry.records.map((record) => record.evidenceId);
 }
 
-function payloadsFor(entry: PrrCase | PlannerCase | TriageCase | ReportCase, associated: string | undefined): Record<string, AgentContextPackJsonValue> {
-  const evidence = evidenceItems(entry);
+function payloadsFor(
+  entry: PrrCase | PlannerCase | TriageCase | ReportCase,
+  associated: string | undefined,
+  graphFindings?: ReadonlyMap<string, SpecialistGraphFindingSummary>
+): Record<string, AgentContextPackJsonValue> {
+  const evidence = evidenceItems(entry).map(item => {
+    if (item === null || typeof item !== "object" || Array.isArray(item)) return item;
+    const row = item as Readonly<Record<string, AgentContextPackJsonValue>>;
+    const finding = typeof row.evidenceId === "string" ? graphFindings?.get(row.evidenceId) : undefined;
+    return finding === undefined ? item : { ...row, safeNarrative: `${finding.narrative} ${row.safeNarrative}` };
+  });
   const payloads: Record<string, AgentContextPackJsonValue> = {
     "evidence-summary.v1": { items: evidence },
     "accepted-graph-projection.v1": { items: { assertions: [neutralAssertion(firstEvidenceId(entry))], entities: [], relationships: [] } },
