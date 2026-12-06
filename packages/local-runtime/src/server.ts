@@ -159,7 +159,8 @@ export async function startLocalRuntimeServer(
           response,
           handled.status,
           handled.headers["content-type"],
-          Buffer.from(handled.body)
+          Buffer.from(handled.body),
+          handled.headers
         );
         return;
       }
@@ -408,7 +409,7 @@ function writeResponse(
 ): void {
   response.statusCode = status;
   for (const [name, value] of Object.entries(headers)) {
-    response.setHeader(name, value);
+    if (!response.hasHeader(name)) response.setHeader(name, value);
   }
   response.setHeader("content-type", contentType ?? "application/octet-stream");
   response.end(body);
