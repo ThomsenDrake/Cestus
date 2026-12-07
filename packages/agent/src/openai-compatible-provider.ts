@@ -35,6 +35,7 @@ export interface OpenAICompatibleChatProviderOptions {
   readonly temperature?: number;
   readonly maxResponseBytes?: number;
   readonly requireUsage?: boolean;
+  readonly mistral?: { readonly responseModelIds: readonly string[]; readonly reasoningEffort: "none" | "low" };
 }
 
 export interface CreateNousPortalProviderInput {
@@ -88,6 +89,18 @@ const chatCompletionResponseSchema = z.object({
     completion_tokens: z.number().int().nonnegative().optional()
   }).passthrough().optional()
 }).passthrough();
+const mistralCompletionResponseSchema = chatCompletionResponseSchema.extend({
+  model: z.string(),
+  choices: z.tuple([z.object({
+    finish_reason: z.literal("stop"),
+    message: z.object({
+      content: z.union([nonEmptySecretSafeTextSchema, z.array(z.discriminatedUnion("type", [
+        z.object({ type: z.literal("text"), text: nonEmptySecretSafeTextSchema }),
+        z.object({ type: z.literal("thinking") })
+      ])).min(1)])
+    })
+  })])
+});
 const requestTagsSchema = z.array(nonEmptySecretSafeTextSchema).max(20);
 const reasoningEffortSchema = z.enum(["none", "low", "high"]);
 const temperatureSchema = z.number().finite().min(0).max(2);
@@ -107,6 +120,7 @@ export class OpenAICompatibleChatProvider implements ModelProviderAdapter {
   private readonly temperature: number | undefined;
   private readonly maxResponseBytes: number | undefined;
   private readonly requireUsage: boolean;
+  private readonly mistral: OpenAICompatibleChatProviderOptions["mistral"];
 
   constructor(options: OpenAICompatibleChatProviderOptions) {
     const endpointUrl = endpointSchema.parse(options.endpointUrl);
@@ -132,6 +146,7 @@ export class OpenAICompatibleChatProvider implements ModelProviderAdapter {
     this.temperature = parseTemperature(options.temperature);
     this.maxResponseBytes = options.maxResponseBytes;
     this.requireUsage = options.requireUsage ?? false;
+    this.mistral = options.mistral;
     if (this.maxResponseBytes !== undefined && (!Number.isInteger(this.maxResponseBytes) || this.maxResponseBytes < 1)) {
       throw new Error("maxResponseBytes must be a positive integer.");
     }
@@ -142,7 +157,7 @@ export class OpenAICompatibleChatProvider implements ModelProviderAdapter {
       endpointKind: "openai-compatible-api",
       modelFamilies: [modelId],
       credentialKinds: ["api-key-bearer"],
-      supportsStructuredOutput: false,
+      supportsStructuredOutput: this.mistral !== undefined,
       supportsToolCalling: false,
       safeDataNotes: options.safeDataNotes ?? "Remote OpenAI-compatible chat provider. Prompts leave this machine only after provider policy allows it."
     }));
@@ -183,6 +198,10 @@ export class OpenAICompatibleChatProvider implements ModelProviderAdapter {
         ...(this.requestTags.length === 0 ? {} : { tags: [...this.requestTags] }),
         ...(this.includeReasoning === undefined ? {} : { include_reasoning: this.includeReasoning }),
         ...(this.reasoningEffort === undefined ? {} : { reasoning: { effort: this.reasoningEffort } }),
+        ...(this.mistral === undefined ? {} : {
+          response_format: { type: "json_object" },
+          reasoning_effort: this.mistral.reasoningEffort
+        }),
         ...(this.temperature === undefined ? {} : { temperature: this.temperature })
       })
     });
@@ -207,13 +226,17 @@ export class OpenAICompatibleChatProvider implements ModelProviderAdapter {
       throw new ProviderInvocationError(error instanceof SyntaxError ? "invalid-response" : "completion-unknown");
     }
 
-    const parsedResponse = chatCompletionResponseSchema.safeParse(responseJson);
+    const parsedResponse = (this.mistral ? mistralCompletionResponseSchema : chatCompletionResponseSchema).safeParse(responseJson);
     if (!parsedResponse.success) {
       throw new ProviderInvocationError("invalid-response");
     }
 
-    const outputText = parsedResponse.data.choices[0]?.message.content;
-    if (outputText === undefined) {
+    if (this.mistral && (typeof parsedResponse.data.model !== "string" || !this.mistral.responseModelIds.includes(parsedResponse.data.model))) {
+      throw new ProviderInvocationError("invalid-response");
+    }
+    const content = parsedResponse.data.choices[0]?.message.content;
+    const outputText = Array.isArray(content) ? content.flatMap(block => block.type === "text" ? [block.text] : []).join("") : content;
+    if (!outputText) {
       throw new ProviderInvocationError("invalid-response");
     }
     const usage = parsedResponse.data.usage;
