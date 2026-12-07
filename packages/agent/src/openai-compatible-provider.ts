@@ -67,7 +67,7 @@ const rejectedRequestStatuses = new Set([400, 401, 403, 404, 405, 406, 410, 413,
 
 const contentHashPattern = /^sha256:[a-f0-9]{64}$/;
 const endpointSchema = z.string().url();
-const nonEmptySecretSafeTextSchema = z.string().min(1).superRefine((value, ctx) => {
+const secretSafeTextSchema = z.string().superRefine((value, ctx) => {
   try {
     assertAgentSecretSafeText(value, "value");
   } catch (error) {
@@ -77,11 +77,13 @@ const nonEmptySecretSafeTextSchema = z.string().min(1).superRefine((value, ctx) 
     });
   }
 });
+const nonEmptySecretSafeTextSchema = secretSafeTextSchema.min(1);
 
 const chatCompletionResponseSchema = z.object({
   choices: z.array(z.object({
+    finish_reason: z.unknown().optional(),
     message: z.object({
-      content: nonEmptySecretSafeTextSchema
+      content: secretSafeTextSchema
     }).passthrough()
   }).passthrough()).min(1),
   usage: z.object({
@@ -94,7 +96,7 @@ const mistralCompletionResponseSchema = chatCompletionResponseSchema.extend({
   choices: z.tuple([z.object({
     finish_reason: z.literal("stop"),
     message: z.object({
-      content: z.union([nonEmptySecretSafeTextSchema, z.array(z.discriminatedUnion("type", [
+      content: z.union([secretSafeTextSchema, z.array(z.discriminatedUnion("type", [
         z.object({ type: z.literal("text"), text: nonEmptySecretSafeTextSchema }),
         z.object({ type: z.literal("thinking") })
       ])).min(1)])
@@ -102,8 +104,18 @@ const mistralCompletionResponseSchema = chatCompletionResponseSchema.extend({
   })])
 });
 const requestTagsSchema = z.array(nonEmptySecretSafeTextSchema).max(20);
+export class ChatResponseError extends ProviderInvocationError {
+  constructor(readonly code: "provider-envelope-json" | "provider-envelope" | "provider-finish-reason" |
+    "provider-truncated" | "provider-model" | "provider-empty-content" | "provider-usage") {
+    super("invalid-response");
+  }
+}
 const reasoningEffortSchema = z.enum(["none", "low", "high"]);
 const temperatureSchema = z.number().finite().min(0).max(2);
+
+function isTruncatedFinishReason(reason: unknown): boolean {
+  return reason === "length" || reason === "model_length";
+}
 
 export class OpenAICompatibleChatProvider implements ModelProviderAdapter {
   private readonly descriptor: ProviderDescriptor;
@@ -223,26 +235,33 @@ export class OpenAICompatibleChatProvider implements ModelProviderAdapter {
       if (error instanceof ProviderInvocationError) throw error;
       // Response.json() reports SyntaxError only after a complete body was read;
       // network/abort/decompression errors do not establish remote completion.
-      throw new ProviderInvocationError(error instanceof SyntaxError ? "invalid-response" : "completion-unknown");
+      if (error instanceof SyntaxError) throw new ChatResponseError("provider-envelope-json");
+      throw new ProviderInvocationError("completion-unknown");
     }
 
     const parsedResponse = (this.mistral ? mistralCompletionResponseSchema : chatCompletionResponseSchema).safeParse(responseJson);
     if (!parsedResponse.success) {
-      throw new ProviderInvocationError("invalid-response");
+      if (parsedResponse.error.issues.some(({ path }) => path[0] === "choices" && path[1] === 0 && path[2] === "finish_reason")) {
+        const reason = (responseJson as { choices?: { finish_reason?: unknown }[] }).choices?.[0]?.finish_reason;
+        throw new ChatResponseError(isTruncatedFinishReason(reason) ? "provider-truncated" : "provider-finish-reason");
+      }
+      throw new ChatResponseError(parsedResponse.error.issues.some(({ path }) => path[0] === "usage") ? "provider-usage" : "provider-envelope");
     }
 
+    const choice = parsedResponse.data.choices[0];
+    if (isTruncatedFinishReason(choice?.finish_reason)) throw new ChatResponseError("provider-truncated");
     if (this.mistral && (typeof parsedResponse.data.model !== "string" || !this.mistral.responseModelIds.includes(parsedResponse.data.model))) {
-      throw new ProviderInvocationError("invalid-response");
+      throw new ChatResponseError("provider-model");
     }
-    const content = parsedResponse.data.choices[0]?.message.content;
+    const content = choice?.message.content;
     const outputText = Array.isArray(content) ? content.flatMap(block => block.type === "text" ? [block.text] : []).join("") : content;
     if (!outputText) {
-      throw new ProviderInvocationError("invalid-response");
+      throw new ChatResponseError("provider-empty-content");
     }
     const usage = parsedResponse.data.usage;
     if (this.requireUsage && (!Number.isSafeInteger(usage?.prompt_tokens) || !Number.isSafeInteger(usage?.completion_tokens) ||
       usage!.prompt_tokens! < 0 || usage!.completion_tokens! < 0)) {
-      throw new ProviderInvocationError("invalid-response");
+      throw new ChatResponseError("provider-usage");
     }
 
     return Object.freeze({
