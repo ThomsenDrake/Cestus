@@ -105,16 +105,22 @@ export class DocumentProcessingService {
   async preview(input: z.input<typeof previewInputSchema>, actor: ActorRef) {
     this.assertHuman(actor);
     const parsed = previewInputSchema.parse(input);
+    let retryPromptVersion: ExtractionPromptVersion | undefined;
     if (parsed.retryOf !== undefined) {
       const previous = await this.get(parsed.retryOf, actor);
       if (!["uncertain", "failed", "canceled"].includes(previous.state)) throw new Error("Only a stopped invocation can be explicitly retried.");
+      retryPromptVersion = previous.promptVersion;
+      if (retryPromptVersion !== undefined && parsed.promptVersion !== undefined && parsed.promptVersion !== retryPromptVersion) {
+        throw new Error("A retry must keep the original prompt version. Start a new preview to change it.");
+      }
     }
+    const requestedPromptVersion = retryPromptVersion ?? parsed.promptVersion;
     const selection = { ...parsed.selection, passageIndexes: [...parsed.selection.passageIndexes].sort((a, b) => a - b) };
     const resolved = await this.resolve(selection, actor);
     const destination = await this.configuration();
     const invocationId = `inv_${randomUUID().replaceAll("-", "")}`;
-    const operation = parsed.operation ?? "document-summary.v1";
-    if (parsed.promptVersion !== undefined && operation !== "knowledge-extraction.v1") {
+    const operation = parsed.operation ?? (retryPromptVersion === undefined ? "document-summary.v1" : "knowledge-extraction.v1");
+    if (requestedPromptVersion !== undefined && operation !== "knowledge-extraction.v1") {
       throw new Error("Prompt versions are only supported for knowledge extraction.");
     }
     if (!("transport" in destination) && destination.mistral && operation !== "knowledge-extraction.v1") {
@@ -126,7 +132,7 @@ export class DocumentProcessingService {
     if (comparison && !comparison.selections.some(s => s.evidenceId === selection.evidenceId && s.extractionId === selection.extractionId && selection.passageIndexes.every(i => s.passageIndexes.includes(i)))) throw new Error("Comparison anchor is outside scope.");
     const schemaSnapshot = operation === "knowledge-extraction.v1" ? await this.activeSchema() : undefined;
     if (schemaSnapshot && (!this.options.workspaceId || !resolved.provenanceEventIds?.length)) throw new Error("Knowledge extraction requires workspace and source provenance.");
-    const promptVersion = parsed.promptVersion ?? "knowledge-extraction-prompt.v2";
+    const promptVersion = requestedPromptVersion ?? "knowledge-extraction-prompt.v2";
     const systemPrompt = comparison ? crossCaseSystemPrompt : schemaSnapshot ? extractionSystemPrompt(schemaSnapshot, promptVersion) : summarySystemPrompt;
     const promptBinding = schemaSnapshot ? { promptVersion, promptHash: hash(systemPrompt) } : undefined;
     const inputText = comparison ? JSON.stringify({ question: comparison.question, context: comparison.context }) : JSON.stringify({ evidenceId: resolved.evidenceId, extractionId: resolved.extractionId,
