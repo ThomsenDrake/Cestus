@@ -68,6 +68,23 @@ async function selectAndPreview() {
 afterEach(() => vi.unstubAllGlobals());
 
 describe("DocumentProcessingPanel", () => {
+  it("shows the pinned Mistral handling terms before approving the transfer", async () => {
+    backend({ manifest: { ...manifest, provider: "mistral-chat.v1", operation: "knowledge-extraction.v1", destination: {
+      endpoint: "https://api.mistral.ai/v1/chat/completions", model: "mistral-small-2603",
+      inputUsdPerMillion: 0.15, outputUsdPerMillion: 0.60,
+      mistral: { processingLocation: "Mistral global inference: no processing-location commitment.",
+        retention: "Mistral default API retention: 30 rolling days.", pricingUrl: "https://docs.mistral.ai/inference/pricing",
+        reasoningEffort: "none", responseModelIds: ["mistral-small-2603"] }
+    } } });
+    mount();
+    await selectAndPreview();
+    const approval = screen.getByRole("region", { name: "Exact transfer approval" });
+    expect(approval).toHaveTextContent("https://api.mistral.ai/v1/chat/completions");
+    expect(approval).toHaveTextContent("no processing-location commitment");
+    expect(approval).toHaveTextContent("30 rolling days");
+    expect(approval).toHaveTextContent("Published prices");
+  });
+
   it("requires exact selection, a user budget, approval and a separate run action", async () => {
     const api = backend(); mount();
     expect(screen.getByRole("button", { name: "Preview exact transfer" })).toBeDisabled();

@@ -195,6 +195,7 @@ function ProcessingUsage({ manifest }: { manifest: DocumentProcessingManifest })
   </>;
   return <>
     <p>{manifest.resolved.passages.length} passages · {manifest.inputBytes} input bytes including instructions · at most {manifest.inputTokenUpperBound} input tokens and {manifest.maxOutputTokens} output tokens.</p>
-    <p>Maximum estimated cost: ${manifest.maximumEstimatedUsd.toFixed(6)} · Budget: ${manifest.budgetUsd}. Operator-supplied prices: ${manifest.destination.inputUsdPerMillion} input / ${manifest.destination.outputUsdPerMillion} output per million tokens. Verify pricing with the provider; actual charges depend on provider accounting.</p>
+    <p>Maximum estimated cost: ${manifest.maximumEstimatedUsd.toFixed(6)} · Budget: ${manifest.budgetUsd}. {manifest.destination.mistral ? "Published prices" : "Operator-supplied prices"}: ${manifest.destination.inputUsdPerMillion} input / ${manifest.destination.outputUsdPerMillion} output per million tokens. Verify pricing with the provider; actual charges depend on provider accounting.</p>
+    {manifest.destination.mistral && <p>{manifest.destination.mistral.processingLocation} {manifest.destination.mistral.retention}</p>}
   </>;
 }
