@@ -1,4 +1,5 @@
 import type { CaseComparisonContext } from "../../ontology/src/case-comparison.js";
+import { createHash } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -72,6 +73,93 @@ async function fixture(options: { delay?: number; timeout?: number; content?: st
 }
 
 describe("bounded external document processing (synthetic loopback protocol tests)", () => {
+  it("binds the default or focused extraction prompt to its exact preview and approval receipts", async () => {
+    const f = await fixture();
+    const input = { operation: "knowledge-extraction.v1", selection, budgetUsd: 0.05 } as const;
+    const v2 = await f.service.preview(input, actor);
+    expect(v2.manifest).toMatchObject({
+      promptVersion: "knowledge-extraction-prompt.v2",
+      promptHash: "sha256:bd547c808728931bc17275235837ce5d51e7d9eb2c3197ae03d3378802875f20"
+    });
+    const v3 = await f.service.preview({ ...input, promptVersion: "knowledge-extraction-prompt.v3" }, actor);
+    const binding = {
+      promptVersion: "knowledge-extraction-prompt.v3",
+      promptHash: "sha256:5bb8ee39719430b38f07d99984db88ec9aa3f4e27eedb7e84e02949119b604fd"
+    };
+    expect(v3.manifest).toMatchObject(binding);
+    expect(`sha256:${createHash("sha256").update(v3.manifest.systemPrompt).digest("hex")}`).toBe(binding.promptHash);
+    expect(v3.manifest.systemPrompt).toContain("at most 6 proposals total.");
+    expect(v3.manifest.systemPrompt).toContain("Place entity proposals first");
+    expect(v3.manifest.systemPrompt).toContain("using the shortest exact substring");
+    expect(v3.manifest).toMatchObject({ inputTokenUpperBound: Buffer.byteLength(v3.manifest.systemPrompt) + Buffer.byteLength(v3.manifest.inputText) + 512 });
+    await f.service.approve({ manifestHash: v3.manifestHash }, actor);
+    expect((await f.service.get(v2.invocationId, actor)).state).toBe("awaiting_approval");
+    f.reopenLedger();
+    const reopened = createDocumentProcessingService(f.dependencies);
+    expect(await reopened.previewDetails(v3.invocationId, actor)).toMatchObject({ manifest: binding, state: "queued" });
+    expect((await f.dependencies.ledger.readStream(`document_processing_${v3.invocationId}`)).map(e => ({ type: e.type, payload: e.payload }))).toMatchObject([
+      { type: "document.processing.previewed", payload: { manifestHash: v3.manifestHash, ...binding } },
+      { type: "document.processing.approved", payload: { manifestHash: v3.manifestHash, approvedBy: actor.id, ...binding } }
+    ]);
+    expect(f.requestCount()).toBe(0);
+  });
+
+  it("does not queue a mismatched prompt approval even when the manifest hash matches", async () => {
+    const f = await fixture();
+    const preview = await f.service.preview({ operation: "knowledge-extraction.v1", promptVersion: "knowledge-extraction-prompt.v3", selection, budgetUsd: 0.05 }, actor);
+    const streamId = `document_processing_${preview.invocationId}`;
+    const [record] = await f.ledger.readStream(streamId);
+    await f.ledger.append({ streamId, type: "document.processing.approved", version: 1, context: record!.context,
+      payload: { invocationId: preview.invocationId, manifestHash: preview.manifestHash, approvedBy: actor.id,
+        promptVersion: "knowledge-extraction-prompt.v3", promptHash: `sha256:${"c".repeat(64)}` }
+    }, { expectedNextSequence: 2 });
+    await expect(f.service.run(preview.invocationId, actor)).rejects.toThrow(/queued/);
+    expect(f.requestCount()).toBe(0);
+  });
+
+  it("keeps the v3 prompt on a fresh history retry when the request omits the prompt version", async () => {
+    const f = await fixture();
+    const input = { operation: "knowledge-extraction.v1", selection, budgetUsd: 0.05 } as const;
+    const original = await f.service.preview({ ...input, promptVersion: "knowledge-extraction-prompt.v3" }, actor);
+    await f.service.cancel(original.invocationId, actor);
+    const retryInput = { ...input, retryOf: original.invocationId };
+    const retry = await f.service.preview(retryInput, actor);
+    expect(retry.manifest).toMatchObject({
+      promptVersion: "knowledge-extraction-prompt.v3",
+      promptHash: original.manifest.promptHash,
+      retryOf: original.invocationId
+    });
+    expect(retry.manifestHash).not.toBe(original.manifestHash);
+    await expect(f.service.run(retry.invocationId, actor)).rejects.toThrow(/queued/);
+    await expect(f.service.preview({ ...retryInput, promptVersion: "knowledge-extraction-prompt.v2" }, actor))
+      .rejects.toThrow(/retry.*prompt version/i);
+    expect(f.requestCount()).toBe(0);
+  });
+
+  it("rejects an extraction prompt version on non-extraction previews", async () => {
+    const f = await fixture();
+    await expect(f.service.preview({ selection, budgetUsd: 0.05, promptVersion: "knowledge-extraction-prompt.v3" }, actor)).rejects.toThrow(/only.*extraction/i);
+    expect(await f.ledger.readAll()).toEqual([]);
+    expect(f.requestCount()).toBe(0);
+  });
+
+  it("can still approve a legacy v2 extraction preview without prompt metadata in its receipt", async () => {
+    const f = await fixture();
+    const current = await f.service.preview({ operation: "knowledge-extraction.v1", selection, budgetUsd: 0.05 }, actor);
+    const [record] = await f.ledger.readStream(`document_processing_${current.invocationId}`);
+    const invocationId = "inv_legacy_v2";
+    const legacy = { ...current.manifest, invocationId };
+    delete legacy.promptHash;
+    const { contentHash: manifestHash } = await f.dependencies.derivativeStore.put(Buffer.from(JSON.stringify(legacy)));
+    const streamId = `document_processing_${invocationId}`;
+    await f.ledger.append({ streamId, type: "document.processing.previewed", version: 1, context: record!.context,
+      payload: { invocationId, manifestHash, selection }
+    }, { expectedNextSequence: 1 });
+    expect(await f.service.approve({ manifestHash }, actor)).toMatchObject({ invocationId, state: "queued" });
+    expect((await f.ledger.readStream(streamId)).at(-1)?.payload).toEqual({ invocationId, manifestHash, approvedBy: actor.id });
+    expect(f.requestCount()).toBe(0);
+  });
+
   it("classifies truncated generic chat output before parsing the cut-off JSON", async () => {
     const f = await fixture({ respond: response => response.end(JSON.stringify({
       choices: [{ finish_reason: "length", message: { content: '{"summary":"cut off' } }],
