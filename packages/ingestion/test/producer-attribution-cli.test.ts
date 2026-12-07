@@ -36,6 +36,14 @@ it("previews, applies, and replays one guarded SQLite producer decision without 
     const applied = await runProducerAttributionCli([...args, "--apply", "--expected-revision", "2"]);
     expect(applied).toMatchObject({ revision: 2, revisionAfter: 4, helixRebuildRequired: true });
     expect(applied.eventIds).toHaveLength(2);
+    const competing = [...args];
+    competing[competing.indexOf("--decision-id") + 1] = "decision_other_operator";
+    await expect(runProducerAttributionCli([...competing, "--apply", "--expected-revision", "2"]))
+      .rejects.toThrow(/revision changed/);
+    await expect(runProducerAttributionCli([...competing, "--dry-run"]))
+      .resolves.toMatchObject({ revision: 4, eventIds: [], helixRebuildRequired: true });
+    await expect(runProducerAttributionCli([...competing, "--apply", "--expected-revision", "4"]))
+      .resolves.toMatchObject({ revision: 4, revisionAfter: 4, eventIds: [], helixRebuildRequired: true });
     await expect(runProducerAttributionCli([...base, JSON.stringify(assignments.toReversed()), "--apply", "--expected-revision", "2"]))
       .resolves.toMatchObject({ revision: 4, revisionAfter: 4, eventIds: applied.eventIds });
     const reopened = new SQLiteEventLedger(ledgerPath, { readOnly: true });

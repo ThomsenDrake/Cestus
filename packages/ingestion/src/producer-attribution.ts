@@ -49,7 +49,7 @@ export async function attributeSourceProducers(
   if (receipt.some(event => event.payload.decisionDigest !== decisionDigest)) {
     throw new ProducerAttributionError("Producer attribution decision was already recorded with different content.");
   }
-  const { agencies, byCollection, registrations } = projectIngestionProducers(events);
+  const { agencies, attributions, byCollection, registrations } = projectIngestionProducers(events);
   const names = new Map([...agencies].map(([id, agency]) => [id, agency.producer.name]));
   const linkCounts = new Map<string, number>();
   const sequences = new Map<string, number>();
@@ -88,12 +88,14 @@ export async function attributeSourceProducers(
       status: existing ? "already-attributed" : "pending" };
   });
   const result = { decisionId, revision, revisionAfter: revision, assignments: summary,
-    eventIds: receipt.map(event => event.id), helixRebuildRequired: receipt.length > 0 };
+    eventIds: receipt.map(event => event.id),
+    helixRebuildRequired: assignments.some(({ sourceCollectionId }) => attributions.has(sourceCollectionId)) };
   if (receipt.length && pending.length) throw new ProducerAttributionError("Producer attribution receipt is incomplete.");
-  if (options.dryRun || pending.length === 0) return result;
+  if (options.dryRun || receipt.length) return result;
   if (options.expectedRevision !== undefined && options.expectedRevision !== revision) {
     throw new ProducerAttributionError("Ledger revision changed; review a new dry run before applying.");
   }
+  if (pending.length === 0) return result;
   if (!hasAtomicAppendBatch(ledger)) throw new ProducerAttributionError("Producer attribution requires atomic ledger writes.");
   const committed = await ledger.appendBatch(pending, {
     decisionId,
