@@ -102,6 +102,12 @@ const mistralCompletionResponseSchema = chatCompletionResponseSchema.extend({
   })])
 });
 const requestTagsSchema = z.array(nonEmptySecretSafeTextSchema).max(20);
+export class ChatResponseError extends ProviderInvocationError {
+  constructor(readonly code: "provider-envelope-json" | "provider-envelope" | "provider-finish-reason" |
+    "provider-truncated" | "provider-model" | "provider-empty-content" | "provider-usage") {
+    super("invalid-response");
+  }
+}
 const reasoningEffortSchema = z.enum(["none", "low", "high"]);
 const temperatureSchema = z.number().finite().min(0).max(2);
 
@@ -223,26 +229,31 @@ export class OpenAICompatibleChatProvider implements ModelProviderAdapter {
       if (error instanceof ProviderInvocationError) throw error;
       // Response.json() reports SyntaxError only after a complete body was read;
       // network/abort/decompression errors do not establish remote completion.
-      throw new ProviderInvocationError(error instanceof SyntaxError ? "invalid-response" : "completion-unknown");
+      if (error instanceof SyntaxError) throw new ChatResponseError("provider-envelope-json");
+      throw new ProviderInvocationError("completion-unknown");
     }
 
     const parsedResponse = (this.mistral ? mistralCompletionResponseSchema : chatCompletionResponseSchema).safeParse(responseJson);
     if (!parsedResponse.success) {
-      throw new ProviderInvocationError("invalid-response");
+      if (parsedResponse.error.issues.some(({ path }) => path[0] === "choices" && path[1] === 0 && path[2] === "finish_reason")) {
+        const reason = (responseJson as { choices?: { finish_reason?: unknown }[] }).choices?.[0]?.finish_reason;
+        throw new ChatResponseError(reason === "length" || reason === "model_length" ? "provider-truncated" : "provider-finish-reason");
+      }
+      throw new ChatResponseError(parsedResponse.error.issues.some(({ path }) => path[0] === "usage") ? "provider-usage" : "provider-envelope");
     }
 
     if (this.mistral && (typeof parsedResponse.data.model !== "string" || !this.mistral.responseModelIds.includes(parsedResponse.data.model))) {
-      throw new ProviderInvocationError("invalid-response");
+      throw new ChatResponseError("provider-model");
     }
     const content = parsedResponse.data.choices[0]?.message.content;
     const outputText = Array.isArray(content) ? content.flatMap(block => block.type === "text" ? [block.text] : []).join("") : content;
     if (!outputText) {
-      throw new ProviderInvocationError("invalid-response");
+      throw new ChatResponseError("provider-empty-content");
     }
     const usage = parsedResponse.data.usage;
     if (this.requireUsage && (!Number.isSafeInteger(usage?.prompt_tokens) || !Number.isSafeInteger(usage?.completion_tokens) ||
       usage!.prompt_tokens! < 0 || usage!.completion_tokens! < 0)) {
-      throw new ProviderInvocationError("invalid-response");
+      throw new ChatResponseError("provider-usage");
     }
 
     return Object.freeze({
