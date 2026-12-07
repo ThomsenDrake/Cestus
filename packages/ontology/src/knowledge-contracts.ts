@@ -195,7 +195,7 @@ function isStandaloneNumberToken(quote: string, start: number, end: number): boo
   if (/[\p{L}\p{N}_,\-]/u.test(before)) return false;
   if (before === "." && /\d/u.test(quote[start - 2] ?? "")) return false;
   if (/[\p{L}\p{N}_\-]/u.test(after)) return false;
-  if (after === "," && /\d/u.test(quote[end + 1] ?? "")) return false;
+  if (after === "," && /^\s*\d/u.test(quote.slice(end + 1))) return false;
   if (after === "." && /\d/u.test(quote[end + 1] ?? "")) return false;
   return true;
 }
