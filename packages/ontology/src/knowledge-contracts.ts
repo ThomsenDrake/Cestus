@@ -88,6 +88,9 @@ export const knowledgePayloadSchemas = {
   "knowledge.reviewed": z.object({ assertionId: id, proposalEventId: id, action: z.enum(["accept", "reject", "withdraw", "supersede", "dispute"]), rationale: text, replacementId: id.optional(), decisionId: id }).strict(),
   "knowledge.mention.bound": z.object({ mentionId: id, entityId: z.string().regex(/^ent_[a-zA-Z0-9_-]+$/), entityType: id, label: text, assertionId: id, previousEntityId: id.nullable(), rationale: text, decisionId: id }).strict(),
   "knowledge.source.lineage": z.object({ evidenceId: id, originId: id, independence: z.enum(["independent", "derived", "unknown"]), rationale: text }).strict(),
+  "knowledge.numeric_date_order.set": z.object({
+    workspaceId: id, decisionId: id, order: z.enum(["unambiguous-only", "month-day"]), rationale: text
+  }).strict(),
   /**
    * Workspace gate for local literal extraction. `externalProviders` is fixed:
    * this event cannot authorize a provider call. External processing stays on
