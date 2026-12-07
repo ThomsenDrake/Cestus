@@ -72,6 +72,17 @@ async function fixture(options: { delay?: number; timeout?: number; content?: st
 }
 
 describe("bounded external document processing (synthetic loopback protocol tests)", () => {
+  it("classifies truncated generic chat output before parsing the cut-off JSON", async () => {
+    const f = await fixture({ respond: response => response.end(JSON.stringify({
+      choices: [{ finish_reason: "length", message: { content: '{"summary":"cut off' } }],
+      usage: { prompt_tokens: 100, completion_tokens: 512 }
+    })) });
+    const preview = await f.approve();
+    expect(await f.service.run(preview.invocationId, actor)).toMatchObject({
+      state: "failed", reason: "invalid-output", failureDiagnostic: { code: "provider-truncated" }
+    });
+  });
+
   it("notifies the graph after durable preview and approval without sending", async () => {
     const f = await fixture();
     const revisions: number[] = [];

@@ -80,6 +80,7 @@ const nonEmptySecretSafeTextSchema = z.string().min(1).superRefine((value, ctx) 
 
 const chatCompletionResponseSchema = z.object({
   choices: z.array(z.object({
+    finish_reason: z.unknown().optional(),
     message: z.object({
       content: nonEmptySecretSafeTextSchema
     }).passthrough()
@@ -110,6 +111,10 @@ export class ChatResponseError extends ProviderInvocationError {
 }
 const reasoningEffortSchema = z.enum(["none", "low", "high"]);
 const temperatureSchema = z.number().finite().min(0).max(2);
+
+function isTruncatedFinishReason(reason: unknown): boolean {
+  return reason === "length" || reason === "model_length";
+}
 
 export class OpenAICompatibleChatProvider implements ModelProviderAdapter {
   private readonly descriptor: ProviderDescriptor;
@@ -237,15 +242,17 @@ export class OpenAICompatibleChatProvider implements ModelProviderAdapter {
     if (!parsedResponse.success) {
       if (parsedResponse.error.issues.some(({ path }) => path[0] === "choices" && path[1] === 0 && path[2] === "finish_reason")) {
         const reason = (responseJson as { choices?: { finish_reason?: unknown }[] }).choices?.[0]?.finish_reason;
-        throw new ChatResponseError(reason === "length" || reason === "model_length" ? "provider-truncated" : "provider-finish-reason");
+        throw new ChatResponseError(isTruncatedFinishReason(reason) ? "provider-truncated" : "provider-finish-reason");
       }
       throw new ChatResponseError(parsedResponse.error.issues.some(({ path }) => path[0] === "usage") ? "provider-usage" : "provider-envelope");
     }
 
+    const choice = parsedResponse.data.choices[0];
+    if (isTruncatedFinishReason(choice?.finish_reason)) throw new ChatResponseError("provider-truncated");
     if (this.mistral && (typeof parsedResponse.data.model !== "string" || !this.mistral.responseModelIds.includes(parsedResponse.data.model))) {
       throw new ChatResponseError("provider-model");
     }
-    const content = parsedResponse.data.choices[0]?.message.content;
+    const content = choice?.message.content;
     const outputText = Array.isArray(content) ? content.flatMap(block => block.type === "text" ? [block.text] : []).join("") : content;
     if (!outputText) {
       throw new ChatResponseError("provider-empty-content");
