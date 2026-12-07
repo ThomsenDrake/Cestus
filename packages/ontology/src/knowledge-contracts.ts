@@ -144,6 +144,14 @@ export function findQuotedExactNumbers(quote: string): QuotedExactNumber[] {
 }
 
 function readNumberPrefix(quote: string, bodyStart: number): { start: number; sign: "" | "+" | "-" } {
+  let marker = bodyStart - 1;
+  while (/[ \t\u00a0\u202f]/u.test(quote[marker] ?? "")) marker--;
+  const signedDollar = quote[marker - 1];
+  const beforeSignedDollar = quote[marker - 2] ?? "";
+  if (quote[marker] === "$" && (signedDollar === "+" || signedDollar === "-") &&
+      !isNumberGlue(beforeSignedDollar) && beforeSignedDollar !== "$") {
+    return { start: marker - 1, sign: signedDollar };
+  }
   let start = bodyStart;
   let sign: "" | "+" | "-" = "";
   const takeDollar = () => {
