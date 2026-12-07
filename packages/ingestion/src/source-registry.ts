@@ -1,6 +1,7 @@
 import type { z } from "zod";
 import { actorRefSchema, type AppendableKnowledgeEvent, type IngestionProducer, type KnowledgeEventOf } from "../../ontology/src/contracts.js";
 import type { EventLedger } from "../../ontology/src/event-ledger.js";
+import { attributeSourceProducers, type ProducerAttributionRequest } from "./producer-attribution.js";
 
 type ActorRef = z.infer<typeof actorRefSchema>;
 
@@ -27,6 +28,10 @@ export interface UpdateSourceLabelInput {
 
 export class IngestionSourceRegistry {
   constructor(private readonly dependencies: IngestionSourceRegistryDependencies) {}
+
+  attributeProducers(input: ProducerAttributionRequest, options?: { dryRun?: boolean; expectedRevision?: number }) {
+    return attributeSourceProducers(this.dependencies.ledger, this.dependencies.actor, input, options);
+  }
 
   async registerLocalSource(input: RegisterLocalSourceInput): Promise<KnowledgeEventOf<"ingestion.source.registered">> {
     const streamId = this.streamId(input.sourceCollectionId);

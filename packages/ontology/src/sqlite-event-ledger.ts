@@ -134,7 +134,7 @@ export class SQLiteEventLedger implements PrecommitGuardedEventLedger {
       transactionOpen = true;
       const receipt = this.db.prepare(
         "SELECT content_fingerprint, event_ids_json FROM ontology_decisions WHERE decision_id = ?"
-      ).get(options.decisionId) as { content_fingerprint: string; event_ids_json: string } | undefined;
+      ).get(prepared.receiptKey) as { content_fingerprint: string; event_ids_json: string } | undefined;
       if (receipt) {
         if (receipt.content_fingerprint !== fingerprint) {
           throw new ConcurrencyConflictError("Concurrency conflict: decision identity already has different content.");
@@ -162,7 +162,7 @@ export class SQLiteEventLedger implements PrecommitGuardedEventLedger {
         }
       }
       const committed = prepared.events.map((event, ordinal) => {
-        const id = linked ? guardedDecisionEventId(options.decisionId, ordinal) : eventId();
+        const id = linked ? guardedDecisionEventId(prepared.receiptKey, ordinal) : eventId();
         const result = validateKnowledgeEvent({ ...event, id, sequence: this.nextSequence(event.streamId) });
         if (!result.success) throw new Error(`Invalid knowledge event: ${result.error.message}`);
         const stored = cloneSnapshot(result.data);
@@ -173,7 +173,7 @@ export class SQLiteEventLedger implements PrecommitGuardedEventLedger {
         return stored;
       });
       this.db.prepare(`INSERT INTO ontology_decisions (decision_id, content_fingerprint, event_ids_json)
-        VALUES (?, ?, ?)`).run(options.decisionId, fingerprint, JSON.stringify(committed.map((event) => event.id)));
+        VALUES (?, ?, ?)`).run(prepared.receiptKey, fingerprint, JSON.stringify(committed.map((event) => event.id)));
       assertSynchronousPrecommitGuard(precommitGuard);
       this.db.exec("COMMIT");
       transactionOpen = false;

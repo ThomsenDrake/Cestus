@@ -211,7 +211,7 @@ function bridgeVerifier(scope: InvestigativeReadScope, events: readonly Knowledg
   const originals = new Map<string, Extract<KnowledgeEvent, { type: "evidence.ingested" }>>();
   type Producer = Pick<BridgeSource, "sourceCollectionId" | "agencyId" | "agency" | "sourceEventIds">;
   const productions = new Map<string, Map<string, Map<string, Producer>>>();
-  const { agencies, byLink } = projectIngestionProducers(events);
+  const { agencies, byLink, attributions } = projectIngestionProducers(events);
   const registrationIds = new Map<string, string>();
   const extractions = new Map<string, Extract<KnowledgeEvent, { type: "ingestion.parse.completed" }>>();
   for (const event of events) {
@@ -229,7 +229,9 @@ function bridgeVerifier(scope: InvestigativeReadScope, events: readonly Knowledg
       const collections = byHash.get(contentHash) ?? new Map<string, Producer>();
       if (!collections.has(sourceCollectionId)) collections.set(sourceCollectionId, {
         sourceCollectionId, agencyId: producer.agencyId, agency: producer.name,
-        sourceEventIds: [registrationId, agencyRegistrationId, event.id]
+        sourceEventIds: [...new Set([
+          registrationId, agencyRegistrationId, attributions.get(sourceCollectionId)?.id ?? registrationId, event.id
+        ])]
       });
       byHash.set(contentHash, collections);
       productions.set(evidenceId, byHash);
