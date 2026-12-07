@@ -401,10 +401,20 @@ export function containsCredentialShapedEvidenceText(value: string): boolean {
   return canonicalCredentialShapedPattern.test(value) || commonSecretValuePattern.test(value);
 }
 
-export function intersectsCredentialShapedEvidenceText(value: string, start: number, end: number): boolean {
-  return [canonicalCredentialShapedPattern, commonSecretValuePattern].some(pattern =>
-    Array.from(value.matchAll(new RegExp(pattern.source, "gi"))).some(match =>
-      match.index < end && match.index + match[0].length > start));
+export function credentialShapedEvidenceRegions(value: string): { start: number; end: number }[] {
+  const regions: { start: number; end: number }[] = [];
+  for (const match of value.matchAll(new RegExp(canonicalCredentialShapedPattern.source, "gi"))) {
+    let end = match.index + match[0].length;
+    const previous = regions.at(-1);
+    if (previous && previous.end >= end) continue;
+    while (end < value.length && !/[\r\n\u0085\u2028\u2029]/u.test(value[end]!)) end += 1;
+    if (previous && previous.end > match.index) previous.end = end;
+    else regions.push({ start: match.index, end });
+  }
+  for (const match of value.matchAll(new RegExp(commonSecretValuePattern.source, "gi"))) {
+    regions.push({ start: match.index, end: match.index + match[0].length });
+  }
+  return regions;
 }
 
 function compareCodeUnits(left: string, right: string): number {
