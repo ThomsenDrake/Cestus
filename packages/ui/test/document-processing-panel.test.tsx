@@ -26,8 +26,9 @@ const manifest: DocumentProcessingManifest = {
 const preview = { invocationId: "inv_test", manifestHash: "sha256:manifest", manifest };
 const job = (state: DocumentProcessingJob["state"]): DocumentProcessingJob => ({ invocationId: "inv_test", manifestHash: preview.manifestHash, selection, state, createdAt: "2026-09-05T12:00:00Z" });
 
-function backend(options: { ready?: boolean; transport?: "codex-chatgpt"; initialState?: DocumentProcessingJob["state"]; failureDiagnostic?: DocumentProcessingJob["failureDiagnostic"]; deferRun?: boolean; manifest?: DocumentProcessingManifest; output?: unknown; mistralReasoningEfforts?: readonly string[] } = {}) {
-  let jobs = options.initialState ? [{ ...job(options.initialState), ...(options.failureDiagnostic ? { failureDiagnostic: options.failureDiagnostic } : {}) }] : [];
+function backend(options: { ready?: boolean; transport?: "codex-chatgpt"; initialState?: DocumentProcessingJob["state"]; failureDiagnostic?: DocumentProcessingJob["failureDiagnostic"]; deferRun?: boolean; manifest?: DocumentProcessingManifest; output?: unknown; mistralReasoningEfforts?: readonly string[]; canRetainRejectedOutput?: true; rejectedAnswer?: string } = {}) {
+  let jobs = options.initialState ? [{ ...job(options.initialState), ...(options.failureDiagnostic ? { failureDiagnostic: options.failureDiagnostic } : {}),
+    ...(options.rejectedAnswer ? { rejectedOutputHash: "sha256:rejected" } : {}) }] : [];
   let finishRun: (() => void) | undefined;
   const fetch = vi.fn(async (path: string, init?: RequestInit) => {
     const route = path.replace("/api/document-processing", "");
@@ -36,11 +37,13 @@ function backend(options: { ready?: boolean; transport?: "codex-chatgpt"; initia
     if (path === "/api/ontology/knowledge") value = { revision: 9 };
     else if (path === "/api/ontology/import-provider") value = { ok: true };
     else if (route === "/readiness") value = { ready: options.ready ?? true, transport: options.transport, destination: options.manifest?.destination,
-      mistralReasoningEfforts: options.mistralReasoningEfforts, message: options.ready === false ? "Provider missing. No fallback provider is selected." : "Provider configured. No request sent." };
+      mistralReasoningEfforts: options.mistralReasoningEfforts, canRetainRejectedOutput: options.canRetainRejectedOutput,
+      message: options.ready === false ? "Provider missing. No fallback provider is selected." : "Provider configured. No request sent." };
     else if (route === "/jobs") value = { jobs };
     else if (route === "/preview") {
       jobs = [job("awaiting_approval")];
-      value = { ...preview, manifest: { ...(options.manifest ?? manifest), ...(body.retryOf ? { retryOf: body.retryOf } : {}) } };
+      value = { ...preview, manifest: { ...(options.manifest ?? manifest), ...(body.retryOf ? { retryOf: body.retryOf } : {}),
+        ...(body.retainRejectedOutput ? { retainRejectedOutput: true } : {}) } };
     } else if (route === "/approve") { jobs = [job("queued")]; value = jobs[0]; }
     else if (route.endsWith("/run")) {
       jobs = [job("running")];
@@ -49,6 +52,7 @@ function backend(options: { ready?: boolean; transport?: "codex-chatgpt"; initia
       value = jobs[0];
     } else if (route.endsWith("/cancel")) { jobs = [job("uncertain")]; value = jobs[0]; }
     else if (route.endsWith("/preview")) value = { ...preview, manifest: options.manifest ?? manifest };
+    else if (route.endsWith("/rejected-output")) value = { text: options.rejectedAnswer };
     else if (route.endsWith("/output")) value = options.output ?? { invocationId: "inv_test", model: "example-model", proposalState: "unreviewed", output: {
       summary: '<img src=x onerror="alert(1)">', citations: [{ passageIndex: 1, quote: "second" }]
     } };
@@ -74,6 +78,30 @@ describe("DocumentProcessingPanel", () => {
     mount();
     expect(await screen.findByText("Validation failure: output-schema · proposal index 0 · value · invalid_union")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Read result/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Read rejected answer/ })).not.toBeInTheDocument();
+  });
+
+  it("views the retained rejected answer as inert text without sending or importing", async () => {
+    const text = '<img src=x onerror="alert(1)">';
+    const api = backend({ initialState: "failed", rejectedAnswer: text });
+    mount();
+    fireEvent.click(await screen.findByRole("button", { name: "Read rejected answer inv_test" }));
+    const answer = await screen.findByRole("region", { name: "Rejected model answer" });
+    expect(answer).toHaveTextContent(text);
+    expect(answer.querySelector("img")).toBeNull();
+    expect(screen.queryByRole("button", { name: /Import proposals/ })).not.toBeInTheDocument();
+    expect(api.mutations()).toHaveLength(0);
+  });
+
+  it("shows the opt-in in the exact transfer preview", async () => {
+    const api = backend({ canRetainRejectedOutput: true });
+    mount();
+    const checkbox = await screen.findByRole("checkbox", { name: /Keep rejected model answers/ });
+    expect(checkbox).not.toBeChecked();
+    fireEvent.click(checkbox);
+    await selectAndPreview();
+    expect(screen.getByRole("region", { name: "Exact transfer approval" })).toHaveTextContent(/Retain rejected model answer locally/);
+    expect(api.mutations()).toEqual([[expect.stringMatching(/\/preview$/), expect.objectContaining({ body: expect.stringContaining('"retainRejectedOutput":true') })]]);
   });
 
   it("shows the grounding reason and cited passage indexes for a rejected job", async () => {
