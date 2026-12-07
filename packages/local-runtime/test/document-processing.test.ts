@@ -441,6 +441,7 @@ describe("schema-aware knowledge extraction through synthetic loopback transport
     ["dollar unit", { type: "number", value: 1234.5, unit: "USD" }, "$1,234.50", "completed", "dollar-usd"],
     ["dollar amount followed by a comma", { type: "number", value: 100, unit: "USD" }, "$100, including fees", "completed", "dollar-usd"],
     ["malformed digit grouping is not punctuation", { type: "number", value: 100, unit: "USD" }, "$100,12", "failed", "number-absent"],
+    ["spaced digit grouping is not punctuation", { type: "number", value: 12, unit: "USD" }, "$12, 500.00", "failed", "number-absent"],
     ["signed dollar with spacing", { type: "number", value: -17.5, unit: "USD" }, "-$ 17.50", "completed", "dollar-usd"],
     ["positive amount cannot match signed dollar", { type: "number", value: 17.5, unit: "USD" }, "-$ 17.50", "failed", "number-absent"],
     ["different number and missing unit", { type: "number", value: 1234 }, "$1,234.50", "failed", "number-absent"],
@@ -486,6 +487,7 @@ describe("schema-aware knowledge extraction through synthetic loopback transport
 
   it.each([
     ["Cost: $100", "$100", "completed"],
+    ["Cost: $12, 500.00", "$12", "failed"],
     ["Cost: $100 all-in", "$100", "failed"],
     ["Cost: $100 ALL", "$100", "failed"],
     ["Cost: $100\nCAD drawings", "$100", "completed"],
@@ -505,7 +507,7 @@ describe("schema-aware knowledge extraction through synthetic loopback transport
     ["Cost: -$100", "$100", "failed"]
   ])("checks currency around a citation in %s", async (source, quote, state) => {
     const fact = { kind: "fact", predicate: "amount", subjectMentionId: "actor",
-      value: { type: "number", value: quote.startsWith("-") ? -100 : 100, unit: "USD" }, citations: [{ passageIndex: 0, quote }] };
+      value: { type: "number", value: quote === "$12" ? 12 : quote.startsWith("-") ? -100 : 100, unit: "USD" }, citations: [{ passageIndex: 0, quote }] };
     const f = await fixture({ passage: `Violet Agency. ${source}`, content: JSON.stringify({ proposals: [entity, fact] }) });
     const preview = await f.service.preview({ operation: "knowledge-extraction.v1", selection, budgetUsd: 0.05 }, actor);
     await f.service.approve({ manifestHash: preview.manifestHash }, actor);
