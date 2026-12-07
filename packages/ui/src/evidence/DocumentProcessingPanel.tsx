@@ -13,7 +13,7 @@ const button = "max-w-full break-words rounded border border-[var(--console-line
 const field = "rounded border border-[var(--console-line)] bg-[var(--console-panel)] p-2";
 const base = "/api/document-processing";
 type Preview = { invocationId: string; manifestHash: string; manifest: DocumentProcessingManifest; warning?: string };
-type Readiness = { ready: boolean; message: string; transport?: "codex-chatgpt"; destination?: ProviderConfiguration; mistralReasoningEfforts?: readonly MistralReasoningEffort[] };
+type Readiness = { ready: boolean; message: string; transport?: "codex-chatgpt"; destination?: ProviderConfiguration; mistralReasoningEfforts?: readonly MistralReasoningEffort[]; canRetainRejectedOutput?: true };
 type Summary = { invocationId: string; model: string; proposalState: "unreviewed"; output: { summary: string; citations: { passageIndex: number; quote: string }[] } };
 type KnowledgeOutput = { schemaVersion: "knowledge-extraction.v1"; invocationId: string; model: string; promptVersion: string; output: { proposals: KnowledgeProposal[] } };
 type Props = { evidenceId: string; extraction: ExtractionArtifact; extractionHash: string };
@@ -41,8 +41,10 @@ function ProcessingSelection({ evidenceId, extraction, extractionHash }: Props) 
   const [budget, setBudget] = useState("");
   const [maxOutputTokens, setMaxOutputTokens] = useState(String(documentProcessingDefaultMaxOutputTokens));
   const [reasoningEffort, setReasoningEffort] = useState<MistralReasoningEffort | "">("");
+  const [retainRejectedOutput, setRetainRejectedOutput] = useState(false);
   const [preview, setPreview] = useState<Preview>();
   const [output, setOutput] = useState<Summary | KnowledgeOutput>();
+  const [rejectedOutput, setRejectedOutput] = useState<{ invocationId: string; text: string }>();
   const [imported, setImported] = useState<string>();
   const [error, setError] = useState<string>();
   const [busy, setBusy] = useState(false);
@@ -56,10 +58,11 @@ function ProcessingSelection({ evidenceId, extraction, extractionHash }: Props) 
     setJobs(visible);
     setPreview(current => current && visible.some(job => job.invocationId === current.invocationId) ? current : undefined);
     setOutput(current => current && visible.some(job => job.invocationId === current.invocationId) ? current : undefined);
+    setRejectedOutput(current => current && visible.some(job => job.invocationId === current.invocationId && job.rejectedOutputHash) ? current : undefined);
   }
   function failed(reason: unknown) {
     if (!mounted.current) return;
-    setError(message(reason)); setPreview(undefined); setOutput(undefined);
+    setError(message(reason)); setPreview(undefined); setOutput(undefined); setRejectedOutput(undefined);
   }
   useEffect(() => {
     mounted.current = true;
@@ -88,7 +91,7 @@ function ProcessingSelection({ evidenceId, extraction, extractionHash }: Props) 
   }
   async function makePreview(retry?: DocumentProcessingJob) {
     await action(async () => {
-      setPreview(undefined); setOutput(undefined);
+      setPreview(undefined); setOutput(undefined); setRejectedOutput(undefined);
       const original = retry ? (await request<Preview>(`/jobs/${encodeURIComponent(retry.invocationId)}/preview`)).manifest : undefined;
       const operation = original?.operation ?? "knowledge-extraction.v1";
       const value = await request<Preview>("/preview", {
@@ -98,7 +101,10 @@ function ProcessingSelection({ evidenceId, extraction, extractionHash }: Props) 
           budgetUsd: Number(budget),
           ...(original?.provider === "mistral-chat.v1" ? {} : { maxOutputTokens: Number(maxOutputTokens) })
         }),
-        ...(retry ? { retryOf: retry.invocationId } : readiness?.mistralReasoningEfforts && reasoningEffort ? { reasoningEffort } : {})
+        ...(retry ? { retryOf: retry.invocationId } : {
+          ...(readiness?.mistralReasoningEfforts && reasoningEffort ? { reasoningEffort } : {}),
+          ...(readiness?.canRetainRejectedOutput && retainRejectedOutput ? { retainRejectedOutput: true } : {})
+        })
       });
       await refresh();
       if (mounted.current) setPreview(value);
@@ -144,6 +150,10 @@ function ProcessingSelection({ evidenceId, extraction, extractionHash }: Props) 
             {readiness.mistralReasoningEfforts.map(effort => <option key={effort} value={effort}>{effort}</option>)}
           </select>
         </label>}
+        {readiness?.canRetainRejectedOutput && <label>
+          <input type="checkbox" checked={retainRejectedOutput} onChange={event => { setRetainRejectedOutput(event.target.checked); setPreview(undefined); }} />
+          {" "}Keep rejected model answers locally for human inspection
+        </label>}
       </div>}
       <button className={button} disabled={!selected.length || !validLimits} onClick={() => void makePreview()}>Preview exact transfer</button>
     </fieldset>
@@ -183,8 +193,17 @@ function ProcessingSelection({ evidenceId, extraction, extractionHash }: Props) 
           <button className={button} disabled={busy || hasRunning} onClick={() => void action(async () => { const value = await request<Preview>(`/jobs/${encodeURIComponent(job.invocationId)}/preview`); if (mounted.current) { setPreview(value); setOutput(undefined); } })}>Review saved transfer {job.invocationId}</button>
           {["awaiting_approval", "queued", "running"].includes(job.state) && <button className={button} disabled={busy} onClick={() => void action(async () => { await request(`/jobs/${encodeURIComponent(job.invocationId)}/cancel`, {}); await refresh(); })}>Cancel {job.invocationId}</button>}
           {job.state === "completed" && <button className={button} disabled={busy} onClick={() => void action(async () => { const value = await request<Summary | KnowledgeOutput>(`/jobs/${encodeURIComponent(job.invocationId)}/output`); if (mounted.current) { setOutput(value); setImported(undefined); } })}>Read result {job.invocationId}</button>}
+          {job.state === "failed" && job.rejectedOutputHash && <button className={button} disabled={busy} onClick={() => void action(async () => {
+            const value = await request<{ text: string }>(`/jobs/${encodeURIComponent(job.invocationId)}/rejected-output`);
+            if (mounted.current) setRejectedOutput({ invocationId: job.invocationId, text: value.text });
+          })}>Read rejected answer {job.invocationId}</button>}
           {["failed", "canceled", "uncertain"].includes(job.state) && <button className={button} disabled={busy || hasRunning || !readiness?.ready || !(readiness.mistralReasoningEfforts ? validBudget : validLimits)} onClick={() => void makePreview(job)}>{subscription ? "Prepare subscription retry" : "Prepare potentially billable retry"} {job.invocationId}</button>}
         </div>
+        {rejectedOutput?.invocationId === job.invocationId && <section aria-label="Rejected model answer">
+          <p>Untrusted model text. This answer failed validation and cannot be imported.</p>
+          <pre className="max-h-96 overflow-auto whitespace-pre-wrap break-words">{rejectedOutput.text}</pre>
+          <button className={button} onClick={() => setRejectedOutput(undefined)}>Hide rejected answer</button>
+        </section>}
       </article>)}
     </section>
     {output && <section aria-label="Unreviewed provider result" className="space-y-2 border border-[var(--console-line)] p-3">
@@ -217,5 +236,6 @@ function ProcessingUsage({ manifest }: { manifest: DocumentProcessingManifest })
     <p>{manifest.resolved.passages.length} passages · {manifest.inputBytes} input bytes including instructions · at most {manifest.inputTokenUpperBound} input tokens and {manifest.maxOutputTokens} output tokens.</p>
     <p>Maximum estimated cost: ${manifest.maximumEstimatedUsd.toFixed(6)} · Budget: ${manifest.budgetUsd}. {manifest.destination.mistral ? "Published prices" : "Operator-supplied prices"}: ${manifest.destination.inputUsdPerMillion} input / ${manifest.destination.outputUsdPerMillion} output per million tokens. Verify pricing with the provider; actual charges depend on provider accounting.</p>
     {manifest.destination.mistral && <p>Reasoning effort: {manifest.destination.mistral.reasoningEffort}. {manifest.destination.mistral.processingLocation} {manifest.destination.mistral.retention}</p>}
+    {manifest.retainRejectedOutput && <p>Retain rejected model answer locally if it passes the storage safety checks. The answer will not be importable.</p>}
   </>;
 }

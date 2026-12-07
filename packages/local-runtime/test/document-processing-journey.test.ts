@@ -1,5 +1,5 @@
 import { once } from "node:events";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -176,5 +176,31 @@ it("gates real production document transfer, preserves exact approval, and reope
     await recovered.request(`/api/document-processing/jobs/${retry.invocationId}/run`, {}, 409);
   }
   expect(bodies).toHaveLength(5);
+
+  if (process.platform !== "win32") {
+    vi.stubEnv("CESTUS_DOCUMENT_PROVIDER_TRANSPORT", "mistral");
+    vi.stubEnv("CESTUS_DOCUMENT_PROVIDER_MODEL", "mistral-small-2603");
+    const rejectedAnswer = '{"proposals":[],"unexpected":"synthetic rejected answer"}';
+    const realFetch = globalThis.fetch;
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation((url, init) =>
+      String(url) === "https://api.mistral.ai/v1/chat/completions"
+        ? Promise.resolve(Response.json({ model: "mistral-small-2603", usage: { prompt_tokens: 100, completion_tokens: 40 },
+          choices: [{ finish_reason: "stop", message: { content: rejectedAnswer } }] }))
+        : realFetch(url, init));
+    try {
+      const preview = await recovered.request("/api/document-processing/preview",
+        { ...previewInput, operation: "knowledge-extraction.v1", retainRejectedOutput: true });
+      await recovered.request("/api/document-processing/approve", { manifestHash: preview.manifestHash });
+      const result = await recovered.request(`/api/document-processing/jobs/${preview.invocationId}/run`, {});
+      expect(result).toMatchObject({ state: "failed", rejectedOutputHash: expect.stringMatching(/^sha256:/) });
+      const digest = result.rejectedOutputHash.slice(7);
+      expect(statSync(join(rootDir, "derivatives", "sha256", digest.slice(0, 2), digest)).mode & 0o777).toBe(0o600);
+      const rejectedPath = `/api/document-processing/jobs/${preview.invocationId}/rejected-output`;
+      expect((await realFetch(recovered.origin + rejectedPath)).status).toBe(401);
+      expect(await recovered.request(rejectedPath)).toEqual({ text: rejectedAnswer });
+    } finally {
+      fetch.mockRestore();
+    }
+  }
 
 });
