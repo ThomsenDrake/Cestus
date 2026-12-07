@@ -486,7 +486,7 @@ describe("schema-aware knowledge extraction through synthetic loopback transport
 
   it.each([
     ["Cost: $100", "$100", "completed"],
-    ["Cost: $100 all-in", "$100", "completed"],
+    ["Cost: $100 all-in", "$100", "failed"],
     ["Cost: $100 ALL", "$100", "failed"],
     ["Cost: $100\nCAD drawings", "$100", "completed"],
     ["CAD drawings\nCost: $100", "$100", "completed"],
@@ -494,6 +494,8 @@ describe("schema-aware knowledge extraction through synthetic loopback transport
     ["Cost: $100 CADmium", "$100", "completed"],
     ["Cost: USD $100", "$100", "completed"],
     ["Cost: CAD $100", "$100", "failed"],
+    ["Cost: Cad $100", "$100", "failed"],
+    ["Cost: $100 cad", "$100", "failed"],
     ["Cost: CAD -$100", "-$100", "failed"],
     ["Cost: C$100", "$100", "failed"],
     ["Cost: A$100", "$100", "failed"],
