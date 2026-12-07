@@ -1,26 +1,135 @@
+import { createHash } from "node:crypto";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { createFakeMountedWorkspace } from "../../ingestion/test/runtime-test-helpers.js";
-import { createIngestionRuntime } from "../../ingestion/src/runtime.js";
+import { createIngestionRuntime, runAfterLedgerCommit } from "../../ingestion/src/runtime.js";
 import { syntheticPdf } from "../../ingestion/test/fixtures/synthetic-pdf.js";
+import { InMemoryHelixGraphTransport } from "../../helix-contrib/src/index.js";
 import { GovernanceService } from "../../ontology/src/governance-service.js";
-import { readEvidenceContent, searchEvidence, resolveExternalDocumentSelection } from "../src/evidence-content.js";
+import { readOntologyWorkspaceFromHelix, syncLedgerToHelix } from "../../ontology/src/helix-adapter.js";
+import { createEvidenceExcerptCopy, readEvidenceContent, readEvidenceOriginal, searchEvidence, resolveExternalDocumentSelection, resolveKnowledgeCitation } from "../src/evidence-content.js";
+import { handleEvidenceHttpRoute } from "../src/evidence-http-routes.js";
+import { extractionArtifactSchema } from "../../ontology/src/extraction-contracts.js";
 const actor = { id: "actor_search", kind: "human" as const, label: "Synthetic search operator" };
 const roots: string[] = [];
 afterEach(() => { vi.restoreAllMocks(); roots.splice(0).forEach(root => rmSync(root, { recursive: true, force: true })); });
-async function prepared() {
+async function prepared(extra?: string) {
   const workspace = createFakeMountedWorkspace(); roots.push(workspace.rootDir);
   const sourceRoot = join(workspace.rootDir, "records"); mkdirSync(sourceRoot);
   writeFileSync(join(sourceRoot, "a.pdf"), syntheticPdf(["First page", { imageOnly: true }, "The marigold passage establishes a connection."]));
   writeFileSync(join(sourceRoot, "b.txt"), "The marigold passage appears in a second document.");
+  if (extra !== undefined) writeFileSync(join(sourceRoot, "c.txt"), extra);
   const runtime = createIngestionRuntime({ mountedWorkspace: workspace, actor });
   await runtime.registerSource({ sourceCollectionId: "src_search", label: "Synthetic", rootUri: `file://${sourceRoot}`, sourceRoot });
   const batch = { sourceCollectionId: "src_search", scanBatchId: "scan_search", importBatchId: "imp_search" };
   await runtime.dryRunScan(batch); await runtime.approveRawImport({ ...batch, approvedBy: actor.id }); await runtime.importApproved(batch); await runtime.runParseJobs({});
   return workspace;
 }
+it("blocks ordinary reads of an extraction containing flagged text even when it has clean text", async () => {
+  const workspace = await prepared("The program is active.\n\nPassword: synthetic-fixture");
+  const source = (await workspace.ledger.readAll()).findLast(event => event.type === "ingestion.parse.completed")!;
+  if (source.type !== "ingestion.parse.completed") throw new Error("Missing fixture extraction");
+  await expect(readEvidenceContent(workspace, actor, source.payload.evidenceId, source.payload.parseJobId))
+    .rejects.toThrow("Content requires credential-risk review");
+});
 const query = { q: "marigold passage", limit: 20, offset: 0 };
+const hash = (value: string) => `sha256:${createHash("sha256").update(value).digest("hex")}` as const;
+async function excerptFixture(clean = "Café program is active.") {
+  const flagged = "Password: synthetic-fixture";
+  const workspace = await prepared(`${clean}\n\n${flagged}`);
+  const events = await workspace.ledger.readAll();
+  const source = events.findLast(event => event.type === "ingestion.parse.completed")!;
+  if (source.type !== "ingestion.parse.completed") throw new Error("Missing fixture extraction");
+  const extractionHash = source.payload.outputHash as `sha256:${string}`;
+  const artifact = extractionArtifactSchema.parse(JSON.parse((await workspace.derivativeStore.get(extractionHash)).toString()));
+  function excerpt(text: string) {
+    const passageIndex = artifact.passages.findIndex(passage => passage.text.includes(text));
+    const passage = artifact.passages[passageIndex]!.text;
+    const startByte = Buffer.byteLength(passage.slice(0, passage.indexOf(text)));
+    return { passageIndex, startByte, endByte: startByte + Buffer.byteLength(text), passageHash: hash(passage), excerptHash: hash(text) };
+  }
+  return { workspace, clean, flagged, excerpt, events, input: { evidenceId: source.payload.evidenceId, extractionId: source.payload.parseJobId, extractionHash, excerpts: [excerpt("program is active.")] } };
+}
+async function markPublicSafe(workspace: Awaited<ReturnType<typeof prepared>>, evidenceId: string) {
+  const governance = new GovernanceService({ ledger: workspace.ledger, actor });
+  const policy = { policyId: "gov_policy_default", version: "0.1.0" };
+  await governance.classifyEvidence({ evidenceId, policy, classifier: { actorId: actor.id, kind: "human", label: actor.label }, tags: [{ tag: "public_safe", rationale: "Reviewed synthetic fixture", confidence: 1 }] });
+  await governance.reviewEvidenceGovernance({ evidenceId, policy, reviewedBy: actor.id, decisions: [{ tag: "public_safe", action: "affirm", rationale: "Reviewed synthetic fixture" }] });
+}
+it("creates a human-attributed, independently reviewed copy whose citations map to exact source bytes", async () => {
+  const { workspace, clean, excerpt, input } = await excerptFixture();
+  await markPublicSafe(workspace, input.evidenceId);
+  const response = await handleEvidenceHttpRoute({
+    request: { method: "POST", url: "/api/evidence/excerpt-copies", body: JSON.stringify(input) },
+    ledger: workspace.ledger, mountedWorkspace: workspace, actor
+  });
+  expect(response?.status).toBe(201);
+  const { evidenceId, extractionId } = JSON.parse(response!.body);
+  const beforeReview = await workspace.ledger.readAll();
+  expect(beforeReview.find(event => event.type === "evidence.ingested" && event.payload.evidenceId === evidenceId)).toMatchObject({ context: { actor }, payload: { derivation: input } });
+  const content = await readEvidenceContent(workspace, actor, evidenceId, extractionId);
+  expect(content.derivation).toEqual(input);
+  expect(content.item.governanceTags).toEqual([]);
+  expect(content.extraction?.text).toBe("program is active.");
+  expect(await resolveKnowledgeCitation(workspace, actor, content.citations[0]!)).toBe("program is active.");
+  expect(Buffer.from((await readEvidenceOriginal(workspace, actor, evidenceId)).base64, "base64").toString()).toBe("program is active.");
+  const selection = { evidenceId, extractionId, passageIndexes: [0] };
+  await expect(resolveExternalDocumentSelection(workspace, actor, selection)).rejects.toThrow("Review this evidence as public_safe");
+  await markPublicSafe(workspace, evidenceId);
+  await expect(resolveExternalDocumentSelection(workspace, actor, selection)).resolves.toMatchObject({ passages: [{ text: "program is active." }] });
+  await expect(readEvidenceContent(workspace, actor, input.evidenceId, input.extractionId)).rejects.toThrow("Content requires credential-risk review");
+  const whole = await createEvidenceExcerptCopy(workspace, actor, { ...input, excerpts: [excerpt(clean)] });
+  expect((await readEvidenceContent(workspace, actor, whole.evidenceId)).extraction?.text).toBe(clean);
+  await new GovernanceService({ ledger: workspace.ledger, actor }).quarantineEvidence({
+    evidenceId: input.evidenceId, quarantineId: "quarantine_excerpt_source", quarantinedBy: actor.id, reason: "Synthetic source revocation", lockLevel: "all"
+  });
+  await expect(resolveExternalDocumentSelection(workspace, actor, selection)).rejects.toThrow("unavailable under current provenance or governance");
+});
+it("rejects tampered and non-contiguous excerpts, retained flagged text, and nonhuman requests without writes", async () => {
+  const { workspace, flagged, excerpt, input, events } = await excerptFixture();
+  for (const excerptHash of [hash("bad hash"), hash("program active.")]) {
+    await expect(createEvidenceExcerptCopy(workspace, actor, { ...input, excerpts: [{ ...input.excerpts[0], excerptHash }] })).rejects.toThrow("contiguous UTF-8 span");
+  }
+  await expect(createEvidenceExcerptCopy(workspace, actor, { ...input, excerpts: [excerpt(flagged)] })).rejects.toThrow("Content requires credential-risk review");
+  await expect(createEvidenceExcerptCopy(workspace, { ...actor, kind: "agent" }, input)).rejects.toThrow("Evidence access is not authorized");
+  expect(await workspace.ledger.readAll()).toEqual(events);
+});
+it("rejects a value-only excerpt from a flagged label line", async () => {
+  const { workspace, excerpt, input, events } = await excerptFixture();
+  await expect(createEvidenceExcerptCopy(workspace, actor, { ...input, excerpts: [excerpt("synthetic-fixture")] }))
+    .rejects.toThrow("Content requires credential-risk review");
+  expect(await workspace.ledger.readAll()).toEqual(events);
+});
+it("rejects a value when the corresponding detector match spans source passages", async () => {
+  const { workspace, excerpt, input, events } = await excerptFixture("Café program is active.\n\napi\n\nkey: synthetic-cross");
+  await expect(createEvidenceExcerptCopy(workspace, actor, { ...input, excerpts: [excerpt("synthetic-cross")] }))
+    .rejects.toThrow("Content requires credential-risk review");
+  expect(await workspace.ledger.readAll()).toEqual(events);
+});
+it("can copy a heading from the same passage as a flagged title on another line", async () => {
+  const { workspace, input } = await excerptFixture("Deputy Secretary\nCafé program is active.");
+  const copy = await createEvidenceExcerptCopy(workspace, actor, input);
+  expect((await readEvidenceContent(workspace, actor, copy.evidenceId)).extraction?.text).toBe("program is active.");
+});
+it("advances the Helix watermark after an HTTP excerpt copy", async () => {
+  const { workspace, input } = await excerptFixture();
+  const transport = new InMemoryHelixGraphTransport();
+  const databaseName = workspace.workspaceId;
+  const sync = async () => syncLedgerToHelix({
+    transport, databaseName, events: await workspace.ledger.readAll(),
+    blobStore: workspace.blobStore, derivativeStore: workspace.derivativeStore, incrementalOnly: true
+  });
+  await sync();
+  const response = await handleEvidenceHttpRoute({
+    request: { method: "POST", url: "/api/evidence/excerpt-copies", body: JSON.stringify(input) },
+    ledger: workspace.ledger, mountedWorkspace: workspace, actor,
+    syncWorkspace: mount => runAfterLedgerCommit(async () => { await sync(); return { ok: true, stale: false }; }, mount)
+  });
+  expect(response?.status).toBe(201);
+  await expect(readOntologyWorkspaceFromHelix({ transport, databaseName, ledger: workspace.ledger })).resolves.toBeDefined();
+  expect(JSON.parse(response!.body).helixSync).toEqual({ ok: true, stale: false });
+});
 it("uses two request-scoped ledger reads, preserves PDF page coverage and binds it to the transfer selection", async () => {
   const workspace = await prepared();
   const reads = vi.spyOn(workspace.ledger, "readAll");
