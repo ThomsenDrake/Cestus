@@ -120,6 +120,20 @@ Readiness checks authentication, the exact model listing, binary/version and off
 
 Subscription approval permits **one Codex turn**, with a 120-second local deadline and 64 KiB accepted response limit. There is no fabricated USD estimate or hard generation-token cap. One turn may involve multiple internal protocol requests, and subscription quotas still apply. This is not unlimited or guaranteed free. Tool continuation output cannot become an accepted result. Cancellation terminates local execution but cannot retract a submitted request or recover quota. Explicit quota failures stop; uncertain completion is never retried automatically. A deliberate retry consumes another invocation and needs a fresh preview and approval.
 
+### Mistral API extraction
+
+Set `CESTUS_DOCUMENT_PROVIDER_TRANSPORT=mistral` and set `CESTUS_DOCUMENT_PROVIDER_MODEL` to exactly one of the IDs below before starting the runtime. Bind the Mistral key securely as `CESTUS_DOCUMENT_PROVIDER_API_KEY`; do not put it in logs, manifests or commands. The transport pins `https://api.mistral.ai/v1/chat/completions` and the published rates. Generic API endpoint and price settings do not override this profile.
+
+| Model | Exact ID | USD per million tokens: input / output |
+| --- | --- | --- |
+| Small 4 | `mistral-small-2603` | $0.15 / $0.60 |
+| Medium 3.5 | `mistral-medium-3-5` | $1.50 / $7.50 |
+| Large 4 | `mistral-large-4-0` | $0.70 / $2.10 |
+
+Sources: [Mistral pricing](https://docs.mistral.ai/inference/pricing), [Medium 3.5's published API rate](https://mistral.ai/news/vibe-remote-agents-mistral-medium-3-5/), and [model lifecycle](https://docs.mistral.ai/models). Medium 3.5 was deprecated on October 31, 2026, and is blocked by this profile starting on its published retirement date, April 30, 2027 (UTC). Confirm effective rates with the provider before sending.
+
+Only knowledge extraction uses this transport. The exact preview includes the [global endpoint's lack of a processing-location commitment](https://docs.mistral.ai/inference/regional-inference) and [the default API retention of 30 rolling days](https://legal.mistral.ai/terms/privacy-policy/) unless zero data retention is enabled. Verify account-specific terms before approving the transfer. The provider must return JSON with a matching model identity and numeric token usage; Cestus rejects incomplete or over-limit output. Switching models requires a new exact preview and approval, with no automatic retry or fallback.
+
 ### Review the exact selection
 
 For a live evaluation, choose a small authorized document selection and a bounded invocation count (or API budget). Then:

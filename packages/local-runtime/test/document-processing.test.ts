@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer, type Server, type ServerResponse } from "node:http";
 import { once } from "node:events";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { FileBlobStore } from "../../ontology/src/blob-store.js";
 import { SQLiteEventLedger } from "../../ontology/src/sqlite-event-ledger.js";
 import { createDocumentProcessingService } from "../src/document-processing.js";
@@ -291,6 +291,77 @@ describe("schema-aware knowledge extraction through synthetic loopback transport
     await f.service.approve({ manifestHash: preview.manifestHash }, actor);
     expect(await f.service.run(preview.invocationId, actor)).toMatchObject({ state: "failed", reason: "invalid-output" });
     await expect(f.service.output(preview.invocationId, actor)).rejects.toThrow();
+  });
+});
+
+describe("pinned Mistral extraction with synthetic responses", () => {
+  it.each([
+    ["mistral-small-2603", "mistral-small-2603", 0.15, 0.60, "none"],
+    ["mistral-medium-3-5", "mistral-medium-3-5", 1.50, 7.50, "none"],
+    ["mistral-large-4-0", "mistral-large-4", 0.70, 2.10, "low"]
+  ])("requires approval and pins the payload, terms and price for %s", async (model, returnedModel, inputUsdPerMillion, outputUsdPerMillion, reasoning_effort) => {
+    const f = await fixture();
+    Object.assign(f.env, { CESTUS_DOCUMENT_PROVIDER_TRANSPORT: "mistral", CESTUS_DOCUMENT_PROVIDER_MODEL: model });
+    const fetch = vi.fn(async () => Response.json({ model: returnedModel,
+      choices: [{ finish_reason: "stop", message: { content: [{ type: "thinking", thinking: [] }, { type: "text", text: '{"proposals":[]}' }] } }],
+      usage: { prompt_tokens: 100, completion_tokens: 40 } }));
+    vi.stubGlobal("fetch", fetch);
+    cleanup.push(async () => vi.unstubAllGlobals());
+    const input = { operation: "knowledge-extraction.v1", selection, budgetUsd: 0.05 } as const;
+    const preview = await f.service.preview(input, actor);
+    expect(preview.manifest).toMatchObject({ provider: "mistral-chat.v1", destination: {
+      endpoint: "https://api.mistral.ai/v1/chat/completions", model, inputUsdPerMillion, outputUsdPerMillion,
+      mistral: { processingLocation: expect.stringContaining("no processing-location commitment"), retention: expect.stringContaining("30 rolling days") }
+    } });
+    await expect(f.service.run(preview.invocationId, actor)).rejects.toThrow();
+    expect(fetch).not.toHaveBeenCalled();
+    await f.service.approve({ manifestHash: preview.manifestHash }, actor);
+    expect(await f.service.run(preview.invocationId, actor)).toMatchObject({ state: "completed", usage: { inputTokens: 100, outputTokens: 40 } });
+    expect(fetch).toHaveBeenCalledExactlyOnceWith("https://api.mistral.ai/v1/chat/completions", expect.objectContaining({
+      redirect: "error", method: "POST", body: expect.any(String)
+    }));
+    const [, request] = fetch.mock.calls[0] as unknown as [string, RequestInit];
+    expect(JSON.parse(String(request.body))).toMatchObject({ model, max_tokens: 2048, response_format: { type: "json_object" }, reasoning_effort,
+      messages: [{ role: "system", content: preview.manifest.systemPrompt }, { role: "user", content: preview.manifest.inputText }] });
+  });
+
+  it.each([
+    { model: "mistral-small-latest" },
+    { usage: undefined },
+    { usage: { prompt_tokens: 100, completion_tokens: 2049 } },
+    { choices: [{ finish_reason: "length", message: { content: '{"proposals":[]}' } }] }
+  ])("fails closed on invalid model identity, usage, or incomplete output", async (responseOverride) => {
+    const f = await fixture();
+    Object.assign(f.env, { CESTUS_DOCUMENT_PROVIDER_TRANSPORT: "mistral", CESTUS_DOCUMENT_PROVIDER_MODEL: "mistral-small-2603" });
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ model: "mistral-small-2603",
+      usage: { prompt_tokens: 100, completion_tokens: 40 },
+      choices: [{ finish_reason: "stop", message: { content: '{"proposals":[]}' } }], ...responseOverride })));
+    cleanup.push(async () => vi.unstubAllGlobals());
+    const preview = await f.service.preview({ operation: "knowledge-extraction.v1", selection, budgetUsd: 0.05 }, actor);
+    await f.service.approve({ manifestHash: preview.manifestHash }, actor);
+    expect(await f.service.run(preview.invocationId, actor)).toMatchObject({ state: "failed", reason: "invalid-output" });
+  });
+
+  it("refuses aliases, a changed destination, an insufficient budget and revoked source authority before any transfer", async () => {
+    const f = await fixture();
+    const fetch = vi.fn();
+    vi.stubGlobal("fetch", fetch);
+    cleanup.push(async () => vi.unstubAllGlobals());
+    const profile = { CESTUS_DOCUMENT_PROVIDER_TRANSPORT: "mistral", CESTUS_DOCUMENT_PROVIDER_MODEL: "mistral-small-latest" };
+    Object.assign(f.env, profile);
+    const input = { operation: "knowledge-extraction.v1", selection, budgetUsd: 0.05 } as const;
+    await expect(f.service.preview(input, actor)).rejects.toThrow("supported extraction model");
+    f.env.CESTUS_DOCUMENT_PROVIDER_MODEL = "mistral-small-2603";
+    await expect(f.service.preview({ ...input, operation: "document-summary.v1" }, actor)).rejects.toThrow("knowledge extraction only");
+    await expect(f.service.preview({ ...input, budgetUsd: 0.00001 }, actor)).rejects.toThrow("monetary cap");
+    const preview = await f.service.preview(input, actor);
+    await f.service.approve({ manifestHash: preview.manifestHash }, actor);
+    f.env.CESTUS_DOCUMENT_PROVIDER_MODEL = "mistral-large-4-0";
+    await expect(f.service.run(preview.invocationId, actor)).rejects.toThrow("destination changed");
+    f.env.CESTUS_DOCUMENT_PROVIDER_MODEL = "mistral-small-2603";
+    f.revoke();
+    await expect(f.service.run(preview.invocationId, actor)).rejects.toThrow("Denied");
+    expect(fetch).not.toHaveBeenCalled();
   });
 });
 

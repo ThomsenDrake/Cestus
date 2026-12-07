@@ -3,6 +3,7 @@ import type { CaseComparisonContext } from "../../ontology/src/case-comparison.j
 import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
 import { CodexDocumentProvider } from "./codex-document-provider.js";
+import { mistralDocumentConfiguration } from "./mistral-document-provider.js";
 import { OpenAICompatibleChatProvider } from "../../agent/src/openai-compatible-provider.js";
 import { ProviderInvocationError } from "../../agent/src/provider.js";
 import { SecretMaterial, StaticSecretStore } from "../../agent/src/secret-store.js";
@@ -61,7 +62,9 @@ export class DocumentProcessingService {
       const destination = await this.configuration();
       return { ...selected, ready: true, destination, message: "transport" in destination
         ? "ChatGPT subscription via official Codex · gpt-6-astra. One approved Codex turn; subscription quotas apply. No API dollar estimate or billing fallback. Each selection still requires human approval."
-        : "Explicit provider and pricing configured. Each selection still requires human approval. Prices are operator supplied; verify them against your provider contract. No request has been sent." };
+        : destination.mistral
+          ? "Pinned Mistral extraction is configured. Each selection still requires human approval of the exact transfer, destination, budget and handling terms. No request has been sent."
+          : "Explicit provider and pricing configured. Each selection still requires human approval. Prices are operator supplied; verify them against your provider contract. No request has been sent." };
     } catch (error) {
       return { ...selected, ready: false, message: this.env.CESTUS_DOCUMENT_PROVIDER_TRANSPORT === "codex-chatgpt"
         ? (error instanceof Error ? error.message : "Codex subscription unavailable. No API fallback.")
@@ -110,6 +113,9 @@ export class DocumentProcessingService {
     const destination = await this.configuration();
     const invocationId = `inv_${randomUUID().replaceAll("-", "")}`;
     const operation = parsed.operation ?? "document-summary.v1";
+    if (!("transport" in destination) && destination.mistral && operation !== "knowledge-extraction.v1") {
+      throw new Error("Mistral is configured for knowledge extraction only. No fallback is permitted.");
+    }
     if ((operation === "case-comparison.v1") !== (parsed.comparison !== undefined)) throw new Error("Comparison scope is required only for comparison operations.");
     if (parsed.comparison && this.env.CESTUS_DOCUMENT_PROVIDER_TRANSPORT !== "codex-chatgpt") throw new Error("Comparison requires subscription; no API fallback.");
     const comparison = parsed.comparison ? await this.prepareComparison(parsed.comparison, actor) : undefined;
@@ -140,7 +146,8 @@ export class DocumentProcessingService {
       const maxOutputTokens = parsed.maxOutputTokens ?? (schemaSnapshot ? 2048 : 512);
       const maximumEstimatedUsd = (inputTokenUpperBound * destination.inputUsdPerMillion + maxOutputTokens * destination.outputUsdPerMillion) / 1_000_000;
       if (maximumEstimatedUsd > parsed.budgetUsd) throw new Error("Selection exceeds the approved monetary cap. Reduce the selection or raise the explicit budget.");
-      manifest = { ...common, schemaVersion: "document-processing-manifest.v1", provider: "openai-compatible-chat.v1", destination, inputTokenUpperBound, maxOutputTokens, maximumEstimatedUsd, budgetUsd: parsed.budgetUsd };
+      manifest = { ...common, schemaVersion: "document-processing-manifest.v1", provider: destination.mistral ? "mistral-chat.v1" : "openai-compatible-chat.v1",
+        destination, inputTokenUpperBound, maxOutputTokens, maximumEstimatedUsd, budgetUsd: parsed.budgetUsd };
     }
     const stored = await this.options.derivativeStore.put(Buffer.from(JSON.stringify(manifest)));
     await this.append(invocationId, "document.processing.previewed", {
@@ -201,7 +208,8 @@ export class DocumentProcessingService {
           providerId: "provider_document_processing", label: "Document processing", endpointUrl: manifest.destination.endpoint,
           modelId: manifest.destination.model, credentialRefId,
           secretStore: new StaticSecretStore({ [credentialRefId]: SecretMaterial.fromRuntimeValue(this.env.CESTUS_DOCUMENT_PROVIDER_API_KEY!) }),
-          systemPrompt: manifest.systemPrompt, maxTokens: manifest.maxOutputTokens, maxResponseBytes: manifest.maxResponseBytes, requireUsage: true, temperature: 0
+          systemPrompt: manifest.systemPrompt, maxTokens: manifest.maxOutputTokens, maxResponseBytes: manifest.maxResponseBytes, requireUsage: true, temperature: 0,
+          ...(manifest.destination.mistral ? { adapterVersion: manifest.provider, mistral: manifest.destination.mistral } : {})
         });
         result = await abortable(provider.invoke({ invocationId, runId: `run_${invocationId.slice(4)}`, modelFamily: manifest.destination.model,
           inputArtifactHash: hash(manifest.inputText), inputText: manifest.inputText,
@@ -217,7 +225,7 @@ export class DocumentProcessingService {
         : manifest.comparison ? validateCrossCaseOutput(rawOutput, manifest.comparison.context) : documentSummaryOutputSchema.parse(rawOutput);
       if (!manifest.comparison && "citations" in output) for (const citation of output.citations) selectedPassage(manifest, citation);
       if (Buffer.byteLength(result.outputText) > manifest.maxResponseBytes || ![result.usage.inputUnits, result.usage.outputUnits].every(n => Number.isSafeInteger(n) && n >= 0)) throw new Error("Output exceeds the approved limits or lacks valid usage.");
-      if (manifest.provider === "openai-compatible-chat.v1" && (result.usage.inputUnits > manifest.inputTokenUpperBound || result.usage.outputUnits > manifest.maxOutputTokens ||
+      if (manifest.provider !== "codex-chatgpt.v1" && (result.usage.inputUnits > manifest.inputTokenUpperBound || result.usage.outputUnits > manifest.maxOutputTokens ||
         (result.usage.inputUnits * manifest.destination.inputUsdPerMillion + result.usage.outputUnits * manifest.destination.outputUsdPerMillion) / 1_000_000 > manifest.budgetUsd)) {
         throw new Error("Output exceeds the approved limits.");
       }
@@ -351,6 +359,10 @@ export class DocumentProcessingService {
   private async configuration(): Promise<ProviderConfiguration> {
     const transport = this.env.CESTUS_DOCUMENT_PROVIDER_TRANSPORT;
     if (transport === "codex-chatgpt") return this.subscriptionProvider.prepare();
+    if (transport === "mistral") {
+      if (!this.env.CESTUS_DOCUMENT_PROVIDER_API_KEY?.trim()) throw new Error("Mistral credential binding is missing.");
+      return mistralDocumentConfiguration(this.env.CESTUS_DOCUMENT_PROVIDER_MODEL);
+    }
     if (transport !== undefined && transport !== "openai-compatible-chat") throw new Error("Unsupported document provider transport. No fallback is permitted.");
     const endpoint = this.env.CESTUS_DOCUMENT_PROVIDER_ENDPOINT;
     const model = this.env.CESTUS_DOCUMENT_PROVIDER_MODEL;
