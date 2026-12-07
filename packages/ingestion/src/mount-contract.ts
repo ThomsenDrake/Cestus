@@ -7,7 +7,7 @@ export interface WorkspaceStoredBlob {
 }
 
 export interface WorkspaceBlobStore {
-  put(content: Buffer): Promise<WorkspaceStoredBlob>;
+  put(content: Buffer, options?: { private: true }): Promise<WorkspaceStoredBlob>;
   get(contentHash: `sha256:${string}`): Promise<Buffer>;
 }
 

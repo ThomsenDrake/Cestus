@@ -1,9 +1,14 @@
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, fstatSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FileBlobStore } from "../src/blob-store.js";
+
+vi.mock("node:fs", async (importOriginal) => {
+  const fs = await importOriginal<typeof import("node:fs")>();
+  return { ...fs, fstatSync: vi.fn(fs.fstatSync) };
+});
 
 let dir: string;
 
@@ -35,6 +40,28 @@ describe("FileBlobStore", () => {
 
     expect(second.contentHash).toBe(first.contentHash);
     expect(second.path).toBe(first.path);
+  });
+
+  it.skipIf(process.platform === "win32").each([
+    ["before", 0],
+    ["after", Buffer.byteLength("synthetic private answer")]
+  ])("refuses private retention when group or other permissions appear %s writing", async (when, expectedSize) => {
+    const store = new FileBlobStore(dir);
+    const content = Buffer.from("synthetic private answer");
+    const digest = createHash("sha256").update(content).digest("hex");
+    const path = join(dir, "sha256", digest.slice(0, 2), digest);
+    const realFstat = vi.mocked(fstatSync).getMockImplementation()!;
+    const observedSizes: Array<number | bigint> = [];
+    if (when === "after") vi.mocked(fstatSync).mockImplementationOnce(realFstat);
+    vi.mocked(fstatSync).mockImplementationOnce((...args) => {
+      const stat = realFstat(...args);
+      observedSizes.push(stat.size);
+      return { ...stat, mode: 0o100644 } as typeof stat;
+    });
+
+    await expect(store.put(content, { private: true })).rejects.toThrow(/private permissions/i);
+    expect(observedSizes).toEqual([expectedSize]);
+    expect(existsSync(path)).toBe(false);
   });
 
   it("rejects an existing blob path when the stored bytes do not match the requested hash", async () => {

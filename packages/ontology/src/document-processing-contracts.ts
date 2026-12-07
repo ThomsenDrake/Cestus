@@ -23,6 +23,7 @@ export const documentProcessingDefaultMaxOutputTokens = 2048;
 export const mistralMaxOutputTokens = 32768;
 const mistralBinding = {
   reasoningEffort: mistralReasoningEffortSchema.optional(),
+  retainRejectedOutput: z.literal(true).optional(),
   maxOutputTokens: z.number().int().min(documentProcessingDefaultMaxOutputTokens + 1).max(mistralMaxOutputTokens).optional()
 };
 const promptBinding = {
@@ -77,6 +78,7 @@ export const documentProcessingStateChangedSchema = z.object({
     "invalid-output", "limit-exceeded", "submission-uncertain", "interrupted", "human-canceled"
   ]),
   outputHash: hash.optional(),
+  rejectedOutputHash: hash.optional(),
   failureDiagnostic: documentProcessingFailureDiagnosticSchema.optional(),
   usage: z.object({ inputTokens: z.number().int().nonnegative(), outputTokens: z.number().int().nonnegative() }).strict().optional()
 }).strict().superRefine((value, ctx) => {
@@ -85,6 +87,9 @@ export const documentProcessingStateChangedSchema = z.object({
   }
   if (value.failureDiagnostic && (value.state !== "failed" || value.reason !== "invalid-output")) {
     ctx.addIssue({ code: "custom", message: "Only rejected outputs carry failure diagnostics" });
+  }
+  if (value.rejectedOutputHash && !value.failureDiagnostic) {
+    ctx.addIssue({ code: "custom", message: "Only diagnosed rejected outputs can reference retained text" });
   }
 });
 
@@ -151,6 +156,7 @@ interface DocumentProcessingManifestBase {
   promptVersion?: "knowledge-extraction-prompt.v1" | ExtractionPromptVersion;
   promptHash?: string;
   reasoningEffort?: MistralReasoningEffort;
+  retainRejectedOutput?: true;
   schemaSnapshot?: z.infer<typeof vocabularySchema>;
   comparison?: import("./cross-case-output.js").ApprovedComparison;
   inputText: string;
@@ -180,12 +186,14 @@ export interface DocumentProcessingJob {
   promptVersion?: ExtractionPromptVersion;
   promptHash?: string;
   reasoningEffort?: MistralReasoningEffort;
+  retainRejectedOutput?: true;
   maxOutputTokens?: number;
   selection: DocumentSelection;
   state: DocumentProcessingState;
   reason?: string;
   failureDiagnostic?: DocumentProcessingFailureDiagnostic;
   outputHash?: string;
+  rejectedOutputHash?: string;
   retryOf?: string;
   createdAt: string;
 }

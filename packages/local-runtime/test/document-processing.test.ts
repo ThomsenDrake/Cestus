@@ -1,6 +1,6 @@
 import type { CaseComparisonContext } from "../../ontology/src/case-comparison.js";
 import { createHash } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer, type Server, type ServerResponse } from "node:http";
@@ -9,6 +9,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { FileBlobStore } from "../../ontology/src/blob-store.js";
 import { SQLiteEventLedger } from "../../ontology/src/sqlite-event-ledger.js";
 import { createDocumentProcessingService } from "../src/document-processing.js";
+import { handleDocumentProcessingHttpRoute } from "../src/document-processing-http-routes.js";
 import { investigationVocabulary } from "../../ontology/src/knowledge-contracts.js";
 import { documentProcessingFailureDiagnosticSchema } from "../../ontology/src/document-processing-contracts.js";
 import type { CodexSubscriptionSnapshot, ResolvedDocumentSelection } from "../../ontology/src/document-processing-contracts.js";
@@ -456,6 +457,65 @@ describe("schema-aware knowledge extraction through synthetic loopback transport
 });
 
 describe("pinned Mistral extraction with synthetic responses", () => {
+  it.skipIf(process.platform === "win32")("retains a rejected answer only under its exact approval and current authority", async () => {
+    const content = '{"proposals":[],"unexpected":"<script>untrusted model text</script>"}';
+    const f = await fixture();
+    Object.assign(f.env, { CESTUS_DOCUMENT_PROVIDER_TRANSPORT: "mistral", CESTUS_DOCUMENT_PROVIDER_MODEL: "mistral-small-2603" });
+    const fetch = vi.fn(async () => Response.json({
+      model: "mistral-small-2603", usage: { prompt_tokens: 100, completion_tokens: 40 },
+      choices: [{ finish_reason: "stop", message: { content } }]
+    }));
+    vi.stubGlobal("fetch", fetch);
+    cleanup.push(async () => vi.unstubAllGlobals());
+    const input = { operation: "knowledge-extraction.v1", selection, budgetUsd: 0.05 } as const;
+    const preview = await f.service.preview({ ...input, retainRejectedOutput: true }, actor);
+    expect(preview.manifest).toMatchObject({ retainRejectedOutput: true });
+    expect(fetch).not.toHaveBeenCalled();
+    await expect(f.service.run(preview.invocationId, actor)).rejects.toThrow(/explicitly approved/);
+    await f.service.approve({ manifestHash: preview.manifestHash }, actor);
+    const put = vi.spyOn(f.dependencies.derivativeStore, "put");
+    const result = await f.service.run(preview.invocationId, actor);
+    expect(result).toMatchObject({ state: "failed", failureDiagnostic: { code: "output-schema" }, rejectedOutputHash: expect.stringMatching(/^sha256:/) });
+    expect(result).not.toHaveProperty("outputHash");
+    expect(put.mock.calls[0]?.[1]).toEqual({ private: true });
+    expect((await stat((await put.mock.results[0]!.value).path)).mode & 0o777).toBe(0o600);
+    const events = await f.ledger.readAll();
+    expect(events.filter(e => e.type === "document.processing.previewed" || e.type === "document.processing.approved")
+      .map(e => e.payload)).toEqual([expect.objectContaining({ retainRejectedOutput: true }), expect.objectContaining({ retainRejectedOutput: true })]);
+    expect(JSON.stringify(events)).not.toContain("untrusted model text");
+    f.reopenLedger();
+    const reopened = createDocumentProcessingService(f.dependencies);
+    await expect(reopened.output(preview.invocationId, actor)).rejects.toThrow(/Validated output is unavailable/);
+    await expect(reopened.rejectedOutput(preview.invocationId, { ...actor, id: "actor_other_human" })).rejects.toThrow();
+    const request = { url: `/api/document-processing/jobs/${preview.invocationId}/rejected-output`, method: "GET", headers: {} };
+    const response = await handleDocumentProcessingHttpRoute(request, reopened, actor);
+    expect(response).toMatchObject({ status: 200, headers: { "cache-control": "no-store" }, body: JSON.stringify({ text: content }) });
+    await expect(reopened.preview({ ...input, retryOf: preview.invocationId, retainRejectedOutput: false }, actor)).rejects.toThrow(/keep the original/);
+    expect((await reopened.preview({ ...input, retryOf: preview.invocationId }, actor)).manifest).toMatchObject({ retainRejectedOutput: true });
+    f.revoke();
+    expect((await handleDocumentProcessingHttpRoute(request, reopened, actor)).status).toBe(409);
+  });
+
+  it.skipIf(process.platform === "win32").each([
+    ["an escaped credential", '{"proposals":[],"unexpected":"synthetic-only-\\u0076alue"}'],
+    ["an escaped credential in an overwritten JSON field", '{"proposals":[],"unexpected":"synthetic-only-\\u0076alue","unexpected":"safe"}']
+  ])("does not retain %s despite opt-in", async (_name, content) => {
+    const f = await fixture();
+    Object.assign(f.env, { CESTUS_DOCUMENT_PROVIDER_TRANSPORT: "mistral", CESTUS_DOCUMENT_PROVIDER_MODEL: "mistral-small-2603" });
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({
+      model: "mistral-small-2603", usage: { prompt_tokens: 100, completion_tokens: 40 },
+      choices: [{ finish_reason: "stop", message: { content } }]
+    })));
+    cleanup.push(async () => vi.unstubAllGlobals());
+    const preview = await f.service.preview({ operation: "knowledge-extraction.v1", selection, budgetUsd: 0.05, retainRejectedOutput: true }, actor);
+    await f.service.approve({ manifestHash: preview.manifestHash }, actor);
+    const put = vi.spyOn(f.dependencies.derivativeStore, "put");
+    const result = await f.service.run(preview.invocationId, actor);
+    expect(result).toMatchObject({ state: "failed", failureDiagnostic: { code: "output-schema" } });
+    expect(result).not.toHaveProperty("rejectedOutputHash");
+    expect(put).not.toHaveBeenCalled();
+  });
+
   it.each([
     ["provider-truncated", { finish_reason: "length" }, '{"proposals":[]}', {}, {}],
     ["provider-finish-reason", { finish_reason: "tool_calls" }, '{"proposals":[]}', {}, {}],
@@ -477,6 +537,7 @@ describe("pinned Mistral extraction with synthetic responses", () => {
     })));
     cleanup.push(async () => vi.unstubAllGlobals());
     const preview = await f.service.preview({ operation: "knowledge-extraction.v1", selection, budgetUsd: 0.05 }, actor);
+    expect(preview.manifest).not.toHaveProperty("retainRejectedOutput");
     await f.service.approve({ manifestHash: preview.manifestHash }, actor);
     const put = vi.spyOn(f.dependencies.derivativeStore, "put");
     const expected = { state: "failed", reason: "invalid-output", failureDiagnostic: { code, ...location } };
@@ -484,6 +545,7 @@ describe("pinned Mistral extraction with synthetic responses", () => {
     expect(result).toMatchObject(expected);
     expect(result.failureDiagnostic).toEqual(expected.failureDiagnostic);
     expect(result).not.toHaveProperty("outputHash");
+    expect(result).not.toHaveProperty("rejectedOutputHash");
     expect(put).not.toHaveBeenCalled();
     expect(JSON.stringify(await f.ledger.readAll())).not.toContain("synthetic-untrusted-text");
     f.reopenLedger();
