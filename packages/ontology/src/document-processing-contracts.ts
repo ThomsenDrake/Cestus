@@ -15,17 +15,27 @@ export const documentProcessingStateSchema = z.enum([
   "awaiting_approval", "queued", "running", "completed", "failed", "canceled", "uncertain"
 ]);
 export type DocumentProcessingState = z.infer<typeof documentProcessingStateSchema>;
+export const extractionPromptVersionSchema = z.enum(["knowledge-extraction-prompt.v2", "knowledge-extraction-prompt.v3"]);
+export type ExtractionPromptVersion = z.infer<typeof extractionPromptVersionSchema>;
+const promptBinding = {
+  promptVersion: extractionPromptVersionSchema.optional(),
+  promptHash: hash.optional()
+};
+const completePromptBinding = (value: { promptVersion?: ExtractionPromptVersion | undefined; promptHash?: string | undefined }) =>
+  (value.promptVersion === undefined) === (value.promptHash === undefined);
 export const documentProcessingPreviewedSchema = z.object({
   invocationId,
   selection: documentSelectionSchema,
   manifestHash: hash,
-  retryOf: invocationId.optional()
-}).strict();
+  retryOf: invocationId.optional(),
+  ...promptBinding
+}).strict().refine(completePromptBinding, "Prompt version and hash must be recorded together");
 export const documentProcessingApprovedSchema = z.object({
   invocationId,
   manifestHash: hash,
-  approvedBy: z.string().min(3)
-}).strict();
+  approvedBy: z.string().min(3),
+  ...promptBinding
+}).strict().refine(completePromptBinding, "Prompt version and hash must be recorded together");
 export const documentProcessingStateChangedSchema = z.object({
   invocationId,
   state: documentProcessingStateSchema.exclude(["awaiting_approval", "queued"]),
@@ -101,7 +111,8 @@ interface DocumentProcessingManifestBase {
   resolved: ResolvedDocumentSelection;
   operation: DocumentProcessingOperation;
   workspaceId?: string;
-  promptVersion?: "knowledge-extraction-prompt.v1" | "knowledge-extraction-prompt.v2";
+  promptVersion?: "knowledge-extraction-prompt.v1" | ExtractionPromptVersion;
+  promptHash?: string;
   schemaSnapshot?: z.infer<typeof vocabularySchema>;
   comparison?: import("./cross-case-output.js").ApprovedComparison;
   inputText: string;
@@ -128,6 +139,8 @@ export type DocumentProcessingManifest = DocumentProcessingManifestBase & ({
 export interface DocumentProcessingJob {
   invocationId: string;
   manifestHash: string;
+  promptVersion?: ExtractionPromptVersion;
+  promptHash?: string;
   selection: DocumentSelection;
   state: DocumentProcessingState;
   reason?: string;
