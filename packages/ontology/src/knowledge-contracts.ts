@@ -88,6 +88,9 @@ export const knowledgePayloadSchemas = {
   "knowledge.reviewed": z.object({ assertionId: id, proposalEventId: id, action: z.enum(["accept", "reject", "withdraw", "supersede", "dispute"]), rationale: text, replacementId: id.optional(), decisionId: id }).strict(),
   "knowledge.mention.bound": z.object({ mentionId: id, entityId: z.string().regex(/^ent_[a-zA-Z0-9_-]+$/), entityType: id, label: text, assertionId: id, previousEntityId: id.nullable(), rationale: text, decisionId: id }).strict(),
   "knowledge.source.lineage": z.object({ evidenceId: id, originId: id, independence: z.enum(["independent", "derived", "unknown"]), rationale: text }).strict(),
+  "knowledge.numeric_date_order.set": z.object({
+    workspaceId: id, decisionId: id, order: z.enum(["unambiguous-only", "month-day"]), rationale: text
+  }).strict(),
   /**
    * Workspace gate for local literal extraction. `externalProviders` is fixed:
    * this event cannot authorize a provider call. External processing stays on
@@ -141,6 +144,14 @@ export function findQuotedExactNumbers(quote: string): QuotedExactNumber[] {
 }
 
 function readNumberPrefix(quote: string, bodyStart: number): { start: number; sign: "" | "+" | "-" } {
+  let marker = bodyStart - 1;
+  while (/[ \t\u00a0\u202f]/u.test(quote[marker] ?? "")) marker--;
+  const signedDollar = quote[marker - 1];
+  const beforeSignedDollar = quote[marker - 2] ?? "";
+  if (quote[marker] === "$" && (signedDollar === "+" || signedDollar === "-") &&
+      !isNumberGlue(beforeSignedDollar) && beforeSignedDollar !== "$") {
+    return { start: marker - 1, sign: signedDollar };
+  }
   let start = bodyStart;
   let sign: "" | "+" | "-" = "";
   const takeDollar = () => {
@@ -183,7 +194,8 @@ function isStandaloneNumberToken(quote: string, start: number, end: number): boo
   const after = quote[end] ?? "";
   if (/[\p{L}\p{N}_,\-]/u.test(before)) return false;
   if (before === "." && /\d/u.test(quote[start - 2] ?? "")) return false;
-  if (/[\p{L}\p{N}_,\-]/u.test(after)) return false;
+  if (/[\p{L}\p{N}_\-]/u.test(after)) return false;
+  if (after === "," && /^\s*\d/u.test(quote.slice(end + 1))) return false;
   if (after === "." && /\d/u.test(quote[end + 1] ?? "")) return false;
   return true;
 }
