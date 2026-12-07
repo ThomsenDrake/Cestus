@@ -9,6 +9,7 @@ import {
   type KnowledgeEventOf
 } from "../../ontology/src/contracts.js";
 import type { EventLedger } from "../../ontology/src/event-ledger.js";
+import { projectIngestionProducers } from "../../ontology/src/ingestion-producer.js";
 import type { WorkspaceBlobStore } from "./mount-contract.js";
 
 type ActorRef = z.infer<typeof actorRefSchema>;
@@ -154,9 +155,7 @@ export class IngestionImportService {
 
     const groups = this.groupOccurrencesByContentHash(input.occurrences);
     const existingEvents = await this.dependencies.ledger.readAll();
-    const registration = existingEvents.find(event =>
-      event.type === "ingestion.source.registered" && event.payload.sourceCollectionId === input.sourceCollectionId);
-    const producer = registration?.type === "ingestion.source.registered" ? registration.payload.producer : undefined;
+    const producer = projectIngestionProducers(existingEvents).byCollection.get(input.sourceCollectionId);
     const existingCompletion = this.findCompletedImport(existingEvents, input);
 
     if (existingCompletion !== undefined) {

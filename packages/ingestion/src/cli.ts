@@ -198,6 +198,7 @@ export function formatIngestionCliUsage(executableName = "cestus-ingest"): strin
     "  summary-json        Print a stable JSON ingestion review DTO.",
     "  register-source     Register a read-only source collection (optional paired --agency-id and --agency-name).",
     "  update-source       Append a label correction for a registered source collection.",
+    "  attribute-producer  Preview or record a human producer decision for existing collections.",
     "  dry-run             Run a hash-computing dry-run inventory.",
     "  approve-import      Approve a dry-run batch for raw import (batch id must start with imp_).",
     "  import              Import approved unique evidence blobs.",

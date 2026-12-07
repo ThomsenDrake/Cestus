@@ -216,11 +216,32 @@ Register a known producer with both `--agency-id` and `--agency-name`. Imports
 copy that identity onto their production links, and Helix projects one `Agency`
 per canonical ID. Collection relabeling does not change producer identity.
 `Document.sourceLabel` preserves the ingest-time label; it is never evidence of
-producer identity. Legacy records without matching identity remain unknown.
+producer identity. Legacy records remain unknown until a human reviews source
+provenance and records an attribution decision. Never use the label alone.
+
+Preview an attribution on a scratch copy first. Use the approving human's
+recorded actor ID and label, a stable decision ID, and a source-grounded
+rationale. The preview opens SQLite read-only and does not contact Helix.
+
+```bash
+node packages/ingestion/bin/cestus-ingest.mjs ingest attribute-producer \
+  --workspace /srv/cestus/i4-check --workspace-id ws_i4_corridor \
+  --actor-id '<approved-human-actor-id>' --actor-label '<approved-human-label>' \
+  --decision-id '<stable-decision-id>' --rationale '<source citation and decision rationale>' \
+  --assignments '[{"sourceCollectionId":"src_example","producer":{"agencyId":"agency_example","name":"Example Agency"}}]' \
+  --dry-run
+```
+
+After approval and a verified SQLite backup, preview the exact target and
+replace `--dry-run` with `--apply --expected-revision <preview-revision>`.
+All new assignments commit atomically to the ledger. Repeating the same
+decision returns the original event IDs; changing an existing producer is
+refused. Check the output before running any separately authorized Helix rebuild.
 
 > **Upgrading a pre-existing Helix projection:** Use the authorized rebuild
 > procedure for the exact workspace and target. Incremental sync will not
-> upgrade an older investigative projection or infer producers for legacy links.
+> upgrade an older investigative projection or rewrite already-projected
+> document and production metadata after a human attribution.
 
 ### 3. Verify `GET /api/ontology/workspace` Reads Helix and Fails Closed When Helix Stops
 

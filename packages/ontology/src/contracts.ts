@@ -2736,6 +2736,18 @@ export const ingestionProducerSchema = z.object({
 }).strict();
 export type IngestionProducer = z.infer<typeof ingestionProducerSchema>;
 
+export const producerAttributionDecisionIdSchema = z.string().regex(/^[A-Za-z0-9_.:-]{1,200}$/);
+export const producerAttributionAssignmentSchema = z.object({
+  sourceCollectionId: sourceCollectionIdSchema,
+  producer: ingestionProducerSchema
+}).strict();
+export const producerAttributionRationaleSchema = secretSafeTextSchema.trim().min(1).max(2000);
+const ingestionSourceProducerAttributedPayloadSchema = producerAttributionAssignmentSchema.extend({
+  decisionId: producerAttributionDecisionIdSchema,
+  decisionDigest: z.string().regex(/^sha256:[a-f0-9]{64}$/),
+  rationale: producerAttributionRationaleSchema
+}).strict();
+
 const ingestionSourceRegisteredPayloadSchema = z.object({
   sourceCollectionId: sourceCollectionIdSchema,
   label: z.string().min(1),
@@ -3644,6 +3656,7 @@ export const payloadSchemas = {
   "agent.lock.cleared": agentLockClearedPayloadSchema,
   "ingestion.source.registered": ingestionSourceRegisteredPayloadSchema,
   "ingestion.source.label.updated": ingestionSourceLabelUpdatedPayloadSchema,
+  "ingestion.source.producer.attributed": ingestionSourceProducerAttributedPayloadSchema,
   "ingestion.scan.started": ingestionScanStartedPayloadSchema,
   "ingestion.scan.completed": ingestionScanCompletedPayloadSchema,
   "ingestion.occurrence.observed": ingestionOccurrenceObservedPayloadSchema,
@@ -4265,6 +4278,13 @@ export const eventContracts = {
       "payload actor must match the event context actor",
       "source label corrections are append-only and never rewrite prior events"
     ]
+  },
+  "ingestion.source.producer.attributed": {
+    type: "ingestion.source.producer.attributed",
+    version: 1,
+    description: "Records a human decision attributing a canonical producer to a previously unidentified source collection and its production links.",
+    agentGuidance: "Require explicit human approval and append to the registered collection stream without rewriting history. Never infer a producer from a collection label.",
+    invariants: ["human actor required", "caused by the source registration", "no reassignment"]
   },
   "ingestion.scan.started": {
     type: "ingestion.scan.started",
@@ -5073,6 +5093,18 @@ const rawKnowledgeEventSchema = knowledgeEventBaseSchema
           code: "custom",
           message: error instanceof Error ? error.message : "Invalid governance policy",
           path: ["payload"]
+        });
+      }
+    }
+
+    if (event.type === "ingestion.source.producer.attributed") {
+      const attribution = payload.data as PayloadByEventType["ingestion.source.producer.attributed"];
+      if (event.streamId !== `ingestion_source_${attribution.sourceCollectionId}` ||
+          event.context.actor.kind !== "human" || event.context.causationId === undefined) {
+        ctx.addIssue({
+          code: "custom",
+          message: "producer attribution requires the collection stream, human actor, and registration cause",
+          path: ["context"]
         });
       }
     }
