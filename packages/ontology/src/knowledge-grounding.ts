@@ -78,7 +78,7 @@ export function matchGroundedText(value: string, quote: string): GroundingNormal
 }
 
 const currencyCodes = new Set(Intl.supportedValuesOf("currency"));
-const nonUsdCode = (code: string | undefined) => code !== undefined && code.toUpperCase() !== "USD" && currencyCodes.has(code.toUpperCase());
+const nonUsdCode = (code: string | undefined) => code !== undefined && code !== "USD" && currencyCodes.has(code);
 
 function hasUnqualifiedDollar(source: string, quote: string, dollarStart: number, tokenStart: number, tokenEnd: number, value: number) {
   const tokens = findQuotedExactNumbers(source);
@@ -89,8 +89,8 @@ function hasUnqualifiedDollar(source: string, quote: string, dollarStart: number
     const after = source.slice(offset + tokenEnd);
     if (!tokens.some(token => token.start === offset + tokenStart && token.end === offset + tokenEnd && token.value === value) ||
         /[\p{L}\p{N}_$]$/u.test(before) ||
-        nonUsdCode(before.match(/(?:^|[^\p{L}\p{N}_])([A-Za-z]{3})[\s+-]*$/u)?.[1]) ||
-        nonUsdCode(after.match(/^\s*([A-Za-z]{3})(?![\p{L}\p{N}_])/u)?.[1]) ||
+        nonUsdCode(before.match(/(?:^|[^\p{L}\p{N}\p{M}_])([A-Z]{3})[\p{Zs}\t]*$/u)?.[1]) ||
+        nonUsdCode(after.match(/^[\p{Zs}\t]*([A-Z]{3})(?![\p{L}\p{N}\p{M}_])/u)?.[1]) ||
         (/\(\s*$/u.test(before) && /^\s*\)/u.test(after))) return false;
   }
   return found;

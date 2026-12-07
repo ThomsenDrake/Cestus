@@ -486,8 +486,15 @@ describe("schema-aware knowledge extraction through synthetic loopback transport
 
   it.each([
     ["Cost: $100", "$100", "completed"],
+    ["Cost: $100 all-in", "$100", "completed"],
+    ["Cost: $100 ALL", "$100", "failed"],
+    ["Cost: $100\nCAD drawings", "$100", "completed"],
+    ["CAD drawings\nCost: $100", "$100", "completed"],
+    ["CAD\n$100", "$100", "completed"],
+    ["Cost: $100 CADmium", "$100", "completed"],
     ["Cost: USD $100", "$100", "completed"],
     ["Cost: CAD $100", "$100", "failed"],
+    ["Cost: CAD -$100", "-$100", "failed"],
     ["Cost: C$100", "$100", "failed"],
     ["Cost: A$100", "$100", "failed"],
     ["Cost: $100 CAD", "$100", "failed"],
@@ -496,7 +503,7 @@ describe("schema-aware knowledge extraction through synthetic loopback transport
     ["Cost: -$100", "$100", "failed"]
   ])("checks currency around a citation in %s", async (source, quote, state) => {
     const fact = { kind: "fact", predicate: "amount", subjectMentionId: "actor",
-      value: { type: "number", value: 100, unit: "USD" }, citations: [{ passageIndex: 0, quote }] };
+      value: { type: "number", value: quote.startsWith("-") ? -100 : 100, unit: "USD" }, citations: [{ passageIndex: 0, quote }] };
     const f = await fixture({ passage: `Violet Agency. ${source}`, content: JSON.stringify({ proposals: [entity, fact] }) });
     const preview = await f.service.preview({ operation: "knowledge-extraction.v1", selection, budgetUsd: 0.05 }, actor);
     await f.service.approve({ manifestHash: preview.manifestHash }, actor);
