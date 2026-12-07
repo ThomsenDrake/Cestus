@@ -1,0 +1,51 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { expect, it } from "vitest";
+import { SQLiteEventLedger } from "../../ontology/src/sqlite-event-ledger.js";
+import { createPortableWorkspace } from "../../workspace/src/index.js";
+import { runProducerAttributionCli } from "../src/producer-attribution-cli.js";
+import { IngestionSourceRegistry } from "../src/source-registry.js";
+
+it("previews, applies, and replays one guarded SQLite producer decision without a Helix connection", async () => {
+  const rootDir = mkdtempSync(join(tmpdir(), "producer-attribution-"));
+  try {
+    createPortableWorkspace({ rootDir, workspaceId: "ws_attribution", label: "Attribution", createdBy: "test",
+      createdAt: "2026-01-01T00:00:00.000Z" });
+    const ledgerPath = join(rootDir, "ledger", "ontology.sqlite");
+    const ledger = new SQLiteEventLedger(ledgerPath);
+    const actor = { id: "actor_operator", kind: "human" as const, label: "Operator" };
+    try {
+      const registry = new IngestionSourceRegistry({ ledger, actor });
+      for (const sourceCollectionId of ["src_a", "src_b"]) {
+        await registry.registerLocalSource({ sourceCollectionId, label: sourceCollectionId, rootUri: "file:///source",
+          workspaceUri: "file:///workspace" });
+      }
+    } finally {
+      ledger.close();
+    }
+    const producer = { agencyId: "agency_canonical", name: "Canonical Agency" };
+    const base = ["--workspace", rootDir, "--workspace-id", "ws_attribution", "--actor-id", actor.id, "--actor-label", actor.label,
+      "--decision-id", "decision_operator", "--rationale", "Matched official production", "--assignments"];
+    const assignments = ["src_b", "src_a"].map(sourceCollectionId => ({ sourceCollectionId, producer }));
+    const args = [...base, JSON.stringify(assignments)];
+    await expect(runProducerAttributionCli([...args, "--dry-run"])).resolves.toMatchObject({ revision: 2, revisionAfter: 2, eventIds: [] });
+    await expect(runProducerAttributionCli([...base, JSON.stringify([...assignments, { sourceCollectionId: "src_missing", producer }]),
+      "--apply", "--expected-revision", "2"])).rejects.toThrow(/not registered/);
+    await expect(runProducerAttributionCli([...args, "--apply", "--expected-revision", "1"])).rejects.toThrow(/revision changed/);
+    const applied = await runProducerAttributionCli([...args, "--apply", "--expected-revision", "2"]);
+    expect(applied).toMatchObject({ revision: 2, revisionAfter: 4, helixRebuildRequired: true });
+    expect(applied.eventIds).toHaveLength(2);
+    await expect(runProducerAttributionCli([...base, JSON.stringify(assignments.toReversed()), "--apply", "--expected-revision", "2"]))
+      .resolves.toMatchObject({ revision: 4, revisionAfter: 4, eventIds: applied.eventIds });
+    const reopened = new SQLiteEventLedger(ledgerPath, { readOnly: true });
+    try {
+      expect((await reopened.readAll()).slice(2).map(event => [event.id, event.context.actor])).toEqual(
+        applied.eventIds.map(id => [id, actor]));
+    } finally {
+      reopened.close();
+    }
+  } finally {
+    rmSync(rootDir, { recursive: true, force: true });
+  }
+});

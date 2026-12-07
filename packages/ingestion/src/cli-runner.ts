@@ -5,12 +5,26 @@ import {
   handleIngestionCommand,
   normalizeIngestionCliArgs
 } from "./cli.js";
+import { runProducerAttributionCli } from "./producer-attribution-cli.js";
+import { ProducerAttributionError } from "./producer-attribution.js";
 
 export async function runIngestionCli(argv: readonly string[] = process.argv.slice(2)): Promise<number> {
   const normalized = normalizeIngestionCliArgs(argv);
   if (normalized.kind === "help") {
     process.stdout.write(`${formatIngestionCliUsage("cestus-ingest")}\n`);
     return 0;
+  }
+
+  if (normalized.command === "attribute-producer") {
+    try {
+      process.stdout.write(`${JSON.stringify(await runProducerAttributionCli(normalized.argv), null, 2)}\n`);
+      return 0;
+    } catch (error) {
+      const message = error instanceof ProducerAttributionError ? error.message
+        : "Producer attribution failed. Check the command arguments or ledger, then rerun --dry-run.";
+      process.stdout.write(`${JSON.stringify({ ok: false, error: { code: "INGESTION_PRODUCER_ATTRIBUTION_REFUSED", message } }, null, 2)}\n`);
+      return 1;
+    }
   }
 
   if (isPureCliCommand(normalized.command)) {
