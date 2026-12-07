@@ -177,6 +177,10 @@ The five files contain two independent registers, a same-name person with a diff
 
 For provider-assisted proposals, use **Evidence → External document processing** with the configured provider, classification review, exact passage selection and explicit per-invocation budget described above. Approval, invocation, importing proposals and accepting knowledge are separate actions. The server supplies provider provenance and verifies actual stored evidence; browser-supplied citation strings and actor IDs cannot grant authority. Changing original files requires a new import/extraction; old citations continue to describe the old immutable version.
 
+From an authenticated human session, API clients can opt into the requester-scope prompt by specifying `promptVersion: "knowledge-extraction-prompt.v4"` in the extraction preview. The default is still v2. V4 guides the model to omit the paperwork used to obtain records while retaining relevant facts from the produced records; it is not an additional validator or redaction filter.
+
+Ambiguous numeric dates are rejected by default. For a workspace using U.S. month/day order, a human can POST an ontology command to `/api/ontology/commands` with `action: "setNumericDateOrder"`, `order: "month-day"`, a fresh `decisionId`, the current `expectedRevision`, and a `rationale` for that choice. Use `order: "unambiguous-only"` to turn it off. Both choices are ledger decisions; changing the effective order invalidates outstanding extraction previews and approvals. This setting does not allow a provider send or accept knowledge.
+
 
 ## Add a necessary vocabulary term
 
