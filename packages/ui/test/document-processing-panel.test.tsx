@@ -26,7 +26,7 @@ const manifest: DocumentProcessingManifest = {
 const preview = { invocationId: "inv_test", manifestHash: "sha256:manifest", manifest };
 const job = (state: DocumentProcessingJob["state"]): DocumentProcessingJob => ({ invocationId: "inv_test", manifestHash: preview.manifestHash, selection, state, createdAt: "2026-09-05T12:00:00Z" });
 
-function backend(options: { ready?: boolean; transport?: "codex-chatgpt"; initialState?: DocumentProcessingJob["state"]; failureDiagnostic?: DocumentProcessingJob["failureDiagnostic"]; deferRun?: boolean; manifest?: DocumentProcessingManifest; output?: unknown } = {}) {
+function backend(options: { ready?: boolean; transport?: "codex-chatgpt"; initialState?: DocumentProcessingJob["state"]; failureDiagnostic?: DocumentProcessingJob["failureDiagnostic"]; deferRun?: boolean; manifest?: DocumentProcessingManifest; output?: unknown; mistralReasoningEfforts?: readonly string[] } = {}) {
   let jobs = options.initialState ? [{ ...job(options.initialState), ...(options.failureDiagnostic ? { failureDiagnostic: options.failureDiagnostic } : {}) }] : [];
   let finishRun: (() => void) | undefined;
   const fetch = vi.fn(async (path: string, init?: RequestInit) => {
@@ -35,7 +35,8 @@ function backend(options: { ready?: boolean; transport?: "codex-chatgpt"; initia
     let value: unknown;
     if (path === "/api/ontology/knowledge") value = { revision: 9 };
     else if (path === "/api/ontology/import-provider") value = { ok: true };
-    else if (route === "/readiness") value = { ready: options.ready ?? true, transport: options.transport, destination: options.manifest?.destination, message: options.ready === false ? "Provider missing. No fallback provider is selected." : "Provider configured. No request sent." };
+    else if (route === "/readiness") value = { ready: options.ready ?? true, transport: options.transport, destination: options.manifest?.destination,
+      mistralReasoningEfforts: options.mistralReasoningEfforts, message: options.ready === false ? "Provider missing. No fallback provider is selected." : "Provider configured. No request sent." };
     else if (route === "/jobs") value = { jobs };
     else if (route === "/preview") {
       jobs = [job("awaiting_approval")];
@@ -120,6 +121,19 @@ describe("DocumentProcessingPanel", () => {
     expect(result).toHaveTextContent('<img src=x onerror="alert(1)">');
     expect(result.querySelector("img")).toBeNull();
     expect(screen.getByRole("link", { name: "Supporting passage 2" })).toHaveAttribute("href", "#evidence/ev_processing/extract_1/1");
+  });
+
+  it("offers the model's reasoning choices and sends the opted-in effort and cap in the preview only", async () => {
+    const api = backend({ mistralReasoningEfforts: ["none", "high"] });
+    mount();
+    const effort = await screen.findByRole("combobox", { name: "Mistral reasoning effort" });
+    expect(effort).toHaveValue("");
+    expect(within(effort).getAllByRole("option").map(option => option.textContent)).toEqual(["Use model default", "none", "high"]);
+    fireEvent.change(effort, { target: { value: "high" } });
+    fireEvent.change(screen.getByRole("spinbutton", { name: "Maximum output tokens" }), { target: { value: "32768" } });
+    await selectAndPreview();
+    expect(api.mutations().map(([path]) => path)).toEqual(["/api/document-processing/preview"]);
+    expect(JSON.parse(api.mutations()[0]![1]!.body as string)).toMatchObject({ reasoningEffort: "high", maxOutputTokens: 32768 });
   });
 
   it("reopens a queued transfer without automatically submitting and invalidates the visible approval after changing selection", async () => {

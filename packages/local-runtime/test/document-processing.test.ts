@@ -508,9 +508,18 @@ describe("pinned Mistral extraction with synthetic responses", () => {
       endpoint: "https://api.mistral.ai/v1/chat/completions", model, inputUsdPerMillion, outputUsdPerMillion,
       mistral: { processingLocation: expect.stringContaining("no processing-location commitment"), retention: expect.stringContaining("30 rolling days") }
     } });
+    expect(preview.manifest).toMatchObject({ maxOutputTokens: 2048, maxResponseBytes: 65536, timeoutMs: 2000 });
+    expect(preview.manifest).not.toHaveProperty("reasoningEffort");
+    expect(preview.manifestHash).toBe(`sha256:${createHash("sha256").update(JSON.stringify(preview.manifest)).digest("hex")}`);
     await expect(f.service.run(preview.invocationId, actor)).rejects.toThrow();
     expect(fetch).not.toHaveBeenCalled();
     await f.service.approve({ manifestHash: preview.manifestHash }, actor);
+    const receipts = await f.ledger.readStream(`document_processing_${preview.invocationId}`);
+    expect(receipts).toHaveLength(2);
+    for (const { payload } of receipts) {
+      expect(payload).not.toHaveProperty("reasoningEffort");
+      expect(payload).not.toHaveProperty("maxOutputTokens");
+    }
     expect(await f.service.run(preview.invocationId, actor)).toMatchObject({ state: "completed", usage: { inputTokens: 100, outputTokens: 40 } });
     expect(fetch).toHaveBeenCalledExactlyOnceWith("https://api.mistral.ai/v1/chat/completions", expect.objectContaining({
       redirect: "error", method: "POST", body: expect.any(String)
@@ -535,6 +544,65 @@ describe("pinned Mistral extraction with synthetic responses", () => {
     const preview = await f.service.preview({ operation: "knowledge-extraction.v1", selection, budgetUsd: 0.05 }, actor);
     await f.service.approve({ manifestHash: preview.manifestHash }, actor);
     expect(await f.service.run(preview.invocationId, actor)).toMatchObject({ state: "failed", reason: "invalid-output" });
+  });
+
+  it.each([
+    ["mistral-small-2603", "low"],
+    ["mistral-medium-3-5", "medium"],
+    ["mistral-large-4-0", "none"]
+  ] as const)("binds high reasoning and the expanded cap to the approved %s request and retry", async (model, unsupported) => {
+    const f = await fixture();
+    Object.assign(f.env, { CESTUS_DOCUMENT_PROVIDER_TRANSPORT: "mistral", CESTUS_DOCUMENT_PROVIDER_MODEL: model });
+    const fetch = vi.fn(async (_url: string, _request: RequestInit) => Response.json({ model,
+      usage: { prompt_tokens: 100, completion_tokens: 32768 },
+      choices: [{ finish_reason: "length", message: { content: '{"proposals":[]}' } }]
+    }));
+    vi.stubGlobal("fetch", fetch);
+    cleanup.push(async () => vi.unstubAllGlobals());
+    const input = { operation: "knowledge-extraction.v1", selection, budgetUsd: 1 } as const;
+    await expect(f.service.preview({ ...input, reasoningEffort: unsupported }, actor)).rejects.toThrow("does not support this reasoning effort");
+    await expect(f.service.preview({ ...input, maxOutputTokens: 32769 }, actor)).rejects.toThrow();
+    const preview = await f.service.preview({ ...input, reasoningEffort: "high", maxOutputTokens: 32768 }, actor);
+    const binding = { reasoningEffort: "high", maxOutputTokens: 32768 };
+    expect(preview.manifest).toMatchObject({ ...binding, destination: { mistral: { reasoningEffort: "high" } } });
+    await expect(f.service.run(preview.invocationId, actor)).rejects.toThrow(/queued/);
+    expect(fetch).not.toHaveBeenCalled();
+    await f.service.approve({ manifestHash: preview.manifestHash }, actor);
+    const [previewed, approved] = await f.ledger.readStream(`document_processing_${preview.invocationId}`);
+    for (const event of [previewed, approved]) expect(event?.payload).toMatchObject(binding);
+    expect(await f.service.run(preview.invocationId, actor)).toMatchObject({
+      state: "failed", failureDiagnostic: { code: "provider-truncated" }
+    });
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(String(fetch.mock.calls[0]?.[1].body))).toMatchObject({ model, max_tokens: 32768, reasoning_effort: "high" });
+    f.reopenLedger();
+    const service = createDocumentProcessingService(f.dependencies);
+    const retryInput = { ...input, retryOf: preview.invocationId };
+    await expect(service.preview({ ...retryInput, reasoningEffort: model === "mistral-large-4-0" ? "medium" : "none" }, actor)).rejects.toThrow(/retry.*reasoning effort/i);
+    await expect(service.preview({ ...retryInput, maxOutputTokens: 2048 }, actor)).rejects.toThrow(/retry.*output cap/i);
+    const retry = await service.preview(retryInput, actor);
+    expect(retry.manifest).toMatchObject(binding);
+    expect(retry.manifestHash).not.toBe(preview.manifestHash);
+    await expect(service.run(retry.invocationId, actor)).rejects.toThrow(/queued/);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("rejects Mistral-only options for other providers and mismatched settings on approval replay", async () => {
+    const f = await fixture();
+    const input = { operation: "knowledge-extraction.v1", selection, budgetUsd: 1 } as const;
+    await expect(f.service.preview({ ...input, reasoningEffort: "high" }, actor)).rejects.toThrow(/only supported for Mistral/);
+    await expect(f.service.preview({ ...input, maxOutputTokens: 32768 }, actor)).rejects.toThrow(/Only Mistral/);
+    Object.assign(f.env, { CESTUS_DOCUMENT_PROVIDER_TRANSPORT: "mistral", CESTUS_DOCUMENT_PROVIDER_MODEL: "mistral-large-4-0" });
+    const preview = await f.service.preview({ ...input, reasoningEffort: "medium", maxOutputTokens: 32768 }, actor);
+    const streamId = `document_processing_${preview.invocationId}`;
+    const [record] = await f.ledger.readStream(streamId);
+    await f.ledger.append({ streamId, type: "document.processing.approved", version: 1, context: record!.context,
+      payload: { invocationId: preview.invocationId, manifestHash: preview.manifestHash, approvedBy: actor.id,
+        promptVersion: "knowledge-extraction-prompt.v2", promptHash: preview.manifest.promptHash!,
+        reasoningEffort: "medium", maxOutputTokens: 4096 }
+    }, { expectedNextSequence: 2 });
+    await expect(f.service.run(preview.invocationId, actor)).rejects.toThrow(/queued/);
+    expect(f.requestCount()).toBe(0);
   });
 
   it("refuses aliases, a changed destination, an insufficient budget and revoked source authority before any transfer", async () => {
