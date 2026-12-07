@@ -3,9 +3,11 @@ import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { createFakeMountedWorkspace } from "../../ingestion/test/runtime-test-helpers.js";
-import { createIngestionRuntime } from "../../ingestion/src/runtime.js";
+import { createIngestionRuntime, runAfterLedgerCommit } from "../../ingestion/src/runtime.js";
 import { syntheticPdf } from "../../ingestion/test/fixtures/synthetic-pdf.js";
+import { InMemoryHelixGraphTransport } from "../../helix-contrib/src/index.js";
 import { GovernanceService } from "../../ontology/src/governance-service.js";
+import { readOntologyWorkspaceFromHelix, syncLedgerToHelix } from "../../ontology/src/helix-adapter.js";
 import { createEvidenceExcerptCopy, readEvidenceContent, readEvidenceOriginal, searchEvidence, resolveExternalDocumentSelection, resolveKnowledgeCitation } from "../src/evidence-content.js";
 import { handleEvidenceHttpRoute } from "../src/evidence-http-routes.js";
 import { extractionArtifactSchema } from "../../ontology/src/extraction-contracts.js";
@@ -109,6 +111,24 @@ it("can copy a heading from the same passage as a flagged title on another line"
   const { workspace, input } = await excerptFixture("Deputy Secretary\nCafé program is active.");
   const copy = await createEvidenceExcerptCopy(workspace, actor, input);
   expect((await readEvidenceContent(workspace, actor, copy.evidenceId)).extraction?.text).toBe("program is active.");
+});
+it("advances the Helix watermark after an HTTP excerpt copy", async () => {
+  const { workspace, input } = await excerptFixture();
+  const transport = new InMemoryHelixGraphTransport();
+  const databaseName = workspace.workspaceId;
+  const sync = async () => syncLedgerToHelix({
+    transport, databaseName, events: await workspace.ledger.readAll(),
+    blobStore: workspace.blobStore, derivativeStore: workspace.derivativeStore, incrementalOnly: true
+  });
+  await sync();
+  const response = await handleEvidenceHttpRoute({
+    request: { method: "POST", url: "/api/evidence/excerpt-copies", body: JSON.stringify(input) },
+    ledger: workspace.ledger, mountedWorkspace: workspace, actor,
+    syncWorkspace: mount => runAfterLedgerCommit(async () => { await sync(); return { ok: true, stale: false }; }, mount)
+  });
+  expect(response?.status).toBe(201);
+  await expect(readOntologyWorkspaceFromHelix({ transport, databaseName, ledger: workspace.ledger })).resolves.toBeDefined();
+  expect(JSON.parse(response!.body).helixSync).toEqual({ ok: true, stale: false });
 });
 it("uses two request-scoped ledger reads, preserves PDF page coverage and binds it to the transfer selection", async () => {
   const workspace = await prepared();
