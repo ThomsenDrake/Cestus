@@ -67,7 +67,7 @@ const rejectedRequestStatuses = new Set([400, 401, 403, 404, 405, 406, 410, 413,
 
 const contentHashPattern = /^sha256:[a-f0-9]{64}$/;
 const endpointSchema = z.string().url();
-const nonEmptySecretSafeTextSchema = z.string().min(1).superRefine((value, ctx) => {
+const secretSafeTextSchema = z.string().superRefine((value, ctx) => {
   try {
     assertAgentSecretSafeText(value, "value");
   } catch (error) {
@@ -77,12 +77,13 @@ const nonEmptySecretSafeTextSchema = z.string().min(1).superRefine((value, ctx) 
     });
   }
 });
+const nonEmptySecretSafeTextSchema = secretSafeTextSchema.min(1);
 
 const chatCompletionResponseSchema = z.object({
   choices: z.array(z.object({
     finish_reason: z.unknown().optional(),
     message: z.object({
-      content: nonEmptySecretSafeTextSchema
+      content: secretSafeTextSchema
     }).passthrough()
   }).passthrough()).min(1),
   usage: z.object({
@@ -95,7 +96,7 @@ const mistralCompletionResponseSchema = chatCompletionResponseSchema.extend({
   choices: z.tuple([z.object({
     finish_reason: z.literal("stop"),
     message: z.object({
-      content: z.union([nonEmptySecretSafeTextSchema, z.array(z.discriminatedUnion("type", [
+      content: z.union([secretSafeTextSchema, z.array(z.discriminatedUnion("type", [
         z.object({ type: z.literal("text"), text: nonEmptySecretSafeTextSchema }),
         z.object({ type: z.literal("thinking") })
       ])).min(1)])
