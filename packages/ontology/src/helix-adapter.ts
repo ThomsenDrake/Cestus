@@ -20,6 +20,7 @@ import {
   type KnowledgeEventOf
 } from "./contracts.js";
 import type { EventLedger } from "./event-ledger.js";
+import { evaluateEvidenceProposalEligibility } from "./evidence-service.js";
 import {
   extractionArtifactSchema,
   extractionMediaType,
@@ -199,6 +200,9 @@ export async function planHelixReplayFromLedger(
       }
     } else if (event.type === "evidence.ingested") {
       ingestedByEvidenceId.set(event.payload.evidenceId, event);
+      if (event.payload.derivation && !evaluateEvidenceProposalEligibility(events, event.payload.evidenceId).selectable) {
+        hiddenEvidenceIds.add(event.payload.evidenceId);
+      }
     } else if (event.type === "ingestion.parse.completed" || event.type === "ingestion.parse.failed") {
       if (event.type === "ingestion.parse.failed") {
         const failures = failuresByEvidenceId.get(event.payload.evidenceId) ?? [];

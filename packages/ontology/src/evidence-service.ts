@@ -10,6 +10,7 @@ import {
 import type { FileBlobStore } from "./blob-store.js";
 import type { EventLedger } from "./event-ledger.js";
 import { buildGovernanceProjection } from "./governance-projection.js";
+import { restrictedExportTags } from "./governance-policy.js";
 
 type ActorRef = z.infer<typeof actorRefSchema>;
 type SourceRef = z.infer<typeof sourceRefSchema>;
@@ -246,7 +247,26 @@ export function evaluateEvidenceProposalEligibility(
   } else {
     provenanceEventIds.add(evidence.id);
   }
-  if (links.length === 0) {
+  const derivation = evidence?.payload.derivation;
+  if (derivation !== undefined) {
+    const parent = events.find(event => event.type === "evidence.ingested" && event.payload.evidenceId === derivation.evidenceId);
+    const extraction = events.find(event => event.type === "ingestion.parse.completed" &&
+      event.payload.evidenceId === derivation.evidenceId && event.payload.parseJobId === derivation.extractionId &&
+      event.payload.outputHash === derivation.extractionHash);
+    if (evidence?.context.actor.kind !== "human" || parent?.type !== "evidence.ingested" ||
+      parent.payload.derivation !== undefined || extraction === undefined || links.length !== 0) {
+      reasons.add("Derived evidence provenance is missing or invalid.");
+    } else {
+      const original = evaluateEvidenceProposalEligibility(events, derivation.evidenceId);
+      const tags = buildGovernanceProjection(events).evidenceGovernance.get(derivation.evidenceId)?.currentTags;
+      if (!original.selectable || restrictedExportTags.some(tag => tags?.get(tag)?.status === "active") ||
+        events.some(event => event.type === "evidence.redaction.applied" && event.payload.evidenceId === derivation.evidenceId)) {
+        reasons.add("The source of derived evidence is unavailable under current governance.");
+      }
+      for (const id of original.provenanceEventIds) provenanceEventIds.add(id);
+      provenanceEventIds.add(extraction.id);
+    }
+  } else if (links.length === 0) {
     reasons.add("Evidence occurrence lineage is missing.");
   }
 
@@ -379,6 +399,12 @@ function containsCredentialShapedQuote(quote: string): boolean {
 
 export function containsCredentialShapedEvidenceText(value: string): boolean {
   return canonicalCredentialShapedPattern.test(value) || commonSecretValuePattern.test(value);
+}
+
+export function intersectsCredentialShapedEvidenceText(value: string, start: number, end: number): boolean {
+  return [canonicalCredentialShapedPattern, commonSecretValuePattern].some(pattern =>
+    Array.from(value.matchAll(new RegExp(pattern.source, "gi"))).some(match =>
+      match.index < end && match.index + match[0].length > start));
 }
 
 function compareCodeUnits(left: string, right: string): number {
