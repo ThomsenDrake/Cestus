@@ -1,10 +1,60 @@
 import { describe, expect, it } from "vitest";
 import { InMemoryEventLedger } from "../../ontology/src/event-ledger.js";
+import { projectIngestionProducers } from "../../ontology/src/ingestion-producer.js";
+import { InMemoryHelixGraphTransport } from "../../helix-contrib/src/index.js";
+import { planHelixReplayFromLedger, rebuildHelixFromLedger, syncLedgerToHelix } from "../../ontology/src/helix-adapter.js";
 import { IngestionSourceRegistry } from "../src/source-registry.js";
 
 const actor = { id: "actor_investigator", kind: "human" as const, label: "Investigator" };
 
 describe("IngestionSourceRegistry", () => {
+  it("records one guarded human decision for legacy production links and replays it into Helix", async () => {
+    const ledger = new InMemoryEventLedger();
+    const registry = new IngestionSourceRegistry({ ledger, actor });
+    const sourceCollectionId = "src_legacy";
+    const producer = { agencyId: "agency_osceola", name: "Osceola County" };
+    const registered = await registry.registerLocalSource({
+      sourceCollectionId, label: "Old label", rootUri: "file:///mnt/source", workspaceUri: "file:///mnt/workspace"
+    });
+    const contentHash = `sha256:${"a".repeat(64)}`;
+    await ledger.append({
+      type: "evidence.ingested", version: 1, streamId: "evidence_ev_old", context: registered.context,
+      payload: { evidenceId: "ev_old", contentHash, mediaType: "text/plain", sizeBytes: 10, source: { kind: "file", label: "Original" } }
+    });
+    const link = await ledger.append({
+      type: "ingestion.evidence.linked", version: 1, streamId: "ingestion_evidence_link_src_legacy_scan_old_imp_old",
+      context: registered.context, payload: { sourceCollectionId, importBatchId: "imp_old", evidenceId: "ev_old", contentHash, occurrenceIds: ["occ_old"] }
+    });
+    const before = await ledger.readAll();
+    const helix = { databaseName: "ws_producer_attribution", transport: new InMemoryHelixGraphTransport() };
+    await syncLedgerToHelix({ ...helix, events: before });
+    expect(projectIngestionProducers(before).byLink.size).toBe(0);
+    const request = { decisionId: "decision_old_producer", rationale: "Matched production invoice", assignments: [{ sourceCollectionId, producer }] };
+    const preview = await registry.attributeProducers(request, { dryRun: true });
+    expect(preview).toMatchObject({ revision: 3, eventIds: [], assignments: [{ sourceCollectionId, historicalLinks: 1, status: "pending" }] });
+    expect(await ledger.readAll()).toEqual(before);
+    const committed = await registry.attributeProducers(request);
+    const after = await ledger.readAll();
+    expect(after.slice(0, 3)).toEqual(before);
+    expect(after.at(-1)).toMatchObject({ type: "ingestion.source.producer.attributed", context: { actor, causationId: registered.id }, payload: { producer, decisionId: request.decisionId } });
+    expect((await registry.attributeProducers(request)).eventIds).toEqual(committed.eventIds);
+    expect(await ledger.readAll()).toEqual(after);
+    await expect(registry.attributeProducers({ ...request, rationale: "Changed explanation" })).rejects.toThrow(/different content/);
+    await expect(registry.attributeProducers({ ...request, decisionId: "decision_change", assignments: [{ sourceCollectionId, producer: { ...producer, agencyId: "agency_other" } }] })).rejects.toThrow(/already has/);
+    await expect(new IngestionSourceRegistry({ ledger, actor: { ...actor, kind: "agent" } }).attributeProducers(request)).rejects.toThrow(/human/);
+    const projection = projectIngestionProducers(after);
+    expect(projection.byLink.get(link.id)).toEqual(producer);
+    const replay = await planHelixReplayFromLedger({ ...helix, events: after });
+    expect(replay.entries).toEqual(expect.arrayContaining([
+      expect.objectContaining({ label: "Agency", provenance: expect.objectContaining({ authorityId: after.at(-1)?.id }) }),
+      expect.objectContaining({ label: "EvidenceProducer", stableKey: `evidence-producer:${link.id}`, properties: expect.objectContaining({ producerAgencyId: producer.agencyId }) }),
+      expect.objectContaining({ edgeLabel: "PRODUCED", from: { label: "Agency", stableKey: `agency:${producer.agencyId}` } })
+    ]));
+    await expect(syncLedgerToHelix({ ...helix, events: after })).rejects.toThrow(/explicit ledger rebuild/);
+    const rebuilt = await rebuildHelixFromLedger({ ...helix, events: after });
+    expect(rebuilt.ledgerEventCount).toBe(4);
+    expect((await rebuildHelixFromLedger({ ...helix, events: await ledger.readAll() })).fingerprint).toEqual(rebuilt.fingerprint);
+  });
   it("registers a read-only local source collection", async () => {
     const ledger = new InMemoryEventLedger();
     const registry = new IngestionSourceRegistry({ ledger, actor });
