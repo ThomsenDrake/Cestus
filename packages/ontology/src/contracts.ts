@@ -38,12 +38,29 @@ export const sourceRefSchema = z.object({
   uri: z.string().optional()
 }).strict();
 
+const excerptHashSchema = z.string().regex(/^sha256:[a-f0-9]{64}$/);
+export const sourceExcerptSchema = z.object({
+  passageIndex: z.number().int().nonnegative().max(99_999),
+  startByte: z.number().int().nonnegative().max(32_000_000),
+  endByte: z.number().int().positive().max(32_000_000),
+  passageHash: excerptHashSchema,
+  excerptHash: excerptHashSchema
+}).strict().refine(excerpt => excerpt.startByte < excerpt.endByte);
+export const evidenceDerivationSchema = z.object({
+  evidenceId: z.string().regex(/^ev_[a-zA-Z0-9_-]+$/),
+  extractionId: z.string().regex(/^parse_[a-zA-Z0-9_-]+$/),
+  extractionHash: excerptHashSchema,
+  excerpts: z.array(sourceExcerptSchema).min(1).max(100)
+}).strict();
+export type EvidenceDerivation = z.infer<typeof evidenceDerivationSchema>;
+
 const evidenceIngestedPayloadSchema = z.object({
   evidenceId: z.string().regex(/^ev_[a-zA-Z0-9_-]+$/),
   source: sourceRefSchema,
   contentHash: z.string().regex(/^sha256:[a-f0-9]{64}$/),
   mediaType: z.string().min(1),
-  sizeBytes: z.number().int().nonnegative()
+  sizeBytes: z.number().int().nonnegative(),
+  derivation: evidenceDerivationSchema.optional()
 }).strict();
 
 const assertionProposedPayloadSchema = z.object({

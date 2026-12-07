@@ -1,12 +1,14 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { extractionArtifactSchema, extractionMediaType, type ExtractionArtifact } from "../../ontology/src/extraction-contracts.js";
 import { knowledgeCitationSchema, type KnowledgeCitation } from "../../ontology/src/knowledge-contracts.js";
 import type { MountedWorkspace } from "../../ingestion/src/mount-contract.js";
 import { buildEvidenceWorkspaceDto, type EvidenceItemDto } from "../../ingestion/src/read-api.js";
-import type { ActorRef, KnowledgeEvent } from "../../ontology/src/contracts.js";
-import { containsCredentialShapedEvidenceText } from "../../ontology/src/evidence-service.js";
+import { evidenceDerivationSchema, type ActorRef, type EvidenceDerivation, type KnowledgeEvent, type KnowledgeEventOf } from "../../ontology/src/contracts.js";
+import { containsCredentialShapedEvidenceText, intersectsCredentialShapedEvidenceText } from "../../ontology/src/evidence-service.js";
+import { hasAtomicAppendBatch } from "../../ontology/src/event-ledger.js";
 import { buildGovernanceProjection } from "../../ontology/src/governance-projection.js";
 import { activeGovernancePolicyRef } from "../../ontology/src/governance-read-model.js";
 import { restrictedExportTags } from "../../ontology/src/governance-policy.js";
@@ -15,7 +17,7 @@ export class EvidenceContentError extends Error {
   constructor(readonly status: number, message: string) { super(message); }
 }
 type Hash = `sha256:${string}`;
-const hash = (value: string) => `sha256:${createHash("sha256").update(value).digest("hex")}` as Hash;
+const hash = (value: string | Buffer) => `sha256:${createHash("sha256").update(value).digest("hex")}` as Hash;
 
 // Request-scoped projection only. A snapshot never survives a request or grants
 // authority after an awaited storage read without a fresh ledger check.
@@ -36,35 +38,121 @@ export function authorizeEvidence(events: readonly KnowledgeEvent[], evidenceId:
   return evidenceAccess(events).authorize(evidenceId, actor);
 }
 
+async function loadExtraction(workspace: MountedWorkspace, source: { evidenceId: string; contentHash?: string }, event: KnowledgeEventOf<"ingestion.parse.completed">) {
+  if (event.payload.outputMediaType !== extractionMediaType) throw new EvidenceContentError(409, "This legacy derivative has no precise source locations. Run a supported extraction.");
+  const bytes = await workspace.derivativeStore.get(event.payload.outputHash as Hash);
+  const artifact = extractionArtifactSchema.parse(JSON.parse(bytes.toString("utf8")));
+  if (artifact.evidenceId !== source.evidenceId || artifact.sourceContentHash !== source.contentHash || artifact.extractionId !== event.payload.parseJobId) throw new EvidenceContentError(409, "Extraction provenance does not match the original.");
+  return artifact;
+}
+
+async function exactExcerpts(workspace: MountedWorkspace, events: readonly KnowledgeEvent[], actor: ActorRef, derivation: EvidenceDerivation) {
+  const source = authorizeEvidence(events, derivation.evidenceId, actor);
+  const parent = events.find(event => event.type === "evidence.ingested" && event.payload.evidenceId === derivation.evidenceId);
+  const completed = events.find(event => event.type === "ingestion.parse.completed" && event.payload.evidenceId === derivation.evidenceId && event.payload.parseJobId === derivation.extractionId && event.payload.outputHash === derivation.extractionHash);
+  if (parent?.type !== "evidence.ingested" || parent.payload.derivation || completed?.type !== "ingestion.parse.completed" ||
+    restrictedExportTags.some(tag => source.governanceTags.some(entry => entry.tag === tag && entry.status === "active"))) {
+    throw new EvidenceContentError(403, "The source is not available for excerpt creation.");
+  }
+  await workspace.blobStore.get(parent.payload.contentHash as Hash);
+  const extraction = await loadExtraction(workspace, source, completed);
+  let cursor = 0;
+  const seen = new Set<string>();
+  const passages: ExtractionArtifact["passages"] = derivation.excerpts.map((excerpt, index) => {
+    const original = extraction.passages[excerpt.passageIndex]?.text;
+    const raw = Buffer.from(original ?? "", "utf8");
+    const bytes = raw.subarray(excerpt.startByte, excerpt.endByte);
+    const text = bytes.toString("utf8");
+    const prefix = raw.subarray(0, excerpt.startByte).toString("utf8");
+    const key = `${excerpt.passageIndex}:${excerpt.startByte}:${excerpt.endByte}`;
+    if (original === undefined || seen.has(key) || excerpt.endByte > raw.length || !text.trim() ||
+      !Buffer.from(text, "utf8").equals(bytes) || hash(raw) !== excerpt.passageHash || hash(bytes) !== excerpt.excerptHash) {
+      throw new EvidenceContentError(409, "Excerpt does not match a contiguous UTF-8 span of the stored source passage.");
+    }
+    if (intersectsCredentialShapedEvidenceText(original, prefix.length, prefix.length + text.length)) {
+      throw new EvidenceContentError(403, "Content requires credential-risk review before reading or search.");
+    }
+    seen.add(key);
+    const start = cursor;
+    cursor += text.length + 2;
+    return { text, locator: { kind: "text", block: index + 1, start, end: start + text.length } };
+  });
+  const text = passages.map(passage => passage.text).join("\n\n");
+  if (containsCredentialShapedEvidenceText(text)) throw new EvidenceContentError(403, "Content requires credential-risk review before reading or search.");
+  return { text, passages, completed, parent };
+}
+
+export async function createEvidenceExcerptCopy(workspace: MountedWorkspace, actor: ActorRef, input: unknown) {
+  const parsed = evidenceDerivationSchema.safeParse(input);
+  if (!parsed.success) throw new EvidenceContentError(400, "Provide exact source passage indexes, byte offsets and hashes.");
+  const derivation = parsed.data;
+  const ledger = workspace.ledger;
+  if (!hasAtomicAppendBatch(ledger)) throw new EvidenceContentError(409, "Excerpt creation requires an atomic workspace ledger.");
+  const events = await ledger.readAll();
+  const { text, passages, completed, parent } = await exactExcerpts(workspace, events, actor, derivation);
+  const id = randomUUID();
+  const evidenceId = `ev_excerpt_${id}`;
+  const extractionId = `parse_excerpt_${id}`;
+  const streamId = `evidence_${evidenceId}`;
+  const content = Buffer.from(text, "utf8");
+  const parser = { name: "source-excerpt", version: "1" };
+  const artifact = extractionArtifactSchema.parse({
+    schemaVersion: "evidence-extraction.v1", extractionId, evidenceId, sourceContentHash: hash(content),
+    extractor: { name: parser.name, version: parser.version }, format: "text", text, passages
+  });
+  const stored = await workspace.blobStore.put(content);
+  const derivative = await workspace.derivativeStore.put(Buffer.from(JSON.stringify(artifact), "utf8"));
+  const occurredAt = new Date().toISOString();
+  const context = { actor, occurredAt, correlationId: id, causationId: completed.id, coreVersion: parent.context.coreVersion, packVersions: parent.context.packVersions };
+  await ledger.appendBatch([
+    { type: "evidence.ingested", version: 1, streamId, context, payload: {
+      evidenceId, contentHash: stored.contentHash, mediaType: "text/plain", sizeBytes: stored.sizeBytes,
+      source: { kind: "manual", label: "Selected source excerpts" }, derivation
+    } },
+    { type: "ingestion.parse.completed", version: 1, streamId, context, payload: {
+      evidenceId, parseJobId: extractionId, sourceCollectionId: completed.payload.sourceCollectionId,
+      importBatchId: completed.payload.importBatchId, lane: "local", parser, outputHash: derivative.contentHash,
+      outputMediaType: extractionMediaType, completedAt: occurredAt
+    } }
+  ], { decisionId: id, expectedGlobalEventCount: events.length, expectedNextSequences: { [streamId]: 1 } });
+  return { evidenceId, extractionId, derivation };
+}
 
 export async function readEvidenceContent(workspace: MountedWorkspace, actor: ActorRef, evidenceId: string, extractionId?: string) {
   const events = await workspace.ledger.readAll();
   const item = authorizeEvidence(events, evidenceId, actor);
-  const content = await readContentFromSnapshot(workspace, events, item, extractionId);
+  const content = await readContentFromSnapshot(workspace, events, item, actor, extractionId);
   authorizeEvidence(await workspace.ledger.readAll(), evidenceId, actor);
   return content;
 }
 
-async function readContentFromSnapshot(workspace: MountedWorkspace, events: readonly KnowledgeEvent[], item: EvidenceItemDto, extractionId?: string) {
+async function readContentFromSnapshot(workspace: MountedWorkspace, events: readonly KnowledgeEvent[], item: EvidenceItemDto, actor: ActorRef, extractionId?: string) {
   const evidenceId = item.evidenceId;
   // Validate canonical original before returning any derivative or snippet.
-  await workspace.blobStore.get(item.contentHash as Hash);
+  const original = await workspace.blobStore.get(item.contentHash as Hash);
+  const ingestion = events.find(event => event.type === "evidence.ingested" && event.payload.evidenceId === evidenceId);
+  const derivation = ingestion?.type === "evidence.ingested" ? ingestion.payload.derivation : undefined;
   const completed = events.filter(event => event.type === "ingestion.parse.completed" && event.payload.evidenceId === evidenceId);
   const selected = extractionId === undefined ? completed.at(-1) : completed.find(event => event.type === "ingestion.parse.completed" && event.payload.parseJobId === extractionId);
   if (extractionId !== undefined && !selected) throw new EvidenceContentError(404, "This extraction does not belong to the selected evidence.");
   let extraction: ExtractionArtifact | undefined;
   let extractionHash: Hash | undefined;
   if (selected?.type === "ingestion.parse.completed") {
-    if (selected.payload.outputMediaType !== extractionMediaType) throw new EvidenceContentError(409, "This legacy derivative has no precise source locations. Run a supported extraction.");
-    const bytes = await workspace.derivativeStore.get(selected.payload.outputHash as Hash);
-    extraction = extractionArtifactSchema.parse(JSON.parse(bytes.toString("utf8")));
-    if (extraction.evidenceId !== evidenceId || extraction.sourceContentHash !== item.contentHash || extraction.extractionId !== selected.payload.parseJobId) throw new EvidenceContentError(409, "Extraction provenance does not match the original.");
+    extraction = await loadExtraction(workspace, item, selected);
     if (containsCredentialShapedEvidenceText(extraction.text)) throw new EvidenceContentError(403, "Content requires credential-risk review before reading or search.");
     extractionHash = selected.payload.outputHash as Hash;
   }
+  if (derivation) {
+    const canonical = await exactExcerpts(workspace, events, actor, derivation);
+    if (extraction?.format !== "text" || !original.equals(Buffer.from(canonical.text, "utf8")) || extraction.text !== canonical.text ||
+      !isDeepStrictEqual(extraction.passages, canonical.passages)) {
+      throw new EvidenceContentError(409, "Derived evidence does not match its source excerpts.");
+    }
+  }
   const provenanceEventIds = [
-    events.find(event => event.type === "evidence.ingested" && event.payload.evidenceId === evidenceId)?.id,
-    selected?.id
+    ingestion?.id,
+    selected?.id,
+    ...(derivation && ingestion?.context.causationId ? [ingestion.context.causationId] : [])
   ].filter((id): id is string => id !== undefined);
   const citations: KnowledgeCitation[] = extraction && extractionHash ? extraction.passages.map((passage, passageIndex) => ({
     workspaceId: workspace.workspaceId, evidenceId, sourceContentHash: item.contentHash!,
@@ -72,7 +160,7 @@ async function readContentFromSnapshot(workspace: MountedWorkspace, events: read
     locator: passage.locator, quote: passage.text, passageIndex, provenanceEventIds,
     ...coverageMetadata(extraction)
   })) : [];
-  return { item, extraction, extractionHash, citations, provenanceEventIds, extractions: completed.map(event => {
+  return { item, extraction, extractionHash, citations, provenanceEventIds, ...(derivation ? { derivation } : {}), extractions: completed.map(event => {
     if (event.type !== "ingestion.parse.completed") throw new Error("Invalid extraction event");
     return { extractionId: event.payload.parseJobId, contentHash: event.payload.outputHash, parser: event.payload.parser, completedAt: event.payload.completedAt };
   }), failures: events.filter(event => event.type === "ingestion.parse.failed" && event.payload.evidenceId === evidenceId).map(event => {
@@ -106,7 +194,7 @@ export async function searchEvidence(workspace: MountedWorkspace, actor: ActorRe
   for (const item of access.items.values()) {
     try {
       access.authorize(item.evidenceId, actor);
-      const document = await readContentFromSnapshot(workspace, events, item);
+      const document = await readContentFromSnapshot(workspace, events, item, actor);
       if (document.extraction) documents.push(document);
     } catch { /* Inaccessible or corrupt originals/derivatives never contribute snippets. */ }
   }
