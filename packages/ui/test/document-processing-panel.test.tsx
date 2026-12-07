@@ -26,8 +26,8 @@ const manifest: DocumentProcessingManifest = {
 const preview = { invocationId: "inv_test", manifestHash: "sha256:manifest", manifest };
 const job = (state: DocumentProcessingJob["state"]): DocumentProcessingJob => ({ invocationId: "inv_test", manifestHash: preview.manifestHash, selection, state, createdAt: "2026-09-05T12:00:00Z" });
 
-function backend(options: { ready?: boolean; transport?: "codex-chatgpt"; initialState?: DocumentProcessingJob["state"]; deferRun?: boolean; manifest?: DocumentProcessingManifest; output?: unknown } = {}) {
-  let jobs = options.initialState ? [job(options.initialState)] : [];
+function backend(options: { ready?: boolean; transport?: "codex-chatgpt"; initialState?: DocumentProcessingJob["state"]; failureDiagnostic?: DocumentProcessingJob["failureDiagnostic"]; deferRun?: boolean; manifest?: DocumentProcessingManifest; output?: unknown } = {}) {
+  let jobs = options.initialState ? [{ ...job(options.initialState), ...(options.failureDiagnostic ? { failureDiagnostic: options.failureDiagnostic } : {}) }] : [];
   let finishRun: (() => void) | undefined;
   const fetch = vi.fn(async (path: string, init?: RequestInit) => {
     const route = path.replace("/api/document-processing", "");
@@ -68,6 +68,13 @@ async function selectAndPreview() {
 afterEach(() => vi.unstubAllGlobals());
 
 describe("DocumentProcessingPanel", () => {
+  it("shows bounded validation diagnostics for a rejected job", async () => {
+    backend({ initialState: "failed", failureDiagnostic: { code: "output-schema", proposalIndex: 0, field: "value", schemaIssue: "invalid_union" } });
+    mount();
+    expect(await screen.findByText("Validation failure: output-schema · proposal index 0 · value · invalid_union")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Read result/ })).not.toBeInTheDocument();
+  });
+
   it("shows the pinned Mistral handling terms before approving the transfer", async () => {
     backend({ manifest: { ...manifest, provider: "mistral-chat.v1", operation: "knowledge-extraction.v1", destination: {
       endpoint: "https://api.mistral.ai/v1/chat/completions", model: "mistral-small-2603",
