@@ -161,6 +161,7 @@ function ProcessingSelection({ evidenceId, extraction, extractionHash }: Props) 
           {job.failureDiagnostic.proposalIndex !== undefined && ` · proposal index ${job.failureDiagnostic.proposalIndex}`}
           {job.failureDiagnostic.field && ` · ${job.failureDiagnostic.field}`}
           {job.failureDiagnostic.schemaIssue && ` · ${job.failureDiagnostic.schemaIssue}`}
+          {job.failureDiagnostic.grounding && ` · ${job.failureDiagnostic.grounding.reason} · cited passages: ${job.failureDiagnostic.grounding.passageIndexes.join(", ")}`}
         </p>}
         {job.state === "failed" && <p>No validated result is available. Failed does not mean unbilled; the provider may have consumed subscription quota or charged for this request. A retry requires a new preview, usage limits and explicit approval.</p>}
         {job.state === "uncertain" && <p>The provider may have completed this request and consumed quota or incurred charges. Check its records before preparing another invocation.</p>}
