@@ -73,8 +73,9 @@ export async function handleInvestigationHttpRoute(input: {
   const records = new InvestigationRecordsService({
     ledger: workspace.ledger,
     workspaceId: workspace.workspaceId,
-    resolveCitation: (ref, who) =>
-      resolveKnowledgeCitation(workspace, who, ref),
+    resolveCitation: async (ref, who) => {
+      await resolveKnowledgeCitation(workspace, who, ref);
+    },
   });
   try {
     if (request.method === "GET" && url.pathname === "/api/investigation/rulebooks") {

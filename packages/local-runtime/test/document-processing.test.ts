@@ -8,11 +8,13 @@ import { once } from "node:events";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { FileBlobStore } from "../../ontology/src/blob-store.js";
 import { SQLiteEventLedger } from "../../ontology/src/sqlite-event-ledger.js";
+import { KnowledgeService } from "../../ontology/src/knowledge-service.js";
 import { createDocumentProcessingService } from "../src/document-processing.js";
 import { handleDocumentProcessingHttpRoute } from "../src/document-processing-http-routes.js";
 import { investigationVocabulary } from "../../ontology/src/knowledge-contracts.js";
 import { documentProcessingFailureDiagnosticSchema } from "../../ontology/src/document-processing-contracts.js";
 import type { CodexSubscriptionSnapshot, ResolvedDocumentSelection } from "../../ontology/src/document-processing-contracts.js";
+import { frozenRequesterScope, frozenSourceGrounding } from "./fixtures/frozen-source-grounding.js";
 
 const actor = { id: "actor_document_reviewer", kind: "human", label: "Document reviewer" } as const;
 const selection = { evidenceId: "ev_synthetic_document", extractionId: "extract_synthetic_v1", passageIndexes: [0] };
@@ -75,6 +77,54 @@ async function fixture(options: { delay?: number; timeout?: number; content?: st
 }
 
 describe("bounded external document processing (synthetic loopback protocol tests)", () => {
+  describe.each([false, true])("frozen source with US dates=%s", (usDates) => {
+    it.each(frozenSourceGrounding)("$name", async (entry) => {
+      const f = await fixture({ content: JSON.stringify(entry.output), passage: entry.passage });
+      if (usDates) {
+        const knowledge = new KnowledgeService({ ledger: f.ledger, workspaceId: f.dependencies.workspaceId, resolveCitation: async () => {} });
+        await knowledge.execute({ action: "setNumericDateOrder", order: "month-day", rationale: "Synthetic US form", expectedRevision: 0, decisionId: "date_order" }, actor);
+      }
+      const preview = await f.service.preview({ operation: "knowledge-extraction.v1", selection, budgetUsd: 0.05 }, actor);
+      await f.service.approve({ manifestHash: preview.manifestHash }, actor);
+      const result = await f.service.run(preview.invocationId, actor);
+      expect(result.state === "completed").toBe(usDates ? entry.on : entry.off);
+      if (entry.name === "unique typography and layout") {
+        expect(result.appliedGroundingNormalizations).toEqual(expect.arrayContaining(["line-breaks", "curly-quotes"]));
+        expect(await f.service.output(preview.invocationId, actor)).toMatchObject({
+          output: { proposals: [{ evidence: [{ quote: "Search summary\nFiled by “Avery Stone”" }] }] }
+        });
+      }
+      if (entry.name === "ambiguous date" && usDates) expect(result.appliedGroundingNormalizations).toEqual(["numeric-date-us"]);
+    });
+  });
+
+  it("opts into requester scoping only in a separately bound v4 preview", async () => {
+    const f = await fixture({ passage: frozenRequesterScope.passage });
+    const input = { operation: "knowledge-extraction.v1", selection, budgetUsd: 0.05 } as const;
+    const v3 = await f.service.preview({ ...input, promptVersion: "knowledge-extraction-prompt.v3" }, actor);
+    const v4 = await f.service.preview({ ...input, promptVersion: "knowledge-extraction-prompt.v4" }, actor);
+    expect(v3.manifest.systemPrompt).not.toContain("current requester");
+    expect(v4.manifest.systemPrompt).toContain("current requester");
+    for (const term of [...frozenRequesterScope.omit, frozenRequesterScope.preserve]) expect(v4.manifest.systemPrompt).toContain(term);
+    expect(v4.manifest.systemPrompt).not.toContain(frozenRequesterScope.outOfScope.value.value);
+    expect(v4.manifest.inputText).toContain(frozenRequesterScope.inScope.value.value);
+    expect(v4.manifest.promptHash).not.toBe(v3.manifest.promptHash);
+    await f.service.approve({ manifestHash: v4.manifestHash }, actor);
+    expect(await f.service.get(v3.invocationId, actor)).toMatchObject({ state: "awaiting_approval" });
+    expect(await f.service.get(v4.invocationId, actor)).toMatchObject({ state: "queued", promptVersion: "knowledge-extraction-prompt.v4", promptHash: v4.manifest.promptHash });
+    expect(f.requestCount()).toBe(0);
+  });
+
+  it("requires a new preview if a human changes the date policy", async () => {
+    const f = await fixture();
+    const preview = await f.service.preview({ operation: "knowledge-extraction.v1", selection, budgetUsd: 0.05 }, actor);
+    await f.service.approve({ manifestHash: preview.manifestHash }, actor);
+    const knowledge = new KnowledgeService({ ledger: f.ledger, workspaceId: f.dependencies.workspaceId, resolveCitation: async () => {} });
+    await knowledge.execute({ action: "setNumericDateOrder", order: "month-day", rationale: "Synthetic US form", expectedRevision: 2, decisionId: "date_order" }, actor);
+    await expect(f.service.run(preview.invocationId, actor)).rejects.toThrow(/date order changed/);
+    expect(f.requestCount()).toBe(0);
+  });
+
   it("binds the default or focused extraction prompt to its exact preview and approval receipts", async () => {
     const f = await fixture();
     const input = { operation: "knowledge-extraction.v1", selection, budgetUsd: 0.05 } as const;
@@ -388,13 +438,18 @@ describe("schema-aware knowledge extraction through synthetic loopback transport
   it.each([
     ["numeric currency formatting", { type: "number", value: 1234.5 }, "$1,234.50", "completed"],
     ["explicit unit", { type: "number", value: 1234.5, unit: "USD" }, "USD $1,234.50", "completed"],
-    ["missing unit", { type: "number", value: 1234.5, unit: "USD" }, "$1,234.50", "failed", "unit-absent"],
+    ["dollar unit", { type: "number", value: 1234.5, unit: "USD" }, "$1,234.50", "completed", "dollar-usd"],
+    ["dollar amount followed by a comma", { type: "number", value: 100, unit: "USD" }, "$100, including fees", "completed", "dollar-usd"],
+    ["malformed digit grouping is not punctuation", { type: "number", value: 100, unit: "USD" }, "$100,12", "failed", "number-absent"],
+    ["spaced digit grouping is not punctuation", { type: "number", value: 12, unit: "USD" }, "$12, 500.00", "failed", "number-absent"],
+    ["signed dollar with spacing", { type: "number", value: -17.5, unit: "USD" }, "-$ 17.50", "completed", "dollar-usd"],
+    ["positive amount cannot match signed dollar", { type: "number", value: 17.5, unit: "USD" }, "-$ 17.50", "failed", "number-absent"],
     ["different number and missing unit", { type: "number", value: 1234 }, "$1,234.50", "failed", "number-absent"],
     ["exact string", { type: "string", value: "Violet Agency" }, "Violet Agency", "completed"],
-    ["line break", { type: "string", value: "Violet Agency" }, "Violet\r\n Agency", "failed", "line-breaks"],
-    ["curly quotes", { type: "string", value: "Agency's \"notice\"" }, "Agency’s “notice”", "failed", "curly-quotes"],
+    ["line break", { type: "string", value: "Violet Agency" }, "Violet\r\n Agency", "completed", "line-breaks"],
+    ["curly quotes", { type: "string", value: "Agency's \"notice\"" }, "Agency’s “notice”", "completed", "curly-quotes"],
     ["typographic dash", { type: "string", value: "Notice - North" }, "Notice – North", "failed", "dashes"],
-    ["case", { type: "string", value: "Violet Agency" }, "VIOLET AGENCY", "failed", "case"],
+    ["case", { type: "string", value: "Violet Agency" }, "VIOLET AGENCY", "completed", "case"],
     ["OCR substitution", { type: "string", value: "Violet Agency" }, "Vi0let Agency", "failed", "literal-not-found"]
   ] as const)("preserves literal grounding for %s", async (_label, value, quote, state, reason?) => {
     const additional = { index: 7, text: "USD is the reporting currency.", locator: { kind: "text", block: 2, start: 0, end: 30 } };
@@ -415,6 +470,7 @@ describe("schema-aware knowledge extraction through synthetic loopback transport
       expect((await createDocumentProcessingService(f.dependencies).get(preview.invocationId, actor)).failureDiagnostic).toEqual(diagnostic);
     } else {
       expect(result.failureDiagnostic).toBeUndefined();
+      expect(result.appliedGroundingNormalizations).toEqual(reason ? [reason] : undefined);
     }
   });
 
@@ -427,6 +483,35 @@ describe("schema-aware knowledge extraction through synthetic loopback transport
       expect(documentProcessingFailureDiagnosticSchema.safeParse({ ...legacy, grounding: detail }).success).toBe(false);
     }
     expect(documentProcessingFailureDiagnosticSchema.safeParse({ code: "output-schema", grounding }).success).toBe(false);
+  });
+
+  it.each([
+    ["Cost: $100", "$100", "completed"],
+    ["Cost: $12, 500.00", "$12", "failed"],
+    ["Cost: $100 all-in", "$100", "failed"],
+    ["Cost: $100 ALL", "$100", "failed"],
+    ["Cost: $100\nCAD drawings", "$100", "completed"],
+    ["CAD drawings\nCost: $100", "$100", "completed"],
+    ["CAD\n$100", "$100", "completed"],
+    ["Cost: $100 CADmium", "$100", "completed"],
+    ["Cost: USD $100", "$100", "completed"],
+    ["Cost: CAD $100", "$100", "failed"],
+    ["Cost: Cad $100", "$100", "failed"],
+    ["Cost: $100 cad", "$100", "failed"],
+    ["Cost: CAD -$100", "-$100", "failed"],
+    ["Cost: C$100", "$100", "failed"],
+    ["Cost: A$100", "$100", "failed"],
+    ["Cost: $100 CAD", "$100", "failed"],
+    ["Cost: CAD $100 or $100", "$100", "failed"],
+    ["Cost:\nCAD $100", "Cost: CAD $100", "failed"],
+    ["Cost: -$100", "$100", "failed"]
+  ])("checks currency around a citation in %s", async (source, quote, state) => {
+    const fact = { kind: "fact", predicate: "amount", subjectMentionId: "actor",
+      value: { type: "number", value: quote === "$12" ? 12 : quote.startsWith("-") ? -100 : 100, unit: "USD" }, citations: [{ passageIndex: 0, quote }] };
+    const f = await fixture({ passage: `Violet Agency. ${source}`, content: JSON.stringify({ proposals: [entity, fact] }) });
+    const preview = await f.service.preview({ operation: "knowledge-extraction.v1", selection, budgetUsd: 0.05 }, actor);
+    await f.service.approve({ manifestHash: preview.manifestHash }, actor);
+    expect((await f.service.run(preview.invocationId, actor)).state).toBe(state);
   });
 
   it("snapshots schema and resolves trusted grounded proposals without accepting them", async () => {

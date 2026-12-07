@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { knowledgeProposalSchema, vocabularySchema } from "./knowledge-contracts.js";
 import type { PdfCoverage } from "./extraction-contracts.js";
+import { groundingNormalizationNames, type GroundingNormalization } from "./knowledge-grounding.js";
 
 const hash = z.string().regex(/^sha256:[a-f0-9]{64}$/);
 const invocationId = z.string().regex(/^inv_[a-zA-Z0-9_-]+$/);
@@ -15,7 +16,7 @@ export const documentProcessingStateSchema = z.enum([
   "awaiting_approval", "queued", "running", "completed", "failed", "canceled", "uncertain"
 ]);
 export type DocumentProcessingState = z.infer<typeof documentProcessingStateSchema>;
-export const extractionPromptVersionSchema = z.enum(["knowledge-extraction-prompt.v2", "knowledge-extraction-prompt.v3"]);
+export const extractionPromptVersionSchema = z.enum(["knowledge-extraction-prompt.v2", "knowledge-extraction-prompt.v3", "knowledge-extraction-prompt.v4"]);
 export type ExtractionPromptVersion = z.infer<typeof extractionPromptVersionSchema>;
 export const mistralReasoningEffortSchema = z.enum(["none", "low", "medium", "high"]);
 export type MistralReasoningEffort = z.infer<typeof mistralReasoningEffortSchema>;
@@ -80,6 +81,7 @@ export const documentProcessingStateChangedSchema = z.object({
   outputHash: hash.optional(),
   rejectedOutputHash: hash.optional(),
   failureDiagnostic: documentProcessingFailureDiagnosticSchema.optional(),
+  appliedGroundingNormalizations: z.array(z.enum(groundingNormalizationNames)).min(1).max(groundingNormalizationNames.length).optional(),
   usage: z.object({ inputTokens: z.number().int().nonnegative(), outputTokens: z.number().int().nonnegative() }).strict().optional()
 }).strict().superRefine((value, ctx) => {
   if ((value.state === "completed") !== (value.outputHash !== undefined)) {
@@ -90,6 +92,9 @@ export const documentProcessingStateChangedSchema = z.object({
   }
   if (value.rejectedOutputHash && !value.failureDiagnostic) {
     ctx.addIssue({ code: "custom", message: "Only diagnosed rejected outputs can reference retained text" });
+  }
+  if (value.appliedGroundingNormalizations && value.state !== "completed" && !value.failureDiagnostic) {
+    ctx.addIssue({ code: "custom", message: "Grounding diagnostics require a validated or diagnosed output" });
   }
 });
 
@@ -158,6 +163,7 @@ interface DocumentProcessingManifestBase {
   reasoningEffort?: MistralReasoningEffort;
   retainRejectedOutput?: true;
   schemaSnapshot?: z.infer<typeof vocabularySchema>;
+  usNumericDateOrder?: true;
   comparison?: import("./cross-case-output.js").ApprovedComparison;
   inputText: string;
   systemPrompt: string;
@@ -192,6 +198,7 @@ export interface DocumentProcessingJob {
   state: DocumentProcessingState;
   reason?: string;
   failureDiagnostic?: DocumentProcessingFailureDiagnostic;
+  appliedGroundingNormalizations?: GroundingNormalization[];
   outputHash?: string;
   rejectedOutputHash?: string;
   retryOf?: string;

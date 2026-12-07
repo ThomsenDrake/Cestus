@@ -9,6 +9,7 @@ import { CESTUS_PASSAGE_TEXT_INDEX, planHelixReplayFromLedger, rebuildHelixFromL
 import { findCrossAgencyBridges, findInvestigativeGaps, readInvestigativeNeighborhood } from "../src/helix-investigation.js";
 import { queryHelixPassages, queryHelixPassagesByBm25 } from "../src/helix-text-query.js";
 import { investigationVocabulary, type KnowledgeCitation, type KnowledgeProposal } from "../src/knowledge-contracts.js";
+import { KnowledgeService } from "../src/knowledge-service.js";
 
 const url = process.env.HELIX_LIVE_TEST_URL;
 const env = { DO_NOT_TRACK: "1", HELIX_TELEMETRY_LEVEL: "off" };
@@ -71,7 +72,7 @@ function memoryStore() {
   };
 }
 
-async function fixture({ factDates = true, duplicatePersonCitation = false, proposedName = false } = {}) {
+async function fixture({ factDates = true, duplicatePersonCitation = false, proposedName = false, slashDates = false } = {}) {
   const ledger = new InMemoryEventLedger();
   const blobStore = memoryStore();
   const derivativeStore = memoryStore();
@@ -85,7 +86,8 @@ async function fixture({ factDates = true, duplicatePersonCitation = false, prop
   });
   await ledger.append({ type: "knowledge.schema.recorded", version: 2, streamId: "knowledge", context,
     payload: { ...investigationVocabulary, schemaId, entityTypes: [...investigationVocabulary.entityTypes, "facility"] } });
-  for (const [suffix, label, text] of sources) {
+  for (const [suffix, label, originalText] of sources) {
+    const text = slashDates ? originalText.replace("2025-03-14", "03/14/2025").replace("March 14, 2025", "03/08/2025") : originalText;
     const evidenceId = `ev_${suffix}`;
     const sourceCollectionId = `src_${suffix}`;
     const producer = { agencyId: `agency_${suffix}`, name: label };
@@ -172,6 +174,35 @@ it("projects grounded review bridges without writing bindings for unbound mentio
   expect(bridges.map(entry => entry.properties?.assertionId)).toEqual(expect.arrayContaining(["as_gamma_name", "as_alpha_date", "as_beta_date"]));
   expect(bridges.map(entry => entry.properties?.assertionId)).not.toContain("as_gamma_ungrounded_date");
   expect(plan.entries.some(entry => entry.kind === "edge" && entry.edgeLabel === "BOUND_TO" && entry.from.stableKey === "mention:mention_gamma")).toBe(false);
+});
+
+it("projects accepted slash dates under the policy at review time", async () => {
+  const { ledger, blobStore, derivativeStore, citations } = await fixture({ factDates: false, slashDates: true });
+  const service = new KnowledgeService({ ledger, workspaceId, resolveCitation: async () => {} });
+  const decide = async (decisionId: string, command: object) =>
+    service.execute({ ...command, decisionId, expectedRevision: (await ledger.readAll()).length }, actor);
+  const proposal = (index: number, date: string): KnowledgeProposal => ({
+    assertionId: `as_slash_${index}`, workspaceId, schemaId: "investigation.fixture", evidence: [citations[index]!],
+    provenance: { kind: "manual" }, kind: "fact", predicate: "date",
+    subjectMentionId: index === 0 ? "mention_alpha" : "mention_beta", value: { type: "date", value: date }
+  });
+  const review = async (index: number) => {
+    const p = (await service.read()).proposals.find(item => item.assertionId === `as_slash_${index}`)!;
+    await decide(`slash_review_${index}`, { action: "review", reviews: [{ assertionId: p.assertionId, proposalEventId: p.proposalEventId,
+      action: "accept", rationale: "Checked the synthetic document" }] });
+  };
+  await decide("slash_propose_0", { action: "propose", proposals: [proposal(0, "2025-03-14")] });
+  await review(0);
+  await expect(decide("slash_off", { action: "propose", proposals: [proposal(1, "2025-03-08")] })).rejects.toThrow(/grounded/);
+  await decide("slash_mdy", { action: "setNumericDateOrder", order: "month-day", rationale: "Verified source format" });
+  await decide("slash_propose_1", { action: "propose", proposals: [proposal(1, "2025-03-08")] });
+  await review(1);
+  await decide("slash_restore", { action: "setNumericDateOrder", order: "unambiguous-only", rationale: "Restore strict setting" });
+  const plan = await planHelixReplayFromLedger({ databaseName: workspaceId, events: await ledger.readAll(), blobStore, derivativeStore });
+  expect(plan.entries).toEqual(expect.arrayContaining([
+    expect.objectContaining({ kind: "edge", edgeLabel: "CITES", from: { label: "Date", stableKey: "date:as_slash_0:fact" } }),
+    expect.objectContaining({ kind: "edge", edgeLabel: "CITES", from: { label: "Date", stableKey: "date:as_slash_1:fact" } })
+  ]));
 });
 
 describe.runIf(Boolean(url))("Milestone 3 on pinned Helix", () => {

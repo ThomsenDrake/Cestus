@@ -8,7 +8,7 @@ import {
 import type { KnowledgeEvent } from "./contracts.js";
 import { buildGraphProjection } from "./graph-projection.js";
 import { bridgeEntry, mentionBridgeKind, quoteNamesBridge } from "./helix-bridge.js";
-import { isGroundedDate } from "./knowledge-dates.js";
+import { matchGroundedValue, usesUSDateOrder } from "./knowledge-grounding.js";
 import type { ReviewedKnowledgeProposal } from "./knowledge-projection.js";
 
 export function helixPassageStableKey(evidenceId: string, extractionId: string, passageIndex: number): string {
@@ -226,6 +226,7 @@ function appendInvestigativeStructure(
     const authorityId = proposal.history.findLast((item) => item.action === "accept")?.eventId;
     const assertionKey = assertionStableKey(entries, proposal.assertionId);
     if (!assertionKey || !authorityId) continue;
+    const usDateOrder = usesUSDateOrder(events, proposal.workspaceId, authorityId);
 
     const provenanceFor = (citation: (typeof citations)[number]) => ({
       sourceId: citation.evidenceId,
@@ -253,7 +254,7 @@ function appendInvestigativeStructure(
     ) => {
       const grounded = citations.filter((citation) =>
         (normalization === undefined || citation.citationIndex === normalization.citationIndex) &&
-        isGroundedDate(value, citation.quote, normalization)
+        matchGroundedValue({ type: "date", value, ...(normalization ? { normalization } : {}) }, citation.quote, usDateOrder) !== undefined
       );
       if (!grounded.length) return;
       const stableKey = `date:${proposal.assertionId}:${role}`;

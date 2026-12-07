@@ -9,7 +9,6 @@ import {
 import { ConcurrencyConflictError, hasAtomicAppendBatch, type EventLedger } from "./event-ledger.js";
 import {
   investigationVocabulary,
-  isKnowledgeValueGrounded,
   knowledgeCitationSchema,
   knowledgePayloadSchemas,
   knowledgeProposalSchema,
@@ -19,6 +18,7 @@ import {
   type KnowledgeValue,
   type KnowledgeV2Type,
 } from "./knowledge-contracts.js";
+import { matchGroundedText, matchGroundedValue, usesUSDateOrder } from "./knowledge-grounding.js";
 import { extendKnowledgeVocabulary } from "./knowledge-vocabulary.js";
 import { buildOntologyWorkspaceReadDto } from "./ontology-workspace-read.js";
 import { buildGraphProjection } from "./graph-projection.js";
@@ -125,12 +125,13 @@ export const knowledgeCommandSchema = z.discriminatedUnion("action", [
       citation: knowledgeCitationSchema,
     })
     .strict(),
+  z.object({ ...common, action: z.literal("setNumericDateOrder"), order: knowledgePayloadSchemas["knowledge.numeric_date_order.set"].shape.order, rationale }).strict(),
 ]);
 export type KnowledgeCommand = z.infer<typeof knowledgeCommandSchema>;
 export interface KnowledgeServiceOptions {
   ledger: EventLedger;
   workspaceId: string;
-  resolveCitation: (ref: KnowledgeCitation, actor: ActorRef) => Promise<void>;
+  resolveCitation: (ref: KnowledgeCitation, actor: ActorRef) => Promise<void | string>;
   authorizeEvidence?: (evidenceId: string, actor: ActorRef) => Promise<void>;
 }
 export class KnowledgeCommandError extends Error {
@@ -286,6 +287,7 @@ export class KnowledgeService {
     const historical = receipt.length
       ? events.slice(0, command.expectedRevision)
       : events;
+    const usDateOrder = usesUSDateOrder(historical, this.options.workspaceId);
     const dto = buildGraphProjection(historical).knowledge;
     const context = {
       actor,
@@ -420,7 +422,7 @@ export class KnowledgeService {
               "Source mention already exists; use a new mention for a replacement proposal.",
             );
           if (p.kind === "entity") mentions.add(p.mentionId);
-          await this.validateEvidence(p, actor);
+          await this.validateEvidence(p, actor, usDateOrder);
           this.validateProvenance(p, historical);
           this.validateShape(p, dto, false);
           if (
@@ -463,7 +465,7 @@ export class KnowledgeService {
           );
           if (!p || p.proposalEventId !== item.proposalEventId)
             throw new ConcurrencyConflictError("Proposal review is stale.");
-          if (item.action === "accept") await this.validateEvidence(p, actor);
+          if (item.action === "accept") await this.validateEvidence(p, actor, usDateOrder);
           else await this.validateCitationAuthority(p, actor);
           if (item.action === "accept" || item.action === "reject") {
             if (p.reviewState !== "proposed")
@@ -639,6 +641,9 @@ export class KnowledgeService {
           rationale: command.rationale,
         });
         break;
+      case "setNumericDateOrder":
+        emit("knowledge.numeric_date_order.set", { workspaceId: this.options.workspaceId, decisionId: command.decisionId, order: command.order, rationale: command.rationale });
+        break;
       case "extractLocalLiterals": {
         this.assertLocalExtractionAuthorized(historical);
         if (command.citation.workspaceId !== this.options.workspaceId)
@@ -661,7 +666,7 @@ export class KnowledgeService {
           if (seen.has(p.assertionId))
             throw new KnowledgeCommandError("Proposal identity already exists; edits require a new proposal.");
           seen.add(p.assertionId);
-          await this.validateEvidence(p, actor);
+          await this.validateEvidence(p, actor, usDateOrder);
           this.validateProvenance(p, historical);
           this.validateShape(p, dto, false);
           emit("knowledge.proposed", p);
@@ -690,16 +695,18 @@ export class KnowledgeService {
       proposal.evidence.some((e) => e.workspaceId !== this.options.workspaceId)
     )
       throw new KnowledgeCommandError("Evidence belongs to another workspace.");
+    const passages: (void | string)[] = [];
     for (const citation of proposal.evidence)
-      await this.options.resolveCitation(citation, actor);
+      passages.push(await this.options.resolveCitation(citation, actor));
+    return passages;
   }
-  private async validateEvidence(proposal: KnowledgeProposal, actor: ActorRef) {
-    await this.validateCitationAuthority(proposal, actor);
-    const quotes = proposal.evidence.map((e) => e.quote);
+  private async validateEvidence(proposal: KnowledgeProposal, actor: ActorRef, usDateOrder: boolean) {
+    const passages = await this.validateCitationAuthority(proposal, actor);
     const grounded = (value: KnowledgeValue) => {
       if (value.type === "entity") return;
-      const selectedQuotes = value.type === "date" && value.normalization ? [quotes[value.normalization.citationIndex] ?? ""] : quotes;
-      if (!selectedQuotes.some((quote) => isKnowledgeValueGrounded(value, quote)))
+      if (!proposal.evidence.some(({ quote }, index) =>
+        (value.type !== "date" || !value.normalization || value.normalization.citationIndex === index) &&
+        matchGroundedValue(value, quote, usDateOrder, passages[index] ?? undefined) !== undefined))
         throw new KnowledgeCommandError(
           "Proposed value is not grounded in its source quotation.",
         );
@@ -740,7 +747,7 @@ export class KnowledgeService {
       await this.validateCitationAuthority(support, actor);
       if (
         !p.evidence.some((citation) =>
-          citation.quote.toLowerCase().includes(binding.label.toLowerCase()),
+          matchGroundedText(binding.label, citation.quote) !== undefined,
         )
       )
         throw new KnowledgeCommandError(

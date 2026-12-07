@@ -55,6 +55,43 @@ async function command(
   );
 }
 describe("shared knowledge decisions", () => {
+  it("rechecks dollar aliases against the canonical passage on writes", async () => {
+    const ledger = new InMemoryEventLedger();
+    const service = new KnowledgeService({
+      ledger, workspaceId: "ws_test", resolveCitation: async () => "Acme paid CAD $100 and was billed $200."
+    });
+    const amount = (value: number): KnowledgeProposal => ({
+      ...fact(`as_amount_${value}`), evidence: [{ ...citation, quote: `$${value}` }],
+      value: { type: "number", value, unit: "USD" }
+    });
+    await expect(command(service, { action: "propose", proposals: [amount(100)] })).rejects.toThrow(/grounded/);
+    await command(service, { action: "propose", proposals: [amount(200)] });
+    expect((await service.read()).proposals.map(p => p.assertionId)).toEqual(["as_amount_200"]);
+  });
+
+  it("rechecks numeric date order on later writes and records the human setting", async () => {
+    const { ledger, service } = setup();
+    const evidence = [{ ...citation, quote: "ACME was registered 05/08/2027 and billed $ 17.50." }];
+    const date: KnowledgeProposal = { ...fact("as_ambiguous"), evidence, predicate: "date", value: { type: "date", value: "2027-05-08" } };
+    const amount: KnowledgeProposal = { ...fact("as_dollar"), evidence, value: { type: "number", value: 17.5, unit: "USD" } };
+    const policy = { action: "setNumericDateOrder", order: "month-day", rationale: "Verified US source format" };
+    await expect(command(service, { action: "propose", proposals: [date] })).rejects.toThrow(/grounded/);
+    await expect(service.execute({ ...policy, expectedRevision: 0, decisionId: "agent_attempt" }, { ...actor, kind: "agent" })).rejects.toThrow(/human/);
+    expect(await command(service, policy)).toMatchObject([{
+      type: "knowledge.numeric_date_order.set", context: { actor }, payload: { workspaceId: "ws_test", order: "month-day" }
+    }]);
+    await command(service, { action: "propose", proposals: [{ ...entity("as_acme", "m_actor"), evidence }, date, amount] });
+    const review = (await service.read()).proposals.map(p => ({
+      assertionId: p.assertionId, proposalEventId: p.proposalEventId, action: "accept", rationale: "Compared to synthetic source"
+    }));
+    await command(service, { ...policy, order: "unambiguous-only" });
+    const replayed = new KnowledgeService({ ledger, workspaceId: "ws_test", resolveCitation: async () => {} });
+    await expect(command(replayed, { action: "review", reviews: review })).rejects.toThrow(/grounded/);
+    await command(replayed, policy);
+    await command(replayed, { action: "review", reviews: review });
+    expect((await replayed.read()).proposals.every(p => p.reviewState === "accepted")).toBe(true);
+  });
+
   it("validates each identical citation once per read and rechecks it on the next read", async () => {
     const { ledger, service } = setup();
     await command(service, { action: "propose", proposals: [
