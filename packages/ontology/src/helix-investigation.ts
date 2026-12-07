@@ -14,7 +14,7 @@ import { CESTUS_HELIX_ALLOWLIST } from "./helix-schema.js";
 import { assertHelixWatermarkCurrent, ledgerWatermarkFromEvents, readHelixWatermark } from "./helix-watermark.js";
 import { projectIngestionProducers } from "./ingestion-producer.js";
 import type { KnowledgeCitation } from "./knowledge-contracts.js";
-import { isGroundedDate } from "./knowledge-dates.js";
+import { matchGroundedValue, usesUSDateOrder } from "./knowledge-grounding.js";
 import type { ReviewedKnowledgeProposal } from "./knowledge-projection.js";
 
 type Nodes = Traversal<"nodes", "read">;
@@ -262,7 +262,8 @@ function bridgeVerifier(scope: InvestigativeReadScope, events: readonly Knowledg
         p.locator !== JSON.stringify(citation.locator))
       throw new Error("Helix bridge citation does not match ledger authority.");
     if (hidden.has(citation.evidenceId)) return undefined;
-    const value = bridgeValue(proposal, p.role, citation, index);
+    const value = bridgeValue(proposal, p.role, citation, index,
+      acceptanceId !== undefined && usesUSDateOrder(events, proposal.workspaceId, acceptanceId));
     if (!value || p.kind !== value.kind || p.normalizedValue !== normalizeBridgeValue(value.kind, value.value))
       throw new Error("Helix bridge value is not grounded by its citation.");
     const production = productions.get(citation.evidenceId)?.get(citation.sourceContentHash);
@@ -312,7 +313,7 @@ function bridgeVerifier(scope: InvestigativeReadScope, events: readonly Knowledg
   };
 }
 
-function bridgeValue(proposal: ReviewedKnowledgeProposal, role: string, citation: KnowledgeCitation, index: number):
+function bridgeValue(proposal: ReviewedKnowledgeProposal, role: string, citation: KnowledgeCitation, index: number, usDateOrder: boolean):
   { kind: BridgeKind; value: string } | undefined {
   if (role === "name" && proposal.kind === "entity" && proposal.value.type === "string") {
     const kind = mentionBridgeKind(proposal.entityType);
@@ -326,7 +327,8 @@ function bridgeValue(proposal: ReviewedKnowledgeProposal, role: string, citation
     role === "occurred-end" || role === "published-end" ? { value: time.end, normalization: time.endNormalization } : undefined;
   if (date?.value &&
       (!date.normalization || date.normalization.citationIndex === index) &&
-      isGroundedDate(date.value, citation.quote, date.normalization)) return { kind: "date", value: date.value };
+      matchGroundedValue({ type: "date", value: date.value, ...(date.normalization ? { normalization: date.normalization } : {}) },
+        citation.quote, usDateOrder) !== undefined) return { kind: "date", value: date.value };
   return undefined;
 }
 

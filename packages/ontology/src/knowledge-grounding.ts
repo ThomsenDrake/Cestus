@@ -5,8 +5,9 @@ import type { KnowledgeEvent } from "./contracts.js";
 export const groundingNormalizationNames = ["dollar-usd", "numeric-date", "numeric-date-us", "line-breaks", "curly-quotes", "case"] as const;
 export type GroundingNormalization = typeof groundingNormalizationNames[number];
 
-export function usesUSDateOrder(events: readonly KnowledgeEvent[], workspaceId: string): boolean {
-  for (let i = events.length - 1; i >= 0; i--) {
+export function usesUSDateOrder(events: readonly KnowledgeEvent[], workspaceId: string, beforeEventId?: string): boolean {
+  const end = beforeEventId === undefined ? events.length : events.findIndex(event => event.id === beforeEventId);
+  for (let i = end - 1; i >= 0; i--) {
     const event = events[i]!;
     if (event.type === "knowledge.numeric_date_order.set" && event.context.actor.kind === "human" && event.payload.workspaceId === workspaceId) {
       return event.payload.order === "month-day";
