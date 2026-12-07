@@ -83,6 +83,23 @@ describe("bounded external document processing (synthetic loopback protocol test
     });
   });
 
+  it.each(["openai-compatible", "mistral"] as const)("classifies an empty %s completion as missing content", async (transport) => {
+    const f = await fixture();
+    if (transport === "mistral") {
+      Object.assign(f.env, { CESTUS_DOCUMENT_PROVIDER_TRANSPORT: "mistral", CESTUS_DOCUMENT_PROVIDER_MODEL: "mistral-small-2603" });
+    }
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({
+      model: "mistral-small-2603", choices: [{ finish_reason: "stop", message: { content: "" } }],
+      usage: { prompt_tokens: 100, completion_tokens: 0 }
+    })));
+    cleanup.push(async () => vi.unstubAllGlobals());
+    const preview = await f.service.preview({ operation: "knowledge-extraction.v1", selection, budgetUsd: 0.05 }, actor);
+    await f.service.approve({ manifestHash: preview.manifestHash }, actor);
+    expect(await f.service.run(preview.invocationId, actor)).toMatchObject({
+      state: "failed", reason: "invalid-output", failureDiagnostic: { code: "provider-empty-content" }
+    });
+  });
+
   it("notifies the graph after durable preview and approval without sending", async () => {
     const f = await fixture();
     const revisions: number[] = [];
