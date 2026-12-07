@@ -14,6 +14,7 @@ export interface AppendOptions {
 
 export interface AppendBatchOptions {
   decisionId: string;
+  decisionScope?: string;
   expectedGlobalEventCount: number;
   /** Expected next sequence before this decision, for each guarded stream. */
   expectedNextSequences?: Record<string, number>;
@@ -23,6 +24,7 @@ export interface AppendBatchOptions {
 export function prepareAppendBatch(events: AppendableKnowledgeEvent[], options: AppendBatchOptions): {
   events: AppendableKnowledgeEvent[];
   fingerprint: string;
+  receiptKey: string;
 } {
   if (!Array.isArray(events) || events.length < 1 || events.length > 100 ||
     !options || typeof options.decisionId !== "string" || !/^[A-Za-z0-9_.:-]{1,200}$/.test(options.decisionId) ||
@@ -36,6 +38,10 @@ export function prepareAppendBatch(events: AppendableKnowledgeEvent[], options: 
         !stream || !Number.isSafeInteger(sequence) || sequence < 1))) {
     throw new Error("Invalid batch: stream preconditions must be positive integer sequences.");
   }
+  if (options.decisionScope !== undefined &&
+    (typeof options.decisionScope !== "string" || !/^[A-Za-z0-9_.:-]{1,200}$/.test(options.decisionScope))) {
+    throw new Error("Invalid batch: decision scope must be a stable identity.");
+  }
   const snapshot = cloneSnapshot(events);
   const serialized = JSON.stringify(snapshot, (_key, value: unknown) => {
     if (value !== null && typeof value === "object" && !Array.isArray(value)) {
@@ -46,7 +52,11 @@ export function prepareAppendBatch(events: AppendableKnowledgeEvent[], options: 
   if (Buffer.byteLength(serialized, "utf8") > 2 * 1024 * 1024) {
     throw new Error("Invalid batch: serialized events exceed 2 MiB.");
   }
-  return { events: snapshot, fingerprint: createHash("sha256").update(serialized).digest("hex") };
+  return {
+    events: snapshot,
+    fingerprint: createHash("sha256").update(serialized).digest("hex"),
+    receiptKey: options.decisionScope === undefined ? options.decisionId : `${options.decisionScope}/${options.decisionId}`
+  };
 }
 
 export interface EventLedger {
@@ -88,7 +98,7 @@ export class InMemoryEventLedger implements AtomicEventLedger {
 
   async appendBatch(events: AppendableKnowledgeEvent[], options: AppendBatchOptions): Promise<KnowledgeEvent[]> {
     const prepared = prepareAppendBatch(events, options);
-    const receipt = this.decisions.get(options.decisionId);
+    const receipt = this.decisions.get(prepared.receiptKey);
     if (receipt) {
       if (receipt.fingerprint !== prepared.fingerprint) {
         throw new ConcurrencyConflictError("Concurrency conflict: decision identity already has different content.");
@@ -114,7 +124,7 @@ export class InMemoryEventLedger implements AtomicEventLedger {
     });
     // No await or externally supplied callback between preparation and commit.
     this.events.push(...committed);
-    this.decisions.set(options.decisionId, { fingerprint: prepared.fingerprint, events: committed });
+    this.decisions.set(prepared.receiptKey, { fingerprint: prepared.fingerprint, events: committed });
     return cloneSnapshot(committed);
   }
 

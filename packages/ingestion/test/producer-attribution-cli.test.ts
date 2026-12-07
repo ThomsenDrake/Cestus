@@ -57,3 +57,38 @@ it("previews, applies, and replays one guarded SQLite producer decision without 
     rmSync(rootDir, { recursive: true, force: true });
   }
 });
+
+it("keeps producer receipts separate from ontology decisions with the same ID", async () => {
+  const rootDir = mkdtempSync(join(tmpdir(), "producer-receipt-"));
+  try {
+    const ledger = new SQLiteEventLedger(join(rootDir, "ledger.sqlite"));
+    try {
+      const actor = { id: "actor_operator", kind: "human" as const, label: "Operator" };
+      const registry = new IngestionSourceRegistry({ ledger, actor });
+      const sourceCollectionId = "src_legacy";
+      const registered = await registry.registerLocalSource({
+        sourceCollectionId, label: "Legacy collection", rootUri: "file:///source", workspaceUri: "file:///workspace"
+      });
+      const decisionId = "shared_decision";
+      const ontologyEvents = [{
+        type: "evidence.ingested" as const, version: 1 as const, streamId: "evidence_ev_example", context: registered.context,
+        payload: { evidenceId: "ev_example", contentHash: `sha256:${"a".repeat(64)}`, sizeBytes: 1,
+          mediaType: "text/plain", source: { kind: "file" as const, label: "Example" } }
+      }];
+      const ontologyDecision = await ledger.appendBatch(ontologyEvents, { decisionId, expectedGlobalEventCount: 1 });
+      const request = { decisionId, rationale: "Verified source", assignments: [
+        { sourceCollectionId, producer: { agencyId: "agency_example", name: "Example Agency" } }
+      ] };
+      await expect(registry.attributeProducers(request, { dryRun: true })).resolves.toMatchObject({ revision: 2, eventIds: [] });
+      const attributed = await registry.attributeProducers(request, { expectedRevision: 2 });
+      expect(attributed).toMatchObject({ decisionId, revisionAfter: 3 });
+      expect(attributed.eventIds).not.toContain(ontologyDecision[0]!.id);
+      await expect(registry.attributeProducers(request)).resolves.toMatchObject({ eventIds: attributed.eventIds });
+      await expect(ledger.appendBatch(ontologyEvents, { decisionId, expectedGlobalEventCount: 1 })).resolves.toEqual(ontologyDecision);
+    } finally {
+      ledger.close();
+    }
+  } finally {
+    rmSync(rootDir, { recursive: true, force: true });
+  }
+});
