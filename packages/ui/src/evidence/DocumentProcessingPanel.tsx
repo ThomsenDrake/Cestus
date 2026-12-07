@@ -157,6 +157,11 @@ function ProcessingSelection({ evidenceId, extraction, extractionHash }: Props) 
       <p>Queued work runs only when you choose Run. Interrupted or timed-out submissions remain uncertain; there is no automatic retry. Canceling a submitted request may still consume subscription quota or incur API charges.</p>
       {jobs.map(job => <article key={job.invocationId} className="space-y-2 border border-[var(--console-line)] p-2">
         <p className="break-all">{job.invocationId} · <strong>{job.state.replaceAll("_", " ")}</strong> · {job.createdAt}{job.reason ? ` · ${job.reason}` : ""}</p>
+        {job.failureDiagnostic && <p>Validation failure: {job.failureDiagnostic.code}
+          {job.failureDiagnostic.proposalIndex !== undefined && ` · proposal index ${job.failureDiagnostic.proposalIndex}`}
+          {job.failureDiagnostic.field && ` · ${job.failureDiagnostic.field}`}
+          {job.failureDiagnostic.schemaIssue && ` · ${job.failureDiagnostic.schemaIssue}`}
+        </p>}
         {job.state === "failed" && <p>No validated result is available. Failed does not mean unbilled; the provider may have consumed subscription quota or charged for this request. A retry requires a new preview, usage limits and explicit approval.</p>}
         {job.state === "uncertain" && <p>The provider may have completed this request and consumed quota or incurred charges. Check its records before preparing another invocation.</p>}
         <div className="flex flex-wrap gap-2">
