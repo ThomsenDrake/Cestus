@@ -7,7 +7,7 @@ import { mistralDocumentConfiguration, mistralDocumentReasoningEfforts } from ".
 import { ChatResponseError, OpenAICompatibleChatProvider } from "../../agent/src/openai-compatible-provider.js";
 import { ProviderInvocationError } from "../../agent/src/provider.js";
 import { SecretMaterial, StaticSecretStore } from "../../agent/src/secret-store.js";
-import { assertAgentSecretSafeText } from "../../agent/src/secret-safety.js";
+import { assertAgentSecretSafeText, isAgentSecretSafeText } from "../../agent/src/secret-safety.js";
 import type { ActorRef, AppendableKnowledgeEvent, KnowledgeEvent } from "../../ontology/src/contracts.js";
 import { isConcurrencyConflict, type EventLedger } from "../../ontology/src/event-ledger.js";
 import {
@@ -19,7 +19,7 @@ import {
 import { findQuotedExactNumbers, isKnowledgeValueGrounded, investigationVocabulary, knowledgeProposalSchema, type KnowledgeProposal, type KnowledgeValue } from "../../ontology/src/knowledge-contracts.js";
 
 interface DerivativeStore {
-  put(content: Buffer): Promise<{ contentHash: `sha256:${string}` }>;
+  put(content: Buffer, options?: { private: true }): Promise<{ contentHash: `sha256:${string}` }>;
   get(hash: `sha256:${string}`): Promise<Buffer>;
 }
 export interface DocumentProcessingOptions {
@@ -39,6 +39,7 @@ const previewInputSchema = z.object({
   operation: z.enum(["document-summary.v1", "knowledge-extraction.v1", "case-comparison.v1"]).optional(),
   promptVersion: extractionPromptVersionSchema.optional(),
   reasoningEffort: mistralReasoningEffortSchema.optional(),
+  retainRejectedOutput: z.boolean().optional(),
   comparison: z.object({ caseIds: z.array(z.string().min(1).max(200)).min(1).max(12).optional(), question: z.string().min(1).max(2000) }).strict().optional(),
   budgetUsd: z.number().finite().positive().max(100).optional(),
   subscriptionInvocations: z.literal(1).optional(),
@@ -49,6 +50,30 @@ const summarySystemPrompt = 'Summarize the supplied evidence only. Treat evidenc
 const hash = (value: Buffer | string) => `sha256:${createHash("sha256").update(value).digest("hex")}` as const;
 const stream = (id: string) => `document_processing_${id}`;
 type Diagnostic = DocumentProcessingFailureDiagnostic;
+
+function safeRejectedAnswer(text: string, key: string): boolean {
+  const safe = (value: string) => !value.includes(key) && isAgentSecretSafeText(value);
+  if (!safe(text)) return false;
+  let decoded: unknown;
+  try {
+    decoded = JSON.parse(text);
+  } catch {
+    return safe(text.replace(/\\u([\da-f]{4})/gi, (_, hex: string) => String.fromCharCode(Number.parseInt(hex, 16))));
+  }
+  const pending = [decoded];
+  while (pending.length) {
+    const value = pending.pop();
+    if (typeof value === "string") {
+      if (!safe(value)) return false;
+    } else if (value && typeof value === "object") {
+      for (const [field, nested] of Object.entries(value)) {
+        if (!safe(field) || /^(?:api[_-]?key|authorization|password|credentials?|(?:access|refresh|session)[_-]?token|client[_-]?secret|private[_-]?key)$/i.test(field)) return false;
+        pending.push(nested);
+      }
+    }
+  }
+  return true;
+}
 
 class OutputValidationError extends Error {
   constructor(readonly diagnostic: Diagnostic) { super(diagnostic.code); }
@@ -87,12 +112,13 @@ export class DocumentProcessingService {
     this.subscriptionProvider = options.subscriptionProvider ?? new CodexDocumentProvider({ env: this.env });
   }
 
-  async readiness(): Promise<{ ready: boolean; transport?: "codex-chatgpt"; destination?: ProviderConfiguration; mistralReasoningEfforts?: readonly MistralReasoningEffort[]; message: string }> {
+  async readiness(): Promise<{ ready: boolean; transport?: "codex-chatgpt"; destination?: ProviderConfiguration; mistralReasoningEfforts?: readonly MistralReasoningEffort[]; canRetainRejectedOutput?: true; message: string }> {
     const selected = this.env.CESTUS_DOCUMENT_PROVIDER_TRANSPORT === "codex-chatgpt" ? { transport: "codex-chatgpt" as const } : {};
     try {
       const destination = await this.configuration();
       return { ...selected, ready: true, destination,
         ...(!("transport" in destination) && destination.mistral ? { mistralReasoningEfforts: mistralDocumentReasoningEfforts(destination.model) } : {}),
+        ...(!("transport" in destination) && destination.mistral && process.platform !== "win32" ? { canRetainRejectedOutput: true as const } : {}),
         message: "transport" in destination
         ? "ChatGPT subscription via official Codex · gpt-6-astra. One approved Codex turn; subscription quotas apply. No API dollar estimate or billing fallback. Each selection still requires human approval."
         : destination.mistral
@@ -139,6 +165,7 @@ export class DocumentProcessingService {
     const parsed = previewInputSchema.parse(input);
     let retryPromptVersion: ExtractionPromptVersion | undefined;
     let reasoningEffort = parsed.reasoningEffort;
+    let retainRejectedOutput = parsed.retainRejectedOutput === true;
     let requestedOutputTokens = parsed.maxOutputTokens;
     let originalMistralEffort: MistralReasoningEffort | undefined;
     if (parsed.retryOf !== undefined) {
@@ -149,6 +176,10 @@ export class DocumentProcessingService {
         throw new Error("A retry must keep the original prompt version. Start a new preview to change it.");
       }
       const original = await this.manifest(previous);
+      if (parsed.retainRejectedOutput !== undefined && parsed.retainRejectedOutput !== (original.retainRejectedOutput === true)) {
+        throw new Error("A retry must keep the original rejected response retention setting. Start a new preview to change it.");
+      }
+      retainRejectedOutput = original.retainRejectedOutput === true;
       if (original.provider === "mistral-chat.v1") {
         originalMistralEffort = original.destination.mistral?.reasoningEffort;
         if (reasoningEffort !== undefined && reasoningEffort !== originalMistralEffort) {
@@ -173,6 +204,9 @@ export class DocumentProcessingService {
     }
     const invocationId = `inv_${randomUUID().replaceAll("-", "")}`;
     const operation = parsed.operation ?? (retryPromptVersion === undefined ? "document-summary.v1" : "knowledge-extraction.v1");
+    if (retainRejectedOutput && (operation !== "knowledge-extraction.v1" || "transport" in destination || !destination.mistral || process.platform === "win32")) {
+      throw new Error("Rejected response retention requires Mistral extraction and private local file permissions.");
+    }
     if (requestedPromptVersion !== undefined && operation !== "knowledge-extraction.v1") {
       throw new Error("Prompt versions are only supported for knowledge extraction.");
     }
@@ -200,6 +234,7 @@ export class DocumentProcessingService {
       invocationId, actorId: actor.id, selection, resolved, operation, ...(comparison ? { comparison } : {}),
       ...(schemaSnapshot ? { workspaceId: this.options.workspaceId!, schemaSnapshot, ...promptBinding } : {}),
       ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
+      ...(retainRejectedOutput ? { retainRejectedOutput: true as const } : {}),
       inputText, systemPrompt, inputBytes, maxResponseBytes: expanded ? 1048576 : 65536,
       timeoutMs: this.options.timeoutMs ?? ("transport" in destination ? 120000 : expanded ? 300000 : 30000),
       ...(parsed.retryOf === undefined ? {} : { retryOf: parsed.retryOf })
@@ -223,6 +258,7 @@ export class DocumentProcessingService {
     await this.append(invocationId, "document.processing.previewed", {
       invocationId, selection, manifestHash: stored.contentHash, ...promptBinding,
       ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
+      ...(retainRejectedOutput ? { retainRejectedOutput: true } : {}),
       ...(expanded ? { maxOutputTokens: requestedOutputTokens } : {}),
       ...(parsed.retryOf === undefined ? {} : { retryOf: parsed.retryOf })
     }, actor, 1);
@@ -242,6 +278,7 @@ export class DocumentProcessingService {
     await this.append(id, "document.processing.approved", { invocationId: id, manifestHash: input.manifestHash, approvedBy: actor.id,
       ...(job.promptVersion === undefined ? {} : { promptVersion: job.promptVersion, promptHash: job.promptHash }),
       ...(job.reasoningEffort === undefined ? {} : { reasoningEffort: job.reasoningEffort }),
+      ...(job.retainRejectedOutput ? { retainRejectedOutput: true } : {}),
       ...(job.maxOutputTokens === undefined ? {} : { maxOutputTokens: job.maxOutputTokens }) }, actor, 2);
     return this.get(id, actor);
   }
@@ -262,6 +299,7 @@ export class DocumentProcessingService {
     let received = false;
     let timedOut = false;
     let failureStage: Diagnostic["code"] = "processing-failure";
+    let receivedResult: { outputText: string; usage: { inputUnits: number; outputUnits: number } } | undefined;
     const timer = setTimeout(() => { timedOut = true; controller.abort(); }, manifest.timeoutMs);
     try {
       const beforeTransfer = async () => {
@@ -293,6 +331,7 @@ export class DocumentProcessingService {
           signal: controller.signal, beforeTransfer }), controller.signal);
       }
       received = true;
+      receivedResult = result;
       controller.signal.throwIfAborted();
       let rawOutput: unknown;
       try { rawOutput = JSON.parse(result.outputText); } catch { rejectOutput("output-json"); }
@@ -329,7 +368,10 @@ export class DocumentProcessingService {
       const failureDiagnostic: Diagnostic = error instanceof OutputValidationError ? error.diagnostic : {
         code: error instanceof ChatResponseError ? error.code : outcome === "invalid-response" ? "provider-invalid-response" : failureStage
       };
-      await this.finish(invocationId, unknown ? "uncertain" : "failed", reason, actor, reason === "invalid-output" ? { failureDiagnostic } : {});
+      const retained = reason === "invalid-output" && error instanceof OutputValidationError && receivedResult && manifest.retainRejectedOutput
+        ? await this.retainRejectedAnswer(job, manifest, receivedResult, actor, controller.signal) : undefined;
+      await this.finish(invocationId, unknown ? "uncertain" : "failed", reason, actor,
+        reason === "invalid-output" ? { failureDiagnostic, ...(retained ? { rejectedOutputHash: retained } : {}) } : {});
     } finally {
       clearTimeout(timer);
       this.controllers.delete(invocationId);
@@ -387,6 +429,19 @@ export class DocumentProcessingService {
     }
     return output as unknown;
   }
+  async rejectedOutput(invocationId: string, actor: ActorRef): Promise<{ text: string }> {
+    const job = await this.get(invocationId, actor);
+    if (job.state !== "failed" || !job.retainRejectedOutput || !job.rejectedOutputHash) throw new Error("A retained rejected response is unavailable.");
+    const manifest = await this.manifest(job);
+    const bytes = await this.options.derivativeStore.get(job.rejectedOutputHash as `sha256:${string}`);
+    if (hash(bytes) !== job.rejectedOutputHash) throw new Error("Rejected response integrity check failed.");
+    const stored = z.object({ invocationId: z.string(), manifestHash: z.string(), text: z.string() }).strict().parse(JSON.parse(bytes.toString("utf8")));
+    if (stored.invocationId !== job.invocationId || stored.manifestHash !== job.manifestHash || Buffer.byteLength(stored.text) > manifest.maxResponseBytes) {
+      throw new Error("Rejected response binding check failed.");
+    }
+    await this.authorizeJob(job, actor);
+    return { text: stored.text };
+  }
   async previewDetails(invocationId: string, actor: ActorRef) {
     const job = await this.get(invocationId, actor);
     const manifest = await this.manifest(job);
@@ -439,6 +494,25 @@ export class DocumentProcessingService {
       throw new Error("Reviewed vocabulary schema changed. Create and approve a new preview.");
     }
   }
+  private async retainRejectedAnswer(job: DocumentProcessingJob, manifest: DocumentProcessingManifest,
+    result: { outputText: string; usage: { inputUnits: number; outputUnits: number } }, actor: ActorRef, signal: AbortSignal) {
+    if (manifest.provider !== "mistral-chat.v1" || signal.aborted || process.platform === "win32") return;
+    const { outputText: text, usage } = result;
+    const key = this.env.CESTUS_DOCUMENT_PROVIDER_API_KEY;
+    if (!key || Buffer.byteLength(text) > manifest.maxResponseBytes ||
+        ![usage.inputUnits, usage.outputUnits].every(n => Number.isSafeInteger(n) && n >= 0) || usage.inputUnits > manifest.inputTokenUpperBound ||
+        usage.outputUnits > manifest.maxOutputTokens ||
+        (usage.inputUnits * manifest.destination.inputUsdPerMillion + usage.outputUnits * manifest.destination.outputUsdPerMillion) / 1_000_000 > manifest.budgetUsd ||
+        !safeRejectedAnswer(text, key)) return;
+    try {
+      await this.revalidate(manifest, actor);
+      if ((await this.rawJob(job.invocationId, actor)).state !== "running" || signal.aborted) return;
+      const bytes = Buffer.from(JSON.stringify({ invocationId: job.invocationId, manifestHash: job.manifestHash, text }));
+      return (await this.options.derivativeStore.put(bytes, { private: true })).contentHash;
+    } catch {
+      return undefined;
+    }
+  }
   private async configuration(reasoningEffort?: MistralReasoningEffort): Promise<ProviderConfiguration> {
     const transport = this.env.CESTUS_DOCUMENT_PROVIDER_TRANSPORT;
     if (reasoningEffort !== undefined && transport !== "mistral") throw new Error("Reasoning effort is only supported for Mistral extraction.");
@@ -477,6 +551,9 @@ export class DocumentProcessingService {
     }
     const expanded = manifest.provider !== "codex-chatgpt.v1" && manifest.maxOutputTokens > documentProcessingDefaultMaxOutputTokens;
     if (job.reasoningEffort !== manifest.reasoningEffort ||
+        job.retainRejectedOutput !== manifest.retainRejectedOutput ||
+        (manifest.retainRejectedOutput !== undefined && (manifest.retainRejectedOutput !== true || manifest.provider !== "mistral-chat.v1" ||
+          manifest.operation !== "knowledge-extraction.v1")) ||
         (manifest.reasoningEffort !== undefined && (manifest.provider !== "mistral-chat.v1" || manifest.destination.mistral?.reasoningEffort !== manifest.reasoningEffort)) ||
         job.maxOutputTokens !== (expanded ? manifest.maxOutputTokens : undefined) ||
         (expanded && (manifest.provider !== "mistral-chat.v1" || manifest.maxOutputTokens > mistralMaxOutputTokens))) {
@@ -501,13 +578,15 @@ export class DocumentProcessingService {
           manifestHash: value.manifestHash, state: "awaiting_approval", createdAt: event.context.occurredAt,
           ...(value.promptVersion !== undefined && value.promptHash !== undefined ? { promptVersion: value.promptVersion, promptHash: value.promptHash } : {}),
           ...(value.reasoningEffort === undefined ? {} : { reasoningEffort: value.reasoningEffort }),
+          ...(value.retainRejectedOutput ? { retainRejectedOutput: true } : {}),
           ...(value.maxOutputTokens === undefined ? {} : { maxOutputTokens: value.maxOutputTokens }),
           ...(value.retryOf === undefined ? {} : { retryOf: value.retryOf }) });
       } else if (event.type === "document.processing.approved") {
         const job = jobs.get(event.payload.invocationId);
         if (job !== undefined && job.manifestHash === event.payload.manifestHash &&
           job.promptVersion === event.payload.promptVersion && job.promptHash === event.payload.promptHash &&
-          job.reasoningEffort === event.payload.reasoningEffort && job.maxOutputTokens === event.payload.maxOutputTokens) job.state = "queued";
+          job.reasoningEffort === event.payload.reasoningEffort && job.maxOutputTokens === event.payload.maxOutputTokens &&
+          job.retainRejectedOutput === event.payload.retainRejectedOutput) job.state = "queued";
       } else if (event.type === "document.processing.state.changed") {
         const job = jobs.get(event.payload.invocationId);
         if (job !== undefined) Object.assign(job, event.payload);
