@@ -100,7 +100,7 @@ describe("bounded external document processing (synthetic loopback protocol test
 
   it("opts into requester scoping only in a separately bound v4 preview", async () => {
     const f = await fixture({ passage: frozenRequesterScope.passage });
-    const input = { operation: "knowledge-extraction.v1", selection, budgetUsd: 0.05 };
+    const input = { operation: "knowledge-extraction.v1", selection, budgetUsd: 0.05 } as const;
     const v3 = await f.service.preview({ ...input, promptVersion: "knowledge-extraction-prompt.v3" }, actor);
     const v4 = await f.service.preview({ ...input, promptVersion: "knowledge-extraction-prompt.v4" }, actor);
     expect(v3.manifest.systemPrompt).not.toContain("current requester");
