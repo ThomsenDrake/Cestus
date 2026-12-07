@@ -74,6 +74,13 @@ export interface ApiProviderConfiguration {
   model: string;
   inputUsdPerMillion: number;
   outputUsdPerMillion: number;
+  mistral?: {
+    processingLocation: string;
+    retention: string;
+    pricingUrl: string;
+    reasoningEffort: "none" | "low";
+    responseModelIds: readonly string[];
+  };
 }
 export interface CodexSubscriptionSnapshot {
   transport: "codex-chatgpt.v1";
@@ -106,7 +113,7 @@ interface DocumentProcessingManifestBase {
 }
 export type DocumentProcessingManifest = DocumentProcessingManifestBase & ({
   schemaVersion: "document-processing-manifest.v1";
-  provider: "openai-compatible-chat.v1";
+  provider: "openai-compatible-chat.v1" | "mistral-chat.v1";
   destination: ApiProviderConfiguration;
   inputTokenUpperBound: number;
   maxOutputTokens: number;
