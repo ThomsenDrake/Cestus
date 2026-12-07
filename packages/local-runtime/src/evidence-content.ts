@@ -162,7 +162,7 @@ function coverageMetadata(extraction: ExtractionArtifact) {
 }
 
 /** Ground a knowledge reference in immutable local bytes and current access. */
-export async function resolveKnowledgeCitation(workspace: MountedWorkspace, actor: ActorRef, input: KnowledgeCitation): Promise<void> {
+export async function resolveKnowledgeCitation(workspace: MountedWorkspace, actor: ActorRef, input: KnowledgeCitation): Promise<string> {
   const ref = knowledgeCitationSchema.parse(input);
   if (ref.workspaceId !== workspace.workspaceId) throw new EvidenceContentError(403, "Citation is outside this workspace.");
   const content = await readEvidenceContent(workspace, actor, ref.evidenceId, ref.extractionId);
@@ -173,4 +173,5 @@ export async function resolveKnowledgeCitation(workspace: MountedWorkspace, acto
     canonical.provenanceEventIds.length !== ref.provenanceEventIds.length || canonical.provenanceEventIds.some(id => !ref.provenanceEventIds.includes(id)) ||
     !canonical.quote.includes(ref.quote)) throw new EvidenceContentError(409, "Citation does not match the stored source passage.");
   authorizeEvidence(await workspace.ledger.readAll(), ref.evidenceId, actor);
+  return canonical.quote;
 }

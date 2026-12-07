@@ -77,7 +77,26 @@ export function matchGroundedText(value: string, quote: string): GroundingNormal
   return changes;
 }
 
-export function matchGroundedValue(value: Exclude<KnowledgeValue, { type: "entity" }>, quote: string, usDateOrder: boolean): GroundingNormalization[] | undefined {
+const currencyCodes = new Set(Intl.supportedValuesOf("currency"));
+const nonUsdCode = (code: string | undefined) => code !== undefined && code.toUpperCase() !== "USD" && currencyCodes.has(code.toUpperCase());
+
+function hasUnqualifiedDollar(source: string, quote: string, dollarStart: number, tokenStart: number, tokenEnd: number, value: number) {
+  const tokens = findQuotedExactNumbers(source);
+  let found = false;
+  for (let offset = source.indexOf(quote); offset >= 0; offset = source.indexOf(quote, offset + 1)) {
+    found = true;
+    const before = source.slice(0, offset + dollarStart);
+    const after = source.slice(offset + tokenEnd);
+    if (!tokens.some(token => token.start === offset + tokenStart && token.end === offset + tokenEnd && token.value === value) ||
+        /[\p{L}\p{N}_$]$/u.test(before) ||
+        nonUsdCode(before.match(/(?:^|[^\p{L}\p{N}_])([A-Za-z]{3})[\s+-]*$/u)?.[1]) ||
+        nonUsdCode(after.match(/^\s*([A-Za-z]{3})(?![\p{L}\p{N}_])/u)?.[1]) ||
+        (/\(\s*$/u.test(before) && /^\s*\)/u.test(after))) return false;
+  }
+  return found;
+}
+
+export function matchGroundedValue(value: Exclude<KnowledgeValue, { type: "entity" }>, quote: string, usDateOrder: boolean, source = quote): GroundingNormalization[] | undefined {
   if (isKnowledgeValueGrounded(value, quote)) return [];
   if (value.type === "string") return matchGroundedText(value.value, quote);
   if (value.type === "number" && value.unit === "USD") {
@@ -86,9 +105,7 @@ export function matchGroundedValue(value: Exclude<KnowledgeValue, { type: "entit
       const literal = quote.slice(token.start, token.end);
       const prior = quote.slice(0, token.start);
       const dollarStart = literal.includes("$") ? token.start : /(?:^|[^\p{L}\p{N}_$])\$\s+$/u.test(prior) ? prior.lastIndexOf("$") : -1;
-      if (dollarStart < 0 || /(?:^|\W)(?:CAD|AUD|NZD|HKD|SGD|MXN|ARS|COP|CLP)\s*$/iu.test(quote.slice(0, dollarStart)) ||
-          /^\s*(?:CAD|AUD|NZD|HKD|SGD|MXN|ARS|COP|CLP)\b/iu.test(quote.slice(token.end)) ||
-          (/\(\s*$/u.test(quote.slice(0, dollarStart)) && /^\s*\)/u.test(quote.slice(token.end)))) continue;
+      if (dollarStart < 0 || !hasUnqualifiedDollar(source, quote, dollarStart, token.start, token.end, token.value)) continue;
       return ["dollar-usd"];
     }
   }

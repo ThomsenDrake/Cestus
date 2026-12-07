@@ -727,12 +727,14 @@ export function resolveKnowledgeOutput(raw: unknown, manifest: DocumentProcessin
       for (const normalization of normalizations) applied.add(normalization);
       return true;
     };
+    const passageTexts = new Map<number, string>();
     const citations = submittedCitations.map(citation => {
       const passage = manifest.resolved.passages.find(entry => entry.index === citation.passageIndex);
       if (!passage) return fail("citation-not-selected", "citations");
       const match = matchSourceQuote(passage.text, citation.quote);
       if (!match) return fail("citation-quote-mismatch", "citations");
       recordMatch(match.applied);
+      passageTexts.set(citation.passageIndex, passage.text);
       return { ...citation, quote: match.quote };
     });
     const hasLabel = (label: string) => citations.some(({ quote }) => recordMatch(matchGroundedText(label, quote)));
@@ -750,7 +752,8 @@ export function resolveKnowledgeOutput(raw: unknown, manifest: DocumentProcessin
         if (!hasLabel(mention(value.mentionId, field).label)) fail("endpoint-not-grounded", field);
         return { type: "entity", mentionId: namespace(value.mentionId) };
       }
-      if (!citations.some((citation, citationIndex) => (value.type !== "date" || !value.normalization || value.normalization.citationIndex === citationIndex) && recordMatch(matchGroundedValue(value, citation.quote, manifest.usNumericDateOrder === true)))) {
+      if (!citations.some((citation, citationIndex) => (value.type !== "date" || !value.normalization || value.normalization.citationIndex === citationIndex) &&
+        recordMatch(matchGroundedValue(value, citation.quote, manifest.usNumericDateOrder === true, passageTexts.get(citation.passageIndex))))) {
         throw new OutputValidationError({ code: "value-not-grounded", field, proposalIndex: index,
           grounding: { reason: rejectedGroundingReason(value, citations), passageIndexes: [...new Set(citations.map(citation => citation.passageIndex))] } });
       }

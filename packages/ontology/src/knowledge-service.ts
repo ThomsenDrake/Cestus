@@ -131,7 +131,7 @@ export type KnowledgeCommand = z.infer<typeof knowledgeCommandSchema>;
 export interface KnowledgeServiceOptions {
   ledger: EventLedger;
   workspaceId: string;
-  resolveCitation: (ref: KnowledgeCitation, actor: ActorRef) => Promise<void>;
+  resolveCitation: (ref: KnowledgeCitation, actor: ActorRef) => Promise<void | string>;
   authorizeEvidence?: (evidenceId: string, actor: ActorRef) => Promise<void>;
 }
 export class KnowledgeCommandError extends Error {
@@ -695,16 +695,18 @@ export class KnowledgeService {
       proposal.evidence.some((e) => e.workspaceId !== this.options.workspaceId)
     )
       throw new KnowledgeCommandError("Evidence belongs to another workspace.");
+    const passages: (void | string)[] = [];
     for (const citation of proposal.evidence)
-      await this.options.resolveCitation(citation, actor);
+      passages.push(await this.options.resolveCitation(citation, actor));
+    return passages;
   }
   private async validateEvidence(proposal: KnowledgeProposal, actor: ActorRef, usDateOrder: boolean) {
-    await this.validateCitationAuthority(proposal, actor);
-    const quotes = proposal.evidence.map((e) => e.quote);
+    const passages = await this.validateCitationAuthority(proposal, actor);
     const grounded = (value: KnowledgeValue) => {
       if (value.type === "entity") return;
-      const selectedQuotes = value.type === "date" && value.normalization ? [quotes[value.normalization.citationIndex] ?? ""] : quotes;
-      if (!selectedQuotes.some((quote) => matchGroundedValue(value, quote, usDateOrder) !== undefined))
+      if (!proposal.evidence.some(({ quote }, index) =>
+        (value.type !== "date" || !value.normalization || value.normalization.citationIndex === index) &&
+        matchGroundedValue(value, quote, usDateOrder, passages[index] ?? undefined) !== undefined))
         throw new KnowledgeCommandError(
           "Proposed value is not grounded in its source quotation.",
         );
