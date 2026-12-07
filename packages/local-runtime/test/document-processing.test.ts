@@ -439,6 +439,8 @@ describe("schema-aware knowledge extraction through synthetic loopback transport
     ["numeric currency formatting", { type: "number", value: 1234.5 }, "$1,234.50", "completed"],
     ["explicit unit", { type: "number", value: 1234.5, unit: "USD" }, "USD $1,234.50", "completed"],
     ["dollar unit", { type: "number", value: 1234.5, unit: "USD" }, "$1,234.50", "completed", "dollar-usd"],
+    ["dollar amount followed by a comma", { type: "number", value: 100, unit: "USD" }, "$100, including fees", "completed", "dollar-usd"],
+    ["malformed digit grouping is not punctuation", { type: "number", value: 100, unit: "USD" }, "$100,12", "failed", "number-absent"],
     ["signed dollar with spacing", { type: "number", value: -17.5, unit: "USD" }, "-$ 17.50", "completed", "dollar-usd"],
     ["positive amount cannot match signed dollar", { type: "number", value: 17.5, unit: "USD" }, "-$ 17.50", "failed", "number-absent"],
     ["different number and missing unit", { type: "number", value: 1234 }, "$1,234.50", "failed", "number-absent"],
