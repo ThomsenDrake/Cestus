@@ -11,20 +11,23 @@ import { ProducerAttributionError } from "./producer-attribution.js";
 export async function runIngestionCli(argv: readonly string[] = process.argv.slice(2)): Promise<number> {
   const normalized = normalizeIngestionCliArgs(argv);
   if (normalized.kind === "help") {
-    process.stdout.write(`${formatIngestionCliUsage("cestus-ingest")}\n`);
+    await writeOutput(`${formatIngestionCliUsage("cestus-ingest")}\n`);
     return 0;
   }
 
   if (normalized.command === "attribute-producer") {
+    let output: string;
+    let exitCode = 0;
     try {
-      process.stdout.write(`${JSON.stringify(await runProducerAttributionCli(normalized.argv), null, 2)}\n`);
-      return 0;
+      output = `${JSON.stringify(await runProducerAttributionCli(normalized.argv), null, 2)}\n`;
     } catch (error) {
       const message = error instanceof ProducerAttributionError ? error.message
         : "Producer attribution failed. Check the command arguments or ledger, then rerun --dry-run.";
-      process.stdout.write(`${JSON.stringify({ ok: false, error: { code: "INGESTION_PRODUCER_ATTRIBUTION_REFUSED", message } }, null, 2)}\n`);
-      return 1;
+      output = `${JSON.stringify({ ok: false, error: { code: "INGESTION_PRODUCER_ATTRIBUTION_REFUSED", message } }, null, 2)}\n`;
+      exitCode = 1;
     }
+    await writeOutput(output);
+    return exitCode;
   }
 
   if (isPureCliCommand(normalized.command)) {
@@ -32,7 +35,7 @@ export async function runIngestionCli(argv: readonly string[] = process.argv.sli
       command: normalized.command,
       argv: normalized.argv
     });
-    process.stdout.write(output);
+    await writeOutput(output);
     return JSON.parse(output).ok === true ? 0 : 1;
   }
 
@@ -85,8 +88,14 @@ export async function runIngestionCli(argv: readonly string[] = process.argv.sli
       actor: { id: "actor_legacy_cli", kind: "human", label: "Legacy CLI" }
     })
   });
-  process.stdout.write(output);
+  await writeOutput(output);
   return JSON.parse(output).ok === true ? 0 : 1;
+}
+
+function writeOutput(output: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    process.stdout.write(output, error => error ? reject(error) : resolve());
+  });
 }
 
 function isPureCliCommand(command: string): boolean {
@@ -96,5 +105,5 @@ function isPureCliCommand(command: string): boolean {
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
-  runIngestionCli().then((code) => process.exit(code));
+  runIngestionCli().then((code) => { process.exitCode = code; });
 }
