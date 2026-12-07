@@ -117,6 +117,25 @@ describe("bounded external document processing (synthetic loopback protocol test
     expect(f.requestCount()).toBe(0);
   });
 
+  it("keeps the v3 prompt on a fresh history retry when the request omits the prompt version", async () => {
+    const f = await fixture();
+    const input = { operation: "knowledge-extraction.v1", selection, budgetUsd: 0.05 } as const;
+    const original = await f.service.preview({ ...input, promptVersion: "knowledge-extraction-prompt.v3" }, actor);
+    await f.service.cancel(original.invocationId, actor);
+    const retryInput = { ...input, retryOf: original.invocationId };
+    const retry = await f.service.preview(retryInput, actor);
+    expect(retry.manifest).toMatchObject({
+      promptVersion: "knowledge-extraction-prompt.v3",
+      promptHash: original.manifest.promptHash,
+      retryOf: original.invocationId
+    });
+    expect(retry.manifestHash).not.toBe(original.manifestHash);
+    await expect(f.service.run(retry.invocationId, actor)).rejects.toThrow(/queued/);
+    await expect(f.service.preview({ ...retryInput, promptVersion: "knowledge-extraction-prompt.v2" }, actor))
+      .rejects.toThrow(/retry.*prompt version/i);
+    expect(f.requestCount()).toBe(0);
+  });
+
   it("rejects an extraction prompt version on non-extraction previews", async () => {
     const f = await fixture();
     await expect(f.service.preview({ selection, budgetUsd: 0.05, promptVersion: "knowledge-extraction-prompt.v3" }, actor)).rejects.toThrow(/only.*extraction/i);
