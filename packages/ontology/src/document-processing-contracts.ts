@@ -36,6 +36,25 @@ export const documentProcessingApprovedSchema = z.object({
   approvedBy: z.string().min(3),
   ...promptBinding
 }).strict().refine(completePromptBinding, "Prompt version and hash must be recorded together");
+export const documentProcessingFailureDiagnosticSchema = z.object({
+  code: z.enum([
+    "provider-envelope-json", "provider-envelope", "provider-truncated", "provider-finish-reason", "provider-model",
+    "provider-empty-content", "provider-usage", "provider-invalid-response", "output-json", "output-schema",
+    "proposal-schema", "comparison-validation", "citation-not-selected", "citation-quote-mismatch",
+    "extraction-context-missing", "entity-mention-invalid", "entity-mention-duplicate", "predicate-kind-or-value-type",
+    "predicate-entity-type", "mention-unresolved", "endpoint-not-grounded", "value-not-grounded",
+    "subject-missing", "subject-not-grounded", "predicate-subject-type", "predicate-endpoint-type",
+    "occurrence-invalid", "occurrence-duplicate", "participant-not-grounded", "predicate-participant-type",
+    "attribute-constraint", "response-byte-limit", "output-usage", "approved-token-limit", "approved-budget-limit",
+    "output-reauthorization", "output-publication", "processing-failure"
+  ]),
+  proposalIndex: z.number().int().min(0).max(39).optional(),
+  field: z.enum(["proposals", "summary", "citations", "findings", "kind", "predicate", "value", "mentionId", "entityType",
+    "subjectMentionId", "occurrenceId", "participants", "attributes", "occurredTime", "publicationTime"]).optional(),
+  schemaIssue: z.enum(["invalid_type", "too_big", "too_small", "invalid_format", "not_multiple_of",
+    "unrecognized_keys", "invalid_union", "invalid_key", "invalid_element", "invalid_value", "custom"]).optional()
+}).strict();
+export type DocumentProcessingFailureDiagnostic = z.infer<typeof documentProcessingFailureDiagnosticSchema>;
 export const documentProcessingStateChangedSchema = z.object({
   invocationId,
   state: documentProcessingStateSchema.exclude(["awaiting_approval", "queued"]),
@@ -44,10 +63,14 @@ export const documentProcessingStateChangedSchema = z.object({
     "invalid-output", "limit-exceeded", "submission-uncertain", "interrupted", "human-canceled"
   ]),
   outputHash: hash.optional(),
+  failureDiagnostic: documentProcessingFailureDiagnosticSchema.optional(),
   usage: z.object({ inputTokens: z.number().int().nonnegative(), outputTokens: z.number().int().nonnegative() }).strict().optional()
 }).strict().superRefine((value, ctx) => {
   if ((value.state === "completed") !== (value.outputHash !== undefined)) {
     ctx.addIssue({ code: "custom", message: "Only completed invocations carry validated output" });
+  }
+  if (value.failureDiagnostic && (value.state !== "failed" || value.reason !== "invalid-output")) {
+    ctx.addIssue({ code: "custom", message: "Only rejected outputs carry failure diagnostics" });
   }
 });
 
@@ -144,6 +167,7 @@ export interface DocumentProcessingJob {
   selection: DocumentSelection;
   state: DocumentProcessingState;
   reason?: string;
+  failureDiagnostic?: DocumentProcessingFailureDiagnostic;
   outputHash?: string;
   retryOf?: string;
   createdAt: string;
