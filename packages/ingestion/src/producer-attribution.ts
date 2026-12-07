@@ -99,6 +99,7 @@ export async function attributeSourceProducers(
   if (!hasAtomicAppendBatch(ledger)) throw new ProducerAttributionError("Producer attribution requires atomic ledger writes.");
   const committed = await ledger.appendBatch(pending, {
     decisionId,
+    decisionScope: "ingestion.producer-attribution",
     expectedGlobalEventCount: revision,
     expectedNextSequences: Object.fromEntries(pending.map(event => [event.streamId, sequences.get(event.streamId)! + 1]))
   });
