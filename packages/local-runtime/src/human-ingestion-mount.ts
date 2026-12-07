@@ -22,7 +22,7 @@ export function humanIngestionMountResolver(
     const store = new FileBlobStore(root);
     return {
       get(hash) { assertCurrent(); return store.get(hash); },
-      put(bytes) { assertCurrent(); return store.put(bytes); }
+      put(bytes, options) { assertCurrent(); return store.put(bytes, options); }
     };
   }
   const workspace: MountedWorkspace = {
