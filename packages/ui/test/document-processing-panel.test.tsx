@@ -75,6 +75,13 @@ describe("DocumentProcessingPanel", () => {
     expect(screen.queryByRole("button", { name: /Read result/ })).not.toBeInTheDocument();
   });
 
+  it("shows the grounding reason and cited passage indexes for a rejected job", async () => {
+    backend({ initialState: "failed", failureDiagnostic: { code: "value-not-grounded", proposalIndex: 1, field: "value",
+      grounding: { reason: "unit-absent", passageIndexes: [0, 7] } } });
+    mount();
+    expect(await screen.findByText("Validation failure: value-not-grounded · proposal index 1 · value · unit-absent · cited passages: 0, 7")).toBeInTheDocument();
+  });
+
   it("shows the pinned Mistral handling terms before approving the transfer", async () => {
     backend({ manifest: { ...manifest, provider: "mistral-chat.v1", operation: "knowledge-extraction.v1", destination: {
       endpoint: "https://api.mistral.ai/v1/chat/completions", model: "mistral-small-2603",

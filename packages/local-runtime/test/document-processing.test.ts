@@ -10,6 +10,7 @@ import { FileBlobStore } from "../../ontology/src/blob-store.js";
 import { SQLiteEventLedger } from "../../ontology/src/sqlite-event-ledger.js";
 import { createDocumentProcessingService } from "../src/document-processing.js";
 import { investigationVocabulary } from "../../ontology/src/knowledge-contracts.js";
+import { documentProcessingFailureDiagnosticSchema } from "../../ontology/src/document-processing-contracts.js";
 import type { CodexSubscriptionSnapshot, ResolvedDocumentSelection } from "../../ontology/src/document-processing-contracts.js";
 
 const actor = { id: "actor_document_reviewer", kind: "human", label: "Document reviewer" } as const;
@@ -18,7 +19,7 @@ const cleanup: (() => Promise<unknown>)[] = [];
 afterEach(async () => { for (const fn of cleanup.splice(0).reverse()) await fn(); });
 
 // The loopback endpoint is a protocol fixture, never live-provider acceptance.
-async function fixture(options: { delay?: number; timeout?: number; content?: string; passage?: string; coverage?: ResolvedDocumentSelection["pdfCoverage"]; usage?: { prompt_tokens: number; completion_tokens: number }; respond?: (response: ServerResponse) => void } = {}) {
+async function fixture(options: { delay?: number; timeout?: number; content?: string; passage?: string; additionalPassages?: ResolvedDocumentSelection["passages"]; coverage?: ResolvedDocumentSelection["pdfCoverage"]; usage?: { prompt_tokens: number; completion_tokens: number }; respond?: (response: ServerResponse) => void } = {}) {
   let requests = 0;
   let lastBody = "";
   const server: Server = createServer((request, response) => {
@@ -50,7 +51,7 @@ async function fixture(options: { delay?: number; timeout?: number; content?: st
     sourceHash: `sha256:${"a".repeat(64)}`, extractionHash: `sha256:${"b".repeat(64)}`,
     provenanceEventIds: ["evt_source", "evt_extraction"], policyRevision: "policy_revision_1", classification: "public_safe",
     classificationEventId: "evt_classification", reviewEventId: "evt_review",
-    passages: [{ index: 0, text: options.passage ?? "The violet bridge was closed in March.", locator: { kind: "text", block: 1, start: 0, end: 100 } }]
+    passages: [{ index: 0, text: options.passage ?? "The violet bridge was closed in March.", locator: { kind: "text", block: 1, start: 0, end: 100 } }, ...(options.additionalPassages ?? [])]
   };
   let allowed = true;
   const env = {
@@ -383,6 +384,50 @@ describe("bounded external document processing (synthetic loopback protocol test
 
 describe("schema-aware knowledge extraction through synthetic loopback transport", () => {
   const entity = { kind: "entity", predicate: "name", value: { type: "string", value: "Violet Agency" }, mentionId: "actor", entityType: "agency", citations: [{ passageIndex: 0, quote: "Violet Agency" }] };
+  it.each([
+    ["numeric currency formatting", { type: "number", value: 1234.5 }, "$1,234.50", "completed"],
+    ["explicit unit", { type: "number", value: 1234.5, unit: "USD" }, "USD $1,234.50", "completed"],
+    ["missing unit", { type: "number", value: 1234.5, unit: "USD" }, "$1,234.50", "failed", "unit-absent"],
+    ["different number and missing unit", { type: "number", value: 1234 }, "$1,234.50", "failed", "number-absent"],
+    ["exact string", { type: "string", value: "Violet Agency" }, "Violet Agency", "completed"],
+    ["line break", { type: "string", value: "Violet Agency" }, "Violet\r\n Agency", "failed", "line-breaks"],
+    ["curly quotes", { type: "string", value: "Agency's \"notice\"" }, "Agency’s “notice”", "failed", "curly-quotes"],
+    ["typographic dash", { type: "string", value: "Notice - North" }, "Notice – North", "failed", "dashes"],
+    ["case", { type: "string", value: "Violet Agency" }, "VIOLET AGENCY", "failed", "case"],
+    ["OCR substitution", { type: "string", value: "Violet Agency" }, "Vi0let Agency", "failed", "literal-not-found"]
+  ] as const)("preserves literal grounding for %s", async (_label, value, quote, state, reason?) => {
+    const additional = { index: 7, text: "USD is the reporting currency.", locator: { kind: "text", block: 2, start: 0, end: 30 } };
+    const fact = { kind: "fact", predicate: value.type === "number" ? "amount" : "description",
+      subjectMentionId: "actor", value, citations: [{ passageIndex: 0, quote },
+        { passageIndex: 7, quote: "USD" }, { passageIndex: 7, quote: additional.text }] };
+    const f = await fixture({ passage: `Violet Agency sent notice. ${quote}`, additionalPassages: [additional], content: JSON.stringify({ proposals: [entity, fact] }) });
+    const preview = await f.service.preview({ operation: "knowledge-extraction.v1", selection: { ...selection, passageIndexes: [0, 7] }, budgetUsd: 0.05 }, actor);
+    await f.service.approve({ manifestHash: preview.manifestHash }, actor);
+    const result = await f.service.run(preview.invocationId, actor);
+    expect(result.state).toBe(state);
+    if (state === "failed") {
+      const diagnostic = { code: "value-not-grounded", field: "value", proposalIndex: 1,
+        grounding: { reason, passageIndexes: [0, 7] } };
+      expect(result.failureDiagnostic).toEqual(diagnostic);
+      await expect(f.service.output(preview.invocationId, actor)).rejects.toThrow();
+      f.reopenLedger();
+      expect((await createDocumentProcessingService(f.dependencies).get(preview.invocationId, actor)).failureDiagnostic).toEqual(diagnostic);
+    } else {
+      expect(result.failureDiagnostic).toBeUndefined();
+    }
+  });
+
+  it("keeps legacy grounding diagnostics readable and rejects unbounded detail", () => {
+    const legacy = { code: "value-not-grounded", field: "value", proposalIndex: 0 };
+    const grounding = { reason: "number-absent", passageIndexes: [0] };
+    expect(documentProcessingFailureDiagnosticSchema.parse(legacy)).toEqual(legacy);
+    for (const detail of [{ ...grounding, quote: "untrusted" }, { ...grounding, reason: "untrusted" },
+      { ...grounding, passageIndexes: Array.from({ length: 25 }, (_, index) => index) }, { ...grounding, passageIndexes: [-1] }]) {
+      expect(documentProcessingFailureDiagnosticSchema.safeParse({ ...legacy, grounding: detail }).success).toBe(false);
+    }
+    expect(documentProcessingFailureDiagnosticSchema.safeParse({ code: "output-schema", grounding }).success).toBe(false);
+  });
+
   it("snapshots schema and resolves trusted grounded proposals without accepting them", async () => {
     const f = await fixture({ passage: "Violet Agency paid 250 in 2024.", content: JSON.stringify({ proposals: [entity, { kind: "fact", predicate: "amount", subjectMentionId: "actor", value: { type: "number", value: 250 }, citations: [{ passageIndex: 0, quote: "paid 250" }] }] }) });
     const preview = await f.service.preview({ operation: "knowledge-extraction.v1", selection, budgetUsd: 0.05 }, actor);
@@ -422,7 +467,7 @@ describe("pinned Mistral extraction with synthetic responses", () => {
     ["output-schema", {}, '{"proposals":[{"synthetic-untrusted-text":true}]}', {}, { proposalIndex: 0, field: "kind", schemaIssue: "invalid_value" }],
     ["output-schema", {}, '{"proposals":[],"synthetic-untrusted-text":true}', {}, { schemaIssue: "unrecognized_keys" }],
     ["citation-not-selected", {}, '{"proposals":[{"kind":"entity","mentionId":"agency","entityType":"agency","predicate":"name","value":{"type":"string","value":"synthetic-untrusted-text"},"citations":[{"passageIndex":1,"quote":"synthetic-untrusted-text"}]}]}', {}, { proposalIndex: 0, field: "citations" }],
-    ["value-not-grounded", {}, '{"proposals":[{"kind":"entity","mentionId":"agency","entityType":"agency","predicate":"name","value":{"type":"string","value":"synthetic-untrusted-text"},"citations":[{"passageIndex":0,"quote":"violet bridge"}]}]}', {}, { proposalIndex: 0, field: "value" }]
+    ["value-not-grounded", {}, '{"proposals":[{"kind":"entity","mentionId":"agency","entityType":"agency","predicate":"name","value":{"type":"string","value":"synthetic-untrusted-text"},"citations":[{"passageIndex":0,"quote":"violet bridge"}]}]}', {}, { proposalIndex: 0, field: "value", grounding: { reason: "literal-not-found", passageIndexes: [0] } }]
   ] as const)("records only bounded diagnostics for %s and never retains its rejected response", async (code, choice, content, envelope, location) => {
     const f = await fixture();
     Object.assign(f.env, { CESTUS_DOCUMENT_PROVIDER_TRANSPORT: "mistral", CESTUS_DOCUMENT_PROVIDER_MODEL: "mistral-small-2603" });
