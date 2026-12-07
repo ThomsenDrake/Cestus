@@ -13,6 +13,7 @@ import { handleDocumentProcessingHttpRoute } from "../src/document-processing-ht
 import { investigationVocabulary } from "../../ontology/src/knowledge-contracts.js";
 import { documentProcessingFailureDiagnosticSchema } from "../../ontology/src/document-processing-contracts.js";
 import type { CodexSubscriptionSnapshot, ResolvedDocumentSelection } from "../../ontology/src/document-processing-contracts.js";
+import { frozenSourceGrounding } from "./fixtures/frozen-source-grounding.js";
 
 const actor = { id: "actor_document_reviewer", kind: "human", label: "Document reviewer" } as const;
 const selection = { evidenceId: "ev_synthetic_document", extractionId: "extract_synthetic_v1", passageIndexes: [0] };
@@ -75,6 +76,13 @@ async function fixture(options: { delay?: number; timeout?: number; content?: st
 }
 
 describe("bounded external document processing (synthetic loopback protocol tests)", () => {
+  it.each(frozenSourceGrounding)("characterizes frozen source: $name", async (entry) => {
+    const f = await fixture({ content: JSON.stringify(entry.output), passage: entry.passage });
+    const preview = await f.service.preview({ operation: "knowledge-extraction.v1", selection, budgetUsd: 0.05 }, actor);
+    await f.service.approve({ manifestHash: preview.manifestHash }, actor);
+    expect((await f.service.run(preview.invocationId, actor)).state === "completed").toBe(entry.strict);
+  });
+
   it("binds the default or focused extraction prompt to its exact preview and approval receipts", async () => {
     const f = await fixture();
     const input = { operation: "knowledge-extraction.v1", selection, budgetUsd: 0.05 } as const;
