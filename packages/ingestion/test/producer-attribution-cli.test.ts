@@ -1,11 +1,37 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { SQLiteEventLedger } from "../../ontology/src/sqlite-event-ledger.js";
 import { createPortableWorkspace } from "../../workspace/src/index.js";
+import { runIngestionCli } from "../src/cli-runner.js";
 import { runProducerAttributionCli } from "../src/producer-attribution-cli.js";
 import { IngestionSourceRegistry } from "../src/source-registry.js";
+
+it("waits for backpressured stdout before returning the producer CLI exit code", async () => {
+  let flush: (() => void) | undefined;
+  let delivered = "";
+  const write = vi.spyOn(process.stdout, "write").mockImplementation(((chunk: string, callback?: () => void) => {
+    flush = () => {
+      delivered = chunk;
+      callback?.();
+    };
+    return false;
+  }) as typeof process.stdout.write);
+  let exitCode: number | undefined;
+  const finished = runIngestionCli(["ingest", "attribute-producer"]).then(code => { exitCode = code; });
+  try {
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(flush).toBeDefined();
+    expect(exitCode).toBeUndefined();
+  } finally {
+    flush?.();
+    write.mockRestore();
+    await finished;
+  }
+  expect(exitCode).toBe(1);
+  expect(JSON.parse(delivered)).toMatchObject({ ok: false, error: { code: "INGESTION_PRODUCER_ATTRIBUTION_REFUSED" } });
+});
 
 it("previews, applies, and replays one guarded SQLite producer decision without a Helix connection", async () => {
   const rootDir = mkdtempSync(join(tmpdir(), "producer-attribution-"));
