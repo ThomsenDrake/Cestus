@@ -15,7 +15,7 @@ import {
   type DocumentSelection, type DocumentProcessingFailureDiagnostic, type DocumentProcessingState, type ExtractionPromptVersion,
   type ResolvedDocumentSelection, type DocumentProcessingManifest, type DocumentProcessingJob, type ProviderConfiguration
 } from "../../ontology/src/document-processing-contracts.js";
-import { isKnowledgeValueGrounded, investigationVocabulary, knowledgeProposalSchema, type KnowledgeProposal, type KnowledgeValue } from "../../ontology/src/knowledge-contracts.js";
+import { findQuotedExactNumbers, isKnowledgeValueGrounded, investigationVocabulary, knowledgeProposalSchema, type KnowledgeProposal, type KnowledgeValue } from "../../ontology/src/knowledge-contracts.js";
 
 interface DerivativeStore {
   put(content: Buffer): Promise<{ contentHash: `sha256:${string}` }>;
@@ -543,6 +543,27 @@ function selectedPassage(manifest: DocumentProcessingManifest, citation: { passa
   return passage;
 }
 
+const groundingNormalizations = [
+  ["line-breaks", (text: string) => text.replace(/[ \t]*(?:(?:\r\n?|\n)[ \t]*)+/g, " ")],
+  ["curly-quotes", (text: string) => text.replace(/[‘’]/g, "'").replace(/[“”]/g, '"')],
+  ["dashes", (text: string) => text.replace(/[‐‑‒–—]/g, "-")],
+  ["case", (text: string) => text.toLowerCase()]
+] as const;
+
+function rejectedGroundingReason(value: Exclude<KnowledgeValue, { type: "entity" }>, citations: readonly { quote: string }[]): NonNullable<Diagnostic["grounding"]>["reason"] {
+  if (value.type === "number") {
+    return citations.some(({ quote }) => findQuotedExactNumbers(quote).some(token => token.value === value.value))
+      ? "unit-absent" : "number-absent";
+  }
+  if (value.type === "string") {
+    for (const [reason, normalize] of groundingNormalizations) {
+      const normalized = normalize(value.value);
+      if (citations.some(({ quote }) => normalize(quote).includes(normalized))) return reason;
+    }
+  }
+  return "literal-not-found";
+}
+
 function resolveKnowledgeOutput(raw: unknown, manifest: DocumentProcessingManifest, outputHash: string): KnowledgeProposal[] {
   const schema = manifest.schemaSnapshot;
   if (!schema || !manifest.workspaceId || !manifest.promptVersion || !manifest.resolved.provenanceEventIds?.length) rejectOutput("extraction-context-missing");
@@ -576,7 +597,10 @@ function resolveKnowledgeOutput(raw: unknown, manifest: DocumentProcessingManife
         if (!quotes.includes(mention(value.mentionId, field).label)) fail("endpoint-not-grounded", field);
         return { type: "entity", mentionId: namespace(value.mentionId) };
       }
-      if (!citations.some((citation, citationIndex) => (value.type !== "date" || !value.normalization || value.normalization.citationIndex === citationIndex) && isKnowledgeValueGrounded(value, citation.quote))) fail("value-not-grounded", field);
+      if (!citations.some((citation, citationIndex) => (value.type !== "date" || !value.normalization || value.normalization.citationIndex === citationIndex) && isKnowledgeValueGrounded(value, citation.quote))) {
+        throw new OutputValidationError({ code: "value-not-grounded", field, proposalIndex: index,
+          grounding: { reason: rejectedGroundingReason(value, citations), passageIndexes: [...new Set(citations.map(citation => citation.passageIndex))] } });
+      }
       return value;
     };
     if (candidate.kind === "fact" || candidate.kind === "relationship") {
