@@ -55,6 +55,20 @@ async function command(
   );
 }
 describe("shared knowledge decisions", () => {
+  it("rechecks dollar aliases against the canonical passage on writes", async () => {
+    const ledger = new InMemoryEventLedger();
+    const service = new KnowledgeService({
+      ledger, workspaceId: "ws_test", resolveCitation: async () => "Acme paid CAD $100 and was billed $200."
+    });
+    const amount = (value: number): KnowledgeProposal => ({
+      ...fact(`as_amount_${value}`), evidence: [{ ...citation, quote: `$${value}` }],
+      value: { type: "number", value, unit: "USD" }
+    });
+    await expect(command(service, { action: "propose", proposals: [amount(100)] })).rejects.toThrow(/grounded/);
+    await command(service, { action: "propose", proposals: [amount(200)] });
+    expect((await service.read()).proposals.map(p => p.assertionId)).toEqual(["as_amount_200"]);
+  });
+
   it("rechecks numeric date order on later writes and records the human setting", async () => {
     const { ledger, service } = setup();
     const evidence = [{ ...citation, quote: "ACME was registered 05/08/2027 and billed $ 17.50." }];
