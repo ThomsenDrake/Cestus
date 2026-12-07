@@ -52,8 +52,12 @@ export const documentProcessingFailureDiagnosticSchema = z.object({
   field: z.enum(["proposals", "summary", "citations", "findings", "kind", "predicate", "value", "mentionId", "entityType",
     "subjectMentionId", "occurrenceId", "participants", "attributes", "occurredTime", "publicationTime"]).optional(),
   schemaIssue: z.enum(["invalid_type", "too_big", "too_small", "invalid_format", "not_multiple_of",
-    "unrecognized_keys", "invalid_union", "invalid_key", "invalid_element", "invalid_value", "custom"]).optional()
-}).strict();
+    "unrecognized_keys", "invalid_union", "invalid_key", "invalid_element", "invalid_value", "custom"]).optional(),
+  grounding: z.object({
+    reason: z.enum(["number-absent", "unit-absent", "line-breaks", "curly-quotes", "dashes", "case", "literal-not-found"]),
+    passageIndexes: z.array(z.number().int().nonnegative()).min(1).max(24)
+  }).strict().optional()
+}).strict().refine(value => !value.grounding || value.code === "value-not-grounded", "Grounding details require a value grounding failure");
 export type DocumentProcessingFailureDiagnostic = z.infer<typeof documentProcessingFailureDiagnosticSchema>;
 export const documentProcessingStateChangedSchema = z.object({
   invocationId,
