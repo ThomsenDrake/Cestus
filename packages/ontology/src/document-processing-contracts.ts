@@ -17,6 +17,14 @@ export const documentProcessingStateSchema = z.enum([
 export type DocumentProcessingState = z.infer<typeof documentProcessingStateSchema>;
 export const extractionPromptVersionSchema = z.enum(["knowledge-extraction-prompt.v2", "knowledge-extraction-prompt.v3"]);
 export type ExtractionPromptVersion = z.infer<typeof extractionPromptVersionSchema>;
+export const mistralReasoningEffortSchema = z.enum(["none", "low", "medium", "high"]);
+export type MistralReasoningEffort = z.infer<typeof mistralReasoningEffortSchema>;
+export const documentProcessingDefaultMaxOutputTokens = 2048;
+export const mistralMaxOutputTokens = 32768;
+const mistralBinding = {
+  reasoningEffort: mistralReasoningEffortSchema.optional(),
+  maxOutputTokens: z.number().int().min(documentProcessingDefaultMaxOutputTokens + 1).max(mistralMaxOutputTokens).optional()
+};
 const promptBinding = {
   promptVersion: extractionPromptVersionSchema.optional(),
   promptHash: hash.optional()
@@ -28,13 +36,15 @@ export const documentProcessingPreviewedSchema = z.object({
   selection: documentSelectionSchema,
   manifestHash: hash,
   retryOf: invocationId.optional(),
-  ...promptBinding
+  ...promptBinding,
+  ...mistralBinding
 }).strict().refine(completePromptBinding, "Prompt version and hash must be recorded together");
 export const documentProcessingApprovedSchema = z.object({
   invocationId,
   manifestHash: hash,
   approvedBy: z.string().min(3),
-  ...promptBinding
+  ...promptBinding,
+  ...mistralBinding
 }).strict().refine(completePromptBinding, "Prompt version and hash must be recorded together");
 export const documentProcessingFailureDiagnosticSchema = z.object({
   code: z.enum([
@@ -115,7 +125,7 @@ export interface ApiProviderConfiguration {
     processingLocation: string;
     retention: string;
     pricingUrl: string;
-    reasoningEffort: "none" | "low";
+    reasoningEffort: MistralReasoningEffort;
     responseModelIds: readonly string[];
   };
 }
@@ -140,6 +150,7 @@ interface DocumentProcessingManifestBase {
   workspaceId?: string;
   promptVersion?: "knowledge-extraction-prompt.v1" | ExtractionPromptVersion;
   promptHash?: string;
+  reasoningEffort?: MistralReasoningEffort;
   schemaSnapshot?: z.infer<typeof vocabularySchema>;
   comparison?: import("./cross-case-output.js").ApprovedComparison;
   inputText: string;
@@ -168,6 +179,8 @@ export interface DocumentProcessingJob {
   manifestHash: string;
   promptVersion?: ExtractionPromptVersion;
   promptHash?: string;
+  reasoningEffort?: MistralReasoningEffort;
+  maxOutputTokens?: number;
   selection: DocumentSelection;
   state: DocumentProcessingState;
   reason?: string;
