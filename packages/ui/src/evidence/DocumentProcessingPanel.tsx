@@ -1,7 +1,8 @@
 import { KnowledgeDateInterpretations } from "../ontology/KnowledgeDateControls.js";
 import { useEffect, useRef, useState } from "react";
 import type { ExtractionArtifact } from "../../../ontology/src/extraction-contracts.js";
-import type { DocumentProcessingJob, DocumentProcessingManifest, ProviderConfiguration } from "../../../ontology/src/document-processing-contracts.js";
+import { documentProcessingDefaultMaxOutputTokens, mistralMaxOutputTokens,
+  type DocumentProcessingJob, type DocumentProcessingManifest, type MistralReasoningEffort, type ProviderConfiguration } from "../../../ontology/src/document-processing-contracts.js";
 
 import type { KnowledgeProposal } from "../../../ontology/src/knowledge-contracts.js";
 import { displayValue, knowledgeRequest, newKnowledgeId } from "../ontology/shared-ontology-adapter.js";
@@ -12,7 +13,7 @@ const button = "max-w-full break-words rounded border border-[var(--console-line
 const field = "rounded border border-[var(--console-line)] bg-[var(--console-panel)] p-2";
 const base = "/api/document-processing";
 type Preview = { invocationId: string; manifestHash: string; manifest: DocumentProcessingManifest; warning?: string };
-type Readiness = { ready: boolean; message: string; transport?: "codex-chatgpt"; destination?: ProviderConfiguration };
+type Readiness = { ready: boolean; message: string; transport?: "codex-chatgpt"; destination?: ProviderConfiguration; mistralReasoningEfforts?: readonly MistralReasoningEffort[] };
 type Summary = { invocationId: string; model: string; proposalState: "unreviewed"; output: { summary: string; citations: { passageIndex: number; quote: string }[] } };
 type KnowledgeOutput = { schemaVersion: "knowledge-extraction.v1"; invocationId: string; model: string; promptVersion: string; output: { proposals: KnowledgeProposal[] } };
 type Props = { evidenceId: string; extraction: ExtractionArtifact; extractionHash: string };
@@ -38,7 +39,8 @@ function ProcessingSelection({ evidenceId, extraction, extractionHash }: Props) 
   const [jobs, setJobs] = useState<DocumentProcessingJob[]>([]);
   const [selected, setSelected] = useState<number[]>([]);
   const [budget, setBudget] = useState("");
-  const [maxOutputTokens, setMaxOutputTokens] = useState("2048");
+  const [maxOutputTokens, setMaxOutputTokens] = useState(String(documentProcessingDefaultMaxOutputTokens));
+  const [reasoningEffort, setReasoningEffort] = useState<MistralReasoningEffort | "">("");
   const [preview, setPreview] = useState<Preview>();
   const [output, setOutput] = useState<Summary | KnowledgeOutput>();
   const [imported, setImported] = useState<string>();
@@ -87,11 +89,16 @@ function ProcessingSelection({ evidenceId, extraction, extractionHash }: Props) 
   async function makePreview(retry?: DocumentProcessingJob) {
     await action(async () => {
       setPreview(undefined); setOutput(undefined);
-      const operation = retry ? (await request<Preview>(`/jobs/${encodeURIComponent(retry.invocationId)}/preview`)).manifest.operation : "knowledge-extraction.v1";
+      const original = retry ? (await request<Preview>(`/jobs/${encodeURIComponent(retry.invocationId)}/preview`)).manifest : undefined;
+      const operation = original?.operation ?? "knowledge-extraction.v1";
       const value = await request<Preview>("/preview", {
         operation,
         selection: retry?.selection ?? { evidenceId, extractionId: extraction.extractionId, passageIndexes: selected },
-        ...(subscription ? { subscriptionInvocations: 1 } : { budgetUsd: Number(budget), maxOutputTokens: Number(maxOutputTokens) }), ...(retry ? { retryOf: retry.invocationId } : {})
+        ...(subscription ? { subscriptionInvocations: 1 } : {
+          budgetUsd: Number(budget),
+          ...(original?.provider === "mistral-chat.v1" ? {} : { maxOutputTokens: Number(maxOutputTokens) })
+        }),
+        ...(retry ? { retryOf: retry.invocationId } : readiness?.mistralReasoningEfforts && reasoningEffort ? { reasoningEffort } : {})
       });
       await refresh();
       if (mounted.current) setPreview(value);
@@ -108,7 +115,8 @@ function ProcessingSelection({ evidenceId, extraction, extractionHash }: Props) 
   }
   const previewJob = jobs.find(job => job.invocationId === preview?.invocationId);
   const validBudget = Number.isFinite(Number(budget)) && Number(budget) > 0 && Number(budget) <= 100;
-  const validTokens = Number.isInteger(Number(maxOutputTokens)) && Number(maxOutputTokens) >= 64 && Number(maxOutputTokens) <= 2048;
+  const maxAllowedTokens = readiness?.mistralReasoningEfforts ? mistralMaxOutputTokens : documentProcessingDefaultMaxOutputTokens;
+  const validTokens = Number.isInteger(Number(maxOutputTokens)) && Number(maxOutputTokens) >= 64 && Number(maxOutputTokens) <= maxAllowedTokens;
   const validLimits = subscription || (validBudget && validTokens);
   const changeSelection = (index: number) => {
     setSelected(current => current.includes(index) ? current.filter(value => value !== index) : [...current, index].sort((a, b) => a - b));
@@ -129,7 +137,13 @@ function ProcessingSelection({ evidenceId, extraction, extractionHash }: Props) 
       </label>)}</div>
       {subscription ? <p>One Codex turn per approval. Subscription quota applies; this is not unlimited or guaranteed free. The deadline and response-size limit are local bounds, not a guaranteed generation-token or provider-usage cap.</p> : <div className="flex flex-wrap gap-3">
         <label className="flex flex-col gap-1">Maximum budget (USD)<input className={field} type="number" min="0.000001" max="100" step="any" value={budget} onChange={event => { setBudget(event.target.value); setPreview(undefined); }} /></label>
-        <label className="flex flex-col gap-1">Maximum output tokens<input className={field} type="number" min="64" max="2048" step="1" value={maxOutputTokens} onChange={event => { setMaxOutputTokens(event.target.value); setPreview(undefined); }} /></label>
+        <label className="flex flex-col gap-1">Maximum output tokens<input className={field} type="number" min="64" max={maxAllowedTokens} step="1" value={maxOutputTokens} onChange={event => { setMaxOutputTokens(event.target.value); setPreview(undefined); }} /></label>
+        {readiness?.mistralReasoningEfforts && <label className="flex flex-col gap-1">Mistral reasoning effort
+          <select className={field} value={reasoningEffort} onChange={event => { setReasoningEffort(event.target.value as MistralReasoningEffort | ""); setPreview(undefined); }}>
+            <option value="">Use model default</option>
+            {readiness.mistralReasoningEfforts.map(effort => <option key={effort} value={effort}>{effort}</option>)}
+          </select>
+        </label>}
       </div>}
       <button className={button} disabled={!selected.length || !validLimits} onClick={() => void makePreview()}>Preview exact transfer</button>
     </fieldset>
@@ -169,7 +183,7 @@ function ProcessingSelection({ evidenceId, extraction, extractionHash }: Props) 
           <button className={button} disabled={busy || hasRunning} onClick={() => void action(async () => { const value = await request<Preview>(`/jobs/${encodeURIComponent(job.invocationId)}/preview`); if (mounted.current) { setPreview(value); setOutput(undefined); } })}>Review saved transfer {job.invocationId}</button>
           {["awaiting_approval", "queued", "running"].includes(job.state) && <button className={button} disabled={busy} onClick={() => void action(async () => { await request(`/jobs/${encodeURIComponent(job.invocationId)}/cancel`, {}); await refresh(); })}>Cancel {job.invocationId}</button>}
           {job.state === "completed" && <button className={button} disabled={busy} onClick={() => void action(async () => { const value = await request<Summary | KnowledgeOutput>(`/jobs/${encodeURIComponent(job.invocationId)}/output`); if (mounted.current) { setOutput(value); setImported(undefined); } })}>Read result {job.invocationId}</button>}
-          {["failed", "canceled", "uncertain"].includes(job.state) && <button className={button} disabled={busy || hasRunning || !readiness?.ready || !validLimits} onClick={() => void makePreview(job)}>{subscription ? "Prepare subscription retry" : "Prepare potentially billable retry"} {job.invocationId}</button>}
+          {["failed", "canceled", "uncertain"].includes(job.state) && <button className={button} disabled={busy || hasRunning || !readiness?.ready || !(readiness.mistralReasoningEfforts ? validBudget : validLimits)} onClick={() => void makePreview(job)}>{subscription ? "Prepare subscription retry" : "Prepare potentially billable retry"} {job.invocationId}</button>}
         </div>
       </article>)}
     </section>
@@ -202,6 +216,6 @@ function ProcessingUsage({ manifest }: { manifest: DocumentProcessingManifest })
   return <>
     <p>{manifest.resolved.passages.length} passages · {manifest.inputBytes} input bytes including instructions · at most {manifest.inputTokenUpperBound} input tokens and {manifest.maxOutputTokens} output tokens.</p>
     <p>Maximum estimated cost: ${manifest.maximumEstimatedUsd.toFixed(6)} · Budget: ${manifest.budgetUsd}. {manifest.destination.mistral ? "Published prices" : "Operator-supplied prices"}: ${manifest.destination.inputUsdPerMillion} input / ${manifest.destination.outputUsdPerMillion} output per million tokens. Verify pricing with the provider; actual charges depend on provider accounting.</p>
-    {manifest.destination.mistral && <p>{manifest.destination.mistral.processingLocation} {manifest.destination.mistral.retention}</p>}
+    {manifest.destination.mistral && <p>Reasoning effort: {manifest.destination.mistral.reasoningEffort}. {manifest.destination.mistral.processingLocation} {manifest.destination.mistral.retention}</p>}
   </>;
 }

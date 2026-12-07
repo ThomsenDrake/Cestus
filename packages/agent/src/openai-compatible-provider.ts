@@ -14,6 +14,7 @@ import {
 } from "./provider.js";
 import type { SecretStore } from "./secret-store.js";
 import { assertAgentSecretSafeText } from "./secret-safety.js";
+import type { MistralReasoningEffort } from "../../ontology/src/document-processing-contracts.js";
 
 type FetchLike = (url: string, init: RequestInit) => Promise<Pick<Response, "ok" | "status" | "json"> & Partial<Pick<Response, "body">>>;
 
@@ -35,7 +36,7 @@ export interface OpenAICompatibleChatProviderOptions {
   readonly temperature?: number;
   readonly maxResponseBytes?: number;
   readonly requireUsage?: boolean;
-  readonly mistral?: { readonly responseModelIds: readonly string[]; readonly reasoningEffort: "none" | "low" };
+  readonly mistral?: { readonly responseModelIds: readonly string[]; readonly reasoningEffort: MistralReasoningEffort };
 }
 
 export interface CreateNousPortalProviderInput {
@@ -139,7 +140,7 @@ export class OpenAICompatibleChatProvider implements ModelProviderAdapter {
     const modelId = nonEmptySecretSafeTextSchema.parse(options.modelId);
     const systemPrompt = nonEmptySecretSafeTextSchema.parse(options.systemPrompt ?? defaultSystemPrompt);
     const maxTokens = options.maxTokens ?? defaultMaxTokens;
-    if (!Number.isInteger(maxTokens) || maxTokens < 1 || maxTokens > 8192) {
+    if (!Number.isInteger(maxTokens) || maxTokens < 1 || maxTokens > (options.mistral ? 32768 : 8192)) {
       throw new Error("maxTokens must be a positive integer within the supported range.");
     }
 
