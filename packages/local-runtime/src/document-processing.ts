@@ -53,24 +53,25 @@ type Diagnostic = DocumentProcessingFailureDiagnostic;
 
 function safeRejectedAnswer(text: string, key: string): boolean {
   const safe = (value: string) => !value.includes(key) && isAgentSecretSafeText(value);
-  if (!safe(text)) return false;
-  let decoded: unknown;
-  try {
-    decoded = JSON.parse(text);
-  } catch {
-    return safe(text.replace(/\\u([\da-f]{4})/gi, (_, hex: string) => String.fromCharCode(Number.parseInt(hex, 16))));
-  }
-  const pending = [decoded];
-  while (pending.length) {
-    const value = pending.pop();
-    if (typeof value === "string") {
-      if (!safe(value)) return false;
-    } else if (value && typeof value === "object") {
-      for (const [field, nested] of Object.entries(value)) {
-        if (!safe(field) || /^(?:api[_-]?key|authorization|password|credentials?|(?:access|refresh|session)[_-]?token|client[_-]?secret|private[_-]?key)$/i.test(field)) return false;
-        pending.push(nested);
-      }
+  if (!safe(text) || !safe(text.replace(/\\u([\da-f]{4})/gi, (_, hex: string) =>
+    String.fromCharCode(Number.parseInt(hex, 16))))) return false;
+  let start: number | undefined;
+  for (const match of text.matchAll(/\\[\s\S]|"\s*:?/g)) {
+    if (!match[0].startsWith('"')) continue;
+    if (start === undefined) {
+      start = match.index;
+      continue;
     }
+    const token = text.slice(start, match.index + 1);
+    start = undefined;
+    let value: string;
+    try {
+      value = JSON.parse(token);
+    } catch {
+      continue;
+    }
+    if (!safe(value) || (match[0].endsWith(":") &&
+        /^(?:api[_-]?key|authorization|password|credentials?|(?:access|refresh|session)[_-]?token|client[_-]?secret|private[_-]?key)$/i.test(value))) return false;
   }
   return true;
 }

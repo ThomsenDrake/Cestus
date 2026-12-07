@@ -496,12 +496,15 @@ describe("pinned Mistral extraction with synthetic responses", () => {
     expect((await handleDocumentProcessingHttpRoute(request, reopened, actor)).status).toBe(409);
   });
 
-  it.skipIf(process.platform === "win32")("does not retain credential-shaped text despite opt-in", async () => {
+  it.skipIf(process.platform === "win32").each([
+    ["an escaped credential", '{"proposals":[],"unexpected":"synthetic-only-\\u0076alue"}'],
+    ["an escaped credential in an overwritten JSON field", '{"proposals":[],"unexpected":"synthetic-only-\\u0076alue","unexpected":"safe"}']
+  ])("does not retain %s despite opt-in", async (_name, content) => {
     const f = await fixture();
     Object.assign(f.env, { CESTUS_DOCUMENT_PROVIDER_TRANSPORT: "mistral", CESTUS_DOCUMENT_PROVIDER_MODEL: "mistral-small-2603" });
     vi.stubGlobal("fetch", vi.fn(async () => Response.json({
       model: "mistral-small-2603", usage: { prompt_tokens: 100, completion_tokens: 40 },
-      choices: [{ finish_reason: "stop", message: { content: '{"proposals":[],"unexpected":"synthetic-only-\\u0076alue"}' } }]
+      choices: [{ finish_reason: "stop", message: { content } }]
     })));
     cleanup.push(async () => vi.unstubAllGlobals());
     const preview = await f.service.preview({ operation: "knowledge-extraction.v1", selection, budgetUsd: 0.05, retainRejectedOutput: true }, actor);
