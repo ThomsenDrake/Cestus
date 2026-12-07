@@ -7,7 +7,7 @@ import { knowledgeCitationSchema, type KnowledgeCitation } from "../../ontology/
 import type { MountedWorkspace } from "../../ingestion/src/mount-contract.js";
 import { buildEvidenceWorkspaceDto, type EvidenceItemDto } from "../../ingestion/src/read-api.js";
 import { evidenceDerivationSchema, type ActorRef, type EvidenceDerivation, type KnowledgeEvent, type KnowledgeEventOf } from "../../ontology/src/contracts.js";
-import { containsCredentialShapedEvidenceText, intersectsCredentialShapedEvidenceText } from "../../ontology/src/evidence-service.js";
+import { containsCredentialShapedEvidenceText, credentialShapedEvidenceRegions } from "../../ontology/src/evidence-service.js";
 import { hasAtomicAppendBatch } from "../../ontology/src/event-ledger.js";
 import { buildGovernanceProjection } from "../../ontology/src/governance-projection.js";
 import { activeGovernancePolicyRef } from "../../ontology/src/governance-read-model.js";
@@ -56,6 +56,15 @@ async function exactExcerpts(workspace: MountedWorkspace, events: readonly Knowl
   }
   await workspace.blobStore.get(parent.payload.contentHash as Hash);
   const extraction = await loadExtraction(workspace, source, completed);
+  const documentRegions = credentialShapedEvidenceRegions(extraction.text);
+  const passageStarts: number[] = [];
+  let documentCursor = 0;
+  for (const passage of extraction.passages) {
+    passageStarts.push(documentCursor);
+    documentCursor += passage.text.length + 2;
+  }
+  const blocked = () => new EvidenceContentError(403, "Content requires credential-risk review before reading or search.");
+  if (documentRegions.length && extraction.passages.map(passage => passage.text).join("\n\n") !== extraction.text) throw blocked();
   let cursor = 0;
   const seen = new Set<string>();
   const passages: ExtractionArtifact["passages"] = derivation.excerpts.map((excerpt, index) => {
@@ -69,8 +78,10 @@ async function exactExcerpts(workspace: MountedWorkspace, events: readonly Knowl
       !Buffer.from(text, "utf8").equals(bytes) || hash(raw) !== excerpt.passageHash || hash(bytes) !== excerpt.excerptHash) {
       throw new EvidenceContentError(409, "Excerpt does not match a contiguous UTF-8 span of the stored source passage.");
     }
-    if (intersectsCredentialShapedEvidenceText(original, prefix.length, prefix.length + text.length)) {
-      throw new EvidenceContentError(403, "Content requires credential-risk review before reading or search.");
+    const documentStart = passageStarts[excerpt.passageIndex]! + prefix.length;
+    if (credentialShapedEvidenceRegions(original).some(region => region.start < prefix.length + text.length && region.end > prefix.length) ||
+      documentRegions.some(region => region.start < documentStart + text.length && region.end > documentStart)) {
+      throw blocked();
     }
     seen.add(key);
     const start = cursor;
@@ -78,7 +89,7 @@ async function exactExcerpts(workspace: MountedWorkspace, events: readonly Knowl
     return { text, locator: { kind: "text", block: index + 1, start, end: start + text.length } };
   });
   const text = passages.map(passage => passage.text).join("\n\n");
-  if (containsCredentialShapedEvidenceText(text)) throw new EvidenceContentError(403, "Content requires credential-risk review before reading or search.");
+  if (containsCredentialShapedEvidenceText(text)) throw blocked();
   return { text, passages, completed, parent };
 }
 

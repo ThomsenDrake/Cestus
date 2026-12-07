@@ -33,8 +33,7 @@ it("blocks ordinary reads of an extraction containing flagged text even when it 
 });
 const query = { q: "marigold passage", limit: 20, offset: 0 };
 const hash = (value: string) => `sha256:${createHash("sha256").update(value).digest("hex")}` as const;
-async function excerptFixture() {
-  const clean = "Café program is active.";
+async function excerptFixture(clean = "Café program is active.") {
   const flagged = "Password: synthetic-fixture";
   const workspace = await prepared(`${clean}\n\n${flagged}`);
   const events = await workspace.ledger.readAll();
@@ -93,6 +92,23 @@ it("rejects tampered and non-contiguous excerpts, retained flagged text, and non
   await expect(createEvidenceExcerptCopy(workspace, actor, { ...input, excerpts: [excerpt(flagged)] })).rejects.toThrow("Content requires credential-risk review");
   await expect(createEvidenceExcerptCopy(workspace, { ...actor, kind: "agent" }, input)).rejects.toThrow("Evidence access is not authorized");
   expect(await workspace.ledger.readAll()).toEqual(events);
+});
+it("rejects a value-only excerpt from a flagged label line", async () => {
+  const { workspace, excerpt, input, events } = await excerptFixture();
+  await expect(createEvidenceExcerptCopy(workspace, actor, { ...input, excerpts: [excerpt("synthetic-fixture")] }))
+    .rejects.toThrow("Content requires credential-risk review");
+  expect(await workspace.ledger.readAll()).toEqual(events);
+});
+it("rejects a value when the corresponding detector match spans source passages", async () => {
+  const { workspace, excerpt, input, events } = await excerptFixture("Café program is active.\n\napi\n\nkey: synthetic-cross");
+  await expect(createEvidenceExcerptCopy(workspace, actor, { ...input, excerpts: [excerpt("synthetic-cross")] }))
+    .rejects.toThrow("Content requires credential-risk review");
+  expect(await workspace.ledger.readAll()).toEqual(events);
+});
+it("can copy a heading from the same passage as a flagged title on another line", async () => {
+  const { workspace, input } = await excerptFixture("Deputy Secretary\nCafé program is active.");
+  const copy = await createEvidenceExcerptCopy(workspace, actor, input);
+  expect((await readEvidenceContent(workspace, actor, copy.evidenceId)).extraction?.text).toBe("program is active.");
 });
 it("uses two request-scoped ledger reads, preserves PDF page coverage and binds it to the transfer selection", async () => {
   const workspace = await prepared();
