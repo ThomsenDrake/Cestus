@@ -296,6 +296,40 @@ describe("schema-aware knowledge extraction through synthetic loopback transport
 
 describe("pinned Mistral extraction with synthetic responses", () => {
   it.each([
+    ["provider-truncated", { finish_reason: "length" }, '{"proposals":[]}', {}, {}],
+    ["provider-finish-reason", { finish_reason: "tool_calls" }, '{"proposals":[]}', {}, {}],
+    ["provider-envelope", {}, '{"proposals":[]}', { choices: [] }, {}],
+    ["provider-model", {}, '{"proposals":[]}', { model: "synthetic-wrong-model" }, {}],
+    ["provider-usage", {}, '{"proposals":[]}', { usage: { prompt_tokens: -1 } }, {}],
+    ["approved-token-limit", {}, '{"proposals":[]}', { usage: { prompt_tokens: 100, completion_tokens: 2049 } }, {}],
+    ["output-json", {}, "{synthetic-untrusted-text", {}, {}],
+    ["output-schema", {}, '{"proposals":[{"synthetic-untrusted-text":true}]}', {}, { proposalIndex: 0, field: "kind", schemaIssue: "invalid_value" }],
+    ["output-schema", {}, '{"proposals":[],"synthetic-untrusted-text":true}', {}, { schemaIssue: "unrecognized_keys" }],
+    ["citation-not-selected", {}, '{"proposals":[{"kind":"entity","mentionId":"agency","entityType":"agency","predicate":"name","value":{"type":"string","value":"synthetic-untrusted-text"},"citations":[{"passageIndex":1,"quote":"synthetic-untrusted-text"}]}]}', {}, { proposalIndex: 0, field: "citations" }],
+    ["value-not-grounded", {}, '{"proposals":[{"kind":"entity","mentionId":"agency","entityType":"agency","predicate":"name","value":{"type":"string","value":"synthetic-untrusted-text"},"citations":[{"passageIndex":0,"quote":"violet bridge"}]}]}', {}, { proposalIndex: 0, field: "value" }]
+  ] as const)("records only bounded diagnostics for %s and never retains its rejected response", async (code, choice, content, envelope, location) => {
+    const f = await fixture();
+    Object.assign(f.env, { CESTUS_DOCUMENT_PROVIDER_TRANSPORT: "mistral", CESTUS_DOCUMENT_PROVIDER_MODEL: "mistral-small-2603" });
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({
+      model: "mistral-small-2603", usage: { prompt_tokens: 100, completion_tokens: 40 },
+      choices: [{ finish_reason: "stop", message: { content }, ...choice }], ...envelope
+    })));
+    cleanup.push(async () => vi.unstubAllGlobals());
+    const preview = await f.service.preview({ operation: "knowledge-extraction.v1", selection, budgetUsd: 0.05 }, actor);
+    await f.service.approve({ manifestHash: preview.manifestHash }, actor);
+    const put = vi.spyOn(f.dependencies.derivativeStore, "put");
+    const expected = { state: "failed", reason: "invalid-output", failureDiagnostic: { code, ...location } };
+    const result = await f.service.run(preview.invocationId, actor);
+    expect(result).toMatchObject(expected);
+    expect(result.failureDiagnostic).toEqual(expected.failureDiagnostic);
+    expect(result).not.toHaveProperty("outputHash");
+    expect(put).not.toHaveBeenCalled();
+    expect(JSON.stringify(await f.ledger.readAll())).not.toContain("synthetic-untrusted-text");
+    f.reopenLedger();
+    expect(await createDocumentProcessingService(f.dependencies).get(preview.invocationId, actor)).toMatchObject(expected);
+  });
+
+  it.each([
     ["mistral-small-2603", "mistral-small-2603", 0.15, 0.60, "none"],
     ["mistral-medium-3-5", "mistral-medium-3-5", 1.50, 7.50, "none"],
     ["mistral-large-4-0", "mistral-large-4", 0.70, 2.10, "low"]
