@@ -41,6 +41,7 @@ it("exposes canonical passage citations through the production evidence route", 
   expect(content.citations[0]).toMatchObject({ workspaceId: "ws_knowledge_test", quote: "Alex Vale received 1200 in 2025-03. Registered September 5, 2026.", passageIndex: 0 });
   expect(content.citations[0].provenanceEventIds).toHaveLength(2);
   expect((await fetch(origin + "/api/ontology/knowledge")).status).toBe(401);
+  expect((await fetch(origin + "/api/ontology/propose-manual", { method: "POST" })).status).toBe(401);
   let sequence = 0;
   async function command(body: Record<string, unknown>, status = 200) {
     const current = await request("/api/ontology/knowledge");
