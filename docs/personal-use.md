@@ -182,6 +182,38 @@ From an authenticated human session, API clients can opt into the requester-scop
 
 Ambiguous numeric dates are rejected by default. For a workspace using U.S. month/day order, a human can POST an ontology command to `/api/ontology/commands` with `action: "setNumericDateOrder"`, `order: "month-day"`, a fresh `decisionId`, the current `expectedRevision`, and a `rationale` for that choice. Use `order: "unambiguous-only"` to turn it off. Both choices are ledger decisions; changing the effective order invalidates outstanding extraction previews and approvals. This setting does not allow a provider send or accept knowledge.
 
+## Propose a hand-cited claim
+
+In **Ontology → Propose knowledge from a source**, pick an imported source and passage, enter the exact supporting span, and select **Add supporting passage**. Add another span if needed to name a fact's subject or a relationship's endpoints. Choose the kind, predicate, and value, then **Save unreviewed proposal**. Separately inspect the proposal, enter a rationale, and **Accept** or **Reject** it. Neither proposing nor reviewing a hand-cited claim calls a provider.
+
+- **Program participation:** Use a reviewed agency mention as the subject and a text fact for the program model. For a dedicated predicate, review an addition such as `immigration_program_model` (string fact, subject type `agency`). Include exact citations that jointly establish both the named agency and the program/model, for example “287(g) Task Force Model”. A heading by itself does not prove who participates, and a signature date is not necessarily an effective date. Select an authorized excerpt copy when appropriate; its saved citation retains the copy-to-original passage mapping.
+- **Records fees:** Review separate numeric fact predicates such as `records_fee_estimate` and `records_fee_due`. Cite the exact estimate or amount-due wording, together with a passage naming the reviewed subject. Use the numerical value and unit (for example `12.5` and `USD` for an exact “Total Estimate $12.50” citation). Do not use `paid` or a payment occurrence unless the evidence actually establishes payment. Select the current vocabulary snapshot after adding a predicate.
+
+Scripted clients can use the authenticated human-only `POST /api/ontology/propose-manual` route. Send `decisionId`, the current `expectedRevision` from `GET /api/ontology/knowledge`, and one `proposal`:
+
+```json
+{
+  "decisionId": "reviewed-source-proposal-1",
+  "expectedRevision": 42,
+  "proposal": {
+    "assertionId": "as_example_fee_estimate",
+    "schemaId": "investigation.v2",
+    "kind": "fact",
+    "predicate": "records_fee_estimate",
+    "subjectMentionId": "mention_example_agency",
+    "value": { "type": "number", "value": 12.5, "unit": "USD" },
+    "evidence": [{
+      "evidenceId": "ev_example",
+      "extractionId": "parse_example",
+      "passageIndex": 0,
+      "quote": "Example Agency: Total Estimate $12.50"
+    }]
+  }
+}
+```
+
+This fictional example assumes an already reviewed agency mention and fee predicate. Use the IDs and zero-based passage index returned by the evidence content route; include `entityType` and `mentionId` for an entity proposal, or an entity-valued mention reference for a relationship. Cestus resolves hashes, locator and provenance from the selected extraction, supplies the authenticated actor and manual provenance, and rejects non-exact quotation text. Shared proposal validation still checks value grounding, vocabulary and the workspace's date order. Then use the normal `review` action on `POST /api/ontology/commands`, with the proposal event ID and the fresh revision. Acceptance rechecks the supporting source and reviewed endpoint identities under current governance.
+
 
 ## Add a necessary vocabulary term
 
