@@ -1,11 +1,11 @@
 import { z } from "zod";
 import { KnowledgeService, KnowledgeCommandError } from "../../ontology/src/knowledge-service.js";
-import { knowledgeProposalSchema } from "../../ontology/src/knowledge-contracts.js";
+import { knowledgeCitationSchema, knowledgeProposalSchema } from "../../ontology/src/knowledge-contracts.js";
 import type { ActorRef } from "../../ontology/src/contracts.js";
 import type { MountedWorkspace } from "../../ingestion/src/mount-contract.js";
 import type { runAfterLedgerCommit } from "../../ingestion/src/runtime.js";
 import { buildGovernanceProjection } from "../../ontology/src/governance-projection.js";
-import { resolveKnowledgeCitation } from "./evidence-content.js";
+import { readEvidenceContent, resolveKnowledgeCitation } from "./evidence-content.js";
 import type { DocumentProcessingService } from "./document-processing.js";
 import type { LocalRuntimeRequest, LocalRuntimeResponse } from "./http-handler.js";
 import { KnowledgeGraphUnavailable, type ReadWorkspaceKnowledge } from "./knowledge-graph-gateway.js";
@@ -26,9 +26,17 @@ export function createWorkspaceKnowledgeService(workspace: MountedWorkspace) {
 
 export type WorkspaceProjectionSync = (workspace: MountedWorkspace) => ReturnType<typeof runAfterLedgerCommit>;
 
+const manualProposalRequest = z.object({
+  decisionId: z.string().min(1).max(200),
+  expectedRevision: z.number().int().nonnegative(),
+  proposal: knowledgeProposalSchema.omit({ workspaceId: true, provenance: true, modelScore: true, evidence: true }).extend({
+    evidence: z.array(knowledgeCitationSchema.pick({ evidenceId: true, extractionId: true, passageIndex: true, quote: true })).min(1).max(24)
+  })
+}).strict();
+
 export async function handleKnowledgeHttpRoute(input: { request: LocalRuntimeRequest; workspace: MountedWorkspace | undefined; actor: ActorRef; processing: DocumentProcessingService | undefined; syncWorkspace?: WorkspaceProjectionSync | undefined; readKnowledge?: ReadWorkspaceKnowledge | undefined }): Promise<LocalRuntimeResponse | undefined> {
   const path = new URL(input.request.url, "http://localhost").pathname;
-  if (!["/api/ontology/knowledge", "/api/ontology/commands", "/api/ontology/import-provider", "/api/ontology/sync"].includes(path)) return undefined;
+  if (!["/api/ontology/knowledge", "/api/ontology/commands", "/api/ontology/import-provider", "/api/ontology/propose-manual", "/api/ontology/sync"].includes(path)) return undefined;
   if (!input.workspace?.capabilities.canReadLedger || !input.workspace.capabilities.canAppendLedger || input.actor.kind !== "human") return json(503, { ok: false, message: "Mount a writable portable workspace and sign in as its investigator." });
   const workspace = input.workspace;
   const service = createWorkspaceKnowledgeService(workspace);
@@ -47,6 +55,24 @@ export async function handleKnowledgeHttpRoute(input: { request: LocalRuntimeReq
       return json(helixSync?.ok ? 200 : 503, { helixSync });
     }
     const body: unknown = JSON.parse(input.request.body ?? "{}");
+    if (path === "/api/ontology/propose-manual") {
+      const { decisionId, expectedRevision, proposal } = manualProposalRequest.parse(body);
+      const contentByExtraction = new Map<string, Awaited<ReturnType<typeof readEvidenceContent>>>();
+      const evidence = [];
+      for (const ref of proposal.evidence) {
+        const key = JSON.stringify([ref.evidenceId, ref.extractionId]);
+        let content = contentByExtraction.get(key);
+        if (!content) {
+          content = await readEvidenceContent(workspace, input.actor, ref.evidenceId, ref.extractionId);
+          contentByExtraction.set(key, content);
+        }
+        const citation = content.citations[ref.passageIndex];
+        if (!citation?.quote.includes(ref.quote)) throw new KnowledgeCommandError("Quote is not an exact span of the selected source passage.");
+        evidence.push({ ...citation, quote: ref.quote });
+      }
+      return await commit({ action: "propose", decisionId, expectedRevision,
+        proposals: [{ ...proposal, workspaceId: workspace.workspaceId, provenance: { kind: "manual" }, evidence }] });
+    }
     // Provider proposals enter only from a completed knowledge-extraction.v1 output.
     // That operation still requires public_safe. A local-only extraction authorization cannot reach this path.
     if (path === "/api/ontology/import-provider") {
