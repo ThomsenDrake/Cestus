@@ -28,6 +28,12 @@ async function request<T>(path: string, body?: unknown): Promise<T> {
 }
 import { locatorLabel as location } from "./evidence-location.js";
 function message(reason: unknown) { return reason instanceof Error ? reason.message : "Processing unavailable."; }
+function storedExtractionPreference(key: string): string | null {
+  try { return window.localStorage?.getItem(key) ?? null; } catch { return null; }
+}
+function rememberExtractionPreference(key: string, value: string) {
+  try { window.localStorage?.setItem(key, value); } catch { /* The control still updates when storage is unavailable. */ }
+}
 
 /** Reset selection and approvals whenever the reader changes immutable content identity. */
 export function DocumentProcessingPanel(props: Props) {
@@ -40,8 +46,8 @@ function ProcessingSelection({ evidenceId, extraction, extractionHash }: Props) 
   const [selected, setSelected] = useState<number[]>([]);
   const [budget, setBudget] = useState("");
   const [maxOutputTokens, setMaxOutputTokens] = useState(String(mistralMaxOutputTokens));
-  const [promptVersion, setPromptVersion] = useState(() => window.localStorage.getItem("cestus.extraction.prompt") || "knowledge-extraction-prompt.v4");
-  const [reasoningEffort, setReasoningEffort] = useState<MistralReasoningEffort | "">(() => (window.localStorage.getItem("cestus.extraction.reasoning") || "") as MistralReasoningEffort | "");
+  const [promptVersion, setPromptVersion] = useState(() => storedExtractionPreference("cestus.extraction.prompt") || "knowledge-extraction-prompt.v4");
+  const [reasoningEffort, setReasoningEffort] = useState<MistralReasoningEffort | "">(() => (storedExtractionPreference("cestus.extraction.reasoning") || "") as MistralReasoningEffort | "");
   const [retainRejectedOutput, setRetainRejectedOutput] = useState(false);
   const [preview, setPreview] = useState<Preview>();
   const [output, setOutput] = useState<Summary | KnowledgeOutput>();
@@ -146,7 +152,7 @@ function ProcessingSelection({ evidenceId, extraction, extractionHash }: Props) 
       {subscription ? <p>One Codex turn per approval. Subscription quota applies; this is not unlimited or guaranteed free. The deadline and response-size limit are local bounds, not a guaranteed generation-token or provider-usage cap.</p> : <div className="flex flex-wrap gap-3">
         <label className="flex flex-col gap-1">Maximum budget (USD)<input className={field} type="number" min="0.000001" max="100" step="any" value={budget} onChange={event => { setBudget(event.target.value); setPreview(undefined); }} /></label>
         <label className="flex flex-col gap-1">Maximum output tokens<input className={field} type="number" min="64" max={maxAllowedTokens} step="1" value={maxOutputTokens} onChange={event => { setMaxOutputTokens(event.target.value); setPreview(undefined); }} /></label>
-        <label className="flex flex-col gap-1">Extraction prompt<select className={field} aria-label="Extraction prompt" value={promptVersion} onChange={event => { setPromptVersion(event.target.value); window.localStorage.setItem("cestus.extraction.prompt", event.target.value); setPreview(undefined); }}><option>knowledge-extraction-prompt.v4</option><option>knowledge-extraction-prompt.v3</option><option>knowledge-extraction-prompt.v2</option></select></label>
+        <label className="flex flex-col gap-1">Extraction prompt<select className={field} aria-label="Extraction prompt" value={promptVersion} onChange={event => { setPromptVersion(event.target.value); rememberExtractionPreference("cestus.extraction.prompt", event.target.value); setPreview(undefined); }}><option>knowledge-extraction-prompt.v4</option><option>knowledge-extraction-prompt.v3</option><option>knowledge-extraction-prompt.v2</option></select></label>
         {readiness?.mistralReasoningEfforts && <label className="flex flex-col gap-1">Mistral reasoning effort
           <select className={field} value={reasoningEffort} onChange={event => { setReasoningEffort(event.target.value as MistralReasoningEffort | ""); setPreview(undefined); }}>
             <option value="">Use model default</option>

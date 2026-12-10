@@ -8,6 +8,25 @@ import { SharedOntologyWorkspace } from "../src/ontology/SharedOntologyWorkspace
 const workspace = { workspaceId: "ws_test", revision: 0, selectedCaseId: null, cases: [], entities: [], proposals: [], schemas: [], memberships: [], hypotheses: [], bindings: [], lineage: [], bindingHistory: [], relationships: [], occurrences: [] };
 afterEach(() => vi.unstubAllGlobals());
 describe("shared ontology browser curation", () => {
+  it("keeps prompt, reasoning, and date-order controls when localStorage is unavailable", async () => {
+    const descriptor = Object.getOwnPropertyDescriptor(window, "localStorage");
+    Object.defineProperty(window, "localStorage", { configurable: true, get: () => undefined });
+    const fetcher = vi.fn(async (path: string) => {
+      if (path === "/api/evidence/workspace") return { ok: true, json: async () => ({ items: [] }) } as Response;
+      return { ok: true, json: async () => workspace } as Response;
+    });
+    vi.stubGlobal("fetch", fetcher);
+    try {
+      render(<SharedOntologyWorkspace />);
+      await screen.findByRole("button", { name: "Show all knowledge" });
+      expect(screen.getByLabelText("Extraction prompt")).toHaveValue("knowledge-extraction-prompt.v4");
+      expect(screen.getByLabelText("Reasoning effort")).toHaveValue("");
+      expect(screen.getByLabelText("Numeric date order")).toHaveValue("unambiguous-only");
+    } finally {
+      if (descriptor) Object.defineProperty(window, "localStorage", descriptor);
+    }
+  });
+
   it("loads without a provider and creates an investigation with the displayed revision", async () => {
     const fetcher = vi.fn(async (path: string, init?: RequestInit) => {
       if (path === "/api/evidence/workspace") return { ok: true, json: async () => ({ items: [] }) } as Response;
