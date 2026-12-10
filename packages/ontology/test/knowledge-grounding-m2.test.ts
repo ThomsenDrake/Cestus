@@ -23,6 +23,8 @@ describe("shared knowledge grounding", () => {
     expect(matchGroundedValue({ type: "date", value: "2024-03-04" }, "signed 2024/03/04", false)).toEqual(["numeric-date"]);
     expect(matchGroundedValue({ type: "date", value: "2024-03-04" }, "signed 03/04/2024", false)).toBeUndefined();
     expect(matchGroundedValue({ type: "number", value: 12, unit: "percent" }, "raised 12%", false)).toEqual([]);
+    expect(matchGroundedValue({ type: "number", value: 12, unit: "percent" }, "12 officers (8%)", false)).toBeUndefined();
+    expect(matchGroundedValue({ type: "number", value: 8, unit: "percent" }, "12 officers (8%)", false)).toEqual([]);
     expect(matchGroundedValue({ type: "number", value: 48, unit: "per-diem" }, "48 per diem", false)).toEqual([]);
     expect(matchGroundedValue({ type: "number", value: 6, unit: "hours" }, "held 6 hours", false)).toEqual([]);
   });
