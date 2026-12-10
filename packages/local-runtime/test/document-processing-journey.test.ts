@@ -189,7 +189,7 @@ it("gates real production document transfer, preserves exact approval, and reope
         : realFetch(url, init));
     try {
       const preview = await recovered.request("/api/document-processing/preview",
-        { ...previewInput, operation: "knowledge-extraction.v1", retainRejectedOutput: true });
+        { ...previewInput, operation: "knowledge-extraction.v1", budgetUsd: 1, retainRejectedOutput: true });
       await recovered.request("/api/document-processing/approve", { manifestHash: preview.manifestHash });
       const result = await recovered.request(`/api/document-processing/jobs/${preview.invocationId}/run`, {});
       expect(result).toMatchObject({ state: "failed", rejectedOutputHash: expect.stringMatching(/^sha256:/) });

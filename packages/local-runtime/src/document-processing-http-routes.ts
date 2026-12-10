@@ -21,7 +21,13 @@ export async function handleDocumentProcessingHttpRoute(request: LocalRuntimeReq
       if (request.method === "GET" && jobRoute[2] === "preview") return json(200, await service.previewDetails(id, actor));
       if (request.method === "GET" && !jobRoute[2]) return json(200, await service.get(id, actor));
     }
-    if (request.method === "POST" && path === "/api/document-processing/preview") return json(200, await service.preview(JSON.parse(request.body ?? "{}"), actor));
+    if (request.method === "POST" && path === "/api/document-processing/preview") {
+      const body: unknown = JSON.parse(request.body ?? "{}");
+      if (typeof body === "object" && body !== null && "corpus" in body && body.corpus === true) {
+        return json(200, await service.previewCorpus(body as unknown as { evidenceId: string; extractionId: string; budgetUsd: number }, actor));
+      }
+      return json(200, await service.preview(body as { selection: { evidenceId: string; extractionId: string; passageIndexes: number[] } }, actor));
+    }
     if (request.method === "POST" && path === "/api/document-processing/approve") {
       const body = JSON.parse(request.body ?? "{}");
       if (!body || Object.keys(body).some(key => key !== "manifestHash") || typeof body.manifestHash !== "string") throw new Error("Invalid approval");

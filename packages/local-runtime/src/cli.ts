@@ -22,6 +22,7 @@ import { ensureDefaultResidentIdentity, type ResidentIdentityLifecycleDto } from
 import type { ActorRef } from "../../ontology/src/contracts.js";
 import { SQLiteEventLedger } from "../../ontology/src/sqlite-event-ledger.js";
 import { agentProviderSmokeResultSchema, runLiveNousProviderSmoke } from "./agent-provider-smoke.js";
+import { filterReviewCandidates, groupReviewCandidates, type ReviewCandidate, type ReviewFacet } from "./ontology-review.js";
 
 export interface LocalRuntimeCliDependencies {
   readonly cwd?: string;
@@ -36,12 +37,69 @@ export interface LocalRuntimeCliDependencies {
     readonly title: string;
     readonly priority?: string;
   }) => Promise<unknown>;
+  readonly ontologyKnowledge?: () => Promise<unknown>;
+  readonly ontologyCommand?: (body: unknown) => Promise<unknown>;
   readonly residentIdentityBootstrapForTest?: (input: {
     readonly ledger: SQLiteEventLedger;
     readonly workspaceId: string;
     readonly actor: ActorRef;
     readonly now: () => string;
   }) => Promise<ResidentIdentityLifecycleDto>;
+}
+
+export function parseOntologyReviewArgs(argv: readonly string[]) {
+  const facet: { status?: string; document?: string; producer?: string; predicate?: string; entity?: string; source?: string } = {};
+  let group: keyof ReviewFacet = "status";
+  let decision: "accept" | "reject" | undefined;
+  let rationale = "";
+  let decisionId = "ontology_review";
+  let entityId: string | undefined;
+  const assertionIds: string[] = [];
+  for (let index = 0; index < argv.length; index++) {
+    const arg = argv[index];
+    const next = argv[index + 1];
+    const take = () => {
+      if (next === undefined) throw new Error(`Missing value for ${arg}`);
+      index += 1;
+      return next;
+    };
+    if (arg === "--status") facet.status = take();
+    else if (arg === "--document") facet.document = take();
+    else if (arg === "--producer") facet.producer = take();
+    else if (arg === "--predicate") facet.predicate = take();
+    else if (arg === "--entity") facet.entity = take();
+    else if (arg === "--source") facet.source = take();
+    else if (arg === "--group") group = take() as keyof ReviewFacet;
+    else if (arg === "--accept") decision = "accept";
+    else if (arg === "--reject") decision = "reject";
+    else if (arg === "--rationale") rationale = take();
+    else if (arg === "--decision-id") decisionId = take();
+    else if (arg === "--entity-id") entityId = take();
+    else if (arg === "--assertion") assertionIds.push(take());
+    else throw new Error(`Unknown ontology-review argument: ${arg}`);
+  }
+  if (decision && !rationale.trim()) throw new Error("A review decision requires a rationale.");
+  return { facet: facet as Partial<ReviewFacet>, group, decision, rationale, decisionId, entityId, assertionIds };
+}
+
+export function knowledgeCandidates(body: unknown): ReviewCandidate[] {
+  const proposals = typeof body === "object" && body !== null && "proposals" in body && Array.isArray(body.proposals) ? body.proposals : [];
+  return proposals.flatMap((item) => {
+    if (typeof item !== "object" || item === null) return [];
+    const proposal = item as { assertionId?: string; proposalEventId?: string; reviewState?: string; predicate?: string; kind?: string; entityType?: string; provenance?: { kind?: string; provider?: string }; evidence?: { evidenceId?: string }[] };
+    if (!proposal.assertionId || !proposal.proposalEventId || !proposal.predicate || !proposal.kind) return [];
+    return [{
+      assertionId: proposal.assertionId,
+      proposalEventId: proposal.proposalEventId,
+      reviewState: proposal.reviewState ?? "proposed",
+      predicate: proposal.predicate,
+      kind: proposal.kind,
+      ...(proposal.entityType === undefined ? {} : { entityType: proposal.entityType }),
+      provenanceKind: proposal.provenance?.kind ?? "manual",
+      evidenceId: proposal.evidence?.[0]?.evidenceId ?? "unknown",
+      producer: proposal.provenance?.kind === "provider" ? proposal.provenance.provider ?? "unknown" : "unknown"
+    }];
+  });
 }
 
 export async function runLocalRuntimeCli(
@@ -174,6 +232,28 @@ export async function runLocalRuntimeCli(
         } }, null, 2));
         return 1;
       }
+    }
+
+    if (command === "ontology-review") {
+      const filters = parseOntologyReviewArgs(argv.slice(1));
+      const knowledge = dependencies.ontologyKnowledge === undefined
+        ? await requestLocalAgent(dependencies, { method: "GET", url: "/api/ontology/knowledge" })
+        : await dependencies.ontologyKnowledge();
+      const candidates = knowledgeCandidates(knowledge);
+      const filtered = filterReviewCandidates(candidates, filters.facet);
+      if (filters.decision && filters.assertionIds.length > 0) {
+        const reviews = filtered.filter(proposal => filters.assertionIds.includes(proposal.assertionId)).map(proposal => ({
+          assertionId: proposal.assertionId, proposalEventId: proposal.proposalEventId, action: filters.decision, rationale: filters.rationale,
+          ...(filters.entityId && proposal.kind === "entity" ? { entityId: filters.entityId } : {})
+        }));
+        if (reviews.length === 0) throw new Error("No selected proposals matched the review filters.");
+        const revision = typeof knowledge === "object" && knowledge !== null && "revision" in knowledge ? Number(knowledge.revision) : 0;
+        const commandBody = { action: "review", decisionId: filters.decisionId, expectedRevision: revision, reviews };
+        if (dependencies.ontologyCommand === undefined) await requestLocalAgent(dependencies, { method: "POST", url: "/api/ontology/commands", body: JSON.stringify(commandBody) });
+        else await dependencies.ontologyCommand(commandBody);
+      }
+      stdout(JSON.stringify({ count: filtered.length, groups: groupReviewCandidates(filtered, filters.group), proposals: filtered }, null, 2));
+      return 0;
     }
 
     if (command === "serve") {

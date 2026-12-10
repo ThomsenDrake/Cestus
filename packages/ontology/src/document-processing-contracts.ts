@@ -167,6 +167,8 @@ interface DocumentProcessingManifestBase {
   comparison?: import("./cross-case-output.js").ApprovedComparison;
   inputText: string;
   systemPrompt: string;
+  windows?: { inputText: string; selection: DocumentSelection; resolved: ResolvedDocumentSelection }[];
+  acceptedEntities?: { label: string; entityType: string }[];
   inputBytes: number;
   maxResponseBytes: number;
   timeoutMs: number;

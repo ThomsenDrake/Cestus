@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { assertionGroundingInputSchema } from "../../ontology/src/assertion-grounding.js";
+import { matchSourceQuote } from "../../ontology/src/knowledge-grounding.js";
 import type { ActorRef, KnowledgeEvent, KnowledgeEventOf } from "../../ontology/src/contracts.js";
 import type { EventLedger } from "../../ontology/src/event-ledger.js";
 import { EvidenceReviewService, evaluateEvidenceProposalEligibility } from "../../ontology/src/evidence-service.js";
@@ -68,7 +69,8 @@ export const sourcedGraphReviewTool = Object.freeze({
               claimKind: { enum: ["reported-statement", "documented-fact"] },
               sourceActor: { type: ["string", "null"] },
               asOfDate: { type: ["string", "null"], description: "YYYY-MM-DD; null only if unavailable for a documented fact." },
-              quote: { type: "string", minLength: 1, maxLength: 2048 }
+              quote: { type: "string", minLength: 1, maxLength: 2048 },
+              startUtf16: { type: "integer", minimum: 0, description: "Optional UTF-16 offset when the quote occurs more than once." }
             },
             required: ["claimKind", "sourceActor", "asOfDate", "quote"],
             additionalProperties: false
@@ -208,9 +210,9 @@ export async function prepareSourcedInvestigationOntologyActions(input: {
       const { subjectRef, grounding, ...assertion } = args.assertion!;
       const passages = approvedPassages?.filter(entry => entry.evidenceId === target.evidence.payload.evidenceId);
       const passage = passages?.length === 1 ? passages[0]!.passage : undefined;
-      const startUtf16 = passage?.indexOf(grounding.quote) ?? -1;
-      if (passage === undefined || startUtf16 < 0 || passage.indexOf(grounding.quote, startUtf16 + 1) !== -1) {
-        throw new InvalidSourcedClaimError("The supporting quote must occur verbatim and uniquely in the selected passage.");
+      const matched = passage === undefined ? undefined : matchSourceQuote(passage, grounding.quote, grounding.startUtf16 === undefined ? undefined : { startUtf16: grounding.startUtf16 });
+      if (matched === undefined) {
+        throw new InvalidSourcedClaimError("The supporting quote must occur once, verbatim and uniquely, in the selected passage.");
       }
       if (grounding.claimKind === "reported-statement") {
         if (!grounding.sourceActor?.trim() || grounding.asOfDate === null) {
@@ -222,7 +224,7 @@ export async function prepareSourcedInvestigationOntologyActions(input: {
       }
       const prepared = await new EvidenceReviewService({ ledger, now }).prepareAssertionCandidate({
         ...assertion,
-        grounding: { ...grounding, startUtf16, endUtf16: startUtf16 + grounding.quote.length },
+        grounding: { ...grounding, quote: matched.quote, startUtf16: matched.startUtf16, endUtf16: matched.endUtf16 },
         ...(subjectRef === undefined ? {} : { subjectRef }),
         assertionId: `as_sourced_${digest(JSON.stringify([runId, target.evidence.id])).slice(0, 32)}`,
         evidenceId: target.evidence.payload.evidenceId,
