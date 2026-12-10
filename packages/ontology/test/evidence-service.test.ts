@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { FileBlobStore } from "../src/blob-store.js";
 import type { AppendableKnowledgeEvent, KnowledgeEvent } from "../src/contracts.js";
-import { EvidenceReviewService, EvidenceService } from "../src/evidence-service.js";
+import { EvidenceReviewService, EvidenceService, containsCredentialShapedEvidenceText } from "../src/evidence-service.js";
 import { InMemoryEventLedger } from "../src/event-ledger.js";
 import { goldenIngestionLedgerEvents } from "../../ingestion/test/fixtures/golden-ingestion-ledger.js";
 
@@ -233,7 +233,38 @@ describe("EvidenceService", () => {
     ['"secret": "fixture-sensitive-value"', false],
     ["client-secret fixture-sensitive-value", false],
     ["Authorization: Bearer fixture-authorization-value", false],
-    [["sk", "live", "fictional0000000000000000"].join("_"), false]
+    [["sk", "live", "fictional0000000000000000"].join("_"), false],
+    ["The Deputy Secretary signed the authorization.", true],
+    ["Statutory Authorization: 8 U.S.C. § 1357(g)", true],
+    ["Authorization: granted", true],
+    ["Credential: office", true],
+    ["Authorization: Basic training", true],
+    ["Authorization: Basic agreement.", true],
+    ["Authorization: Basic Training", true],
+    ["Authorization: Basic Authority", true],
+    ["Basic Authority", true],
+    ["The bearer documentation was filed.", true],
+    ["Authorization: Bearer of the records", true],
+    ["Authorization: digest of the statute", true],
+    ["Credential: token of the agreement", true],
+    ["Credential: negotiate the agreement", true],
+    ["Bearer: fixture-authorization-value", false],
+    ["Bearer=fixture-authorization-value", false],
+    ["Bearer secrettokenvalue", false],
+    ["Authorization: Bearer \"secrettoken\"", false],
+    ["Authorization: Basic dXNlcjpwYXNz", false],
+    ["{\"Cookie\": \"sid=123\"}", false],
+    ["curl -H 'Set-Cookie: sid=123'", false],
+    ["?session=abc123", false],
+    ["AWS_SECRET_ACCESS_KEY: ...", false],
+    ["JWT_SECRET: ...", false],
+    ["STRIPE_SECRET=...", false],
+    ["WEBHOOK_SECRET=...", false],
+    ["Cookie: sessionid=abc", false],
+    ["session=abc", false],
+    ["Authorization Bearer fixture-authorization-value", false],
+    ["AWS_SECRET_ACCESS_KEY=abc123", false],
+    ["GITHUB_TOKEN", true]
   ])("distinguishes ordinary prose from credential values in supporting quotes: %s", async (quote, allowed) => {
     const ledger = new InMemoryEventLedger();
     await seedEvents(ledger, [...goldenIngestionLedgerEvents, evidenceIngestedEvent()]);
@@ -306,3 +337,87 @@ function quarantinedEvent(): KnowledgeEvent {
     }
   };
 }
+
+describe("credential-shaped evidence text", () => {
+  it("reads statutory and legal prose and still rejects secret values", () => {
+    const prose = [
+      "This Memorandum of Agreement grants authorization to the Sheriff.",
+      "The Deputy Secretary and the Secretary signed the credential of office.",
+      "The committee voted by secret ballot.",
+      "The bearer of the records described the token of the agreement.",
+      "Statutory Authorization: 8 U.S.C. § 1357(g)",
+      "Authorization: granted\nCredential: office",
+      "Authorization: Basic training",
+      "Authorization: Basic agreement.",
+      "Authorization: Basic Training",
+      "Authorization: Basic Authority",
+      "Basic Authority",
+      "The bearer documentation was filed.",
+      "Authorization: Bearer of the records",
+      "Authorization: digest of the statute",
+      "Credential: token of the agreement",
+      "Credential: negotiate the agreement",
+      "name: Ada\nAuthorization: Basic training\nCredential: office",
+      "GITHUB_TOKEN",
+      "AWS_SECRET_ACCESS_KEY"
+    ];
+    for (const text of prose) expect(containsCredentialShapedEvidenceText(text)).toBe(false);
+    const secrets = [
+      "api_key: fixture-sensitive-value",
+      "Authorization: Bearer fixture-authorization-value",
+      "password=fixture-sensitive-value",
+      "-----BEGIN PRIVATE KEY-----\nfixture\n-----END PRIVATE KEY-----",
+      ["sk", "live", "fictional0000000000000000"].join("_"),
+      ["sk", "test", "fictional0000000000000000"].join("_"),
+      ["sk", "proj", "fictional0000000000000000"].join("_"),
+      ["ghp", "fictional000000000000000000000000"].join("_"),
+      ["github", "pat", "fictional000000000000"].join("_"),
+      ["AKIA", "FICTIONAL00000000"].join(""),
+      ["ASIA", "FICTIONAL00000000"].join(""),
+      "access_token=fixture-sensitive-value",
+      '"secret": "fixture-sensitive-value"',
+      "client-secret fixture-sensitive-value",
+      "Cookie: sessionid=abc",
+      "Set-Cookie: a=b",
+      "X-Cookie: raw",
+      "session=abc",
+      "Authorization Bearer fixture-authorization-value",
+      "Bearer fixture-authorization-value",
+      "Bearer: fixture-authorization-value",
+      "Bearer=fixture-authorization-value",
+      "Bearer secrettokenvalue",
+      "Authorization: Bearer \"secrettoken\"",
+      "Authorization: Basic dXNlcjpwYXNz",
+      "{\"Cookie\": \"sid=123\"}",
+      "curl -H 'Set-Cookie: sid=123'",
+      "?session=abc123",
+      "AWS_SECRET_ACCESS_KEY: ...",
+      "JWT_SECRET: ...",
+      "STRIPE_SECRET=...",
+      "WEBHOOK_SECRET=...",
+      "AWS_SECRET_ACCESS_KEY=abc123",
+      "GITHUB_TOKEN=fixture-sensitive-value",
+      "JWT_SECRET=fixture-sensitive-value",
+      "SESSION_SECRET=fixture-sensitive-value",
+      "SECRET_KEY=fixture-sensitive-value",
+      "AUTH_TOKEN=fixture-sensitive-value",
+      "PRIVATE_KEY=fixture-sensitive-value"
+    ];
+    for (const text of secrets) expect(containsCredentialShapedEvidenceText(text)).toBe(true);
+  });
+
+  it("does not append a ledger event when a secret is rejected at the review boundary", async () => {
+    const ledger = new InMemoryEventLedger();
+    await seedEvents(ledger, [...goldenIngestionLedgerEvents, evidenceIngestedEvent()]);
+    const before = await ledger.readAll();
+    await expect(new EvidenceReviewService({ ledger }).prepareAssertionCandidate({
+      assertionId: "as_secret_document",
+      evidenceId: "ev_ing_001",
+      predicate: "agency.name",
+      object: "Authorization: Bearer fixture-authorization-value",
+      confidence: 0.82,
+      actor: { id: "actor_reviewer", kind: "human", label: "Reviewer" }
+    })).rejects.toThrow(/credential-shaped/i);
+    expect(await ledger.readAll()).toEqual(before);
+  });
+});

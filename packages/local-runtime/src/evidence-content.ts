@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -6,9 +6,8 @@ import { extractionArtifactSchema, extractionMediaType, type ExtractionArtifact 
 import { knowledgeCitationSchema, type KnowledgeCitation } from "../../ontology/src/knowledge-contracts.js";
 import type { MountedWorkspace } from "../../ingestion/src/mount-contract.js";
 import { buildEvidenceWorkspaceDto, type EvidenceItemDto } from "../../ingestion/src/read-api.js";
-import { evidenceDerivationSchema, type ActorRef, type EvidenceDerivation, type KnowledgeEvent, type KnowledgeEventOf } from "../../ontology/src/contracts.js";
+import { type ActorRef, type EvidenceDerivation, type KnowledgeEvent, type KnowledgeEventOf } from "../../ontology/src/contracts.js";
 import { containsCredentialShapedEvidenceText, credentialShapedEvidenceRegions } from "../../ontology/src/evidence-service.js";
-import { hasAtomicAppendBatch } from "../../ontology/src/event-ledger.js";
 import { buildGovernanceProjection } from "../../ontology/src/governance-projection.js";
 import { activeGovernancePolicyRef } from "../../ontology/src/governance-read-model.js";
 import { restrictedExportTags } from "../../ontology/src/governance-policy.js";
@@ -93,42 +92,6 @@ async function exactExcerpts(workspace: MountedWorkspace, events: readonly Knowl
   return { text, passages, completed, parent };
 }
 
-export async function createEvidenceExcerptCopy(workspace: MountedWorkspace, actor: ActorRef, input: unknown) {
-  const parsed = evidenceDerivationSchema.safeParse(input);
-  if (!parsed.success) throw new EvidenceContentError(400, "Provide exact source passage indexes, byte offsets and hashes.");
-  const derivation = parsed.data;
-  const ledger = workspace.ledger;
-  if (!hasAtomicAppendBatch(ledger)) throw new EvidenceContentError(409, "Excerpt creation requires an atomic workspace ledger.");
-  const events = await ledger.readAll();
-  const { text, passages, completed, parent } = await exactExcerpts(workspace, events, actor, derivation);
-  const id = randomUUID();
-  const evidenceId = `ev_excerpt_${id}`;
-  const extractionId = `parse_excerpt_${id}`;
-  const streamId = `evidence_${evidenceId}`;
-  const content = Buffer.from(text, "utf8");
-  const parser = { name: "source-excerpt", version: "1" };
-  const artifact = extractionArtifactSchema.parse({
-    schemaVersion: "evidence-extraction.v1", extractionId, evidenceId, sourceContentHash: hash(content),
-    extractor: { name: parser.name, version: parser.version }, format: "text", text, passages
-  });
-  const stored = await workspace.blobStore.put(content);
-  const derivative = await workspace.derivativeStore.put(Buffer.from(JSON.stringify(artifact), "utf8"));
-  const occurredAt = new Date().toISOString();
-  const context = { actor, occurredAt, correlationId: id, causationId: completed.id, coreVersion: parent.context.coreVersion, packVersions: parent.context.packVersions };
-  await ledger.appendBatch([
-    { type: "evidence.ingested", version: 1, streamId, context, payload: {
-      evidenceId, contentHash: stored.contentHash, mediaType: "text/plain", sizeBytes: stored.sizeBytes,
-      source: { kind: "manual", label: "Selected source excerpts" }, derivation
-    } },
-    { type: "ingestion.parse.completed", version: 1, streamId, context, payload: {
-      evidenceId, parseJobId: extractionId, sourceCollectionId: completed.payload.sourceCollectionId,
-      importBatchId: completed.payload.importBatchId, lane: "local", parser, outputHash: derivative.contentHash,
-      outputMediaType: extractionMediaType, completedAt: occurredAt
-    } }
-  ], { decisionId: id, expectedGlobalEventCount: events.length, expectedNextSequences: { [streamId]: 1 } });
-  return { evidenceId, extractionId, derivation };
-}
-
 export async function readEvidenceContent(workspace: MountedWorkspace, actor: ActorRef, evidenceId: string, extractionId?: string) {
   const events = await workspace.ledger.readAll();
   const item = authorizeEvidence(events, evidenceId, actor);
@@ -198,7 +161,7 @@ export async function readEvidenceOriginal(workspace: MountedWorkspace, actor: A
 
 /** SQLite is a disposable projection; originals and extraction events rebuild it. */
 export async function searchEvidence(workspace: MountedWorkspace, actor: ActorRef, input: { q: string; sourceCollectionId?: string; format?: string; limit: number; offset: number }) {
-  if (!input.q.trim() || input.q.length > 500 || !Number.isInteger(input.limit) || input.limit < 1 || input.limit > 50 || !Number.isInteger(input.offset) || input.offset < 0 || input.offset > 100_000 || (input.format && !["text", "csv", "pdf"].includes(input.format))) throw new EvidenceContentError(400, "Enter a phrase up to 500 characters and valid pagination or filters.");
+  if (!input.q.trim() || input.q.length > 500 || !Number.isInteger(input.limit) || input.limit < 1 || input.limit > 50 || !Number.isInteger(input.offset) || input.offset < 0 || input.offset > 100_000 || (input.format && !["text", "csv", "pdf", "xlsx"].includes(input.format))) throw new EvidenceContentError(400, "Enter a phrase up to 500 characters and valid pagination or filters.");
   const events = await workspace.ledger.readAll();
   const access = evidenceAccess(events);
   const documents: Awaited<ReturnType<typeof readEvidenceContent>>[] = [];

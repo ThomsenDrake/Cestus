@@ -11,6 +11,8 @@ import type { FileBlobStore } from "./blob-store.js";
 import type { EventLedger } from "./event-ledger.js";
 import { buildGovernanceProjection } from "./governance-projection.js";
 import { restrictedExportTags } from "./governance-policy.js";
+import { containsCredentialShapedEvidenceText, containsCredentialShapedQuote, credentialShapedEvidenceRegions } from "./credential-text.js";
+export { containsCredentialShapedEvidenceText, credentialShapedEvidenceRegions };
 
 type ActorRef = z.infer<typeof actorRefSchema>;
 type SourceRef = z.infer<typeof sourceRefSchema>;
@@ -385,36 +387,6 @@ export function evaluateEvidenceProposalEligibility(
     selectable: reasons.size === 0,
     blockingReasons: Object.freeze([...reasons])
   });
-}
-
-const canonicalCredentialShapedPattern = /api[\s._-]*key|authorization|bearer|token|secret|password|oauth|credential|(?:^|[\s;])(?:(?:(?:x|set)-)?cookie\s*:|session\s*=\s*\S+)/i;
-const commonSecretValuePattern = /(?:^|[^a-z0-9])(?:sk[_-](?:live|test|proj)[_-]?|gh[pousr]_|github[_-]?pat[_-]|glpat[_-]|xox[baprs]?[_-]|AKIA|ASIA|AIza|ya29|eyJ|hf[_-]|rk[_-]live|pk[_-]live|sg[._-])[a-z0-9._-]{3,}/i;
-const standaloneProseSecretPattern = /(?<![\w.-])secret(?![\w.-]|["']?\s*[:=])/gi;
-
-function containsCredentialShapedQuote(quote: string): boolean {
-  return commonSecretValuePattern.test(quote) ||
-    /-----BEGIN [A-Z ]*PRIVATE KEY-----/i.test(quote) ||
-    canonicalCredentialShapedPattern.test(quote.replace(standaloneProseSecretPattern, " "));
-}
-
-export function containsCredentialShapedEvidenceText(value: string): boolean {
-  return canonicalCredentialShapedPattern.test(value) || commonSecretValuePattern.test(value);
-}
-
-export function credentialShapedEvidenceRegions(value: string): { start: number; end: number }[] {
-  const regions: { start: number; end: number }[] = [];
-  for (const match of value.matchAll(new RegExp(canonicalCredentialShapedPattern.source, "gi"))) {
-    let end = match.index + match[0].length;
-    const previous = regions.at(-1);
-    if (previous && previous.end >= end) continue;
-    while (end < value.length && !/[\r\n\u0085\u2028\u2029]/u.test(value[end]!)) end += 1;
-    if (previous && previous.end > match.index) previous.end = end;
-    else regions.push({ start: match.index, end });
-  }
-  for (const match of value.matchAll(new RegExp(commonSecretValuePattern.source, "gi"))) {
-    regions.push({ start: match.index, end: match.index + match[0].length });
-  }
-  return regions;
 }
 
 function compareCodeUnits(left: string, right: string): number {

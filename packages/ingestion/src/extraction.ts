@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { extractionArtifactSchema, localExtractorIdentity, type ExtractionArtifact, type PdfCoverage } from "../../ontology/src/extraction-contracts.js";
 import { isWorkspaceOcrMedia } from "./mistral-ocr.js";
-import { readXlsxCachedCells, XlsxReadError } from "./xlsx-workbook.js";
+import { readXlsxSheets, XlsxReadError, type XlsxSheetGrid } from "./xlsx-workbook.js";
 
 export const extractionFailureMessages = {
   version: "The local extractor version has changed. Scan, approve, and import the source again to create a current extraction; previous citations remain preserved.",
@@ -20,7 +20,8 @@ export const extractionFailureMessages = {
   invalidCsv: "CSV is incomplete or malformed. Repair a copy and import it as a new source version.",
   invalidPdf: "PDF is corrupt, incomplete, or encrypted. Import a complete, readable copy as a new source version.",
   scan: "This PDF has a page without extractable text. Scanned-page OCR is not supported; no complete extraction was produced.",
-  limit: "Document exceeds local extraction limits (32 MiB input, 8 MiB text, 500 PDF pages, 100000 passages).",
+  limit: "Document exceeds local extraction limits (32 MiB input, 8 MiB text, 500 PDF pages, 100000 passages or spreadsheet rows).",
+  sheetLabel: "CSV extraction requires the source file label.",
   unavailable: "Local PDF tools are unavailable. Install Poppler pdfinfo and pdftotext, then retry.",
   interrupted: "Local extraction was interrupted. Retry explicitly; the original remains preserved.",
   timeout: "Local extraction exceeded its time limit. Retry explicitly after checking the document.",
@@ -31,7 +32,7 @@ export class ExtractionFailure extends Error {
   constructor(readonly code: keyof typeof extractionFailureMessages, readonly retryable = false) { super(extractionFailureMessages[code]); }
 }
 const maxOutput = 8_000_000;
-export async function extractDocument(input: { evidenceId: string; extractionId: string; sourceContentHash: string; content: Buffer; mediaType: string }): Promise<ExtractionArtifact> {
+export async function extractDocument(input: { evidenceId: string; extractionId: string; sourceContentHash: string; content: Buffer; mediaType: string; sheetLabel?: string; headerRow?: number }): Promise<ExtractionArtifact> {
   if (input.content.length > 32 * 1024 * 1024) throw new ExtractionFailure("limit");
   let format: ExtractionArtifact["format"];
   let passages: ExtractionArtifact["passages"];
@@ -46,24 +47,29 @@ export async function extractDocument(input: { evidenceId: string; extractionId:
   } else if (["text/plain", "text/csv", "application/csv"].includes(input.mediaType)) {
     const text = decodeText(input.content);
     format = input.mediaType === "text/plain" ? "text" : "csv";
-    passages = format === "csv" ? csvPassages(text) : textPassages(text);
+    if (format === "csv" && !input.sheetLabel?.trim()) throw new ExtractionFailure("sheetLabel");
+    passages = format === "csv" ? csvRowPassages(text, input.sheetLabel!.trim(), input.headerRow) : textPassages(text);
   } else if (input.mediaType.startsWith("image/") && isWorkspaceOcrMedia(input.mediaType)) {
     throw new ExtractionFailure("imageUnparsed");
   } else if (input.mediaType === "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet") {
     format = "xlsx";
     try {
-      passages = readXlsxCachedCells(input.content).map((cell) => ({
-        locator: { kind: "xlsx" as const, sheet: cell.sheet, row: cell.row, column: cell.column, valueView: cell.valueView },
-        text: cell.text
-      }));
+      passages = readXlsxSheets(input.content).flatMap((sheet) => rowPassages("xlsx", xlsxGrid(sheet), input.headerRow));
     } catch (error) {
+      if (error instanceof ExtractionFailure) throw error;
       if (error instanceof XlsxReadError) throw new ExtractionFailure(error.reason === "limit" ? "limit" : "unsupported");
       throw new ExtractionFailure("unsupported");
     }
   } else throw new ExtractionFailure("unsupported");
   const text = passages.map((passage) => passage.text).join("\n\n");
   if (text.length > maxOutput || passages.length > 100_000) throw new ExtractionFailure("limit");
-  return extractionArtifactSchema.parse({ schemaVersion: "evidence-extraction.v1", extractionId: input.extractionId, evidenceId: input.evidenceId, sourceContentHash: input.sourceContentHash, extractor, format, text, passages, ...(pdfCoverage === undefined ? {} : { pdfCoverage }) });
+  try {
+    return extractionArtifactSchema.parse({ schemaVersion: "evidence-extraction.v1", extractionId: input.extractionId, evidenceId: input.evidenceId, sourceContentHash: input.sourceContentHash, extractor, format, text, passages, ...(pdfCoverage === undefined ? {} : { pdfCoverage }) });
+  } catch (error) {
+    if (error instanceof ExtractionFailure) throw error;
+    if (error instanceof Error && error.name === "ZodError") throw new ExtractionFailure("limit");
+    throw error;
+  }
 }
 function decodeText(content: Buffer): string {
   let text: string;
@@ -82,10 +88,22 @@ function textPassages(text: string, page?: number): ExtractionArtifact["passages
   }
   return passages;
 }
-function csvPassages(text: string): ExtractionArtifact["passages"] {
-  const passages: ExtractionArtifact["passages"] = [];
+interface CellGrid {
+  readonly name: string;
+  readonly rows: Map<number, Map<number, string>>;
+  readonly omitted: Map<number, Set<number>>;
+}
+
+function csvRowPassages(text: string, sheet: string, headerRow?: number): ExtractionArtifact["passages"] {
+  const rows = new Map<number, Map<number, string>>();
   let row = 1, column = 1, value = "", quoted = false, closed = false;
-  const push = () => { passages.push({ locator: { kind: "csv", row, column }, text: value }); value = ""; closed = false; if (passages.length > 100_000) throw new ExtractionFailure("limit"); };
+  const push = () => {
+    const cells = rows.get(row) ?? new Map<number, string>();
+    cells.set(column, value);
+    rows.set(row, cells);
+    value = "";
+    closed = false;
+  };
   for (let i = 0; i < text.length; i++) {
     const char = text[i]!;
     if (quoted) {
@@ -93,13 +111,101 @@ function csvPassages(text: string): ExtractionArtifact["passages"] {
     } else if (char === '"') {
       if (value !== "" || closed) throw new ExtractionFailure("invalidCsv");
       quoted = true;
-    } else if (char === ",") { push(); column++; }
-    else if (char === "\r" || char === "\n") { push(); row++; column = 1; if (char === "\r" && text[i + 1] === "\n") i++; }
+    } else if (char === ",") { push(); column++; if (column > 1024) throw new ExtractionFailure("limit"); }
+    else if (char === "\r" || char === "\n") { push(); row++; if (row > 100_001) throw new ExtractionFailure("limit"); column = 1; if (char === "\r" && text[i + 1] === "\n") i++; }
     else { if (closed) throw new ExtractionFailure("invalidCsv"); value += char; }
   }
   if (quoted) throw new ExtractionFailure("invalidCsv");
   if (value !== "" || closed || column > 1) push();
+  return rowPassages("csv", { name: sheet, rows, omitted: new Map() }, headerRow);
+}
+
+function xlsxGrid(sheet: XlsxSheetGrid): CellGrid {
+  const rows = new Map<number, Map<number, string>>();
+  for (const cell of sheet.cells) {
+    const columns = rows.get(cell.row) ?? new Map<number, string>();
+    columns.set(cell.column, cell.text);
+    rows.set(cell.row, columns);
+  }
+  const omitted = new Map<number, Set<number>>();
+  for (const cell of sheet.omitted) {
+    const columns = omitted.get(cell.row) ?? new Set<number>();
+    columns.add(cell.column);
+    omitted.set(cell.row, columns);
+  }
+  return { name: sheet.name, rows, omitted };
+}
+
+function rowPassages(kind: "csv" | "xlsx", grid: CellGrid, requestedHeaderRow?: number): ExtractionArtifact["passages"] {
+  if (grid.name.length > 500) throw new ExtractionFailure("limit");
+  const rowNumbers = [...new Set([...grid.rows.keys(), ...grid.omitted.keys()])].sort((left, right) => left - right);
+  if (rowNumbers.length > 100_001) throw new ExtractionFailure("limit");
+  const headerRow = requestedHeaderRow ?? detectHeaderRow(grid, rowNumbers);
+  if (headerRow === undefined) return [];
+  if (!rowNumbers.includes(headerRow)) throw new ExtractionFailure(kind === "csv" ? "invalidCsv" : "unsupported");
+  const columns = new Set<number>();
+  for (const row of rowNumbers) {
+    for (const column of grid.rows.get(row)?.keys() ?? []) columns.add(column);
+    for (const column of grid.omitted.get(row) ?? []) columns.add(column);
+  }
+  let columnStart = Number.POSITIVE_INFINITY;
+  let columnEnd = Number.NEGATIVE_INFINITY;
+  for (const column of columns) {
+    if (column < columnStart) columnStart = column;
+    if (column > columnEnd) columnEnd = column;
+  }
+  if (!Number.isFinite(columnStart) || columnEnd - columnStart + 1 > 1024) throw new ExtractionFailure("limit");
+  const seen = new Map<string, number>();
+  const headers: string[] = [];
+  for (let column = columnStart; column <= columnEnd; column++) {
+    const raw = grid.rows.get(headerRow)?.get(column)?.trim() || `Column ${column}`;
+    if (raw.length > 500) throw new ExtractionFailure("limit");
+    const count = seen.get(raw) ?? 0;
+    seen.set(raw, count + 1);
+    const header = count === 0 ? raw : `${raw} [${column}]`;
+    if (header.length > 500) throw new ExtractionFailure("limit");
+    headers.push(header);
+  }
+  const passages: ExtractionArtifact["passages"] = [];
+  for (const row of rowNumbers) {
+    if (row <= headerRow) continue;
+    const values = grid.rows.get(row) ?? new Map<number, string>();
+    const omittedColumns = [...(grid.omitted.get(row) ?? [])].filter((column) => column >= columnStart && column <= columnEnd).sort((left, right) => left - right);
+    const cells = [];
+    for (let column = columnStart; column <= columnEnd; column++) {
+      const value = values.get(column)?.trim() ? values.get(column)! : "";
+      if (!value.trim()) continue;
+      if (value.length > 10_000) throw new ExtractionFailure("limit");
+      cells.push({ column, header: headers[column - columnStart]!, value });
+    }
+    const text = cells.map((cell) => `${cell.header}: ${cell.value}`).join("\n");
+    if (!text.trim()) continue;
+    const locator = {
+      sheet: grid.name, headerRow, row, columnStart, columnEnd, headers, omittedColumns, cells
+    };
+    passages.push({
+      locator: kind === "csv" ? { kind: "csv", ...locator } : { kind: "xlsx", ...locator },
+      text
+    });
+    if (passages.length > 100_000) throw new ExtractionFailure("limit");
+  }
   return passages;
+}
+
+function detectHeaderRow(grid: CellGrid, rowNumbers: readonly number[]): number | undefined {
+  const populated = rowNumbers.filter((row) => trimmedColumnCount(grid, row) > 0);
+  for (const row of populated) {
+    if (trimmedColumnCount(grid, row) >= 2) return row;
+    if (populated.some((next) => next > row && trimmedColumnCount(grid, next) >= 2)) continue;
+    return row;
+  }
+  return undefined;
+}
+
+function trimmedColumnCount(grid: CellGrid, row: number): number {
+  let count = 0;
+  for (const value of grid.rows.get(row)?.values() ?? []) if (value.trim().length > 0) count += 1;
+  return count;
 }
 async function runTool(tool: string, args: string[]): Promise<{ stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {

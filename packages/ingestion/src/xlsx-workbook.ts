@@ -1,11 +1,9 @@
 import { strFromU8, unzipSync } from "fflate";
 
-export interface CachedXlsxCell {
-  readonly sheet: number;
-  readonly row: number;
-  readonly column: number;
-  readonly text: string;
-  readonly valueView: "cached" | "formula-without-cache";
+export interface XlsxSheetGrid {
+  readonly name: string;
+  readonly cells: readonly { readonly row: number; readonly column: number; readonly text: string }[];
+  readonly omitted: readonly { readonly row: number; readonly column: number }[];
 }
 
 const maxEntries = 200;
@@ -17,7 +15,7 @@ export class XlsxReadError extends Error {
   }
 }
 
-export function readXlsxCachedCells(content: Buffer): CachedXlsxCell[] {
+export function readXlsxSheets(content: Buffer): XlsxSheetGrid[] {
   let entries: Record<string, Uint8Array>;
   try {
     entries = unzipSync(new Uint8Array(content));
@@ -33,35 +31,61 @@ export function readXlsxCachedCells(content: Buffer): CachedXlsxCell[] {
   const relationships = textAt(entries, "xl/_rels/workbook.xml.rels");
   if (workbook === undefined || relationships === undefined) throw new XlsxReadError("unsupported");
   const shared = sharedStrings(textAt(entries, "xl/sharedStrings.xml") ?? "");
-  const sheets = [...workbook.matchAll(/<sheet\b[^>]*\br:id="([^"]+)"[^>]*\/?>/g)].map((match) => match[1]!);
-  if (sheets.length === 0) throw new XlsxReadError("unsupported");
-  const cells: CachedXlsxCell[] = [];
-  sheets.forEach((relationshipId, sheetIndex) => {
-    const target = relationshipTarget(relationships, relationshipId);
+  const dateStyles = dateStyleIndexes(textAt(entries, "xl/styles.xml"));
+  const date1904 = /<workbookPr\b[^>]*\bdate1904="(?:1|true)"/i.test(workbook);
+  const sheets = [...workbook.matchAll(/<sheet\b[^>]*\/?>/g)].map((match) => {
+    const tag = match[0] ?? "";
+    const relationshipId = /\br:id="([^"]+)"/.exec(tag)?.[1];
+    const name = decodeXml(/\bname="([^"]*)"/.exec(tag)?.[1] ?? "");
+    return { relationshipId, name };
+  });
+  if (sheets.length === 0 || sheets.some((sheet) => sheet.relationshipId === undefined || sheet.name.trim() === "")) throw new XlsxReadError("unsupported");
+  if (new Set(sheets.map((sheet) => sheet.name)).size !== sheets.length) throw new XlsxReadError("unsupported");
+  return sheets.map((sheet) => {
+    const target = relationshipTarget(relationships, sheet.relationshipId!);
     const sheetPath = target === undefined ? undefined : normalizeSheetPath(target);
-    const sheet = sheetPath === undefined ? undefined : textAt(entries, sheetPath);
-    if (sheet === undefined) throw new XlsxReadError("unsupported");
-    for (const cell of sheet.matchAll(/<c\b([^>]*)>([\s\S]*?)<\/c>/g)) {
-      const attributes = cell[1] ?? "";
-      const body = cell[2] ?? "";
+    const xml = sheetPath === undefined ? undefined : textAt(entries, sheetPath);
+    if (xml === undefined) throw new XlsxReadError("unsupported");
+    const cells: { row: number; column: number; text: string }[] = [];
+    const omitted: { row: number; column: number }[] = [];
+    const open = /<c\b([^>]*?)(\/?)>/g;
+    let cellCount = 0;
+    for (let match = open.exec(xml); match !== null; match = open.exec(xml)) {
+      cellCount += 1;
+      if (cellCount > 100_000 || cells.length + omitted.length > 100_000) throw new XlsxReadError("limit");
+      const attributes = match[1] ?? "";
+      const selfClosing = match[2] === "/";
+      let body = "";
+      if (!selfClosing) {
+        const close = xml.indexOf("</c>", open.lastIndex);
+        if (close < 0) throw new XlsxReadError("unsupported");
+        body = xml.slice(open.lastIndex, close);
+        open.lastIndex = close + 4;
+      }
       const reference = /(?:^|\s)r="([A-Z]+)([1-9][0-9]*)"/.exec(attributes);
       if (reference === null) continue;
       const column = columnIndex(reference[1]!);
       const row = Number(reference[2]);
+      if (row > 100_001) throw new XlsxReadError("limit");
       const type = /(?:^|\s)t="([^"]+)"/.exec(attributes)?.[1];
-      const formula = /<f\b[^>]*>([\s\S]*?)<\/f>/.exec(body);
+      const style = Number(/(?:^|\s)s="(\d+)"/.exec(attributes)?.[1] ?? "");
+      const formula = /<f\b[^>]*\/>/.test(body) || /<f\b[^>]*>[\s\S]*?<\/f>/.test(body);
       const cached = /<v\b[^>]*>([\s\S]*?)<\/v>/.exec(body);
       const inline = /<is\b[^>]*>([\s\S]*?)<\/is>/.exec(body);
-      if (formula !== null && cached === null && inline === null) continue;
-      if (cached !== null || inline !== null) {
-        const text = cachedText(type, cached?.[1], inline?.[1], shared);
-        if (text.length === 0) continue;
-        cells.push({ sheet: sheetIndex + 1, row, column, text, valueView: "cached" });
+      const cachedValue = cached?.[1] ?? "";
+      if (formula && cachedValue.trim() === "" && inline === null) {
+        omitted.push({ row, column });
+        continue;
       }
-      if (cells.length > 100_000) throw new XlsxReadError("limit");
+      if (cached !== null || inline !== null) {
+        let text = cachedText(type, cached?.[1], inline?.[1], shared);
+        if (dateStyles.has(style) && (type === undefined || type === "n")) text = excelSerialToIso(text, date1904) ?? text;
+        if (text.length === 0) continue;
+        cells.push({ row, column, text });
+      }
     }
+    return { name: sheet.name, cells, omitted };
   });
-  return cells;
 }
 
 function textAt(entries: Record<string, Uint8Array>, path: string): string | undefined {
@@ -83,6 +107,48 @@ function normalizeSheetPath(target: string): string | undefined {
 
 function sharedStrings(xml: string): string[] {
   return [...xml.matchAll(/<si\b[^>]*>([\s\S]*?)<\/si>/g)].map((item) => [...(item[1] ?? "").matchAll(/<t\b[^>]*>([\s\S]*?)<\/t>/g)].map((text) => decodeXml(text[1] ?? "")).join(""));
+}
+
+const builtInDateFormatIds = new Set([14, 15, 16, 17, 22, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 50, 51, 52, 53, 54, 55, 56, 57, 58]);
+
+function dateStyleIndexes(styles: string | undefined): Set<number> {
+  const indexes = new Set<number>();
+  if (styles === undefined) return indexes;
+  const custom = new Map<number, string>();
+  for (const format of styles.matchAll(/<numFmt\b([^>]*)\/?>/g)) {
+    const id = Number(/(?:^|\s)numFmtId="(\d+)"/.exec(format[1] ?? "")?.[1]);
+    const code = /(?:^|\s)formatCode="([^"]*)"/.exec(format[1] ?? "")?.[1];
+    if (Number.isInteger(id) && code !== undefined) custom.set(id, decodeXml(code));
+  }
+  const cellFormats = /<cellXfs\b[^>]*>([\s\S]*?)<\/cellXfs>/.exec(styles)?.[1] ?? "";
+  for (const [index, format] of [...cellFormats.matchAll(/<xf\b([^>]*)\/?>/g)].entries()) {
+    const id = Number(/(?:^|\s)numFmtId="(\d+)"/.exec(format[1] ?? "")?.[1]);
+    const code = custom.get(id);
+    const customDate = code !== undefined && isDateFormatCode(code);
+    if (customDate || (code === undefined && builtInDateFormatIds.has(id))) indexes.add(index);
+  }
+  return indexes;
+}
+
+function isDateFormatCode(code: string): boolean {
+  const stripped = code
+    .replace(/"[^"]*"/g, "")
+    .replace(/\[[^\]]*\]/g, "")
+    .replace(/\\./g, "")
+    .replace(/\b(?:USD|CAD|JPY)\b/gi, "");
+  return /(?:yyyy|yy|dd|mmm|m\/d|d\/m)/i.test(stripped);
+}
+
+function excelSerialToIso(raw: string, date1904: boolean): string | undefined {
+  if (!/^\d+(?:\.\d+)?$/.test(raw)) return undefined;
+  const whole = Math.floor(Number(raw));
+  if (!Number.isSafeInteger(whole) || whole < 0 || whole > 2_958_465) return undefined;
+  if (!date1904 && (whole < 1 || whole === 60)) return undefined;
+  const epoch = date1904 ? Date.UTC(1904, 0, 1) : whole < 60 ? Date.UTC(1899, 11, 31) : Date.UTC(1899, 11, 30);
+  const date = new Date(epoch + whole * 86_400_000);
+  const month = String(date.getUTCMonth() + 1).padStart(2, "0");
+  const day = String(date.getUTCDate()).padStart(2, "0");
+  return `${date.getUTCFullYear()}-${month}-${day}`;
 }
 
 function cachedText(type: string | undefined, value: string | undefined, inline: string | undefined, shared: readonly string[]): string {
