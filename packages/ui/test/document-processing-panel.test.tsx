@@ -73,6 +73,19 @@ async function selectAndPreview() {
 afterEach(() => vi.unstubAllGlobals());
 
 describe("DocumentProcessingPanel", () => {
+  it("keeps the prompt and reasoning controls when localStorage is unavailable", async () => {
+    const descriptor = Object.getOwnPropertyDescriptor(window, "localStorage");
+    Object.defineProperty(window, "localStorage", { configurable: true, get: () => undefined });
+    try {
+      backend({ mistralReasoningEfforts: ["none", "high"] });
+      mount();
+      expect(screen.getByLabelText("Extraction prompt")).toHaveValue("knowledge-extraction-prompt.v4");
+      expect(await screen.findByRole("combobox", { name: "Mistral reasoning effort" })).toHaveValue("");
+    } finally {
+      if (descriptor) Object.defineProperty(window, "localStorage", descriptor);
+    }
+  });
+
   it("shows bounded validation diagnostics for a rejected job", async () => {
     backend({ initialState: "failed", failureDiagnostic: { code: "output-schema", proposalIndex: 0, field: "value", schemaIssue: "invalid_union" } });
     mount();

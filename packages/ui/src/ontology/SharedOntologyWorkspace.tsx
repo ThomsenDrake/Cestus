@@ -8,6 +8,12 @@ import { displayValue, suggestEntityMatches, knowledgeRequest, newKnowledgeId, s
 import { KnowledgeVocabularyForm } from "./KnowledgeVocabularyForm.js";
 import { DateInput, DateInputPreview, interpretDateValue, KnowledgeDateInterpretations } from "./KnowledgeDateControls.js";
 
+function storedExtractionPreference(key: string): string | null {
+  try { return window.localStorage?.getItem(key) ?? null; } catch { return null; }
+}
+function rememberExtractionPreference(key: string, value: string) {
+  try { window.localStorage?.setItem(key, value); } catch { /* The control still updates when storage is unavailable. */ }
+}
 const button = "min-w-0 max-w-full rounded border border-[var(--console-line-strong)] px-3 py-2 text-sm [overflow-wrap:anywhere] disabled:opacity-50";
 const field = "min-w-0 max-w-full rounded border border-[var(--console-line)] bg-[var(--console-panel)] p-2";
 const box = "min-w-0 space-y-3 rounded border border-[var(--console-line)] p-4";
@@ -36,8 +42,8 @@ export function SharedOntologyWorkspace() {
   const [groupBy, setGroupBy] = useState("");
   const [linkEntityId, setLinkEntityId] = useState("");
   const [dateOrder, setDateOrder] = useState("unambiguous-only");
-  const [promptVersion, setPromptVersion] = useState(() => window.localStorage.getItem("cestus.extraction.prompt") ?? "knowledge-extraction-prompt.v4");
-  const [reasoningEffort, setReasoningEffort] = useState(() => window.localStorage.getItem("cestus.extraction.reasoning") ?? "");
+  const [promptVersion, setPromptVersion] = useState(() => storedExtractionPreference("cestus.extraction.prompt") ?? "knowledge-extraction-prompt.v4");
+  const [reasoningEffort, setReasoningEffort] = useState(() => storedExtractionPreference("cestus.extraction.reasoning") ?? "");
   const alive = useRef(true);
   useEffect(() => {
     const followKnowledge = () => {
@@ -124,8 +130,8 @@ export function SharedOntologyWorkspace() {
           <button className={button}>Record date order</button>
         </form>
         <div className="flex flex-wrap gap-2">
-          <label className="flex flex-col gap-1">Extraction prompt<select className={field} aria-label="Extraction prompt" value={promptVersion} onChange={event => { setPromptVersion(event.target.value); window.localStorage.setItem("cestus.extraction.prompt", event.target.value); }}><option>knowledge-extraction-prompt.v4</option><option>knowledge-extraction-prompt.v3</option><option>knowledge-extraction-prompt.v2</option></select></label>
-          <label className="flex flex-col gap-1">Reasoning effort<select className={field} aria-label="Reasoning effort" value={reasoningEffort} onChange={event => { setReasoningEffort(event.target.value); window.localStorage.setItem("cestus.extraction.reasoning", event.target.value); }}><option value="">Model default</option>{["none", "low", "medium", "high"].map(effort => <option key={effort}>{effort}</option>)}</select></label>
+          <label className="flex flex-col gap-1">Extraction prompt<select className={field} aria-label="Extraction prompt" value={promptVersion} onChange={event => { setPromptVersion(event.target.value); rememberExtractionPreference("cestus.extraction.prompt", event.target.value); }}><option>knowledge-extraction-prompt.v4</option><option>knowledge-extraction-prompt.v3</option><option>knowledge-extraction-prompt.v2</option></select></label>
+          <label className="flex flex-col gap-1">Reasoning effort<select className={field} aria-label="Reasoning effort" value={reasoningEffort} onChange={event => { setReasoningEffort(event.target.value); rememberExtractionPreference("cestus.extraction.reasoning", event.target.value); }}><option value="">Model default</option>{["none", "low", "medium", "high"].map(effort => <option key={effort}>{effort}</option>)}</select></label>
         </div>
         <p>The next extraction preview uses {promptVersion} and {reasoningEffort || "the model default"} reasoning. The default output budget is 32768 tokens. You still approve the run and its budget. Nothing is accepted automatically.</p>
         <label className="flex flex-col gap-1">Decision rationale<textarea className={field} value={rationale} onChange={event => setRationale(event.target.value)} placeholder="Explain your review or correction" /></label>
