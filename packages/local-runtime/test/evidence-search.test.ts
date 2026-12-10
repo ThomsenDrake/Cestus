@@ -13,6 +13,7 @@ import { handleEvidenceHttpRoute } from "../src/evidence-http-routes.js";
 import { createWorkspaceKnowledgeService, handleKnowledgeHttpRoute } from "../src/knowledge-http-routes.js";
 import { createKnowledgeGraphGateway } from "../src/knowledge-graph-gateway.js";
 import { extractionArtifactSchema } from "../../ontology/src/extraction-contracts.js";
+import { strToU8, zipSync } from "fflate";
 const actor = { id: "actor_search", kind: "human" as const, label: "Synthetic search operator" };
 const roots: string[] = [];
 afterEach(() => { vi.restoreAllMocks(); roots.splice(0).forEach(root => rmSync(root, { recursive: true, force: true })); });
@@ -269,4 +270,79 @@ it("does not reuse previous snippets when an original or derivative becomes unre
   originals.mockRestore();
   vi.spyOn(workspace.derivativeStore, "get").mockRejectedValue(new Error("Missing derivative"));
   expect((await searchEvidence(workspace, actor, query)).results).toEqual([]);
+});
+it("rejects tampered, secret-bearing, and nonhuman excerpt replays without writing", async () => {
+  const flagged = "Password: synthetic-fixture";
+  const workspace = await prepared(`Café program is active.\n\n${flagged}\n\napi\n\nkey: synthetic-cross`);
+  const events = await workspace.ledger.readAll();
+  const artifactEvent = events.findLast(event => event.type === "ingestion.parse.completed");
+  if (artifactEvent?.type !== "ingestion.parse.completed") throw new Error("Missing fixture extraction");
+  const artifact = extractionArtifactSchema.parse(JSON.parse((await workspace.derivativeStore.get(artifactEvent.payload.outputHash as `sha256:${string}`)).toString("utf8")));
+  const excerpt = (text: string) => {
+    const passageIndex = artifact.passages.findIndex(passage => passage.text.includes(text));
+    const passage = artifact.passages[passageIndex]!.text;
+    const startByte = Buffer.byteLength(passage.slice(0, passage.indexOf(text)));
+    return { passageIndex, startByte, endByte: startByte + Buffer.byteLength(text), passageHash: hash(passage), excerptHash: hash(text) };
+  };
+  const store = async (label: string, text: string, excerpts: ReturnType<typeof excerpt>[]) => {
+    const evidenceId = `ev_${label}`;
+    const extractionId = `parse_${label}`;
+    const stored = await workspace.blobStore.put(Buffer.from(text, "utf8"));
+    const copy = extractionArtifactSchema.parse({
+      schemaVersion: "evidence-extraction.v1", extractionId, evidenceId, sourceContentHash: stored.contentHash,
+      extractor: { name: "source-excerpt", version: "1" }, format: "text", text,
+      passages: [{ text, locator: { kind: "text", block: 1, start: 0, end: text.length } }]
+    });
+    const derivative = await workspace.derivativeStore.put(Buffer.from(JSON.stringify(copy), "utf8"));
+    const occurredAt = "2026-12-10T12:00:00.000Z";
+    const context = { actor, occurredAt, correlationId: label, causationId: artifactEvent.id, coreVersion: "0.1.0", packVersions: {} };
+    await workspace.ledger.appendBatch!([{
+      type: "evidence.ingested", version: 1, streamId: `evidence_${evidenceId}`, context, payload: {
+        evidenceId, contentHash: stored.contentHash, mediaType: "text/plain", sizeBytes: stored.sizeBytes,
+        source: { kind: "manual", label }, derivation: { evidenceId: artifactEvent.payload.evidenceId, extractionId: artifactEvent.payload.parseJobId, extractionHash: artifactEvent.payload.outputHash, excerpts }
+      }
+    }, {
+      type: "ingestion.parse.completed", version: 1, streamId: `evidence_${evidenceId}`, context, payload: {
+        evidenceId, parseJobId: extractionId, sourceCollectionId: artifactEvent.payload.sourceCollectionId,
+        importBatchId: artifactEvent.payload.importBatchId, lane: "local", parser: { name: "source-excerpt", version: "1" },
+        outputHash: derivative.contentHash, outputMediaType: "application/vnd.cestus.extraction+json", completedAt: occurredAt
+      }
+    }], { decisionId: label, expectedGlobalEventCount: (await workspace.ledger.readAll()).length, expectedNextSequences: { [`evidence_${evidenceId}`]: 1 } });
+    return { evidenceId, extractionId };
+  };
+  const before = (await workspace.ledger.readAll()).length;
+  const tampered = await store("tampered_excerpt", "program is active.", [{ ...excerpt("program is active."), excerptHash: hash("bad hash") }]);
+  await expect(readEvidenceContent(workspace, actor, tampered.evidenceId, tampered.extractionId)).rejects.toThrow("contiguous UTF-8 span");
+  const secretValue = await store("secret_value_excerpt", "synthetic-fixture", [excerpt("synthetic-fixture")]);
+  await expect(readEvidenceContent(workspace, actor, secretValue.evidenceId, secretValue.extractionId)).rejects.toThrow("Content requires credential-risk review");
+  const split = await store("split_secret_excerpt", "synthetic-cross", [excerpt("synthetic-cross")]);
+  await expect(readEvidenceContent(workspace, actor, split.evidenceId, split.extractionId)).rejects.toThrow("Content requires credential-risk review");
+  const clean = await store("clean_heading_excerpt", "program is active.", [excerpt("program is active.")]);
+  await expect(readEvidenceContent(workspace, { ...actor, kind: "agent" }, clean.evidenceId, clean.extractionId)).rejects.toThrow("Evidence access is not authorized");
+  const readable = await readEvidenceContent(workspace, actor, clean.evidenceId, clean.extractionId);
+  expect(readable.extraction?.text).toBe("program is active.");
+  expect(readable.extraction?.text).not.toContain("synthetic-fixture");
+  expect((await workspace.ledger.readAll()).length).toBe(before + 8);
+});
+it("searches xlsx extractions when the format filter asks for them", async () => {
+  const workspace = createFakeMountedWorkspace();
+  roots.push(workspace.rootDir);
+  const sourceRoot = join(workspace.rootDir, "sheets");
+  mkdirSync(sourceRoot);
+  const files: Record<string, string> = {
+    "xl/workbook.xml": `<?xml version="1.0"?><workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Roster" sheetId="1" r:id="rId1"/></sheets></workbook>`,
+    "xl/_rels/workbook.xml.rels": `<?xml version="1.0"?><Relationships><Relationship Id="rId1" Type="worksheet" Target="worksheets/sheet1.xml"/></Relationships>`,
+    "xl/worksheets/sheet1.xml": `<?xml version="1.0"?><worksheet><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>name</t></is></c></row><row r="2"><c r="A2" t="inlineStr"><is><t>Ada</t></is></c></row></sheetData></worksheet>`
+  };
+  writeFileSync(join(sourceRoot, "roster.xlsx"), Buffer.from(zipSync(Object.fromEntries(Object.entries(files).map(([name, xml]) => [name, strToU8(xml)])))));
+  const runtime = createIngestionRuntime({ mountedWorkspace: workspace, actor });
+  await runtime.registerSource({ sourceCollectionId: "src_xlsx", label: "Sheets", rootUri: `file://${sourceRoot}`, sourceRoot });
+  const batch = { sourceCollectionId: "src_xlsx", scanBatchId: "scan_xlsx", importBatchId: "imp_xlsx" };
+  await runtime.dryRunScan(batch);
+  await runtime.approveRawImport({ ...batch, approvedBy: actor.id });
+  await runtime.importApproved(batch);
+  await runtime.runParseJobs({});
+  const found = await searchEvidence(workspace, actor, { q: "Ada", format: "xlsx", limit: 20, offset: 0 });
+  expect(found.total).toBe(1);
+  expect(found.results[0]?.snippet).toContain("Ada");
 });

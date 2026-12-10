@@ -21,6 +21,7 @@ import type {
   PrepareEvidenceAssertionCandidateInput,
   PrepareEvidenceAssertionCandidateResult
 } from "./evidence-types.js";
+import { containsCredentialShapedEvidenceText } from "../../../ontology/src/credential-text.js";
 
 const safeTextSchema = z.string().min(1).refine(
   (value) => !containsCredentialShapedText(value),
@@ -546,11 +547,10 @@ function deepFreeze<T>(value: T): T {
   return value;
 }
 
-const canonicalCredentialShapedPattern = /api[\s._-]*key|authorization|bearer|token|secret|password|oauth|credential|(?:^|[\s;])(?:(?:(?:x|set)-)?cookie\s*:|session\s*=\s*\S+)/i;
 const commonSecretValuePattern = /(?:^|[^a-z0-9])(?:sk[_-](?:live|test|proj)[_-]?|gh[pousr]_|github[_-]?pat[_-]|glpat[_-]|xox[baprs]?[_-]|AKIA|ASIA|AIza|ya29|eyJ|hf[_-]|rk[_-]live|pk[_-]live|sg[._-])[a-z0-9._-]{3,}/i;
 
 function containsCredentialShapedText(value: string): boolean {
-  return canonicalCredentialShapedPattern.test(value) || commonSecretValuePattern.test(value);
+  return containsCredentialShapedEvidenceText(value);
 }
 
 function isSecretSafeGovernanceText(value: string): boolean {
