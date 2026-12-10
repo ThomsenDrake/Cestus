@@ -30,6 +30,18 @@ function objectsMissingAdditionalPropertiesFalse(value: unknown, path = "$"): st
   return missing.concat(Object.entries(record).flatMap(([key, child]) => key === "additionalProperties" ? [] : objectsMissingAdditionalPropertiesFalse(child, `${path}.${key}`)));
 }
 
+function objectsMissingRequiredProperties(value: unknown, path = "$"): string[] {
+  if (Array.isArray(value)) return value.flatMap((item, index) => objectsMissingRequiredProperties(item, `${path}[${index}]`));
+  if (typeof value !== "object" || value === null) return [];
+  const record = value as Record<string, unknown>;
+  const missing: string[] = [];
+  if (record.type === "object" && typeof record.properties === "object" && record.properties !== null) {
+    const required = new Set(Array.isArray(record.required) ? record.required : []);
+    for (const key of Object.keys(record.properties)) if (!required.has(key)) missing.push(`${path}.properties.${key}`);
+  }
+  return missing.concat(Object.entries(record).flatMap(([key, child]) => objectsMissingRequiredProperties(child, `${path}.${key}`)));
+}
+
 async function fixture(options: { delay?: number; timeout?: number; content?: string; contents?: string[]; passage?: string; additionalPassages?: ResolvedDocumentSelection["passages"]; coverage?: ResolvedDocumentSelection["pdfCoverage"]; usage?: { prompt_tokens: number; completion_tokens: number }; respond?: (response: ServerResponse) => void } = {}) {
   let requests = 0;
   let lastBody = "";
@@ -454,6 +466,21 @@ describe("bounded external document processing (synthetic loopback protocol test
 describe("schema-aware knowledge extraction through synthetic loopback transport", () => {
   it("sends a strict extraction schema that closes every object", () => {
     expect(objectsMissingAdditionalPropertiesFalse(extractionJsonSchema.schema)).toEqual([]);
+    expect(objectsMissingRequiredProperties(extractionJsonSchema.schema)).toEqual([]);
+  });
+
+  it("keeps a proposal when strict mode fills omitted fields with null", async () => {
+    const absent = { subjectMentionId: null, occurrenceId: null, participants: null, attributes: null, occurredTime: null, publicationTime: null, modelScore: null };
+    const content = JSON.stringify({ proposals: [
+      { ...absent, kind: "entity", predicate: "name", value: { type: "string", value: "Violet Agency" }, citations: [{ passageIndex: 0, quote: "Violet Agency" }], mentionId: "actor", entityType: "agency" },
+      { ...absent, kind: "fact", predicate: "amount", subjectMentionId: "actor", value: { type: "number", value: 12, unit: null }, citations: [{ passageIndex: 0, quote: "paid 12" }], mentionId: null, entityType: null }
+    ] });
+    const f = await fixture({ passage: "Violet Agency paid 12", content });
+    const preview = await f.service.preview({ operation: "knowledge-extraction.v1", selection, budgetUsd: 1 }, actor);
+    await f.service.approve({ manifestHash: preview.manifestHash }, actor);
+    expect(await f.service.run(preview.invocationId, actor)).toMatchObject({ state: "completed" });
+    const stored = await f.service.output(preview.invocationId, actor) as { output: { proposals: { kind: string }[] } };
+    expect(stored.output.proposals.map((proposal) => proposal.kind)).toEqual(["entity", "fact"]);
   });
 
   it.each([
