@@ -146,6 +146,10 @@ export const knowledgeCommandSchema = z.discriminatedUnion("action", [
     extractionId: id,
     priorEvidenceId: z.string().regex(/^ev_[a-zA-Z0-9_-]+$/).optional(),
     priorExtractionId: id.optional(),
+    priorSheet: z.string().min(1).max(500).optional(),
+    priorHeaderRow: z.number().int().positive().optional(),
+    rowStart: z.number().int().positive().optional(),
+    rowEnd: z.number().int().positive().optional(),
     bindings: z.array(z.object({
       column: z.number().int().positive(),
       header: z.string().min(1).max(500),
@@ -154,7 +158,7 @@ export const knowledgeCommandSchema = z.discriminatedUnion("action", [
       entityType: z.string().min(1).max(64).optional(),
       valueType: z.enum(["string", "number", "date"])
     }).strict()).min(1).max(32)
-  }).strict().refine((command) => (command.priorEvidenceId === undefined) === (command.priorExtractionId === undefined), "A snapshot diff needs both stored extractions."),
+  }).strict().refine((command) => (command.priorEvidenceId === undefined) === (command.priorExtractionId === undefined), "A snapshot diff needs both stored extractions.").refine((command) => command.rowStart === undefined || command.rowEnd === undefined || command.rowEnd >= command.rowStart, "rowEnd precedes rowStart."),
 ]);
 export type KnowledgeCommand = z.infer<typeof knowledgeCommandSchema>;
 export interface TableSnapshot {
@@ -168,8 +172,6 @@ export interface KnowledgeServiceOptions {
   resolveCitation: (ref: KnowledgeCitation, actor: ActorRef) => Promise<void | string>;
   authorizeEvidence?: (evidenceId: string, actor: ActorRef) => Promise<void>;
   readTableSnapshot?: (evidenceId: string, extractionId: string, actor: ActorRef) => Promise<TableSnapshot>;
-  /** Present only so a test can prove table mapping never constructs a model. */
-  createModelProvider?: () => unknown;
 }
 export class KnowledgeCommandError extends Error {
   readonly code = "KNOWLEDGE_COMMAND_INVALID";
@@ -729,7 +731,7 @@ export class KnowledgeService {
           const prior = command.priorEvidenceId && command.priorExtractionId
             ? await load(command.priorEvidenceId, command.priorExtractionId) : undefined;
           const after = tabularSheetFromArtifact(current.artifact, command.sheet, command.headerRow);
-          const before = prior ? tabularSheetFromArtifact(prior.artifact, command.sheet, command.headerRow) : undefined;
+          const before = prior ? tabularSheetFromArtifact(prior.artifact, command.priorSheet ?? command.sheet, command.priorHeaderRow ?? command.headerRow) : undefined;
           assertTableMapping(after, command.bindings, command.keyColumns);
           if (before) assertTableMapping(before, command.bindings, command.keyColumns);
           const diff = diffTabularSnapshots(before, after, command.keyColumns);
@@ -750,13 +752,18 @@ export class KnowledgeService {
               passageIndex: row.passageIndex
             };
           };
-          const proposals = planTableMappingProposals({
+          const planned = planTableMappingProposals({
             decisionId: command.decisionId, workspaceId: this.options.workspaceId, schemaId,
             mapping: { sheet: command.sheet, headerRow: command.headerRow, keyColumns: command.keyColumns, bindings: command.bindings },
-            diff, cite
+            diff, cite, usDateOrder,
+            ...(command.rowStart === undefined ? {} : { rowStart: command.rowStart }),
+            ...(command.rowEnd === undefined ? {} : { rowEnd: command.rowEnd })
           });
-          if (proposals.length === 0) throw new KnowledgeCommandError("The table diff has no added, removed, or changed cells to propose.");
-          if (proposals.length + batch.length > 100) throw new KnowledgeCommandError("Table mapping exceeds one ledger batch. Narrow the sheet or the diff.");
+          const proposals = planned.proposals;
+          if (proposals.length === 0) throw new KnowledgeCommandError(planned.removed.length > 0
+            ? `Removed rows stay out of active knowledge: ${planned.removed.map((item) => item.key).join(", ")}.`
+            : "The table diff has no added, removed, or changed cells to propose.");
+          if (proposals.length + batch.length > 100) throw new KnowledgeCommandError("Table mapping exceeds one ledger batch. Pass rowStart and rowEnd to map a page of rows.");
           const seen = new Set(dto.proposals.map((item) => item.assertionId));
           for (const proposal of proposals) {
             if (seen.has(proposal.assertionId)) throw new KnowledgeCommandError("Proposal identity already exists; edits require a new proposal.");

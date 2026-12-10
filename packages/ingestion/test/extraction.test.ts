@@ -107,8 +107,45 @@ describe("bounded actual local extraction", () => {
     await expect(extractDocument({ ...base, mediaType: "text/csv", sheetLabel: "big.csv", content: Buffer.from(tooMany) })).rejects.toMatchObject({ code: "limit" });
   });
   it("fails closed on invalid UTF8, incomplete CSV, corrupt PDFs and unsupported formats", async () => {
-    for (const [mediaType, content] of [["text/plain", Buffer.from([0xff])], ["text/csv", Buffer.from('a,"unclosed')], ["application/pdf", Buffer.from("%PDF-1.4 broken")], ["application/octet-stream", Buffer.from("binary")]] as const) {
-      await expect(extractDocument({ ...base, mediaType, content })).rejects.toBeInstanceOf(ExtractionFailure);
-    }
+    await expect(extractDocument({ ...base, mediaType: "text/plain", content: Buffer.from([0xff]) })).rejects.toBeInstanceOf(ExtractionFailure);
+    await expect(extractDocument({ ...base, mediaType: "text/csv", sheetLabel: "broken.csv", content: Buffer.from('a,"unclosed') })).rejects.toMatchObject({ code: "invalidCsv" });
+    await expect(extractDocument({ ...base, mediaType: "application/pdf", content: Buffer.from("%PDF-1.4 broken") })).rejects.toBeInstanceOf(ExtractionFailure);
+    await expect(extractDocument({ ...base, mediaType: "application/octet-stream", content: Buffer.from("binary") })).rejects.toBeInstanceOf(ExtractionFailure);
+  });
+  it("keeps the cell after a self-closing empty cell, skips banners and formula-only rows, and reads date serials", async () => {
+    const xlsxType = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+    const files: Record<string, string> = {
+      "xl/workbook.xml": `<?xml version="1.0"?><workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Roster" sheetId="1" r:id="rId1"/></sheets></workbook>`,
+      "xl/_rels/workbook.xml.rels": `<?xml version="1.0"?><Relationships><Relationship Id="rId1" Type="worksheet" Target="worksheets/sheet1.xml"/></Relationships>`,
+      "xl/styles.xml": `<?xml version="1.0"?><styleSheet><cellXfs count="2"><xf numFmtId="0"/><xf numFmtId="14" applyNumberFormat="1"/></cellXfs></styleSheet>`,
+      "xl/worksheets/sheet1.xml": `<?xml version="1.0"?><worksheet><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Roster of deputies</t></is></c></row><row r="3"><c r="A3" t="inlineStr"><is><t>name</t></is></c><c r="B3" t="inlineStr"><is><t>signed</t></is></c></row><row r="4"><c r="A4" s="1"/><c r="B4" t="inlineStr"><is><t>Ada</t></is></c></row><row r="5"><c r="A5" t="inlineStr"><is><t>Bea</t></is></c><c r="B5" s="1"><v>45694</v></c></row><row r="6"><c r="A6"><f t="shared" si="0"/><v></v></c></row></sheetData></worksheet>`
+    };
+    const workbook = Buffer.from(zipSync(Object.fromEntries(Object.entries(files).map(([name, xml]) => [name, strToU8(xml)]))));
+    const xlsx = await extractDocument({ ...base, mediaType: xlsxType, content: workbook });
+    expect(xlsx.passages.map(passage => passage.text)).toEqual(["signed: Ada", "name: Bea\nsigned: 2025-02-06"]);
+    expect(xlsx.passages.every(passage => passage.text.trim().length > 0)).toBe(true);
+    expect(xlsx.passages[1]?.locator).toEqual(expect.objectContaining({ headerRow: 3, row: 5 }));
+    const banner = "Roster of deputies\n\nname,county\nAda,Orange\n";
+    const csv = await extractDocument({ ...base, mediaType: "text/csv", sheetLabel: "roster.csv", content: Buffer.from(banner) });
+    expect(csv.passages).toEqual([expect.objectContaining({ text: "name: Ada\ncounty: Orange", locator: expect.objectContaining({ headerRow: 3 }) })]);
+    const spaced = await extractDocument({ ...base, mediaType: "text/csv", sheetLabel: "spaced.csv", content: Buffer.from('"   ","  "\nname,county\nAda,Orange\n') });
+    expect(spaced.passages[0]?.locator).toEqual(expect.objectContaining({ headerRow: 2, headers: ["name", "county"] }));
+    const override = await extractDocument({ ...base, mediaType: "text/csv", sheetLabel: "override.csv", headerRow: 2, content: Buffer.from("Report,2024\nname,county\nAda,Orange\n") } as Parameters<typeof extractDocument>[0]);
+    expect(override.passages[0]).toEqual(expect.objectContaining({ text: "name: Ada\ncounty: Orange", locator: expect.objectContaining({ headerRow: 2 }) }));
+  });
+  it("fails closed while parsing too many cells, too many columns, or a header over 500 characters", async () => {
+    const cells = Array.from({ length: 100_001 }, (_, index) => `<c r="A${index + 1}"/>`).join("");
+    const files: Record<string, string> = {
+      "xl/workbook.xml": `<?xml version="1.0"?><workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Wide" sheetId="1" r:id="rId1"/></sheets></workbook>`,
+      "xl/_rels/workbook.xml.rels": `<?xml version="1.0"?><Relationships><Relationship Id="rId1" Type="worksheet" Target="worksheets/sheet1.xml"/></Relationships>`,
+      "xl/worksheets/sheet1.xml": `<?xml version="1.0"?><worksheet><sheetData><row r="1">${cells}</row></sheetData></worksheet>`
+    };
+    const workbook = Buffer.from(zipSync(Object.fromEntries(Object.entries(files).map(([name, xml]) => [name, strToU8(xml)]))));
+    await expect(extractDocument({ ...base, mediaType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", content: workbook })).rejects.toMatchObject({ code: "limit" });
+    const wide = ["h", ...Array.from({ length: 120_000 }, () => "x")].join(",") + "\n" + ["a", ...Array.from({ length: 120_000 }, () => "1")].join(",");
+    await expect(extractDocument({ ...base, mediaType: "text/csv", sheetLabel: "wide.csv", content: Buffer.from(wide) })).rejects.toBeInstanceOf(ExtractionFailure);
+    const longHeader = `${"h".repeat(501)}\nvalue\n`;
+    await expect(extractDocument({ ...base, mediaType: "text/csv", sheetLabel: "long.csv", content: Buffer.from(longHeader) })).rejects.toMatchObject({ code: "limit" });
+    await expect(extractDocument({ ...base, mediaType: "text/csv", sheetLabel: `${"s".repeat(501)}.csv`, content: Buffer.from("name\nAda\n") })).rejects.toMatchObject({ code: "limit" });
   });
 });

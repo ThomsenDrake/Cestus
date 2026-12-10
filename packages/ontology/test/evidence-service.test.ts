@@ -233,7 +233,16 @@ describe("EvidenceService", () => {
     ['"secret": "fixture-sensitive-value"', false],
     ["client-secret fixture-sensitive-value", false],
     ["Authorization: Bearer fixture-authorization-value", false],
-    [["sk", "live", "fictional0000000000000000"].join("_"), false]
+    [["sk", "live", "fictional0000000000000000"].join("_"), false],
+    ["The Deputy Secretary signed the authorization.", true],
+    ["Statutory Authorization: 8 U.S.C. § 1357(g)", true],
+    ["Authorization: granted", true],
+    ["Credential: office", true],
+    ["Cookie: sessionid=abc", false],
+    ["session=abc", false],
+    ["Authorization Bearer fixture-authorization-value", false],
+    ["AWS_SECRET_ACCESS_KEY=abc123", false],
+    ["GITHUB_TOKEN", true]
   ])("distinguishes ordinary prose from credential values in supporting quotes: %s", async (quote, allowed) => {
     const ledger = new InMemoryEventLedger();
     await seedEvents(ledger, [...goldenIngestionLedgerEvents, evidenceIngestedEvent()]);
@@ -313,7 +322,11 @@ describe("credential-shaped evidence text", () => {
       "This Memorandum of Agreement grants authorization to the Sheriff.",
       "The Deputy Secretary and the Secretary signed the credential of office.",
       "The committee voted by secret ballot.",
-      "The bearer of the records described the token of the agreement."
+      "The bearer of the records described the token of the agreement.",
+      "Statutory Authorization: 8 U.S.C. § 1357(g)",
+      "Authorization: granted\nCredential: office",
+      "GITHUB_TOKEN",
+      "AWS_SECRET_ACCESS_KEY"
     ];
     for (const text of prose) expect(containsCredentialShapedEvidenceText(text)).toBe(false);
     const secrets = [
@@ -330,7 +343,20 @@ describe("credential-shaped evidence text", () => {
       ["ASIA", "FICTIONAL00000000"].join(""),
       "access_token=fixture-sensitive-value",
       '"secret": "fixture-sensitive-value"',
-      "client-secret fixture-sensitive-value"
+      "client-secret fixture-sensitive-value",
+      "Cookie: sessionid=abc",
+      "Set-Cookie: a=b",
+      "X-Cookie: raw",
+      "session=abc",
+      "Authorization Bearer fixture-authorization-value",
+      "Bearer fixture-authorization-value",
+      "AWS_SECRET_ACCESS_KEY=abc123",
+      "GITHUB_TOKEN=fixture-sensitive-value",
+      "JWT_SECRET=fixture-sensitive-value",
+      "SESSION_SECRET=fixture-sensitive-value",
+      "SECRET_KEY=fixture-sensitive-value",
+      "AUTH_TOKEN=fixture-sensitive-value",
+      "PRIVATE_KEY=fixture-sensitive-value"
     ];
     for (const text of secrets) expect(containsCredentialShapedEvidenceText(text)).toBe(true);
   });

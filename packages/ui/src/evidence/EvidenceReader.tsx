@@ -116,7 +116,7 @@ export function EvidenceReader({ workspace, evidenceId, onSelectEvidence, onRefr
     <form className="flex flex-wrap gap-2" onSubmit={event => { event.preventDefault(); void runSearch(); }}>
       <label className="flex min-w-0 flex-1 flex-col gap-1">Phrase in document contents<input className={field} value={query} onChange={event => setQuery(event.target.value)} maxLength={500} required /></label>
       <label className="flex flex-col gap-1">Source<select className={field} value={source} onChange={event => setSource(event.target.value)}><option value="">All sources</option>{sources.map(source => <option key={source.sourceCollectionId} value={source.sourceCollectionId}>{source.label}</option>)}</select></label>
-      <label className="flex flex-col gap-1">Format<select className={field} value={format} onChange={event => setFormat(event.target.value)}><option value="">All formats</option><option value="text">Text</option><option value="csv">CSV</option><option value="pdf">PDF</option></select></label>
+      <label className="flex flex-col gap-1">Format<select className={field} value={format} onChange={event => setFormat(event.target.value)}><option value="">All formats</option><option value="text">Text</option><option value="csv">CSV</option><option value="pdf">PDF</option><option value="xlsx">Excel</option></select></label>
       <button className={evidenceButton} disabled={busy || !query.trim()}>{busy ? "Searching…" : "Search contents"}</button>
     </form>
     <p className="text-sm">Search covers extracted text only. A search with no matches does not establish that evidence is absent; unreadable pages and visual content are not searched.</p>

@@ -143,6 +143,26 @@ describe("EvidenceWorkspace", () => {
       }]
     })).toThrow(/credential-shaped/i);
     expect(() => evidenceWorkspaceDtoFromJson({
+      ...parsed,
+      status: "degraded",
+      diagnostics: [{
+        code: "projection-error",
+        severity: "error",
+        message: "The Deputy Secretary signed the authorization.",
+        repairActions: ["retry"]
+      }]
+    })).not.toThrow();
+    expect(() => evidenceWorkspaceDtoFromJson({
+      ...parsed,
+      status: "degraded",
+      diagnostics: [{
+        code: "projection-error",
+        severity: "error",
+        message: "Authorization: granted",
+        repairActions: ["retry"]
+      }]
+    })).not.toThrow();
+    expect(() => evidenceWorkspaceDtoFromJson({
       ...workspaceDto(),
       items: [{
         ...workspaceDto().items[0]!,

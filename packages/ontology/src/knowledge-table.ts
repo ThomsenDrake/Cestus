@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import type { ExtractionArtifact, EvidenceLocator } from "./extraction-contracts.js";
 import { findQuotedExactNumbers, type KnowledgeCitation, type KnowledgeProposal, type KnowledgeValue } from "./knowledge-contracts.js";
-import { normalizeWrittenDate } from "./knowledge-dates.js";
+import { normalizeWrittenDate, partialDateSchema } from "./knowledge-dates.js";
 
 export interface TableCell {
   readonly column: number;
@@ -85,7 +85,7 @@ export function tabularSheetFromArtifact(artifact: ExtractionArtifact, sheet: st
 }
 
 export function diffTabularSnapshots(before: TabularSheet | undefined, after: TabularSheet, keyColumns: readonly number[]): TableDiff {
-  if (before !== undefined && (before.headers.join("\u0000") !== after.headers.join("\u0000") || before.headerRow !== after.headerRow || before.sheet !== after.sheet)) {
+  if (before !== undefined && before.headers.join("\u0000") !== after.headers.join("\u0000")) {
     throw new TableMappingError("Snapshots do not share the approved headers.");
   }
   const prior = indexRows(before?.rows ?? [], keyColumns);
@@ -117,39 +117,40 @@ export function planTableMappingProposals(input: {
   readonly mapping: TableMapping;
   readonly diff: TableDiff;
   readonly cite: (row: TabularRow) => KnowledgeCitation;
-}): KnowledgeProposal[] {
+  readonly usDateOrder?: boolean;
+  readonly rowStart?: number;
+  readonly rowEnd?: number;
+}): { proposals: KnowledgeProposal[]; removed: TableDiff["removed"] } {
   const proposals: KnowledgeProposal[] = [];
-  const pushRow = (change: "added" | "removed" | "changed", key: string, row: TabularRow, columns: readonly number[]) => {
+  const mapped = new Set(input.mapping.bindings.map((binding) => binding.column));
+  const inRange = (row: number) => (input.rowStart === undefined || row >= input.rowStart) && (input.rowEnd === undefined || row <= input.rowEnd);
+  const pushRow = (change: "added" | "changed", key: string, row: TabularRow, columns: readonly number[]) => {
     const mentionId = mentionFor(input.decisionId, input.mapping.sheet, key);
     const entity = input.mapping.bindings.find((binding) => binding.kind === "entity");
     if (entity === undefined) throw new TableMappingError("Table mapping requires one entity column.");
-    const selected = new Set(columns);
-    if (change !== "changed" || selected.has(entity.column)) {
-      proposals.push(proposalFor(input, change, key, row, entity, mentionId));
-    } else if (columns.length > 0) {
-      proposals.push(proposalFor(input, change, key, row, entity, mentionId));
-    }
+    const selected = new Set(columns.filter((column) => mapped.has(column)));
+    if (selected.size === 0) return;
+    proposals.push(proposalFor(input, change, key, row, entity, mentionId));
     for (const binding of input.mapping.bindings) {
       if (binding.kind === "entity" || !selected.has(binding.column)) continue;
       if (!cellValue(row, binding.column)) continue;
       proposals.push(proposalFor(input, change, key, row, binding, mentionId));
     }
   };
-  for (const item of input.diff.added) pushRow("added", item.key, item.row, input.mapping.bindings.map((binding) => binding.column));
-  for (const item of input.diff.removed) pushRow("removed", item.key, item.row, input.mapping.bindings.map((binding) => binding.column));
-  for (const item of input.diff.changed) pushRow("changed", item.key, item.after, item.cells.map((cell) => cell.column));
-  return proposals;
+  for (const item of input.diff.added) if (inRange(item.row.row)) pushRow("added", item.key, item.row, input.mapping.bindings.map((binding) => binding.column));
+  for (const item of input.diff.changed) if (inRange(item.after.row)) pushRow("changed", item.key, item.after, item.cells.map((cell) => cell.column));
+  return { proposals, removed: input.diff.removed.filter((item) => inRange(item.row.row)) };
 }
 
 function proposalFor(
-  input: { decisionId: string; workspaceId: string; schemaId: string; cite: (row: TabularRow) => KnowledgeCitation },
+  input: { decisionId: string; workspaceId: string; schemaId: string; usDateOrder?: boolean; cite: (row: TabularRow) => KnowledgeCitation },
   change: string,
   key: string,
   row: TabularRow,
   binding: TableBinding,
   mentionId: string
 ): KnowledgeProposal {
-  const value = knowledgeValue(binding, cellValue(row, binding.column));
+  const value = knowledgeValue(binding, cellValue(row, binding.column), input.usDateOrder === true);
   const proposal: KnowledgeProposal = {
     assertionId: deterministicId("as_", [input.decisionId, change, key, String(binding.column), binding.predicate]),
     workspaceId: input.workspaceId,
@@ -169,20 +170,38 @@ function proposalFor(
   return { ...proposal, subjectMentionId: mentionId };
 }
 
-function knowledgeValue(binding: TableBinding, raw: string): KnowledgeValue {
+function knowledgeValue(binding: TableBinding, raw: string, usDateOrder: boolean): KnowledgeValue {
   if (!raw) throw new TableMappingError(`Column ${binding.header} has no stored value.`);
   if (binding.valueType === "string") return { type: "string", value: raw };
   if (binding.valueType === "number") {
-    const tokens = findQuotedExactNumbers(raw);
-    if (tokens.length !== 1 || tokens[0]!.start !== 0 || tokens[0]!.end !== raw.length) {
+    const trimmed = raw.trim();
+    const unit = /^\$/.test(trimmed) || /(?:^|\s)USD(?:\s|$)/i.test(trimmed) ? "USD" as const : undefined;
+    const body = trimmed.replace(/^\$\s*/, "").replace(/^USD\s+/i, "").replace(/\s+USD$/i, "");
+    const tokens = findQuotedExactNumbers(unit && body !== trimmed ? body : trimmed);
+    const token = tokens.length === 1 ? tokens[0] : undefined;
+    if (token === undefined || token.start !== 0 || token.end !== (unit && body !== trimmed ? body : trimmed).length) {
       throw new TableMappingError(`Column ${binding.header} is not one exact number.`);
     }
-    return { type: "number", value: tokens[0]!.value };
+    return unit === undefined ? { type: "number", value: token.value } : { type: "number", value: token.value, unit };
   }
-  if (/^\d{4}(?:-\d{2}(?:-\d{2})?)?$/.test(raw)) return { type: "date", value: raw };
+  if (/^\d{4}(?:-\d{2}(?:-\d{2})?)?$/.test(raw)) {
+    if (!partialDateSchema.safeParse(raw).success) throw new TableMappingError(`Column ${binding.header} is not a grounded date.`);
+    return { type: "date", value: raw };
+  }
   const written = normalizeWrittenDate(raw);
-  if (written === undefined) throw new TableMappingError(`Column ${binding.header} is not a grounded date.`);
-  return { type: "date", value: written, normalization: { method: "written-date.v1", sourceExpression: raw, citationIndex: 0 } };
+  if (written !== undefined) return { type: "date", value: written, normalization: { method: "written-date.v1", sourceExpression: raw, citationIndex: 0 } };
+  const numeric = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec(raw.trim());
+  if (numeric) {
+    const month = numeric[1]!.padStart(2, "0");
+    const day = numeric[2]!.padStart(2, "0");
+    const year = numeric[3]!;
+    const monthDay = `${year}-${month}-${day}`;
+    const dayMonth = `${year}-${day}-${month}`;
+    const readings = [...new Set([monthDay, dayMonth].filter((value) => partialDateSchema.safeParse(value).success))];
+    const value = readings.length === 1 ? readings[0] : usDateOrder && readings.length === 2 ? monthDay : undefined;
+    if (value !== undefined) return { type: "date", value, normalization: { method: "written-date.v1", sourceExpression: raw.trim(), citationIndex: 0 } };
+  }
+  throw new TableMappingError(`Column ${binding.header} is not a grounded date.`);
 }
 
 function indexRows(rows: readonly TabularRow[], keyColumns: readonly number[]): Map<string, TabularRow> {
