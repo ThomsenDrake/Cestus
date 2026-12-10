@@ -133,7 +133,7 @@ describe("DocumentProcessingPanel", () => {
     expect(screen.getByRole("button", { name: "Preview exact transfer" })).toBeDisabled();
     await selectAndPreview();
     expect(api.mutations()).toHaveLength(1);
-    expect(JSON.parse(api.mutations()[0]![1]!.body as string)).toEqual({ operation: "knowledge-extraction.v1", selection, budgetUsd: 0.01, maxOutputTokens: 2048 });
+    expect(JSON.parse(api.mutations()[0]![1]!.body as string)).toEqual({ operation: "knowledge-extraction.v1", selection, budgetUsd: 0.01, maxOutputTokens: 32768, promptVersion: "knowledge-extraction-prompt.v4" });
     expect(screen.getByRole("region", { name: "Exact transfer approval" })).toHaveTextContent("https://provider.example/v1/chat/completions");
     expect(screen.getByText(manifest.inputText)).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Run approved operation" })).not.toBeInTheDocument();
@@ -253,7 +253,7 @@ it("discloses subscription usage and mandatory Codex instructions without fabric
   expect(approval).toHaveTextContent("quota");
   expect(approval).toHaveTextContent("Execution is disabled");
   expect(approval).not.toHaveTextContent("USD cap");
-  expect(JSON.parse(api.mutations()[0]![1]!.body as string)).toEqual({ operation: "knowledge-extraction.v1", selection, subscriptionInvocations: 1 });
+  expect(JSON.parse(api.mutations()[0]![1]!.body as string)).toEqual({ operation: "knowledge-extraction.v1", selection, subscriptionInvocations: 1, promptVersion: "knowledge-extraction-prompt.v4" });
   expect(api.mutations()).toHaveLength(1);
 });
 

@@ -202,6 +202,12 @@ export async function searchEvidence(workspace: MountedWorkspace, actor: ActorRe
   } finally { db.close(); }
 }
 
+export async function resolveCorpusDocument(workspace: MountedWorkspace, actor: ActorRef, input: { evidenceId: string; extractionId: string }) {
+  const content = await readEvidenceContent(workspace, actor, input.evidenceId, input.extractionId);
+  if (!content.extraction) throw new EvidenceContentError(409, "A completed extraction is required.");
+  return resolveExternalDocumentSelection(workspace, actor, { ...input, passageIndexes: content.extraction.passages.map((_, index) => index) });
+}
+
 export async function resolveExternalDocumentSelection(workspace: MountedWorkspace, actor: ActorRef, selection: { evidenceId: string; extractionId: string; passageIndexes: readonly number[] }) {
   const content = await readEvidenceContent(workspace, actor, selection.evidenceId, selection.extractionId);
   if (!content.extraction || !content.extractionHash) throw new EvidenceContentError(409, "A completed extraction is required.");
@@ -214,7 +220,7 @@ export async function resolveExternalDocumentSelection(workspace: MountedWorkspa
   // and never authorizes this external selection.
   if (publicSafe?.status !== "active" || publicSafe.source !== "human" || !events.some(event => event.id === publicSafe.eventId && event.type === "evidence.governance.reviewed") || restrictedExportTags.some(tag => governance?.currentTags.get(tag)?.status === "active")) throw new EvidenceContentError(403, "Review this evidence as public_safe and resolve restricted classifications before external processing. A local-only extraction authorization does not grant an external provider.");
   const indexes = selection.passageIndexes;
-  if (!indexes.length || indexes.length > 100 || new Set(indexes).size !== indexes.length || indexes.some(index => !Number.isInteger(index) || index < 0 || !content.extraction!.passages[index])) throw new EvidenceContentError(400, "Select 1–100 exact existing passages.");
+  if (!indexes.length || indexes.length > 10000 || new Set(indexes).size !== indexes.length || indexes.some(index => !Number.isInteger(index) || index < 0 || !content.extraction!.passages[index])) throw new EvidenceContentError(400, "Select exact existing passages.");
   const policyEvents = events.filter(event => ("evidenceId" in event.payload && event.payload.evidenceId === selection.evidenceId) || event.type === "governance.policy.installed");
   return { provenanceEventIds: content.provenanceEventIds, ...coverageMetadata(content.extraction), evidenceId: selection.evidenceId, extractionId: selection.extractionId, sourceHash: content.item.contentHash as Hash, extractionHash: content.extractionHash, policyRevision: hash(JSON.stringify({ policy: activeGovernancePolicyRef(events), events: policyEvents.map(event => event.id) })), classification: "public_safe" as const, classificationEventId: publicSafe.eventId, reviewEventId: publicSafe.eventId, passages: indexes.map(index => ({ index, text: content.extraction!.passages[index]!.text, locator: content.extraction!.passages[index]!.locator })) };
 }

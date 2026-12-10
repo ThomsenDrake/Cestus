@@ -44,7 +44,7 @@ import { handleIngestionHttpRoute } from "./ingestion-http-routes.js";
 import { humanIngestionMountResolver } from "./human-ingestion-mount.js";
 import { createDocumentProcessingService } from "./document-processing.js";
 import { handleDocumentProcessingHttpRoute } from "./document-processing-http-routes.js";
-import { resolveExternalDocumentSelection } from "./evidence-content.js";
+import { resolveCorpusDocument, resolveExternalDocumentSelection } from "./evidence-content.js";
 import type { LocalIngestionRuntimeFactory } from "./ingestion-runtime-factory.js";
 import { createDefaultOperatorStatusProviders } from "./operator-status-providers.js";
 import { handleKnowledgeHttpRoute, createWorkspaceKnowledgeService } from "./knowledge-http-routes.js";
@@ -229,6 +229,19 @@ export function createLocalRuntimeHttpHandler(
       ledger: mount.workspace.ledger, derivativeStore: mount.workspace.derivativeStore, workspaceId: mount.workspace.workspaceId,
       resolveComparison: (caseIds, actor) => resolveCaseComparison(mount.workspace, actor, caseIds, readKnowledge),
       resolveSelection: (selection, actor) => resolveExternalDocumentSelection(mount.workspace, actor, selection),
+      resolveCorpus: (input, actor) => resolveCorpusDocument(mount.workspace, actor, input),
+      acceptedEntities: async (actor) => (await createWorkspaceKnowledgeService(mount.workspace).read(actor)).entities.map((entity) => ({ label: entity.canonicalLabel, entityType: entity.entityType })),
+      recordProposals: async (proposals, actor, invocationId) => {
+        const service = createWorkspaceKnowledgeService(mount.workspace);
+        for (let offset = 0; offset < proposals.length; offset += 40) {
+          await service.execute({
+            action: "propose",
+            decisionId: `extract_${invocationId}_${offset}`,
+            expectedRevision: (await mount.workspace.ledger.readAll()).length,
+            proposals: proposals.slice(offset, offset + 40)
+          }, actor);
+        }
+      },
       ...((readKnowledge || specialistGraph) && syncWorkspace ? { afterLedgerCommit: () => syncWorkspace(mount.workspace) } : {})
     });
     await service.recoverInterrupted();

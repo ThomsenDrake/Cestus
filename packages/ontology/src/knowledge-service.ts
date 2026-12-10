@@ -99,7 +99,7 @@ export const knowledgeCommandSchema = z.discriminatedUnion("action", [
     .object({
       ...common,
       action: z.literal("review"),
-      reviews: z.array(review).min(1).max(40),
+      reviews: z.array(review).min(1).max(80),
     })
     .strict(),
   z
@@ -526,12 +526,10 @@ export class KnowledgeService {
               );
             this.validateShape(p, virtual, true);
             await this.validateEndpoints(p, virtual, actor);
-            if (
-              p.schemaId !== dto.schema?.schemaId ||
-              !p.schemaSnapshot ||
-              hash(p.schemaSnapshot) !== hash(dto.schema)
-            )
-              throw new KnowledgeCommandError("Review schema is stale.");
+            if (!dto.schema || !p.schemaSnapshot) throw new KnowledgeCommandError("Review schema is stale.");
+            const defined = dto.schema.predicates.find((entry) => entry.name === p.predicate && entry.kind === p.kind);
+            if (!defined) throw new KnowledgeCommandError("Unknown vocabulary remains proposed until a reviewed schema supports it.");
+            if (defined.valueType !== p.value.type) throw new KnowledgeCommandError("Unsupported predicate value type.");
             if (p.kind === "entity") {
               const entityId = item.entityId ?? `ent_${p.assertionId.slice(3)}`;
               const existing = virtual.entities.find(
