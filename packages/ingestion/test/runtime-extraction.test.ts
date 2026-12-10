@@ -57,7 +57,7 @@ describe("queued local extraction through ingestion runtime", () => {
     const projection = buildIngestionProjection(await workspace.ledger.readAll());
     const originalJob = [...projection.parseJobs.values()].find((job) => projection.evidenceById.get(job.evidenceId)?.mediaType === "application/pdf")!;
     expect(originalJob.parseJobId).toContain("_extraction_v2_");
-    expect(originalJob.parser.version).toBe("1.1.0");
+    expect(originalJob.parser.version).toBe("1.2.0");
     expect(originalJob).toMatchObject({ state: "succeeded", coverageStatus: "partial" });
     expect(await runtime.readReview({ sourceCollectionId: "src_test" })).toMatchObject({ ok: true, review: { parseJobs: expect.arrayContaining([expect.objectContaining({ parseJobId: originalJob.parseJobId, coverageStatus: "partial" })]) } });
     expect(await runtime.listJobs({ sourceCollectionId: "src_test" })).toMatchObject({ ok: true, jobs: expect.arrayContaining([expect.objectContaining({ jobId: originalJob.parseJobId, state: "succeeded", coverageStatus: "partial" })]) });
@@ -90,7 +90,7 @@ describe("queued local extraction through ingestion runtime", () => {
     await importVersion(runtime, "upgraded");
     await runtime.runParseJobs({});
     const updated = [...buildIngestionProjection(await workspace.ledger.readAll()).parseJobs.values()].find((job) => job.importBatchId === "imp_upgraded")!;
-    expect(updated).toMatchObject({ parser: { version: "1.1.0" }, state: "succeeded" });
+    expect(updated).toMatchObject({ parser: { version: "1.2.0" }, state: "succeeded" });
   });
   it("leaves completed legacy artifacts and citation identities unchanged after upgrading extraction", async () => {
     const { workspace, runtime } = await prepared();
@@ -106,7 +106,7 @@ describe("queued local extraction through ingestion runtime", () => {
     expect(await workspace.derivativeStore.get(completion.payload.outputHash as `sha256:${string}`)).toEqual(originalBytes);
     const all = buildIngestionProjection(await workspace.ledger.readAll());
     expect(all.parseJobs.get(legacy.parseJobId)).toMatchObject({ state: "succeeded", parser: { version: "1.0.0" }, outputHash: completion.payload.outputHash });
-    expect(all.parseJobs.get(current.parseJobId)).toMatchObject({ state: "succeeded", parser: { version: "1.1.0" } });
+    expect(all.parseJobs.get(current.parseJobId)).toMatchObject({ state: "succeeded", parser: { version: "1.2.0" } });
     expect((await workspace.ledger.readAll()).filter((event) => event.type === "ingestion.parse.completed" && event.payload.parseJobId === legacy.parseJobId)).toHaveLength(1);
   });
   it("keeps interrupted jobs failed until explicit retry, then creates exactly one result", async () => {

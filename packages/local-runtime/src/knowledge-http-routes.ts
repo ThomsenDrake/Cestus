@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { KnowledgeService, KnowledgeCommandError } from "../../ontology/src/knowledge-service.js";
+import type { ExtractionArtifact } from "../../ontology/src/extraction-contracts.js";
 import { knowledgeCitationSchema, knowledgeProposalSchema } from "../../ontology/src/knowledge-contracts.js";
 import type { ActorRef } from "../../ontology/src/contracts.js";
 import type { MountedWorkspace } from "../../ingestion/src/mount-contract.js";
@@ -12,6 +13,20 @@ import { KnowledgeGraphUnavailable, type ReadWorkspaceKnowledge } from "./knowle
 
 export function createWorkspaceKnowledgeService(workspace: MountedWorkspace) {
   return new KnowledgeService({ ledger: workspace.ledger, workspaceId: workspace.workspaceId,
+    readTableSnapshot: async (evidenceId, extractionId, actor) => {
+      try {
+        const content = await readEvidenceContent(workspace, actor, evidenceId, extractionId);
+        if (!content.extraction || !content.extractionHash) throw new KnowledgeCommandError("Stored table extraction is unavailable.");
+        return {
+          artifact: content.extraction as ExtractionArtifact,
+          extractionContentHash: content.extractionHash,
+          provenanceEventIds: content.provenanceEventIds
+        };
+      } catch (error) {
+        if (error instanceof KnowledgeCommandError) throw error;
+        throw new KnowledgeCommandError(error instanceof Error ? error.message : "Stored table extraction is unavailable.");
+      }
+    },
     resolveCitation: (ref, actor) => resolveKnowledgeCitation(workspace, actor, ref),
     // Legacy whole-document provenance needs current policy authority, not a fabricated passage or derivative.
     authorizeEvidence: async (id, actor) => {

@@ -1,3 +1,4 @@
+export { diffTabularSnapshots, planTableMappingProposals, type TabularSheet, type TableMapping } from "./knowledge-table.js";
 import { createHash } from "node:crypto";
 import { isGroundedDate, normalizeWrittenDate } from "./knowledge-dates.js";
 import { findQuotedExactNumbers, type KnowledgeCitation, type KnowledgeProposal } from "./knowledge-contracts.js";

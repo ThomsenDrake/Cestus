@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { FileBlobStore } from "../src/blob-store.js";
 import type { AppendableKnowledgeEvent, KnowledgeEvent } from "../src/contracts.js";
-import { EvidenceReviewService, EvidenceService } from "../src/evidence-service.js";
+import { EvidenceReviewService, EvidenceService, containsCredentialShapedEvidenceText } from "../src/evidence-service.js";
 import { InMemoryEventLedger } from "../src/event-ledger.js";
 import { goldenIngestionLedgerEvents } from "../../ingestion/test/fixtures/golden-ingestion-ledger.js";
 
@@ -306,3 +306,47 @@ function quarantinedEvent(): KnowledgeEvent {
     }
   };
 }
+
+describe("credential-shaped evidence text", () => {
+  it("reads statutory and legal prose and still rejects secret values", () => {
+    const prose = [
+      "This Memorandum of Agreement grants authorization to the Sheriff.",
+      "The Deputy Secretary and the Secretary signed the credential of office.",
+      "The committee voted by secret ballot.",
+      "The bearer of the records described the token of the agreement."
+    ];
+    for (const text of prose) expect(containsCredentialShapedEvidenceText(text)).toBe(false);
+    const secrets = [
+      "api_key: fixture-sensitive-value",
+      "Authorization: Bearer fixture-authorization-value",
+      "password=fixture-sensitive-value",
+      "-----BEGIN PRIVATE KEY-----\nfixture\n-----END PRIVATE KEY-----",
+      ["sk", "live", "fictional0000000000000000"].join("_"),
+      ["sk", "test", "fictional0000000000000000"].join("_"),
+      ["sk", "proj", "fictional0000000000000000"].join("_"),
+      ["ghp", "fictional000000000000000000000000"].join("_"),
+      ["github", "pat", "fictional000000000000"].join("_"),
+      ["AKIA", "FICTIONAL00000000"].join(""),
+      ["ASIA", "FICTIONAL00000000"].join(""),
+      "access_token=fixture-sensitive-value",
+      '"secret": "fixture-sensitive-value"',
+      "client-secret fixture-sensitive-value"
+    ];
+    for (const text of secrets) expect(containsCredentialShapedEvidenceText(text)).toBe(true);
+  });
+
+  it("does not append a ledger event when a secret is rejected at the review boundary", async () => {
+    const ledger = new InMemoryEventLedger();
+    await seedEvents(ledger, [...goldenIngestionLedgerEvents, evidenceIngestedEvent()]);
+    const before = await ledger.readAll();
+    await expect(new EvidenceReviewService({ ledger }).prepareAssertionCandidate({
+      assertionId: "as_secret_document",
+      evidenceId: "ev_ing_001",
+      predicate: "agency.name",
+      object: "Authorization: Bearer fixture-authorization-value",
+      confidence: 0.82,
+      actor: { id: "actor_reviewer", kind: "human", label: "Reviewer" }
+    })).rejects.toThrow(/credential-shaped/i);
+    expect(await ledger.readAll()).toEqual(before);
+  });
+});

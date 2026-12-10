@@ -33,9 +33,9 @@ describe("EvidenceWorkspace", () => {
     const parsed = evidenceWorkspaceDtoFromJson(JSON.parse(JSON.stringify(composed)));
     expect(parsed.items.length).toBeGreaterThan(0);
     expect(parsed.governance.reviews.flatMap(review => review.humanDecisions)).toContainEqual(expect.objectContaining({
-      tag: "public_safe", action: "add", rationale: "Rationale withheld by the metadata safety check."
+      tag: "public_safe", action: "add", rationale
     }));
-    expect(JSON.stringify(parsed)).not.toContain(rationale);
+    expect(JSON.stringify(parsed)).toContain(rationale);
     expect(JSON.stringify(events)).toBe(originalEvents);
   });
 
