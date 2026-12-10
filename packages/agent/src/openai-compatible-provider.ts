@@ -28,6 +28,7 @@ export interface OpenAICompatibleChatProviderOptions {
   readonly fetch?: FetchLike;
   readonly systemPrompt?: string;
   readonly maxTokens?: number;
+  readonly jsonSchema?: { readonly name: string; readonly schema: Record<string, unknown> };
   readonly adapterVersion?: string;
   readonly safeDataNotes?: string;
   readonly requestTags?: readonly string[];
@@ -134,14 +135,18 @@ export class OpenAICompatibleChatProvider implements ModelProviderAdapter {
   private readonly maxResponseBytes: number | undefined;
   private readonly requireUsage: boolean;
   private readonly mistral: OpenAICompatibleChatProviderOptions["mistral"];
+  private readonly jsonSchema: OpenAICompatibleChatProviderOptions["jsonSchema"];
 
   constructor(options: OpenAICompatibleChatProviderOptions) {
     const endpointUrl = endpointSchema.parse(options.endpointUrl);
     const modelId = nonEmptySecretSafeTextSchema.parse(options.modelId);
     const systemPrompt = nonEmptySecretSafeTextSchema.parse(options.systemPrompt ?? defaultSystemPrompt);
     const maxTokens = options.maxTokens ?? defaultMaxTokens;
-    if (!Number.isInteger(maxTokens) || maxTokens < 1 || maxTokens > (options.mistral ? 32768 : 8192)) {
+    if (!Number.isInteger(maxTokens) || maxTokens < 1 || maxTokens > 32768) {
       throw new Error("maxTokens must be a positive integer within the supported range.");
+    }
+    if (options.jsonSchema !== undefined && (options.jsonSchema.name.trim() === "" || options.jsonSchema.schema.type !== "object")) {
+      throw new Error("Structured output requires a strict JSON schema object. No unstructured fallback is permitted.");
     }
 
     this.endpointUrl = endpointUrl;
@@ -160,6 +165,7 @@ export class OpenAICompatibleChatProvider implements ModelProviderAdapter {
     this.maxResponseBytes = options.maxResponseBytes;
     this.requireUsage = options.requireUsage ?? false;
     this.mistral = options.mistral;
+    this.jsonSchema = options.jsonSchema;
     if (this.maxResponseBytes !== undefined && (!Number.isInteger(this.maxResponseBytes) || this.maxResponseBytes < 1)) {
       throw new Error("maxResponseBytes must be a positive integer.");
     }
@@ -170,7 +176,7 @@ export class OpenAICompatibleChatProvider implements ModelProviderAdapter {
       endpointKind: "openai-compatible-api",
       modelFamilies: [modelId],
       credentialKinds: ["api-key-bearer"],
-      supportsStructuredOutput: this.mistral !== undefined,
+      supportsStructuredOutput: this.jsonSchema !== undefined || this.mistral !== undefined,
       supportsToolCalling: false,
       safeDataNotes: options.safeDataNotes ?? "Remote OpenAI-compatible chat provider. Prompts leave this machine only after provider policy allows it."
     }));
@@ -211,9 +217,12 @@ export class OpenAICompatibleChatProvider implements ModelProviderAdapter {
         ...(this.requestTags.length === 0 ? {} : { tags: [...this.requestTags] }),
         ...(this.includeReasoning === undefined ? {} : { include_reasoning: this.includeReasoning }),
         ...(this.reasoningEffort === undefined ? {} : { reasoning: { effort: this.reasoningEffort } }),
-        ...(this.mistral === undefined ? {} : {
+        ...(this.jsonSchema === undefined ? this.mistral === undefined ? {} : {
           response_format: { type: "json_object" },
           reasoning_effort: this.mistral.reasoningEffort
+        } : {
+          response_format: { type: "json_schema", json_schema: { name: this.jsonSchema.name, strict: true, schema: this.jsonSchema.schema } },
+          ...(this.mistral === undefined ? {} : { reasoning_effort: this.mistral.reasoningEffort })
         }),
         ...(this.temperature === undefined ? {} : { temperature: this.temperature })
       })

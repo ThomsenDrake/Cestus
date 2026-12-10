@@ -8,6 +8,12 @@ import { displayValue, suggestEntityMatches, knowledgeRequest, newKnowledgeId, s
 import { KnowledgeVocabularyForm } from "./KnowledgeVocabularyForm.js";
 import { DateInput, DateInputPreview, interpretDateValue, KnowledgeDateInterpretations } from "./KnowledgeDateControls.js";
 
+function storedExtractionPreference(key: string): string | null {
+  try { return window.localStorage?.getItem(key) ?? null; } catch { return null; }
+}
+function rememberExtractionPreference(key: string, value: string) {
+  try { window.localStorage?.setItem(key, value); } catch { /* The control still updates when storage is unavailable. */ }
+}
 const button = "min-w-0 max-w-full rounded border border-[var(--console-line-strong)] px-3 py-2 text-sm [overflow-wrap:anywhere] disabled:opacity-50";
 const field = "min-w-0 max-w-full rounded border border-[var(--console-line)] bg-[var(--console-panel)] p-2";
 const box = "min-w-0 space-y-3 rounded border border-[var(--console-line)] p-4";
@@ -27,6 +33,17 @@ export function SharedOntologyWorkspace() {
   const [query, setQuery] = useState("");
   const [entityId, setEntityId] = useState(() => /^#ontology\/entity\/([A-Za-z0-9_-]+)$/.exec(window.location.hash)?.[1] ?? "");
   const [relationshipFilter, setRelationshipFilter] = useState("");
+  const [statusFilter, setStatusFilter] = useState("");
+  const [documentFilter, setDocumentFilter] = useState("");
+  const [producerFilter, setProducerFilter] = useState("");
+  const [predicateFilter, setPredicateFilter] = useState("");
+  const [entityFilter, setEntityFilter] = useState("");
+  const [sourceFilter, setSourceFilter] = useState("");
+  const [groupBy, setGroupBy] = useState("");
+  const [linkEntityId, setLinkEntityId] = useState("");
+  const [dateOrder, setDateOrder] = useState("unambiguous-only");
+  const [promptVersion, setPromptVersion] = useState(() => storedExtractionPreference("cestus.extraction.prompt") ?? "knowledge-extraction-prompt.v4");
+  const [reasoningEffort, setReasoningEffort] = useState(() => storedExtractionPreference("cestus.extraction.reasoning") ?? "");
   const alive = useRef(true);
   useEffect(() => {
     const followKnowledge = () => {
@@ -57,11 +74,17 @@ export function SharedOntologyWorkspace() {
   const caseProposals = workspace.proposals.filter(proposal => !currentCase || member("knowledge", proposal.assertionId) || proposal.evidence.some(ref => member("evidence", ref.evidenceId)) || workspace.entities.some(entity => member("entity", entity.entityId) && entity.assertionIds.includes(proposal.assertionId)));
   const dossier = workspace.entities.find(entity => entity.entityId === entityId);
   const visible = caseProposals.filter(proposal => !dossier || dossier.assertionIds.includes(proposal.assertionId) || proposal.subjectEntityId === dossier.entityId || proposal.objectEntityId === dossier.entityId || workspace.occurrences.some(occurrence => occurrence.assertionIds.includes(proposal.assertionId) && occurrence.participants.some(participant => participant.entityId === dossier.entityId)));
+  const sourceKind = (kind: string) => kind === "deterministic" ? "deterministic-tabular" : kind === "provider" ? "model-extraction" : "manual";
+  const producerOf = (proposal: ReviewProposal) => proposal.provenance.kind === "provider" ? proposal.provenance.provider ?? "unknown" : "unknown";
+  const documentOf = (proposal: ReviewProposal) => proposal.evidence[0]?.evidenceId ?? "unknown";
+  const filtered = visible.filter(proposal => (!statusFilter || proposal.reviewState === statusFilter) && (!documentFilter || documentOf(proposal) === documentFilter) && (!producerFilter || producerOf(proposal) === producerFilter) && (!predicateFilter || proposal.predicate === predicateFilter) && (!entityFilter || proposal.entityType === entityFilter || proposal.subjectEntityId === entityFilter) && (!sourceFilter || sourceKind(proposal.provenance.kind) === sourceFilter));
+  const groupOf = (proposal: ReviewProposal) => groupBy === "status" ? proposal.reviewState : groupBy === "document" ? documentOf(proposal) : groupBy === "producer" ? producerOf(proposal) : groupBy === "predicate" ? proposal.predicate : groupBy === "entity" ? proposal.entityType ?? proposal.subjectEntityId ?? "none" : groupBy === "source" ? sourceKind(proposal.provenance.kind) : "";
+  const shown = groupBy ? [...filtered].sort((left, right) => groupOf(left).localeCompare(groupOf(right))) : filtered;
   const inspected = workspace.proposals.find(proposal => proposal.assertionId === inspectId);
   const relationships = visible.filter(proposal => proposal.kind === "relationship" && workspace.relationships.some(r => r.assertionIds.includes(proposal.assertionId)) && (!relationshipFilter || proposal.predicate === relationshipFilter));
   const occurrences = visible.filter(proposal => proposal.kind === "occurrence" && workspace.occurrences.some(o => o.assertionIds.includes(proposal.assertionId)));
   const caseNames = (ids: string[]) => ids.map(id => workspace.cases.find(item => item.caseId === id)?.title ?? id).join(", ") || "No case membership";
-  const review = (ids: string[], action: string) => decide({ action: "review", reviews: ids.map(id => { const proposal = workspace.proposals.find(item => item.assertionId === id)!; return { assertionId: id, proposalEventId: proposal.proposalEventId, action, rationale }; }) });
+  const review = (ids: string[], action: string) => decide({ action: "review", reviews: ids.map(id => { const proposal = workspace.proposals.find(item => item.assertionId === id)!; return { assertionId: id, proposalEventId: proposal.proposalEventId, action, rationale, ...(action === "accept" && proposal.kind === "entity" && linkEntityId ? { entityId: linkEntityId } : {}) }; }) });
 
   return <section aria-label="Shared ontology" className="space-y-5 text-[var(--paper-light)]">
     <div className="flex flex-wrap items-center gap-3"><h2 className="text-xl font-semibold">Shared investigation knowledge</h2><button className={button} disabled={busy} onClick={() => { setPending(undefined); setError(undefined); void refresh().catch(reason => setError(String(reason))); }}>Refresh shared ontology</button><span className="text-xs">Revision {workspace.revision}</span></div>
@@ -92,14 +115,34 @@ export function SharedOntologyWorkspace() {
         {dossier && <section aria-label="Entity dossier" className="space-y-2"><h4 className="font-semibold">{dossier.canonicalLabel}</h4><p className="break-all">{dossier.entityId} · {dossier.entityType}</p><p>Cases: {caseNames(dossier.caseIds)}</p><p>{dossier.evidenceIds.length} source records · {dossier.independentSourceCount} reviewed independent origins · Source independence {dossier.sourceIndependence}</p><p>Repeated mentions and case memberships do not add independent sources.</p>{workspace.cases.map(item => <label key={item.caseId} className="flex gap-2"><input type="checkbox" checked={workspace.memberships.some(m => m.included && m.targetKind === "entity" && m.targetId === dossier.entityId && m.caseId === item.caseId)} onChange={event => void decide({ action: "membership", caseId: item.caseId, targetKind: "entity", targetId: dossier.entityId, included: event.target.checked })} />Entity membership in {item.title}</label>)}</section>}
       </section>
       <section aria-label="Knowledge review" className={box}>
-        <h3 className="font-semibold">Proposals and current knowledge</h3><p>Values are shown beside their source quotations. A model score is not a probability of truth. Unknown vocabulary remains proposed. Approve a necessary vocabulary addition, then explicitly revise the proposal under that schema before acceptance.</p>
+        <h3 className="font-semibold">Proposals and current knowledge</h3><p>Values are shown beside their source quotations. A model score is not a probability of truth. Unknown vocabulary remains proposed until a reviewed vocabulary addition includes that predicate. A proposal whose predicate already exists can be accepted after that addition. Nothing is accepted automatically.</p>
+        <div className="flex flex-wrap gap-2">
+          <label className="flex flex-col gap-1">Review status<select className={field} aria-label="Filter by status" value={statusFilter} onChange={event => setStatusFilter(event.target.value)}><option value="">All statuses</option>{["proposed", "accepted", "rejected", "withdrawn", "disputed"].map(status => <option key={status}>{status}</option>)}</select></label>
+          <label className="flex flex-col gap-1">Review document<select className={field} aria-label="Filter by document" value={documentFilter} onChange={event => setDocumentFilter(event.target.value)}><option value="">All documents</option>{[...new Set(visible.map(documentOf))].map(id => <option key={id}>{id}</option>)}</select></label>
+          <label className="flex flex-col gap-1">Review producer<select className={field} aria-label="Filter by producer" value={producerFilter} onChange={event => setProducerFilter(event.target.value)}><option value="">All producers</option>{[...new Set(visible.map(producerOf))].map(name => <option key={name}>{name}</option>)}</select></label>
+          <label className="flex flex-col gap-1">Review predicate<select className={field} aria-label="Filter by predicate" value={predicateFilter} onChange={event => setPredicateFilter(event.target.value)}><option value="">All predicates</option>{[...new Set(visible.map(proposal => proposal.predicate))].map(name => <option key={name}>{name}</option>)}</select></label>
+          <label className="flex flex-col gap-1">Review entity<select className={field} aria-label="Filter by entity" value={entityFilter} onChange={event => setEntityFilter(event.target.value)}><option value="">All entities</option>{[...new Set(visible.flatMap(proposal => [proposal.entityType, proposal.subjectEntityId].filter((value): value is string => !!value)))].map(name => <option key={name}>{name}</option>)}</select></label>
+          <label className="flex flex-col gap-1">Review source<select className={field} aria-label="Filter by source type" value={sourceFilter} onChange={event => setSourceFilter(event.target.value)}><option value="">All sources</option><option value="deterministic-tabular">deterministic-tabular</option><option value="model-extraction">model-extraction</option><option value="manual">manual</option></select></label>
+          <label className="flex flex-col gap-1">Group<select className={field} aria-label="Group proposals" value={groupBy} onChange={event => setGroupBy(event.target.value)}><option value="">No grouping</option><option value="status">Status</option><option value="document">Document</option><option value="producer">Producer</option><option value="predicate">Predicate</option><option value="entity">Entity</option><option value="source">Source</option></select></label>
+        </div>
+        <form className="flex flex-wrap items-end gap-2" onSubmit={event => { event.preventDefault(); void decide({ action: "setNumericDateOrder", order: dateOrder, rationale: rationale.trim() || "Record the numeric date order for this workspace." }); }}>
+          <label className="flex flex-col gap-1">Numeric date order<select className={field} aria-label="Numeric date order" value={dateOrder} onChange={event => setDateOrder(event.target.value)}><option value="unambiguous-only">Unambiguous dates only</option><option value="month-day">U.S. month/day</option></select></label>
+          <button className={button}>Record date order</button>
+        </form>
+        <div className="flex flex-wrap gap-2">
+          <label className="flex flex-col gap-1">Extraction prompt<select className={field} aria-label="Extraction prompt" value={promptVersion} onChange={event => { setPromptVersion(event.target.value); rememberExtractionPreference("cestus.extraction.prompt", event.target.value); }}><option>knowledge-extraction-prompt.v4</option><option>knowledge-extraction-prompt.v3</option><option>knowledge-extraction-prompt.v2</option></select></label>
+          <label className="flex flex-col gap-1">Reasoning effort<select className={field} aria-label="Reasoning effort" value={reasoningEffort} onChange={event => { setReasoningEffort(event.target.value); rememberExtractionPreference("cestus.extraction.reasoning", event.target.value); }}><option value="">Model default</option>{["none", "low", "medium", "high"].map(effort => <option key={effort}>{effort}</option>)}</select></label>
+        </div>
+        <p>The next extraction preview uses {promptVersion} and {reasoningEffort || "the model default"} reasoning. The default output budget is 32768 tokens. You still approve the run and its budget. Nothing is accepted automatically.</p>
         <label className="flex flex-col gap-1">Decision rationale<textarea className={field} value={rationale} onChange={event => setRationale(event.target.value)} placeholder="Explain your review or correction" /></label>
-        <div className="flex flex-wrap gap-2"><button className={button} disabled={!selected.length || !rationale.trim()} onClick={() => void review(selected, "accept")}>Accept selected proposals ({selected.length})</button><button className={button} disabled={!selected.length || !rationale.trim()} onClick={() => void review(selected, "reject")}>Reject selected proposals</button></div>
-        {!visible.length && <p>No knowledge in this view. Add source memberships, make a manual proposal, or import an approved provider result from Evidence.</p>}
-        {visible.map(proposal => <article aria-label={`Proposal ${proposal.assertionId}`} key={proposal.assertionId} className="space-y-2 border border-[var(--console-line)] p-3">
+        <label className="flex flex-col gap-1">Link accepted entities to an existing candidate<select className={field} aria-label="Existing entity candidate" value={linkEntityId} onChange={event => setLinkEntityId(event.target.value)}><option value="">Create a new entity</option>{workspace.entities.map(entity => <option key={entity.entityId} value={entity.entityId}>{entity.canonicalLabel} · {entity.entityType}</option>)}</select></label>
+        <div className="flex flex-wrap gap-2"><button className={button} type="button" onClick={() => setSelected(shown.filter(proposal => proposal.reviewState === "proposed").map(proposal => proposal.assertionId))}>Select all shown proposals</button><button className={button} disabled={!selected.length || !rationale.trim()} onClick={() => void review(selected, "accept")}>Accept selected proposals ({selected.length})</button><button className={button} disabled={!selected.length || !rationale.trim()} onClick={() => void review(selected, "reject")}>Reject selected proposals</button></div>
+        {!shown.length && <p>No knowledge in this view. Add source memberships, make a manual proposal, or import an approved provider result from Evidence.</p>}
+        {shown.map((proposal, index) => <article aria-label={`Proposal ${proposal.assertionId}`} key={proposal.assertionId} className="space-y-2 border border-[var(--console-line)] p-3">
+          {groupBy && (index === 0 || groupOf(proposal) !== groupOf(shown[index - 1]!)) ? <h4 className="font-semibold">{groupOf(proposal)}</h4> : null}
           <div className="flex flex-wrap items-center gap-2">{proposal.reviewState === "proposed" && <input type="checkbox" aria-label={`Select ${proposal.assertionId}`} checked={selected.includes(proposal.assertionId)} onChange={event => setSelected(ids => event.target.checked ? [...ids, proposal.assertionId] : ids.filter(id => id !== proposal.assertionId))} />}<strong>{proposal.kind} · {proposal.predicate}: {displayValue(proposal.value, workspace.proposals, workspace.entities, workspace.bindings)}</strong><span>{proposal.reviewState}</span></div>
           <p className="text-sm">{proposal.entityType ? `Entity type: ${proposal.entityType} · ` : ""}{proposal.subjectEntityId ? workspace.entities.find(e => e.entityId === proposal.subjectEntityId)?.canonicalLabel : proposal.subjectMentionId ? "Subject identity unresolved" : ""} · {proposal.provenance.kind}{proposal.modelScore !== undefined ? ` · Model score ${proposal.modelScore}` : ""}</p>
-          {proposal.reviewState === "proposed" && proposal.schemaId !== workspace.schema?.schemaId && <p>Proposal schema {proposal.schemaId}; explicitly edit as a new proposal to use the active vocabulary before acceptance.</p>}
+          {proposal.reviewState === "proposed" && !workspace.schema?.predicates.some(entry => entry.name === proposal.predicate && entry.kind === proposal.kind) && <p>Unknown vocabulary. Add it with a reviewed schema extension, then accept this proposal. A new proposal is not required.</p>}
           <KnowledgeDateInterpretations proposal={proposal} />{proposal.evidence.map((citation, index) => <Citation key={index} citation={citation} />)}
           {proposal.participants?.length ? <p>Participants: {proposal.participants.map(participant => `${participant.role}: ${displayValue({ type: "entity", mentionId: participant.mentionId }, workspace.proposals, workspace.entities, workspace.bindings)}`).join("; ")}</p> : null}{proposal.attributes?.map((attribute, index) => <p key={index}>{attribute.predicate}: {displayValue(attribute.value, workspace.proposals, workspace.entities, workspace.bindings)}</p>)}{proposal.occurredTime && <p>Occurred: {proposal.occurredTime.start}{proposal.occurredTime.end ? ` to ${proposal.occurredTime.end}` : ""}{proposal.occurredTime.uncertain ? " (uncertain)" : ""}</p>}
           <p className="text-xs">Cases: {caseNames(workspace.memberships.filter(m => m.included && ((m.targetKind === "knowledge" && m.targetId === proposal.assertionId) || (m.targetKind === "evidence" && proposal.evidence.some(ref => ref.evidenceId === m.targetId)))).map(m => m.caseId).filter((id, index, ids) => ids.indexOf(id) === index))}</p>
