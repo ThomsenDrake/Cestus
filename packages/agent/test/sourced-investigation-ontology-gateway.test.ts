@@ -49,6 +49,40 @@ describe("sourced investigation ontology gateway", () => {
     expect((await f.ledger.readAll()).filter(event => event.type === "assertion.proposed")).toEqual([]);
   });
 
+  it("matches whitespace runs and persists the source quote and exact UTF-16 offsets", async () => {
+    const prefix = "🚧 Header\r\n  ";
+    const sourceQuote = "The footbridge\r\n    will\treopen\u0085next week.";
+    const f = await fixture(`${prefix}${sourceQuote}\nAfterward.`);
+    const gateway = await f.gateway();
+    const result = await f.run(gateway, { choiceId: gateway.choices[0]!.id, assertion: {
+      ...assertion, grounding: { ...grounding, quote: "\u0085  The\tfootbridge will   reopen next week.\r\n" }
+    } });
+    expect(result).toMatchObject({ status: "review-target", target: { proposal: { payload: { grounding: {
+      ...grounding, quote: sourceQuote, startUtf16: prefix.length, endUtf16: prefix.length + sourceQuote.length
+    } } } } });
+  });
+
+  it.each([
+    ["The signer�s statement.", "The signer's statement."],
+    ["The footbridge will reopen next week.", "The footbridge will reopen next week!"],
+    ["The footbridge will reopen next week.", "the footbridge will reopen next week."],
+    ["The café will reopen.", "The cafe\u0301 will reopen."],
+    ["The footbridge will reopen next week.", "The footbridge willreopen next week."]
+  ])("rejects a non-whitespace difference in the quote: %s", async (source, modelQuote) => {
+    const f = await fixture(source);
+    const gateway = await f.gateway();
+    await expect(f.run(gateway, { choiceId: gateway.choices[0]!.id, assertion: {
+      ...assertion, grounding: { ...grounding, quote: modelQuote }
+    } })).rejects.toThrow("supporting quote");
+  });
+
+  it("rejects normalized ambiguity even if one source occurrence is exact", async () => {
+    const f = await fixture(`${passage}\nThe footbridge\n\twill reopen next week.`);
+    const gateway = await f.gateway();
+    await expect(f.run(gateway, { choiceId: gateway.choices[0]!.id, assertion })).rejects.toThrow("verbatim and uniquely");
+    expect((await f.ledger.readAll()).filter(event => event.type === "assertion.proposed")).toEqual([]);
+  });
+
   it("rejects a reported statement whose proposition asserts the underlying fact", async () => {
     const f = await fixture();
     const gateway = await f.gateway();

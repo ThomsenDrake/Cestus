@@ -1,0 +1,15 @@
+{
+  "caseId": "i4-affidavit-attestation-016",
+  "source": "26-14126_WILLIAMS, GAHRON.pdf",
+  "ledgerRevision": 321,
+  "evidenceEventId": "evt_35ab68f5b0314cab80299f60d2af0bf3",
+  "extractionEventId": "evt_1e1b5fe65b0f4481b265d8b68875e3b6",
+  "extractionRangeUtf16": [
+    7604,
+    7663
+  ],
+  "originalExcerptSha256": "a0b47b3902045ad50a8a484e356e206ea420c18703ed1fbc7089285373275d8c",
+  "passageSha256": "a0b47b3902045ad50a8a484e356e206ea420c18703ed1fbc7089285373275d8c",
+  "question": "What does the form say the signer swears or affirms?",
+  "passage": "I swear or affirm the above statements are correct and true"
+}

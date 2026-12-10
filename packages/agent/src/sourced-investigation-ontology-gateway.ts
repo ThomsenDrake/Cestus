@@ -47,6 +47,26 @@ function reportsStatement(subjectRef: string | undefined, predicate: string, sou
 
 export class InvalidSourcedClaimError extends Error {}
 
+function findSupportingQuote(passage: string, quote: string) {
+  const whitespace = /\p{White_Space}+/gu;
+  const normalizedQuote = quote.replace(whitespace, " ").replace(/^ | $/g, "");
+  if (!normalizedQuote) return undefined;
+  const collapsed: { index: number; removed: number }[] = [];
+  let removed = 0;
+  const normalizedPassage = passage.replace(whitespace, (run: string, offset: number) => {
+    const index = offset - removed;
+    removed += run.length - 1;
+    collapsed.push({ index, removed });
+    return " ";
+  });
+  const start = normalizedPassage.indexOf(normalizedQuote);
+  if (start < 0 || normalizedPassage.indexOf(normalizedQuote, start + 1) !== -1) return undefined;
+  const sourceOffset = (index: number) => index + (collapsed.findLast(run => run.index < index)?.removed ?? 0);
+  const startUtf16 = sourceOffset(start);
+  const endUtf16 = sourceOffset(start + normalizedQuote.length);
+  return { quote: passage.slice(startUtf16, endUtf16), startUtf16, endUtf16 };
+}
+
 export const sourcedGraphReviewTool = Object.freeze({
   name: "select_graph_review_target",
   description: "Select one offered assertion for human review. Supply assertion fields only for a propose choice.",
@@ -208,9 +228,9 @@ export async function prepareSourcedInvestigationOntologyActions(input: {
       const { subjectRef, grounding, ...assertion } = args.assertion!;
       const passages = approvedPassages?.filter(entry => entry.evidenceId === target.evidence.payload.evidenceId);
       const passage = passages?.length === 1 ? passages[0]!.passage : undefined;
-      const startUtf16 = passage?.indexOf(grounding.quote) ?? -1;
-      if (passage === undefined || startUtf16 < 0 || passage.indexOf(grounding.quote, startUtf16 + 1) !== -1) {
-        throw new InvalidSourcedClaimError("The supporting quote must occur verbatim and uniquely in the selected passage.");
+      const sourceQuote = passage === undefined ? undefined : findSupportingQuote(passage, grounding.quote);
+      if (sourceQuote === undefined) {
+        throw new InvalidSourcedClaimError("The supporting quote must occur verbatim and uniquely in the selected passage, ignoring whitespace differences.");
       }
       if (grounding.claimKind === "reported-statement") {
         if (!grounding.sourceActor?.trim() || grounding.asOfDate === null) {
@@ -222,7 +242,7 @@ export async function prepareSourcedInvestigationOntologyActions(input: {
       }
       const prepared = await new EvidenceReviewService({ ledger, now }).prepareAssertionCandidate({
         ...assertion,
-        grounding: { ...grounding, startUtf16, endUtf16: startUtf16 + grounding.quote.length },
+        grounding: { ...grounding, ...sourceQuote },
         ...(subjectRef === undefined ? {} : { subjectRef }),
         assertionId: `as_sourced_${digest(JSON.stringify([runId, target.evidence.id])).slice(0, 32)}`,
         evidenceId: target.evidence.payload.evidenceId,
