@@ -111,13 +111,37 @@ function hasUnqualifiedDollar(source: string, quote: string, dollarStart: number
   return found;
 }
 
-function unitGrounded(unit: string, quote: string): boolean {
+function unitPattern(unit: string): RegExp {
   const name = unit.toLowerCase();
-  if (name === "%" || name === "percent" || name === "percentage") return /%/.test(quote);
-  if (name === "hour" || name === "hours") return /\bhours?\b/i.test(quote);
-  if (name === "day" || name === "days") return /\bdays?\b/i.test(quote);
-  if (name === "per-diem" || name === "per diem") return /per[-\s]diem/i.test(quote);
-  return quote.toLowerCase().includes(name);
+  if (name === "%" || name === "percent" || name === "percentage") return /%|\bpercent(?:age)?\b/gi;
+  if (name === "hour" || name === "hours") return /\bhours?\b/gi;
+  if (name === "day" || name === "days") return /\bdays?\b/gi;
+  if (name === "per-diem" || name === "per diem") return /\bper[-\s]diem\b/gi;
+  return new RegExp(name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi");
+}
+
+/** The unit belongs to the nearest exact number, not to every number in the quote. */
+function unitAttached(unit: string, quote: string, token: { start: number; end: number }): boolean {
+  const tokens = findQuotedExactNumbers(quote);
+  for (const match of quote.matchAll(unitPattern(unit))) {
+    const start = match.index ?? -1;
+    if (start < 0) continue;
+    const span = { start, end: start + match[0].length };
+    let best: { start: number; end: number } | undefined;
+    let bestDistance = Number.POSITIVE_INFINITY;
+    for (const candidate of tokens) {
+      if (candidate.end > span.start && candidate.start < span.end) continue;
+      const distance = candidate.end <= span.start ? span.start - candidate.end : candidate.start - span.end;
+      const beforeUnit = candidate.end <= span.start;
+      const bestBefore = best !== undefined && best.end <= span.start;
+      if (distance < bestDistance || (distance === bestDistance && beforeUnit && !bestBefore)) {
+        best = candidate;
+        bestDistance = distance;
+      }
+    }
+    if (best?.start === token.start && best.end === token.end) return true;
+  }
+  return false;
 }
 
 function twoDigitYear(year: string): string {
@@ -125,8 +149,12 @@ function twoDigitYear(year: string): string {
 }
 
 export function matchGroundedValue(value: Exclude<KnowledgeValue, { type: "entity" }>, quote: string, usDateOrder: boolean, source = quote): GroundingNormalization[] | undefined {
-  if (value.type === "number" && value.unit && !quote.includes(value.unit) && unitGrounded(value.unit, quote) &&
-    findQuotedExactNumbers(quote).some((token) => token.value === value.value)) return [];
+  if (value.type === "number" && value.unit !== undefined) {
+    const unit = value.unit;
+    const attached = findQuotedExactNumbers(quote).some((token) => token.value === value.value && unitAttached(unit, quote, token));
+    if (attached) return [];
+    if (unit !== "USD") return undefined;
+  }
   if (isKnowledgeValueGrounded(value, quote)) return [];
   if (value.type === "string") return matchGroundedText(value.value, quote);
   if (value.type === "number" && value.unit === "USD") {

@@ -9,7 +9,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { FileBlobStore } from "../../ontology/src/blob-store.js";
 import { SQLiteEventLedger } from "../../ontology/src/sqlite-event-ledger.js";
 import { KnowledgeService } from "../../ontology/src/knowledge-service.js";
-import { createDocumentProcessingService } from "../src/document-processing.js";
+import { createDocumentProcessingService, extractionJsonSchema } from "../src/document-processing.js";
 import { handleDocumentProcessingHttpRoute } from "../src/document-processing-http-routes.js";
 import { investigationVocabulary } from "../../ontology/src/knowledge-contracts.js";
 import { documentProcessingFailureDiagnosticSchema } from "../../ontology/src/document-processing-contracts.js";
@@ -22,17 +22,26 @@ const cleanup: (() => Promise<unknown>)[] = [];
 afterEach(async () => { for (const fn of cleanup.splice(0).reverse()) await fn(); });
 
 // The loopback endpoint is a protocol fixture, never live-provider acceptance.
-async function fixture(options: { delay?: number; timeout?: number; content?: string; passage?: string; additionalPassages?: ResolvedDocumentSelection["passages"]; coverage?: ResolvedDocumentSelection["pdfCoverage"]; usage?: { prompt_tokens: number; completion_tokens: number }; respond?: (response: ServerResponse) => void } = {}) {
+function objectsMissingAdditionalPropertiesFalse(value: unknown, path = "$"): string[] {
+  if (Array.isArray(value)) return value.flatMap((item, index) => objectsMissingAdditionalPropertiesFalse(item, `${path}[${index}]`));
+  if (typeof value !== "object" || value === null) return [];
+  const record = value as Record<string, unknown>;
+  const missing = record.type === "object" && record.additionalProperties !== false ? [path] : [];
+  return missing.concat(Object.entries(record).flatMap(([key, child]) => key === "additionalProperties" ? [] : objectsMissingAdditionalPropertiesFalse(child, `${path}.${key}`)));
+}
+
+async function fixture(options: { delay?: number; timeout?: number; content?: string; contents?: string[]; passage?: string; additionalPassages?: ResolvedDocumentSelection["passages"]; coverage?: ResolvedDocumentSelection["pdfCoverage"]; usage?: { prompt_tokens: number; completion_tokens: number }; respond?: (response: ServerResponse) => void } = {}) {
   let requests = 0;
   let lastBody = "";
   const server: Server = createServer((request, response) => {
-    requests++;
+    const requestIndex = requests++;
     request.on("data", (chunk: Buffer) => { lastBody += chunk.toString(); });
     request.on("end", () => {
       const send = () => {
         if (options.respond) { options.respond(response); return; }
+        const content = options.contents?.[requestIndex] ?? options.content ?? JSON.stringify({ summary: "The violet bridge was closed.", citations: [{ passageIndex: 0, quote: "violet bridge" }] });
         response.setHeader("content-type", "application/json");
-        response.end(JSON.stringify({ choices: [{ message: { content: options.content ?? JSON.stringify({ summary: "The violet bridge was closed.", citations: [{ passageIndex: 0, quote: "violet bridge" }] }) } }], usage: options.usage ?? { prompt_tokens: 100, completion_tokens: 40 } }));
+        response.end(JSON.stringify({ choices: [{ message: { content } }], usage: options.usage ?? { prompt_tokens: 100, completion_tokens: 40 } }));
       };
       if (options.delay) { const timer = setTimeout(send, options.delay); timer.unref(); } else send();
     });
@@ -65,7 +74,13 @@ async function fixture(options: { delay?: number; timeout?: number; content?: st
     CESTUS_DOCUMENT_PROVIDER_OUTPUT_USD_PER_MILLION: "2"
   };
   const dependencies = { ledger, derivativeStore, env, workspaceId: "workspace_synthetic", timeoutMs: options.timeout ?? 2000,
-    resolveSelection: async () => { if (!allowed) throw new Error("Denied"); return structuredClone(resolved); } };
+    resolveSelection: async (requested?: { passageIndexes: number[] }) => {
+      if (!allowed) throw new Error("Denied");
+      const indexes = requested?.passageIndexes ?? resolved.passages.map((passage) => passage.index);
+      const passages = indexes.map((index) => resolved.passages.find((passage) => passage.index === index));
+      if (passages.some((passage) => passage === undefined)) throw new Error("Denied");
+      return structuredClone({ ...resolved, passages: passages as ResolvedDocumentSelection["passages"] });
+    } };
   const service = createDocumentProcessingService(dependencies);
   return { service, ledger, ledgerPath, env, dependencies,
     reopenLedger: () => { ledger.close(); ledger = new SQLiteEventLedger(ledgerPath); dependencies.ledger = ledger; },
@@ -437,6 +452,35 @@ describe("bounded external document processing (synthetic loopback protocol test
 
 
 describe("schema-aware knowledge extraction through synthetic loopback transport", () => {
+  it("sends a strict extraction schema that closes every object", () => {
+    expect(objectsMissingAdditionalPropertiesFalse(extractionJsonSchema.schema)).toEqual([]);
+  });
+
+  it.each([
+    ["an extra key", { proposals: [], unexpected: true }],
+    ["more than 40 proposals", { proposals: Array.from({ length: 41 }, () => ({ kind: "note" })) }]
+  ])("keeps the other windows' proposals when one envelope has %s", async (_label, bad) => {
+    const good = { proposals: [{ kind: "entity", predicate: "name", value: { type: "string", value: "Violet Agency" }, mentionId: "actor", entityType: "agency", citations: [{ passageIndex: 0, quote: "Violet Agency" }] }] };
+    const f = await fixture({
+      passage: "Violet Agency",
+      additionalPassages: [{ index: 1, text: "Unrelated window.", locator: { kind: "text", block: 2, start: 0, end: 18 } }],
+      contents: [JSON.stringify(good), JSON.stringify(bad)]
+    });
+    const preview = await f.service.preview({
+      operation: "knowledge-extraction.v1",
+      selection,
+      windowIndexes: [[0], [1]],
+      budgetUsd: 1
+    }, actor);
+    expect(preview.manifest.windows).toHaveLength(2);
+    await f.service.approve({ manifestHash: preview.manifestHash }, actor);
+    expect(await f.service.run(preview.invocationId, actor)).toMatchObject({ state: "completed" });
+    expect(f.requestCount()).toBe(2);
+    const stored = await f.service.output(preview.invocationId, actor) as { output: { proposals: { kind: string }[]; quarantined?: { code: string; proposalIndex?: number }[] } };
+    expect(stored.output.proposals.some((proposal) => proposal.kind === "entity")).toBe(true);
+    expect(stored.output.quarantined).toEqual(expect.arrayContaining([expect.objectContaining({ code: "output-schema", proposalIndex: 1 })]));
+  });
+
   const entity = { kind: "entity", predicate: "name", value: { type: "string", value: "Violet Agency" }, mentionId: "actor", entityType: "agency", citations: [{ passageIndex: 0, quote: "Violet Agency" }] };
   it.each([
     ["numeric currency formatting", { type: "number", value: 1234.5 }, "$1,234.50", "completed"],
