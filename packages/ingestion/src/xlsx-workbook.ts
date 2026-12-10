@@ -32,6 +32,7 @@ export function readXlsxSheets(content: Buffer): XlsxSheetGrid[] {
   if (workbook === undefined || relationships === undefined) throw new XlsxReadError("unsupported");
   const shared = sharedStrings(textAt(entries, "xl/sharedStrings.xml") ?? "");
   const dateStyles = dateStyleIndexes(textAt(entries, "xl/styles.xml"));
+  const date1904 = /<workbookPr\b[^>]*\bdate1904="(?:1|true)"/i.test(workbook);
   const sheets = [...workbook.matchAll(/<sheet\b[^>]*\/?>/g)].map((match) => {
     const tag = match[0] ?? "";
     const relationshipId = /\br:id="([^"]+)"/.exec(tag)?.[1];
@@ -78,7 +79,7 @@ export function readXlsxSheets(content: Buffer): XlsxSheetGrid[] {
       }
       if (cached !== null || inline !== null) {
         let text = cachedText(type, cached?.[1], inline?.[1], shared);
-        if (dateStyles.has(style) && type !== "s" && type !== "inlineStr") text = excelSerialToIso(text) ?? text;
+        if (dateStyles.has(style) && (type === undefined || type === "n")) text = excelSerialToIso(text, date1904) ?? text;
         if (text.length === 0) continue;
         cells.push({ row, column, text });
       }
@@ -108,7 +109,7 @@ function sharedStrings(xml: string): string[] {
   return [...xml.matchAll(/<si\b[^>]*>([\s\S]*?)<\/si>/g)].map((item) => [...(item[1] ?? "").matchAll(/<t\b[^>]*>([\s\S]*?)<\/t>/g)].map((text) => decodeXml(text[1] ?? "")).join(""));
 }
 
-const builtInDateFormatIds = new Set([14, 15, 16, 17, 18, 19, 20, 21, 22, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 45, 46, 47, 50, 51, 52, 53, 54, 55, 56, 57, 58]);
+const builtInDateFormatIds = new Set([14, 15, 16, 17, 22, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 50, 51, 52, 53, 54, 55, 56, 57, 58]);
 
 function dateStyleIndexes(styles: string | undefined): Set<number> {
   const indexes = new Set<number>();
@@ -123,18 +124,28 @@ function dateStyleIndexes(styles: string | undefined): Set<number> {
   for (const [index, format] of [...cellFormats.matchAll(/<xf\b([^>]*)\/?>/g)].entries()) {
     const id = Number(/(?:^|\s)numFmtId="(\d+)"/.exec(format[1] ?? "")?.[1]);
     const code = custom.get(id);
-    const stripped = code?.replace(/"[^"]*"/g, "").replace(/\[[^\]]*\]/g, "") ?? "";
-    const customDate = code !== undefined && /[yd]/i.test(stripped) && !/^[#0?.,\s]+$/.test(stripped);
+    const customDate = code !== undefined && isDateFormatCode(code);
     if (customDate || (code === undefined && builtInDateFormatIds.has(id))) indexes.add(index);
   }
   return indexes;
 }
 
-function excelSerialToIso(raw: string): string | undefined {
+function isDateFormatCode(code: string): boolean {
+  const stripped = code
+    .replace(/"[^"]*"/g, "")
+    .replace(/\[[^\]]*\]/g, "")
+    .replace(/\\./g, "")
+    .replace(/\b(?:USD|CAD|JPY)\b/gi, "");
+  return /(?:yyyy|yy|dd|mmm|m\/d|d\/m)/i.test(stripped);
+}
+
+function excelSerialToIso(raw: string, date1904: boolean): string | undefined {
   if (!/^\d+(?:\.\d+)?$/.test(raw)) return undefined;
   const whole = Math.floor(Number(raw));
-  if (!Number.isSafeInteger(whole) || whole < 1 || whole > 2_958_465) return undefined;
-  const date = new Date(Date.UTC(1899, 11, 30) + whole * 86_400_000);
+  if (!Number.isSafeInteger(whole) || whole < 0 || whole > 2_958_465) return undefined;
+  if (!date1904 && (whole < 1 || whole === 60)) return undefined;
+  const epoch = date1904 ? Date.UTC(1904, 0, 1) : whole < 60 ? Date.UTC(1899, 11, 31) : Date.UTC(1899, 11, 30);
+  const date = new Date(epoch + whole * 86_400_000);
   const month = String(date.getUTCMonth() + 1).padStart(2, "0");
   const day = String(date.getUTCDate()).padStart(2, "0");
   return `${date.getUTCFullYear()}-${month}-${day}`;
