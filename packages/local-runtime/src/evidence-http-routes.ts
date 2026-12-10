@@ -19,7 +19,7 @@ import { GovernanceService } from "../../ontology/src/governance-service.js";
 import type { LocalRuntimeRequest, LocalRuntimeResponse } from "./http-handler.js";
 import type { MountedWorkspace } from "../../ingestion/src/mount-contract.js";
 import type { WorkspaceProjectionSync } from "./knowledge-http-routes.js";
-import { authorizeEvidence, createEvidenceExcerptCopy, EvidenceContentError, readEvidenceContent, readEvidenceOriginal, searchEvidence } from "./evidence-content.js";
+import { authorizeEvidence, EvidenceContentError, readEvidenceContent, readEvidenceOriginal, searchEvidence } from "./evidence-content.js";
 
 const proposalTextSchema = z.string().min(1).refine(
   (value) => !containsCredentialShapedEvidenceText(value),
@@ -98,17 +98,6 @@ export async function handleEvidenceHttpRoute(
 ): Promise<LocalRuntimeResponse | undefined> {
   const url = new URL(input.request.url, "http://localhost");
   const path = url.pathname;
-  if (input.request.method === "POST" && path === "/api/evidence/excerpt-copies") {
-    if (!input.mountedWorkspace) return json(503, { ok: false, message: "Mount a portable workspace to create excerpts." });
-    const body = parseJsonBody(input.request.body);
-    let copy: Awaited<ReturnType<typeof createEvidenceExcerptCopy>>;
-    try {
-      copy = await createEvidenceExcerptCopy(input.mountedWorkspace, input.actor, body.ok ? body.value : undefined);
-    } catch (error) {
-      return json(error instanceof EvidenceContentError ? error.status : 409, { ok: false, message: error instanceof EvidenceContentError ? error.message : "The excerpt copy could not be created safely." });
-    }
-    return json(201, { ok: true, ...copy, ...(await evidenceProjectionStatus(input)) });
-  }
   const contentRoute = /^\/api\/evidence\/(ev_[A-Za-z0-9_-]+)\/(content|original)$/.exec(path);
   if (input.request.method === "GET" && (contentRoute || path === "/api/evidence/search")) {
     if (!input.mountedWorkspace) return json(503, { ok: false, message: "Mount a portable workspace to read and search documents." });

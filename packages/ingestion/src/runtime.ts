@@ -723,7 +723,13 @@ async function executeLocalParse(workspace: MountedWorkspace, job: IngestionPars
     let content: Buffer;
     try { content = await workspace.blobStore.get(evidence.contentHash as `sha256:${string}`); } catch { throw new ExtractionFailure("storage", true); }
     if (`sha256:${createHash("sha256").update(content).digest("hex")}` !== evidence.contentHash) throw new ExtractionFailure("storage", true);
-    const artifact = await extractDocument({ evidenceId: job.evidenceId, extractionId: job.parseJobId, sourceContentHash: evidence.contentHash, mediaType: evidence.mediaType, content });
+    const sheetLabel = evidence.mediaType === "text/csv" || evidence.mediaType === "application/csv"
+      ? csvFileLabel(projection, job.evidenceId, evidence.source.label)
+      : undefined;
+    const artifact = await extractDocument({
+      evidenceId: job.evidenceId, extractionId: job.parseJobId, sourceContentHash: evidence.contentHash,
+      mediaType: evidence.mediaType, content, ...(sheetLabel === undefined ? {} : { sheetLabel })
+    });
     await assertLocalProcessingAllowed(workspace, job.evidenceId);
     await parser.completeExtraction(input, artifact);
   } catch (error) {
@@ -731,6 +737,19 @@ async function executeLocalParse(workspace: MountedWorkspace, job: IngestionPars
     if ((await projectionFor(workspace)).parseJobs.get(job.parseJobId)?.state === "succeeded") return;
     await parser.failParseJob({ ...input, message: error instanceof ExtractionFailure ? error.message : extractionFailureMessages.interrupted, retryable: error instanceof ExtractionFailure ? error.retryable : true });
   }
+}
+
+function csvFileLabel(projection: IngestionProjection, evidenceId: string, fallback: string): string {
+  const names: string[] = [];
+  for (const link of projection.evidenceLinks.values()) {
+    if (link.evidenceId !== evidenceId) continue;
+    for (const occurrenceId of link.occurrenceIds) {
+      const base = projection.occurrencesById.get(occurrenceId)?.sourcePath.split(/[\\/]/).filter(Boolean).at(-1);
+      if (base) names.push(base);
+    }
+  }
+  names.sort();
+  return names[0] ?? fallback;
 }
 
 async function assertLocalProcessingAllowed(workspace: MountedWorkspace, evidenceId: string): Promise<void> {

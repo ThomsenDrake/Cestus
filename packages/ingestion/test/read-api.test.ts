@@ -320,8 +320,18 @@ describe("ingestion read API", () => {
     });
   });
 
+  it("shows governance rationale that only uses ordinary words such as secret-bearing", () => {
+    const rationale = "Public posting; no secret-bearing material observed.";
+    const classification: KnowledgeEvent = {
+      ...classifiedEvent,
+      payload: { ...classifiedEvent.payload, tags: [{ tag: "public_safe", confidence: 0.99, rationale }] }
+    };
+    const dto = buildEvidenceWorkspaceDto([...goldenIngestionLedgerEvents, evidenceIngestedEvent, classification]);
+    expect(dto.items[0]?.governanceTags[0]?.rationale).toBe(rationale);
+    expect(dto.diagnostics.some(diagnostic => diagnostic.code === "secret-safety")).toBe(false);
+  });
+
   it.each([
-    "Public posting; no secret-bearing material observed.",
     "ghp_syntheticRationale123"
   ])("keeps evidence usable while withholding flagged governance rationale: %s", (rationale) => {
     const classification: KnowledgeEvent = {

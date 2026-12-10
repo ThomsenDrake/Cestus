@@ -397,22 +397,39 @@ function containsCredentialShapedQuote(quote: string): boolean {
     canonicalCredentialShapedPattern.test(quote.replace(standaloneProseSecretPattern, " "));
 }
 
+const credentialKeyword = /(?:api[\s._-]*key|access[\s._-]*token|refresh[\s._-]*token|client[\s._-]*secret|authorization|password|(?<![\w.-])bearer|(?<![\w.-])token|(?<![\w.-])secret|(?<![\w.-])oauth|(?<![\w.-])credential)(?![\w.-])/gi;
+const valuedKeyword = /^(?:api[\s._-]*key|access[\s._-]*token|refresh[\s._-]*token|client[\s._-]*secret|password)$/i;
+
+function credentialAssignments(value: string): { start: number; end: number }[] {
+  const regions: { start: number; end: number }[] = [];
+  for (const match of value.matchAll(credentialKeyword)) {
+    const after = value.slice(match.index + match[0].length);
+    const assigned = /^["']?\s*[:=]/.test(after);
+    const token = /^\s+(\S+)/.exec(after)?.[1] ?? "";
+    const valued = valuedKeyword.test(match[0]) && token.length >= 8 && /[\d_./+=-]/.test(token);
+    if (!assigned && !valued) continue;
+    let end = match.index + match[0].length;
+    while (end < value.length && !/[\r\n\u0085\u2028\u2029]/u.test(value[end]!)) end += 1;
+    regions.push({ start: match.index, end });
+  }
+  return regions;
+}
+
 export function containsCredentialShapedEvidenceText(value: string): boolean {
-  return canonicalCredentialShapedPattern.test(value) || commonSecretValuePattern.test(value);
+  return commonSecretValuePattern.test(value) ||
+    /-----BEGIN [A-Z ]*PRIVATE KEY-----/i.test(value) ||
+    credentialAssignments(value).length > 0;
 }
 
 export function credentialShapedEvidenceRegions(value: string): { start: number; end: number }[] {
-  const regions: { start: number; end: number }[] = [];
-  for (const match of value.matchAll(new RegExp(canonicalCredentialShapedPattern.source, "gi"))) {
-    let end = match.index + match[0].length;
-    const previous = regions.at(-1);
-    if (previous && previous.end >= end) continue;
-    while (end < value.length && !/[\r\n\u0085\u2028\u2029]/u.test(value[end]!)) end += 1;
-    if (previous && previous.end > match.index) previous.end = end;
-    else regions.push({ start: match.index, end });
-  }
+  const regions = credentialAssignments(value);
   for (const match of value.matchAll(new RegExp(commonSecretValuePattern.source, "gi"))) {
     regions.push({ start: match.index, end: match.index + match[0].length });
+  }
+  for (const match of value.matchAll(/-----BEGIN [A-Z ]*PRIVATE KEY-----/gi)) {
+    let end = match.index + match[0].length;
+    while (end < value.length && !/[\r\n\u0085\u2028\u2029]/u.test(value[end]!)) end += 1;
+    regions.push({ start: match.index, end });
   }
   return regions;
 }

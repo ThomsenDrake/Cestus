@@ -7,9 +7,9 @@ describe("bounded actual local extraction", () => {
   it("keeps stable text spans and CSV cell coordinates", async () => {
     const text = await extractDocument({ ...base, mediaType: "text/plain", content: Buffer.from("first\n\nThe hidden phrase is here.") });
     expect(text.passages[1]).toEqual({ locator: { kind: "text", block: 2, start: 7, end: 33 }, text: "The hidden phrase is here." });
-    const csv = await extractDocument({ ...base, mediaType: "text/csv", content: Buffer.from('name,note\r\nA,"quoted, cell"\r\nB,"two\nlines"') });
-    expect(csv.passages).toContainEqual({ locator: { kind: "csv", row: 2, column: 2 }, text: "quoted, cell" });
-    expect(csv.passages).toContainEqual({ locator: { kind: "csv", row: 3, column: 2 }, text: "two\nlines" });
+    const csv = await extractDocument({ ...base, mediaType: "text/csv", sheetLabel: "notes.csv", content: Buffer.from('name,note\r\nA,"quoted, cell"\r\nB,"two\nlines"') });
+    expect(csv.passages).toContainEqual(expect.objectContaining({ locator: expect.objectContaining({ kind: "csv", sheet: "notes.csv", row: 2 }), text: "name: A\nnote: quoted, cell" }));
+    expect(csv.passages).toContainEqual(expect.objectContaining({ locator: expect.objectContaining({ kind: "csv", sheet: "notes.csv", row: 3 }), text: "name: B\nnote: two\nlines" }));
   });
   it("extracts real PDF bytes with page locators", async () => {
     const result = await extractDocument({ ...base, mediaType: "application/pdf", content: syntheticPdf(["Page one", "Needle behind the harbor"]) });
@@ -36,16 +36,18 @@ describe("bounded actual local extraction", () => {
       "xl/workbook.xml": `<?xml version="1.0"?><workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Rates" sheetId="1" r:id="rId1"/></sheets></workbook>`,
       "xl/_rels/workbook.xml.rels": `<?xml version="1.0"?><Relationships><Relationship Id="rId1" Type="worksheet" Target="worksheets/sheet1.xml"/></Relationships>`,
       "xl/sharedStrings.xml": `<?xml version="1.0"?><sst><si><t>Housing per diem</t></si></sst>`,
-      "xl/worksheets/sheet1.xml": `<?xml version="1.0"?><worksheet><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1"><f>1+1</f><v>5</v></c><c r="C1"><f>1+1</f></c></row></sheetData></worksheet>`
+      "xl/worksheets/sheet1.xml": `<?xml version="1.0"?><worksheet><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="inlineStr"><is><t>amount</t></is></c></row><row r="2"><c r="A2"><v>9</v></c><c r="B2"><f>1+1</f><v>5</v></c><c r="C2"><f>1+1</f></c></row></sheetData></worksheet>`
     };
     const content = Buffer.from(zipSync(Object.fromEntries(Object.entries(files).map(([name, xml]) => [name, strToU8(xml)]))));
     const result = await extractDocument({ ...base, mediaType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", content });
     expect(result.format).toBe("xlsx");
     expect(result.passages).toEqual([
-      { locator: { kind: "xlsx", sheet: 1, row: 1, column: 1, valueView: "cached" }, text: "Housing per diem" },
-      { locator: { kind: "xlsx", sheet: 1, row: 1, column: 2, valueView: "cached" }, text: "5" }
+      expect.objectContaining({
+        locator: expect.objectContaining({ kind: "xlsx", sheet: "Rates", headerRow: 1, row: 2, omittedColumns: [3] }),
+        text: "Housing per diem: 9\namount: 5"
+      })
     ]);
-    expect(result.passages.map((passage) => passage.text)).not.toContain("2");
+    expect(result.text).not.toContain("\n2");
     expect(result.passages.some((passage) => passage.text === "")).toBe(false);
     const formulasOnly = Buffer.from(zipSync({
       "xl/workbook.xml": strToU8(`<?xml version="1.0"?><workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Rates" sheetId="1" r:id="rId1"/></sheets></workbook>`),
@@ -60,6 +62,49 @@ describe("bounded actual local extraction", () => {
   it("leaves an image unparsed until Mistral OCR is approved for that file", async () => {
     const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==", "base64");
     await expect(extractDocument({ ...base, mediaType: "image/png", content: png })).rejects.toMatchObject({ message: expect.stringContaining("no local parser") });
+  });
+  it("keeps one header-bound passage per data row and the sheet name", async () => {
+    const csv = await extractDocument({
+      ...base,
+      mediaType: "text/csv",
+      sheetLabel: "roster.csv",
+      content: Buffer.from('name,county\r\nAda,Orange\r\nBea,"two\nlines"\r\n,\r\n')
+    });
+    expect(csv.passages).toEqual([
+      {
+        locator: {
+          kind: "csv", sheet: "roster.csv", headerRow: 1, row: 2, columnStart: 1, columnEnd: 2,
+          headers: ["name", "county"], omittedColumns: [],
+          cells: [{ column: 1, header: "name", value: "Ada" }, { column: 2, header: "county", value: "Orange" }]
+        },
+        text: "name: Ada\ncounty: Orange"
+      },
+      {
+        locator: {
+          kind: "csv", sheet: "roster.csv", headerRow: 1, row: 3, columnStart: 1, columnEnd: 2,
+          headers: ["name", "county"], omittedColumns: [],
+          cells: [{ column: 1, header: "name", value: "Bea" }, { column: 2, header: "county", value: "two\nlines" }]
+        },
+        text: "name: Bea\ncounty: two\nlines"
+      }
+    ]);
+    const files: Record<string, string> = {
+      "xl/workbook.xml": `<?xml version="1.0"?><workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Roster" sheetId="1" r:id="rId1"/><sheet name="Rates" sheetId="2" r:id="rId2"/></sheets></workbook>`,
+      "xl/_rels/workbook.xml.rels": `<?xml version="1.0"?><Relationships><Relationship Id="rId1" Type="worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="worksheet" Target="worksheets/sheet2.xml"/></Relationships>`,
+      "xl/worksheets/sheet1.xml": `<?xml version="1.0"?><worksheet><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>name</t></is></c><c r="B1" t="inlineStr"><is><t>county</t></is></c></row><row r="2"><c r="A2" t="inlineStr"><is><t>Ada</t></is></c><c r="B2"><f>1+1</f></c></row></sheetData></worksheet>`,
+      "xl/worksheets/sheet2.xml": `<?xml version="1.0"?><worksheet><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>rate</t></is></c></row><row r="3"><c r="A3"><v>5</v></c></row></sheetData></worksheet>`
+    };
+    const workbook = Buffer.from(zipSync(Object.fromEntries(Object.entries(files).map(([name, xml]) => [name, strToU8(xml)]))));
+    const xlsx = await extractDocument({ ...base, mediaType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", content: workbook });
+    expect(xlsx.passages.map(passage => passage.locator)).toEqual([
+      expect.objectContaining({ kind: "xlsx", sheet: "Roster", headerRow: 1, row: 2, omittedColumns: [2] }),
+      expect.objectContaining({ kind: "xlsx", sheet: "Rates", headerRow: 1, row: 3 })
+    ]);
+    expect(xlsx.passages[0]?.text).toBe("name: Ada");
+    expect(xlsx.passages[1]?.text).toBe("rate: 5");
+    expect(xlsx.text).not.toContain("2");
+    const tooMany = ["name", ...Array.from({ length: 100_001 }, () => "Ada")].join("\n");
+    await expect(extractDocument({ ...base, mediaType: "text/csv", sheetLabel: "big.csv", content: Buffer.from(tooMany) })).rejects.toMatchObject({ code: "limit" });
   });
   it("fails closed on invalid UTF8, incomplete CSV, corrupt PDFs and unsupported formats", async () => {
     for (const [mediaType, content] of [["text/plain", Buffer.from([0xff])], ["text/csv", Buffer.from('a,"unclosed')], ["application/pdf", Buffer.from("%PDF-1.4 broken")], ["application/octet-stream", Buffer.from("binary")]] as const) {
