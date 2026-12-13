@@ -156,32 +156,28 @@ export async function findCrossAgencyBridges(scope: InvestigativeReadScope, quer
     const matches = kinds.map(kind => query.value === undefined ? Predicate.eq("kind", kind) : Predicate.and([
       Predicate.eq("kind", kind), Predicate.eq("normalizedValue", normalizeBridgeValue(kind, query.value))
     ]));
-    const candidates = graph.start(investigativeBridgeLabel)
-      .where(Predicate.isIn("authorityId", eligibleAuthorities))
-      .where(matches.length === 1 ? matches[0]! : Predicate.or(matches));
     const verify = bridgeVerifier(scope, events, graph.hidden, knowledge);
     const groups = new Map<string, { kind: BridgeKind; normalizedValue: string; sources: BridgeSource[] }>();
-    let after: string | undefined;
-    while (eligibleAuthorities.length) {
-      const start = after === undefined ? candidates : candidates.where(Predicate.gt("stableKey", after));
-      const batch = readBatch().varAs("bridges", ordered(start, rowBudget + 1).valueMap()).returning(["bridges"]);
+    if (eligibleAuthorities.length) {
+      const candidates = graph.start(investigativeBridgeLabel)
+        .where(Predicate.isIn("authorityId", eligibleAuthorities))
+        .where(matches.length === 1 ? matches[0]! : Predicate.or(matches));
+      const batch = readBatch().varAs("bridges", ordered(candidates, rowBudget + 1).valueMap()).returning(["bridges"]);
       const rows = decode(await scope.client.executeRead(batch), "bridges", scope, investigativeBridgeLabel, rowBudget + 1);
-      for (const row of rows.slice(0, rowBudget)) {
-        const key = JSON.stringify([row.properties.kind, row.properties.normalizedValue]);
-        const candidate = await verify(row, rowBudget - (groups.get(key)?.sources.length ?? 0));
+      if (rows.length > rowBudget) throw new Error("Bridge query exceeds the source budget; narrow it by normalized value.");
+      let remainingSources = rowBudget;
+      for (const row of rows) {
+        const candidate = await verify(row, remainingSources);
         if (candidate === undefined) continue;
         const { kind, normalizedValue, sources } = candidate;
         if (query.acceptedOnly && sources.some(source => source.reviewState !== "accepted"))
           throw new Error("Helix bridge is outside the requested review state.");
+        remainingSources -= sources.length;
+        const key = JSON.stringify([kind, normalizedValue]);
         const group = groups.get(key) ?? { kind, normalizedValue, sources: [] };
         for (const source of sources) group.sources.push(source);
         groups.set(key, group);
       }
-      if (rows.length <= rowBudget) break;
-      const next = rows[rowBudget - 1]!.stableKey;
-      if (next === rows[rowBudget]!.stableKey || next === after)
-        throw new Error("Helix bridge page has ambiguous stable keys.");
-      after = next;
     }
     const hits = [...groups.values()].filter(group =>
       new Set(group.sources.map(source => source.agencyId)).size >= 2)
