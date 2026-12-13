@@ -12,6 +12,7 @@ import {
   type AppendOptions,
   type EventLedger,
   type IndexedKnowledgeEvent,
+  type KnowledgeReviewSnapshot,
   type LedgerTail
 } from "./event-ledger.js";
 
@@ -311,6 +312,35 @@ export class SQLiteEventLedger implements PrecommitGuardedEventLedger {
       .all() as unknown as StoredEventRow[];
 
     return rows.map((row) => this.eventFromRow(row));
+  }
+
+  async readKnowledgeReviewSnapshot(decisionStream: string): Promise<KnowledgeReviewSnapshot> {
+    this.db.exec("BEGIN");
+    try {
+      const ids = this.db.prepare("SELECT id FROM ontology_events ORDER BY global_sequence ASC");
+      let lastEventId = "empty";
+      const digest = createHash("sha256");
+      const ordinals = new Map<string, number>();
+      for (const row of ids.iterate()) {
+        if (ordinals.size) digest.update("\n");
+        lastEventId = String(row.id);
+        digest.update(lastEventId);
+        ordinals.set(lastEventId, ordinals.size);
+      }
+      const rows = this.db.prepare(`
+        SELECT id, type, version, stream_id, stream_sequence, context_json, payload_json
+        FROM ontology_events
+        WHERE type NOT IN ('document.processing.previewed', 'document.processing.approved', 'document.processing.state.changed')
+          OR stream_id = ?
+        ORDER BY global_sequence ASC
+      `).all(decisionStream) as unknown as StoredEventRow[];
+      const entries = rows.map(row => ({ ordinal: ordinals.get(row.id)!, event: this.eventFromRow(row) }));
+      this.db.exec("COMMIT");
+      return { revision: ordinals.size, lastEventId, logDigest: `sha256:${digest.digest("hex")}`, entries };
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
   }
 
   async readTail(revision: number, expectedPrefix: { lastEventId: string; logDigest: string }): Promise<LedgerTail> {

@@ -33,6 +33,9 @@ export function humanIngestionMountResolver(
       append(event, options) { assertCurrent(); return handle.ledger.append(event, options); },
       readAll() { assertCurrent(); return ledger.readAll(); },
       readStream(id) { assertCurrent(); return ledger.readStream(id); },
+      ...(ledger.readKnowledgeReviewSnapshot ? { readKnowledgeReviewSnapshot: (streamId) => {
+        assertCurrent(); return ledger.readKnowledgeReviewSnapshot!(streamId);
+      } } : {}),
       ...(ledger.readTail ? { readTail: (revision, expected) => {
         assertCurrent(); return ledger.readTail!(revision, expected);
       } } : {}),
