@@ -929,11 +929,21 @@ async function writeReplayDelta(
 ): Promise<HelixSyncResult> {
   const priorEntries = new Map(previous?.entries.map(entry => [replayKey(entry), JSON.stringify(entry)]));
   const delta = plan.entries.filter(entry => priorEntries.get(replayKey(entry)) !== JSON.stringify(entry));
-  const writes = await writer.writeBatch(delta);
+  const needsIndex = !hasWatermark || delta.some(entry => entry.kind === "text-span");
+  const writes = needsIndex ? await writer.writeBatch(delta) : await (async () => {
+    const updates = delta.filter(entry => priorEntries.has(replayKey(entry)));
+    const additions = delta.filter(entry => !priorEntries.has(replayKey(entry)));
+    const updated = await writer.writeBatch(updates);
+    const added = await writer.writeDelta(additions);
+    let updateIndex = 0;
+    let additionIndex = 0;
+    return delta.map(entry => priorEntries.has(replayKey(entry))
+      ? updated[updateIndex++]! : added[additionIndex++]!);
+  })();
   const nodesInserted = writes.filter((write, i) => write.inserted && delta[i]?.kind !== "edge").length;
   const nodesSuperseded = writes.filter(write => write.superseded).length;
   const edgesInserted = writes.filter((write, i) => write.inserted && delta[i]?.kind === "edge").length;
-  if (!hasWatermark || delta.some(entry => entry.kind === "text-span")) await writer.ensureTextIndexes();
+  if (needsIndex) await writer.ensureTextIndexes();
   await writer.appendWatermark(plan.watermark);
 
   return Object.freeze({

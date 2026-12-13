@@ -116,6 +116,9 @@ export interface HelixGraphTransport {
   insertEdge(input: InsertHelixEdgeInput): Promise<StoredHelixEdge>;
   insertFreshReplayNodes?(databaseName: string, entries: readonly FreshReplayNode[]): Promise<readonly StoredHelixNode[]>;
   insertFreshReplayEdges?(entries: readonly FreshReplayEdge[]): Promise<readonly StoredHelixEdge[]>;
+  insertNewDelta?(
+    databaseName: string, nodes: readonly FreshReplayNode[], edges: readonly InsertHelixEdgeInput[]
+  ): Promise<{ nodes: readonly StoredHelixNode[]; edges: readonly StoredHelixEdge[] } | undefined>;
   dropDatabase(databaseName: string): Promise<void>;
   dropSyntheticNode(databaseName: string, label: string, stableKey: string): Promise<void>;
   ensureNodeTextIndex(spec: NodeTextIndexSpec): Promise<void>;
@@ -512,6 +515,77 @@ export class HttpHelixGraphTransport implements HelixGraphTransport {
       }
       return stored;
     });
+  }
+
+  async insertNewDelta(databaseName: string, nodes: readonly FreshReplayNode[], edges: readonly InsertHelixEdgeInput[]) {
+    const key = (label: string, stableKey: string) => JSON.stringify([label, stableKey]);
+    const nodeVars = new Map(nodes.map((node, i) => [key(node.label, node.stableKey), `node${i}`]));
+    const external = new Map<string, { label: string; stableKey: string; binding: string }>();
+    const remember = (label: string, stableKey: string) => {
+      const id = key(label, stableKey);
+      if (!nodeVars.has(id) && !external.has(id)) external.set(id, { label, stableKey, binding: `endpoint${external.size}` });
+    };
+    for (const edge of edges) {
+      remember(edge.fromLabel, edge.fromStableKey);
+      remember(edge.toLabel, edge.toStableKey);
+    }
+    const findNode = (label: string, stableKey: string) => g().nWithLabel(label).has("_db", databaseName).has("stableKey", stableKey);
+    let read = readBatch();
+    const absence = [
+      ...nodes.map(({ label, stableKey }) => findNode(label, stableKey).valueMap(["stableKey"])),
+      ...edges.map(({ edgeLabel, stableKey }) =>
+        g().eWithLabel(edgeLabel).has("_db", databaseName).has("stableKey", stableKey).edgeProperties())
+    ].map((query, i) => {
+      const binding = `absent${i}`;
+      read = read.varAs(binding, query);
+      return binding;
+    });
+    for (const { label, stableKey, binding } of external.values()) {
+      read = read.varAs(binding, findNode(label, stableKey).valueMap());
+    }
+    const found = await this.client.executeRead(read.returning([...absence, ...[...external.values()].map(e => e.binding)]));
+    if (absence.some(binding => !Array.isArray(found[binding]) || found[binding].length !== 0)) return undefined;
+    const engineIds = new Map([...external].map(([id, { label, stableKey, binding }]) =>
+      [id, decodeReplayRow(found[binding], databaseName, label, stableKey, decodeStoredNode).engineId!] as const));
+    const nodeRef = (label: string, stableKey: string) => {
+      const id = key(label, stableKey);
+      const binding = nodeVars.get(id);
+      return binding === undefined ? NodeRef.id(BigInt(engineIds.get(id)!)) : NodeRef.var(binding);
+    };
+    let write = writeBatch();
+    const nodeResults = nodes.map(({ label, stableKey, properties }, i) => {
+      const created = `node${i}`;
+      const binding = `nr${i}`;
+      write = write.varAs(created, g().addN(label, { ...properties, _db: databaseName, stableKey }))
+        .varAs(binding, g().n(NodeRef.var(created)).valueMap());
+      return binding;
+    });
+    const edgeResults = edges.map((edge, i) => {
+      const created = `edge${i}`;
+      const binding = `er${i}`;
+      write = write.varAs(created, g().n(nodeRef(edge.fromLabel, edge.fromStableKey))
+        .addE(edge.edgeLabel, nodeRef(edge.toLabel, edge.toStableKey), {
+          ...edge.properties, _db: databaseName, stableKey: edge.stableKey,
+          _fromStableKey: edge.fromStableKey, _toStableKey: edge.toStableKey
+        })).varAs(binding, g().e(EdgeRef.var(created)).edgeProperties());
+      return binding;
+    });
+    const result = await this.client.executeWrite(write.returning([...nodeResults, ...edgeResults]));
+    const writtenNodes = nodes.map(({ label, stableKey }, i) => {
+      const stored = decodeReplayRow(result[nodeResults[i]!], databaseName, label, stableKey, decodeStoredNode);
+      engineIds.set(key(label, stableKey), stored.engineId!);
+      return stored;
+    });
+    const writtenEdges = edges.map((edge, i) => {
+      const stored = decodeReplayRow(result[edgeResults[i]!], databaseName, edge.edgeLabel, edge.stableKey, decodeStoredEdge);
+      if (stored.fromEngineId !== engineIds.get(key(edge.fromLabel, edge.fromStableKey)) ||
+          stored.toEngineId !== engineIds.get(key(edge.toLabel, edge.toStableKey)) ||
+          stored.fromStableKey !== edge.fromStableKey || stored.toStableKey !== edge.toStableKey) {
+        throw new HelixClientError("Delta edge endpoints do not match.");
+      }
+      return stored;
+    });
+    return { nodes: writtenNodes, edges: writtenEdges };
   }
 
   async dropDatabase(databaseName: string): Promise<void> {
