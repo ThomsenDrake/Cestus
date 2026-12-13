@@ -115,7 +115,7 @@ export function describeEventLedgerContract(name: string, options: LedgerContrac
       await useLedger(options.createLedger, async (ledger) => {
         const decision = { decisionId: "decision_bounds", expectedGlobalEventCount: 0 };
         await expect(ledger.appendBatch!([], decision)).rejects.toThrow("Invalid batch");
-        await expect(ledger.appendBatch!(Array.from({ length: 101 }, () => evidenceEvent("ev_bounds")), decision))
+        await expect(ledger.appendBatch!(Array.from({ length: 161 }, () => evidenceEvent("ev_bounds")), decision))
           .rejects.toThrow("Invalid batch");
         await expect(ledger.appendBatch!([evidenceEvent("ev_bounds")], { ...decision, decisionId: "" }))
           .rejects.toThrow("Invalid batch");
