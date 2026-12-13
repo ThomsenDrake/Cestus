@@ -121,7 +121,7 @@ function unitPattern(unit: string): RegExp {
   if (name === "%" || name === "percent" || name === "percentage") return /%|\bpercent(?:age)?\b/gi;
   if (name === "hour" || name === "hours") return /\bhours?\b/gi;
   if (name === "day" || name === "days") return /\bdays?\b/gi;
-  if (name === "per-diem" || name === "per diem") return /\bper[-\s]diem\b/gi;
+  if (name === "per-diem" || name === "per diem") return /\b(?:(?:dollars?|USD)[\p{Zs}\t]+)?per[-\p{Zs}\t]diem\b/giu;
   const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   return new RegExp(`(?<![\\p{L}\\p{M}_])${escaped}(?![\\p{L}\\p{M}_])`, "giu");
 }
