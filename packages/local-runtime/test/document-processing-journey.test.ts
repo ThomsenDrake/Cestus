@@ -289,4 +289,4 @@ it("gates real production document transfer, preserves exact approval, and reope
     }
   }
 
-});
+}, 10_000);

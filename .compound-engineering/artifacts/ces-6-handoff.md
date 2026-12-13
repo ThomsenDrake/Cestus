@@ -74,6 +74,8 @@ Finding IDs use `<SEC|BUG>_pr-review-job-ec5fa63bfc1042168a2955477ee4ae36_<suffi
 
 Node `v26.14.0`: eight targeted suites passed (263 tests). `NODE_OPTIONS=--max-old-space-size=8192 npm run verify` passed: typecheck, 315 test files / 4953 tests passed (3 files / 27 tests skipped), assurance, Helix harness (stale watermark refused), and UI build. UI not visually checked.
 
+CI on `32a20414` hit the 5-second test timeout in the synthetic loopback journey. Three local Node 26 timing runs per revision showed median journey times of 2.25 s at `33452523`, 4.15 s at `95e811d1`, and 4.21 s at `32a20414`. The earlier increase coincided with 29 additional profiled steps; in the triage head the CLI check took 8 ms, vocabulary extension 24 ms, and the seven successful run requests totaled 759 ms versus 758 ms on the reviewed head. The journey now has a 10-second test-local timeout; runtime limits are unchanged.
+
 ## Approval boundaries
 
 No merge, model/OCR calls, upstream HelixDB posts, external sends, or changes to `/srv/cestus/repo` on the T5600. A future external action needs Drake's approval of the exact payload/action. Keep development state out of the product ledger, human acceptance explicit, and the live corridor graph untouched.
