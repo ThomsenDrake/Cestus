@@ -406,6 +406,19 @@ describe("credential-shaped evidence text", () => {
     for (const text of secrets) expect(containsCredentialShapedEvidenceText(text)).toBe(true);
   });
 
+  it.each([
+    "Use the Bearer fixture-authorization-value",
+    "Send the Bearer RmljdGlvbmFs",
+    "Pass the bearer 00000000-0000-4000-8000-000000000000",
+    "Use the\nBearer secrettokenvalue",
+    'Authorization: Bearer "Secrettoken"',
+    'curl -H "Authorization: Bearer secrettokenvalue"',
+    "curl -H 'Authorization: Bearer secrettokenvalue'",
+    'Bearer "secrettokenvalue'
+  ])("rejects credential-shaped values in bearer text: %s", (text) => {
+    expect(containsCredentialShapedEvidenceText(text)).toBe(true);
+  });
+
   it("does not append a ledger event when a secret is rejected at the review boundary", async () => {
     const ledger = new InMemoryEventLedger();
     await seedEvents(ledger, [...goldenIngestionLedgerEvents, evidenceIngestedEvent()]);
