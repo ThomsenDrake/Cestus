@@ -49,7 +49,7 @@ export function EvidenceReader({ workspace, evidenceId, onSelectEvidence, onRefr
   // Governance can change independently of the corpus projection's watermark.
   const accessRevision = JSON.stringify([workspace.sourceHighWaterMark, workspace.governance]);
   const sheetsWithRows = new Set(document?.extraction?.passages.flatMap(({ locator }) =>
-    locator.kind === "csv" || locator.kind === "xlsx" ? [locator.sheet] : []));
+    "sheet" in locator && typeof locator.sheet === "string" ? [locator.sheet] : []));
   const headerOnlySheets = document?.extraction?.tableHeaders?.filter(header => !sheetsWithRows.has(header.sheet)) ?? [];
 
   useEffect(() => {
