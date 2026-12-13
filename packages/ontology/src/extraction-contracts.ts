@@ -16,8 +16,15 @@ const tableHeaderFields = {
   columnEnd: positiveInt,
   headers: z.array(z.string().min(1).max(500)).min(1).max(1024)
 };
-const tableHeaderSchema = z.object({ ...tableHeaderFields, incompleteRows: z.boolean() }).strict()
-  .refine(header => header.columnEnd - header.columnStart + 1 === header.headers.length, "Table header span is invalid.");
+const tableHeaderSchema = z.object({
+  ...tableHeaderFields,
+  incompleteRows: z.boolean(),
+  declaredHeaders: z.array(z.object({ column: positiveInt, name: z.string().min(1).max(500) }).strict()).min(1).max(1024).optional()
+}).strict()
+  .refine(header => header.columnEnd - header.columnStart + 1 === header.headers.length, "Table header span is invalid.")
+  .refine(header => header.declaredHeaders?.every(({ column }, index, columns) =>
+    column >= header.columnStart && column <= header.columnEnd && (index === 0 || column > columns[index - 1]!.column)) ?? true,
+  "Declared headers do not match the table span.");
 const tableLocatorFields = {
   ...tableHeaderFields,
   row: positiveInt,
