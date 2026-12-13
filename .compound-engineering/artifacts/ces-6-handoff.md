@@ -170,6 +170,32 @@ No merge, model/OCR calls, upstream HelixDB posts, external sends, or changes to
 - Internal draft proposals only: [durable write latency](helix-upstream/durable-write-latency.md), [text-index backfill](helix-upstream/text-index-backfill.md), [stable-key lookup diagnostics](helix-upstream/stable-key-lookup.md). Nothing goes upstream without Drake's explicit approval of the exact text. Both performance gates remain failed; thresholds unchanged, M4 paused, and Drake owns the stack merge decision.
 - Node 26.14.0: targeted **11 files / 120 tests passed**; full verify **315 files passed / 3 skipped**, **4,970 tests passed / 28 skipped**, two assurance tests passed, stale watermark refused, UI built in **433 ms**. Existing missing TypeScript source-map warning was nonfatal.
 
+### Helix v0.0.22 check-b tuning follow-up (scratch only)
+
+Based on #106 at `df0a1c85`. Each mode started from a separate read-only SQLite backup of check-b (revision 1292; `integrity_check: ok`) and a new v0.0.22 container/volume on loopback port 26969 with telemetry off. The index modes built 16 node and 8 edge **non-unique** `stableKey` equality indexes after graph replay and before normal BM25 backfill; WAL20 set only `HELIX_WAL_FLUSH_INTERVAL_MS=20`. No changes to the application, production Compose configuration, or index lifecycle ship with this experiment.
+
+| T5600 gate or phase | v0.0.19 baseline | v0.0.22 baseline | v0.0.22 indexes | v0.0.22 WAL20 | v0.0.22 both |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Fresh rebuild (<60 s) | 103.893 s | 92.888 s | 104.147 s | **85.880 s** | 103.625 s |
+| HTTP review median (<500 ms) | 1,094.698 ms | 1,195.901 ms | 682.786 ms | 977.747 ms | **533.055 ms** |
+| Unchanged sync (HTTP 200) | 75.681 ms | 44.056 ms | 52.683 ms | 44.368 ms | 46.792 ms |
+| Node / edge replay transport | 26.218 / 34.045 s | 27.382 / 35.762 s | 27.375 / 33.582 s | 25.212 / 31.032 s | 26.271 / 32.587 s |
+| Equality-index build / BM25 backfill | — / 32.189 s | — / 18.846 s | 10.539 / 21.466 s | — / 18.604 s | 10.801 / 21.715 s |
+| Warm read minimum / one small durable write | 2.197 / 88.327 ms | 2.187 / 70.447 ms | 2.314 / 85.994 ms | 2.145 / 30.211 ms | 2.231 / 18.130 ms |
+| Best sampled 1,024-node / 2,048-edge write | 585.151 / 1,046.961 ms | 604.510 / 1,062.612 ms | 595.119 / 1,074.496 ms | 517.591 / 979.649 ms | 599.827 / 970.046 ms |
+
+- **Both latency gates failed in all modes.** Three authenticated HTTP 200 review samples per mode (ms): indexes **765.292 / 594.644 / 682.786**; WAL20 **1,063.848 / 945.404 / 977.747**; both **583.701 / 479.031 / 533.055**. The equality indexes brought the preflight read from **469–503 ms** on baseline and **476–485 ms** on WAL20 alone down to **5–8 ms** in the indexed modes. WAL20 brought the guarded watermark write from **92–105 ms** on baseline and **98–112 ms** on indexes alone to **15–21 ms** across both WAL20 modes. With both, the Helix reads and durable writes totaled **52–65 ms** per review; the remaining HTTP time is not a Helix floor. WAL20 alone was the fastest rebuild, but its graph transport and BM25 backfill alone took **74.848 s**. These are observed costs, not universal lower bounds or evidence of crash durability.
+- All modes verified **42 documents / 43,871 passages** and the same initial watermark as the v0.0.22 baseline above. Initial, review, and post-rebuild watermarks matched exact ledger revision, event ID, digest, and provenance. The final source ID was `ws_ces6_phase_final` in every mode; source event ID and authority ID both equaled the corresponding head event. Separately generated approvals give each mode a different final head at revision **1298**:
+
+| Mode | Final event | Final digest |
+| --- | --- | --- |
+| indexes | `evt_5fe1a3a28425492da3322f7ea920f140` | `sha256:c735bb116a83880297f8225ff3a6e00f3e4fc046ae7b9c3025880e1155342709` |
+| WAL20 | `evt_122f498b756043bf8ea2cdf1221c9ade` | `sha256:b1d76c63b8832ccaab34acfa1dc7d29fe729c12392c712606cddecd34ceef4a1` |
+| both | `evt_391726546549482d88912a468eb0c7f6` | `sha256:6c4c6391038a9b6ef2c8d5bbffc0148f97f1f91a35aa286340b06d049428a841` |
+
+- **Exact within-mode parity passed:** byte-identical incremental and clean replay scans covered per-label counts, node and edge properties, stable endpoints, and BM25 scores and order (800 / 800 / 21 hits). Populated-namespace rebuild times and scan SHA-256: indexes **114.870 s** / `3bc1d9df387d44d19386c508aa54dadec45d0eb8d4169d9a2e8d38d58069bb30`; WAL20 **115.828 s** / `9c5627267e65b28fd8870dc77cc0cb4eb66f8d8eae0f4a7d4d18f4ebb36929fc`; both **111.403 s** / `f2f441e49d872edcf93ff2f54f65476b38b3b8cc05c8ccad745ec38911545f63`. Equality indexes were already active during the clean replay in the index modes; first build times above are charged to the fresh gate. No cross-mode comparison of separately generated review ledgers is implied.
+- T5600 runner and preload: `/srv/cestus/scratch-ces6-phase-helix-v022-tune-1797204599/repo/ces6-v022-tune-{run.sh,indexes.mts}`. Raw rebuild, review, watermark, scan, and floor files remain in the sibling `-indexes/logs`, `-wal20/logs`, and `-both/logs` directories. Dedicated containers and volumes were verified absent. The separate offline XLSX extraction recorded eight headers and **2,836 / 2,850** rows in `-both/logs/xlsx-offline.jsonl`; the model-driven M6 source-cited proof was not run. No live access, model/OCR/provider calls, or upstream posts. Thresholds unchanged; M4 remains paused.
+
 ## M3 checkpoint
 
 - PR #100 was reviewed at `e2257d2e`. GitHub checks at `18e6dc00`: **3 passed, 0 failed** (verify, GitGuardian, Devin Review). The follow-up extends scoped replay from knowledge/investigation to ingestion and parse terminals, legacy graph and checkpoint events, and derived evidence. It follows import/occurrence, canonical producer, graph, and parent/governance dependencies and preserves global extraction ordinals. Existing extraction records are reused without rereading historical originals or derivatives. Historical IDs are still streamed to verify the watermark, and SQLite scans candidate JSON by reference; this is not a dedicated reference index. Explicit snapshot inputs and ledgers without dependency reads retain the full-replay path.
