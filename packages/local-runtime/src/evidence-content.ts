@@ -298,10 +298,10 @@ function coverageMetadata(extraction: ExtractionArtifact) {
 }
 
 /** Ground a knowledge reference in immutable local bytes and current access. */
-export async function resolveKnowledgeCitation(workspace: MountedWorkspace, actor: ActorRef, input: KnowledgeCitation): Promise<string> {
+export async function resolveKnowledgeCitation(workspace: MountedWorkspace, actor: ActorRef, input: KnowledgeCitation, snapshot?: readonly KnowledgeEvent[]): Promise<string> {
   const ref = knowledgeCitationSchema.parse(input);
   if (ref.workspaceId !== workspace.workspaceId) throw new EvidenceContentError(403, "Citation is outside this workspace.");
-  const events = await workspace.ledger.readAll();
+  const events = snapshot ?? await workspace.ledger.readAll();
   const item = authorizeEvidence(events, ref.evidenceId, actor);
   const content = await readContentFromSnapshot(workspace, events, item, actor, ref.extractionId);
   const canonical = content.citations[ref.passageIndex];
