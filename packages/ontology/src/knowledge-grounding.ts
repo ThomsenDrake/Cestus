@@ -76,7 +76,7 @@ export function matchSourceQuote(source: string, submitted: string, hint?: { rea
   const start = hint?.startUtf16;
   const hinted = start === undefined ? found : found.filter((match) =>
     hint?.exactStart ? start === match.startUtf16 : start >= match.startUtf16 && start < match.endUtf16);
-  const candidates = hinted.length === 0 && hint?.exactStart ? found : hinted;
+  const candidates = hinted;
   const exact = candidates.filter(match => match.quote === submitted.trim());
   return exact.length === 1 ? exact[0] : candidates.length === 1 ? candidates[0] : undefined;
 }
