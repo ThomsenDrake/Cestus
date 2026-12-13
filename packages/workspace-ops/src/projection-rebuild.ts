@@ -84,6 +84,7 @@ export interface ProjectionRebuildReadinessInput {
 export interface ProjectionRebuildInput extends ProjectionRebuildReadinessInput {
   readonly builder: ProjectionBuilder;
   readonly rebuildId: string;
+  readonly acquireLock?: () => Promise<WorkspaceDiagnosticInput | undefined>;
 }
 
 type ProjectionReadinessCheck = ProjectionRebuildDto["readiness"]["checks"][number];
@@ -166,6 +167,13 @@ export async function rebuildProjection(
   const checks = [...ledger.checks, ...projectionRoot.checks, preservationCheck()];
   const diagnostics = [...ledger.diagnostics, ...projectionRoot.diagnostics];
   const proposedActions = [...ledger.proposedActions];
+  if (!checks.some((check) => check.status === "fail")) {
+    const lockFailure = await input.acquireLock?.();
+    if (lockFailure !== undefined) {
+      checks.push(check("projection_rebuild_lock_available", "fail", lockFailure.message));
+      diagnostics.push(lockFailure);
+    }
+  }
   if (checks.some((check) => check.status === "fail")) {
     return createWorkspaceOpsEnvelope({
       command: "projection rebuild",

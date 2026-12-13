@@ -95,25 +95,7 @@ export async function runNodeWorkspaceOperation(
       const projectionName = options.projectionName ?? "workspace";
       const lock = projectionName === "helix" || projectionName === "ontology-helix"
         ? join(layout.layout.projectionRoot, ".helix-rebuild.lock") : undefined;
-      if (lock) {
-        try {
-          await mkdir(lock, { mode: 0o700 });
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-          return createWorkspaceOpsEnvelope({
-            command: context.command,
-            status: "blocked",
-            diagnostics: [{
-              diagnosticId: "diag_helix_rebuild_locked",
-              severity: "error",
-              category: "projection",
-              message: "Another Helix rebuild holds this workspace lock. If interrupted, verify the rebuild has stopped before removing projections/.helix-rebuild.lock.",
-              durable: false,
-              repairHint: { allowedNextCommands: ["projection rebuild-readiness"], requiresHumanApproval: true }
-            }]
-          });
-        }
-      }
+      let lockAcquired = false;
       try {
         const resolvedBuilder = resolveProjectionBuilder({
           projectionName,
@@ -129,13 +111,34 @@ export async function runNodeWorkspaceOperation(
             fileSystem: new NodeProjectionArtifactFileSystem(layout.layout),
             eventReader,
             builder: resolvedBuilder.builder,
-            rebuildId: options.rebuildId ?? generatedRebuildId()
+            rebuildId: options.rebuildId ?? generatedRebuildId(),
+            ...(lock === undefined ? {} : {
+              acquireLock: async () => {
+                try {
+                  await mkdir(lock, { mode: 0o700 });
+                  lockAcquired = true;
+                } catch (error) {
+                  const code = (error as NodeJS.ErrnoException).code;
+                  if (code !== "EEXIST" && code !== "ENOENT") throw error;
+                  return {
+                    diagnosticId: code === "EEXIST" ? "diag_helix_rebuild_locked" : "diag_projection_root_unavailable",
+                    severity: "error",
+                    category: "projection",
+                    message: code === "EEXIST"
+                      ? "Another Helix rebuild holds this workspace lock. If interrupted, verify the rebuild has stopped before removing projections/.helix-rebuild.lock."
+                      : "Projection root is not available.",
+                    durable: false,
+                    repairHint: { allowedNextCommands: ["projection rebuild-readiness"], requiresHumanApproval: true }
+                  };
+                }
+              }
+            })
           });
         } finally {
           await resolvedBuilder.close?.();
         }
       } finally {
-        if (lock) await rmdir(lock);
+        if (lock && lockAcquired) await rmdir(lock);
       }
     }
     case "diagnostics inspect": {

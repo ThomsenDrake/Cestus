@@ -439,6 +439,36 @@ describe("cestus-workspace executable", () => {
     }
   });
 
+  it("reports a blocked CLI Helix rebuild when the projection directory is missing", async () => {
+    const rootPath = mkdtempSync(join(tmpdir(), "cestus-workspace-cli-"));
+    try {
+      createPortableWorkspace({
+        rootDir: rootPath,
+        workspaceId: "ws_missing_projection",
+        label: "Missing projection",
+        createdAt: "2026-07-06T12:00:00.000Z",
+        createdBy: "workspace-ops-cli-test",
+        coreVersion: "0.1.0"
+      });
+      const projectionRoot = join(rootPath, "projections");
+      rmSync(projectionRoot, { recursive: true });
+
+      const result = await expectRejectedExecFile([
+        "packages/workspace-ops/bin/cestus-workspace.mjs", "projection", "rebuild",
+        "--root", rootPath, "--projection", "helix", "--helix-url", "http://127.0.0.1:1"
+      ]);
+
+      expect(JSON.parse(result.stdout)).toMatchObject({
+        status: "blocked",
+        diagnostics: [expect.objectContaining({ diagnosticId: "diag_projection_root_unavailable" })]
+      });
+      expect(result.code).toBe(3);
+      expect(existsSync(projectionRoot)).toBe(false);
+    } finally {
+      rmSync(rootPath, { recursive: true, force: true });
+    }
+  });
+
   it("blocks a second CLI Helix rebuild of the same workspace even under the alias", async () => {
     const rootPath = mkdtempSync(join(tmpdir(), "cestus-workspace-cli-"));
     const started = Promise.withResolvers<void>();
