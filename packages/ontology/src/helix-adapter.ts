@@ -3,6 +3,7 @@ import {
   HelixAppendOnlyError,
   WATERMARK_NODE_LABEL,
   extractElementProvenance,
+  latestStoredWatermark,
   prepareTextSpanNode,
   provenanceRecordsEqual,
   sha256ContentHash,
@@ -824,17 +825,24 @@ export function syncLedgerToHelix(input: SyncHelixInput): Promise<HelixSyncResul
 
 async function applyLedgerToHelix(input: SyncHelixInput): Promise<HelixSyncResult> {
   const writer = createCestusHelixWriter(input.transport, input.databaseName);
-  const current = await writer.readLatestWatermark();
+  const [watermarks, marker] = await writer.findNodeGroups([
+    { label: WATERMARK_NODE_LABEL },
+    { label: investigativeProjectionLabel, stableKey: investigativeProjectionKey }
+  ]);
+  const current = latestStoredWatermark(watermarks!);
   if (current) {
-    const node = await writer.findNodeByStableKey(WATERMARK_NODE_LABEL, current.stableKey);
-    const provenance = node && extractElementProvenance(node.properties);
-    if (provenance?.sourceId !== input.databaseName || !("sourceEventId" in provenance) ||
-        provenance.sourceEventId !== current.lastAuthorityId ||
-        provenance.authorityId !== current.lastAuthorityId) {
+    const heads = watermarks!.filter(node => node.stableKey === current.stableKey);
+    if (heads.some(node => {
+      const provenance = extractElementProvenance(node.properties);
+      return provenance?.sourceId !== input.databaseName || !("sourceEventId" in provenance) ||
+        provenance.sourceEventId !== current.lastAuthorityId || provenance.authorityId !== current.lastAuthorityId;
+    })) {
       throw new HelixAppendOnlyError("Stored Helix watermark provenance does not match its ledger authority.");
     }
+    if (current.revision > 0 && !marker?.length) {
+      throw new HelixAppendOnlyError("Helix investigative projection schema requires an explicit ledger rebuild.");
+    }
   }
-  await assertHelixProjectionVersion(writer, current?.revision ?? 0);
   if ("ledger" in input && current && input.ledger.readTail) {
     const tail = await input.ledger.readTail(current.revision, { lastEventId: current.lastAuthorityId, logDigest: current.logDigest });
     if (tail.events.every(event => event.type === "ingestion.source.label.updated" || event.type.startsWith("agent."))) {
@@ -909,12 +917,12 @@ async function applyScopedTail(
     throw new HelixAppendOnlyError("Helix ontology checkpoint changes require an explicit ledger rebuild.");
   }
   const before = prefix.records.map(({ event }) => event);
-  const keys = new Set(before.flatMap(event => event.type === "ingestion.parse.completed"
-    ? [`extraction:${event.payload.evidenceId}:${event.payload.parseJobId}`] : []));
+  const keys = [...new Set(before.flatMap(event => event.type === "ingestion.parse.completed"
+    ? [`extraction:${event.payload.evidenceId}:${event.payload.parseJobId}`] : []))];
   const extractions = new Map<string, StoredHelixNode>();
-  for (const key of keys) {
-    const node = await writer.findNodeByStableKey("ExtractionRecord", key);
-    if (node) extractions.set(key, node);
+  const extractionGroups = await writer.findNodeGroups(keys.map(stableKey => ({ label: "ExtractionRecord", stableKey })));
+  for (const [index, group] of extractionGroups.entries()) {
+    if (group[0]) extractions.set(keys[index]!, group[0]);
   }
   const revision = tail.revision - tail.events.length;
   const ordinals = new Map(prefix.records.map(({ event, ordinal }) => [event.id, ordinal]));

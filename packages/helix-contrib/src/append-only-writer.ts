@@ -5,6 +5,7 @@ import {
   type FreshReplayNode,
   type HelixGraphTransport,
   type HelixHealthStatus,
+  type HelixNodeSelector,
   type StoredHelixEdge,
   type StoredHelixNode
 } from "./client.js";
@@ -252,9 +253,17 @@ export class AppendOnlyHelixWriter {
   async appendWatermark(input: WatermarkRecordInput): Promise<AppendWriteResult<StoredWatermarkRecord>> {
     this.transport.assertWritePreconditions();
     const { stableKey, properties } = this.prepareWatermark(input);
-    const existing = await this.transport.findNode(this.databaseName, WATERMARK_NODE_LABEL, stableKey);
-    if (existing === undefined) {
-      if (this.transport.insertFreshReplayNodes) {
+    let inserted: boolean;
+    if (this.transport.insertNodeIfAbsent) {
+      const result = await this.transport.insertNodeIfAbsent(this.databaseName, { label: WATERMARK_NODE_LABEL, stableKey, properties });
+      assertReplayProperties(result.record.properties, properties);
+      inserted = result.inserted;
+    } else {
+      const existing = await this.transport.findNode(this.databaseName, WATERMARK_NODE_LABEL, stableKey);
+      inserted = existing === undefined;
+      if (existing !== undefined) {
+        assertReplayProperties(existing.properties, properties);
+      } else if (this.transport.insertFreshReplayNodes) {
         const [record] = await this.transport.insertFreshReplayNodes(this.databaseName, [
           { label: WATERMARK_NODE_LABEL, stableKey, properties }
         ]);
@@ -265,7 +274,7 @@ export class AppendOnlyHelixWriter {
       }
     }
     return Object.freeze({
-      inserted: existing === undefined,
+      inserted,
       record: Object.freeze({
         revision: input.revision,
         lastAuthorityId: input.lastAuthorityId,
@@ -583,6 +592,21 @@ export class AppendOnlyHelixWriter {
 
   findNodesByLabel(label: string): Promise<readonly StoredHelixNode[]> {
     return this.transport.findNodesByLabel(this.databaseName, label);
+  }
+
+  async findNodeGroups(selectors: readonly HelixNodeSelector[]): Promise<readonly (readonly StoredHelixNode[])[]> {
+    if (this.transport.findNodeGroups) {
+      const groups = [];
+      for (let start = 0; start < selectors.length; start += 64) {
+        groups.push(...await this.transport.findNodeGroups(this.databaseName, selectors.slice(start, start + 64)));
+      }
+      return groups;
+    }
+    return Promise.all(selectors.map(async ({ label, stableKey }) => {
+      if (stableKey === undefined) return this.findNodesByLabel(label);
+      const record = await this.findNodeByStableKey(label, stableKey);
+      return record ? [record] : [];
+    }));
   }
 
   findEdgeByStableKey(edgeLabel: string, stableKey: string): Promise<StoredHelixEdge | undefined> {
