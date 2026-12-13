@@ -28,6 +28,16 @@ import {
   type ReviewedKnowledgeProposal,
 } from "./knowledge-projection.js";
 import { planDeterministicLiteralProposals } from "./knowledge-literals.js";
+import {
+  diffTabularSnapshots,
+  planTableMappingProposals,
+  TableMappingError,
+  tabularSheetFromArtifact,
+  type TableBinding,
+  type TabularRow,
+  type TabularSheet
+} from "./knowledge-table.js";
+import type { ExtractionArtifact } from "./extraction-contracts.js";
 export type { KnowledgeWorkspaceDto } from "./knowledge-projection.js";
 const id = z.string().min(1).max(200),
   rationale = z.string().min(1).max(10000);
@@ -126,13 +136,42 @@ export const knowledgeCommandSchema = z.discriminatedUnion("action", [
     })
     .strict(),
   z.object({ ...common, action: z.literal("setNumericDateOrder"), order: knowledgePayloadSchemas["knowledge.numeric_date_order.set"].shape.order, rationale }).strict(),
+  z.object({
+    ...common,
+    action: z.literal("mapTable"),
+    sheet: z.string().min(1).max(500),
+    headerRow: z.number().int().positive(),
+    keyColumns: z.array(z.number().int().positive()).min(1).max(8),
+    evidenceId: z.string().regex(/^ev_[a-zA-Z0-9_-]+$/),
+    extractionId: id,
+    priorEvidenceId: z.string().regex(/^ev_[a-zA-Z0-9_-]+$/).optional(),
+    priorExtractionId: id.optional(),
+    priorSheet: z.string().min(1).max(500).optional(),
+    priorHeaderRow: z.number().int().positive().optional(),
+    rowStart: z.number().int().positive().optional(),
+    rowEnd: z.number().int().positive().optional(),
+    bindings: z.array(z.object({
+      column: z.number().int().positive(),
+      header: z.string().min(1).max(500),
+      predicate: z.string().regex(/^[a-z][a-z0-9_]{0,63}$/),
+      kind: z.enum(["entity", "fact"]),
+      entityType: z.string().min(1).max(64).optional(),
+      valueType: z.enum(["string", "number", "date"])
+    }).strict()).min(1).max(32)
+  }).strict().refine((command) => (command.priorEvidenceId === undefined) === (command.priorExtractionId === undefined), "A snapshot diff needs both stored extractions.").refine((command) => command.rowStart === undefined || command.rowEnd === undefined || command.rowEnd >= command.rowStart, "rowEnd precedes rowStart."),
 ]);
 export type KnowledgeCommand = z.infer<typeof knowledgeCommandSchema>;
+export interface TableSnapshot {
+  readonly artifact: ExtractionArtifact;
+  readonly extractionContentHash: `sha256:${string}`;
+  readonly provenanceEventIds: readonly string[];
+}
 export interface KnowledgeServiceOptions {
   ledger: EventLedger;
   workspaceId: string;
   resolveCitation: (ref: KnowledgeCitation, actor: ActorRef) => Promise<void | string>;
   authorizeEvidence?: (evidenceId: string, actor: ActorRef) => Promise<void>;
+  readTableSnapshot?: (evidenceId: string, extractionId: string, actor: ActorRef) => Promise<TableSnapshot>;
 }
 export class KnowledgeCommandError extends Error {
   readonly code = "KNOWLEDGE_COMMAND_INVALID";
@@ -673,6 +712,73 @@ export class KnowledgeService {
         }
         break;
       }
+      case "mapTable": {
+        if (!this.options.readTableSnapshot) throw new KnowledgeCommandError("Table mapping requires stored extraction.");
+        const load = async (evidenceId: string, extractionId: string) => {
+          if (this.options.authorizeEvidence) await this.options.authorizeEvidence(evidenceId, actor);
+          const snapshot = await this.options.readTableSnapshot!(evidenceId, extractionId, actor);
+          const ingested = historical.find((event) => event.type === "evidence.ingested" && event.payload.evidenceId === evidenceId);
+          const parsed = historical.find((event) => event.type === "ingestion.parse.completed" && event.payload.evidenceId === evidenceId && event.payload.parseJobId === extractionId);
+          if (ingested?.type !== "evidence.ingested" || ingested.payload.contentHash !== snapshot.artifact.sourceContentHash ||
+            snapshot.artifact.evidenceId !== evidenceId || snapshot.artifact.extractionId !== extractionId ||
+            parsed?.type !== "ingestion.parse.completed" || parsed.payload.outputHash !== snapshot.extractionContentHash) {
+            throw new KnowledgeCommandError("Stored table extraction does not match the ledger.");
+          }
+          return { ...snapshot, evidenceId, provenanceEventIds: [ingested.id, parsed.id] };
+        };
+        try {
+          const current = await load(command.evidenceId, command.extractionId);
+          const prior = command.priorEvidenceId && command.priorExtractionId
+            ? await load(command.priorEvidenceId, command.priorExtractionId) : undefined;
+          const after = tabularSheetFromArtifact(current.artifact, command.sheet, command.headerRow);
+          const before = prior ? tabularSheetFromArtifact(prior.artifact, command.priorSheet ?? command.sheet, command.priorHeaderRow ?? command.headerRow) : undefined;
+          assertTableMapping(after, command.bindings, command.keyColumns);
+          if (before) assertTableMapping(before, command.bindings, command.keyColumns);
+          const diff = diffTabularSnapshots(before, after, command.keyColumns);
+          if (!dto.schema) emit("knowledge.schema.recorded", investigationVocabulary);
+          const schemaId = dto.schema?.schemaId ?? investigationVocabulary.schemaId;
+          const cite = (row: TabularRow) => {
+            const snapshot = prior && before?.rows.includes(row) ? prior : current;
+            if (row.text.length > 10_000) throw new TableMappingError("A mapped row exceeds the citation limit.");
+            return {
+              workspaceId: this.options.workspaceId,
+              evidenceId: snapshot.evidenceId,
+              sourceContentHash: snapshot.artifact.sourceContentHash as `sha256:${string}`,
+              extractionId: snapshot.artifact.extractionId,
+              extractionContentHash: snapshot.extractionContentHash,
+              locator: row.locator,
+              provenanceEventIds: [...snapshot.provenanceEventIds],
+              quote: row.text,
+              passageIndex: row.passageIndex
+            };
+          };
+          const planned = planTableMappingProposals({
+            decisionId: command.decisionId, workspaceId: this.options.workspaceId, schemaId,
+            mapping: { sheet: command.sheet, headerRow: command.headerRow, keyColumns: command.keyColumns, bindings: command.bindings },
+            diff, cite, usDateOrder,
+            ...(command.rowStart === undefined ? {} : { rowStart: command.rowStart }),
+            ...(command.rowEnd === undefined ? {} : { rowEnd: command.rowEnd })
+          });
+          const proposals = planned.proposals;
+          if (proposals.length === 0) throw new KnowledgeCommandError(planned.removed.length > 0
+            ? `Removed rows stay out of active knowledge: ${planned.removed.map((item) => item.key).join(", ")}.`
+            : "The table diff has no added, removed, or changed cells to propose.");
+          if (proposals.length + batch.length > 100) throw new KnowledgeCommandError("Table mapping exceeds one ledger batch. Pass rowStart and rowEnd to map a page of rows.");
+          const seen = new Set(dto.proposals.map((item) => item.assertionId));
+          for (const proposal of proposals) {
+            if (seen.has(proposal.assertionId)) throw new KnowledgeCommandError("Proposal identity already exists; edits require a new proposal.");
+            seen.add(proposal.assertionId);
+            await this.validateEvidence(proposal, actor, usDateOrder);
+            this.validateProvenance(proposal, historical);
+            this.validateShape(proposal, dto, false);
+            emit("knowledge.proposed", proposal);
+          }
+        } catch (error) {
+          if (error instanceof TableMappingError) throw new KnowledgeCommandError(error.message);
+          throw error;
+        }
+        break;
+      }
     }
     if (!hasAtomicAppendBatch(this.options.ledger))
       throw new KnowledgeCommandError(
@@ -876,6 +982,20 @@ export class KnowledgeService {
       throw new KnowledgeCommandError("Deterministic date proposals require a grounded date.");
   }
 }
+function assertTableMapping(sheet: TabularSheet, bindings: readonly TableBinding[], keyColumns: readonly number[]) {
+  if (bindings.filter((binding) => binding.kind === "entity").length !== 1) {
+    throw new TableMappingError("Table mapping requires one entity column.");
+  }
+  for (const binding of bindings) {
+    if (binding.column < sheet.columnStart || binding.column > sheet.columnEnd || sheet.headers[binding.column - sheet.columnStart] !== binding.header) {
+      throw new TableMappingError("Stored headers do not match the approved mapping.");
+    }
+  }
+  for (const column of keyColumns) {
+    if (column < sheet.columnStart || column > sheet.columnEnd) throw new TableMappingError("A row key is outside the stored sheet.");
+  }
+}
+
 function pick<T extends object>(
   value: T,
   keys: readonly string[],
