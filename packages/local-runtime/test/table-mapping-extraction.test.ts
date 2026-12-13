@@ -25,7 +25,7 @@ it("maps an extracted workbook through the workspace knowledge service", async (
     "xl/workbook.xml": strToU8(`<?xml version="1.0"?><workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Fees" sheetId="1" r:id="rId1"/></sheets></workbook>`),
     "xl/_rels/workbook.xml.rels": strToU8(`<?xml version="1.0"?><Relationships><Relationship Id="rId1" Type="worksheet" Target="worksheets/sheet1.xml"/></Relationships>`),
     "xl/styles.xml": strToU8(`<?xml version="1.0"?><styleSheet><cellXfs count="2"><xf numFmtId="0"/><xf numFmtId="14"/></cellXfs></styleSheet>`),
-    "xl/worksheets/sheet1.xml": strToU8(sheet)
+    "xl/worksheets/sheet1.xml": strToU8(sheet.replace("</sheetData>", '<row r="5"><c r="A5"><f>1+1</f></c></row></sheetData>'))
   }));
   writeFileSync(join(sourceRoot, "fees.xlsx"), workbook);
   const runtime = createIngestionRuntime({ mountedWorkspace: workspace, actor });

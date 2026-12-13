@@ -24,6 +24,7 @@ export interface TabularSheet {
   readonly columnStart: number;
   readonly columnEnd: number;
   readonly rows: readonly TabularRow[];
+  readonly incompleteRows?: boolean;
 }
 
 export interface TableBinding {
@@ -65,7 +66,6 @@ export class TableMappingError extends Error {}
 export function tabularSheetFromArtifact(artifact: ExtractionArtifact, sheet: string, headerRow: number): TabularSheet {
   const rows: TabularRow[] = [];
   const header: ExtractedTableHeader | undefined = artifact.tableHeaders?.find(header => header.sheet === sheet && header.headerRow === headerRow);
-  if (header?.incompleteRows) throw new TableMappingError("Stored sheet has rows with formulas without cached values; compare complete snapshots.");
   let headers: readonly string[] | undefined = header?.headers;
   let columnStart = header?.columnStart ?? 0;
   let columnEnd = header?.columnEnd ?? 0;
@@ -83,7 +83,7 @@ export function tabularSheetFromArtifact(artifact: ExtractionArtifact, sheet: st
     rows.push({ row: locator.row, passageIndex, text: passage.text, cells: locator.cells, locator });
   });
   if (headers === undefined) throw new TableMappingError("Stored extraction has no verified header for that sheet.");
-  return { sheet, headerRow, headers, columnStart, columnEnd, rows };
+  return { sheet, headerRow, headers, columnStart, columnEnd, rows, incompleteRows: header?.incompleteRows ?? false };
 }
 
 export function diffTabularSnapshots(before: TabularSheet | undefined, after: TabularSheet, keyColumns: readonly number[]): TableDiff {
@@ -93,7 +93,7 @@ export function diffTabularSnapshots(before: TabularSheet | undefined, after: Ta
   const prior = indexRows(before?.rows ?? [], keyColumns);
   const next = indexRows(after.rows, keyColumns);
   const added = [...next.entries()].filter(([key]) => !prior.has(key)).map(([key, row]) => ({ key, row }));
-  const removed = [...prior.entries()].filter(([key]) => !next.has(key)).map(([key, row]) => ({ key, row }));
+  const removed = after.incompleteRows ? [] : [...prior.entries()].filter(([key]) => !next.has(key)).map(([key, row]) => ({ key, row }));
   const changed = [...next.entries()].flatMap(([key, row]) => {
     const previous = prior.get(key);
     if (previous === undefined) return [];

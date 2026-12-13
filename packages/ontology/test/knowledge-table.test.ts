@@ -61,6 +61,20 @@ const mapping = {
 };
 
 describe("tabular snapshot diff", () => {
+  it("keeps readable additions and clears when an unidentified row has only uncached formulas", () => {
+    const prior = sheet([
+      row({ row: 2, cells: { 1: "1", 2: "Ada", 3: "Orange" } }),
+      row({ row: 3, cells: { 1: "2", 2: "Bea" } })
+    ]);
+    const current = { ...sheet([
+      row({ row: 2, cells: { 1: "1", 2: "Ada" } }),
+      row({ row: 4, cells: { 1: "3", 2: "Cy" } })
+    ]), incompleteRows: true };
+    const diff = diffTabularSnapshots(prior, current, [1]);
+    expect(diff.removed).toEqual([]);
+    expect(diff.added.map(item => item.key)).toEqual(["3"]);
+    expect(diff.changed[0]?.cells).toEqual([{ column: 3, header: "county", before: "Orange", after: "" }]);
+  });
   it("rejects a missing key component instead of matching unrelated rows", () => {
     const prior = sheet([row({ row: 2, cells: { 1: "group", 3: "Orange" } })]);
     const current = sheet([row({ row: 2, cells: { 1: "group", 3: "Seminole" } })]);
