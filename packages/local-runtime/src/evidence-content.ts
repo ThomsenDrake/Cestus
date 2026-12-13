@@ -128,7 +128,14 @@ async function readContentFromSnapshot(workspace: MountedWorkspace, events: read
       screenHeader(headers.join(" "));
       screenHeader(headers.filter((header, index) => header !== `Column ${columnStart + index}`).join(" "));
     };
-    for (const header of extraction.tableHeaders ?? []) screenTableHeader(header);
+    for (const header of extraction.tableHeaders ?? []) {
+      screenTableHeader(header);
+      if (header.declaredHeaders) {
+        const names = header.declaredHeaders.map(({ name }) => name);
+        names.forEach(screenHeader);
+        screenHeader(names.join(" "));
+      }
+    }
     for (const { locator } of extraction.passages) {
       if ((locator.kind !== "csv" && locator.kind !== "xlsx") || !("headers" in locator)) continue;
       screenTableHeader(locator);
