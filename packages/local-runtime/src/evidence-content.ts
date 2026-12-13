@@ -117,13 +117,28 @@ async function readContentFromSnapshot(workspace: MountedWorkspace, events: read
     extraction = await loadExtraction(workspace, item, selected);
     if (containsCredentialShapedEvidenceText(extraction.text)) throw new EvidenceContentError(403, "Content requires credential-risk review before reading or search.");
     const screenedHeaders = new Set<string>();
+    const screenHeader = (header: string) => {
+      if (screenedHeaders.has(header)) return;
+      screenedHeaders.add(header);
+      if (containsCredentialShapedEvidenceText(header)) throw new EvidenceContentError(403, "Content requires credential-risk review before reading or search.");
+    };
+    const screenTableHeader = ({ sheet, headers, columnStart }: { sheet: string; headers: readonly string[]; columnStart: number }) => {
+      screenHeader(sheet);
+      headers.forEach(screenHeader);
+      screenHeader(headers.join(" "));
+      screenHeader(headers.filter((header, index) => header !== `Column ${columnStart + index}`).join(" "));
+    };
+    for (const header of extraction.tableHeaders ?? []) {
+      screenTableHeader(header);
+      if (header.declaredHeaders) {
+        const names = header.declaredHeaders.map(({ name }) => name);
+        names.forEach(screenHeader);
+        screenHeader(names.join(" "));
+      }
+    }
     for (const { locator } of extraction.passages) {
       if ((locator.kind !== "csv" && locator.kind !== "xlsx") || !("headers" in locator)) continue;
-      for (const header of [locator.sheet, ...locator.headers]) {
-        if (screenedHeaders.has(header)) continue;
-        screenedHeaders.add(header);
-        if (containsCredentialShapedEvidenceText(header)) throw new EvidenceContentError(403, "Content requires credential-risk review before reading or search.");
-      }
+      screenTableHeader(locator);
     }
     extractionHash = selected.payload.outputHash as Hash;
   }

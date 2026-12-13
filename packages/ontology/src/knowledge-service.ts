@@ -228,6 +228,8 @@ export class KnowledgeService {
     const denied = new Set<string>();
     const allowedAssertions = new Set<string>();
     const resolvedCitations = new Set<string>();
+    const verifiedTableSnapshots = new Map<string, boolean>();
+    const readableTableNotices = new Set<string>();
     for (const event of events) {
       if (event.type === "knowledge.proposed") {
         try {
@@ -252,6 +254,26 @@ export class KnowledgeService {
           denied.add(event.payload.evidenceId);
         }
       }
+      if (event.type === "knowledge.table.source_changed" && this.options.readTableSnapshot) {
+        const { prior, current, workspaceId } = event.payload;
+        if (workspaceId !== this.options.workspaceId) continue;
+        const readable = async (ref: typeof prior | typeof current) => {
+          const key = JSON.stringify([ref.evidenceId, ref.extractionId, ref.sourceContentHash, ref.extractionContentHash]);
+          const cached = verifiedTableSnapshots.get(key);
+          if (cached !== undefined) return cached;
+          let verified = false;
+          try {
+            const snapshot = await this.options.readTableSnapshot!(ref.evidenceId, ref.extractionId, actor);
+            verified = snapshot.artifact.sourceContentHash === ref.sourceContentHash &&
+              snapshot.extractionContentHash === ref.extractionContentHash;
+          } catch {
+            // Inaccessible sources must not disclose notices.
+          }
+          verifiedTableSnapshots.set(key, verified);
+          return verified;
+        };
+        if (await readable(prior) && await readable(current)) readableTableNotices.add(event.id);
+      }
     }
     if ((await this.options.ledger.readAll()).length !== revision)
       throw new ConcurrencyConflictError(
@@ -264,6 +286,9 @@ export class KnowledgeService {
       )
         allowedAssertions.delete(event.payload.assertionId);
     return events.filter((event) => {
+      if (event.type === "knowledge.table.source_changed")
+        return readableTableNotices.has(event.id) &&
+          !denied.has(event.payload.prior.evidenceId) && !denied.has(event.payload.current.evidenceId);
       if (event.type === "knowledge.proposed")
         return (
           allowedAssertions.has(event.payload.assertionId) &&
@@ -734,12 +759,18 @@ export class KnowledgeService {
           const current = await load(command.evidenceId, command.extractionId);
           const prior = command.priorEvidenceId && command.priorExtractionId
             ? await load(command.priorEvidenceId, command.priorExtractionId) : undefined;
+          if (receipt.length) {
+            for (const event of receipt) if (event.type === "knowledge.proposed")
+              await this.validateCitationAuthority(event.payload, actor);
+            if ((await this.options.ledger.readAll()).length !== events.length)
+              throw new ConcurrencyConflictError("Knowledge authority changed during validation; refresh.");
+            return receipt;
+          }
           const after = tabularSheetFromArtifact(current.artifact, command.sheet, command.headerRow);
           const before = prior ? tabularSheetFromArtifact(prior.artifact, command.priorSheet ?? command.sheet, command.priorHeaderRow ?? command.headerRow) : undefined;
           assertTableMapping(after, command.bindings, command.keyColumns);
           if (before) assertTableMapping(before, command.bindings, command.keyColumns);
           const diff = diffTabularSnapshots(before, after, command.keyColumns);
-          if (!dto.schema) emit("knowledge.schema.recorded", investigationVocabulary);
           const schemaId = dto.schema?.schemaId ?? investigationVocabulary.schemaId;
           const cite = (row: TabularRow) => {
             const snapshot = prior && before?.rows.includes(row) ? prior : current;
@@ -764,10 +795,31 @@ export class KnowledgeService {
             ...(command.rowEnd === undefined ? {} : { rowEnd: command.rowEnd })
           });
           const proposals = planned.proposals;
-          if (proposals.length === 0) throw new KnowledgeCommandError(planned.removed.length > 0
-            ? `Removed rows stay out of active knowledge: ${planned.removed.map((item) => item.key).join(", ")}.`
-            : "The table diff has no added, removed, or changed cells to propose.");
-          if (proposals.length + batch.length > 100) throw new KnowledgeCommandError("Table mapping exceeds one ledger batch. Pass rowStart and rowEnd to map a page of rows.");
+          const changeCount = planned.removed.length + planned.cleared.length;
+          if (proposals.length + changeCount === 0) throw new KnowledgeCommandError("The table diff has no added, removed, or changed cells to propose.");
+          if (proposals.length && !dto.schema) emit("knowledge.schema.recorded", investigationVocabulary);
+          if (proposals.length + changeCount + batch.length > 100) throw new KnowledgeCommandError("Table mapping exceeds one ledger batch. Pass rowStart and rowEnd to map a page of rows.");
+          if (prior && before && changeCount) {
+            if (planned.removed.length && current.artifact.format === "xlsx" &&
+              !current.artifact.tableHeaders?.some(header => header.sheet === after.sheet && header.headerRow === after.headerRow)) {
+              throw new TableMappingError("Re-extract the current workbook before verifying removed rows.");
+            }
+            const ref = (snapshot: typeof current, table: typeof after) => ({
+              evidenceId: snapshot.evidenceId, extractionId: snapshot.artifact.extractionId,
+              sourceContentHash: snapshot.artifact.sourceContentHash, extractionContentHash: snapshot.extractionContentHash,
+              provenanceEventIds: snapshot.provenanceEventIds, sheet: table.sheet, headerRow: table.headerRow
+            });
+            const priorRef = ref(prior, before);
+            const currentRef = ref(current, after);
+            const notice = { workspaceId: this.options.workspaceId, decisionId: command.decisionId };
+            for (const { row } of planned.removed)
+              emit("knowledge.table.source_changed", { ...notice, kind: "row-removed",
+                prior: { ...priorRef, passageIndex: row.passageIndex }, priorRow: row.row, current: currentRef });
+            for (const { before: previous, after: next, column } of planned.cleared)
+              emit("knowledge.table.source_changed", { ...notice, kind: "cell-cleared",
+                prior: { ...priorRef, passageIndex: previous.passageIndex }, priorRow: previous.row,
+                current: { ...currentRef, passageIndex: next.passageIndex }, currentRow: next.row, column });
+          }
           const seen = new Set(dto.proposals.map((item) => item.assertionId));
           for (const proposal of proposals) {
             if (seen.has(proposal.assertionId)) throw new KnowledgeCommandError("Proposal identity already exists; edits require a new proposal.");

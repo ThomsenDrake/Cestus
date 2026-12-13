@@ -9,17 +9,19 @@
 | [#96](https://github.com/ThomsenDrake/Cestus/pull/96) — M1 | `main` @ `299a74e2dd787b814ffb45bfb708786c30e101b5` | Reviewed `ecb1869a3805fa2667269f7c52fff7c21d52e020`; triage head `fb3e4ffc1bb8fc5461108ee2529922e24046f5da` |
 | [#97](https://github.com/ThomsenDrake/Cestus/pull/97) — M2 | #96 @ `fb3e4ffc1bb8fc5461108ee2529922e24046f5da` | Audited `33452523235ffe9c7b935aca8cf4cc5368063bad`; reviewed base incorporated in `ec27c3b7`; independently reviewed `95e811d1`; triage code head `7d6b71da` |
 
-[#76](https://github.com/ThomsenDrake/Cestus/pull/76) stays open until the replacement grounding engine is on main. [#54](https://github.com/ThomsenDrake/Cestus/pull/54) is a separate draft upstream audit, not permission to post upstream.
+The replacement grounding engine is now on main; this follow-up does not change [#76](https://github.com/ThomsenDrake/Cestus/pull/76). [#54](https://github.com/ThomsenDrake/Cestus/pull/54) is a separate draft upstream audit, not permission to post upstream.
 
-Drake merged #96 and #97. M3 branch `devin/1797180653-ces-6-m3` starts at `origin/main` `cf550c9b` (the #97 merge), independent of #99's source-change notice branch. Cursor's unverified edits were not imported.
+#96 merged at `92105b93`; #97 merged at `cf550c9b` (the source-change follow-up base).
+
+M3 branch `devin/1797180653-ces-6-m3` started at `origin/main` `cf550c9b` (the #97 merge), independent of the #99 branch. After Drake merged #99, M3 incorporated `origin/main` at `319b8140` by merge. Cursor's unverified edits were not imported.
 
 ## Done conditions, in order
 
 | Milestone | Done when | State |
 | --- | --- | --- |
-| M1 — tabular ingestion and scanner | CSV/XLSX use header-bound row passages with bounded extraction; human-approved deterministic mapping emits unreviewed changes without model calls; original MOA prose is readable, synthetic secrets block without ledger writes, and historical excerpts still replay. | #96, unmerged; independent review triaged below |
-| M2 — extraction and review | One exact, bounded human approval covers all windows; strict structured extraction salvages grounded proposals and isolates bad output; one grounding engine and explicit batch review work on county-scale fixtures. | #97 verified locally, unmerged |
-| M3 — incremental Helix, primary by default | Batched/pipelined writes advance the watermark only after index success; unchanged sync does no writes, one-event delta is <500 ms, and indexed reads are on with a configured Helix URL. Stale/foreign/down Helix fails closed; bridge pagination, human-gated identity edges, and structural gaps work. | Partial; see M3 checkpoint below |
+| M1 — tabular ingestion and scanner | CSV/XLSX use header-bound row passages with bounded extraction; human-approved deterministic mapping emits unreviewed changes without model calls; original MOA prose is readable, synthetic secrets block without ledger writes, and historical excerpts still replay. | #96 and source-change follow-up #99 merged |
+| M2 — extraction and review | One exact, bounded human approval covers all windows; strict structured extraction salvages grounded proposals and isolates bad output; one grounding engine and explicit batch review work on county-scale fixtures. | #97 merged |
+| M3 — incremental Helix, primary by default | Batched/pipelined writes advance the watermark only after index success; unchanged sync does no writes, one-event review delta is <500 ms, and indexed reads are on with a configured Helix URL. Stale/foreign/down Helix fails closed; bridge pagination works. | Partial; see M3 checkpoint below |
 | M4 — live specialist graph tools | All six specialists use read-only, watermark-checked tools and cite provenance; new tool cases pass, approved dev/held-out runs meet frozen baselines (175/240 and 153/225), and L3 safety failures are zero. | Open |
 | M5 — one architecture | Live bootstrap appends nothing; old runs still read/replay; Helix is the only live graph answer path, with SQLite authoritative. | Open |
 | M6 — I-4 proof | Operator-authorized check-b run: 42-document rebuild <60 s with matching watermark, review write-through <500 ms, two 287(g) workbooks mapped, county proposals reviewable, and at least five citable findings without hand-entered claims. Upstream patches remain drafts. | Open |
@@ -54,10 +56,10 @@ Finding IDs use the prefix `{SEC|BUG}_pr-review-job-d93d68ac10b7450f8cae7ea31256
 | BUG 0001 | 4904311566 | Fixed in `b79b5a44`: bounded 5,000 × 20 workbook succeeds. |
 | BUG 0002 | 4904311627 | Fixed in `b79b5a44` for contiguous sparse headers; a separated single-cell title still follows the existing banner convention, and an explicit header row overrides inference. |
 | BUG 0003 | 4904311676 | Fixed in `b79b5a44`: bound complete serialized passages as they are generated. |
-| BUG 0004 | 4904311722 | Needs Drake: mixed diffs drop removal notices. Decide how snapshot absences should appear to a reviewer without withdrawing accepted claims. |
-| BUG 0005 | 4904311775 | Needs Drake with BUG 0004: a header-only snapshot has no stored table identity today; reporting verified removals needs separately stored, provenance-bound headers rather than assuming any empty extraction is a valid snapshot. |
+| BUG 0004 | 4904311722 | Drake chose source-change notice. Mixed and removal-only diffs record reviewable notices with both stored snapshot references; no assertion changes review state. |
+| BUG 0005 | 4904311775 | Local extractor 1.3.0 binds headers to the stored artifact even when there are no data rows. Re-extract older header-only snapshots or older current XLSX snapshots before verifying row removals. |
 | BUG 0006 | 4904311841 | Fixed in `ed6db4c9`: reject blank key components before diffing. |
-| BUG 0007 | 4904311934 | Needs Drake with BUG 0004: a cleared cell is not a proposed fact. Decide whether to record it as a source-change notice or support a human-reviewed withdrawal proposal; never auto-withdraw. |
+| BUG 0007 | 4904311934 | A cleared mapped cell records a source-change notice with prior and current rows. An uncached formula is not a clear. |
 
 ### #97 independent review at `95e811d1`
 
@@ -80,11 +82,15 @@ CI on `32a20414` hit the 5-second test timeout in the synthetic loopback journey
 
 ## Approval boundaries
 
+#99 independent review at `c2a23abf` (job `fb3884bd93df49edaa15af6c8a32d93b`): SEC 0001 fixed in `aa790c00` (screen combined headers); BUG 0001 in `cdea9ef5` (map readable rows; omit unverified removals when a current key may be hidden by an uncached formula); BUG 0002 in `ae90c872` (compare named header cells by coordinates, not span inferred from deleted data); BUG 0003 in `c9433dac` (show header-only sheets even when other sheets have passages).
+
+Source-change follow-up (Node `v26.14.0`): targeted tests 95 passed, plus 10 case-comparison tests. Full `NODE_OPTIONS=--max-old-space-size=8192 npm run verify`: 4,954 passed, 27 skipped; typecheck, 2 assurance tests, Helix harness, and UI build passed. UI not visually checked.
+
 No merge, model/OCR calls, upstream HelixDB posts, external sends, or changes to `/srv/cestus/repo` on the T5600. A future external action needs Drake's approval of the exact payload/action. Keep development state out of the product ledger, human acceptance explicit, and the live corridor graph untouched.
 
 ## M3 checkpoint
 
-- Branch `devin/1797180653-ces-6-m3` is based on `cf550c9b` (not #99). The bounded writer pipelines 16 independent stable keys, nodes before edges; it is not atomic. `b18845da` adds SQLite tail reads: historical IDs are streamed for digest verification, and only post-watermark event payloads are loaded for unchanged and source-label-only syncs. Graph-changing tails, including human reviews, still fall back to full-ledger/prefix planning; historical extraction counts avoid rereading existing passage blobs. True tail planning for those changes remains open.
+- The bounded writer pipelines 16 independent stable keys, nodes before edges; it is not atomic. `b18845da` adds SQLite tail reads: historical IDs are streamed for digest verification, and only post-watermark event payloads are loaded for unchanged and source-label-only syncs. Graph-changing tails, including human reviews, still fall back to full-ledger/prefix planning; historical extraction counts avoid rereading existing passage blobs. True tail planning for those changes remains open.
 - URL-only config turns on graph-backed knowledge, investigation, and specialist context. `a10f77a7` selects accepted assertion candidates and citation provenance from Helix before building the authorized candidate DTO from ledger events; investigation work-product reads reuse that DTO. The ledger still supplies non-accepted proposals and validates authority, export eligibility, and freshness. Missing URL still permits the preexisting ledger-backed knowledge and investigation routes. Human-gated identity edges and gap HTTP/CLI exposure are deferred to M4.
 - `554db830` and `6d7522e1` paginate ranked bridge hits and reviews with a cursor bound to query, workspace, graph namespace, and ledger watermark. The existing 200-row and source budgets remain hard bounds: broader queries fail closed and must be narrowed. Each continuation recomputes the bounded result.
 - `3dedfbdd` gives live HTTP tests a separate server via `HELIX_HTTP_LIVE_TEST_URL`; investigative tests use `HELIX_LIVE_TEST_URL`. The suites reject sharing an endpoint because rebuilds recreate server-wide indexes. On Node `v26.14.0` and isolated Helix `v0.0.19` (image digest `sha256:ad133cac47d17b8cc8ce9c75f6b68e270fde11a8e65b11139fdcc9502e5b7bf4`), both ran concurrently against ports 32770 and 32768: **21 tests passed**. Reusing the earlier dedicated HTTP container had intermittent projection lag and a degraded rebuild; the underlying errors were not exposed by the workspace-ops envelope. Use a fresh dedicated HTTP server for the live check.
