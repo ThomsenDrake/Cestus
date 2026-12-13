@@ -99,7 +99,7 @@ export const knowledgeCommandSchema = z.discriminatedUnion("action", [
     .object({
       ...common,
       action: z.literal("review"),
-      reviews: z.array(review).min(1).max(40),
+      reviews: z.array(review).min(1).max(80),
     })
     .strict(),
   z
@@ -463,12 +463,13 @@ export class KnowledgeService {
           if (p.kind === "entity") mentions.add(p.mentionId);
           await this.validateEvidence(p, actor, usDateOrder);
           this.validateProvenance(p, historical);
-          this.validateShape(p, dto, false);
-          if (
-            p.schemaId !==
-            (dto.schema?.schemaId ?? investigationVocabulary.schemaId)
-          )
-            throw new KnowledgeCommandError("Schema version is stale.");
+          const current = dto.schema ?? investigationVocabulary;
+          const priorSchema = p.provenance.kind === "provider" && historical.find(event =>
+            event.type === "knowledge.schema.recorded" && event.payload.schemaId === p.schemaId);
+          const vocabulary = p.schemaId === current.schemaId ? current
+            : priorSchema && priorSchema.type === "knowledge.schema.recorded" ? priorSchema.payload : undefined;
+          if (!vocabulary) throw new KnowledgeCommandError("Schema version is stale.");
+          this.validateShape(p, { ...dto, schema: vocabulary }, false);
           if (
             p.derivedFrom &&
             !dto.proposals.some((prior) => prior.assertionId === p.derivedFrom)
@@ -526,12 +527,10 @@ export class KnowledgeService {
               );
             this.validateShape(p, virtual, true);
             await this.validateEndpoints(p, virtual, actor);
-            if (
-              p.schemaId !== dto.schema?.schemaId ||
-              !p.schemaSnapshot ||
-              hash(p.schemaSnapshot) !== hash(dto.schema)
-            )
-              throw new KnowledgeCommandError("Review schema is stale.");
+            if (!dto.schema || !p.schemaSnapshot) throw new KnowledgeCommandError("Review schema is stale.");
+            const defined = dto.schema.predicates.find((entry) => entry.name === p.predicate && entry.kind === p.kind);
+            if (!defined) throw new KnowledgeCommandError("Unknown vocabulary remains proposed until a reviewed schema supports it.");
+            if (defined.valueType !== p.value.type) throw new KnowledgeCommandError("Unsupported predicate value type.");
             if (p.kind === "entity") {
               const entityId = item.entityId ?? `ent_${p.assertionId.slice(3)}`;
               const existing = virtual.entities.find(
@@ -810,9 +809,9 @@ export class KnowledgeService {
     const passages = await this.validateCitationAuthority(proposal, actor);
     const grounded = (value: KnowledgeValue) => {
       if (value.type === "entity") return;
-      if (!proposal.evidence.some(({ quote }, index) =>
+      if (!proposal.evidence.some(({ quote, startUtf16 }, index) =>
         (value.type !== "date" || !value.normalization || value.normalization.citationIndex === index) &&
-        matchGroundedValue(value, quote, usDateOrder, passages[index] ?? undefined) !== undefined))
+        matchGroundedValue(value, quote, usDateOrder, passages[index] ?? undefined, startUtf16) !== undefined))
         throw new KnowledgeCommandError(
           "Proposed value is not grounded in its source quotation.",
         );

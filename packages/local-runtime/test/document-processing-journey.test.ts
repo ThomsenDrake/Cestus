@@ -9,6 +9,7 @@ import { InMemoryHelixGraphTransport } from "../../helix-contrib/src/index.js";
 import { readHelixWatermark } from "../../ontology/src/helix-watermark.js";
 import { SQLiteEventLedger } from "../../ontology/src/sqlite-event-ledger.js";
 import { createPortableWorkspace } from "../../workspace/src/index.js";
+import { runLocalRuntimeCli } from "../src/cli.js";
 import { resolveLocalRuntimeConfig } from "../src/config.js";
 import { startLocalRuntimeServer, type LocalRuntimeServerHandle } from "../src/server.js";
 
@@ -28,6 +29,7 @@ afterEach(async () => {
 it("gates real production document transfer, preserves exact approval, and reopens its result after restart (synthetic loopback protocol)", async () => {
   const bodies: string[] = [];
   let responseOverride: { status: number; body: string } | undefined;
+  let holdResponse: ((send: () => void) => void) | undefined;
   const upstream = createServer((request, response) => {
     const chunks: Buffer[] = [];
     request.on("data", (chunk: Buffer) => chunks.push(chunk));
@@ -35,13 +37,15 @@ it("gates real production document transfer, preserves exact approval, and reope
       bodies.push(Buffer.concat(chunks).toString("utf8"));
       response.setHeader("content-type", "application/json");
       if (responseOverride) { response.statusCode = responseOverride.status; response.end(responseOverride.body); return; }
-      response.end(JSON.stringify({
+      const send = () => response.end(JSON.stringify({
         choices: [{ message: { content: JSON.stringify({
           summary: "The synthetic record links the two incidents.",
           citations: [{ passageIndex: 0, quote: "cobalt lantern" }]
         }) } }],
         usage: { prompt_tokens: 100, completion_tokens: 45 }
       }));
+      if (holdResponse) holdResponse(send);
+      else send();
     });
   });
   upstreams.push(upstream);
@@ -132,7 +136,24 @@ it("gates real production document transfer, preserves exact approval, and reope
   const fresh = await active.request("/api/document-processing/preview", previewInput);
   expect(fresh.manifestHash).not.toBe(first.manifestHash);
   await active.request("/api/document-processing/approve", { manifestHash: fresh.manifestHash });
-  expect(await active.request(`/api/document-processing/jobs/${fresh.invocationId}/run`, {})).toMatchObject({ state: "completed" });
+  const cliConfig = join(cwd, "review-cli.json");
+  writeFileSync(cliConfig, JSON.stringify({ operator: { id: config.operator.id, label: config.operator.label }, storage: { strategy: "portable-workspace", workspaceRoot: rootDir },
+    http: { authToken: config.http.authToken } }), { mode: 0o600 });
+  let release!: () => void;
+  const providerReached = new Promise<void>(resolve => {
+    holdResponse = send => { release = send; resolve(); };
+  });
+  const running = active.request(`/api/document-processing/jobs/${fresh.invocationId}/run`, {});
+  await providerReached;
+  try {
+    const errors: string[] = [];
+    expect(await runLocalRuntimeCli(["ontology-review"], { cwd, env: { CESTUS_LOCAL_CONFIG_PATH: cliConfig },
+      stdout: () => {}, stderr: line => errors.push(line) }), errors.join("\n")).toBe(0);
+  } finally {
+    holdResponse = undefined;
+    release();
+  }
+  expect(await running).toMatchObject({ state: "completed" });
   const outputPath = `/api/document-processing/jobs/${fresh.invocationId}/output`;
   const output = await active.request(outputPath);
   expect(output).toMatchObject({ invocationId: fresh.invocationId, evidenceId, proposalState: "unreviewed", output: { citations: [{ passageIndex: 0, quote: "cobalt lantern" }] } });
@@ -177,6 +198,71 @@ it("gates real production document transfer, preserves exact approval, and reope
   }
   expect(bodies).toHaveLength(5);
 
+  const entityRoot = join(cwd, "entity-source");
+  mkdirSync(entityRoot);
+  writeFileSync(join(entityRoot, "entity.txt"), "The Synthetic Civic Agency is named in this record.\n");
+  const entitySource = { sourceCollectionId: "src_processing_entity" };
+  await recovered.request("/api/ingestion/sources", { ...entitySource, label: "Synthetic entity evidence", rootUri: pathToFileURL(entityRoot).href, sourceRoot: entityRoot });
+  await recovered.request("/api/ingestion/scans/dry-run", { ...entitySource, scanBatchId: "scan_processing_entity" });
+  const entityBatch = { ...entitySource, scanBatchId: "scan_processing_entity", importBatchId: "imp_processing_entity" };
+  await recovered.request("/api/ingestion/imports/approve", entityBatch);
+  await recovered.request("/api/ingestion/imports/run", entityBatch);
+  await recovered.request("/api/ingestion/parse/run", entitySource);
+  const entityEvidence = (await recovered.request("/api/evidence/workspace")).items.find((item: { evidenceId: string }) => item.evidenceId !== evidenceId);
+  const entityContent = await recovered.request(`/api/evidence/${entityEvidence.evidenceId}/content`);
+  const knowledgePath = "/api/ontology/knowledge";
+  const commandsPath = "/api/ontology/commands";
+  await recovered.request(commandsPath, {
+    action: "propose", decisionId: "processing_context_propose", expectedRevision: (await recovered.request(knowledgePath)).revision,
+    proposals: [{ assertionId: "as_processing_context", workspaceId: "ws_processing_journey", kind: "entity", predicate: "name",
+      value: { type: "string", value: "Synthetic Civic Agency" }, mentionId: "mention_processing_context", entityType: "agency",
+      evidence: entityContent.citations, schemaId: "investigation.v1", provenance: { kind: "manual" } }]
+  });
+  const proposed = await recovered.request(knowledgePath);
+  await recovered.request(commandsPath, {
+    action: "review", decisionId: "processing_context_accept", expectedRevision: proposed.revision,
+    reviews: [{ assertionId: "as_processing_context", proposalEventId: proposed.proposals[0].proposalEventId, action: "accept", rationale: "Checked the synthetic source" }]
+  });
+  expect((await recovered.request(knowledgePath)).entities).toMatchObject([{ canonicalLabel: "Synthetic Civic Agency" }]);
+  const extractionPreview = { ...previewInput, operation: "knowledge-extraction.v1", budgetUsd: 1 };
+  expect((await recovered.request("/api/document-processing/preview", extractionPreview)).manifest.systemPrompt).not.toContain("Synthetic Civic Agency");
+  await recovered.request("/api/evidence/initial-classification", { evidenceRef: entityEvidence.evidenceId, tag: "public_safe", rationale: "Synthetic classification for export context" }, 201);
+  const exportable = await recovered.request("/api/document-processing/preview", extractionPreview);
+  expect(exportable.manifest.systemPrompt).toContain("Synthetic Civic Agency");
+  await recovered.request("/api/document-processing/approve", { manifestHash: exportable.manifestHash });
+  await recovered.request("/api/evidence/governance-reviews", { evidenceRef: entityEvidence.evidenceId, tag: "export_restricted", action: "add", rationale: "Revoke export of the synthetic entity context" }, 201);
+  expect((await recovered.request(knowledgePath)).entities).toMatchObject([{ canonicalLabel: "Synthetic Civic Agency" }]);
+  await recovered.request(`/api/document-processing/jobs/${exportable.invocationId}/run`, {}, 409);
+  await recovered.request(`/api/document-processing/jobs/${exportable.invocationId}/preview`, undefined, 409);
+  expect((await recovered.request("/api/document-processing/preview", extractionPreview)).manifest.systemPrompt).not.toContain("Synthetic Civic Agency");
+  expect(bodies).toHaveLength(5);
+
+  const importable = await recovered.request("/api/document-processing/preview", extractionPreview);
+  await recovered.request("/api/document-processing/approve", { manifestHash: importable.manifestHash });
+  responseOverride = { status: 200, body: JSON.stringify({
+    choices: [{ message: { content: JSON.stringify({ proposals: [{ kind: "entity", predicate: "name",
+      value: { type: "string", value: "cobalt lantern" }, mentionId: "lantern", entityType: "object",
+      citations: [{ passageIndex: 0, quote: "cobalt lantern" }] }] }) } }],
+    usage: { prompt_tokens: 100, completion_tokens: 45 }
+  }) };
+  expect(await recovered.request(`/api/document-processing/jobs/${importable.invocationId}/run`, {})).toMatchObject({ state: "completed" });
+  responseOverride = undefined;
+  const beforeImport = await recovered.request(knowledgePath);
+  expect(beforeImport.proposals).toHaveLength(1);
+  await recovered.request(commandsPath, { action: "extendSchema", decisionId: "processing_context_schema_extension",
+    expectedRevision: beforeImport.revision, baseSchemaId: beforeImport.schema.schemaId,
+    addition: { kind: "entityType", name: "cooperative" }, rationale: "Add a reviewed entity type before importing a completed extraction" });
+  const extended = await recovered.request(knowledgePath);
+  const importInput = { invocationId: importable.invocationId, decisionId: "import_fixture", expectedRevision: extended.revision };
+  await recovered.request("/api/ontology/import-provider", importInput);
+  const afterImport = await recovered.request(knowledgePath);
+  expect(afterImport.proposals).toHaveLength(2);
+  expect(afterImport.proposals).toContainEqual(expect.objectContaining({ reviewState: "proposed",
+    schemaId: beforeImport.schema.schemaId,
+    provenance: expect.objectContaining({ invocationId: importable.invocationId }) }));
+  await recovered.request("/api/ontology/import-provider", importInput);
+  expect((await recovered.request(knowledgePath)).revision).toBe(afterImport.revision);
+
   if (process.platform !== "win32") {
     vi.stubEnv("CESTUS_DOCUMENT_PROVIDER_TRANSPORT", "mistral");
     vi.stubEnv("CESTUS_DOCUMENT_PROVIDER_MODEL", "mistral-small-2603");
@@ -189,7 +275,7 @@ it("gates real production document transfer, preserves exact approval, and reope
         : realFetch(url, init));
     try {
       const preview = await recovered.request("/api/document-processing/preview",
-        { ...previewInput, operation: "knowledge-extraction.v1", retainRejectedOutput: true });
+        { ...previewInput, operation: "knowledge-extraction.v1", budgetUsd: 1, retainRejectedOutput: true });
       await recovered.request("/api/document-processing/approve", { manifestHash: preview.manifestHash });
       const result = await recovered.request(`/api/document-processing/jobs/${preview.invocationId}/run`, {});
       expect(result).toMatchObject({ state: "failed", rejectedOutputHash: expect.stringMatching(/^sha256:/) });
@@ -203,4 +289,4 @@ it("gates real production document transfer, preserves exact approval, and reope
     }
   }
 
-});
+}, 10_000);
