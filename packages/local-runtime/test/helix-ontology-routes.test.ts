@@ -88,6 +88,40 @@ describe("Helix-backed ontology HTTP routes (Milestone 2)", () => {
     expect(body.diagnostics[0].code).toBe("ledger-unavailable");
   });
 
+  it("refuses a projection sync while another process holds the workspace projection lock", async () => {
+    const { dir, rootDir } = createTestWorkspace("cestus-helix-sync-lock-");
+    const transport = new InMemoryHelixGraphTransport();
+    const watermarkRead = vi.spyOn(transport, "findNodesByLabel");
+    activeHandler = createLocalRuntimeHttpHandler({
+      config: resolveLocalRuntimeConfig({
+        cwd: dir,
+        env: {
+          CESTUS_LOCAL_STORAGE: "portable-workspace",
+          CESTUS_WORKSPACE_ROOT: rootDir,
+          CESTUS_LOCAL_AUTH_TOKEN: "synthetic-token",
+          CESTUS_HELIX_URL: "http://127.0.0.1:6969"
+        }
+      }),
+      actor: { id: "operator_m2", kind: "human", label: "M2 Investigator" },
+      helixTransportForTest: transport
+    });
+    const lockDir = join(rootDir, "projections", ".helix-rebuild.lock");
+    mkdirSync(lockDir);
+    const sync = () => activeHandler!({
+      method: "POST",
+      url: "/api/ontology/sync",
+      headers: { authorization: "Bearer synthetic-token" }
+    });
+
+    const blocked = await sync();
+    expect(JSON.parse(blocked.body)).toMatchObject({
+      helixSync: { ok: false, stale: true, message: expect.stringContaining("Another Helix projection write") }
+    });
+    expect(watermarkRead).not.toHaveBeenCalled();
+    rmSync(lockDir, { recursive: true });
+    expect(JSON.parse((await sync()).body)).toMatchObject({ helixSync: { ok: true, stale: false } });
+  });
+
   it("ingests a document into Helix, serves it from /api/ontology/workspace, fails closed when Helix stops, and rebuilds identically", async () => {
     const { dir, rootDir, sourceRoot, sampleText } = createTestWorkspace("cestus-helix-route-");
     let duringGraphRead: (() => Promise<void>) | undefined;

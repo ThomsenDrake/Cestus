@@ -1,3 +1,5 @@
+import { mkdir, rmdir } from "node:fs/promises";
+import { join } from "node:path";
 import {
   AppendOnlyHelixWriter,
   HelixAppendOnlyError,
@@ -135,7 +137,8 @@ export interface HelixReplayInput extends PlanHelixReplayInput, HelixWriteTarget
   readonly incrementalOnly?: boolean;
 }
 
-export type SyncHelixInput = HelixReplayInput | (Omit<HelixReplayInput, "events"> & { readonly ledger: EventLedger });
+export type SyncHelixInput = (HelixReplayInput | (Omit<HelixReplayInput, "events"> & { readonly ledger: EventLedger })) &
+  { readonly projectionRoot?: string };
 
 export interface ReadOntologyFromHelixInput {
   readonly transport: HelixGraphTransport;
@@ -788,6 +791,7 @@ export async function planHelixReplayFromLedger(
 }
 
 const applyLocks = new Map<string, Promise<unknown>>();
+export const WORKSPACE_HELIX_WRITE_LOCK = ".helix-rebuild.lock";
 
 async function serializeProjectionWrite<T>(input: HelixWriteTarget, apply: () => Promise<T>): Promise<T> {
   const target = JSON.stringify([input.transport.endpoint, input.databaseName]);
@@ -801,7 +805,23 @@ async function serializeProjectionWrite<T>(input: HelixWriteTarget, apply: () =>
 }
 
 export function syncLedgerToHelix(input: SyncHelixInput): Promise<HelixSyncResult> {
-  return serializeProjectionWrite(input, () => applyLedgerToHelix(input));
+  return serializeProjectionWrite(input, async () => {
+    if (input.projectionRoot === undefined) return applyLedgerToHelix(input);
+    const lock = join(input.projectionRoot, WORKSPACE_HELIX_WRITE_LOCK);
+    try {
+      await mkdir(lock, { mode: 0o700 });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+        throw new Error("Another Helix projection write holds this workspace lock. Retry after it finishes.");
+      }
+      throw new Error("Projection root is not available for a Helix sync.", { cause: error });
+    }
+    try {
+      return await applyLedgerToHelix(input);
+    } finally {
+      await rmdir(lock);
+    }
+  });
 }
 
 async function applyLedgerToHelix(input: SyncHelixInput): Promise<HelixSyncResult> {
