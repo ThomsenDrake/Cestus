@@ -22,6 +22,18 @@ function search() {
 afterEach(() => { vi.unstubAllGlobals(); window.location.hash = ""; });
 
 describe("evidence reader selection and governance recovery", () => {
+  it("shows a header-only sheet from a notice link even while a different sheet has passages", async () => {
+    window.location.hash = "evidence/ev_ing_001/extract_1";
+    const header = { headerRow: 1, columnStart: 1, columnEnd: 1, headers: ["name"], incompleteRows: false };
+    vi.stubGlobal("fetch", vi.fn(async () => response({ ...content("ev_ing_001"), extraction: {
+      extractionId: "extract_1", extractor: { name: "local", version: "1" }, format: "xlsx",
+      tableHeaders: [{ ...header, sheet: "Roster" }, { ...header, sheet: "Fees" }],
+      passages: [{ text: "name: Ada", locator: { kind: "xlsx", sheet: "Fees", row: 2, ...header, cells: [], omittedColumns: [] } }]
+    } })));
+    render(reader());
+    expect(await screen.findByText("Roster, header row 1: name (no data rows)")).toBeInTheDocument();
+    expect(screen.getByText("name: Ada")).toBeInTheDocument();
+  });
   it("retains the requested non-first evidence while the workspace is loading", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => response(content("ev_ing_blocked"))));
     const props = { initialEvidenceId: "ev_ing_blocked", loadError: undefined, onRetry: vi.fn(), onPrepareAssertionCandidate: vi.fn(), onAppendGovernanceReview: vi.fn() };
