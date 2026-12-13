@@ -313,6 +313,10 @@ export function createLocalRuntimeHttpHandler(
         sourcedTurnApproval: sourcedInvestigationExecution.sourcedTurnApproval,
         sourcedGraphApproval: sourcedInvestigationExecution.sourcedGraphApproval,
         agentRuntimeFactory: input.agentRuntimeFactory ?? contextFreeLocalAgentRuntimeFactory,
+        ...(syncWorkspace && humanMountResolver ? { syncAfterTaskCommit: async () => {
+          const mount = await humanMountResolver.resolve({});
+          return mount.ok ? syncWorkspace(mount.workspace) : undefined;
+        } } : {}),
         ...(input.mountedTaskAdmissionPrecommitForTest === undefined
           ? {}
           : { mountedTaskAdmissionPrecommitForTest: input.mountedTaskAdmissionPrecommitForTest })

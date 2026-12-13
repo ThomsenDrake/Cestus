@@ -297,6 +297,8 @@ describe("Helix-backed ontology HTTP routes (Milestone 2)", () => {
     });
     expect(afterDraft.status).toBe(200);
     expect(draft).toMatchObject({ ok: true, helixSync: { ok: true, stale: false } });
+    expect(await api("/api/agent/tasks", { taskId: "task_helix_sync", title: "Review synthetic case" }))
+      .toMatchObject({ ok: true, helixSync: { ok: true, stale: false } });
     const afterNonGraphWrites = await api("/api/ontology/knowledge");
 
     const { citations } = await api(`/api/evidence/${ingestedEvent.payload.evidenceId}/content`);
