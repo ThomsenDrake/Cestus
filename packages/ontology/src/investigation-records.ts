@@ -59,7 +59,6 @@ export class InvestigationRecordsService {
   async read(
     actorInput: ActorRef,
     input: { caseIds?: string[]; limit?: number } = {},
-    currentKnowledge?: ReturnType<typeof buildGraphProjection>["knowledge"],
   ): Promise<{ revision: number; records: InvestigationRecordView[] }> {
     const actor = human(actorInput);
     const query = z
@@ -71,10 +70,7 @@ export class InvestigationRecordsService {
       .parse(input);
     const events = await this.options.ledger.readAll();
     const records = this.latest(events);
-    if (currentKnowledge && (currentKnowledge.revision !== events.length ||
-        currentKnowledge.workspaceId !== this.options.workspaceId))
-      throw new ConcurrencyConflictError("Record authority changed during validation; refresh and retry.");
-    const knowledge = currentKnowledge ?? buildGraphProjection(events).knowledge;
+    const knowledge = buildGraphProjection(events).knowledge;
     const proposals = new Map(
       knowledge.proposals.map((proposal) => [proposal.assertionId, proposal]),
     );
