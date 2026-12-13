@@ -56,6 +56,7 @@ export interface KnowledgeWorkspaceDto {
     currentContradicting: string[];
   })[];
   proposals: ReviewedKnowledgeProposal[];
+  tableSourceChanges: (Payload<"knowledge.table.source_changed"> & { eventId: string })[];
   bindings: Payload<"knowledge.mention.bound">[];
   bindingHistory: (Payload<"knowledge.mention.bound"> & {
     eventId: string;
@@ -98,6 +99,7 @@ export function applyKnowledgeEvents(
     Payload<"investigation.hypothesis.recorded">
   >();
   const bindingHistory: KnowledgeWorkspaceDto["bindingHistory"] = [];
+  const tableSourceChanges: KnowledgeWorkspaceDto["tableSourceChanges"] = [];
   const schemaHistory: NonNullable<KnowledgeWorkspaceDto["schemaHistory"]> = [];
   let schema: KnowledgeWorkspaceDto["schema"] = null;
   let selectedCaseId: string | null = null;
@@ -107,6 +109,9 @@ export function applyKnowledgeEvents(
   };
   for (const event of events) {
     switch (event.type) {
+      case "knowledge.table.source_changed":
+        tableSourceChanges.push({ ...event.payload, eventId: event.id });
+        break;
       case "knowledge.schema.extended":
         schemaHistory.push({ ...event.payload, actorId: event.context.actor.id, occurredAt: event.context.occurredAt });
         break;
@@ -375,6 +380,7 @@ export function applyKnowledgeEvents(
       ),
     })),
     proposals: [...proposals.values()],
+    tableSourceChanges,
     bindings: [...activeBindings.values()],
     bindingHistory,
     lineage: [...lineage.values()],

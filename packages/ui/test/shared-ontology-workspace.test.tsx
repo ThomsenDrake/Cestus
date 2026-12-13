@@ -8,6 +8,18 @@ import { SharedOntologyWorkspace } from "../src/ontology/SharedOntologyWorkspace
 const workspace = { workspaceId: "ws_test", revision: 0, selectedCaseId: null, cases: [], entities: [], proposals: [], schemas: [], memberships: [], hypotheses: [], bindings: [], lineage: [], bindingHistory: [], relationships: [], occurrences: [] };
 afterEach(() => vi.unstubAllGlobals());
 describe("shared ontology browser curation", () => {
+  it("shows a removed row as a notice with links to both versions", async () => {
+    const prior = { evidenceId: "ev_old", extractionId: "ex_old", sheet: "old.csv", passageIndex: 3 };
+    const current = { evidenceId: "ev_new", extractionId: "ex_new", sheet: "new.csv", headerRow: 1 };
+    vi.stubGlobal("fetch", vi.fn(async (path: string) => ({ ok: true, json: async () => path === "/api/evidence/workspace"
+      ? { items: [] } : { ...workspace, tableSourceChanges: [{ eventId: "change_1", kind: "row-removed", priorRow: 5, prior, current }] } })));
+    render(<SharedOntologyWorkspace />);
+    const notices = within(await screen.findByRole("region", { name: "Table source-change notices" }));
+    expect(notices.getByText("Row removed")).toBeTruthy();
+    expect(notices.getByRole("link", { name: "Prior: old.csv, row 5" }).getAttribute("href")).toBe("#evidence/ev_old/ex_old/3");
+    expect(notices.getByRole("link", { name: "Current: new.csv, header row 1" }).getAttribute("href")).toBe("#evidence/ev_new/ex_new");
+    expect(notices.queryByRole("button")).toBeNull();
+  });
   it("keeps prompt, reasoning, and date-order controls when localStorage is unavailable", async () => {
     const descriptor = Object.getOwnPropertyDescriptor(window, "localStorage");
     Object.defineProperty(window, "localStorage", { configurable: true, get: () => undefined });
