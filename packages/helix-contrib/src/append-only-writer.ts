@@ -1,9 +1,10 @@
 import { EndpointAllowlist, type EndpointAllowlistRule } from "./allowlist.js";
-import type {
-  HelixGraphTransport,
-  HelixHealthStatus,
-  StoredHelixEdge,
-  StoredHelixNode
+import {
+  HelixClientError,
+  type HelixGraphTransport,
+  type HelixHealthStatus,
+  type StoredHelixEdge,
+  type StoredHelixNode
 } from "./client.js";
 import {
   isValidContentHash,
@@ -307,6 +308,8 @@ export class AppendOnlyHelixWriter {
 
   async writeBatch(entries: readonly ReplayLogEntry[]): Promise<readonly AppendWriteResult<StoredHelixNode | StoredHelixEdge>[]> {
     const results: AppendWriteResult<StoredHelixNode | StoredHelixEdge>[] = [];
+    const append = (entry: ReplayLogEntry) => entry.kind === "node" ? this.appendNode(entry)
+      : entry.kind === "text-span" ? this.appendTextSpan(entry) : this.appendEdge(entry);
     for (const edges of [false, true]) {
       const byKey = new Map<string, { entry: ReplayLogEntry; index: number }[]>();
       for (const [index, entry] of entries.entries()) {
@@ -319,14 +322,26 @@ export class AppendOnlyHelixWriter {
       }
       const groups = [...byKey.values()];
       for (let offset = 0; offset < groups.length; offset += 16) {
-        const settled = await Promise.allSettled(groups.slice(offset, offset + 16).map(async group => {
+        const batch = groups.slice(offset, offset + 16);
+        const settled = await Promise.allSettled(batch.map(async group => {
           for (const { entry, index } of group) {
-            results[index] = await (entry.kind === "node" ? this.appendNode(entry)
-              : entry.kind === "text-span" ? this.appendTextSpan(entry) : this.appendEdge(entry));
+            try {
+              results[index] = await append(entry);
+            } catch (error) {
+              if (!(error instanceof HelixClientError) ||
+                  !error.message.endsWith("Transaction error: transaction conflict")) throw error;
+              break;
+            }
           }
         }));
         const failure = settled.find(item => item.status === "rejected");
         if (failure?.status === "rejected") throw failure.reason;
+        for (const group of batch) {
+          for (const { entry, index } of group) {
+            if (results[index]) continue;
+            results[index] = await append(entry);
+          }
+        }
       }
     }
     return results;
