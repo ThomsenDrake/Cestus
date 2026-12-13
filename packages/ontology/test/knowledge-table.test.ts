@@ -154,7 +154,10 @@ describe("human table mapping", () => {
       bindings: mapping.bindings
     };
     const events = await service.execute(command, actor);
-    expect(events.every(event => event.type === "knowledge.schema.recorded" || event.type === "knowledge.proposed")).toBe(true);
+    expect(events.every(event => event.type === "knowledge.schema.recorded" || event.type === "knowledge.proposed" || event.type === "knowledge.table.source_changed")).toBe(true);
+    expect(events.filter(event => event.type === "knowledge.table.source_changed").map(event => event.payload)).toEqual([
+      expect.objectContaining({ kind: "row-removed", priorRow: 3 })
+    ]);
     const proposals = events.filter(event => event.type === "knowledge.proposed");
     expect(proposals.every(event => event.type === "knowledge.proposed" && event.payload.provenance.kind === "manual")).toBe(true);
     const values = proposals.map(event => event.type === "knowledge.proposed" ? event.payload.value : undefined);

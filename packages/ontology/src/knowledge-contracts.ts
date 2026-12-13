@@ -27,6 +27,19 @@ export const knowledgeProposalSchema = z.object({
 }).strict();
 export type KnowledgeProposal = z.infer<typeof knowledgeProposalSchema>;
 export type KnowledgeCitation = z.infer<typeof knowledgeCitationSchema>;
+const tableSnapshotRefSchema = boundedEvidenceReferenceSchema.omit({ workspaceId: true, locator: true }).extend({
+  sheet: z.string().min(1).max(500), headerRow: z.number().int().positive()
+}).strict();
+const rowRef = tableSnapshotRefSchema.extend({ passageIndex: z.number().int().nonnegative() }).strict();
+const tableSourceChangeFields = {
+  decisionId: id, workspaceId: id, prior: rowRef, priorRow: z.number().int().positive()
+};
+const tableSourceChangeSchema = z.discriminatedUnion("kind", [
+  z.object({ ...tableSourceChangeFields, kind: z.literal("row-removed"), current: tableSnapshotRefSchema }).strict(),
+  z.object({ ...tableSourceChangeFields, kind: z.literal("cell-cleared"), current: rowRef,
+    currentRow: z.number().int().positive(), column: z.number().int().positive() }).strict()
+]);
+export type TableSourceChange = z.infer<typeof tableSourceChangeSchema>;
 export type KnowledgeValue = z.infer<typeof knowledgeValueSchema>;
 export const predicateDefinitionSchema = z.object({ name: id, kind: z.enum(["entity", "fact", "relationship", "occurrence"]), valueType: z.enum(["string", "number", "boolean", "date", "entity"]), fromTypes: z.array(id), toTypes: z.array(id) }).strict();
 export const vocabularySchema = z.object({
@@ -85,6 +98,7 @@ export const knowledgePayloadSchemas = {
   "knowledge.schema.recorded": vocabularySchema,
   "knowledge.schema.extended": z.object({ baseSchemaId: id, schemaId: id, addition: vocabularyAdditionSchema, rationale: text, decisionId: id }).strict(),
   "knowledge.proposed": knowledgeProposalSchema,
+  "knowledge.table.source_changed": tableSourceChangeSchema,
   "knowledge.reviewed": z.object({ assertionId: id, proposalEventId: id, action: z.enum(["accept", "reject", "withdraw", "supersede", "dispute"]), rationale: text, replacementId: id.optional(), decisionId: id }).strict(),
   "knowledge.mention.bound": z.object({ mentionId: id, entityId: z.string().regex(/^ent_[a-zA-Z0-9_-]+$/), entityType: id, label: text, assertionId: id, previousEntityId: id.nullable(), rationale: text, decisionId: id }).strict(),
   "knowledge.source.lineage": z.object({ evidenceId: id, originId: id, independence: z.enum(["independent", "derived", "unknown"]), rationale: text }).strict(),

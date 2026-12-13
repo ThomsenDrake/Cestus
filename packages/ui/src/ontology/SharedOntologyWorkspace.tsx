@@ -108,6 +108,15 @@ export function SharedOntologyWorkspace() {
   return <section aria-label="Shared ontology" className="space-y-5 text-[var(--paper-light)]">
     <div className="flex flex-wrap items-center gap-3"><h2 className="text-xl font-semibold">Shared investigation knowledge</h2><button className={button} disabled={busy} onClick={() => { setPending(undefined); setError(undefined); void refresh().catch(reason => setError(String(reason))); }}>Refresh shared ontology</button><span className="text-xs">Revision {workspace.revision}</span></div>
     <p>Cases share workspace identities and evidence. Proposals require human review. Manual curation works without an external provider.</p>
+    {!!workspace.tableSourceChanges?.length && <section aria-label="Table source-change notices" className={box}>
+      <h3 className="font-semibold">Table source-change notices</h3>
+      <p>Compare both snapshots before deciding whether to review an assertion. These notices do not withdraw accepted knowledge.</p>
+      <ul>{workspace.tableSourceChanges.map(change => <li key={change.eventId} className="break-words">
+        <strong>{change.kind === "row-removed" ? "Row removed" : `Cell cleared · column ${change.column}`}</strong>
+        {" · "}<a className="underline" href={`#evidence/${change.prior.evidenceId}/${change.prior.extractionId}/${change.prior.passageIndex}`}>Prior: {change.prior.sheet}, row {change.priorRow}</a>
+        {" · "}<a className="underline" href={`#evidence/${change.current.evidenceId}/${change.current.extractionId}${change.kind === "cell-cleared" ? `/${change.current.passageIndex}` : ""}`}>Current: {change.current.sheet}, {change.kind === "cell-cleared" ? `row ${change.currentRow}` : `header row ${change.current.headerRow}`}</a>
+      </li>)}</ul>
+    </section>}
     {error && <p role="alert">{error}</p>}{notice && <p role="status">{notice}</p>}
     {pending && !busy && <p>Review the error before proceeding. <button className={button} onClick={() => void commit(pending)}>Retry exact decision</button> uses the same decision identity and revision; refresh to abandon a stale decision.</p>}
     <fieldset disabled={busy} className="min-w-0 space-y-5">

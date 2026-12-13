@@ -9,13 +9,18 @@ const tableCellSchema = z.object({
   header: z.string().min(1).max(500),
   value: z.string().min(1).max(10_000)
 }).strict();
-const tableLocatorFields = {
+const tableHeaderFields = {
   sheet: z.string().min(1).max(500),
   headerRow: positiveInt,
-  row: positiveInt,
   columnStart: positiveInt,
   columnEnd: positiveInt,
-  headers: z.array(z.string().min(1).max(500)).min(1).max(1024),
+  headers: z.array(z.string().min(1).max(500)).min(1).max(1024)
+};
+const tableHeaderSchema = z.object({ ...tableHeaderFields, incompleteRows: z.boolean() }).strict()
+  .refine(header => header.columnEnd - header.columnStart + 1 === header.headers.length, "Table header span is invalid.");
+const tableLocatorFields = {
+  ...tableHeaderFields,
+  row: positiveInt,
   omittedColumns: z.array(positiveInt).max(1024),
   cells: z.array(tableCellSchema).max(1024)
 };
@@ -93,11 +98,17 @@ export const extractionArtifactSchema = z.object({
   extractor: z.object({ name: identity, version: identity, engine: identity.optional(), engineVersion: identity.optional() }).strict(),
   format: z.enum(["text", "csv", "pdf", "xlsx", "image"]),
   text: z.string().max(8_000_000),
+  tableHeaders: z.array(tableHeaderSchema).max(1024).optional(),
   pdfCoverage: pdfCoverageSchema.optional(),
   pageConfidence: pageConfidenceSchema.optional(),
   ocrBlocks: z.array(ocrPageBlockSchema).max(100_000).optional(),
   passages: z.array(z.object({ locator: evidenceLocatorSchema, text: z.string().max(8_000_000) }).strict()).max(100_000)
 }).strict().superRefine((artifact, ctx) => {
+  if (artifact.tableHeaders !== undefined) {
+    if (artifact.format !== "csv" && artifact.format !== "xlsx") ctx.addIssue({ code: "custom", message: "Table headers require a CSV or workbook extraction." });
+    if (new Set(artifact.tableHeaders.map(header => header.sheet)).size !== artifact.tableHeaders.length)
+      ctx.addIssue({ code: "custom", message: "Each extracted sheet has one header." });
+  }
   if (artifact.format === "image") {
     if (artifact.pdfCoverage !== undefined) ctx.addIssue({ code: "custom", message: "Image derivatives do not use PDF page coverage." });
     if (artifact.pageConfidence?.length !== 1 || artifact.pageConfidence[0]?.page !== 1) ctx.addIssue({ code: "custom", message: "An image derivative records confidence for page 1." });
@@ -123,8 +134,9 @@ export const extractionArtifactSchema = z.object({
 });
 export type ExtractionArtifact = z.infer<typeof extractionArtifactSchema>;
 export type EvidenceLocator = z.infer<typeof evidenceLocatorSchema>;
+export type ExtractedTableHeader = z.infer<typeof tableHeaderSchema>;
 export const extractionMediaType = "application/vnd.cestus.extraction+json";
-export const localExtractorIdentity = { name: "cestus-local-extraction", version: "1.2.0" } as const;
+export const localExtractorIdentity = { name: "cestus-local-extraction", version: "1.3.0" } as const;
 export const mistralOcrParserIdentity = { name: "mistral-ocr", version: "1.0.0" } as const;
 export const mistralOcrEndpoint = "https://api.mistral.ai/v1/ocr" as const;
 export const mistralOcrModelAlias = "mistral-ocr-latest" as const;

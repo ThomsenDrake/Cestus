@@ -136,7 +136,10 @@ export function EvidenceReader({ workspace, evidenceId, onSelectEvidence, onRefr
       {document.extraction && <>
         <p className="break-all text-xs">{document.extraction.extractor.name} {document.extraction.extractor.version} · {document.extraction.extractor.engine} {document.extraction.extractor.engineVersion} · Extraction {document.extraction.extractionId} · {document.extractionHash}</p>
         {document.extraction.format === "pdf" && <PdfCoverageNotice coverage={document.extraction.pdfCoverage ?? { status: "unknown" }} />}
-        {!document.extraction.passages.length && <p>No readable passages were extracted. Open the immutable original to inspect the document.</p>}
+        {!document.extraction.passages.length && (document.extraction.tableHeaders?.length
+          ? <ul aria-label="Extracted table headers">{document.extraction.tableHeaders.map(header =>
+            <li key={header.sheet} className="break-words">{header.sheet}, header row {header.headerRow}: {header.headers.join(" · ")}{header.incompleteRows ? " (some rows could not be extracted)" : " (no data rows)"}</li>)}</ul>
+          : <p>No readable passages were extracted. Open the immutable original to inspect the document.</p>)}
         <div className="max-h-[36rem] overflow-y-auto space-y-3" aria-label="Extracted passages">{document.extraction.passages.map((passage, index) => <article id={`evidence-passage-${index}`} key={index} className={`min-w-0 rounded border p-3 ${passageIndex === index ? "border-[var(--signal-amber)]" : "border-[var(--console-line)]"}`}>
           <a className="text-xs underline" href={`#evidence/${document.item.evidenceId}/${document.extraction!.extractionId}/${index}`} onClick={() => navigate({ evidenceId: document.item.evidenceId, extractionId: document.extraction!.extractionId, passageIndex: index })}>{locatorLabel(passage.locator)}</a>
           <p className="mt-2 whitespace-pre-wrap break-words">{passage.text}</p>

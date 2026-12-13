@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { extractionArtifactSchema, localExtractorIdentity, type ExtractionArtifact, type PdfCoverage } from "../../ontology/src/extraction-contracts.js";
+import { extractionArtifactSchema, localExtractorIdentity, type ExtractedTableHeader, type ExtractionArtifact, type PdfCoverage } from "../../ontology/src/extraction-contracts.js";
 import { isWorkspaceOcrMedia } from "./mistral-ocr.js";
 import { readXlsxSheets, XlsxReadError, type XlsxSheetGrid } from "./xlsx-workbook.js";
 
@@ -40,9 +40,14 @@ export async function extractDocument(input: { evidenceId: string; extractionId:
   let pdfCoverage: PdfCoverage | undefined;
   let extractor: ExtractionArtifact["extractor"] = { ...localExtractorIdentity };
   let tablePassageBytes = 0;
-  const countPassage = (passage: ExtractionArtifact["passages"][number]) => {
-    tablePassageBytes += Buffer.byteLength(JSON.stringify(passage)) + 1;
+  const countTableBytes = (value: ExtractionArtifact["passages"][number] | ExtractedTableHeader) => {
+    tablePassageBytes += Buffer.byteLength(JSON.stringify(value)) + 1;
     if (tablePassageBytes > maxTablePassageBytes) throw new ExtractionFailure("limit");
+  };
+  const tableHeaders: ExtractedTableHeader[] = [];
+  const addHeader = (header: ExtractedTableHeader) => {
+    countTableBytes(header);
+    tableHeaders.push(header);
   };
   if (input.mediaType === "application/pdf") {
     format = "pdf";
@@ -54,13 +59,13 @@ export async function extractDocument(input: { evidenceId: string; extractionId:
     const text = decodeText(input.content);
     format = input.mediaType === "text/plain" ? "text" : "csv";
     if (format === "csv" && !input.sheetLabel?.trim()) throw new ExtractionFailure("sheetLabel");
-    passages = format === "csv" ? csvRowPassages(text, input.sheetLabel!.trim(), countPassage, input.headerRow) : textPassages(text);
+    passages = format === "csv" ? csvRowPassages(text, input.sheetLabel!.trim(), countTableBytes, addHeader, input.headerRow) : textPassages(text);
   } else if (input.mediaType.startsWith("image/") && isWorkspaceOcrMedia(input.mediaType)) {
     throw new ExtractionFailure("imageUnparsed");
   } else if (input.mediaType === "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet") {
     format = "xlsx";
     try {
-      passages = readXlsxSheets(input.content).flatMap((sheet) => rowPassages("xlsx", xlsxGrid(sheet), countPassage, input.headerRow));
+      passages = readXlsxSheets(input.content).flatMap((sheet) => rowPassages("xlsx", xlsxGrid(sheet), countTableBytes, addHeader, input.headerRow));
     } catch (error) {
       if (error instanceof ExtractionFailure) throw error;
       if (error instanceof XlsxReadError) throw new ExtractionFailure(error.reason === "limit" ? "limit" : "unsupported");
@@ -70,7 +75,7 @@ export async function extractDocument(input: { evidenceId: string; extractionId:
   const text = passages.map((passage) => passage.text).join("\n\n");
   if (text.length > maxOutput || passages.length > 100_000) throw new ExtractionFailure("limit");
   try {
-    return extractionArtifactSchema.parse({ schemaVersion: "evidence-extraction.v1", extractionId: input.extractionId, evidenceId: input.evidenceId, sourceContentHash: input.sourceContentHash, extractor, format, text, passages, ...(pdfCoverage === undefined ? {} : { pdfCoverage }) });
+    return extractionArtifactSchema.parse({ schemaVersion: "evidence-extraction.v1", extractionId: input.extractionId, evidenceId: input.evidenceId, sourceContentHash: input.sourceContentHash, extractor, format, text, passages, ...(tableHeaders.length ? { tableHeaders } : {}), ...(pdfCoverage === undefined ? {} : { pdfCoverage }) });
   } catch (error) {
     if (error instanceof ExtractionFailure) throw error;
     if (error instanceof Error && error.name === "ZodError") throw new ExtractionFailure("limit");
@@ -100,7 +105,7 @@ interface CellGrid {
   readonly omitted: Map<number, Set<number>>;
 }
 
-function csvRowPassages(text: string, sheet: string, countPassage: (passage: ExtractionArtifact["passages"][number]) => void, headerRow?: number): ExtractionArtifact["passages"] {
+function csvRowPassages(text: string, sheet: string, countPassage: (passage: ExtractionArtifact["passages"][number]) => void, addHeader: (header: ExtractedTableHeader) => void, headerRow?: number): ExtractionArtifact["passages"] {
   const rows = new Map<number, Map<number, string>>();
   let row = 1, column = 1, value = "", quoted = false, closed = false;
   const push = () => {
@@ -123,7 +128,7 @@ function csvRowPassages(text: string, sheet: string, countPassage: (passage: Ext
   }
   if (quoted) throw new ExtractionFailure("invalidCsv");
   if (value !== "" || closed || column > 1) push();
-  return rowPassages("csv", { name: sheet, rows, omitted: new Map() }, countPassage, headerRow);
+  return rowPassages("csv", { name: sheet, rows, omitted: new Map() }, countPassage, addHeader, headerRow);
 }
 
 function xlsxGrid(sheet: XlsxSheetGrid): CellGrid {
@@ -142,13 +147,14 @@ function xlsxGrid(sheet: XlsxSheetGrid): CellGrid {
   return { name: sheet.name, rows, omitted };
 }
 
-function rowPassages(kind: "csv" | "xlsx", grid: CellGrid, countPassage: (passage: ExtractionArtifact["passages"][number]) => void, requestedHeaderRow?: number): ExtractionArtifact["passages"] {
+function rowPassages(kind: "csv" | "xlsx", grid: CellGrid, countPassage: (passage: ExtractionArtifact["passages"][number]) => void, addHeader: (header: ExtractedTableHeader) => void, requestedHeaderRow?: number): ExtractionArtifact["passages"] {
   if (grid.name.length > 500) throw new ExtractionFailure("limit");
   const rowNumbers = [...new Set([...grid.rows.keys(), ...grid.omitted.keys()])].sort((left, right) => left - right);
   if (rowNumbers.length > 100_001) throw new ExtractionFailure("limit");
   const headerRow = requestedHeaderRow ?? detectHeaderRow(grid, rowNumbers);
   if (headerRow === undefined) return [];
   if (!rowNumbers.includes(headerRow)) throw new ExtractionFailure(kind === "csv" ? "invalidCsv" : "unsupported");
+  if (!trimmedColumnCount(grid, headerRow)) return [];
   const columns = new Set<number>();
   for (const row of rowNumbers) {
     for (const column of grid.rows.get(row)?.keys() ?? []) columns.add(column);
@@ -173,6 +179,7 @@ function rowPassages(kind: "csv" | "xlsx", grid: CellGrid, countPassage: (passag
     headers.push(header);
   }
   const passages: ExtractionArtifact["passages"] = [];
+  let incompleteRows = false;
   for (const row of rowNumbers) {
     if (row <= headerRow) continue;
     const values = grid.rows.get(row) ?? new Map<number, string>();
@@ -185,7 +192,10 @@ function rowPassages(kind: "csv" | "xlsx", grid: CellGrid, countPassage: (passag
       cells.push({ column, header: headers[column - columnStart]!, value });
     }
     const text = cells.map((cell) => `${cell.header}: ${cell.value}`).join("\n");
-    if (!text.trim()) continue;
+    if (!text.trim()) {
+      if (omittedColumns.length) incompleteRows = true;
+      continue;
+    }
     const locator = {
       sheet: grid.name, headerRow, row, columnStart, columnEnd, headers, omittedColumns, cells
     };
@@ -197,6 +207,7 @@ function rowPassages(kind: "csv" | "xlsx", grid: CellGrid, countPassage: (passag
     passages.push(passage);
     if (passages.length > 100_000) throw new ExtractionFailure("limit");
   }
+  addHeader({ sheet: grid.name, headerRow, columnStart, columnEnd, headers, incompleteRows });
   return passages;
 }
 

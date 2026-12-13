@@ -49,6 +49,17 @@ describe("bounded actual local extraction", () => {
     ]);
     expect(result.text).not.toContain("\n2");
     expect(result.passages.some((passage) => passage.text === "")).toBe(false);
+    const withoutDataRows = (dataRows: string) => Buffer.from(zipSync(Object.fromEntries(
+      Object.entries({ ...files, "xl/worksheets/sheet1.xml": files["xl/worksheets/sheet1.xml"]!.replace(/<row r="2">.*?<\/row>/, dataRows) })
+        .map(([name, xml]) => [name, strToU8(xml)])
+    )));
+    for (const incompleteRows of [false, true]) {
+      const headerOnly = await extractDocument({ ...base, mediaType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        content: withoutDataRows(incompleteRows ? '<row r="2"><c r="A2"><f>1+1</f></c></row>' : "") });
+      expect(headerOnly.passages).toEqual([]);
+      expect(headerOnly.tableHeaders).toEqual([{ sheet: "Rates", headerRow: 1, columnStart: 1, columnEnd: 2,
+        headers: ["Housing per diem", "amount"], incompleteRows }]);
+    }
     const formulasOnly = Buffer.from(zipSync({
       "xl/workbook.xml": strToU8(`<?xml version="1.0"?><workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Rates" sheetId="1" r:id="rId1"/></sheets></workbook>`),
       "xl/_rels/workbook.xml.rels": strToU8(`<?xml version="1.0"?><Relationships><Relationship Id="rId1" Type="worksheet" Target="worksheets/sheet1.xml"/></Relationships>`),

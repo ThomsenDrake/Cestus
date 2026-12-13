@@ -117,13 +117,19 @@ async function readContentFromSnapshot(workspace: MountedWorkspace, events: read
     extraction = await loadExtraction(workspace, item, selected);
     if (containsCredentialShapedEvidenceText(extraction.text)) throw new EvidenceContentError(403, "Content requires credential-risk review before reading or search.");
     const screenedHeaders = new Set<string>();
+    const screenHeader = (header: string) => {
+      if (screenedHeaders.has(header)) return;
+      screenedHeaders.add(header);
+      if (containsCredentialShapedEvidenceText(header)) throw new EvidenceContentError(403, "Content requires credential-risk review before reading or search.");
+    };
+    for (const { sheet, headers } of extraction.tableHeaders ?? []) {
+      screenHeader(sheet);
+      headers.forEach(screenHeader);
+    }
     for (const { locator } of extraction.passages) {
       if ((locator.kind !== "csv" && locator.kind !== "xlsx") || !("headers" in locator)) continue;
-      for (const header of [locator.sheet, ...locator.headers]) {
-        if (screenedHeaders.has(header)) continue;
-        screenedHeaders.add(header);
-        if (containsCredentialShapedEvidenceText(header)) throw new EvidenceContentError(403, "Content requires credential-risk review before reading or search.");
-      }
+      screenHeader(locator.sheet);
+      locator.headers.forEach(screenHeader);
     }
     extractionHash = selected.payload.outputHash as Hash;
   }
