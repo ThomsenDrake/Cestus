@@ -3,17 +3,39 @@ import { z } from "zod";
 const identity = z.string().min(1).max(200);
 const hash = z.string().regex(/^sha256:[a-f0-9]{64}$/);
 const span = { block: z.number().int().positive(), start: z.number().int().nonnegative(), end: z.number().int().nonnegative() };
-export const evidenceLocatorSchema = z.discriminatedUnion("kind", [
+const positiveInt = z.number().int().positive();
+const tableCellSchema = z.object({
+  column: positiveInt,
+  header: z.string().min(1).max(500),
+  value: z.string().min(1).max(10_000)
+}).strict();
+const tableLocatorFields = {
+  sheet: z.string().min(1).max(500),
+  headerRow: positiveInt,
+  row: positiveInt,
+  columnStart: positiveInt,
+  columnEnd: positiveInt,
+  headers: z.array(z.string().min(1).max(500)).min(1).max(1024),
+  omittedColumns: z.array(positiveInt).max(1024),
+  cells: z.array(tableCellSchema).max(1024)
+};
+const tableSpan = (locator: { columnStart: number; columnEnd: number; row: number; headerRow: number }) =>
+  locator.columnEnd >= locator.columnStart && locator.row > locator.headerRow;
+const legacyCsvLocatorSchema = z.object({ kind: z.literal("csv"), row: positiveInt, column: positiveInt }).strict();
+const rowCsvLocatorSchema = z.object({ kind: z.literal("csv"), ...tableLocatorFields }).strict().refine(tableSpan, "Table span is invalid.");
+const legacyXlsxLocatorSchema = z.object({
+  kind: z.literal("xlsx"),
+  sheet: positiveInt,
+  row: positiveInt,
+  column: positiveInt,
+  valueView: z.enum(["cached", "formula-without-cache"])
+}).strict();
+const rowXlsxLocatorSchema = z.object({ kind: z.literal("xlsx"), ...tableLocatorFields }).strict().refine(tableSpan, "Table span is invalid.");
+export const evidenceLocatorSchema = z.union([
   z.object({ kind: z.literal("text"), ...span }).strict(),
-  z.object({ kind: z.literal("pdf"), page: z.number().int().positive(), ...span }).strict(),
-  z.object({ kind: z.literal("csv"), row: z.number().int().positive(), column: z.number().int().positive() }).strict(),
-  z.object({
-    kind: z.literal("xlsx"),
-    sheet: z.number().int().positive(),
-    row: z.number().int().positive(),
-    column: z.number().int().positive(),
-    valueView: z.enum(["cached", "formula-without-cache"])
-  }).strict()
+  z.object({ kind: z.literal("pdf"), page: positiveInt, ...span }).strict(),
+  z.union([rowCsvLocatorSchema, legacyCsvLocatorSchema]),
+  z.union([rowXlsxLocatorSchema, legacyXlsxLocatorSchema])
 ]).refine((locator) => locator.kind === "csv" || locator.kind === "xlsx" || locator.end >= locator.start, "Span end must not precede its start.");
 /** Embedded-text coverage only; a page with text can still contain unextracted visual evidence. */
 export const pdfCoverageSchema = z.object({
@@ -102,7 +124,7 @@ export const extractionArtifactSchema = z.object({
 export type ExtractionArtifact = z.infer<typeof extractionArtifactSchema>;
 export type EvidenceLocator = z.infer<typeof evidenceLocatorSchema>;
 export const extractionMediaType = "application/vnd.cestus.extraction+json";
-export const localExtractorIdentity = { name: "cestus-local-extraction", version: "1.1.0" } as const;
+export const localExtractorIdentity = { name: "cestus-local-extraction", version: "1.2.0" } as const;
 export const mistralOcrParserIdentity = { name: "mistral-ocr", version: "1.0.0" } as const;
 export const mistralOcrEndpoint = "https://api.mistral.ai/v1/ocr" as const;
 export const mistralOcrModelAlias = "mistral-ocr-latest" as const;
