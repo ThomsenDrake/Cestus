@@ -1,7 +1,7 @@
 import { sha256ContentHash, type HelixGraphTransport } from "../../helix-contrib/src/index.js";
 import type { MountedWorkspace } from "../../ingestion/src/mount-contract.js";
 import type { ActorRef } from "../../ontology/src/contracts.js";
-import { createCestusHelixWriter } from "../../ontology/src/helix-adapter.js";
+import { assertHelixProjectionVersion, createCestusHelixWriter } from "../../ontology/src/helix-adapter.js";
 import { helixPassageStableKey } from "../../ontology/src/helix-knowledge-replay.js";
 import { helixEntityLabels } from "../../ontology/src/helix-schema.js";
 import { assertHelixWatermarkCurrent, ledgerWatermarkFromEvents } from "../../ontology/src/helix-watermark.js";
@@ -28,6 +28,7 @@ export function createKnowledgeGraphGateway(
       if (!health.ok || !health.ready) throw new KnowledgeGraphUnavailable();
       const initial = await writer.readLatestWatermark();
       assertHelixWatermarkCurrent(databaseName, head, initial);
+      await assertHelixProjectionVersion(writer, initial?.revision ?? 0);
       const [assertions, citations, entities, relationships, matters, memberships, mentions, occurrences, supports, hypotheses] =
         await Promise.all([
           writer.findNodesByLabel("Assertion"), writer.findEdgesByLabel("CITES"),
@@ -37,32 +38,50 @@ export function createKnowledgeGraphGateway(
           writer.findNodesByLabel("Occurrence"), writer.findEdgesByLabel("SUPPORTS_OCCURRENCE"),
           writer.findNodesByLabel("Hypothesis")
         ]);
-      const authorized = await authority.read(actor);
-      assertHelixWatermarkCurrent(databaseName, head, await writer.readLatestWatermark());
-      assertHelixWatermarkCurrent(databaseName, ledgerWatermarkFromEvents(await workspace.ledger.readAll()), initial);
-      if (authorized.revision !== head.revision || authorized.workspaceId !== workspace.workspaceId)
-        throw new KnowledgeGraphUnavailable();
-
       const assertById = new Map(assertions.filter(row => row.properties.reviewState === "accepted")
         .map(row => [row.properties.assertionId, row]));
       const citationKeys = new Set(citations.map(row => JSON.stringify([
         row.properties.assertionId, row.toStableKey, row.properties.evidenceId, row.properties.contentHash, row.properties.quoteHash
       ])));
-      const proposals = authorized.proposals.filter(proposal => {
-        if (proposal.workspaceId !== workspace.workspaceId) return false;
-        if (proposal.reviewState !== "accepted") return true;
+      const schemas = new Map<string, Extract<typeof events[number], { type: "knowledge.schema.recorded" }>["payload"]>();
+      const proposalEvents = new Map<string, Extract<typeof events[number], { type: "knowledge.proposed" }>>();
+      const currentReview = new Map<string, Extract<typeof events[number], { type: "knowledge.reviewed" }>>();
+      const validAcceptances = new Set<string>();
+      for (const event of events) {
+        if (event.type === "knowledge.schema.recorded" && !schemas.has(event.payload.schemaId))
+          schemas.set(event.payload.schemaId, event.payload);
+        if (event.type === "knowledge.proposed") {
+          proposalEvents.set(event.payload.assertionId, event);
+          if (schemas.get(event.payload.schemaId)?.predicates.some(predicate => predicate.name === event.payload.predicate &&
+              predicate.kind === event.payload.kind && predicate.valueType === event.payload.value.type))
+            validAcceptances.add(event.id);
+        }
+        if (event.type === "knowledge.reviewed" && event.payload.action !== "dispute" &&
+            proposalEvents.get(event.payload.assertionId)?.id === event.payload.proposalEventId &&
+            (event.payload.action !== "accept" || validAcceptances.has(event.payload.proposalEventId)))
+          currentReview.set(event.payload.proposalEventId, event);
+      }
+      const candidates = events.filter(event => {
+        if (event.type !== "knowledge.proposed") return true;
+        const proposal = event.payload;
+        if (proposal.workspaceId !== workspace.workspaceId || proposalEvents.get(proposal.assertionId)?.id !== event.id) return false;
+        const accept = currentReview.get(event.id);
+        if (accept?.payload.action !== "accept") return true;
         const row = assertById.get(proposal.assertionId);
-        const accept = proposal.history.findLast(review => review.action === "accept");
         if (!row || row.properties.predicate !== proposal.predicate ||
-            !accept || typeof row.properties.eventIdsJson !== "string") return false;
+            typeof row.properties.eventIdsJson !== "string") return false;
         const provenance: unknown = JSON.parse(row.properties.eventIdsJson);
-        if (!Array.isArray(provenance) || !provenance.includes(accept.eventId) ||
-            !provenance.includes(proposal.proposalEventId)) return false;
+        if (!Array.isArray(provenance) || !provenance.includes(accept.id) ||
+            !provenance.includes(event.id)) return false;
         return proposal.evidence.every(citation => citationKeys.has(JSON.stringify([
           proposal.assertionId, helixPassageStableKey(citation.evidenceId, citation.extractionId, citation.passageIndex),
           citation.evidenceId, citation.sourceContentHash, sha256ContentHash(citation.quote)
         ])));
       });
+      const authorized = await authority.readCandidateProjection(candidates, actor, head.revision);
+      assertHelixWatermarkCurrent(databaseName, head, await writer.readLatestWatermark());
+      assertHelixWatermarkCurrent(databaseName, ledgerWatermarkFromEvents(await workspace.ledger.readAll()), initial);
+      const proposals = authorized.proposals;
       const accepted = new Set(proposals.filter(p => p.reviewState === "accepted").map(p => p.assertionId));
       const graphBindings = authorized.bindings.filter(binding => accepted.has(binding.assertionId) &&
         mentions.some(row => row.fromStableKey === `mention:${binding.mentionId}` &&

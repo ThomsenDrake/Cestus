@@ -61,11 +61,10 @@ export async function runIngestionCli(argv: readonly string[] = process.argv.sli
               const databaseName = helixDatabaseOverride || workspace.workspaceId;
               const transport = new HttpHelixGraphTransport({ url: helixUrl, env: process.env });
               try {
-                const events = await workspace.ledger.readAll();
                 const synced = await syncLedgerToHelix({
                   transport,
                   databaseName,
-                  events,
+                  ledger: workspace.ledger,
                   blobStore: workspace.blobStore,
                   derivativeStore: workspace.derivativeStore
                 });

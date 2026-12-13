@@ -1,10 +1,11 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   HelixAppendOnlyError,
   InMemoryHelixGraphTransport,
+  WATERMARK_NODE_LABEL,
   sha256ContentHash
 } from "../../helix-contrib/src/index.js";
 import { FileBlobStore } from "../src/blob-store.js";
@@ -51,6 +52,27 @@ function makeStores() {
 }
 
 describe("ontology helix adapter", () => {
+  it("requires a rebuild of a watermarked graph from before address bridges", async () => {
+    const ledger = new InMemoryEventLedger();
+    const event = await ledger.append({
+      type: "ingestion.source.registered", version: 1, streamId: "ingestion_source_src_old", context: ctx("corr_old"),
+      payload: { sourceCollectionId: "src_old", label: "Old synthetic source", mode: "read-only",
+        adapter: { name: "local-filesystem", version: "1.0.0" }, rootUri: "file:///synthetic/old",
+        workspaceUri: "file:///synthetic/workspace" }
+    });
+    const transport = new InMemoryHelixGraphTransport();
+    const input = { transport, databaseName: "ws_upgrade", ledger };
+    const writer = createCestusHelixWriter(transport, input.databaseName);
+    await writer.appendNode({ label: "InvestigativeProjection", stableKey: "investigative:v2",
+      provenance: { sourceId: input.databaseName, sourceEventId: event.id, authorityId: event.id } });
+    const { revision, lastEventId, logDigest } = ledgerWatermarkFromEvents([event]);
+    await writer.appendWatermark({ revision, lastAuthorityId: lastEventId, logDigest,
+      provenance: { sourceId: input.databaseName, sourceEventId: event.id, authorityId: event.id } });
+    await expect(syncLedgerToHelix(input)).rejects.toThrow("explicit ledger rebuild");
+    await rebuildHelixFromLedger({ ...input, events: [event] });
+    await expect(syncLedgerToHelix(input)).resolves.toMatchObject({ nodesInserted: 0, ledgerEventCount: 1 });
+  });
+
   it("accepts only a missing watermark or the empty head when the ledger has no events", () => {
     const empty = ledgerWatermarkFromEvents([]);
     const emptyDigest = computeLedgerLogDigest([]);
@@ -70,6 +92,54 @@ describe("ontology helix adapter", () => {
         logDigest: emptyDigest
       })
     ).toThrow(HelixProjectionLagError);
+  });
+
+  it("refuses foreign watermark provenance even when the ledger digest matches", async () => {
+    const ledger = new InMemoryEventLedger();
+    await ledger.append({ type: "ontology.pack.installed", version: 1, streamId: "pack_core",
+      context: ctx("corr_foreign"), payload: { packName: "core", packVersion: "0.1.0", scope: "core" } });
+    const transport = new InMemoryHelixGraphTransport();
+    const databaseName = "ws_local";
+    const writer = createCestusHelixWriter(transport, databaseName);
+    const { revision, lastEventId, logDigest } = ledgerWatermarkFromEvents(await ledger.readAll());
+    await writer.appendWatermark({ revision, lastAuthorityId: lastEventId, logDigest,
+      provenance: { sourceId: "ws_foreign", sourceEventId: lastEventId, authorityId: lastEventId } });
+    const before = await transport.findNodesByLabel(databaseName, WATERMARK_NODE_LABEL);
+    await expect(syncLedgerToHelix({ transport, databaseName, ledger })).rejects.toThrow("watermark provenance");
+    expect(await transport.findNodesByLabel(databaseName, WATERMARK_NODE_LABEL)).toEqual(before);
+  });
+
+  it("projects legacy acceptance from its evidence and preserves checkpoint semantics", async () => {
+    const ledger = new InMemoryEventLedger();
+    const transport = new InMemoryHelixGraphTransport();
+    const input = { transport, databaseName: "ws_legacy_tail", ledger };
+    const evidence = await ledger.append({ type: "evidence.ingested", version: 1, streamId: "evidence_ev_legacy",
+      context: ctx("corr_evidence"), payload: { evidenceId: "ev_legacy", source: { kind: "manual", label: "Legacy fixture" },
+        contentHash: sha256ContentHash("Legacy fixture"), sizeBytes: 14, mediaType: "text/plain" } });
+    await syncLedgerToHelix(input);
+    const proposal = await ledger.append({ type: "assertion.proposed", version: 1, streamId: "assertion_as_legacy",
+      context: { ...ctx("corr_proposed"), causationId: evidence.id },
+      payload: { assertionId: "as_legacy", evidenceId: "ev_legacy", predicate: "label", object: "Legacy fixture",
+        reviewState: "proposed", confidence: 1 } });
+    await ledger.append({ type: "assertion.accepted", version: 1, streamId: "assertion_as_legacy",
+      context: { ...ctx("corr_accepted"), causationId: proposal.id },
+      payload: { assertionId: "as_legacy", acceptedBy: actor.id, rationale: "Verified fixture" } });
+    await ledger.append({ type: "projection.checkpointed", version: 1, streamId: "projection_ontology",
+      context: ctx("corr_checkpoint"), payload: { projectionName: "ontology-graph", highWaterMark: 3, status: "ready" } });
+    const readAll = vi.spyOn(ledger, "readAll").mockRejectedValue(new Error("Legacy sync read full history."));
+    await syncLedgerToHelix(input).finally(() => readAll.mockRestore());
+    const actual = await readOntologyWorkspaceFromHelix(input);
+    const clean = new InMemoryHelixGraphTransport();
+    await rebuildHelixFromLedger({ ...input, transport: clean, events: await ledger.readAll() });
+    expect(actual.assertions).toEqual([expect.objectContaining({ assertionId: "as_legacy", reviewState: "accepted" })]);
+    expect(actual).toEqual(await readOntologyWorkspaceFromHelix({ ...input, transport: clean }));
+    const writer = createCestusHelixWriter(transport, input.databaseName);
+    const before = await writer.readLatestWatermark();
+    await ledger.append({ type: "ontology.pack.installed", version: 1, streamId: "pack_legacy",
+      context: ctx("corr_pack"), payload: { packName: "legacy", packVersion: "0.1.0", scope: "org" } });
+    vi.spyOn(ledger, "readAll").mockRejectedValue(new Error("Checkpoint validation read full history."));
+    await expect(syncLedgerToHelix(input)).rejects.toThrow("checkpoint changes require an explicit ledger rebuild");
+    expect(await writer.readLatestWatermark()).toEqual(before);
   });
 
   it("fails closed when the ledger advances during a workspace graph read", async () => {
@@ -209,6 +279,10 @@ describe("ontology helix adapter", () => {
       sourceCollectionId: "src_seminole",
       importBatchId: "imp_001"
     });
+    const noRead = { get: async () => { throw new Error("Unchanged sync read a blob."); } };
+    await expect(syncLedgerToHelix({
+      transport, databaseName: "ws_test", events, blobStore: noRead, derivativeStore: noRead
+    })).resolves.toMatchObject({ nodesInserted: 0, edgesInserted: 0, ledgerEventCount: events.length });
 
     const dto = await readOntologyWorkspaceFromHelix({
       transport,
@@ -281,8 +355,8 @@ describe("ontology helix adapter", () => {
       }
     } as AppendableKnowledgeEvent<"ingestion.parse.failed">);
     const transport = new InMemoryHelixGraphTransport();
-    const sync = async () => syncLedgerToHelix({
-      transport, databaseName: "ws_keep", events: await ledger.readAll(), blobStore, derivativeStore
+    const sync = () => syncLedgerToHelix({
+      transport, databaseName: "ws_keep", ledger, blobStore, derivativeStore
     });
     await sync();
     await ledger.append({
@@ -302,12 +376,18 @@ describe("ontology helix adapter", () => {
       }
     } as AppendableKnowledgeEvent<"ingestion.parse.failed">);
     const events = await ledger.readAll();
-    const synced = await sync();
+    const readAll = vi.spyOn(ledger, "readAll").mockRejectedValue(new Error("Parse sync read full history."));
+    const synced = await sync().finally(() => readAll.mockRestore());
     expect(synced.documents[0]).toMatchObject({ extractionStatus: "extracted" });
     const syncedRead = await readOntologyWorkspaceFromHelix({ transport, databaseName: "ws_keep", ledger });
     expect(syncedRead.documents?.[0]).toMatchObject({ extractionStatus: "extracted" });
-    await rebuildHelixFromLedger({ transport, databaseName: "ws_keep", events, blobStore, derivativeStore });
-    const dto = await readOntologyWorkspaceFromHelix({ transport, databaseName: "ws_keep", ledger });
+    const clean = new InMemoryHelixGraphTransport();
+    await rebuildHelixFromLedger({ transport: clean, databaseName: "ws_keep", events, blobStore, derivativeStore });
+    const dto = await readOntologyWorkspaceFromHelix({ transport: clean, databaseName: "ws_keep", ledger });
+    expect(syncedRead).toEqual(dto);
+    expect(await transport.findNodesByLabel("ws_keep", "ExtractionRecord"))
+      .toEqual(expect.arrayContaining((await clean.findNodesByLabel("ws_keep", "ExtractionRecord"))
+        .map(row => expect.objectContaining({ stableKey: row.stableKey, properties: row.properties }))));
     expect(dto.documents?.[0]).toMatchObject({ evidenceId: "ev_keep_001", extractionStatus: "extracted", passageCount: 1 });
     expect(dto.documents?.[0]?.passages?.[0]).toMatchObject({ extractionId: "parse_local_001", text: "Visible agreement text" });
     expect((await ledger.readAll()).length).toBe(events.length);
@@ -457,9 +537,13 @@ describe("ontology helix adapter", () => {
       (lagError as HelixProjectionLagError).helixHighWaterMark
     );
 
+    const writer = createCestusHelixWriter(transport, "ws_gov");
+    const checkpoint = await writer.readLatestWatermark();
+    const readAll = vi.spyOn(ledger, "readAll").mockRejectedValue(new Error("Retraction read full history."));
     await expect(syncLedgerToHelix({
-      transport, databaseName: "ws_gov", events: await ledger.readAll(), blobStore, incrementalOnly: true
-    })).rejects.toThrow("Helix visibility changes require an explicit ledger rebuild.");
+      transport, databaseName: "ws_gov", ledger, blobStore, incrementalOnly: true
+    }).finally(() => readAll.mockRestore())).rejects.toThrow(/explicit ledger rebuild/i);
+    expect(await writer.readLatestWatermark()).toEqual(checkpoint);
     expect(await transport.findNodesByLabel("ws_gov", "Document")).toHaveLength(1);
 
     // Rebuilding hides the tombstoned evidence completely.
@@ -572,13 +656,17 @@ describe("ontology helix adapter", () => {
       }
     } as AppendableKnowledgeEvent<"ingestion.evidence.linked">);
 
+    const importReads = vi.spyOn(ledger, "readAll").mockRejectedValue(new Error("Import sync read full history."));
+    const importBlobs = vi.spyOn(blobStore, "get");
     const sync2 = await syncLedgerToHelix({
       transport,
       databaseName: "ws_osceola",
-      events: await ledger.readAll(),
+      ledger,
       blobStore
-    });
-    expect(sync2.documents).toHaveLength(2);
+    }).finally(() => importReads.mockRestore());
+    expect(sync2.documents).toEqual([expect.objectContaining({ evidenceId: "ev_doc_aaa" })]);
+    expect(importBlobs.mock.calls).toEqual([[blobSecond.contentHash]]);
+    importBlobs.mockRestore();
     expect(sync2.nodesSuperseded).toBe(0);
 
     const dtoAfterSecondImport = await readOntologyWorkspaceFromHelix({
@@ -608,13 +696,16 @@ describe("ontology helix adapter", () => {
       }
     } as AppendableKnowledgeEvent<"ingestion.source.label.updated">, { expectedNextSequence: 2 });
 
+    const readAll = vi.spyOn(ledger, "readAll");
     const sync3 = await syncLedgerToHelix({
       transport,
       databaseName: "ws_osceola",
-      events: await ledger.readAll(),
-      blobStore
+      ledger,
+      blobStore: { get: async () => { throw new Error("A one-event delta read a historical blob."); } }
     });
-    expect(sync3.nodesSuperseded).toBe(0);
+    expect(sync3).toMatchObject({ nodesInserted: 0, nodesSuperseded: 0, edgesInserted: 0, lastEventId: labelUpdated.id });
+    expect(readAll).not.toHaveBeenCalled();
+    readAll.mockRestore();
 
     const writer = createCestusHelixWriter(transport, "ws_osceola");
     const agencyNode = await writer.findNodeByStableKey("Agency", "agency:agency_osceola_county");

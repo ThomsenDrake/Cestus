@@ -123,8 +123,9 @@ export function createLocalRuntimeHttpHandler(
   const humanMountResolver = humanIngestionMountResolver(handle, input.actor);
   const seedEvents = input.seedEvents ?? prrWorkspaceSeedEvents;
   const runtimeNow = localRuntimeNow(input.now);
-  const specialistGraph = input.config.helix?.specialistGraphContext && handle.mountedWorkspace ? {
-    client: new HelixClient({ url: input.config.helix.url }),
+  const helixClient = input.config.helix ? new HelixClient({ url: input.config.helix.url }) : undefined;
+  const specialistGraph = helixClient && input.config.helix && handle.mountedWorkspace ? {
+    client: helixClient,
     databaseName: input.config.helix.databaseName
   } : undefined;
   const sourcedInvestigationExecution = createMountedSourcedInvestigationExecutionPort({
@@ -197,20 +198,20 @@ export function createLocalRuntimeHttpHandler(
       })
   });
   const ownedHelixTransport =
-    input.helixTransportForTest === undefined && input.config.helix !== undefined
-      ? new HttpHelixGraphTransport({ url: input.config.helix.url })
+    input.helixTransportForTest === undefined && helixClient
+      ? new HttpHelixGraphTransport(helixClient)
       : undefined;
   const helixTransport = input.helixTransportForTest ?? ownedHelixTransport;
   const resolveHelixDatabaseName = (workspace?: MountedWorkspace): string =>
     input.config.helix?.databaseName ?? workspace?.workspaceId ?? handle.mountedWorkspace?.workspaceId ?? "cestus";
-  const readKnowledge = input.config.helix?.primaryReads && helixTransport
+  const readKnowledge = input.config.helix && helixTransport
     ? createKnowledgeGraphGateway(helixTransport, resolveHelixDatabaseName) : undefined;
   const syncProjection = helixTransport === undefined ? undefined :
     async (workspace: MountedWorkspace, incrementalOnly: boolean) => {
       const synced = await syncLedgerToHelix({
         transport: helixTransport,
         databaseName: resolveHelixDatabaseName(workspace),
-        events: await workspace.ledger.readAll(),
+        ledger: workspace.ledger,
         blobStore: workspace.blobStore,
         derivativeStore: workspace.derivativeStore,
         incrementalOnly
@@ -312,6 +313,10 @@ export function createLocalRuntimeHttpHandler(
         sourcedTurnApproval: sourcedInvestigationExecution.sourcedTurnApproval,
         sourcedGraphApproval: sourcedInvestigationExecution.sourcedGraphApproval,
         agentRuntimeFactory: input.agentRuntimeFactory ?? contextFreeLocalAgentRuntimeFactory,
+        ...(syncWorkspace && humanMountResolver ? { syncAfterTaskCommit: async () => {
+          const mount = await humanMountResolver.resolve({});
+          return mount.ok ? syncWorkspace(mount.workspace) : undefined;
+        } } : {}),
         ...(input.mountedTaskAdmissionPrecommitForTest === undefined
           ? {}
           : { mountedTaskAdmissionPrecommitForTest: input.mountedTaskAdmissionPrecommitForTest })
