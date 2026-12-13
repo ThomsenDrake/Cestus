@@ -51,7 +51,7 @@ export const documentProcessingApprovedSchema = z.object({
 export const documentProcessingFailureDiagnosticSchema = z.object({
   code: z.enum([
     "provider-envelope-json", "provider-envelope", "provider-truncated", "provider-finish-reason", "provider-model",
-    "provider-empty-content", "provider-usage", "provider-invalid-response", "output-json", "output-schema",
+    "provider-empty-content", "provider-usage", "provider-invalid-response", "provider-sensitive-output", "output-json", "output-schema",
     "proposal-schema", "comparison-validation", "citation-not-selected", "citation-quote-mismatch",
     "extraction-context-missing", "entity-mention-invalid", "entity-mention-duplicate", "predicate-kind-or-value-type",
     "predicate-entity-type", "mention-unresolved", "endpoint-not-grounded", "value-not-grounded",

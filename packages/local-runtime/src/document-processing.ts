@@ -108,7 +108,7 @@ const hash = (value: Buffer | string) => `sha256:${createHash("sha256").update(v
 const stream = (id: string) => `document_processing_${id}`;
 type Diagnostic = DocumentProcessingFailureDiagnostic;
 
-function safeRejectedAnswer(text: string, key: string): boolean {
+function safeProviderAnswer(text: string, key: string): boolean {
   const safe = (value: string) => !value.includes(key) && isAgentSecretSafeText(value);
   if (!safe(text) || !safe(text.replace(/\\u([\da-f]{4})/gi, (_, hex: string) =>
     String.fromCharCode(Number.parseInt(hex, 16))))) return false;
@@ -434,10 +434,11 @@ export class DocumentProcessingService {
         result = subscription;
       } else {
         const credentialRefId = "agent_credref_document_processing";
+        const apiKey = this.env.CESTUS_DOCUMENT_PROVIDER_API_KEY!;
         const provider = new OpenAICompatibleChatProvider({
           providerId: "provider_document_processing", label: "Document processing", endpointUrl: manifest.destination.endpoint,
           modelId: manifest.destination.model, credentialRefId,
-          secretStore: new StaticSecretStore({ [credentialRefId]: SecretMaterial.fromRuntimeValue(this.env.CESTUS_DOCUMENT_PROVIDER_API_KEY!) }),
+          secretStore: new StaticSecretStore({ [credentialRefId]: SecretMaterial.fromRuntimeValue(apiKey) }),
           systemPrompt: manifest.systemPrompt, maxTokens: manifest.maxOutputTokens, maxResponseBytes: manifest.maxResponseBytes, requireUsage: true, temperature: 0,
           ...(manifest.operation === "knowledge-extraction.v1" ? { jsonSchema: extractionJsonSchema } : {}),
           ...(manifest.destination.mistral ? { adapterVersion: manifest.provider, mistral: manifest.destination.mistral } : {})
@@ -464,6 +465,8 @@ export class DocumentProcessingService {
               if (![usage.inputUnits, usage.outputUnits].every(n => Number.isSafeInteger(n) && n >= 0)) throw new OutputValidationError({ code: "output-usage", windowIndex: index });
               if (usage.inputUnits > manifest.inputTokenUpperBound || usage.outputUnits > manifest.maxOutputTokens)
                 throw new OutputValidationError({ code: "approved-token-limit", ...(transfers.length > 1 ? { windowIndex: index } : {}) });
+              if (manifest.operation === "knowledge-extraction.v1" && !safeProviderAnswer(outputText, apiKey))
+                throw new OutputValidationError({ code: "provider-sensitive-output", windowIndex: index });
               outputs[index] = response;
             } catch (error) {
               if (transfers.length > 1 && !controller.signal.aborted) {
@@ -474,7 +477,6 @@ export class DocumentProcessingService {
             } finally { active -= 1; }
           }
         })).catch(error => { throw transferError ?? error; });
-        rawResponses.push(...outputs.map(output => output.outputText));
         const quarantined: Diagnostic[] = [];
         const windows = manifest.windows ?? [];
         if (windows.length > 1 && manifest.operation === "knowledge-extraction.v1") {
@@ -492,6 +494,7 @@ export class DocumentProcessingService {
             }
             try {
               const piece = salvageKnowledgeOutput(prefixWindowMentions(parsed, index), { ...manifest, selection: window.selection, resolved: window.resolved, inputText: window.inputText }, hash(output.outputText), applied);
+              if (piece.proposals.length) rawResponses.push(output.outputText);
               resolvedProposals.push(...piece.proposals.map((proposal, proposalIndex) => ({ ...proposal, assertionId: `as_${manifest.invocationId.slice(4)}_w${index}_${proposalIndex}` })));
               quarantined.push(...piece.quarantined.map(item => ({ ...item, windowIndex: index })));
             } catch (error) {
@@ -537,7 +540,7 @@ export class DocumentProcessingService {
       failureStage = "output-publication";
       controller.signal.throwIfAborted();
       if (manifest.operation === "knowledge-extraction.v1" || manifest.comparison) {
-        for (const response of rawResponses.length ? rawResponses : [result.outputText]) {
+        for (const response of combined ? rawResponses : [result.outputText]) {
           const stored = await this.options.derivativeStore.put(Buffer.from(response));
           if (stored.contentHash !== hash(response)) throw new Error("Provider response storage integrity check failed.");
         }
@@ -731,7 +734,7 @@ export class DocumentProcessingService {
         ![usage.inputUnits, usage.outputUnits].every(n => Number.isSafeInteger(n) && n >= 0) || usage.inputUnits > manifest.inputTokenUpperBound ||
         usage.outputUnits > manifest.maxOutputTokens ||
         (usage.inputUnits * manifest.destination.inputUsdPerMillion + usage.outputUnits * manifest.destination.outputUsdPerMillion) / 1_000_000 > manifest.budgetUsd ||
-        !safeRejectedAnswer(text, key)) return;
+        !safeProviderAnswer(text, key)) return;
     try {
       await this.revalidate(manifest, actor);
       if ((await this.rawJob(job.invocationId, actor)).state !== "running" || signal.aborted) return;
