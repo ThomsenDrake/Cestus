@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  HelixClient,
   HttpHelixGraphTransport,
   InMemoryHelixGraphTransport,
   WATERMARK_NODE_LABEL
@@ -534,6 +535,10 @@ if (liveHelixUrl && process.env.HELIX_LIVE_TEST_URL) {
 
 describe.runIf(Boolean(liveHelixUrl))("Milestone 2 live HelixDB end-to-end", () => {
   it("loads a document through HTTP ingest into live HelixDB, reads via /api/ontology/workspace, and rebuilds via workspace-ops", async () => {
+    const liveClient = new HelixClient({ url: liveHelixUrl!, timeoutMs: 1_000 });
+    await vi.waitFor(async () => {
+      expect(await liveClient.healthCheck()).toMatchObject({ ok: true, ready: true });
+    }, { timeout: 10_000 });
     const { dir, rootDir, sourceRoot, sampleText } = createTestWorkspace("cestus-helix-live-m2-");
     const dbName = `ws_helix_m2_live_${Date.now()}`;
     const base = resolveLocalRuntimeConfig({
@@ -587,14 +592,16 @@ describe.runIf(Boolean(liveHelixUrl))("Milestone 2 live HelixDB end-to-end", () 
       scanBatchId: "scan_live_001",
       importBatchId: "imp_live_001"
     });
-    await api("/api/ingestion/imports/run", {
+    const imported = await api("/api/ingestion/imports/run", {
       sourceCollectionId: "src_live_001",
       scanBatchId: "scan_live_001",
       importBatchId: "imp_live_001"
     });
-    await api("/api/ingestion/parse/run", {
+    expect(imported.helixSync).toMatchObject({ ok: true, stale: false });
+    const parsed = await api("/api/ingestion/parse/run", {
       sourceCollectionId: "src_live_001"
     });
+    expect(parsed.helixSync).toMatchObject({ ok: true, stale: false });
 
     const expectedHash = `sha256:${createHash("sha256").update(sampleText, "utf8").digest("hex")}`;
     const workspaceBefore = await api("/api/ontology/workspace");
