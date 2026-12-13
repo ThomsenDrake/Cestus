@@ -469,7 +469,15 @@ describe.runIf(Boolean(liveUrl))("helix-contrib live Helix server integration", 
       }
     ];
 
-    const fp1 = await writer.rebuild(dbName, log);
+    const watermark = {
+      revision: 1, lastAuthorityId: "auth_live_1", logDigest: SAMPLE_HASH,
+      provenance: { sourceId: dbName, authorityId: "auth_live_1", sourceEventId: "auth_live_1" }
+    };
+    const fp1 = await writer.rebuild(dbName, log, watermark);
+    const initialHead = await writer.readLatestWatermark();
+    expect(initialHead).toMatchObject({ revision: 1, lastAuthorityId: "auth_live_1", logDigest: SAMPLE_HASH });
+    const watermarkNode = await writer.findNodeByStableKey("_AppendOnlyWatermark", initialHead!.stableKey);
+    expect(watermarkNode?.properties).toMatchObject(watermark.provenance);
     const dupNode = await writer.appendNode({
       label: "Record",
       stableKey: "rec:live:1",
@@ -507,8 +515,21 @@ describe.runIf(Boolean(liveUrl))("helix-contrib live Helix server integration", 
     expect(revised.record.properties.title).toBe("Live record revised");
     expect(revised.record.properties.authorityId).toBe("auth_live_2");
 
-    const fp2 = await writer.rebuild(dbName, log);
+    const fp2 = await writer.rebuild(dbName, log, watermark);
     expect(fp2).toEqual(fp1);
+
+    const legacy = new AppendOnlyHelixWriter({
+      transport: new Proxy(transport, {
+        get(target, key, receiver) {
+          if (key === "insertFreshReplayNodes" || key === "insertFreshReplayEdges") return undefined;
+          return Reflect.get(target, key, receiver);
+        }
+      }),
+      databaseName: dbName,
+      allowlist: ALLOWLIST
+    });
+    expect(await legacy.rebuild(dbName, log, watermark)).toEqual(fp1);
+    expect(await legacy.readLatestWatermark()).toEqual(initialHead);
 
     // Clean up test database namespace
     await transport.dropDatabase(dbName);
