@@ -324,7 +324,7 @@ it("rejects tampered, secret-bearing, and nonhuman excerpt replays without writi
   expect(readable.extraction?.text).not.toContain("synthetic-fixture");
   expect((await workspace.ledger.readAll()).length).toBe(before + 8);
 });
-it("searches xlsx extractions when the format filter asks for them", async () => {
+it.each(["clean", "sheet", "unused header", "preamble"])("enforces workbook access for %s fixtures", async (placement) => {
   const workspace = createFakeMountedWorkspace();
   roots.push(workspace.rootDir);
   const sourceRoot = join(workspace.rootDir, "sheets");
@@ -334,6 +334,13 @@ it("searches xlsx extractions when the format filter asks for them", async () =>
     "xl/_rels/workbook.xml.rels": `<?xml version="1.0"?><Relationships><Relationship Id="rId1" Type="worksheet" Target="worksheets/sheet1.xml"/></Relationships>`,
     "xl/worksheets/sheet1.xml": `<?xml version="1.0"?><worksheet><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>name</t></is></c></row><row r="2"><c r="A2" t="inlineStr"><is><t>Ada</t></is></c></row></sheetData></worksheet>`
   };
+  const fixtureText = "Bearer fixture-authorization-value";
+  if (placement === "sheet") files["xl/workbook.xml"] = files["xl/workbook.xml"]!.replace("Roster", fixtureText);
+  if (placement === "unused header") files["xl/worksheets/sheet1.xml"] = files["xl/worksheets/sheet1.xml"]!.replace("</c></row>", `</c><c r="B1" t="inlineStr"><is><t>${fixtureText}</t></is></c></row>`);
+  if (placement === "preamble") files["xl/worksheets/sheet1.xml"] = files["xl/worksheets/sheet1.xml"]!
+    .replace('r="2"', 'r="3"').replace('r="A2"', 'r="A3"').replace('r="A1"', 'r="A2"').replace('r="1"', 'r="2"')
+    .replace("<sheetData>", `<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>${fixtureText}</t></is></c></row>`)
+    .replace("</c></row><row r=\"3\"", '</c><c r="B2" t="inlineStr"><is><t>role</t></is></c></row><row r="3"');
   writeFileSync(join(sourceRoot, "roster.xlsx"), Buffer.from(zipSync(Object.fromEntries(Object.entries(files).map(([name, xml]) => [name, strToU8(xml)])))));
   const runtime = createIngestionRuntime({ mountedWorkspace: workspace, actor });
   await runtime.registerSource({ sourceCollectionId: "src_xlsx", label: "Sheets", rootUri: `file://${sourceRoot}`, sourceRoot });
@@ -343,6 +350,16 @@ it("searches xlsx extractions when the format filter asks for them", async () =>
   await runtime.importApproved(batch);
   await runtime.runParseJobs({});
   const found = await searchEvidence(workspace, actor, { q: "Ada", format: "xlsx", limit: 20, offset: 0 });
+  if (placement !== "clean") {
+    const source = (await workspace.ledger.readAll()).find(event => event.type === "evidence.ingested");
+    if (source?.type !== "evidence.ingested") throw new Error("Missing imported workbook");
+    await expect(readEvidenceOriginal(workspace, actor, source.payload.evidenceId)).rejects.toThrow("credential-risk review");
+    if (placement !== "preamble") {
+      await expect(readEvidenceContent(workspace, actor, source.payload.evidenceId)).rejects.toThrow("credential-risk review");
+      expect(found.total).toBe(0);
+    }
+    return;
+  }
   expect(found.total).toBe(1);
   expect(found.results[0]?.snippet).toContain("Ada");
 });
