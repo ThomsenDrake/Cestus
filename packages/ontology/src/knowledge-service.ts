@@ -809,9 +809,9 @@ export class KnowledgeService {
     const passages = await this.validateCitationAuthority(proposal, actor);
     const grounded = (value: KnowledgeValue) => {
       if (value.type === "entity") return;
-      if (!proposal.evidence.some(({ quote }, index) =>
+      if (!proposal.evidence.some(({ quote, startUtf16 }, index) =>
         (value.type !== "date" || !value.normalization || value.normalization.citationIndex === index) &&
-        matchGroundedValue(value, quote, usDateOrder, passages[index] ?? undefined) !== undefined))
+        matchGroundedValue(value, quote, usDateOrder, passages[index] ?? undefined, startUtf16) !== undefined))
         throw new KnowledgeCommandError(
           "Proposed value is not grounded in its source quotation.",
         );

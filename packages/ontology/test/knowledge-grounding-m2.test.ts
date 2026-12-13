@@ -2,6 +2,15 @@ import { describe, expect, it } from "vitest";
 import { matchGroundedValue, matchSourceQuote } from "../src/knowledge-grounding.js";
 
 describe("shared knowledge grounding", () => {
+  it("uses only the cited occurrence for dollar qualification when an exact offset is available", () => {
+    const source = "CAD $55; later paid $55.";
+    const quote = "$55";
+    const value = { type: "number" as const, value: 55, unit: "USD" };
+    expect(matchGroundedValue(value, quote, false, source, source.lastIndexOf(quote))).toBeDefined();
+    expect(matchGroundedValue(value, quote, false, source, source.indexOf(quote))).toBeUndefined();
+    expect(matchGroundedValue(value, quote, false, source)).toBeUndefined();
+  });
+
   it("folds unicode dashes and whitespace while keeping the source slice and offsets", () => {
     const source = "Notice\u2013North  paid   12%";
     const matched = matchSourceQuote(source, "Notice-North paid 12%");

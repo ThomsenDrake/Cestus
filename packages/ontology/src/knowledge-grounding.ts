@@ -100,10 +100,11 @@ export function matchGroundedText(value: string, quote: string): GroundingNormal
 const currencyCodes = new Set(Intl.supportedValuesOf("currency"));
 const nonUsdCode = (code: string | undefined) => code !== undefined && code.toUpperCase() !== "USD" && currencyCodes.has(code.toUpperCase());
 
-function hasUnqualifiedDollar(source: string, quote: string, dollarStart: number, tokenStart: number, tokenEnd: number, value: number) {
+function hasUnqualifiedDollar(source: string, quote: string, dollarStart: number, tokenStart: number, tokenEnd: number, value: number, citationStart?: number) {
   const tokens = findQuotedExactNumbers(source);
   let found = false;
-  for (let offset = source.indexOf(quote); offset >= 0; offset = source.indexOf(quote, offset + 1)) {
+  for (let offset = citationStart ?? source.indexOf(quote); offset >= 0; offset = citationStart === undefined ? source.indexOf(quote, offset + 1) : -1) {
+    if (citationStart !== undefined && !source.startsWith(quote, offset)) return false;
     found = true;
     const before = source.slice(0, offset + dollarStart);
     const after = source.slice(offset + tokenEnd);
@@ -156,7 +157,7 @@ function twoDigitYear(year: string): string {
   return `${Number(year) >= 70 ? 1900 + Number(year) : 2000 + Number(year)}`;
 }
 
-export function matchGroundedValue(value: Exclude<KnowledgeValue, { type: "entity" }>, quote: string, usDateOrder: boolean, source = quote): GroundingNormalization[] | undefined {
+export function matchGroundedValue(value: Exclude<KnowledgeValue, { type: "entity" }>, quote: string, usDateOrder: boolean, source?: string, citationStart?: number): GroundingNormalization[] | undefined {
   if (value.type === "number" && value.unit !== undefined) {
     const unit = value.unit;
     const attached = findQuotedExactNumbers(quote).some((token) => token.value === value.value && unitAttached(unit, quote, token));
@@ -171,7 +172,7 @@ export function matchGroundedValue(value: Exclude<KnowledgeValue, { type: "entit
       const literal = quote.slice(token.start, token.end);
       const prior = quote.slice(0, token.start);
       const dollarStart = literal.includes("$") ? token.start : /(?:^|[^\p{L}\p{N}_$])\$\s+$/u.test(prior) ? prior.lastIndexOf("$") : -1;
-      if (dollarStart < 0 || !hasUnqualifiedDollar(source, quote, dollarStart, token.start, token.end, token.value)) continue;
+      if (dollarStart < 0 || !hasUnqualifiedDollar(source ?? quote, quote, dollarStart, token.start, token.end, token.value, source === undefined ? undefined : citationStart)) continue;
       return ["dollar-usd"];
     }
   }
