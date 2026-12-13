@@ -122,14 +122,16 @@ async function readContentFromSnapshot(workspace: MountedWorkspace, events: read
       screenedHeaders.add(header);
       if (containsCredentialShapedEvidenceText(header)) throw new EvidenceContentError(403, "Content requires credential-risk review before reading or search.");
     };
-    for (const { sheet, headers } of extraction.tableHeaders ?? []) {
+    const screenTableHeader = ({ sheet, headers, columnStart }: { sheet: string; headers: readonly string[]; columnStart: number }) => {
       screenHeader(sheet);
       headers.forEach(screenHeader);
-    }
+      screenHeader(headers.join(" "));
+      screenHeader(headers.filter((header, index) => header !== `Column ${columnStart + index}`).join(" "));
+    };
+    for (const header of extraction.tableHeaders ?? []) screenTableHeader(header);
     for (const { locator } of extraction.passages) {
       if ((locator.kind !== "csv" && locator.kind !== "xlsx") || !("headers" in locator)) continue;
-      screenHeader(locator.sheet);
-      locator.headers.forEach(screenHeader);
+      screenTableHeader(locator);
     }
     extractionHash = selected.payload.outputHash as Hash;
   }
