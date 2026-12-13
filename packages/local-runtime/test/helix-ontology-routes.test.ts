@@ -656,7 +656,7 @@ describe.runIf(Boolean(liveHelixUrl))("Milestone 2 live HelixDB end-to-end", () 
       const unchanged = await syncLedgerToHelix({
         transport: liveTransportForUpdate,
         databaseName: dbName,
-        events: await mountedLive.workspace.ledger.readAll(),
+        ledger: mountedLive.workspace.ledger,
         blobStore: { get: async () => { throw new Error("Unchanged live sync read an original."); } },
         derivativeStore: { get: async () => { throw new Error("Unchanged live sync read a derivative."); } }
       });
@@ -670,7 +670,7 @@ describe.runIf(Boolean(liveHelixUrl))("Milestone 2 live HelixDB end-to-end", () 
           const synced = await syncLedgerToHelix({
             transport: liveTransportForUpdate,
             databaseName: dbName,
-            events: await workspace.ledger.readAll(),
+            ledger: workspace.ledger,
             blobStore: workspace.blobStore,
             derivativeStore: workspace.derivativeStore
           });
