@@ -82,7 +82,6 @@ export async function handleInvestigationHttpRoute(input: {
       return json(200, { rulebooks: listInvestigativeRulebooks() });
     }
     if (request.method === "GET" && url.pathname === "/api/investigation") {
-      const revision = (await workspace.ledger.readAll()).length;
       const selected = url.searchParams.get("caseIds");
       const caseIds =
         selected === null
@@ -93,6 +92,7 @@ export async function handleInvestigationHttpRoute(input: {
               .parse(selected ? selected.split(",") : []);
       const authority = comparisonKnowledgeService(workspace);
       const dto = input.readKnowledge ? await input.readKnowledge(workspace, actor, authority) : await authority.read(actor);
+      const revision = dto.revision;
       const eligible = dto.cases.filter((c) =>
         dto.proposals.some(
           (p) =>
@@ -122,7 +122,7 @@ export async function handleInvestigationHttpRoute(input: {
           "Insufficient eligible knowledge or this selection exceeds comparison limits. Select up to 12 cases with at most 100 assertions and 24 source passages; unresolved endpoints require review.";
       }
       const saved = context
-        ? await records.read(actor, { caseIds: context.scope.comparedCaseIds })
+        ? await records.read(actor, { caseIds: context.scope.comparedCaseIds }, input.readKnowledge ? dto : undefined)
         : { records: [] };
       const visible = [];
       for (const record of saved.records) {
