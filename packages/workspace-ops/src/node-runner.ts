@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, rename, rm, writeFile } from "node:fs/promises";
-import { dirname, isAbsolute, relative } from "node:path";
+import { mkdir, rename, rm, rmdir, writeFile } from "node:fs/promises";
+import { dirname, isAbsolute, join, relative } from "node:path";
 import { HttpHelixGraphTransport } from "../../helix-contrib/src/index.js";
 import { FileBlobStore } from "../../ontology/src/blob-store.js";
 import { validateKnowledgeEvent, type KnowledgeEvent } from "../../ontology/src/contracts.js";
@@ -93,24 +93,49 @@ export async function runNodeWorkspaceOperation(
       });
     case "projection rebuild": {
       const projectionName = options.projectionName ?? "workspace";
-      const resolvedBuilder = resolveProjectionBuilder({
-        projectionName,
-        layout: layout.layout,
-        workspaceId: layout.workspace.workspaceId,
-        ...(options.helixUrl === undefined ? {} : { helixUrl: options.helixUrl }),
-        ...(options.helixDatabase === undefined ? {} : { helixDatabase: options.helixDatabase })
-      });
+      const lock = projectionName === "helix" || projectionName === "ontology-helix"
+        ? join(layout.layout.projectionRoot, ".helix-rebuild.lock") : undefined;
+      if (lock) {
+        try {
+          await mkdir(lock, { mode: 0o700 });
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+          return createWorkspaceOpsEnvelope({
+            command: context.command,
+            status: "blocked",
+            diagnostics: [{
+              diagnosticId: "diag_helix_rebuild_locked",
+              severity: "error",
+              category: "projection",
+              message: "Another Helix rebuild holds this workspace lock. If interrupted, verify the rebuild has stopped before removing projections/.helix-rebuild.lock.",
+              durable: false,
+              repairHint: { allowedNextCommands: ["projection rebuild-readiness"], requiresHumanApproval: true }
+            }]
+          });
+        }
+      }
       try {
-        return await rebuildProjection({
-          layout: layout.layout,
+        const resolvedBuilder = resolveProjectionBuilder({
           projectionName,
-          fileSystem: new NodeProjectionArtifactFileSystem(layout.layout),
-          eventReader,
-          builder: resolvedBuilder.builder,
-          rebuildId: options.rebuildId ?? generatedRebuildId()
+          layout: layout.layout,
+          workspaceId: layout.workspace.workspaceId,
+          ...(options.helixUrl === undefined ? {} : { helixUrl: options.helixUrl }),
+          ...(options.helixDatabase === undefined ? {} : { helixDatabase: options.helixDatabase })
         });
+        try {
+          return await rebuildProjection({
+            layout: layout.layout,
+            projectionName,
+            fileSystem: new NodeProjectionArtifactFileSystem(layout.layout),
+            eventReader,
+            builder: resolvedBuilder.builder,
+            rebuildId: options.rebuildId ?? generatedRebuildId()
+          });
+        } finally {
+          await resolvedBuilder.close?.();
+        }
       } finally {
-        await resolvedBuilder.close?.();
+        if (lock) await rmdir(lock);
       }
     }
     case "diagnostics inspect": {
