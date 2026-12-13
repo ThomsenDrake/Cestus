@@ -7,26 +7,23 @@ const authorizationSchemePattern = /(?<![\w.-])(?:authorization|credential)(?![\
 const bearerTokenPattern = /(?<![\w.-])bearer(?![\w.-])[ \t]+(\S+)/gi;
 
 /** A scheme word followed by ordinary prose is not a credential. A secret-shaped token is. */
-function secretShapedToken(token: string): boolean {
-  const normalized = normalizeSchemeToken(token);
-  const value = normalized.value;
+function secretShapedToken({ value, quoted }: ReturnType<typeof normalizeSchemeToken>): boolean {
   if (value.length < 8) return false;
+  if (quoted) return true;
   if (/^[A-Z][a-z]+$/.test(value)) return false;
-  if (normalized.quoted) return true;
   if (/[\d_./+=-]/.test(value)) return true;
   if (/[a-z]/.test(value) && /[A-Z]/.test(value)) return true;
   return /^[A-Za-z]+$/.test(value) && value.length >= 12;
 }
 
 function normalizeSchemeToken(token: string): { value: string; quoted: boolean } {
-  let value = token.replace(/[.,;:!?]+$/u, "");
-  const wrapped = /^(['"])([\s\S]*)\1$/.exec(value);
-  if (wrapped?.[2] === undefined) return { value, quoted: false };
-  return { value: wrapped[2].replace(/[.,;:!?]+$/u, ""), quoted: true };
+  const unpunctuated = token.replace(/[.,;:!?]+$/u, "");
+  const unquoted = unpunctuated.replace(/^['"]|['"]$/gu, "");
+  return { value: unquoted.replace(/[.,;:!?]+$/u, ""), quoted: unquoted !== unpunctuated };
 }
 
-function theBearerProse(value: string, index: number): boolean {
-  return /\bthe\s+$/i.test(value.slice(0, index));
+function theBearerProse(value: string, index: number, token: ReturnType<typeof normalizeSchemeToken>): boolean {
+  return !token.quoted && /^[a-z]+$/.test(token.value) && /\bthe[ \t]+$/i.test(value.slice(0, index));
 }
 
 function lineEnd(value: string, start: number): number {
@@ -48,12 +45,12 @@ function credentialAssignments(value: string): { start: number; end: number }[] 
   for (const match of value.matchAll(cookieOrSessionPattern)) regions.push({ start: match.index, end: lineEnd(value, match.index + match[0].length) });
   for (const match of value.matchAll(envSecretKeyPattern)) regions.push({ start: match.index, end: lineEnd(value, match.index + match[0].length) });
   for (const match of value.matchAll(authorizationSchemePattern)) {
-    if (!secretShapedToken(match[1] ?? "")) continue;
+    if (!secretShapedToken(normalizeSchemeToken(match[1] ?? ""))) continue;
     regions.push({ start: match.index, end: lineEnd(value, match.index + match[0].length) });
   }
   for (const match of value.matchAll(bearerTokenPattern)) {
-    if (theBearerProse(value, match.index)) continue;
-    if (!secretShapedToken(match[1] ?? "")) continue;
+    const token = normalizeSchemeToken(match[1] ?? "");
+    if (theBearerProse(value, match.index, token) || !secretShapedToken(token)) continue;
     regions.push({ start: match.index, end: lineEnd(value, match.index + match[0].length) });
   }
   return regions;
