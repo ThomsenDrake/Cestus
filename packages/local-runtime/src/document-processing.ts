@@ -396,6 +396,9 @@ export class DocumentProcessingService {
     const job = await this.get(invocationId, actor);
     if (job.state !== "queued") throw new Error("Only a queued, explicitly approved invocation may run. Retries require a new preview and approval.");
     const manifest = await this.manifest(job);
+    if (manifest.operation === "knowledge-extraction.v1" &&
+      manifest.responseSchemaHash !== hash(JSON.stringify(extractionJsonSchema)))
+      throw new Error("Provider response schema changed. Create and approve a new preview.");
     await this.revalidate(manifest, actor);
     const all = await this.options.ledger.readAll();
     if (this.jobs(all).some((entry) => entry.state === "running")) throw new Error("Another document invocation is running. Concurrency is limited to one.");
@@ -718,8 +721,6 @@ export class DocumentProcessingService {
       if (JSON.stringify(current) !== JSON.stringify(manifest.comparison)) throw new Error("Compared knowledge, evidence or governance changed. Prepare a deliberate scoped rerun.");
     }
     if (manifest.operation === "knowledge-extraction.v1") {
-      if (manifest.responseSchemaHash !== hash(JSON.stringify(extractionJsonSchema)))
-        throw new Error("Provider response schema changed. Create and approve a new preview.");
       await this.revalidateEntityContext(manifest, actor);
       const policy = await this.extractionPolicy();
       if (JSON.stringify(manifest.schemaSnapshot) !== JSON.stringify(policy.schema) || (manifest.usNumericDateOrder === true) !== policy.usNumericDateOrder) {
@@ -1000,18 +1001,19 @@ export function salvageKnowledgeOutput(raw: unknown, manifest: DocumentProcessin
   return { proposals, quarantined };
 }
 
-export function planExtractionWindows(passages: readonly { index: number; text: string }[]): number[][] {
+export function planExtractionWindows(passages: readonly ResolvedDocumentSelection["passages"][number][]): number[][] {
   const windows: number[][] = [];
   let current: number[] = [];
-  let bytes = 0;
+  let bytes = 2;
   for (const passage of passages) {
-    const size = Buffer.byteLength(JSON.stringify({ index: passage.index, text: passage.text }));
-    if (size > 32768) throw new Error("A single passage exceeds the approved transfer window.");
-    if (current.length === 24 || (current.length > 0 && bytes + size > 24000)) {
+    const size = Buffer.byteLength(JSON.stringify(passage));
+    if (size + 2 > 32768) throw new Error("A single passage exceeds the approved transfer window.");
+    if (current.length === 24 || (current.length > 0 && bytes + 1 + size > 24000)) {
       windows.push(current);
       current = [];
-      bytes = 0;
+      bytes = 2;
     }
+    if (current.length) bytes++;
     current.push(passage.index);
     bytes += size;
   }
@@ -1068,7 +1070,7 @@ export function resolveKnowledgeOutput(raw: unknown, manifest: DocumentProcessin
         return { type: "entity", mentionId: namespace(value.mentionId) };
       }
       if (!citations.some((citation, citationIndex) => (value.type !== "date" || !value.normalization || value.normalization.citationIndex === citationIndex) &&
-        recordMatch(matchGroundedValue(value, citation.quote, manifest.usNumericDateOrder === true, passageTexts.get(citation.passageIndex))))) {
+        recordMatch(matchGroundedValue(value, citation.quote, manifest.usNumericDateOrder === true, passageTexts.get(citation.passageIndex), citation.startUtf16)))) {
         throw new OutputValidationError({ code: "value-not-grounded", field, proposalIndex: index,
           grounding: { reason: rejectedGroundingReason(value, citations), passageIndexes: [...new Set(citations.map(citation => citation.passageIndex))] } });
       }
