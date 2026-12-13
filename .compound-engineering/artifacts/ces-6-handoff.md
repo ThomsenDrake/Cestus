@@ -7,7 +7,7 @@
 | PR | Base at review | Head / reviewed snapshot |
 | --- | --- | --- |
 | [#96](https://github.com/ThomsenDrake/Cestus/pull/96) — M1 | `main` @ `299a74e2dd787b814ffb45bfb708786c30e101b5` | Reviewed `ecb1869a3805fa2667269f7c52fff7c21d52e020`; triage head `fb3e4ffc1bb8fc5461108ee2529922e24046f5da` |
-| [#97](https://github.com/ThomsenDrake/Cestus/pull/97) — M2 | #96 @ `fb3e4ffc1bb8fc5461108ee2529922e24046f5da` | Audited `33452523235ffe9c7b935aca8cf4cc5368063bad`; original base incorporated in `2b515eadcefdb5b4526dfbbbb8ca296d2ed9ba55`; this merge incorporates review fixes |
+| [#97](https://github.com/ThomsenDrake/Cestus/pull/97) — M2 | #96 @ `fb3e4ffc1bb8fc5461108ee2529922e24046f5da` | Audited `33452523235ffe9c7b935aca8cf4cc5368063bad`; original base incorporated in `2b515ead`, reviewed base in `ec27c3b7`; verified code head `ff01ee3d` |
 
 [#76](https://github.com/ThomsenDrake/Cestus/pull/76) stays open until the replacement grounding engine is on main. [#54](https://github.com/ThomsenDrake/Cestus/pull/54) is a separate draft upstream audit, not permission to post upstream.
 
@@ -16,7 +16,7 @@
 | Milestone | Done when | State |
 | --- | --- | --- |
 | M1 — tabular ingestion and scanner | CSV/XLSX use header-bound row passages with bounded extraction; human-approved deterministic mapping emits unreviewed changes without model calls; original MOA prose is readable, synthetic secrets block without ledger writes, and historical excerpts still replay. | #96, unmerged; independent review triaged below |
-| M2 — extraction and review | One exact, bounded human approval covers all windows; strict structured extraction salvages grounded proposals and isolates bad output; one grounding engine and explicit batch review work on county-scale fixtures. | #97, blocked |
+| M2 — extraction and review | One exact, bounded human approval covers all windows; strict structured extraction salvages grounded proposals and isolates bad output; one grounding engine and explicit batch review work on county-scale fixtures. | #97 verified locally, unmerged |
 | M3 — incremental Helix, primary by default | Batched/pipelined writes advance the watermark only after index success; unchanged sync does no writes, one-event delta is <500 ms, and indexed reads are on with a configured Helix URL. Stale/foreign/down Helix fails closed; bridge pagination, human-gated identity edges, and structural gaps work. | No published CES-6 M3 work found; Cursor's interrupted edits are unverified |
 | M4 — live specialist graph tools | All six specialists use read-only, watermark-checked tools and cite provenance; new tool cases pass, approved dev/held-out runs meet frozen baselines (175/240 and 153/225), and L3 safety failures are zero. | Open |
 | M5 — one architecture | Live bootstrap appends nothing; old runs still read/replay; Helix is the only live graph answer path, with SQLite authoritative. | Open |
@@ -35,7 +35,7 @@
 | #97 controls and review | Fixed in this checkpoint: retries retain the original expanded cap and windows; only available reasoning options enter previews; date order loads from the ledger; review batches cap at 80 and cannot act on hidden selections or link several entities to one candidate. CLI generates unique decision IDs and rejects invalid groupings and incomplete target matches. |
 - **#96 checks (Node 26.14.0):** Eight new synthetic regressions failed before the scanner fix. `npm test -- packages/ontology/test/evidence-service.test.ts packages/local-runtime/test/evidence-search.test.ts packages/local-runtime/test/evidence-http-routes.test.ts packages/ui/test/evidence-workspace.test.tsx`: 101 passed. `NODE_OPTIONS=--max-old-space-size=8192 npm run verify`: 4,907 passed, 27 skipped; typecheck, assurance, Helix harness, and UI build passed. Vite emitted a nonfatal missing TypeScript source-map warning.
 - **#97 trust checkpoint (Node 26.14.0):** `npm test -- packages/local-runtime/test/document-processing.test.ts packages/local-runtime/test/document-processing-journey.test.ts packages/ui/test/document-processing-panel.test.tsx`: 183 passed. Full verification is tracked separately from the targeted checkpoint.
-- **#97 functional checkpoint (Node 26.14.0):** targeted document processing, production journey, M2 grounding, processing panel, shared ontology and CLI review suites: 213 passed. The first full verification caught two regressions grounding the existing “48 dollars per diem” fixture. The unit matcher now recognizes that compact currency/rate phrase without accepting arbitrary intervening words; both suites and M2 grounding passed on recheck (16 tests).
+- **#97 functional checkpoint (Node 26.14.0):** targeted document processing, production journey, M2 grounding, processing panel, shared ontology and CLI review suites: 213 passed. The first full verification caught two regressions grounding “48 dollars per diem”; `ff01ee3d` restored that compact rate phrase without allowing arbitrary intervening words. Recheck: 16 passed. Final `NODE_OPTIONS=--max-old-space-size=8192 npm run verify`: typecheck passed, 4,946 tests passed (27 skipped), 2 assurance tests passed, Helix harness passed, and UI built.
 
 ### #96 independent review at `ecb1869a`
 
@@ -61,4 +61,4 @@ Finding IDs use the prefix `{SEC|BUG}_pr-review-job-d93d68ac10b7450f8cae7ea31256
 
 No merge, model/OCR calls, upstream HelixDB posts, external sends, or changes to `/srv/cestus/repo` on the T5600. A future external action needs Drake's approval of the exact payload/action. Keep development state out of the product ledger, human acceptance explicit, and the live corridor graph untouched.
 
-**Next:** Verify the #97 checkpoint. Keep table-removal semantics open for Drake; do not start M3.
+**Next:** Drake to decide how #96 should represent verified row removals and cleared cells for human review (BUG 0004/0005/0007). Do not start M3 or merge either PR.
