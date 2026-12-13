@@ -85,7 +85,7 @@ export async function readMountedSpecialistGraph(input: {
     }
   };
   const [bridges, gaps] = await Promise.all([
-    findCrossAgencyBridges(scope, { kinds: ["person", "organization", "facility", "contract", "date"], limit: 8, acceptedOnly: true }),
+    findCrossAgencyBridges(scope, { kinds: ["person", "organization", "facility", "contract", "address", "date"], limit: 8, acceptedOnly: true }),
     input.planner ? findInvestigativeGaps(scope, { kind: "missing-grounded-date", limit: 8 }) : undefined
   ]);
   const selected = new Map(input.evidence.map(binding => [binding.evidenceId, binding.contentHash]));

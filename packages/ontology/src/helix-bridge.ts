@@ -5,12 +5,12 @@ export const investigativeBridgeLabel = "InvestigativeBridge";
 export const investigativeProjectionLabel = "InvestigativeProjection";
 export const investigativeProjectionKey = "investigative:v2";
 
-export const bridgeKinds = ["person", "facility", "organization", "contract", "date"] as const;
+export const bridgeKinds = ["person", "facility", "organization", "contract", "address", "date"] as const;
 export type BridgeKind = typeof bridgeKinds[number];
 
 export function mentionBridgeKind(entityType: string | undefined): Exclude<BridgeKind, "date"> | undefined {
   switch (entityType) {
-    case "person": case "facility": case "organization": case "contract": return entityType;
+    case "person": case "facility": case "organization": case "contract": case "address": return entityType;
     case "agency": return "organization";
     case "agreement": return "contract";
     default: return undefined;

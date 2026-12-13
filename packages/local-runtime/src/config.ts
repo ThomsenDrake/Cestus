@@ -48,8 +48,6 @@ export interface ResolvedLocalRuntimeConfig {
   readonly helix?: {
     readonly url: string;
     readonly databaseName?: string;
-    readonly primaryReads?: true;
-    readonly specialistGraphContext?: true;
   };
 }
 
@@ -239,13 +237,7 @@ function resolveHelixConfig(
   configFile: LocalRuntimeConfigFile | undefined
 ): ResolvedLocalRuntimeConfig["helix"] {
   const url = normalizeOptional(env.CESTUS_HELIX_URL) ?? configFile?.helix?.url;
-  const primaryReads = env.CESTUS_HELIX_PRIMARY_READS === "1";
-  const specialistGraphContext = env.CESTUS_HELIX_SPECIALIST_CONTEXT === "1";
-  if (url === undefined) {
-    if (primaryReads) throw new Error("CESTUS_HELIX_PRIMARY_READS requires a configured Helix URL.");
-    if (specialistGraphContext) throw new Error("CESTUS_HELIX_SPECIALIST_CONTEXT requires a configured Helix URL.");
-    return undefined;
-  }
+  if (url === undefined) return undefined;
   let parsed: URL;
   try {
     parsed = new URL(url);
@@ -258,8 +250,6 @@ function resolveHelixConfig(
   const databaseName = normalizeOptional(env.CESTUS_HELIX_DATABASE) ?? configFile?.helix?.databaseName;
   return Object.freeze({
     url: parsed.toString().replace(/\/+$/, ""),
-    ...(primaryReads ? { primaryReads: true as const } : {}),
-    ...(specialistGraphContext ? { specialistGraphContext: true as const } : {}),
     ...(databaseName === undefined ? {} : { databaseName })
   });
 }

@@ -638,6 +638,9 @@ describe("version-2 knowledge projection", () => {
       payload: { evidenceId: syncEvidenceId, quarantineId: "quarantine_sync", quarantinedBy: actor.id,
         reason: "Quarantine the evidence.", lockLevel: "all" }
     } as AppendableKnowledgeEvent<"evidence.quarantined">);
+    const beforeQuarantine = await writer.readLatestWatermark();
+    await expect(syncLedgerToHelix({ ...(await syncInput()), incrementalOnly: true })).rejects.toThrow(/visibility changes/);
+    expect(await writer.readLatestWatermark()).toEqual(beforeQuarantine);
     await expectRebuildParity();
     expect(await writer.findNodesByLabel("Passage")).toEqual([]);
     expect(await writer.findNodesByLabel("Person")).toEqual([]);

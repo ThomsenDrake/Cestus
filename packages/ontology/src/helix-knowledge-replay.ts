@@ -18,7 +18,7 @@ export function helixPassageStableKey(evidenceId: string, extractionId: string, 
 export interface Version2KnowledgeReplayInput {
   readonly entries: ReplayLogEntry[];
   readonly events: readonly KnowledgeEvent[];
-  readonly passageStableKeys: ReadonlySet<string>;
+  readonly passageExists: (evidenceId: string, extractionId: string, passageIndex: number) => boolean;
   readonly contentHashByEvidenceId: ReadonlyMap<string, ContentHash>;
   readonly entityLabels: ReadonlyMap<string, string>;
 }
@@ -108,7 +108,7 @@ export function applyVersion2KnowledgeProjection(input: Version2KnowledgeReplayI
       const recorded = input.contentHashByEvidenceId.get(citation.evidenceId);
       if (recorded === undefined || recorded !== citation.sourceContentHash) continue;
       const passageKey = helixPassageStableKey(citation.evidenceId, citation.extractionId, citation.passageIndex);
-      if (!input.passageStableKeys.has(passageKey)) continue;
+      if (!input.passageExists(citation.evidenceId, citation.extractionId, citation.passageIndex)) continue;
       const quoteHash = sha256ContentHash(citation.quote);
       const contentHash = recorded;
       const factAuthority = proposal.kind === "entity"
@@ -380,7 +380,7 @@ function groundedCitations(
   for (const [citationIndex, citation] of proposal.evidence.entries()) {
     const recorded = input.contentHashByEvidenceId.get(citation.evidenceId);
     if (recorded === undefined || recorded !== citation.sourceContentHash) return [];
-    if (!input.passageStableKeys.has(helixPassageStableKey(citation.evidenceId, citation.extractionId, citation.passageIndex))) continue;
+    if (!input.passageExists(citation.evidenceId, citation.extractionId, citation.passageIndex)) continue;
     citations.push({ ...citation, contentHash: recorded, citationIndex });
   }
   return citations;

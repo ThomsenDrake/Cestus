@@ -72,11 +72,13 @@ export interface HelixTextIndexWriter {
 export interface TextIndexActivationControl {
   readonly pollIntervalMs?: number;
   readonly maxPolls?: number;
+  readonly timeoutMs?: number;
+  readonly onProgress?: (status: IndexOperationStatus) => void;
   readonly sleep?: (ms: number) => Promise<void>;
 }
 
 const DEFAULT_INDEX_POLL_INTERVAL_MS = 200;
-const DEFAULT_INDEX_MAX_POLLS = 300;
+const DEFAULT_INDEX_TIMEOUT_MS = 15 * 60 * 1_000;
 
 export interface RankedTextNode {
   readonly engineId?: string;
@@ -314,12 +316,18 @@ async function waitUntilIndexBuildSucceeded(
 ): Promise<void> {
   const sleep = control.sleep ?? delay;
   const interval = control.pollIntervalMs ?? DEFAULT_INDEX_POLL_INTERVAL_MS;
-  const maxPolls = control.maxPolls ?? DEFAULT_INDEX_MAX_POLLS;
+  const maxPolls = control.maxPolls ?? Number.MAX_SAFE_INTEGER;
   if (!Number.isSafeInteger(maxPolls) || maxPolls < 1) {
     throw new HelixTextIndexError("invalid_search_input", "Text index readiness maxPolls must be a positive integer.");
   }
-  for (let attempt = 0; attempt < maxPolls; attempt += 1) {
+  const timeout = control.timeoutMs ?? DEFAULT_INDEX_TIMEOUT_MS;
+  if (!Number.isSafeInteger(timeout) || timeout < 1) {
+    throw new HelixTextIndexError("invalid_search_input", "Text index readiness timeout must be a positive integer.");
+  }
+  const deadline = performance.now() + timeout;
+  for (let attempt = 0; attempt < maxPolls && performance.now() < deadline; attempt += 1) {
     const status = await readIndexOperation(client, operationId);
+    control.onProgress?.(status);
     if (status.status === "succeeded") {
       return;
     }
@@ -333,7 +341,7 @@ async function waitUntilIndexBuildSucceeded(
     if (status.status === "aborted") {
       throw new HelixTextIndexError("text_index_error", "Helix text index build was aborted. The projection is not ready.");
     }
-    await sleep(interval);
+    if (attempt + 1 < maxPolls) await sleep(Math.max(0, Math.min(interval, deadline - performance.now())));
   }
   throw new HelixTextIndexError(
     "text_index_error",

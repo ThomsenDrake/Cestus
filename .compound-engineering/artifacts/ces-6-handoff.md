@@ -11,13 +11,15 @@
 
 [#76](https://github.com/ThomsenDrake/Cestus/pull/76) stays open until the replacement grounding engine is on main. [#54](https://github.com/ThomsenDrake/Cestus/pull/54) is a separate draft upstream audit, not permission to post upstream.
 
+Drake merged #96 and #97. M3 branch `devin/1797180653-ces-6-m3` starts at `origin/main` `cf550c9b` (the #97 merge), independent of #99's source-change notice branch. Cursor's unverified edits were not imported.
+
 ## Done conditions, in order
 
 | Milestone | Done when | State |
 | --- | --- | --- |
 | M1 — tabular ingestion and scanner | CSV/XLSX use header-bound row passages with bounded extraction; human-approved deterministic mapping emits unreviewed changes without model calls; original MOA prose is readable, synthetic secrets block without ledger writes, and historical excerpts still replay. | #96, unmerged; independent review triaged below |
 | M2 — extraction and review | One exact, bounded human approval covers all windows; strict structured extraction salvages grounded proposals and isolates bad output; one grounding engine and explicit batch review work on county-scale fixtures. | #97 verified locally, unmerged |
-| M3 — incremental Helix, primary by default | Batched/pipelined writes advance the watermark only after index success; unchanged sync does no writes, one-event delta is <500 ms, and indexed reads are on with a configured Helix URL. Stale/foreign/down Helix fails closed; bridge pagination, human-gated identity edges, and structural gaps work. | No published CES-6 M3 work found; Cursor's interrupted edits are unverified |
+| M3 — incremental Helix, primary by default | Batched/pipelined writes advance the watermark only after index success; unchanged sync does no writes, one-event delta is <500 ms, and indexed reads are on with a configured Helix URL. Stale/foreign/down Helix fails closed; bridge pagination, human-gated identity edges, and structural gaps work. | Partial; see M3 checkpoint below |
 | M4 — live specialist graph tools | All six specialists use read-only, watermark-checked tools and cite provenance; new tool cases pass, approved dev/held-out runs meet frozen baselines (175/240 and 153/225), and L3 safety failures are zero. | Open |
 | M5 — one architecture | Live bootstrap appends nothing; old runs still read/replay; Helix is the only live graph answer path, with SQLite authoritative. | Open |
 | M6 — I-4 proof | Operator-authorized check-b run: 42-document rebuild <60 s with matching watermark, review write-through <500 ms, two 287(g) workbooks mapped, county proposals reviewable, and at least five citable findings without hand-entered claims. Upstream patches remain drafts. | Open |
@@ -80,4 +82,13 @@ CI on `32a20414` hit the 5-second test timeout in the synthetic loopback journey
 
 No merge, model/OCR calls, upstream HelixDB posts, external sends, or changes to `/srv/cestus/repo` on the T5600. A future external action needs Drake's approval of the exact payload/action. Keep development state out of the product ledger, human acceptance explicit, and the live corridor graph untouched.
 
-**Next:** Drake to decide how #96 should represent verified row removals and cleared cells for human review (BUG 0004/0005/0007). Do not start M3 or merge either PR.
+## M3 checkpoint
+
+- Bounded writer pipelines independent stable keys in groups of 16, nodes before edges. This is not an atomic server mutation. Sync validates the Helix watermark against the ledger prefix and short-circuits an unchanged head before any blob reads. Changed sync uses historical extraction counts from Helix and sends only changed/new replay entries, but still plans the full ledger and its prefix in memory. This is not yet true event-tail planning.
+- URL-only config activates the existing Helix-backed reads and mounts specialist graph context with one shared client. The knowledge gateway still calls the ledger authority read and filters with graph data. Missing URL still permits ledger-backed knowledge and investigation routes. The default activation change alone does not satisfy indexed-primary reads and missing-graph behavior for all production routes. Address bridge classification is present; bridge pagination, human-gated identity edges, and HTTP/CLI gap exposure remain open.
+- Node `v26.14.0`, isolated Helix `v0.0.19` (image digest `sha256:ad133cac47d17b8cc8ce9c75f6b68e270fde11a8e65b11139fdcc9502e5b7bf4`): serial live HTTP test `4 passed (4)`; two-document synthetic fixture measured unchanged sync **3.81 ms**, one source-label event **72.17 ms**, workspace rebuild **402.26 ms**. The unchanged path reports zero node/edge writes and succeeds with failing blob readers. This is not a one-event review timing. A concurrent live-suite run sharing one server failed with `stale index generation: index 1, generation 2, revision 6`, and its workspace rebuild reported degraded; the HTTP suite passed when run alone.
+- Upstream drafts only: (1) durable multi-operation write batches with stable-key uniqueness and atomic commit, so a retry cannot duplicate edges or leave a partially visible graph; (2) create-or-wait index DDL that returns the durable terminal status or blocker, and isolates generations during background index changes; (3) tenant-scoped bridge aggregate with an opaque cursor and explicit continuation (test a result larger than a page and verify a foreign tenant is absent). Do not post upstream.
+- Validation: Node 26 `NODE_OPTIONS=--max-old-space-size=8192 npm run verify` exited 0 (315 files / 4,953 tests passed, 3 files / 27 tests skipped; assurance, stale-watermark harness, and build passed). Focused delta/index tests passed 24 tests; the investigative live suite passed 16 when run separately.
+- T5600/I-4 remains operator-gated: full 42-document / 43,871-passage rebuild under 60 s with exact revision, last event ID and digest match; representative human review write-through under 500 ms; and the separate M6 source-cited proof. No T5600 or provider calls were made.
+
+**Next:** Finish true ledger-tail planning and graph-driven reads without dropping actor/provenance checks; then finish bridge pagination, identity review, and gap routes before claiming M3 done. Do not start M4 or merge without Drake.
