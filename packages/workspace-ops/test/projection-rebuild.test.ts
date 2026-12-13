@@ -85,6 +85,72 @@ class RecordingProjectionFs implements ProjectionArtifactFileSystem {
 }
 
 describe("projection rebuild", () => {
+  it("cannot overwrite a newer rebuild with a snapshot taken before acquiring the lock", async () => {
+    const ledger = new InMemoryEventLedger();
+    const firstAtReadiness = Promise.withResolvers<void>();
+    const resumeFirst = Promise.withResolvers<void>();
+    const fileSystem = new RecordingProjectionFs();
+    const publishedRevisions: number[] = [];
+    let locked = false;
+    const run = async (rebuildId: string, fs: ProjectionArtifactFileSystem) => {
+      let acquired = false;
+      try {
+        return await rebuildProjection({
+          layout,
+          projectionName: "helix",
+          fileSystem: fs,
+          eventReader: { readAll: () => ledger.readAll() },
+          builder: {
+            projectionName: "helix",
+            build: async (events) => {
+              publishedRevisions.push(events.length);
+              return { "projection.json": JSON.stringify({ revision: events.length }) };
+            }
+          },
+          rebuildId,
+          acquireLock: async () => {
+            expect(locked).toBe(false);
+            locked = acquired = true;
+          }
+        });
+      } finally {
+        if (acquired) locked = false;
+      }
+    };
+    const slowFs = new class extends RecordingProjectionFs {
+      override async exists(path: string) {
+        firstAtReadiness.resolve();
+        await resumeFirst.promise;
+        return super.exists(path);
+      }
+    }();
+
+    const first = run("rb_first", slowFs);
+    try {
+      await firstAtReadiness.promise;
+      await appendReplayEvent(ledger, {
+        type: "agent.task.created",
+        streamId: "agent_task_task_projection_rebuild",
+        occurredAt: "2026-07-15T13:00:00.000Z",
+        payload: {
+          taskId: "task_projection_rebuild",
+          residentAgentId: "agent_default",
+          title: "Projection rebuild ordering",
+          requestedBy: "actor_projection_rebuild",
+          priority: "normal",
+          sourceEventIds: ["evt_projection_rebuild_source"],
+          inputArtifactHashes: []
+        }
+      });
+      expect((await run("rb_second", fileSystem)).status).toBe("ready");
+    } finally {
+      resumeFirst.resolve();
+      await first;
+    }
+    expect((await first).status).toBe("ready");
+    expect(publishedRevisions).toEqual([1, 1]);
+  });
+
   it("ledger replay retains prompt bound receipt after runner dispatching", async () => {
     const ledger = new InMemoryEventLedger();
     const taskId = "task_projection_rebuild_prompt_receipt";

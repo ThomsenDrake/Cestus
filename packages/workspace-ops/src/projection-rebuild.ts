@@ -162,17 +162,17 @@ export async function rebuildProjection(
     });
   }
 
-  const ledger = await readAndValidateLedger(input.layout, input.eventReader);
   const projectionRoot = await inspectProjectionRoot(input.layout, input.fileSystem);
+  const lockFailure = projectionRoot.checks.some((check) => check.status === "fail")
+    ? undefined
+    : await input.acquireLock?.();
+  const ledger = await readAndValidateLedger(input.layout, input.eventReader);
   const checks = [...ledger.checks, ...projectionRoot.checks, preservationCheck()];
   const diagnostics = [...ledger.diagnostics, ...projectionRoot.diagnostics];
   const proposedActions = [...ledger.proposedActions];
-  if (!checks.some((check) => check.status === "fail")) {
-    const lockFailure = await input.acquireLock?.();
-    if (lockFailure !== undefined) {
-      checks.push(check("projection_rebuild_lock_available", "fail", lockFailure.message));
-      diagnostics.push(lockFailure);
-    }
+  if (lockFailure !== undefined) {
+    checks.push(check("projection_rebuild_lock_available", "fail", lockFailure.message));
+    diagnostics.push(lockFailure);
   }
   if (checks.some((check) => check.status === "fail")) {
     return createWorkspaceOpsEnvelope({
