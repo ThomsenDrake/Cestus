@@ -1,4 +1,5 @@
 import { pathToFileURL } from "node:url";
+import { finishHelixCliWriteOnInterrupt } from "../../ontology/src/helix-adapter.js";
 import { runWorkspaceOpsCli } from "./cli.js";
 import { runNodeWorkspaceOperation } from "./node-runner.js";
 
@@ -7,7 +8,8 @@ const operations = {
   diskUsage: runNodeWorkspaceOperation,
   detectDrive: runNodeWorkspaceOperation,
   projectionRebuildReadiness: runNodeWorkspaceOperation,
-  projectionRebuild: runNodeWorkspaceOperation,
+  projectionRebuild: (context: Parameters<typeof runNodeWorkspaceOperation>[0]) =>
+    finishHelixCliWriteOnInterrupt(() => runNodeWorkspaceOperation(context)),
   diagnosticsInspect: runNodeWorkspaceOperation,
   manifestExport: runNodeWorkspaceOperation,
   backupCheck: runNodeWorkspaceOperation
