@@ -35,6 +35,7 @@ import {
 } from "./helix-knowledge-replay.js";
 import { readHelixKnowledgePrefix } from "./helix-knowledge-tail.js";
 import { CESTUS_HELIX_ALLOWLIST, helixEntityLabel, helixEntityLabels } from "./helix-schema.js";
+import { acquireWorkspaceHelixWriteLock } from "./helix-workspace-lock.js";
 import { projectIngestionProducers } from "./ingestion-producer.js";
 import {
   assertHelixWatermarkCurrent,
@@ -135,7 +136,8 @@ export interface HelixReplayInput extends PlanHelixReplayInput, HelixWriteTarget
   readonly incrementalOnly?: boolean;
 }
 
-export type SyncHelixInput = HelixReplayInput | (Omit<HelixReplayInput, "events"> & { readonly ledger: EventLedger });
+export type SyncHelixInput = (HelixReplayInput | (Omit<HelixReplayInput, "events"> & { readonly ledger: EventLedger })) &
+  { readonly projectionRoot?: string };
 
 export interface ReadOntologyFromHelixInput {
   readonly transport: HelixGraphTransport;
@@ -801,7 +803,23 @@ async function serializeProjectionWrite<T>(input: HelixWriteTarget, apply: () =>
 }
 
 export function syncLedgerToHelix(input: SyncHelixInput): Promise<HelixSyncResult> {
-  return serializeProjectionWrite(input, () => applyLedgerToHelix(input));
+  return serializeProjectionWrite(input, async () => {
+    if (input.projectionRoot === undefined) return applyLedgerToHelix(input);
+    let release: () => Promise<void>;
+    try {
+      release = await acquireWorkspaceHelixWriteLock(input.projectionRoot);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+        throw new Error("Another Helix projection write holds this workspace lock. Retry after it finishes.");
+      }
+      throw new Error("Projection root is not available for a Helix sync.", { cause: error });
+    }
+    try {
+      return await applyLedgerToHelix(input);
+    } finally {
+      await release();
+    }
+  });
 }
 
 async function applyLedgerToHelix(input: SyncHelixInput): Promise<HelixSyncResult> {
@@ -929,11 +947,21 @@ async function writeReplayDelta(
 ): Promise<HelixSyncResult> {
   const priorEntries = new Map(previous?.entries.map(entry => [replayKey(entry), JSON.stringify(entry)]));
   const delta = plan.entries.filter(entry => priorEntries.get(replayKey(entry)) !== JSON.stringify(entry));
-  const writes = await writer.writeBatch(delta);
+  const needsIndex = !hasWatermark || delta.some(entry => entry.kind === "text-span");
+  const writes = needsIndex ? await writer.writeBatch(delta) : await (async () => {
+    const updates = delta.filter(entry => priorEntries.has(replayKey(entry)));
+    const additions = delta.filter(entry => !priorEntries.has(replayKey(entry)));
+    const updated = await writer.writeBatch(updates);
+    const added = await writer.writeDelta(additions);
+    let updateIndex = 0;
+    let additionIndex = 0;
+    return delta.map(entry => priorEntries.has(replayKey(entry))
+      ? updated[updateIndex++]! : added[additionIndex++]!);
+  })();
   const nodesInserted = writes.filter((write, i) => write.inserted && delta[i]?.kind !== "edge").length;
   const nodesSuperseded = writes.filter(write => write.superseded).length;
   const edgesInserted = writes.filter((write, i) => write.inserted && delta[i]?.kind === "edge").length;
-  if (!hasWatermark || delta.some(entry => entry.kind === "text-span")) await writer.ensureTextIndexes();
+  if (needsIndex) await writer.ensureTextIndexes();
   await writer.appendWatermark(plan.watermark);
 
   return Object.freeze({

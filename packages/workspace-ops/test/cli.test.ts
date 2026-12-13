@@ -4,7 +4,8 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { SQLiteEventLedger } from "../../ontology/src/sqlite-event-ledger.js";
 import { createPortableWorkspace } from "../../workspace/src/index.js";
 import { createWorkspaceOpsEnvelope } from "../src/contracts.js";
 import { runWorkspaceOpsCli } from "../src/cli.js";
@@ -465,6 +466,68 @@ describe("cestus-workspace executable", () => {
       expect(result.code).toBe(3);
       expect(existsSync(projectionRoot)).toBe(false);
     } finally {
+      rmSync(rootPath, { recursive: true, force: true });
+    }
+  });
+
+  it("does not write Helix after interruption before replay and reclaims the dead owner's lock", async () => {
+    const rootPath = mkdtempSync(join(tmpdir(), "cestus-workspace-interrupt-"));
+    let writes = 0;
+    const fakeHelix = createServer((_request, response) => {
+      writes++;
+      response.writeHead(500).end();
+    });
+    try {
+      createPortableWorkspace({
+        rootDir: rootPath,
+        workspaceId: "ws_interrupted_projection",
+        label: "Interrupted projection",
+        createdAt: "2026-07-06T12:00:00.000Z",
+        createdBy: "workspace-ops-cli-test",
+        coreVersion: "0.1.0"
+      });
+      new SQLiteEventLedger(join(rootPath, "ledger", "ontology.sqlite")).close();
+      await new Promise<void>(resolve => fakeHelix.listen(0, "127.0.0.1", resolve));
+      const address = fakeHelix.address();
+      if (!address || typeof address === "string") throw new Error("No fake Helix address");
+      const marker = join(rootPath, "validation.started");
+      const pauseValidation = `import { DatabaseSync } from "node:sqlite";
+        import { writeFileSync } from "node:fs";
+        const prepare = DatabaseSync.prototype.prepare;
+        DatabaseSync.prototype.prepare = function (sql) {
+          if (sql.includes("FROM ontology_events")) {
+            writeFileSync(${JSON.stringify(marker)}, "");
+            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2000);
+          }
+          return prepare.call(this, sql);
+        };`;
+      const args = [
+        "projection", "rebuild", "--root", rootPath, "--projection", "helix",
+        "--helix-url", `http://127.0.0.1:${address.port}`
+      ];
+      const env = { ...process.env, DO_NOT_TRACK: "1", HELIX_TELEMETRY_LEVEL: "off" };
+      const entrypoint = ["--import", "tsx", "packages/workspace-ops/src/node-cli.ts"];
+      const running = execFileAsync("node", ["--import", `data:text/javascript,${encodeURIComponent(pauseValidation)}`,
+        ...entrypoint, ...args
+      ], { env, timeout: 3500, killSignal: "SIGKILL" });
+      const settled = running.catch((error: RejectedExecFileError) => error);
+      const lock = join(rootPath, "projections", ".helix-rebuild.lock");
+      await vi.waitFor(() => expect(existsSync(marker) && existsSync(lock)).toBe(true), { timeout: 2500 });
+      const live = await execFileAsync("node", [...entrypoint, ...args], { env }).catch((error: RejectedExecFileError) => error);
+      expect(JSON.parse(live.stdout)).toMatchObject({
+        status: "blocked",
+        diagnostics: expect.arrayContaining([expect.objectContaining({ diagnosticId: "diag_helix_rebuild_locked" })])
+      });
+      running.child.kill("SIGINT");
+      const interrupted = await settled;
+      expect(writes).toBe(0);
+      expect(interrupted).toMatchObject({ signal: "SIGINT" });
+      expect(existsSync(lock)).toBe(true);
+      await execFileAsync("node", [...entrypoint, ...args], { env }).catch((error: RejectedExecFileError) => error);
+      expect(writes).toBeGreaterThan(0);
+      expect(existsSync(lock)).toBe(false);
+    } finally {
+      await new Promise<void>(resolve => fakeHelix.close(() => resolve()));
       rmSync(rootPath, { recursive: true, force: true });
     }
   });

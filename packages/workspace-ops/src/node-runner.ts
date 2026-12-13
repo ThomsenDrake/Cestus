@@ -1,10 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, rename, rm, rmdir, writeFile } from "node:fs/promises";
+import { mkdir, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative } from "node:path";
 import { HttpHelixGraphTransport } from "../../helix-contrib/src/index.js";
 import { FileBlobStore } from "../../ontology/src/blob-store.js";
 import { validateKnowledgeEvent, type KnowledgeEvent } from "../../ontology/src/contracts.js";
+import { acquireWorkspaceHelixWriteLock } from "../../ontology/src/helix-workspace-lock.js";
 import {
   checkBackupManifest,
   createHelixProjectionBuilder,
@@ -93,9 +94,9 @@ export async function runNodeWorkspaceOperation(
       });
     case "projection rebuild": {
       const projectionName = options.projectionName ?? "workspace";
-      const lock = projectionName === "helix" || projectionName === "ontology-helix"
-        ? join(layout.layout.projectionRoot, ".helix-rebuild.lock") : undefined;
-      let lockAcquired = false;
+      const needsLock = projectionName === "helix" || projectionName === "ontology-helix";
+      const { projectionRoot } = layout.layout;
+      let releaseLock: (() => Promise<void>) | undefined;
       try {
         const resolvedBuilder = resolveProjectionBuilder({
           projectionName,
@@ -112,11 +113,10 @@ export async function runNodeWorkspaceOperation(
             eventReader,
             builder: resolvedBuilder.builder,
             rebuildId: options.rebuildId ?? generatedRebuildId(),
-            ...(lock === undefined ? {} : {
+            ...(needsLock ? {
               acquireLock: async () => {
                 try {
-                  await mkdir(lock, { mode: 0o700 });
-                  lockAcquired = true;
+                  releaseLock = await acquireWorkspaceHelixWriteLock(projectionRoot);
                 } catch (error) {
                   const code = (error as NodeJS.ErrnoException).code;
                   if (code !== "EEXIST" && code !== "ENOENT") throw error;
@@ -125,20 +125,20 @@ export async function runNodeWorkspaceOperation(
                     severity: "error",
                     category: "projection",
                     message: code === "EEXIST"
-                      ? "Another Helix rebuild holds this workspace lock. If interrupted, verify the rebuild has stopped before removing projections/.helix-rebuild.lock."
+                      ? "Another Helix projection write holds this workspace lock. If interrupted, verify the writer has stopped before removing projections/.helix-rebuild.lock."
                       : "Projection root is not available.",
                     durable: false,
                     repairHint: { allowedNextCommands: ["projection rebuild-readiness"], requiresHumanApproval: true }
                   };
                 }
               }
-            })
+            } : {})
           });
         } finally {
           await resolvedBuilder.close?.();
         }
       } finally {
-        if (lock && lockAcquired) await rmdir(lock);
+        await releaseLock?.();
       }
     }
     case "diagnostics inspect": {
