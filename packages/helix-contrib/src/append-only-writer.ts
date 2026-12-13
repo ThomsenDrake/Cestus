@@ -684,7 +684,7 @@ function* replayChunks<T extends { input: unknown }>(entries: readonly T[]): Gen
   let bytes = 0;
   for (const entry of entries) {
     const size = Buffer.byteLength(JSON.stringify(entry.input));
-    if (chunk.length === 512 || (chunk.length && bytes + size > 256 * 1024)) {
+    if (chunk.length === 1024 || (chunk.length && bytes + size > 768 * 1024)) {
       yield chunk;
       chunk = [];
       bytes = 0;
