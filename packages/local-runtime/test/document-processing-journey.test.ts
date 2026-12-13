@@ -177,6 +177,45 @@ it("gates real production document transfer, preserves exact approval, and reope
   }
   expect(bodies).toHaveLength(5);
 
+  const entityRoot = join(cwd, "entity-source");
+  mkdirSync(entityRoot);
+  writeFileSync(join(entityRoot, "entity.txt"), "The Synthetic Civic Agency is named in this record.\n");
+  const entitySource = { sourceCollectionId: "src_processing_entity" };
+  await recovered.request("/api/ingestion/sources", { ...entitySource, label: "Synthetic entity evidence", rootUri: pathToFileURL(entityRoot).href, sourceRoot: entityRoot });
+  await recovered.request("/api/ingestion/scans/dry-run", { ...entitySource, scanBatchId: "scan_processing_entity" });
+  const entityBatch = { ...entitySource, scanBatchId: "scan_processing_entity", importBatchId: "imp_processing_entity" };
+  await recovered.request("/api/ingestion/imports/approve", entityBatch);
+  await recovered.request("/api/ingestion/imports/run", entityBatch);
+  await recovered.request("/api/ingestion/parse/run", entitySource);
+  const entityEvidence = (await recovered.request("/api/evidence/workspace")).items.find((item: { evidenceId: string }) => item.evidenceId !== evidenceId);
+  const entityContent = await recovered.request(`/api/evidence/${entityEvidence.evidenceId}/content`);
+  const knowledgePath = "/api/ontology/knowledge";
+  const commandsPath = "/api/ontology/commands";
+  await recovered.request(commandsPath, {
+    action: "propose", decisionId: "processing_context_propose", expectedRevision: (await recovered.request(knowledgePath)).revision,
+    proposals: [{ assertionId: "as_processing_context", workspaceId: "ws_processing_journey", kind: "entity", predicate: "name",
+      value: { type: "string", value: "Synthetic Civic Agency" }, mentionId: "mention_processing_context", entityType: "agency",
+      evidence: entityContent.citations, schemaId: "investigation.v1", provenance: { kind: "manual" } }]
+  });
+  const proposed = await recovered.request(knowledgePath);
+  await recovered.request(commandsPath, {
+    action: "review", decisionId: "processing_context_accept", expectedRevision: proposed.revision,
+    reviews: [{ assertionId: "as_processing_context", proposalEventId: proposed.proposals[0].proposalEventId, action: "accept", rationale: "Checked the synthetic source" }]
+  });
+  expect((await recovered.request(knowledgePath)).entities).toMatchObject([{ canonicalLabel: "Synthetic Civic Agency" }]);
+  const extractionPreview = { ...previewInput, operation: "knowledge-extraction.v1", budgetUsd: 1 };
+  expect((await recovered.request("/api/document-processing/preview", extractionPreview)).manifest.systemPrompt).not.toContain("Synthetic Civic Agency");
+  await recovered.request("/api/evidence/initial-classification", { evidenceRef: entityEvidence.evidenceId, tag: "public_safe", rationale: "Synthetic classification for export context" }, 201);
+  const exportable = await recovered.request("/api/document-processing/preview", extractionPreview);
+  expect(exportable.manifest.systemPrompt).toContain("Synthetic Civic Agency");
+  await recovered.request("/api/document-processing/approve", { manifestHash: exportable.manifestHash });
+  await recovered.request("/api/evidence/governance-reviews", { evidenceRef: entityEvidence.evidenceId, tag: "export_restricted", action: "add", rationale: "Revoke export of the synthetic entity context" }, 201);
+  expect((await recovered.request(knowledgePath)).entities).toMatchObject([{ canonicalLabel: "Synthetic Civic Agency" }]);
+  await recovered.request(`/api/document-processing/jobs/${exportable.invocationId}/run`, {}, 409);
+  await recovered.request(`/api/document-processing/jobs/${exportable.invocationId}/preview`, undefined, 409);
+  expect((await recovered.request("/api/document-processing/preview", extractionPreview)).manifest.systemPrompt).not.toContain("Synthetic Civic Agency");
+  expect(bodies).toHaveLength(5);
+
   if (process.platform !== "win32") {
     vi.stubEnv("CESTUS_DOCUMENT_PROVIDER_TRANSPORT", "mistral");
     vi.stubEnv("CESTUS_DOCUMENT_PROVIDER_MODEL", "mistral-small-2603");

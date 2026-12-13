@@ -73,6 +73,20 @@ async function selectAndPreview() {
 afterEach(() => vi.unstubAllGlobals());
 
 describe("DocumentProcessingPanel", () => {
+  it("shows every outgoing window and the full approval limits", async () => {
+    const next = { ...manifest.resolved, passages: [{ ...manifest.resolved.passages[0]!, index: 0, text: "first" }] };
+    backend({ manifest: { ...manifest, operation: "knowledge-extraction.v1", windows: [
+      { selection, resolved: manifest.resolved, inputText: manifest.inputText },
+      { selection: { ...selection, passageIndexes: [0] }, resolved: next, inputText: '{"passages":[{"index":0,"text":"first"}]}' }
+    ] } });
+    mount();
+    await selectAndPreview();
+    const approval = within(screen.getByRole("region", { name: "Exact transfer approval" }));
+    expect(approval.getByText(/2 passages across 2 windows/)).toHaveTextContent(/1270 input tokens and 1024 output tokens/);
+    expect(approval.getByText(manifest.inputText)).toBeInTheDocument();
+    expect(approval.getByText('{"passages":[{"index":0,"text":"first"}]}')).toBeInTheDocument();
+  });
+
   it("keeps the prompt and reasoning controls when localStorage is unavailable", async () => {
     const descriptor = Object.getOwnPropertyDescriptor(window, "localStorage");
     Object.defineProperty(window, "localStorage", { configurable: true, get: () => undefined });

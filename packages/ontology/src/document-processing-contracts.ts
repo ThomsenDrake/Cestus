@@ -151,6 +151,11 @@ export interface CodexSubscriptionSnapshot {
   maxInvocations: 1;
 }
 export type ProviderConfiguration = ApiProviderConfiguration | CodexSubscriptionSnapshot;
+export interface ExportableEntityContext {
+  label: string;
+  entityType: string;
+  authorityHash: string;
+}
 interface DocumentProcessingManifestBase {
   invocationId: string;
   actorId: string;
@@ -168,7 +173,7 @@ interface DocumentProcessingManifestBase {
   inputText: string;
   systemPrompt: string;
   windows?: { inputText: string; selection: DocumentSelection; resolved: ResolvedDocumentSelection }[];
-  acceptedEntities?: { label: string; entityType: string }[];
+  acceptedEntities?: ExportableEntityContext[];
   inputBytes: number;
   maxResponseBytes: number;
   timeoutMs: number;
@@ -188,6 +193,13 @@ export type DocumentProcessingManifest = DocumentProcessingManifestBase & ({
   destination: CodexSubscriptionSnapshot;
   subscriptionInvocations: 1;
 });
+
+export function documentProcessingTransferWindows(manifest: DocumentProcessingManifest) {
+  return manifest.provider !== "codex-chatgpt.v1" && manifest.windows && manifest.windows.length > 1
+    ? manifest.windows
+    : [{ inputText: manifest.inputText, selection: manifest.selection, resolved: manifest.resolved }];
+}
+
 export interface DocumentProcessingJob {
   invocationId: string;
   manifestHash: string;

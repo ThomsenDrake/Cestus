@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { z } from "zod";
 import { KnowledgeService, KnowledgeCommandError } from "../../ontology/src/knowledge-service.js";
 import type { ExtractionArtifact } from "../../ontology/src/extraction-contracts.js";
@@ -6,7 +7,8 @@ import type { ActorRef } from "../../ontology/src/contracts.js";
 import type { MountedWorkspace } from "../../ingestion/src/mount-contract.js";
 import type { runAfterLedgerCommit } from "../../ingestion/src/runtime.js";
 import { buildGovernanceProjection } from "../../ontology/src/governance-projection.js";
-import { readEvidenceContent, resolveKnowledgeCitation } from "./evidence-content.js";
+import { EvidenceContentError, externalEvidenceAccess, readEvidenceContent, resolveKnowledgeCitation } from "./evidence-content.js";
+import type { ExportableEntityContext } from "../../ontology/src/document-processing-contracts.js";
 import type { DocumentProcessingService } from "./document-processing.js";
 import type { LocalRuntimeRequest, LocalRuntimeResponse } from "./http-handler.js";
 import { KnowledgeGraphUnavailable, type ReadWorkspaceKnowledge } from "./knowledge-graph-gateway.js";
@@ -37,6 +39,28 @@ export function createWorkspaceKnowledgeService(workspace: MountedWorkspace) {
         || events.some(event => event.type === "evidence.redaction.applied" && event.payload.evidenceId === id)) throw new Error("Evidence history is unavailable under current governance.");
     }
   });
+}
+
+export async function resolveExportableEntityContext(workspace: MountedWorkspace, actor: ActorRef): Promise<ExportableEntityContext[]> {
+  const knowledge = await createWorkspaceKnowledgeService(workspace).read(actor);
+  const events = await workspace.ledger.readAll();
+  if (events.length !== knowledge.revision) throw new Error("Entity context authority changed; create a fresh preview.");
+  const authorizeExport = externalEvidenceAccess(events, actor);
+  const proposals = new Map(knowledge.proposals.map(proposal => [proposal.assertionId, proposal]));
+  const context: ExportableEntityContext[] = [];
+  for (const entity of knowledge.entities) {
+    const support = entity.assertionIds.map(id => proposals.get(id));
+    if (!support.length || support.some(proposal => !proposal || proposal.reviewState !== "accepted" || !proposal.evidence.length)) continue;
+    try {
+      const revisions = entity.evidenceIds.map(id => [id, authorizeExport(id).policyRevision]);
+      if (!revisions.length) continue;
+      const authorityHash = createHash("sha256").update(JSON.stringify([entity.entityId, entity.assertionIds, revisions])).digest("hex");
+      context.push({ label: entity.canonicalLabel, entityType: entity.entityType, authorityHash });
+    } catch (error) {
+      if (!(error instanceof EvidenceContentError)) throw error;
+    }
+  }
+  return context;
 }
 
 export type WorkspaceProjectionSync = (workspace: MountedWorkspace) => ReturnType<typeof runAfterLedgerCommit>;

@@ -1201,7 +1201,7 @@ it("plans one approved corpus large enough for 2621 passages without raising the
     ...f.dependencies,
     resolveSelection: async (requested) => ({ ...document, passages: requested.passageIndexes.map(index => document.passages[index]!) }),
     resolveCorpus: async () => document,
-    acceptedEntities: async () => [{ label: "Ada Morales", entityType: "person" }]
+    resolveExportableEntityContext: async () => [{ label: "Ada Morales", entityType: "person", authorityHash: "synthetic-review" }]
   });
   const preview = await service.previewCorpus({ evidenceId: selection.evidenceId, extractionId: selection.extractionId, budgetUsd: 40 }, actor);
   expect(preview.manifest.windows?.length).toBeGreaterThan(100);
@@ -1209,4 +1209,34 @@ it("plans one approved corpus large enough for 2621 passages without raising the
   expect(preview.manifest.systemPrompt).toContain("Ada Morales");
   expect(preview.manifest.promptVersion).toBe("knowledge-extraction-prompt.v4");
   expect("maxOutputTokens" in preview.manifest && preview.manifest.maxOutputTokens).toBe(32768);
+});
+
+it("does not dispatch approved context when an accepted entity is no longer export eligible", async () => {
+  const f = await fixture();
+  let eligible = true;
+  const service = createDocumentProcessingService({
+    ...f.dependencies,
+    resolveExportableEntityContext: async () => eligible ? [{ label: "Synthetic Agency", entityType: "agency", authorityHash: "synthetic-review" }] : []
+  });
+  const preview = await service.preview({ operation: "knowledge-extraction.v1", selection, budgetUsd: 1 }, actor);
+  expect(preview.manifest.systemPrompt).toContain("Synthetic Agency");
+  await service.approve({ manifestHash: preview.manifestHash }, actor);
+  eligible = false;
+  await expect(service.run(preview.invocationId, actor)).rejects.toThrow(/entity context/i);
+  expect(f.requestCount()).toBe(0);
+});
+
+it("bounds exportable entity context by UTF-8 bytes and count", async () => {
+  const f = await fixture();
+  const service = createDocumentProcessingService({
+    ...f.dependencies,
+    resolveExportableEntityContext: async () => [
+      { label: "界".repeat(1400), entityType: "agency", authorityHash: "0" },
+      ...Array.from({ length: 51 }, (_, index) => ({ label: `Agency ${index}`, entityType: "agency", authorityHash: String(index + 1) }))
+    ]
+  });
+  const preview = await service.preview({ operation: "knowledge-extraction.v1", selection, budgetUsd: 1 }, actor);
+  expect(preview.manifest.acceptedEntities).toHaveLength(50);
+  expect(preview.manifest.systemPrompt).not.toContain("界");
+  expect(preview.manifest.systemPrompt).not.toContain("Agency 50");
 });
