@@ -250,6 +250,25 @@ describe("bounded external document processing (synthetic loopback protocol test
     expect(f.requestCount()).toBe(0);
   });
 
+  it.each([undefined, `sha256:${"0".repeat(64)}`])("blocks a queued extraction with an absent or stale response schema binding", async responseSchemaHash => {
+    const f = await fixture();
+    const current = await f.service.preview({ operation: "knowledge-extraction.v1", selection, budgetUsd: 1 }, actor);
+    const approved = await f.service.approve({ manifestHash: current.manifestHash }, actor);
+    const records = await f.ledger.readStream(`document_processing_${current.invocationId}`);
+    const invocationId = "inv_stale_response_schema";
+    const manifest = { ...current.manifest, invocationId, responseSchemaHash };
+    const { contentHash: manifestHash } = await f.dependencies.derivativeStore.put(Buffer.from(JSON.stringify(manifest)));
+    const streamId = `document_processing_${invocationId}`;
+    for (const record of records) {
+      if (record.type !== "document.processing.previewed" && record.type !== "document.processing.approved") throw new Error("Unexpected fixture event");
+      await f.ledger.append({ streamId, version: 1, context: record.context, type: record.type,
+        payload: { ...record.payload, invocationId, manifestHash } } as Parameters<typeof f.ledger.append>[0]);
+    }
+    expect(approved.state).toBe("queued");
+    await expect(f.service.run(invocationId, actor)).rejects.toThrow(/schema changed/);
+    expect(f.requestCount()).toBe(0);
+  });
+
   it("classifies truncated generic chat output before parsing the cut-off JSON", async () => {
     const f = await fixture({ respond: response => response.end(JSON.stringify({
       choices: [{ finish_reason: "length", message: { content: '{"summary":"cut off' } }],

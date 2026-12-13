@@ -169,6 +169,7 @@ interface DocumentProcessingManifestBase {
   reasoningEffort?: MistralReasoningEffort;
   retainRejectedOutput?: true;
   schemaSnapshot?: z.infer<typeof vocabularySchema>;
+  responseSchemaHash?: string;
   usNumericDateOrder?: true;
   comparison?: import("./cross-case-output.js").ApprovedComparison;
   inputText: string;
