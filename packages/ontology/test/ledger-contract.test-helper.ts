@@ -74,6 +74,15 @@ export function describeEventLedgerContract(name: string, options: LedgerContrac
       });
     });
 
+    it("commits up to two events for each item in an 80-item review atomically", async () => {
+      await useLedger(options.createLedger, async (ledger) => {
+        const events = Array.from({ length: 160 }, () => evidenceEvent("ev_batch_review"));
+        await expect(ledger.appendBatch!([...events, events[0]!], { decisionId: "decision_review", expectedGlobalEventCount: 0 })).rejects.toThrow(/1–160/);
+        expect(await ledger.readAll()).toEqual([]);
+        expect(await ledger.appendBatch!(events, { decisionId: "decision_review", expectedGlobalEventCount: 0 })).toHaveLength(160);
+      });
+    });
+
     it("rejects stale or invalid batch decisions without partial writes or consuming their identity", async () => {
       await useLedger(options.createLedger, async (ledger) => {
         const valid = evidenceEvent("ev_batch_valid");
