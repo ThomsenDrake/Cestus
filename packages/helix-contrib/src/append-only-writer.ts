@@ -374,7 +374,6 @@ export class AppendOnlyHelixWriter {
       );
     }
     await this.transport.dropDatabase(targetDatabaseName);
-    await this.recreateTextIndexes();
 
     const nodeCounts: Record<string, number> = {};
     const edgeCounts: Record<string, number> = {};
@@ -436,6 +435,10 @@ export class AppendOnlyHelixWriter {
         }
       }
     }
+
+    // A node drop leaves the text index in place. Drop and recreate it, and wait
+    // until the new build is active, before the watermark is recorded.
+    await this.recreateTextIndexes();
 
     if (watermark !== undefined) {
       await this.appendWatermark(watermark);
