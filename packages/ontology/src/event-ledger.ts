@@ -68,7 +68,8 @@ export interface EventLedger {
   readAll(): Promise<KnowledgeEvent[]>;
   readTail?(revision: number, expectedPrefix: { lastEventId: string; logDigest: string }): Promise<LedgerTail>;
   readProjectionDependencies?(
-    throughEventId: string, types: readonly KnowledgeEventType[], references?: readonly string[]
+    throughEventId: string, types: readonly KnowledgeEventType[], references?: readonly string[],
+    options?: { readonly eventIds?: readonly string[]; readonly latestOnly?: boolean }
   ): Promise<IndexedKnowledgeEvent[]>;
 }
 
@@ -223,14 +224,25 @@ export class InMemoryEventLedger implements AtomicEventLedger {
   }
 
   async readProjectionDependencies(
-    throughEventId: string, types: readonly KnowledgeEventType[], references?: readonly string[]
+    throughEventId: string, types: readonly KnowledgeEventType[], references?: readonly string[],
+    options?: { readonly eventIds?: readonly string[]; readonly latestOnly?: boolean }
   ): Promise<IndexedKnowledgeEvent[]> {
     const boundary = this.events.findIndex(event => event.id === throughEventId);
     if (boundary < 0) throw new ConcurrencyConflictError("Projection dependency boundary is missing.");
     const selectedTypes = new Set(types);
     const refs = references && new Set(references);
+    const ids = new Set(options?.eventIds);
+    const matches = (event: KnowledgeEvent) => ids.has(event.id) ||
+      (selectedTypes.has(event.type) && (!refs || containsReference(event.payload, refs)));
+    if (options?.latestOnly) {
+      for (let ordinal = boundary; ordinal >= 0; ordinal--) {
+        const event = this.events[ordinal]!;
+        if (matches(event)) return [{ ordinal, event: cloneSnapshot(event) }];
+      }
+      return [];
+    }
     return this.events.flatMap((event, ordinal) =>
-      ordinal <= boundary && selectedTypes.has(event.type) && (!refs || containsReference(event.payload, refs))
+      ordinal <= boundary && matches(event)
         ? [{ ordinal, event: cloneSnapshot(event) }] : []);
   }
 }

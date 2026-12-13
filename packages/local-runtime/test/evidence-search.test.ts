@@ -7,7 +7,7 @@ import { createIngestionRuntime } from "../../ingestion/src/runtime.js";
 import { syntheticPdf } from "../../ingestion/test/fixtures/synthetic-pdf.js";
 import { InMemoryHelixGraphTransport } from "../../helix-contrib/src/index.js";
 import { GovernanceService } from "../../ontology/src/governance-service.js";
-import { syncLedgerToHelix } from "../../ontology/src/helix-adapter.js";
+import { createCestusHelixWriter, readOntologyWorkspaceFromHelix, rebuildHelixFromLedger, syncLedgerToHelix } from "../../ontology/src/helix-adapter.js";
 import { readEvidenceContent, readEvidenceOriginal, searchEvidence, resolveExternalDocumentSelection, resolveKnowledgeCitation } from "../src/evidence-content.js";
 import { handleEvidenceHttpRoute } from "../src/evidence-http-routes.js";
 import { createWorkspaceKnowledgeService, handleKnowledgeHttpRoute } from "../src/knowledge-http-routes.js";
@@ -207,6 +207,10 @@ it("replays a derivation that was already written and maps the copy back to its 
   if (parent.type !== "ingestion.parse.completed") throw new Error("Missing source parse");
   const occurredAt = "2026-12-10T12:00:00.000Z";
   const context = { actor, occurredAt, correlationId: "historical_excerpt", causationId: parent.id, coreVersion: "0.1.0", packVersions: {} };
+  const transport = new InMemoryHelixGraphTransport();
+  const projection = { transport, databaseName: "ws_excerpt", ledger: workspace.ledger,
+    blobStore: workspace.blobStore, derivativeStore: workspace.derivativeStore };
+  await syncLedgerToHelix(projection);
   await workspace.ledger.appendBatch!([
     { type: "evidence.ingested", version: 1, streamId: `evidence_${evidenceId}`, context, payload: {
       evidenceId, contentHash: stored.contentHash, mediaType: "text/plain", sizeBytes: stored.sizeBytes,
@@ -222,10 +226,31 @@ it("replays a derivation that was already written and maps the copy back to its 
   expect(copy.derivation).toEqual(derivation);
   expect(copy.extraction?.text).toBe(text);
   expect(await resolveKnowledgeCitation(workspace, actor, copy.citations[0]!)).toBe(text);
+  const head = await workspace.ledger.readAll();
+  const syncRead = vi.spyOn(workspace.ledger, "readAll").mockRejectedValue(new Error("Derived sync read full history."));
+  const blobs = vi.spyOn(workspace.blobStore, "get");
+  const derivatives = vi.spyOn(workspace.derivativeStore, "get");
+  await syncLedgerToHelix(projection).finally(() => syncRead.mockRestore());
+  expect(blobs.mock.calls).toEqual([[stored.contentHash]]);
+  expect(derivatives.mock.calls).toEqual([[derivative.contentHash]]);
+  blobs.mockRestore();
+  derivatives.mockRestore();
+  const clean = new InMemoryHelixGraphTransport();
+  await rebuildHelixFromLedger({ ...projection, transport: clean, events: head });
+  const dto = await readOntologyWorkspaceFromHelix(projection);
+  expect(dto.documents).toEqual(expect.arrayContaining([expect.objectContaining({ evidenceId })]));
+  expect(dto).toEqual(await readOntologyWorkspaceFromHelix({ ...projection, transport: clean }));
+  const writer = createCestusHelixWriter(transport, projection.databaseName);
+  const before = await writer.readLatestWatermark();
+  expect(before).toEqual(await createCestusHelixWriter(clean, projection.databaseName).readLatestWatermark());
   await new GovernanceService({ ledger: workspace.ledger, actor }).quarantineEvidence({
     evidenceId: source.item.evidenceId, quarantineId: "quarantine_historical_source", quarantinedBy: actor.id, reason: "Synthetic source revocation", lockLevel: "all"
   });
   await expect(readEvidenceContent(workspace, actor, evidenceId, extractionId)).rejects.toThrow("unavailable under current provenance or governance");
+  const revocationRead = vi.spyOn(workspace.ledger, "readAll").mockRejectedValue(new Error("Revocation sync read full history."));
+  await expect(syncLedgerToHelix(projection).finally(() => revocationRead.mockRestore()))
+    .rejects.toThrow("visibility changes require an explicit ledger rebuild");
+  expect(await writer.readLatestWatermark()).toEqual(before);
 });
 it("uses two request-scoped ledger reads, preserves PDF page coverage and binds it to the transfer selection", async () => {
   const workspace = await prepared();
