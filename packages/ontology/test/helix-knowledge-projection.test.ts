@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   InMemoryHelixGraphTransport,
   sha256ContentHash,
@@ -195,10 +195,26 @@ describe("version-2 knowledge projection", () => {
       const item = current.proposals.find((proposal) => proposal.assertionId === assertionId)!;
       return { assertionId, proposalEventId: item.proposalEventId, action, rationale: "The quoted literal was reviewed by a person." };
     };
-    await decide({
+    const beforeAcceptance = await ledger.readAll();
+    await rebuildHelixFromLedger({ ...rebuildInput, events: beforeAcceptance });
+    const review = await decide({
       action: "review",
       reviews: ["as_ada", "as_baker", "as_igsa", "as_date", "as_amount", "as_awarded"].map((assertionId) => reviewOf(assertionId, "accept"))
     });
+    const forbiddenRead = vi.spyOn(ledger, "readAll").mockRejectedValue(new Error("Acceptance sync read historical events."));
+    try {
+      await syncLedgerToHelix({
+        transport, databaseName: rebuildInput.databaseName, ledger,
+        blobStore: { get: async () => { throw new Error("Acceptance sync read a historical original."); } },
+        derivativeStore: { get: async () => { throw new Error("Acceptance sync read a historical derivative."); } }
+      });
+      expect(forbiddenRead).not.toHaveBeenCalled();
+    } finally {
+      forbiddenRead.mockRestore();
+    }
+    const clean = new InMemoryHelixGraphTransport();
+    await rebuildHelixFromLedger({ ...rebuildInput, transport: clean, events: [...beforeAcceptance, ...review] });
+    expect(await graphSnapshot(transport)).toEqual(await graphSnapshot(clean));
     const accepted = await service.read();
     expect(accepted.entities.map((entity) => [entity.entityId, entity.entityType]).sort()).toEqual([
       ["ent_ada", "person"],
