@@ -516,7 +516,16 @@ describe("Helix-backed ontology HTTP routes (Milestone 2)", () => {
   });
 });
 
-const liveHelixUrl = process.env.HELIX_LIVE_TEST_URL;
+const liveHelixUrl = process.env.HELIX_HTTP_LIVE_TEST_URL;
+if (liveHelixUrl && process.env.HELIX_LIVE_TEST_URL) {
+  const endpoint = (value: string) => {
+    const url = new URL(value);
+    return `${url.protocol}//${url.hostname === "localhost" ? "127.0.0.1" : url.hostname}:${url.port || (url.protocol === "https:" ? "443" : "80")}`;
+  };
+  if (endpoint(liveHelixUrl) === endpoint(process.env.HELIX_LIVE_TEST_URL)) {
+    throw new Error("HELIX_HTTP_LIVE_TEST_URL must use a separate Helix server: HTTP rebuilds recreate shared text indexes.");
+  }
+}
 
 describe.runIf(Boolean(liveHelixUrl))("Milestone 2 live HelixDB end-to-end", () => {
   it("loads a document through HTTP ingest into live HelixDB, reads via /api/ontology/workspace, and rebuilds via workspace-ops", async () => {
