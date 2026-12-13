@@ -249,11 +249,16 @@ it("gates real production document transfer, preserves exact approval, and reope
   responseOverride = undefined;
   const beforeImport = await recovered.request(knowledgePath);
   expect(beforeImport.proposals).toHaveLength(1);
-  const importInput = { invocationId: importable.invocationId, decisionId: "import_fixture", expectedRevision: beforeImport.revision };
+  await recovered.request(commandsPath, { action: "extendSchema", decisionId: "processing_context_schema_extension",
+    expectedRevision: beforeImport.revision, baseSchemaId: beforeImport.schema.schemaId,
+    addition: { kind: "entityType", name: "cooperative" }, rationale: "Add a reviewed entity type before importing a completed extraction" });
+  const extended = await recovered.request(knowledgePath);
+  const importInput = { invocationId: importable.invocationId, decisionId: "import_fixture", expectedRevision: extended.revision };
   await recovered.request("/api/ontology/import-provider", importInput);
   const afterImport = await recovered.request(knowledgePath);
   expect(afterImport.proposals).toHaveLength(2);
   expect(afterImport.proposals).toContainEqual(expect.objectContaining({ reviewState: "proposed",
+    schemaId: beforeImport.schema.schemaId,
     provenance: expect.objectContaining({ invocationId: importable.invocationId }) }));
   await recovered.request("/api/ontology/import-provider", importInput);
   expect((await recovered.request(knowledgePath)).revision).toBe(afterImport.revision);

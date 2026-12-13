@@ -463,12 +463,13 @@ export class KnowledgeService {
           if (p.kind === "entity") mentions.add(p.mentionId);
           await this.validateEvidence(p, actor, usDateOrder);
           this.validateProvenance(p, historical);
-          this.validateShape(p, dto, false);
-          if (
-            p.schemaId !==
-            (dto.schema?.schemaId ?? investigationVocabulary.schemaId)
-          )
-            throw new KnowledgeCommandError("Schema version is stale.");
+          const current = dto.schema ?? investigationVocabulary;
+          const priorSchema = p.provenance.kind === "provider" && historical.find(event =>
+            event.type === "knowledge.schema.recorded" && event.payload.schemaId === p.schemaId);
+          const vocabulary = p.schemaId === current.schemaId ? current
+            : priorSchema && priorSchema.type === "knowledge.schema.recorded" ? priorSchema.payload : undefined;
+          if (!vocabulary) throw new KnowledgeCommandError("Schema version is stale.");
+          this.validateShape(p, { ...dto, schema: vocabulary }, false);
           if (
             p.derivedFrom &&
             !dto.proposals.some((prior) => prior.assertionId === p.derivedFrom)
