@@ -314,6 +314,9 @@ describe("Helix-backed ontology HTTP routes (Milestone 2)", () => {
         action: "accept", rationale: "Verified literal facility name.", entityId: "ent_facility" }]
     })).toMatchObject({ helixSync: { ok: true } });
     expect(readTail).toHaveBeenCalledWith(queue.revision, expect.any(Object));
+    const tails: Awaited<ReturnType<SQLiteEventLedger["readTail"]>>[] =
+      await Promise.all(readTail.mock.results.map(result => result.value));
+    expect(tails.some(tail => tail.events.some(event => event.type === "knowledge.reviewed"))).toBe(true);
     readTail.mockRestore();
     const fullAuthorityRead = vi.spyOn(KnowledgeService.prototype, "read");
     const accepted = await api("/api/ontology/knowledge");

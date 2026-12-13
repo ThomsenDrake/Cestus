@@ -7,6 +7,7 @@ import {
   type KnowledgeEvent,
 } from "./contracts.js";
 import { ConcurrencyConflictError, hasAtomicAppendBatch, type EventLedger } from "./event-ledger.js";
+import { ledgerWatermarkFromEvents } from "./helix-watermark.js";
 import {
   investigationVocabulary,
   knowledgeCitationSchema,
@@ -840,7 +841,11 @@ export class KnowledgeService {
       throw new KnowledgeCommandError(
         "Atomic knowledge decisions are unavailable.",
       );
-    if ((await this.options.ledger.readAll()).length !== events.length)
+    const head = ledgerWatermarkFromEvents(events);
+    const revision = this.options.ledger.readTail
+      ? (await this.options.ledger.readTail(head.revision, head)).revision
+      : (await this.options.ledger.readAll()).length;
+    if (revision !== events.length)
       throw new ConcurrencyConflictError(
         "Knowledge authority or decision changed during validation; refresh.",
       );
