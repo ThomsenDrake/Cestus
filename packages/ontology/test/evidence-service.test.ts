@@ -414,7 +414,10 @@ describe("credential-shaped evidence text", () => {
     'Authorization: Bearer "Secrettoken"',
     'curl -H "Authorization: Bearer secrettokenvalue"',
     "curl -H 'Authorization: Bearer secrettokenvalue'",
-    'Bearer "secrettokenvalue'
+    'Bearer "secrettokenvalue',
+    'Authorization: Bearer Abc',
+    'Authorization: Bearer FixtureToken',
+    '{"Authorization": "Basic Zml4dHVyZTp0ZXN0"}'
   ])("rejects credential-shaped values in bearer text: %s", (text) => {
     expect(containsCredentialShapedEvidenceText(text)).toBe(true);
   });

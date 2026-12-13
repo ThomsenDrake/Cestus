@@ -20,7 +20,7 @@ export const extractionFailureMessages = {
   invalidCsv: "CSV is incomplete or malformed. Repair a copy and import it as a new source version.",
   invalidPdf: "PDF is corrupt, incomplete, or encrypted. Import a complete, readable copy as a new source version.",
   scan: "This PDF has a page without extractable text. Scanned-page OCR is not supported; no complete extraction was produced.",
-  limit: "Document exceeds local extraction limits (32 MiB input, 8 MiB text, 500 PDF pages, 100000 passages or spreadsheet rows).",
+  limit: "Document exceeds local extraction limits (32 MiB input or table passages, 8 MiB text, 500 PDF pages, 100000 passages or spreadsheet rows).",
   sheetLabel: "CSV extraction requires the source file label.",
   unavailable: "Local PDF tools are unavailable. Install Poppler pdfinfo and pdftotext, then retry.",
   interrupted: "Local extraction was interrupted. Retry explicitly; the original remains preserved.",
@@ -32,12 +32,18 @@ export class ExtractionFailure extends Error {
   constructor(readonly code: keyof typeof extractionFailureMessages, readonly retryable = false) { super(extractionFailureMessages[code]); }
 }
 const maxOutput = 8_000_000;
+const maxTablePassageBytes = 32 * 1024 * 1024;
 export async function extractDocument(input: { evidenceId: string; extractionId: string; sourceContentHash: string; content: Buffer; mediaType: string; sheetLabel?: string; headerRow?: number }): Promise<ExtractionArtifact> {
   if (input.content.length > 32 * 1024 * 1024) throw new ExtractionFailure("limit");
   let format: ExtractionArtifact["format"];
   let passages: ExtractionArtifact["passages"];
   let pdfCoverage: PdfCoverage | undefined;
   let extractor: ExtractionArtifact["extractor"] = { ...localExtractorIdentity };
+  let tablePassageBytes = 0;
+  const countPassage = (passage: ExtractionArtifact["passages"][number]) => {
+    tablePassageBytes += Buffer.byteLength(JSON.stringify(passage)) + 1;
+    if (tablePassageBytes > maxTablePassageBytes) throw new ExtractionFailure("limit");
+  };
   if (input.mediaType === "application/pdf") {
     format = "pdf";
     const result = await extractPdf(input.content);
@@ -48,13 +54,13 @@ export async function extractDocument(input: { evidenceId: string; extractionId:
     const text = decodeText(input.content);
     format = input.mediaType === "text/plain" ? "text" : "csv";
     if (format === "csv" && !input.sheetLabel?.trim()) throw new ExtractionFailure("sheetLabel");
-    passages = format === "csv" ? csvRowPassages(text, input.sheetLabel!.trim(), input.headerRow) : textPassages(text);
+    passages = format === "csv" ? csvRowPassages(text, input.sheetLabel!.trim(), countPassage, input.headerRow) : textPassages(text);
   } else if (input.mediaType.startsWith("image/") && isWorkspaceOcrMedia(input.mediaType)) {
     throw new ExtractionFailure("imageUnparsed");
   } else if (input.mediaType === "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet") {
     format = "xlsx";
     try {
-      passages = readXlsxSheets(input.content).flatMap((sheet) => rowPassages("xlsx", xlsxGrid(sheet), input.headerRow));
+      passages = readXlsxSheets(input.content).flatMap((sheet) => rowPassages("xlsx", xlsxGrid(sheet), countPassage, input.headerRow));
     } catch (error) {
       if (error instanceof ExtractionFailure) throw error;
       if (error instanceof XlsxReadError) throw new ExtractionFailure(error.reason === "limit" ? "limit" : "unsupported");
@@ -94,7 +100,7 @@ interface CellGrid {
   readonly omitted: Map<number, Set<number>>;
 }
 
-function csvRowPassages(text: string, sheet: string, headerRow?: number): ExtractionArtifact["passages"] {
+function csvRowPassages(text: string, sheet: string, countPassage: (passage: ExtractionArtifact["passages"][number]) => void, headerRow?: number): ExtractionArtifact["passages"] {
   const rows = new Map<number, Map<number, string>>();
   let row = 1, column = 1, value = "", quoted = false, closed = false;
   const push = () => {
@@ -117,7 +123,7 @@ function csvRowPassages(text: string, sheet: string, headerRow?: number): Extrac
   }
   if (quoted) throw new ExtractionFailure("invalidCsv");
   if (value !== "" || closed || column > 1) push();
-  return rowPassages("csv", { name: sheet, rows, omitted: new Map() }, headerRow);
+  return rowPassages("csv", { name: sheet, rows, omitted: new Map() }, countPassage, headerRow);
 }
 
 function xlsxGrid(sheet: XlsxSheetGrid): CellGrid {
@@ -136,7 +142,7 @@ function xlsxGrid(sheet: XlsxSheetGrid): CellGrid {
   return { name: sheet.name, rows, omitted };
 }
 
-function rowPassages(kind: "csv" | "xlsx", grid: CellGrid, requestedHeaderRow?: number): ExtractionArtifact["passages"] {
+function rowPassages(kind: "csv" | "xlsx", grid: CellGrid, countPassage: (passage: ExtractionArtifact["passages"][number]) => void, requestedHeaderRow?: number): ExtractionArtifact["passages"] {
   if (grid.name.length > 500) throw new ExtractionFailure("limit");
   const rowNumbers = [...new Set([...grid.rows.keys(), ...grid.omitted.keys()])].sort((left, right) => left - right);
   if (rowNumbers.length > 100_001) throw new ExtractionFailure("limit");
@@ -183,10 +189,12 @@ function rowPassages(kind: "csv" | "xlsx", grid: CellGrid, requestedHeaderRow?: 
     const locator = {
       sheet: grid.name, headerRow, row, columnStart, columnEnd, headers, omittedColumns, cells
     };
-    passages.push({
+    const passage: ExtractionArtifact["passages"][number] = {
       locator: kind === "csv" ? { kind: "csv", ...locator } : { kind: "xlsx", ...locator },
       text
-    });
+    };
+    countPassage(passage);
+    passages.push(passage);
     if (passages.length > 100_000) throw new ExtractionFailure("limit");
   }
   return passages;
@@ -194,12 +202,9 @@ function rowPassages(kind: "csv" | "xlsx", grid: CellGrid, requestedHeaderRow?: 
 
 function detectHeaderRow(grid: CellGrid, rowNumbers: readonly number[]): number | undefined {
   const populated = rowNumbers.filter((row) => trimmedColumnCount(grid, row) > 0);
-  for (const row of populated) {
-    if (trimmedColumnCount(grid, row) >= 2) return row;
-    if (populated.some((next) => next > row && trimmedColumnCount(grid, next) >= 2)) continue;
-    return row;
-  }
-  return undefined;
+  const [first, next] = populated;
+  if (first === undefined || next === undefined || next === first + 1 || trimmedColumnCount(grid, first) > 1) return first;
+  return populated.find(row => trimmedColumnCount(grid, row) > 1) ?? first;
 }
 
 function trimmedColumnCount(grid: CellGrid, row: number): number {

@@ -133,8 +133,8 @@ describe("bounded actual local extraction", () => {
     const override = await extractDocument({ ...base, mediaType: "text/csv", sheetLabel: "override.csv", headerRow: 2, content: Buffer.from("Report,2024\nname,county\nAda,Orange\n") } as Parameters<typeof extractDocument>[0]);
     expect(override.passages[0]).toEqual(expect.objectContaining({ text: "name: Ada\ncounty: Orange", locator: expect.objectContaining({ headerRow: 2 }) }));
   });
-  it("fails closed while parsing too many cells, too many columns, or a header over 500 characters", async () => {
-    const cells = Array.from({ length: 100_001 }, (_, index) => `<c r="A${index + 1}"/>`).join("");
+  it("fails closed while parsing too many rows, too many columns, or a header over 500 characters", async () => {
+    const cells = Array.from({ length: 100_002 }, (_, index) => `<c r="A${index + 1}"/>`).join("");
     const files: Record<string, string> = {
       "xl/workbook.xml": `<?xml version="1.0"?><workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Wide" sheetId="1" r:id="rId1"/></sheets></workbook>`,
       "xl/_rels/workbook.xml.rels": `<?xml version="1.0"?><Relationships><Relationship Id="rId1" Type="worksheet" Target="worksheets/sheet1.xml"/></Relationships>`,
@@ -147,5 +147,28 @@ describe("bounded actual local extraction", () => {
     const longHeader = `${"h".repeat(501)}\nvalue\n`;
     await expect(extractDocument({ ...base, mediaType: "text/csv", sheetLabel: "long.csv", content: Buffer.from(longHeader) })).rejects.toMatchObject({ code: "limit" });
     await expect(extractDocument({ ...base, mediaType: "text/csv", sheetLabel: `${"s".repeat(501)}.csv`, content: Buffer.from("name\nAda\n") })).rejects.toMatchObject({ code: "limit" });
+  });
+  it("extracts a 5000 by 20 workbook", async () => {
+    const rows = Array.from({ length: 5001 }, (_, row) => Array.from({ length: 20 }, (_, col) =>
+      `<c r="${String.fromCharCode(65 + col)}${row + 1}"><v>${row === 0 ? col + 1 : row}</v></c>`).join("")).join("");
+    const content = Buffer.from(zipSync({
+      "xl/workbook.xml": strToU8('<workbook><sheets><sheet name="Grid" r:id="rId1"/></sheets></workbook>'),
+      "xl/_rels/workbook.xml.rels": strToU8('<Relationships><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>'),
+      "xl/worksheets/sheet1.xml": strToU8(`<worksheet><sheetData>${rows}</sheetData></worksheet>`)
+    }));
+    const result = await extractDocument({ ...base, mediaType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", content });
+    expect(result.passages).toHaveLength(5000);
+  });
+
+  it("does not skip the first data record after a sparse header", async () => {
+    const result = await extractDocument({ ...base, mediaType: "text/csv", sheetLabel: "roster.csv",
+      content: Buffer.from("name,\nAda,Orange\nBea,Seminole\n") });
+    expect(result.passages.map(passage => passage.text)).toEqual(["name: Ada\nColumn 2: Orange", "name: Bea\nColumn 2: Seminole"]);
+  });
+
+  it("rejects locator metadata that would amplify a small sparse CSV", async () => {
+    const header = Array.from({ length: 200 }, (_, n) => `${n}-${"h".repeat(497 - String(n).length)}`).join(",");
+    const content = Buffer.from(`${header}\n${Array.from({ length: 1000 }, () => "Ada").join("\n")}`);
+    await expect(extractDocument({ ...base, mediaType: "text/csv", sheetLabel: "wide.csv", content })).rejects.toMatchObject({ code: "limit" });
   });
 });

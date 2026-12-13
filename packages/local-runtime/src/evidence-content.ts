@@ -6,6 +6,7 @@ import { extractionArtifactSchema, extractionMediaType, type ExtractionArtifact 
 import { knowledgeCitationSchema, type KnowledgeCitation } from "../../ontology/src/knowledge-contracts.js";
 import type { MountedWorkspace } from "../../ingestion/src/mount-contract.js";
 import { buildEvidenceWorkspaceDto, type EvidenceItemDto } from "../../ingestion/src/read-api.js";
+import { readXlsxSheets } from "../../ingestion/src/xlsx-workbook.js";
 import { type ActorRef, type EvidenceDerivation, type KnowledgeEvent, type KnowledgeEventOf } from "../../ontology/src/contracts.js";
 import { containsCredentialShapedEvidenceText, credentialShapedEvidenceRegions } from "../../ontology/src/evidence-service.js";
 import { buildGovernanceProjection } from "../../ontology/src/governance-projection.js";
@@ -17,6 +18,7 @@ export class EvidenceContentError extends Error {
 }
 type Hash = `sha256:${string}`;
 const hash = (value: string | Buffer) => `sha256:${createHash("sha256").update(value).digest("hex")}` as Hash;
+const xlsxMediaType = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
 
 // Request-scoped projection only. A snapshot never survives a request or grants
 // authority after an awaited storage read without a fresh ledger check.
@@ -114,6 +116,15 @@ async function readContentFromSnapshot(workspace: MountedWorkspace, events: read
   if (selected?.type === "ingestion.parse.completed") {
     extraction = await loadExtraction(workspace, item, selected);
     if (containsCredentialShapedEvidenceText(extraction.text)) throw new EvidenceContentError(403, "Content requires credential-risk review before reading or search.");
+    const screenedHeaders = new Set<string>();
+    for (const { locator } of extraction.passages) {
+      if ((locator.kind !== "csv" && locator.kind !== "xlsx") || !("headers" in locator)) continue;
+      for (const header of [locator.sheet, ...locator.headers]) {
+        if (screenedHeaders.has(header)) continue;
+        screenedHeaders.add(header);
+        if (containsCredentialShapedEvidenceText(header)) throw new EvidenceContentError(403, "Content requires credential-risk review before reading or search.");
+      }
+    }
     extractionHash = selected.payload.outputHash as Hash;
   }
   if (derivation) {
@@ -148,6 +159,23 @@ export async function readEvidenceOriginal(workspace: MountedWorkspace, actor: A
   const item = authorizeEvidence(events, evidenceId, actor);
   const bytes = await workspace.blobStore.get(item.contentHash as Hash);
   if ((item.mediaType?.startsWith("text/") || item.mediaType === "application/csv") && containsCredentialShapedEvidenceText(bytes.toString("utf8"))) throw new EvidenceContentError(403, "Original requires credential-risk review.");
+  if (item.mediaType === xlsxMediaType) {
+    let sheets: ReturnType<typeof readXlsxSheets>;
+    try { sheets = readXlsxSheets(bytes); }
+    catch { throw new EvidenceContentError(403, "Workbook original could not be screened for credential risk."); }
+    for (const sheet of sheets) {
+      const rows = new Map<number, { column: number; text: string }[]>();
+      for (const cell of sheet.cells) {
+        const row = rows.get(cell.row);
+        if (row) row.push(cell);
+        else rows.set(cell.row, [cell]);
+      }
+      if (containsCredentialShapedEvidenceText(sheet.name) || [...rows.values()].some(row =>
+        containsCredentialShapedEvidenceText(row.sort((a, b) => a.column - b.column).map(cell => cell.text).join(" ")))) {
+        throw new EvidenceContentError(403, "Original requires credential-risk review.");
+      }
+    }
+  }
   // A binary original must honor credential material already found by extraction.
   // No completed extraction is required for recovering an unparsed original.
   for (const event of events) {
