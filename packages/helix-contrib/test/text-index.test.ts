@@ -139,6 +139,7 @@ describe("text index readiness", () => {
 
   it("does not report ready until a build receipt succeeds", async () => {
     const statuses = ["running", "succeeded"] as const;
+    const progress: string[] = [];
     let polls = 0;
     const receipt = await createNodeTextIndex(
       scriptedIndexClient({
@@ -149,10 +150,11 @@ describe("text index readiness", () => {
         }
       }),
       NOTE_INDEX,
-      { sleep: async () => undefined, pollIntervalMs: 0, maxPolls: 5 }
+      { sleep: async () => undefined, pollIntervalMs: 0, maxPolls: 5, onProgress: status => progress.push(status.status) }
     );
     expect(receipt.kind).toBe("accepted");
     expect(polls).toBe(2);
+    expect(progress).toEqual(statuses);
   });
 
   it("fails a blocked build instead of treating the index as ready", async () => {

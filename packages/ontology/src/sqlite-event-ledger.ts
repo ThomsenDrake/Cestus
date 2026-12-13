@@ -2,14 +2,17 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { validateKnowledgeEvent, type KnowledgeEvent } from "./contracts.js";
+import { validateKnowledgeEvent, type KnowledgeEvent, type KnowledgeEventType } from "./contracts.js";
 import {
   ConcurrencyConflictError,
   prepareAppendBatch,
+  readLedgerTail,
   type AppendBatchOptions,
   type AppendableKnowledgeEvent,
   type AppendOptions,
-  type EventLedger
+  type EventLedger,
+  type IndexedKnowledgeEvent,
+  type LedgerTail
 } from "./event-ledger.js";
 
 type ResidentApprovalDraft = Omit<AppendableKnowledgeEvent<"agent.resident-domain.human-approved.v1">, "payload"> & {
@@ -97,6 +100,7 @@ export class SQLiteEventLedger implements PrecommitGuardedEventLedger {
         content_fingerprint TEXT NOT NULL,
         event_ids_json TEXT NOT NULL
       );
+      CREATE INDEX IF NOT EXISTS ontology_events_type_sequence ON ontology_events(type, global_sequence);
     `);
   }
 
@@ -307,6 +311,51 @@ export class SQLiteEventLedger implements PrecommitGuardedEventLedger {
       .all() as unknown as StoredEventRow[];
 
     return rows.map((row) => this.eventFromRow(row));
+  }
+
+  async readTail(revision: number, expectedPrefix: { lastEventId: string; logDigest: string }): Promise<LedgerTail> {
+    if (!Number.isSafeInteger(revision) || revision < 0) throw new Error("Invalid ledger revision.");
+    this.db.exec("BEGIN");
+    try {
+      const boundary = revision === 0 ? undefined : this.db.prepare(
+        "SELECT global_sequence FROM ontology_events ORDER BY global_sequence LIMIT 1 OFFSET ?"
+      ).get(revision - 1);
+      const sequence = boundary?.global_sequence ?? 0;
+      if (typeof sequence !== "number") throw new Error("Invalid ledger sequence.");
+      const prefix = this.db.prepare("SELECT id FROM ontology_events WHERE global_sequence <= ? ORDER BY global_sequence");
+      const rows = this.db.prepare(`
+        SELECT id, type, version, stream_id, stream_sequence, context_json, payload_json
+        FROM ontology_events WHERE global_sequence > ? ORDER BY global_sequence
+      `).all(sequence) as unknown as StoredEventRow[];
+      const tail = readLedgerTail((function* () {
+        for (const row of prefix.iterate(sequence)) yield String(row.id);
+      })(), revision, expectedPrefix, rows.map(row => this.eventFromRow(row)));
+      this.db.exec("COMMIT");
+      return tail;
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  async readProjectionDependencies(
+    throughEventId: string, types: readonly KnowledgeEventType[], references?: readonly string[],
+    options?: { readonly eventIds?: readonly string[]; readonly latestOnly?: boolean }
+  ): Promise<IndexedKnowledgeEvent[]> {
+    const boundary = this.db.prepare("SELECT global_sequence FROM ontology_events WHERE id = ?").get(throughEventId);
+    if (typeof boundary?.global_sequence !== "number") throw new ConcurrencyConflictError("Projection dependency boundary is missing.");
+    const rows = this.db.prepare(`
+      SELECT id, type, version, stream_id, stream_sequence, context_json, payload_json, global_sequence
+      FROM ontology_events AS event
+      WHERE global_sequence <= ? AND ((type IN (SELECT value FROM json_each(?))
+        AND (? IS NULL OR EXISTS (
+          SELECT 1 FROM json_tree(event.payload_json) AS ref
+          WHERE ref.type = 'text' AND ref.atom IN (SELECT value FROM json_each(?))
+        ))) OR id IN (SELECT value FROM json_each(?)))
+      ORDER BY global_sequence ${options?.latestOnly ? "DESC LIMIT 1" : "ASC"}
+    `).all(boundary.global_sequence, JSON.stringify(types), references ? JSON.stringify(references) : null,
+      references ? JSON.stringify(references) : null, JSON.stringify(options?.eventIds ?? [])) as unknown as Array<StoredEventRow & { global_sequence: number }>;
+    return rows.map(row => ({ ordinal: row.global_sequence - 1, event: this.eventFromRow(row) }));
   }
 
   close(): void {

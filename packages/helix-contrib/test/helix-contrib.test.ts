@@ -9,6 +9,7 @@ import {
   HelixAllowlistError,
   HelixAppendOnlyError,
   HelixClient,
+  HelixClientError,
   HelixProvenanceError,
   HelixTelemetryPreconditionError,
   HttpHelixGraphTransport,
@@ -118,6 +119,23 @@ describe("helix-contrib telemetry precondition", () => {
 });
 
 describe("helix-contrib append-only writer", () => {
+  it("replays a group in order after a server transaction conflict", async () => {
+    const attempts: string[] = [];
+    class ConflictingTransport extends InMemoryHelixGraphTransport {
+      override async insertNode(...args: Parameters<InMemoryHelixGraphTransport["insertNode"]>) {
+        attempts.push(args[2]);
+        if (attempts.length === 1)
+          throw new HelixClientError("Helix write query failed: Transaction error: transaction conflict");
+        return super.insertNode(...args);
+      }
+    }
+    const writer = new AppendOnlyHelixWriter({ transport: new ConflictingTransport(), databaseName: "replay", allowlist: ALLOWLIST });
+    const entry = { kind: "node", label: "Record", stableKey: "record", provenance: BASE_PROVENANCE } as const;
+    const result = await writer.writeBatch([entry, entry, { ...entry, stableKey: "other" }]);
+    expect(attempts).toEqual(["record", "other", "record"]);
+    expect(result.map(write => write.inserted)).toEqual([true, false, true]);
+  });
+
   it("refuses drop, setProperty, and removeProperty on recorded elements", () => {
     const writer = new AppendOnlyHelixWriter({
       transport: new InMemoryHelixGraphTransport(),

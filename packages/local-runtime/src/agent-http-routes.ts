@@ -90,6 +90,7 @@ export interface HandleAgentHttpRouteInput {
     approval: Extract<KnowledgeEvent, { type: "agent.resident-domain.human-approved.v1" }>
   ) => Promise<void>;
   readonly agentRuntimeFactory?: LocalAgentRuntimeFactory;
+  readonly syncAfterTaskCommit?: () => Promise<unknown>;
   readonly mountedTaskAdmissionPrecommitForTest?: (() => void) | undefined;
 }
 
@@ -650,10 +651,12 @@ export async function handleAgentHttpRoute(
       }
 
       try {
-        return json(200, await taskRuntime.createTask({
+        const result = await taskRuntime.createTask({
           ...taskInput,
           requestedBy: input.actor.id
-        }));
+        });
+        const helixSync = result.ok ? await input.syncAfterTaskCommit?.() : undefined;
+        return json(200, helixSync === undefined ? result : { ...result, helixSync });
       } catch (error) {
         if (isDuplicateTaskConflict(error, taskInput.taskId)) {
           return json(409, duplicateTaskDiagnostic());

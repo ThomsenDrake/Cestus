@@ -1,6 +1,7 @@
 import {
   AppendOnlyHelixWriter,
   HelixAppendOnlyError,
+  WATERMARK_NODE_LABEL,
   extractElementProvenance,
   prepareTextSpanNode,
   provenanceRecordsEqual,
@@ -19,7 +20,7 @@ import {
   type KnowledgeEvent,
   type KnowledgeEventOf
 } from "./contracts.js";
-import type { EventLedger } from "./event-ledger.js";
+import type { EventLedger, LedgerTail } from "./event-ledger.js";
 import { evaluateEvidenceProposalEligibility } from "./evidence-service.js";
 import {
   extractionArtifactSchema,
@@ -32,6 +33,7 @@ import {
   applyVersion2KnowledgeProjection,
   helixPassageStableKey
 } from "./helix-knowledge-replay.js";
+import { readHelixKnowledgePrefix } from "./helix-knowledge-tail.js";
 import { CESTUS_HELIX_ALLOWLIST, helixEntityLabel, helixEntityLabels } from "./helix-schema.js";
 import { projectIngestionProducers } from "./ingestion-producer.js";
 import {
@@ -124,10 +126,16 @@ export interface PlanHelixReplayInput {
   readonly derivativeStore?: ReadOnlyBlobStore;
 }
 
-export interface SyncHelixInput extends PlanHelixReplayInput {
+interface HelixWriteTarget {
   readonly transport: HelixGraphTransport;
+  readonly databaseName: string;
+}
+
+export interface HelixReplayInput extends PlanHelixReplayInput, HelixWriteTarget {
   readonly incrementalOnly?: boolean;
 }
+
+export type SyncHelixInput = HelixReplayInput | (Omit<HelixReplayInput, "events"> & { readonly ledger: EventLedger });
 
 export interface ReadOntologyFromHelixInput {
   readonly transport: HelixGraphTransport;
@@ -151,8 +159,22 @@ export function computeLedgerLogDigest(events: readonly KnowledgeEvent[]): Conte
   return ledgerLogDigest(events);
 }
 
+export async function assertHelixProjectionVersion(writer: AppendOnlyHelixWriter, revision: number): Promise<void> {
+  if (revision > 0 && !await writer.findNodeByStableKey(investigativeProjectionLabel, investigativeProjectionKey)) {
+    throw new HelixAppendOnlyError("Helix investigative projection schema requires an explicit ledger rebuild.");
+  }
+}
+
 export async function planHelixReplayFromLedger(
-  input: PlanHelixReplayInput
+  input: PlanHelixReplayInput,
+  checkpoint?: {
+    readonly revision: number;
+    readonly extractions: ReadonlyMap<string, StoredHelixNode>;
+    readonly verifyOriginals: boolean;
+    readonly scoped?: boolean;
+    readonly ordinals?: ReadonlyMap<string, number>;
+    readonly checkpointLag?: boolean;
+  }
 ): Promise<HelixReplayPlan> {
   const events: KnowledgeEvent[] = [];
   for (const candidate of input.events) {
@@ -183,8 +205,8 @@ export async function planHelixReplayFromLedger(
   const failuresByEvidenceId = new Map<string, { readonly ordinal: number; readonly event: KnowledgeEventOf<"ingestion.parse.failed"> }[]>();
   const jobIdsByEvidenceId = new Map<string, string[]>();
 
-  for (let ordinal = 0; ordinal < events.length; ordinal += 1) {
-    const event = events[ordinal]!;
+  for (const [index, event] of events.entries()) {
+    const ordinal = checkpoint?.ordinals?.get(event.id) ?? index;
     if (event.type === "ingestion.import.approved") {
       const batchKey = `${event.payload.sourceCollectionId}\u0000${event.payload.importBatchId}`;
       if (!importApprovalByBatchKey.has(batchKey)) {
@@ -244,6 +266,9 @@ export async function planHelixReplayFromLedger(
   }
 
   const passageStableKeys = new Set<string>();
+  const passageCounts = new Map<string, number>();
+  const checkpointEvents = checkpoint && !checkpoint.ordinals
+    ? new Set(events.slice(0, checkpoint.revision).map(event => event.id)) : undefined;
   const contentHashByEvidenceId = new Map<string, ContentHash>();
   const orderedEvidenceIds = [...ingestedByEvidenceId.keys()].sort((a, b) => a.localeCompare(b));
   for (const evidenceId of orderedEvidenceIds) {
@@ -255,7 +280,10 @@ export async function planHelixReplayFromLedger(
     contentHashByEvidenceId.set(evidenceId, contentHash);
 
     // Verify canonical evidence bytes match the ledger contentHash when blobStore is provided.
-    if (input.blobStore !== undefined) {
+    const ordinal = checkpoint?.ordinals?.get(ingested.id);
+    if (input.blobStore !== undefined && (!checkpoint ||
+      (checkpoint.verifyOriginals && (ordinal === undefined
+        ? !checkpointEvents?.has(ingested.id) : ordinal >= checkpoint.revision)))) {
       await input.blobStore.get(contentHash);
     }
 
@@ -373,6 +401,33 @@ export async function planHelixReplayFromLedger(
     // Historical passages remain canonical citation targets; the workspace shows the latest completion.
     completed.sort((a, b) => a.ordinal - b.ordinal);
     for (const extraction of completed) {
+      const extractionStableKey = `extraction:${evidenceId}:${extraction.event.payload.parseJobId}`;
+      const stored = checkpoint && extraction.ordinal < checkpoint.revision
+        ? checkpoint.extractions.get(extractionStableKey) : undefined;
+      if (checkpoint && extraction.ordinal < checkpoint.revision) {
+        const props = stored?.properties;
+        const count = props?.passageCount;
+        const status = props?.extractionStatus;
+        if (props?.authorityId !== extraction.event.id || props.contentHash !== contentHash ||
+          props.extractionHash !== extraction.event.payload.outputHash || props.ordinal !== extraction.ordinal || typeof count !== "number" ||
+          !Number.isSafeInteger(count) || count < 0 ||
+          (status !== "unextracted" && status !== "extracted" && status !== "partial") ||
+          props.unextracted !== (count === 0) || (status === "unextracted") !== (count === 0)) {
+          throw new HelixAppendOnlyError("Watermarked extraction metadata is missing or inconsistent; rebuild the projection.");
+        }
+        passageCount = count;
+        extractionStatus = status;
+        unextracted = count === 0;
+        passageCounts.set(extractionStableKey, count);
+        entries.push({
+          kind: "node", label: "ExtractionRecord", stableKey: extractionStableKey,
+          provenance: { sourceId: evidenceId, contentHash, authorityId: extraction.event.id },
+          properties: { evidenceId, extractionId: extraction.event.payload.parseJobId,
+            extractionHash: extraction.event.payload.outputHash, extractionStatus, unextracted, passageCount,
+            ordinal: extraction.ordinal }
+        });
+        continue;
+      }
       let artifact: ExtractionArtifact | undefined;
       if (
         extraction.event.payload.outputMediaType === extractionMediaType &&
@@ -404,7 +459,6 @@ export async function planHelixReplayFromLedger(
         unextracted = true;
       }
 
-      const extractionStableKey = `extraction:${evidenceId}:${extraction.event.payload.parseJobId}`;
       entries.push({
         kind: "node",
         label: "ExtractionRecord",
@@ -535,7 +589,7 @@ export async function planHelixReplayFromLedger(
   const hiddenAssertions = new Set(events.flatMap((event) =>
     event.type === "knowledge.proposed" && event.payload.evidence.some((citation) => hiddenEvidenceIds.has(citation.evidenceId))
       ? [event.payload.assertionId] : []));
-  const pureDto = buildOntologyWorkspaceReadDto(events);
+  const pureDto = buildOntologyWorkspaceReadDto(events, checkpoint?.checkpointLag);
   if (pureDto.status === "ready") {
     for (const assertion of pureDto.assertions) {
       if (hiddenEvidenceIds.has(assertion.evidenceId) || hiddenAssertions.has(assertion.assertionId)) {
@@ -690,14 +744,16 @@ export async function planHelixReplayFromLedger(
     applyVersion2KnowledgeProjection({
       entries,
       events,
-      passageStableKeys,
+      passageExists: (evidenceId, extractionId, passageIndex) =>
+        passageStableKeys.has(helixPassageStableKey(evidenceId, extractionId, passageIndex)) ||
+        passageIndex < (passageCounts.get(`extraction:${evidenceId}:${extractionId}`) ?? 0),
       contentHashByEvidenceId,
       entityLabels
     });
   }
 
   const firstEventId = events[0]?.id;
-  if (firstEventId !== undefined) entries.push({
+  if (firstEventId !== undefined && !checkpoint?.scoped) entries.push({
     kind: "node", label: investigativeProjectionLabel, stableKey: investigativeProjectionKey,
     provenance: { sourceId: input.databaseName, sourceEventId: firstEventId, authorityId: firstEventId }
   });
@@ -733,7 +789,7 @@ export async function planHelixReplayFromLedger(
 
 const applyLocks = new Map<string, Promise<unknown>>();
 
-async function serializeProjectionWrite<T>(input: SyncHelixInput, apply: () => Promise<T>): Promise<T> {
+async function serializeProjectionWrite<T>(input: HelixWriteTarget, apply: () => Promise<T>): Promise<T> {
   const target = JSON.stringify([input.transport.endpoint, input.databaseName]);
   const pending = (applyLocks.get(target) ?? Promise.resolve()).catch(() => {}).then(apply);
   applyLocks.set(target, pending);
@@ -749,26 +805,65 @@ export function syncLedgerToHelix(input: SyncHelixInput): Promise<HelixSyncResul
 }
 
 async function applyLedgerToHelix(input: SyncHelixInput): Promise<HelixSyncResult> {
-  const plan = await planHelixReplayFromLedger(input);
   const writer = createCestusHelixWriter(input.transport, input.databaseName);
   const current = await writer.readLatestWatermark();
+  if (current) {
+    const node = await writer.findNodeByStableKey(WATERMARK_NODE_LABEL, current.stableKey);
+    const provenance = node && extractElementProvenance(node.properties);
+    if (provenance?.sourceId !== input.databaseName || !("sourceEventId" in provenance) ||
+        provenance.sourceEventId !== current.lastAuthorityId ||
+        provenance.authorityId !== current.lastAuthorityId) {
+      throw new HelixAppendOnlyError("Stored Helix watermark provenance does not match its ledger authority.");
+    }
+  }
+  await assertHelixProjectionVersion(writer, current?.revision ?? 0);
+  if ("ledger" in input && current && input.ledger.readTail) {
+    const tail = await input.ledger.readTail(current.revision, { lastEventId: current.lastAuthorityId, logDigest: current.logDigest });
+    if (tail.events.every(event => event.type === "ingestion.source.label.updated" || event.type.startsWith("agent."))) {
+      if (tail.events.length > 0) {
+        await writer.appendWatermark({
+          revision: tail.revision, lastAuthorityId: tail.lastEventId, logDigest: tail.logDigest,
+          provenance: { sourceId: input.databaseName, sourceEventId: tail.lastEventId, authorityId: tail.lastEventId }
+        });
+      }
+      return Object.freeze({
+        databaseName: input.databaseName, endpoint: input.transport.endpoint, ledgerEventCount: tail.revision,
+        lastEventId: tail.revision ? tail.lastEventId : null, nodesInserted: 0, nodesSuperseded: 0, edgesInserted: 0, documents: []
+      });
+    }
+    if (current.revision > 0) {
+      const prefix = await readHelixKnowledgePrefix(input.ledger, current.lastAuthorityId, tail.events, current.revision);
+      if (prefix) return applyScopedTail(input, writer, prefix, tail);
+    }
+  }
+  const events = "ledger" in input ? await input.ledger.readAll() : input.events as readonly KnowledgeEvent[];
+  const prefix = current ? events.slice(0, current.revision) : [];
   if (current !== undefined) {
-    const prefix = (input.events as readonly KnowledgeEvent[]).slice(0, current.revision);
+    if (current.revision > events.length) throw new HelixAppendOnlyError("Helix watermark is ahead of the ledger.");
     assertHelixWatermarkCurrent(input.databaseName, ledgerWatermarkFromEvents(prefix), current);
   }
-  if (await writer.findNodeByStableKey(investigativeProjectionLabel, "investigative:v1")) {
-    throw new HelixAppendOnlyError("Helix producer identity changes require an explicit ledger rebuild.");
+  if (current?.revision === events.length) {
+    return Object.freeze({
+      databaseName: input.databaseName, endpoint: input.transport.endpoint, ledgerEventCount: events.length,
+      lastEventId: events.at(-1)?.id ?? null, nodesInserted: 0, nodesSuperseded: 0, edgesInserted: 0, documents: []
+    });
   }
-
-  const reconcilesVisibility = plan.hiddenEvidenceIds.length > 0 &&
-    (current === undefined || input.events.slice(current.revision).some((event) =>
-      (event as KnowledgeEvent).type === "evidence.quarantined" || (event as KnowledgeEvent).type === "evidence.tombstoned"));
-  const previous = reconcilesVisibility || current === undefined || current.revision === plan.ledgerEventCount ? undefined
-    : await planHelixReplayFromLedger({ ...input, events: input.events.slice(0, current.revision) });
+  const visibilityChanged = events.slice(prefix.length).some(event =>
+    event.type === "evidence.quarantined" || event.type === "evidence.tombstoned");
+  if (input.incrementalOnly && visibilityChanged)
+    throw new HelixAppendOnlyError("Helix visibility changes require an explicit ledger rebuild.");
+  const revision = current?.revision ?? 0;
+  const checkpoint = current && !visibilityChanged ? {
+    revision,
+    extractions: new Map(prefix.some(event => event.type === "ingestion.parse.completed")
+      ? (await writer.findNodesByLabel("ExtractionRecord")).map(node => [node.stableKey, node] as const) : [])
+  } : undefined;
+  const plan = await planHelixReplayFromLedger({ ...input, events }, checkpoint && { ...checkpoint, verifyOriginals: true });
+  const previous = checkpoint && await planHelixReplayFromLedger({ ...input, events: prefix }, { ...checkpoint, verifyOriginals: false });
   if (previous !== undefined && await replayRequiresRebuild(writer, previous, plan)) {
     throw new HelixAppendOnlyError("Helix projection changes require an explicit ledger rebuild.");
   }
-  if (reconcilesVisibility) {
+  if (plan.hiddenEvidenceIds.length > 0 && (current === undefined || visibilityChanged)) {
     if (input.incrementalOnly) {
       throw new HelixAppendOnlyError("Helix visibility changes require an explicit ledger rebuild.");
     }
@@ -785,24 +880,60 @@ async function applyLedgerToHelix(input: SyncHelixInput): Promise<HelixSyncResul
     });
   }
 
-  let nodesInserted = 0;
-  let nodesSuperseded = 0;
-  let edgesInserted = 0;
-  for (const entry of plan.entries) {
-    if (entry.kind === "node") {
-      const res = await writer.appendNode(entry);
-      if (res.inserted) nodesInserted += 1;
-      if (res.superseded) nodesSuperseded += 1;
-    } else if (entry.kind === "text-span") {
-      const res = await writer.appendTextSpan(entry);
-      if (res.inserted) nodesInserted += 1;
-      if (res.superseded) nodesSuperseded += 1;
-    } else {
-      const res = await writer.appendEdge(entry);
-      if (res.inserted) edgesInserted += 1;
-    }
+  return writeReplayDelta(input, writer, plan, previous, current !== undefined);
+}
+
+async function applyScopedTail(
+  input: SyncHelixInput, writer: AppendOnlyHelixWriter,
+  prefix: NonNullable<Awaited<ReturnType<typeof readHelixKnowledgePrefix>>>, tail: LedgerTail
+): Promise<HelixSyncResult> {
+  if (prefix.previousLag !== prefix.nextLag) {
+    throw new HelixAppendOnlyError("Helix ontology checkpoint changes require an explicit ledger rebuild.");
   }
-  await writer.ensureTextIndexes();
+  const before = prefix.records.map(({ event }) => event);
+  const keys = new Set(before.flatMap(event => event.type === "ingestion.parse.completed"
+    ? [`extraction:${event.payload.evidenceId}:${event.payload.parseJobId}`] : []));
+  const extractions = new Map<string, StoredHelixNode>();
+  for (const key of keys) {
+    const node = await writer.findNodeByStableKey("ExtractionRecord", key);
+    if (node) extractions.set(key, node);
+  }
+  const revision = tail.revision - tail.events.length;
+  const ordinals = new Map(prefix.records.map(({ event, ordinal }) => [event.id, ordinal]));
+  for (const [index, event] of tail.events.entries()) ordinals.set(event.id, revision + index);
+  const checkpoint = { revision, extractions, ordinals, verifyOriginals: false, scoped: true, checkpointLag: prefix.nextLag };
+  const previous = await planHelixReplayFromLedger({ ...input, events: before }, checkpoint);
+  const next = await planHelixReplayFromLedger({ ...input, events: [...before, ...tail.events] }, { ...checkpoint, verifyOriginals: true });
+  if (next.hiddenEvidenceIds.some(id => !previous.hiddenEvidenceIds.includes(id) && before.some(event =>
+      event.type === "evidence.ingested" && event.payload.evidenceId === id)) ||
+      previous.hiddenEvidenceIds.some(id => !next.hiddenEvidenceIds.includes(id))) {
+    throw new HelixAppendOnlyError("Helix visibility changes require an explicit ledger rebuild.");
+  }
+  if (await replayRequiresRebuild(writer, previous, next)) {
+    throw new HelixAppendOnlyError("Helix projection changes require an explicit ledger rebuild.");
+  }
+  return writeReplayDelta(input, writer, {
+    ...next,
+    ledgerEventCount: tail.revision,
+    lastEventId: tail.lastEventId,
+    watermark: {
+      revision: tail.revision, lastAuthorityId: tail.lastEventId, logDigest: tail.logDigest,
+      provenance: { sourceId: input.databaseName, sourceEventId: tail.lastEventId, authorityId: tail.lastEventId }
+    }
+  }, previous, true);
+}
+
+async function writeReplayDelta(
+  input: SyncHelixInput, writer: AppendOnlyHelixWriter, plan: HelixReplayPlan,
+  previous: HelixReplayPlan | undefined, hasWatermark: boolean
+): Promise<HelixSyncResult> {
+  const priorEntries = new Map(previous?.entries.map(entry => [replayKey(entry), JSON.stringify(entry)]));
+  const delta = plan.entries.filter(entry => priorEntries.get(replayKey(entry)) !== JSON.stringify(entry));
+  const writes = await writer.writeBatch(delta);
+  const nodesInserted = writes.filter((write, i) => write.inserted && delta[i]?.kind !== "edge").length;
+  const nodesSuperseded = writes.filter(write => write.superseded).length;
+  const edgesInserted = writes.filter((write, i) => write.inserted && delta[i]?.kind === "edge").length;
+  if (!hasWatermark || delta.some(entry => entry.kind === "text-span")) await writer.ensureTextIndexes();
   await writer.appendWatermark(plan.watermark);
 
   return Object.freeze({
@@ -853,11 +984,11 @@ async function replayRequiresRebuild(
   return rebuild;
 }
 
-export function rebuildHelixFromLedger(input: SyncHelixInput): Promise<HelixRebuildResult> {
+export function rebuildHelixFromLedger(input: HelixReplayInput): Promise<HelixRebuildResult> {
   return serializeProjectionWrite(input, () => rebuildProjection(input));
 }
 
-async function rebuildProjection(input: SyncHelixInput): Promise<HelixRebuildResult> {
+async function rebuildProjection(input: HelixReplayInput): Promise<HelixRebuildResult> {
   const plan = await planHelixReplayFromLedger(input);
   const writer = createCestusHelixWriter(input.transport, input.databaseName);
   const fingerprint = await writer.rebuild(input.databaseName, plan.entries, plan.watermark);
@@ -888,6 +1019,7 @@ export async function readOntologyWorkspaceFromHelix(
   const writer = createCestusHelixWriter(input.transport, input.databaseName);
   const watermark = await writer.readLatestWatermark();
   assertHelixWatermarkCurrent(input.databaseName, ledgerWatermarkFromEvents(ledgerEvents), watermark);
+  await assertHelixProjectionVersion(writer, watermark?.revision ?? 0);
 
   const [agencyNodes, documentNodes, extractionNodes, passageNodes, entityNodes, assertionNodes, relationshipEdges] =
     await Promise.all([

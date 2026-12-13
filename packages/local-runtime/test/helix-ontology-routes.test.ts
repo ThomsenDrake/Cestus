@@ -3,8 +3,9 @@ import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  HelixClient,
   HttpHelixGraphTransport,
   InMemoryHelixGraphTransport,
   WATERMARK_NODE_LABEL
@@ -13,6 +14,7 @@ import { createPortableIngestionMountResolver } from "../../ingestion/src/portab
 import { createIngestionRuntime } from "../../ingestion/src/runtime.js";
 import { FileBlobStore } from "../../ontology/src/blob-store.js";
 import { rebuildHelixFromLedger, syncLedgerToHelix } from "../../ontology/src/helix-adapter.js";
+import { KnowledgeService } from "../../ontology/src/knowledge-service.js";
 import { SQLiteEventLedger } from "../../ontology/src/sqlite-event-ledger.js";
 import { createPortableWorkspace } from "../../workspace/src/index.js";
 import { runNodeWorkspaceOperation } from "../../workspace-ops/src/node-runner.js";
@@ -108,7 +110,7 @@ describe("Helix-backed ontology HTTP routes (Milestone 2)", () => {
         CESTUS_WORKSPACE_ROOT: rootDir,
         CESTUS_LOCAL_AUTH_TOKEN: "synthetic-token",
         CESTUS_HELIX_URL: "http://127.0.0.1:6969",
-        CESTUS_HELIX_PRIMARY_READS: "1"
+        CESTUS_HELIX_PRIMARY_READS: "0"
       }
     });
     activeServer = await startLocalRuntimeServer({
@@ -295,6 +297,8 @@ describe("Helix-backed ontology HTTP routes (Milestone 2)", () => {
     });
     expect(afterDraft.status).toBe(200);
     expect(draft).toMatchObject({ ok: true, helixSync: { ok: true, stale: false } });
+    expect(await api("/api/agent/tasks", { taskId: "task_helix_sync", title: "Review synthetic case" }))
+      .toMatchObject({ ok: true, helixSync: { ok: true, stale: false } });
     const afterNonGraphWrites = await api("/api/ontology/knowledge");
 
     const { citations } = await api(`/api/evidence/${ingestedEvent.payload.evidenceId}/content`);
@@ -304,11 +308,18 @@ describe("Helix-backed ontology HTTP routes (Milestone 2)", () => {
     expect(await api("/api/ontology/commands", { decisionId: "propose_facility", expectedRevision: afterNonGraphWrites.revision,
       action: "propose", proposals: [proposal] })).toMatchObject({ helixSync: { ok: true } });
     const queue = await api("/api/ontology/knowledge");
+    const readTail = vi.spyOn(SQLiteEventLedger.prototype, "readTail");
     expect(await api("/api/ontology/commands", { decisionId: "accept_facility", expectedRevision: queue.revision,
       action: "review", reviews: [{ assertionId: proposal.assertionId, proposalEventId: queue.proposals[0].proposalEventId,
         action: "accept", rationale: "Verified literal facility name.", entityId: "ent_facility" }]
     })).toMatchObject({ helixSync: { ok: true } });
+    expect(readTail).toHaveBeenCalledWith(queue.revision, expect.any(Object));
+    readTail.mockRestore();
+    const fullAuthorityRead = vi.spyOn(KnowledgeService.prototype, "read");
     const accepted = await api("/api/ontology/knowledge");
+    await api("/api/investigation");
+    expect(fullAuthorityRead).not.toHaveBeenCalled();
+    fullAuthorityRead.mockRestore();
     expect(accepted.proposals).toEqual([expect.objectContaining({ reviewState: "accepted" })]);
     expect(accepted.entities).toEqual([expect.objectContaining({ entityId: "ent_facility" })]);
     hideCitations = true;
@@ -325,7 +336,7 @@ describe("Helix-backed ontology HTTP routes (Milestone 2)", () => {
     expect(eligible.eligibleCases).toEqual([{ caseId: "case_synthetic", title: "Synthetic case" }]);
     expect(await api("/api/investigation/records", { decisionId: "synthetic_note", expectedRevision: eligible.revision,
       record: { recordId: "note_synthetic", kind: "note", status: "saved", title: "Synthetic note", body: "Review the facility.",
-        caseIds: ["case_synthetic"], supporting: [], contradicting: [], citations: [] }
+        caseIds: ["case_synthetic"], supporting: ["as_facility"], contradicting: [], citations }
     })).toMatchObject({ ok: true, helixSync: { ok: true, stale: false } });
 
     const originalEvidenceId = ingestedEvent.payload.evidenceId;
@@ -373,6 +384,9 @@ describe("Helix-backed ontology HTTP routes (Milestone 2)", () => {
     expect((await api("/api/investigation")).context?.entities).toEqual([
       { entityId: "ent_facility", canonicalLabel: "Facility Alpha", entityType: "organization" }
     ]);
+    expect((await api("/api/investigation")).records).toContainEqual(expect.objectContaining({
+      recordId: "note_synthetic", supporting: ["as_facility"], staleAssertionIds: []
+    }));
     await api("/api/evidence/governance-reviews", { evidenceRef: originalEvidenceId,
       tag: "public_safe", action: "add", rationale: "Restore the synthetic original transfer review." }, 201);
     await api("/api/evidence/governance-reviews", { evidenceRef: aliasEvidenceId,
@@ -516,10 +530,23 @@ describe("Helix-backed ontology HTTP routes (Milestone 2)", () => {
   });
 });
 
-const liveHelixUrl = process.env.HELIX_LIVE_TEST_URL;
+const liveHelixUrl = process.env.HELIX_HTTP_LIVE_TEST_URL;
+if (liveHelixUrl && process.env.HELIX_LIVE_TEST_URL) {
+  const endpoint = (value: string) => {
+    const url = new URL(value);
+    return `${url.protocol}//${url.hostname === "localhost" ? "127.0.0.1" : url.hostname}:${url.port || (url.protocol === "https:" ? "443" : "80")}`;
+  };
+  if (endpoint(liveHelixUrl) === endpoint(process.env.HELIX_LIVE_TEST_URL)) {
+    throw new Error("HELIX_HTTP_LIVE_TEST_URL must use a separate Helix server: HTTP rebuilds recreate shared text indexes.");
+  }
+}
 
 describe.runIf(Boolean(liveHelixUrl))("Milestone 2 live HelixDB end-to-end", () => {
   it("loads a document through HTTP ingest into live HelixDB, reads via /api/ontology/workspace, and rebuilds via workspace-ops", async () => {
+    const liveClient = new HelixClient({ url: liveHelixUrl!, timeoutMs: 1_000 });
+    await vi.waitFor(async () => {
+      expect(await liveClient.healthCheck()).toMatchObject({ ok: true, ready: true });
+    }, { timeout: 10_000 });
     const { dir, rootDir, sourceRoot, sampleText } = createTestWorkspace("cestus-helix-live-m2-");
     const dbName = `ws_helix_m2_live_${Date.now()}`;
     const base = resolveLocalRuntimeConfig({
@@ -560,6 +587,7 @@ describe.runIf(Boolean(liveHelixUrl))("Milestone 2 live HelixDB end-to-end", () 
     await api("/api/ingestion/sources", {
       sourceCollectionId: "src_live_001",
       label: "Live Synthetic Agency",
+      producer: { agencyId: "agency_live_synthetic", name: "Live Synthetic Agency" },
       rootUri: pathToFileURL(sourceRoot).href,
       sourceRoot
     });
@@ -572,14 +600,16 @@ describe.runIf(Boolean(liveHelixUrl))("Milestone 2 live HelixDB end-to-end", () 
       scanBatchId: "scan_live_001",
       importBatchId: "imp_live_001"
     });
-    await api("/api/ingestion/imports/run", {
+    const imported = await api("/api/ingestion/imports/run", {
       sourceCollectionId: "src_live_001",
       scanBatchId: "scan_live_001",
       importBatchId: "imp_live_001"
     });
-    await api("/api/ingestion/parse/run", {
+    expect(imported.helixSync, JSON.stringify(imported.helixSync)).toMatchObject({ ok: true, stale: false });
+    const parsed = await api("/api/ingestion/parse/run", {
       sourceCollectionId: "src_live_001"
     });
+    expect(parsed.helixSync).toMatchObject({ ok: true, stale: false });
 
     const expectedHash = `sha256:${createHash("sha256").update(sampleText, "utf8").digest("hex")}`;
     const workspaceBefore = await api("/api/ontology/workspace");
@@ -600,6 +630,37 @@ describe.runIf(Boolean(liveHelixUrl))("Milestone 2 live HelixDB end-to-end", () 
     const workspaceAfterSecond = await api("/api/ontology/workspace");
     expect(workspaceAfterSecond.documents).toHaveLength(2);
 
+    const { citations } = await api(`/api/evidence/${evidenceId}/content`);
+    const knowledge = await api("/api/ontology/knowledge");
+    const subject = { assertionId: "as_live_facility", workspaceId: "ws_helix_m2", kind: "entity",
+      predicate: "name", value: { type: "string", value: "Facility A" }, entityType: "organization",
+      mentionId: "mention_live_facility", evidence: citations, schemaId: "investigation.v1", provenance: { kind: "manual" } };
+    const proposal = { assertionId: "as_live_date", workspaceId: "ws_helix_m2", kind: "fact",
+      predicate: "date", value: { type: "date", value: "2026-03-14" },
+      subjectMentionId: subject.mentionId, evidence: citations, schemaId: "investigation.v1", provenance: { kind: "manual" } };
+    expect(await api("/api/ontology/commands", { decisionId: "propose_live_date", expectedRevision: knowledge.revision,
+      action: "propose", proposals: [subject, proposal] })).toMatchObject({ helixSync: { ok: true, stale: false } });
+    const queue = await api("/api/ontology/knowledge");
+    expect(await api("/api/ontology/commands", { decisionId: "accept_live_facility", expectedRevision: queue.revision,
+      action: "review", reviews: [{ assertionId: subject.assertionId,
+        proposalEventId: queue.proposals.find((item: { assertionId: string }) => item.assertionId === subject.assertionId).proposalEventId,
+        action: "accept", rationale: "Verified the literal subject in the production." }]
+    })).toMatchObject({ helixSync: { ok: true, stale: false } });
+    const reviewQueue = await api("/api/ontology/knowledge");
+    const dependencyRead = vi.spyOn(SQLiteEventLedger.prototype, "readProjectionDependencies");
+    const reviewStarted = performance.now();
+    const committed = await api("/api/ontology/commands", { decisionId: "accept_live_date", expectedRevision: reviewQueue.revision,
+      action: "review", reviews: [{ assertionId: proposal.assertionId,
+        proposalEventId: reviewQueue.proposals.find((item: { assertionId: string }) => item.assertionId === proposal.assertionId).proposalEventId,
+        action: "accept", rationale: "Verified the literal date in the production." }]
+    });
+    const reviewWriteThroughMs = performance.now() - reviewStarted;
+    expect(dependencyRead).toHaveBeenCalled();
+    dependencyRead.mockRestore();
+    expect(committed).toMatchObject({ events: [expect.objectContaining({ type: "knowledge.reviewed" })], helixSync: { ok: true, stale: false } });
+    expect((await api("/api/ontology/knowledge")).proposals).toContainEqual(
+      expect.objectContaining({ assertionId: proposal.assertionId, reviewState: "accepted" }));
+
     // Apply append-only label correction and sync incrementally against live Helix.
     const mountedLive = await createPortableIngestionMountResolver().resolve({ workspaceRoot: rootDir });
     if (!mountedLive.ok) throw new Error("expected portable workspace to mount");
@@ -607,18 +668,31 @@ describe.runIf(Boolean(liveHelixUrl))("Milestone 2 live HelixDB end-to-end", () 
       url: liveHelixUrl!,
       env: { DO_NOT_TRACK: "1", HELIX_TELEMETRY_LEVEL: "off" }
     });
+    const timings = { unchangedMs: 0, oneEventDeltaMs: 0, rebuildMs: 0 };
     try {
+      const unchangedStarted = performance.now();
+      const unchanged = await syncLedgerToHelix({
+        transport: liveTransportForUpdate,
+        databaseName: dbName,
+        ledger: mountedLive.workspace.ledger,
+        blobStore: { get: async () => { throw new Error("Unchanged live sync read an original."); } },
+        derivativeStore: { get: async () => { throw new Error("Unchanged live sync read a derivative."); } }
+      });
+      timings.unchangedMs = performance.now() - unchangedStarted;
+      expect(unchanged).toMatchObject({ nodesInserted: 0, nodesSuperseded: 0, edgesInserted: 0 });
       const runtime = createIngestionRuntime({
         mountedWorkspace: mountedLive.workspace,
         actor: { id: "operator_live", kind: "human", label: "Live M2 Investigator" },
         afterLedgerCommit: async (workspace) => {
+          const started = performance.now();
           const synced = await syncLedgerToHelix({
             transport: liveTransportForUpdate,
             databaseName: dbName,
-            events: await workspace.ledger.readAll(),
+            ledger: workspace.ledger,
             blobStore: workspace.blobStore,
             derivativeStore: workspace.derivativeStore
           });
+          timings.oneEventDeltaMs = performance.now() - started;
           return {
             ok: true,
             stale: false,
@@ -646,7 +720,7 @@ describe.runIf(Boolean(liveHelixUrl))("Milestone 2 live HelixDB end-to-end", () 
     expect(workspaceAfterLabelUpdate.documents).toHaveLength(2);
     expect(
       workspaceAfterLabelUpdate.documents.every(
-        (doc: { agencyName?: string }) => doc.agencyName === "Live Corrected Sheriff's Office"
+        (doc: { agencyName?: string }) => doc.agencyName === "Live Synthetic Agency"
       )
     ).toBe(true);
 
@@ -663,6 +737,7 @@ describe.runIf(Boolean(liveHelixUrl))("Milestone 2 live HelixDB end-to-end", () 
       await transport.dropDatabase(dbName);
       await api("/api/ontology/workspace", undefined, 503);
 
+      const started = performance.now();
       const rebuild = await runNodeWorkspaceOperation({
         command: "projection rebuild",
         argv: [
@@ -676,7 +751,9 @@ describe.runIf(Boolean(liveHelixUrl))("Milestone 2 live HelixDB end-to-end", () 
           dbName
         ]
       });
-      expect(rebuild.status).toBe("ready");
+      timings.rebuildMs = performance.now() - started;
+      expect(rebuild.status, JSON.stringify(rebuild)).toBe("ready");
+      process.stderr.write(`Isolated Helix synthetic fixture timings (ms): ${JSON.stringify({ ...timings, reviewWriteThroughMs })}\n`);
 
       const workspaceAfter = await api("/api/ontology/workspace");
       expect(workspaceAfter.documents).toHaveLength(2);
@@ -687,7 +764,7 @@ describe.runIf(Boolean(liveHelixUrl))("Milestone 2 live HelixDB end-to-end", () 
       expect(originalDoc.contentHash).toBe(expectedHash);
       expect(
         workspaceAfter.documents.every(
-          (doc: { agencyName?: string }) => doc.agencyName === "Live Corrected Sheriff's Office"
+          (doc: { agencyName?: string }) => doc.agencyName === "Live Synthetic Agency"
         )
       ).toBe(true);
 

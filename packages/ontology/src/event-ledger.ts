@@ -2,7 +2,8 @@ import { createHash, randomUUID } from "node:crypto";
 import {
   validateKnowledgeEvent,
   type AppendableKnowledgeEvent,
-  type KnowledgeEvent
+  type KnowledgeEvent,
+  type KnowledgeEventType
 } from "./contracts.js";
 
 export type { AppendableKnowledgeEvent } from "./contracts.js";
@@ -65,6 +66,50 @@ export interface EventLedger {
   appendBatch?(events: AppendableKnowledgeEvent[], options: AppendBatchOptions): Promise<KnowledgeEvent[]>;
   readStream(streamId: string): Promise<KnowledgeEvent[]>;
   readAll(): Promise<KnowledgeEvent[]>;
+  readTail?(revision: number, expectedPrefix: { lastEventId: string; logDigest: string }): Promise<LedgerTail>;
+  readProjectionDependencies?(
+    throughEventId: string, types: readonly KnowledgeEventType[], references?: readonly string[],
+    options?: { readonly eventIds?: readonly string[]; readonly latestOnly?: boolean }
+  ): Promise<IndexedKnowledgeEvent[]>;
+}
+
+export interface IndexedKnowledgeEvent {
+  readonly ordinal: number;
+  readonly event: KnowledgeEvent;
+}
+
+function containsReference(payload: unknown, refs: ReadonlySet<string>): boolean {
+  if (typeof payload === "string") return refs.has(payload);
+  return payload !== null && typeof payload === "object" &&
+    Object.values(payload).some(value => containsReference(value, refs));
+}
+
+interface LedgerDigest { lastEventId: string; logDigest: `sha256:${string}` }
+export interface LedgerTail extends LedgerDigest {
+  events: KnowledgeEvent[];
+  revision: number;
+}
+
+export function readLedgerTail(
+  ids: Iterable<string>, revision: number, expected: { lastEventId: string; logDigest: string }, events: KnowledgeEvent[]
+): LedgerTail {
+  const digest = createHash("sha256");
+  let count = 0;
+  let lastEventId = "empty";
+  for (const id of ids) {
+    if (count++) digest.update("\n");
+    digest.update(id);
+    lastEventId = id;
+  }
+  if (count !== revision || expected.lastEventId !== lastEventId ||
+      expected.logDigest !== `sha256:${digest.copy().digest("hex")}`)
+    throw new ConcurrencyConflictError("Stored projection watermark does not match the ledger prefix.");
+  for (const event of events) {
+    if (count++) digest.update("\n");
+    digest.update(event.id);
+    lastEventId = event.id;
+  }
+  return { events, revision: count, lastEventId, logDigest: `sha256:${digest.digest("hex")}` };
 }
 
 /** Restricted adapters may intentionally omit atomic write authority. */
@@ -168,5 +213,36 @@ export class InMemoryEventLedger implements AtomicEventLedger {
 
   async readAll(): Promise<KnowledgeEvent[]> {
     return this.events.map((event) => cloneSnapshot(event));
+  }
+
+  async readTail(revision: number, expectedPrefix: { lastEventId: string; logDigest: string }): Promise<LedgerTail> {
+    if (!Number.isSafeInteger(revision) || revision < 0) throw new Error("Invalid ledger revision.");
+    const events = this.events;
+    return readLedgerTail((function* () {
+      for (let i = 0; i < Math.min(revision, events.length); i++) yield events[i]!.id;
+    })(), revision, expectedPrefix, cloneSnapshot(events.slice(revision)));
+  }
+
+  async readProjectionDependencies(
+    throughEventId: string, types: readonly KnowledgeEventType[], references?: readonly string[],
+    options?: { readonly eventIds?: readonly string[]; readonly latestOnly?: boolean }
+  ): Promise<IndexedKnowledgeEvent[]> {
+    const boundary = this.events.findIndex(event => event.id === throughEventId);
+    if (boundary < 0) throw new ConcurrencyConflictError("Projection dependency boundary is missing.");
+    const selectedTypes = new Set(types);
+    const refs = references && new Set(references);
+    const ids = new Set(options?.eventIds);
+    const matches = (event: KnowledgeEvent) => ids.has(event.id) ||
+      (selectedTypes.has(event.type) && (!refs || containsReference(event.payload, refs)));
+    if (options?.latestOnly) {
+      for (let ordinal = boundary; ordinal >= 0; ordinal--) {
+        const event = this.events[ordinal]!;
+        if (matches(event)) return [{ ordinal, event: cloneSnapshot(event) }];
+      }
+      return [];
+    }
+    return this.events.flatMap((event, ordinal) =>
+      ordinal <= boundary && matches(event)
+        ? [{ ordinal, event: cloneSnapshot(event) }] : []);
   }
 }

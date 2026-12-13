@@ -121,6 +121,7 @@ export async function findCrossAgencyBridges(scope: InvestigativeReadScope, quer
   readonly value?: string;
   readonly limit?: number;
   readonly acceptedOnly?: boolean;
+  readonly cursor?: string;
 }) {
   const limit = limitFor(query.limit);
   const kinds = [...new Set(query.kinds)];
@@ -128,6 +129,14 @@ export async function findCrossAgencyBridges(scope: InvestigativeReadScope, quer
       (query.value !== undefined && (query.value.length > 200 || kinds.some(kind => !normalizeBridgeValue(kind, query.value!)))))
     throw new Error("Invalid bridge query.");
   return currentRead(scope, async (events, graph) => {
+    const cursorScope = sha256ContentHash(JSON.stringify([
+      scope.workspaceId, scope.databaseName, ledgerWatermarkFromEvents(events),
+      scope.evidenceIds, kinds, query.value, query.acceptedOnly === true
+    ]));
+    const offset = query.cursor === undefined ? 0 : Number(query.cursor.split("/")[1]);
+    if (query.cursor !== undefined && (!Number.isSafeInteger(offset) || offset < 1 ||
+        query.cursor !== `${cursorScope}/${offset}`))
+      throw new Error("Invalid or stale bridge cursor.");
     const knowledge = buildGraphProjection(events).knowledge;
     const eligibleAuthorities = knowledge.proposals.flatMap(proposal => {
       if (proposal.workspaceId !== scope.workspaceId || proposal.evidence.some(citation => graph.hidden.has(citation.evidenceId))) return [];
@@ -144,35 +153,40 @@ export async function findCrossAgencyBridges(scope: InvestigativeReadScope, quer
       }
       return [];
     });
-    if (!eligibleAuthorities.length) return { hits: [], reviews: [], truncated: false };
     const matches = kinds.map(kind => query.value === undefined ? Predicate.eq("kind", kind) : Predicate.and([
       Predicate.eq("kind", kind), Predicate.eq("normalizedValue", normalizeBridgeValue(kind, query.value))
     ]));
-    const batch = readBatch().varAs("bridges", ordered(graph.start(investigativeBridgeLabel)
-      .where(Predicate.isIn("authorityId", eligibleAuthorities))
-      .where(matches.length === 1 ? matches[0]! : Predicate.or(matches)), rowBudget + 1).valueMap()).returning(["bridges"]);
-    const rows = decode(await scope.client.executeRead(batch), "bridges", scope, investigativeBridgeLabel, rowBudget + 1);
-    if (rows.length > rowBudget) throw new Error("Bridge query exceeds the source budget; narrow it by normalized value.");
     const verify = bridgeVerifier(scope, events, graph.hidden, knowledge);
     const groups = new Map<string, { kind: BridgeKind; normalizedValue: string; sources: BridgeSource[] }>();
-    let remainingSources = rowBudget;
-    for (const row of rows) {
-      const candidate = await verify(row, remainingSources);
-      if (candidate === undefined) continue;
-      const { kind, normalizedValue, sources } = candidate;
-      if (query.acceptedOnly && sources.some(source => source.reviewState !== "accepted"))
-        throw new Error("Helix bridge is outside the requested review state.");
-      remainingSources -= sources.length;
-      const key = JSON.stringify([kind, normalizedValue]);
-      const group = groups.get(key) ?? { kind, normalizedValue, sources: [] };
-      for (const source of sources) group.sources.push(source);
-      groups.set(key, group);
+    if (eligibleAuthorities.length) {
+      const candidates = graph.start(investigativeBridgeLabel)
+        .where(Predicate.isIn("authorityId", eligibleAuthorities))
+        .where(matches.length === 1 ? matches[0]! : Predicate.or(matches));
+      const batch = readBatch().varAs("bridges", ordered(candidates, rowBudget + 1).valueMap()).returning(["bridges"]);
+      const rows = decode(await scope.client.executeRead(batch), "bridges", scope, investigativeBridgeLabel, rowBudget + 1);
+      if (rows.length > rowBudget) throw new Error("Bridge query exceeds the source budget; narrow it by normalized value.");
+      let remainingSources = rowBudget;
+      for (const row of rows) {
+        const candidate = await verify(row, remainingSources);
+        if (candidate === undefined) continue;
+        const { kind, normalizedValue, sources } = candidate;
+        if (query.acceptedOnly && sources.some(source => source.reviewState !== "accepted"))
+          throw new Error("Helix bridge is outside the requested review state.");
+        remainingSources -= sources.length;
+        const key = JSON.stringify([kind, normalizedValue]);
+        const group = groups.get(key) ?? { kind, normalizedValue, sources: [] };
+        for (const source of sources) group.sources.push(source);
+        groups.set(key, group);
+      }
     }
     const hits = [...groups.values()].filter(group =>
       new Set(group.sources.map(source => source.agencyId)).size >= 2)
       .sort((a, b) => a.kind.localeCompare(b.kind) || a.normalizedValue.localeCompare(b.normalizedValue));
     const reviews = rankBridgeReviews(hits);
-    return { hits: hits.slice(0, limit), reviews: reviews.slice(0, limit), truncated: hits.length > limit || reviews.length > limit };
+    const end = offset + limit;
+    const truncated = hits.length > end || reviews.length > end;
+    return { hits: hits.slice(offset, end), reviews: reviews.slice(offset, end), truncated,
+      ...(truncated ? { nextCursor: `${cursorScope}/${end}` } : {}) };
   });
 }
 

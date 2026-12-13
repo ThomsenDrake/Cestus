@@ -96,7 +96,7 @@ export interface OntologyWorkspaceReadDto {
   readonly diagnostics: readonly OntologyReadDiagnosticDto[];
 }
 
-const ontologySourceEventTypes = new Set<KnowledgeEvent["type"]>([
+export const ontologySourceEventTypes: ReadonlySet<KnowledgeEvent["type"]> = new Set([
   "evidence.ingested",
   "assertion.proposed",
   "assertion.accepted",
@@ -107,6 +107,7 @@ const ontologySourceEventTypes = new Set<KnowledgeEvent["type"]>([
 
 export function buildOntologyWorkspaceReadDto(
   input: readonly unknown[],
+  checkpointLag?: boolean,
 ): OntologyWorkspaceReadDto {
   const events: KnowledgeEvent[] = [];
 
@@ -118,7 +119,7 @@ export function buildOntologyWorkspaceReadDto(
     events.push(parsed.data);
   }
 
-  if (hasProjectionLag(events)) {
+  if (checkpointLag ?? hasProjectionLag(events)) {
     return degradedReadDto(events.length, [projectionLagDiagnostic()]);
   }
 
