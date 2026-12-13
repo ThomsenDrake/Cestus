@@ -797,7 +797,7 @@ async function applyLedgerToHelix(input: SyncHelixInput): Promise<HelixSyncResul
   await assertHelixProjectionVersion(writer, current?.revision ?? 0);
   if ("ledger" in input && current && input.ledger.readTail) {
     const tail = await input.ledger.readTail(current.revision, { lastEventId: current.lastAuthorityId, logDigest: current.logDigest });
-    if (tail.events.every(event => event.type === "ingestion.source.label.updated")) {
+    if (tail.events.every(event => event.type === "ingestion.source.label.updated" || event.type.startsWith("agent."))) {
       if (tail.events.length > 0) {
         await writer.appendWatermark({
           revision: tail.revision, lastAuthorityId: tail.lastEventId, logDigest: tail.logDigest,
