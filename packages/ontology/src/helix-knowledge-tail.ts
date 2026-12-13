@@ -25,6 +25,9 @@ function addReferences(event: KnowledgeEvent, graph: Set<string>, evidence: Set<
       if (proposal.value.type === "entity") graph.add(proposal.value.mentionId);
       if (proposal.occurrenceId) graph.add(proposal.occurrenceId);
       for (const participant of proposal.participants ?? []) graph.add(participant.mentionId);
+      for (const attribute of proposal.attributes ?? []) {
+        if (attribute.value.type === "entity") graph.add(attribute.value.mentionId);
+      }
       for (const citation of proposal.evidence) evidence.add(citation.evidenceId);
       break;
     }

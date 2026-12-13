@@ -354,7 +354,7 @@ export class SQLiteEventLedger implements PrecommitGuardedEventLedger {
       ORDER BY global_sequence
     `).all(JSON.stringify(types), boundary.global_sequence, references ? JSON.stringify(references) : null,
       references ? JSON.stringify(references) : null) as unknown as Array<StoredEventRow & { global_sequence: number }>;
-    return rows.map(row => ({ ordinal: row.global_sequence, event: this.eventFromRow(row) }));
+    return rows.map(row => ({ ordinal: row.global_sequence - 1, event: this.eventFromRow(row) }));
   }
 
   close(): void {

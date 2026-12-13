@@ -605,7 +605,7 @@ describe.runIf(Boolean(liveHelixUrl))("Milestone 2 live HelixDB end-to-end", () 
       scanBatchId: "scan_live_001",
       importBatchId: "imp_live_001"
     });
-    expect(imported.helixSync).toMatchObject({ ok: true, stale: false });
+    expect(imported.helixSync, JSON.stringify(imported.helixSync)).toMatchObject({ ok: true, stale: false });
     const parsed = await api("/api/ingestion/parse/run", {
       sourceCollectionId: "src_live_001"
     });
@@ -647,6 +647,7 @@ describe.runIf(Boolean(liveHelixUrl))("Milestone 2 live HelixDB end-to-end", () 
         action: "accept", rationale: "Verified the literal subject in the production." }]
     })).toMatchObject({ helixSync: { ok: true, stale: false } });
     const reviewQueue = await api("/api/ontology/knowledge");
+    const dependencyRead = vi.spyOn(SQLiteEventLedger.prototype, "readProjectionDependencies");
     const reviewStarted = performance.now();
     const committed = await api("/api/ontology/commands", { decisionId: "accept_live_date", expectedRevision: reviewQueue.revision,
       action: "review", reviews: [{ assertionId: proposal.assertionId,
@@ -654,6 +655,8 @@ describe.runIf(Boolean(liveHelixUrl))("Milestone 2 live HelixDB end-to-end", () 
         action: "accept", rationale: "Verified the literal date in the production." }]
     });
     const reviewWriteThroughMs = performance.now() - reviewStarted;
+    expect(dependencyRead).toHaveBeenCalled();
+    dependencyRead.mockRestore();
     expect(committed).toMatchObject({ events: [expect.objectContaining({ type: "knowledge.reviewed" })], helixSync: { ok: true, stale: false } });
     expect((await api("/api/ontology/knowledge")).proposals).toContainEqual(
       expect.objectContaining({ assertionId: proposal.assertionId, reviewState: "accepted" }));

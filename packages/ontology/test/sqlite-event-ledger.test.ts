@@ -43,6 +43,10 @@ describe("SQLiteEventLedger", () => {
       const head = ledgerWatermarkFromEvents([first, second]);
       await expect(ledger.readTail(prefix.revision, prefix)).resolves.toEqual({ ...head, events: [second] });
       await expect(ledger.readTail(head.revision, head)).resolves.toEqual({ ...head, events: [] });
+      await expect(ledger.readProjectionDependencies(first.id, ["evidence.ingested"], ["ev_prefix", "ev_tail"]))
+        .resolves.toEqual([{ ordinal: 0, event: first }]);
+      await expect(ledger.readProjectionDependencies(second.id, ["evidence.ingested"], ["ev_tail"]))
+        .resolves.toEqual([{ ordinal: 1, event: second }]);
       await expect(ledger.readTail(prefix.revision, { ...prefix, logDigest: head.logDigest }))
         .rejects.toThrow("does not match the ledger prefix");
     } finally {
