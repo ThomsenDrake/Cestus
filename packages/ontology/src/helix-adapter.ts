@@ -1,5 +1,3 @@
-import { mkdir, rmdir } from "node:fs/promises";
-import { join } from "node:path";
 import {
   AppendOnlyHelixWriter,
   HelixAppendOnlyError,
@@ -37,6 +35,7 @@ import {
 } from "./helix-knowledge-replay.js";
 import { readHelixKnowledgePrefix } from "./helix-knowledge-tail.js";
 import { CESTUS_HELIX_ALLOWLIST, helixEntityLabel, helixEntityLabels } from "./helix-schema.js";
+import { acquireWorkspaceHelixWriteLock } from "./helix-workspace-lock.js";
 import { projectIngestionProducers } from "./ingestion-producer.js";
 import {
   assertHelixWatermarkCurrent,
@@ -791,22 +790,6 @@ export async function planHelixReplayFromLedger(
 }
 
 const applyLocks = new Map<string, Promise<unknown>>();
-export const WORKSPACE_HELIX_WRITE_LOCK = ".helix-rebuild.lock";
-
-export async function finishHelixCliWriteOnInterrupt<T>(write: () => Promise<T>): Promise<T> {
-  let exitCode: number | undefined;
-  const onInterrupt = () => { exitCode ??= 130; };
-  const onTerminate = () => { exitCode ??= 143; };
-  process.on("SIGINT", onInterrupt);
-  process.on("SIGTERM", onTerminate);
-  try {
-    return await write();
-  } finally {
-    process.off("SIGINT", onInterrupt);
-    process.off("SIGTERM", onTerminate);
-    if (exitCode !== undefined) process.exit(exitCode);
-  }
-}
 
 async function serializeProjectionWrite<T>(input: HelixWriteTarget, apply: () => Promise<T>): Promise<T> {
   const target = JSON.stringify([input.transport.endpoint, input.databaseName]);
@@ -822,9 +805,9 @@ async function serializeProjectionWrite<T>(input: HelixWriteTarget, apply: () =>
 export function syncLedgerToHelix(input: SyncHelixInput): Promise<HelixSyncResult> {
   return serializeProjectionWrite(input, async () => {
     if (input.projectionRoot === undefined) return applyLedgerToHelix(input);
-    const lock = join(input.projectionRoot, WORKSPACE_HELIX_WRITE_LOCK);
+    let release: () => Promise<void>;
     try {
-      await mkdir(lock, { mode: 0o700 });
+      release = await acquireWorkspaceHelixWriteLock(input.projectionRoot);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "EEXIST") {
         throw new Error("Another Helix projection write holds this workspace lock. Retry after it finishes.");
@@ -834,7 +817,7 @@ export function syncLedgerToHelix(input: SyncHelixInput): Promise<HelixSyncResul
     try {
       return await applyLedgerToHelix(input);
     } finally {
-      await rmdir(lock);
+      await release();
     }
   });
 }
