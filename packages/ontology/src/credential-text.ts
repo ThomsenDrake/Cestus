@@ -4,6 +4,7 @@ const valuedKeyword = /^(?:api[\s._-]*key|access[\s._-]*token|refresh[\s._-]*tok
 const cookieOrSessionPattern = /(?<![\w.-])(?:(?:(?:x|set)-)?cookie["']?\s*:|session["']?\s*=\s*["']?\S+)/gi;
 const envSecretKeyPattern = /(?<![A-Za-z0-9])(?:[A-Z][A-Z0-9]*_(?:SECRET_KEY|ACCESS_KEY|PRIVATE_KEY|SECRET|TOKEN)|SECRET_KEY|PRIVATE_KEY)["']?\s*[:=]\s*["']?\S+/gi;
 const authorizationSchemePattern = /(?<![\w.-])(?:authorization|credential)(?![\w.-])[ \t]*:?[ \t]*(?:bearer|basic|token|digest|negotiate|ntlm|aws4-hmac-sha256)[ \t]+(\S+)/gi;
+const explicitAuthorizationPattern = /(?<![\w.-])(?:(["'])authorization\1[ \t]*:[ \t]*(["'])|authorization[ \t]*:[ \t]*)(bearer|basic)[ \t]+([^\s"']+)/gi;
 const bearerTokenPattern = /(?<![\w.-])bearer(?![\w.-])[ \t]+(\S+)/gi;
 
 /** A scheme word followed by ordinary prose is not a credential. A secret-shaped token is. */
@@ -44,6 +45,13 @@ function credentialAssignments(value: string): { start: number; end: number }[] 
   }
   for (const match of value.matchAll(cookieOrSessionPattern)) regions.push({ start: match.index, end: lineEnd(value, match.index + match[0].length) });
   for (const match of value.matchAll(envSecretKeyPattern)) regions.push({ start: match.index, end: lineEnd(value, match.index + match[0].length) });
+  for (const match of value.matchAll(explicitAuthorizationPattern)) {
+    const end = lineEnd(value, match.index + match[0].length);
+    const text = value.slice(match.index, end);
+    if (!match[1] && (match[3]?.toLowerCase() === "basic" ||
+      /^authorization[ \t]*:[ \t]*bearer[ \t]+of the records\.?\s*$/i.test(text))) continue;
+    regions.push({ start: match.index, end });
+  }
   for (const match of value.matchAll(authorizationSchemePattern)) {
     if (!secretShapedToken(normalizeSchemeToken(match[1] ?? ""))) continue;
     regions.push({ start: match.index, end: lineEnd(value, match.index + match[0].length) });

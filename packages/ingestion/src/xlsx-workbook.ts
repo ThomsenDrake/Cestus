@@ -49,10 +49,7 @@ export function readXlsxSheets(content: Buffer): XlsxSheetGrid[] {
     const cells: { row: number; column: number; text: string }[] = [];
     const omitted: { row: number; column: number }[] = [];
     const open = /<c\b([^>]*?)(\/?)>/g;
-    let cellCount = 0;
     for (let match = open.exec(xml); match !== null; match = open.exec(xml)) {
-      cellCount += 1;
-      if (cellCount > 100_000 || cells.length + omitted.length > 100_000) throw new XlsxReadError("limit");
       const attributes = match[1] ?? "";
       const selfClosing = match[2] === "/";
       let body = "";
