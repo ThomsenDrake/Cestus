@@ -2,8 +2,19 @@ import { describe, expect, it } from "vitest";
 import { strToU8, zipSync } from "fflate";
 import { extractDocument, ExtractionFailure } from "../src/extraction.js";
 import { syntheticPdf } from "./fixtures/synthetic-pdf.js";
+import { diffTabularSnapshots, tabularSheetFromArtifact } from "../../ontology/src/knowledge-table.js";
 const base = { evidenceId: "ev_test", extractionId: "parse_test", sourceContentHash: `sha256:${"a".repeat(64)}` };
 describe("bounded actual local extraction", () => {
+  it("keeps the declared header comparable when a removed row was the only user of a trailing unnamed column", async () => {
+    const extract = async (text: string) => tabularSheetFromArtifact(await extractDocument({
+      ...base, mediaType: "text/csv", sheetLabel: "roster.csv", content: Buffer.from(text)
+    }), "roster.csv", 1);
+    const before = await extract("id,name\n1,Ada,note\n");
+    const after = await extract("id,name\n");
+    expect(diffTabularSnapshots(before, after, [1]).removed.map(item => item.key)).toEqual(["1"]);
+    const namedBefore = await extract("id,name,Column 3\n1,Ada,note\n");
+    expect(() => diffTabularSnapshots(namedBefore, after, [1])).toThrow(/approved headers/);
+  });
   it("keeps stable text spans and CSV cell coordinates", async () => {
     const text = await extractDocument({ ...base, mediaType: "text/plain", content: Buffer.from("first\n\nThe hidden phrase is here.") });
     expect(text.passages[1]).toEqual({ locator: { kind: "text", block: 2, start: 7, end: 33 }, text: "The hidden phrase is here." });
@@ -58,7 +69,8 @@ describe("bounded actual local extraction", () => {
         content: withoutDataRows(incompleteRows ? '<row r="2"><c r="A2"><f>1+1</f></c></row>' : "") });
       expect(headerOnly.passages).toEqual([]);
       expect(headerOnly.tableHeaders).toEqual([{ sheet: "Rates", headerRow: 1, columnStart: 1, columnEnd: 2,
-        headers: ["Housing per diem", "amount"], incompleteRows }]);
+        headers: ["Housing per diem", "amount"], incompleteRows,
+        declaredHeaders: [{ column: 1, name: "Housing per diem" }, { column: 2, name: "amount" }] }]);
     }
     const formulasOnly = Buffer.from(zipSync({
       "xl/workbook.xml": strToU8(`<?xml version="1.0"?><workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Rates" sheetId="1" r:id="rId1"/></sheets></workbook>`),

@@ -25,6 +25,7 @@ export interface TabularSheet {
   readonly columnEnd: number;
   readonly rows: readonly TabularRow[];
   readonly incompleteRows?: boolean;
+  readonly declaredHeaders?: ExtractedTableHeader["declaredHeaders"];
 }
 
 export interface TableBinding {
@@ -83,11 +84,12 @@ export function tabularSheetFromArtifact(artifact: ExtractionArtifact, sheet: st
     rows.push({ row: locator.row, passageIndex, text: passage.text, cells: locator.cells, locator });
   });
   if (headers === undefined) throw new TableMappingError("Stored extraction has no verified header for that sheet.");
-  return { sheet, headerRow, headers, columnStart, columnEnd, rows, incompleteRows: header?.incompleteRows ?? false };
+  return { sheet, headerRow, headers, columnStart, columnEnd, rows,
+    incompleteRows: header?.incompleteRows ?? false, declaredHeaders: header?.declaredHeaders };
 }
 
 export function diffTabularSnapshots(before: TabularSheet | undefined, after: TabularSheet, keyColumns: readonly number[]): TableDiff {
-  if (before !== undefined && (!sameHeaders(before.headers, after.headers) || before.columnStart !== after.columnStart || before.columnEnd !== after.columnEnd)) {
+  if (before !== undefined && !sameTableHeaders(before, after)) {
     throw new TableMappingError("Snapshots do not share the approved headers.");
   }
   const prior = indexRows(before?.rows ?? [], keyColumns);
@@ -233,6 +235,15 @@ function cellWasOmitted(row: TabularRow, column: number): boolean {
 
 function sameHeaders(left: readonly string[], right: readonly string[]): boolean {
   return left.length === right.length && left.every((header, index) => header === right[index]);
+}
+
+function sameTableHeaders(before: TabularSheet, after: TabularSheet): boolean {
+  if (before.declaredHeaders && after.declaredHeaders) {
+    return before.declaredHeaders.length === after.declaredHeaders.length &&
+      before.declaredHeaders.every(({ column, name }, index) =>
+        after.declaredHeaders?.[index]?.column === column && after.declaredHeaders[index]?.name === name);
+  }
+  return before.columnStart === after.columnStart && before.columnEnd === after.columnEnd && sameHeaders(before.headers, after.headers);
 }
 
 function headerAt(sheet: TabularSheet, column: number): string {

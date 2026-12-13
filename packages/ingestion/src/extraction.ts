@@ -169,8 +169,11 @@ function rowPassages(kind: "csv" | "xlsx", grid: CellGrid, countPassage: (passag
   if (!Number.isFinite(columnStart) || columnEnd - columnStart + 1 > 1024) throw new ExtractionFailure("limit");
   const seen = new Map<string, number>();
   const headers: string[] = [];
+  const declaredHeaders: { column: number; name: string }[] = [];
   for (let column = columnStart; column <= columnEnd; column++) {
-    const raw = grid.rows.get(headerRow)?.get(column)?.trim() || `Column ${column}`;
+    const name = grid.rows.get(headerRow)?.get(column)?.trim();
+    if (name) declaredHeaders.push({ column, name });
+    const raw = name || `Column ${column}`;
     if (raw.length > 500) throw new ExtractionFailure("limit");
     const count = seen.get(raw) ?? 0;
     seen.set(raw, count + 1);
@@ -207,7 +210,7 @@ function rowPassages(kind: "csv" | "xlsx", grid: CellGrid, countPassage: (passag
     passages.push(passage);
     if (passages.length > 100_000) throw new ExtractionFailure("limit");
   }
-  addHeader({ sheet: grid.name, headerRow, columnStart, columnEnd, headers, incompleteRows });
+  addHeader({ sheet: grid.name, headerRow, columnStart, columnEnd, headers, incompleteRows, declaredHeaders });
   return passages;
 }
 
