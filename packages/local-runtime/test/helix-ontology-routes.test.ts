@@ -318,7 +318,7 @@ describe("Helix-backed ontology HTTP routes (Milestone 2)", () => {
     const tails: Awaited<ReturnType<SQLiteEventLedger["readTail"]>>[] =
       await Promise.all(readTail.mock.results.map(result => result.value));
     expect(tails.some(tail => tail.events.some(event => event.type === "knowledge.reviewed"))).toBe(true);
-    expect(readAll).toHaveBeenCalledTimes(1);
+    expect(readAll).not.toHaveBeenCalled();
     readAll.mockRestore();
     readTail.mockRestore();
     const fullAuthorityRead = vi.spyOn(KnowledgeService.prototype, "read");

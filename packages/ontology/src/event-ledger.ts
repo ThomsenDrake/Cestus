@@ -66,6 +66,7 @@ export interface EventLedger {
   appendBatch?(events: AppendableKnowledgeEvent[], options: AppendBatchOptions): Promise<KnowledgeEvent[]>;
   readStream(streamId: string): Promise<KnowledgeEvent[]>;
   readAll(): Promise<KnowledgeEvent[]>;
+  readKnowledgeReviewSnapshot?(decisionStream: string): Promise<KnowledgeReviewSnapshot>;
   readTail?(revision: number, expectedPrefix: { lastEventId: string; logDigest: string }): Promise<LedgerTail>;
   readProjectionDependencies?(
     throughEventId: string, types: readonly KnowledgeEventType[], references?: readonly string[],
@@ -85,6 +86,11 @@ function containsReference(payload: unknown, refs: ReadonlySet<string>): boolean
 }
 
 interface LedgerDigest { lastEventId: string; logDigest: `sha256:${string}` }
+export interface KnowledgeReviewSnapshot extends LedgerDigest {
+  readonly revision: number;
+  readonly entries: readonly IndexedKnowledgeEvent[];
+}
+
 export interface LedgerTail extends LedgerDigest {
   events: KnowledgeEvent[];
   revision: number;
