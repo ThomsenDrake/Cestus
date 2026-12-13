@@ -41,11 +41,11 @@ const PROVENANCE: ProvenanceRecord = {
 const ALLOWLIST = new EndpointAllowlist([{ fromLabel: "Note", edgeLabel: "LINKS", toLabel: "Note" }]);
 
 describe("helix text index batches", () => {
-  it("uses the 3.2.0 BM25 calls and does not emit a vector index", () => {
+  it("uses the 4.1.0 BM25 calls and does not emit a vector index", () => {
     const pkg = JSON.parse(
       readFileSync(new URL("../../../node_modules/@helix-db/helix-db/package.json", import.meta.url), "utf8")
     ) as { version: string };
-    expect(pkg.version).toBe("3.2.0");
+    expect(pkg.version).toBe("4.1.0");
     expect(typeof g().createTextIndexNodes).toBe("function");
     expect(typeof g().textSearchNodes).toBe("function");
 
