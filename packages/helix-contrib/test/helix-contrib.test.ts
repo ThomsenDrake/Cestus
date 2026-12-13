@@ -478,6 +478,10 @@ describe.runIf(Boolean(liveUrl))("helix-contrib live Helix server integration", 
     expect(initialHead).toMatchObject({ revision: 1, lastAuthorityId: "auth_live_1", logDigest: SAMPLE_HASH });
     const watermarkNode = await writer.findNodeByStableKey("_AppendOnlyWatermark", initialHead!.stableKey);
     expect(watermarkNode?.properties).toMatchObject(watermark.provenance);
+    expect(await writer.appendWatermark(watermark)).toMatchObject({ inserted: false, record: initialHead });
+    await expect(writer.appendWatermark({
+      ...watermark, provenance: { ...watermark.provenance, sourceId: "foreign_workspace" }
+    })).rejects.toThrow(HelixAppendOnlyError);
     const dupNode = await writer.appendNode({
       label: "Record",
       stableKey: "rec:live:1",
