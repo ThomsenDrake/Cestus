@@ -65,6 +65,35 @@ export interface EventLedger {
   appendBatch?(events: AppendableKnowledgeEvent[], options: AppendBatchOptions): Promise<KnowledgeEvent[]>;
   readStream(streamId: string): Promise<KnowledgeEvent[]>;
   readAll(): Promise<KnowledgeEvent[]>;
+  readTail?(revision: number, expectedPrefix: { lastEventId: string; logDigest: string }): Promise<LedgerTail>;
+}
+
+interface LedgerDigest { lastEventId: string; logDigest: `sha256:${string}` }
+export interface LedgerTail extends LedgerDigest {
+  events: KnowledgeEvent[];
+  revision: number;
+}
+
+export function readLedgerTail(
+  ids: Iterable<string>, revision: number, expected: { lastEventId: string; logDigest: string }, events: KnowledgeEvent[]
+): LedgerTail {
+  const digest = createHash("sha256");
+  let count = 0;
+  let lastEventId = "empty";
+  for (const id of ids) {
+    if (count++) digest.update("\n");
+    digest.update(id);
+    lastEventId = id;
+  }
+  if (count !== revision || expected.lastEventId !== lastEventId ||
+      expected.logDigest !== `sha256:${digest.copy().digest("hex")}`)
+    throw new ConcurrencyConflictError("Stored projection watermark does not match the ledger prefix.");
+  for (const event of events) {
+    if (count++) digest.update("\n");
+    digest.update(event.id);
+    lastEventId = event.id;
+  }
+  return { events, revision: count, lastEventId, logDigest: `sha256:${digest.digest("hex")}` };
 }
 
 /** Restricted adapters may intentionally omit atomic write authority. */
@@ -168,5 +197,13 @@ export class InMemoryEventLedger implements AtomicEventLedger {
 
   async readAll(): Promise<KnowledgeEvent[]> {
     return this.events.map((event) => cloneSnapshot(event));
+  }
+
+  async readTail(revision: number, expectedPrefix: { lastEventId: string; logDigest: string }): Promise<LedgerTail> {
+    if (!Number.isSafeInteger(revision) || revision < 0) throw new Error("Invalid ledger revision.");
+    const events = this.events;
+    return readLedgerTail((function* () {
+      for (let i = 0; i < Math.min(revision, events.length); i++) yield events[i]!.id;
+    })(), revision, expectedPrefix, cloneSnapshot(events.slice(revision)));
   }
 }

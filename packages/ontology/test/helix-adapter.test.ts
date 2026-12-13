@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   HelixAppendOnlyError,
   InMemoryHelixGraphTransport,
@@ -612,13 +612,16 @@ describe("ontology helix adapter", () => {
       }
     } as AppendableKnowledgeEvent<"ingestion.source.label.updated">, { expectedNextSequence: 2 });
 
+    const readAll = vi.spyOn(ledger, "readAll");
     const sync3 = await syncLedgerToHelix({
       transport,
       databaseName: "ws_osceola",
-      events: await ledger.readAll(),
+      ledger,
       blobStore: { get: async () => { throw new Error("A one-event delta read a historical blob."); } }
     });
     expect(sync3).toMatchObject({ nodesInserted: 0, nodesSuperseded: 0, edgesInserted: 0, lastEventId: labelUpdated.id });
+    expect(readAll).not.toHaveBeenCalled();
+    readAll.mockRestore();
 
     const writer = createCestusHelixWriter(transport, "ws_osceola");
     const agencyNode = await writer.findNodeByStableKey("Agency", "agency:agency_osceola_county");

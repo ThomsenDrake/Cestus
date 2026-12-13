@@ -124,10 +124,16 @@ export interface PlanHelixReplayInput {
   readonly derivativeStore?: ReadOnlyBlobStore;
 }
 
-export interface SyncHelixInput extends PlanHelixReplayInput {
+interface HelixWriteTarget {
   readonly transport: HelixGraphTransport;
+  readonly databaseName: string;
+}
+
+export interface HelixReplayInput extends PlanHelixReplayInput, HelixWriteTarget {
   readonly incrementalOnly?: boolean;
 }
+
+export type SyncHelixInput = HelixReplayInput | (Omit<HelixReplayInput, "events"> & { readonly ledger: EventLedger });
 
 export interface ReadOntologyFromHelixInput {
   readonly transport: HelixGraphTransport;
@@ -762,7 +768,7 @@ export async function planHelixReplayFromLedger(
 
 const applyLocks = new Map<string, Promise<unknown>>();
 
-async function serializeProjectionWrite<T>(input: SyncHelixInput, apply: () => Promise<T>): Promise<T> {
+async function serializeProjectionWrite<T>(input: HelixWriteTarget, apply: () => Promise<T>): Promise<T> {
   const target = JSON.stringify([input.transport.endpoint, input.databaseName]);
   const pending = (applyLocks.get(target) ?? Promise.resolve()).catch(() => {}).then(apply);
   applyLocks.set(target, pending);
@@ -780,7 +786,25 @@ export function syncLedgerToHelix(input: SyncHelixInput): Promise<HelixSyncResul
 async function applyLedgerToHelix(input: SyncHelixInput): Promise<HelixSyncResult> {
   const writer = createCestusHelixWriter(input.transport, input.databaseName);
   const current = await writer.readLatestWatermark();
-  const events = input.events as readonly KnowledgeEvent[];
+  if ("ledger" in input && current && input.ledger.readTail) {
+    const tail = await input.ledger.readTail(current.revision, { lastEventId: current.lastAuthorityId, logDigest: current.logDigest });
+    if (tail.events.every(event => event.type === "ingestion.source.label.updated")) {
+      if (await writer.findNodeByStableKey(investigativeProjectionLabel, "investigative:v1")) {
+        throw new HelixAppendOnlyError("Helix producer identity changes require an explicit ledger rebuild.");
+      }
+      if (tail.events.length > 0) {
+        await writer.appendWatermark({
+          revision: tail.revision, lastAuthorityId: tail.lastEventId, logDigest: tail.logDigest,
+          provenance: { sourceId: input.databaseName, sourceEventId: tail.lastEventId, authorityId: tail.lastEventId }
+        });
+      }
+      return Object.freeze({
+        databaseName: input.databaseName, endpoint: input.transport.endpoint, ledgerEventCount: tail.revision,
+        lastEventId: tail.revision ? tail.lastEventId : null, nodesInserted: 0, nodesSuperseded: 0, edgesInserted: 0, documents: []
+      });
+    }
+  }
+  const events = "ledger" in input ? await input.ledger.readAll() : input.events as readonly KnowledgeEvent[];
   const prefix = current ? events.slice(0, current.revision) : [];
   if (current !== undefined) {
     if (current.revision > events.length) throw new HelixAppendOnlyError("Helix watermark is ahead of the ledger.");
@@ -806,7 +830,7 @@ async function applyLedgerToHelix(input: SyncHelixInput): Promise<HelixSyncResul
     extractions: new Map(prefix.some(event => event.type === "ingestion.parse.completed")
       ? (await writer.findNodesByLabel("ExtractionRecord")).map(node => [node.stableKey, node] as const) : [])
   } : undefined;
-  const plan = await planHelixReplayFromLedger(input, checkpoint && { ...checkpoint, verifyOriginals: true });
+  const plan = await planHelixReplayFromLedger({ ...input, events }, checkpoint && { ...checkpoint, verifyOriginals: true });
   const previous = checkpoint && await planHelixReplayFromLedger({ ...input, events: prefix }, { ...checkpoint, verifyOriginals: false });
   if (previous !== undefined && await replayRequiresRebuild(writer, previous, plan)) {
     throw new HelixAppendOnlyError("Helix projection changes require an explicit ledger rebuild.");
@@ -885,11 +909,11 @@ async function replayRequiresRebuild(
   return rebuild;
 }
 
-export function rebuildHelixFromLedger(input: SyncHelixInput): Promise<HelixRebuildResult> {
+export function rebuildHelixFromLedger(input: HelixReplayInput): Promise<HelixRebuildResult> {
   return serializeProjectionWrite(input, () => rebuildProjection(input));
 }
 
-async function rebuildProjection(input: SyncHelixInput): Promise<HelixRebuildResult> {
+async function rebuildProjection(input: HelixReplayInput): Promise<HelixRebuildResult> {
   const plan = await planHelixReplayFromLedger(input);
   const writer = createCestusHelixWriter(input.transport, input.databaseName);
   const fingerprint = await writer.rebuild(input.databaseName, plan.entries, plan.watermark);
