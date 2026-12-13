@@ -80,6 +80,8 @@ CI on `32a20414` hit the 5-second test timeout in the synthetic loopback journey
 
 ## Approval boundaries
 
+#99 independent review at `c2a23abf` (job `fb3884bd93df49edaa15af6c8a32d93b`): SEC 0001 fixed in `aa790c00` (screen combined headers); BUG 0001 in `cdea9ef5` (map readable rows; omit unverified removals when a current key may be hidden by an uncached formula); BUG 0002 in `ae90c872` (compare named header cells by coordinates, not span inferred from deleted data); BUG 0003 in `c9433dac` (show header-only sheets even when other sheets have passages).
+
 Source-change follow-up (Node `v26.14.0`): targeted tests 95 passed, plus 10 case-comparison tests. Full `NODE_OPTIONS=--max-old-space-size=8192 npm run verify`: 4,954 passed, 27 skipped; typecheck, 2 assurance tests, Helix harness, and UI build passed. UI not visually checked.
 
 No merge, model/OCR calls, upstream HelixDB posts, external sends, or changes to `/srv/cestus/repo` on the T5600. A future external action needs Drake's approval of the exact payload/action. Keep development state out of the product ledger, human acceptance explicit, and the live corridor graph untouched.

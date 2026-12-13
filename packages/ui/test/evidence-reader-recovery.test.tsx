@@ -32,7 +32,7 @@ describe("evidence reader selection and governance recovery", () => {
     } })));
     render(reader());
     expect(await screen.findByText("Roster, header row 1: name (no data rows)")).toBeInTheDocument();
-    expect(screen.getByText("name: Ada")).toBeInTheDocument();
+    expect(within(screen.getByLabelText("Extracted passages")).getByText("name: Ada")).toBeInTheDocument();
   });
   it("retains the requested non-first evidence while the workspace is loading", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => response(content("ev_ing_blocked"))));
