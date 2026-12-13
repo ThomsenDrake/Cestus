@@ -5,6 +5,7 @@ import { dirname, isAbsolute, join, relative } from "node:path";
 import { HttpHelixGraphTransport } from "../../helix-contrib/src/index.js";
 import { FileBlobStore } from "../../ontology/src/blob-store.js";
 import { validateKnowledgeEvent, type KnowledgeEvent } from "../../ontology/src/contracts.js";
+import { WORKSPACE_HELIX_WRITE_LOCK } from "../../ontology/src/helix-adapter.js";
 import {
   checkBackupManifest,
   createHelixProjectionBuilder,
@@ -94,7 +95,7 @@ export async function runNodeWorkspaceOperation(
     case "projection rebuild": {
       const projectionName = options.projectionName ?? "workspace";
       const lock = projectionName === "helix" || projectionName === "ontology-helix"
-        ? join(layout.layout.projectionRoot, ".helix-rebuild.lock") : undefined;
+        ? join(layout.layout.projectionRoot, WORKSPACE_HELIX_WRITE_LOCK) : undefined;
       let lockAcquired = false;
       try {
         const resolvedBuilder = resolveProjectionBuilder({
@@ -125,7 +126,7 @@ export async function runNodeWorkspaceOperation(
                     severity: "error",
                     category: "projection",
                     message: code === "EEXIST"
-                      ? "Another Helix rebuild holds this workspace lock. If interrupted, verify the rebuild has stopped before removing projections/.helix-rebuild.lock."
+                      ? "Another Helix projection write holds this workspace lock. If interrupted, verify the writer has stopped before removing projections/.helix-rebuild.lock."
                       : "Projection root is not available.",
                     durable: false,
                     repairHint: { allowedNextCommands: ["projection rebuild-readiness"], requiresHumanApproval: true }

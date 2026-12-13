@@ -65,6 +65,7 @@ export async function runIngestionCli(argv: readonly string[] = process.argv.sli
                   transport,
                   databaseName,
                   ledger: workspace.ledger,
+                  ...(workspace.projectionCacheRoot === undefined ? {} : { projectionRoot: workspace.projectionCacheRoot }),
                   blobStore: workspace.blobStore,
                   derivativeStore: workspace.derivativeStore
                 });
