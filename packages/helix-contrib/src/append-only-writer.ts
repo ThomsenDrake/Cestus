@@ -305,6 +305,33 @@ export class AppendOnlyHelixWriter {
     );
   }
 
+  async writeBatch(entries: readonly ReplayLogEntry[]): Promise<readonly AppendWriteResult<StoredHelixNode | StoredHelixEdge>[]> {
+    const results: AppendWriteResult<StoredHelixNode | StoredHelixEdge>[] = [];
+    for (const edges of [false, true]) {
+      const byKey = new Map<string, { entry: ReplayLogEntry; index: number }[]>();
+      for (const [index, entry] of entries.entries()) {
+        if ((entry.kind === "edge") !== edges) continue;
+        const label = entry.kind === "edge" ? entry.edgeLabel : entry.label ?? "TextSpan";
+        const key = JSON.stringify([label, entry.stableKey]);
+        const group = byKey.get(key) ?? [];
+        group.push({ entry, index });
+        byKey.set(key, group);
+      }
+      const groups = [...byKey.values()];
+      for (let offset = 0; offset < groups.length; offset += 16) {
+        const settled = await Promise.allSettled(groups.slice(offset, offset + 16).map(async group => {
+          for (const { entry, index } of group) {
+            results[index] = await (entry.kind === "node" ? this.appendNode(entry)
+              : entry.kind === "text-span" ? this.appendTextSpan(entry) : this.appendEdge(entry));
+          }
+        }));
+        const failure = settled.find(item => item.status === "rejected");
+        if (failure?.status === "rejected") throw failure.reason;
+      }
+    }
+    return results;
+  }
+
   async rebuild(
     targetDatabaseName: string,
     entries: readonly ReplayLogEntry[],
@@ -327,9 +354,10 @@ export class AppendOnlyHelixWriter {
     let totalNodes = 0;
     let totalEdges = 0;
 
-    for (const entry of entries) {
+    const results = await this.writeBatch(entries);
+    for (const [index, entry] of entries.entries()) {
+      const result = results[index]!;
       if (entry.kind === "node") {
-        const result = await this.appendNode(entry);
         if (result.inserted) {
           totalNodes += 1;
           nodeCounts[entry.label] = (nodeCounts[entry.label] ?? 0) + 1;
@@ -346,7 +374,6 @@ export class AppendOnlyHelixWriter {
         }
       } else if (entry.kind === "text-span") {
         const prepared = prepareTextSpanNode(entry);
-        const result = await this.appendTextSpan(entry);
         if (result.inserted) {
           totalNodes += 1;
           nodeCounts[prepared.label] = (nodeCounts[prepared.label] ?? 0) + 1;
@@ -362,7 +389,6 @@ export class AppendOnlyHelixWriter {
           );
         }
       } else {
-        const result = await this.appendEdge(entry);
         if (result.inserted) {
           totalEdges += 1;
           edgeCounts[entry.edgeLabel] = (edgeCounts[entry.edgeLabel] ?? 0) + 1;

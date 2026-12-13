@@ -15,7 +15,8 @@ import {
   createNodeTextIndex,
   dropNodeTextIndex as dropNodeTextIndexOnServer,
   recreateNodeTextIndex as recreateNodeTextIndexOnServer,
-  type NodeTextIndexSpec
+  type NodeTextIndexSpec,
+  type TextIndexActivationControl
 } from "./text-index.js";
 import type { ScalarPropertyValue } from "./text-span.js";
 
@@ -147,6 +148,7 @@ export interface HelixClientOptions {
   readonly env?: HelixEnv;
   readonly fetchImpl?: typeof fetch;
   readonly timeoutMs?: number;
+  readonly textIndexActivation?: TextIndexActivationControl;
 }
 
 export class HelixClient {
@@ -155,6 +157,7 @@ export class HelixClient {
   private readonly env: HelixEnv;
   private readonly fetchImpl: typeof fetch;
   private readonly timeoutMs: number;
+  readonly textIndexActivation: TextIndexActivationControl;
 
   constructor(options: HelixClientOptions) {
     const parsed = parseBaseUrl(options.url);
@@ -163,6 +166,8 @@ export class HelixClient {
     this.env = options.env ?? process.env;
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch;
     this.timeoutMs = options.timeoutMs ?? 15_000;
+    const deadline = this.env.CESTUS_HELIX_INDEX_WAIT_MS;
+    this.textIndexActivation = options.textIndexActivation ?? (deadline === undefined ? {} : { timeoutMs: Number(deadline) });
   }
 
   assertWritePreconditions(): void {
@@ -482,17 +487,17 @@ export class HttpHelixGraphTransport implements HelixGraphTransport {
   }
 
   async ensureNodeTextIndex(spec: NodeTextIndexSpec): Promise<void> {
-    await createNodeTextIndex(this.client, spec);
+    await createNodeTextIndex(this.client, spec, this.client.textIndexActivation);
   }
 
   dropNodeTextIndex(spec: NodeTextIndexSpec): Promise<void> {
     this.assertWritePreconditions();
-    return dropNodeTextIndexOnServer(this.client, spec);
+    return dropNodeTextIndexOnServer(this.client, spec, this.client.textIndexActivation);
   }
 
   recreateNodeTextIndex(spec: NodeTextIndexSpec): Promise<void> {
     this.assertWritePreconditions();
-    return recreateNodeTextIndexOnServer(this.client, spec);
+    return recreateNodeTextIndexOnServer(this.client, spec, this.client.textIndexActivation);
   }
 
   close(): Promise<void> {

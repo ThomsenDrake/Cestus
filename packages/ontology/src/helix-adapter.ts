@@ -152,7 +152,12 @@ export function computeLedgerLogDigest(events: readonly KnowledgeEvent[]): Conte
 }
 
 export async function planHelixReplayFromLedger(
-  input: PlanHelixReplayInput
+  input: PlanHelixReplayInput,
+  checkpoint?: {
+    readonly revision: number;
+    readonly extractions: ReadonlyMap<string, StoredHelixNode>;
+    readonly verifyOriginals: boolean;
+  }
 ): Promise<HelixReplayPlan> {
   const events: KnowledgeEvent[] = [];
   for (const candidate of input.events) {
@@ -244,6 +249,8 @@ export async function planHelixReplayFromLedger(
   }
 
   const passageStableKeys = new Set<string>();
+  const passageCounts = new Map<string, number>();
+  const checkpointEvents = checkpoint ? new Set(events.slice(0, checkpoint.revision).map(event => event.id)) : undefined;
   const contentHashByEvidenceId = new Map<string, ContentHash>();
   const orderedEvidenceIds = [...ingestedByEvidenceId.keys()].sort((a, b) => a.localeCompare(b));
   for (const evidenceId of orderedEvidenceIds) {
@@ -255,7 +262,8 @@ export async function planHelixReplayFromLedger(
     contentHashByEvidenceId.set(evidenceId, contentHash);
 
     // Verify canonical evidence bytes match the ledger contentHash when blobStore is provided.
-    if (input.blobStore !== undefined) {
+    if (input.blobStore !== undefined && (!checkpoint ||
+      (checkpoint.verifyOriginals && !checkpointEvents?.has(ingested.id)))) {
       await input.blobStore.get(contentHash);
     }
 
@@ -373,6 +381,26 @@ export async function planHelixReplayFromLedger(
     // Historical passages remain canonical citation targets; the workspace shows the latest completion.
     completed.sort((a, b) => a.ordinal - b.ordinal);
     for (const extraction of completed) {
+      const extractionStableKey = `extraction:${evidenceId}:${extraction.event.payload.parseJobId}`;
+      const stored = checkpoint && extraction.ordinal < checkpoint.revision
+        ? checkpoint.extractions.get(extractionStableKey) : undefined;
+      if (checkpoint && extraction.ordinal < checkpoint.revision) {
+        const props = stored?.properties;
+        const count = props?.passageCount;
+        const status = props?.extractionStatus;
+        if (props?.authorityId !== extraction.event.id || props.contentHash !== contentHash ||
+          props.extractionHash !== extraction.event.payload.outputHash || typeof count !== "number" ||
+          !Number.isSafeInteger(count) || count < 0 ||
+          (status !== "unextracted" && status !== "extracted" && status !== "partial") ||
+          props.unextracted !== (count === 0) || (status === "unextracted") !== (count === 0)) {
+          throw new HelixAppendOnlyError("Watermarked extraction metadata is missing or inconsistent; rebuild the projection.");
+        }
+        passageCount = count;
+        extractionStatus = status;
+        unextracted = count === 0;
+        passageCounts.set(extractionStableKey, count);
+        continue;
+      }
       let artifact: ExtractionArtifact | undefined;
       if (
         extraction.event.payload.outputMediaType === extractionMediaType &&
@@ -404,7 +432,6 @@ export async function planHelixReplayFromLedger(
         unextracted = true;
       }
 
-      const extractionStableKey = `extraction:${evidenceId}:${extraction.event.payload.parseJobId}`;
       entries.push({
         kind: "node",
         label: "ExtractionRecord",
@@ -690,7 +717,9 @@ export async function planHelixReplayFromLedger(
     applyVersion2KnowledgeProjection({
       entries,
       events,
-      passageStableKeys,
+      passageExists: (evidenceId, extractionId, passageIndex) =>
+        passageStableKeys.has(helixPassageStableKey(evidenceId, extractionId, passageIndex)) ||
+        passageIndex < (passageCounts.get(`extraction:${evidenceId}:${extractionId}`) ?? 0),
       contentHashByEvidenceId,
       entityLabels
     });
@@ -749,26 +778,40 @@ export function syncLedgerToHelix(input: SyncHelixInput): Promise<HelixSyncResul
 }
 
 async function applyLedgerToHelix(input: SyncHelixInput): Promise<HelixSyncResult> {
-  const plan = await planHelixReplayFromLedger(input);
   const writer = createCestusHelixWriter(input.transport, input.databaseName);
   const current = await writer.readLatestWatermark();
+  const events = input.events as readonly KnowledgeEvent[];
+  const prefix = current ? events.slice(0, current.revision) : [];
   if (current !== undefined) {
-    const prefix = (input.events as readonly KnowledgeEvent[]).slice(0, current.revision);
+    if (current.revision > events.length) throw new HelixAppendOnlyError("Helix watermark is ahead of the ledger.");
     assertHelixWatermarkCurrent(input.databaseName, ledgerWatermarkFromEvents(prefix), current);
   }
   if (await writer.findNodeByStableKey(investigativeProjectionLabel, "investigative:v1")) {
     throw new HelixAppendOnlyError("Helix producer identity changes require an explicit ledger rebuild.");
   }
 
-  const reconcilesVisibility = plan.hiddenEvidenceIds.length > 0 &&
-    (current === undefined || input.events.slice(current.revision).some((event) =>
-      (event as KnowledgeEvent).type === "evidence.quarantined" || (event as KnowledgeEvent).type === "evidence.tombstoned"));
-  const previous = reconcilesVisibility || current === undefined || current.revision === plan.ledgerEventCount ? undefined
-    : await planHelixReplayFromLedger({ ...input, events: input.events.slice(0, current.revision) });
+  if (current?.revision === events.length) {
+    return Object.freeze({
+      databaseName: input.databaseName, endpoint: input.transport.endpoint, ledgerEventCount: events.length,
+      lastEventId: events.at(-1)?.id ?? null, nodesInserted: 0, nodesSuperseded: 0, edgesInserted: 0, documents: []
+    });
+  }
+  const visibilityChanged = events.slice(prefix.length).some(event =>
+    event.type === "evidence.quarantined" || event.type === "evidence.tombstoned");
+  if (input.incrementalOnly && visibilityChanged)
+    throw new HelixAppendOnlyError("Helix visibility changes require an explicit ledger rebuild.");
+  const revision = current?.revision ?? 0;
+  const checkpoint = current && !visibilityChanged ? {
+    revision,
+    extractions: new Map(prefix.some(event => event.type === "ingestion.parse.completed")
+      ? (await writer.findNodesByLabel("ExtractionRecord")).map(node => [node.stableKey, node] as const) : [])
+  } : undefined;
+  const plan = await planHelixReplayFromLedger(input, checkpoint && { ...checkpoint, verifyOriginals: true });
+  const previous = checkpoint && await planHelixReplayFromLedger({ ...input, events: prefix }, { ...checkpoint, verifyOriginals: false });
   if (previous !== undefined && await replayRequiresRebuild(writer, previous, plan)) {
     throw new HelixAppendOnlyError("Helix projection changes require an explicit ledger rebuild.");
   }
-  if (reconcilesVisibility) {
+  if (plan.hiddenEvidenceIds.length > 0 && (current === undefined || visibilityChanged)) {
     if (input.incrementalOnly) {
       throw new HelixAppendOnlyError("Helix visibility changes require an explicit ledger rebuild.");
     }
@@ -785,24 +828,13 @@ async function applyLedgerToHelix(input: SyncHelixInput): Promise<HelixSyncResul
     });
   }
 
-  let nodesInserted = 0;
-  let nodesSuperseded = 0;
-  let edgesInserted = 0;
-  for (const entry of plan.entries) {
-    if (entry.kind === "node") {
-      const res = await writer.appendNode(entry);
-      if (res.inserted) nodesInserted += 1;
-      if (res.superseded) nodesSuperseded += 1;
-    } else if (entry.kind === "text-span") {
-      const res = await writer.appendTextSpan(entry);
-      if (res.inserted) nodesInserted += 1;
-      if (res.superseded) nodesSuperseded += 1;
-    } else {
-      const res = await writer.appendEdge(entry);
-      if (res.inserted) edgesInserted += 1;
-    }
-  }
-  await writer.ensureTextIndexes();
+  const priorEntries = new Map(previous?.entries.map(entry => [replayKey(entry), JSON.stringify(entry)]));
+  const delta = plan.entries.filter(entry => priorEntries.get(replayKey(entry)) !== JSON.stringify(entry));
+  const writes = await writer.writeBatch(delta);
+  const nodesInserted = writes.filter((write, i) => write.inserted && delta[i]?.kind !== "edge").length;
+  const nodesSuperseded = writes.filter(write => write.superseded).length;
+  const edgesInserted = writes.filter((write, i) => write.inserted && delta[i]?.kind === "edge").length;
+  if (!current || delta.some(entry => entry.kind === "text-span")) await writer.ensureTextIndexes();
   await writer.appendWatermark(plan.watermark);
 
   return Object.freeze({

@@ -108,7 +108,7 @@ describe("Helix-backed ontology HTTP routes (Milestone 2)", () => {
         CESTUS_WORKSPACE_ROOT: rootDir,
         CESTUS_LOCAL_AUTH_TOKEN: "synthetic-token",
         CESTUS_HELIX_URL: "http://127.0.0.1:6969",
-        CESTUS_HELIX_PRIMARY_READS: "1"
+        CESTUS_HELIX_PRIMARY_READS: "0"
       }
     });
     activeServer = await startLocalRuntimeServer({
@@ -560,6 +560,7 @@ describe.runIf(Boolean(liveHelixUrl))("Milestone 2 live HelixDB end-to-end", () 
     await api("/api/ingestion/sources", {
       sourceCollectionId: "src_live_001",
       label: "Live Synthetic Agency",
+      producer: { agencyId: "agency_live_synthetic", name: "Live Synthetic Agency" },
       rootUri: pathToFileURL(sourceRoot).href,
       sourceRoot
     });
@@ -607,11 +608,23 @@ describe.runIf(Boolean(liveHelixUrl))("Milestone 2 live HelixDB end-to-end", () 
       url: liveHelixUrl!,
       env: { DO_NOT_TRACK: "1", HELIX_TELEMETRY_LEVEL: "off" }
     });
+    const timings = { unchangedMs: 0, oneEventDeltaMs: 0, rebuildMs: 0 };
     try {
+      const unchangedStarted = performance.now();
+      const unchanged = await syncLedgerToHelix({
+        transport: liveTransportForUpdate,
+        databaseName: dbName,
+        events: await mountedLive.workspace.ledger.readAll(),
+        blobStore: { get: async () => { throw new Error("Unchanged live sync read an original."); } },
+        derivativeStore: { get: async () => { throw new Error("Unchanged live sync read a derivative."); } }
+      });
+      timings.unchangedMs = performance.now() - unchangedStarted;
+      expect(unchanged).toMatchObject({ nodesInserted: 0, nodesSuperseded: 0, edgesInserted: 0 });
       const runtime = createIngestionRuntime({
         mountedWorkspace: mountedLive.workspace,
         actor: { id: "operator_live", kind: "human", label: "Live M2 Investigator" },
         afterLedgerCommit: async (workspace) => {
+          const started = performance.now();
           const synced = await syncLedgerToHelix({
             transport: liveTransportForUpdate,
             databaseName: dbName,
@@ -619,6 +632,7 @@ describe.runIf(Boolean(liveHelixUrl))("Milestone 2 live HelixDB end-to-end", () 
             blobStore: workspace.blobStore,
             derivativeStore: workspace.derivativeStore
           });
+          timings.oneEventDeltaMs = performance.now() - started;
           return {
             ok: true,
             stale: false,
@@ -646,7 +660,7 @@ describe.runIf(Boolean(liveHelixUrl))("Milestone 2 live HelixDB end-to-end", () 
     expect(workspaceAfterLabelUpdate.documents).toHaveLength(2);
     expect(
       workspaceAfterLabelUpdate.documents.every(
-        (doc: { agencyName?: string }) => doc.agencyName === "Live Corrected Sheriff's Office"
+        (doc: { agencyName?: string }) => doc.agencyName === "Live Synthetic Agency"
       )
     ).toBe(true);
 
@@ -663,6 +677,7 @@ describe.runIf(Boolean(liveHelixUrl))("Milestone 2 live HelixDB end-to-end", () 
       await transport.dropDatabase(dbName);
       await api("/api/ontology/workspace", undefined, 503);
 
+      const started = performance.now();
       const rebuild = await runNodeWorkspaceOperation({
         command: "projection rebuild",
         argv: [
@@ -676,7 +691,9 @@ describe.runIf(Boolean(liveHelixUrl))("Milestone 2 live HelixDB end-to-end", () 
           dbName
         ]
       });
-      expect(rebuild.status).toBe("ready");
+      timings.rebuildMs = performance.now() - started;
+      expect(rebuild.status, JSON.stringify(rebuild)).toBe("ready");
+      process.stderr.write(`Isolated Helix synthetic fixture timings (ms): ${JSON.stringify(timings)}\n`);
 
       const workspaceAfter = await api("/api/ontology/workspace");
       expect(workspaceAfter.documents).toHaveLength(2);
@@ -687,7 +704,7 @@ describe.runIf(Boolean(liveHelixUrl))("Milestone 2 live HelixDB end-to-end", () 
       expect(originalDoc.contentHash).toBe(expectedHash);
       expect(
         workspaceAfter.documents.every(
-          (doc: { agencyName?: string }) => doc.agencyName === "Live Corrected Sheriff's Office"
+          (doc: { agencyName?: string }) => doc.agencyName === "Live Synthetic Agency"
         )
       ).toBe(true);
 

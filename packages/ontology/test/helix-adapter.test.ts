@@ -209,6 +209,10 @@ describe("ontology helix adapter", () => {
       sourceCollectionId: "src_seminole",
       importBatchId: "imp_001"
     });
+    const noRead = { get: async () => { throw new Error("Unchanged sync read a blob."); } };
+    await expect(syncLedgerToHelix({
+      transport, databaseName: "ws_test", events, blobStore: noRead, derivativeStore: noRead
+    })).resolves.toMatchObject({ nodesInserted: 0, edgesInserted: 0, ledgerEventCount: events.length });
 
     const dto = await readOntologyWorkspaceFromHelix({
       transport,
@@ -612,9 +616,9 @@ describe("ontology helix adapter", () => {
       transport,
       databaseName: "ws_osceola",
       events: await ledger.readAll(),
-      blobStore
+      blobStore: { get: async () => { throw new Error("A one-event delta read a historical blob."); } }
     });
-    expect(sync3.nodesSuperseded).toBe(0);
+    expect(sync3).toMatchObject({ nodesInserted: 0, nodesSuperseded: 0, edgesInserted: 0, lastEventId: labelUpdated.id });
 
     const writer = createCestusHelixWriter(transport, "ws_osceola");
     const agencyNode = await writer.findNodeByStableKey("Agency", "agency:agency_osceola_county");
