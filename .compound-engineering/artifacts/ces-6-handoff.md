@@ -7,7 +7,7 @@
 | PR | Base at review | Head / reviewed snapshot |
 | --- | --- | --- |
 | [#96](https://github.com/ThomsenDrake/Cestus/pull/96) — M1 | `main` @ `299a74e2dd787b814ffb45bfb708786c30e101b5` | Reviewed `ecb1869a3805fa2667269f7c52fff7c21d52e020`; triage head `fb3e4ffc1bb8fc5461108ee2529922e24046f5da` |
-| [#97](https://github.com/ThomsenDrake/Cestus/pull/97) — M2 | #96 @ `fb3e4ffc1bb8fc5461108ee2529922e24046f5da` | Audited `33452523235ffe9c7b935aca8cf4cc5368063bad`; original base incorporated in `2b515ead`, reviewed base in `ec27c3b7`; verified code head `ff01ee3d` |
+| [#97](https://github.com/ThomsenDrake/Cestus/pull/97) — M2 | #96 @ `fb3e4ffc1bb8fc5461108ee2529922e24046f5da` | Audited `33452523235ffe9c7b935aca8cf4cc5368063bad`; reviewed base incorporated in `ec27c3b7`; independently reviewed `95e811d1`; triage code head `7d6b71da` |
 
 [#76](https://github.com/ThomsenDrake/Cestus/pull/76) stays open until the replacement grounding engine is on main. [#54](https://github.com/ThomsenDrake/Cestus/pull/54) is a separate draft upstream audit, not permission to post upstream.
 
@@ -56,6 +56,23 @@ Finding IDs use the prefix `{SEC|BUG}_pr-review-job-d93d68ac10b7450f8cae7ea31256
 | BUG 0005 | 4904311775 | Needs Drake with BUG 0004: a header-only snapshot has no stored table identity today; reporting verified removals needs separately stored, provenance-bound headers rather than assuming any empty extraction is a valid snapshot. |
 | BUG 0006 | 4904311841 | Fixed in `ed6db4c9`: reject blank key components before diffing. |
 | BUG 0007 | 4904311934 | Needs Drake with BUG 0004: a cleared cell is not a proposed fact. Decide whether to record it as a source-change notice or support a human-reviewed withdrawal proposal; never auto-withdraw. |
+
+### #97 independent review at `95e811d1`
+
+Finding IDs use `<SEC|BUG>_pr-review-job-ec5fa63bfc1042168a2955477ee4ae36_<suffix>`. All eight reproduced or were verified against reachable code; none dismissed or escalated.
+
+| Finding | PR comment ID | Disposition |
+| --- | ---: | --- |
+| SEC 0001 | 4904478827 | Fixed in `ffc8f498`, `16d30741`: screen extraction answers against the actual transfer credential and the secret scanner; keep exact raw bytes only for windows contributing proposal provenance. |
+| SEC 0002 | 4904478915 | Fixed in `0aeba3ee`, `4afe4b26`: bind the strict response schema in the approved manifest; stale or pre-binding queued extractions need a new preview and approval before transfer. Completed historical results remain readable. |
+| BUG 0001 | 4904478319 | Fixed in `081c6d9e`, `fbd6fbc7`: transient CLI requests do not run interrupted-job recovery; server startup still does. |
+| BUG 0002 | 4904478386 | Fixed in `adf01ea8`, `3f2242bd`: allow the 160 events needed for an atomic 80-entity review while retaining the serialized batch byte limit. |
+| BUG 0003 | 4904478457 | Fixed in `4afe4b26`, `1ed60c84`: pack the serialized passage including the locator, brackets and commas. |
+| BUG 0004 | 4904478576 | Fixed in `d2829654`: validate completed provider proposals with their recorded vocabulary; retain the original schema ID and the usual current-revision and source gates. |
+| BUG 0005 | 4904478655 | Fixed in `bd93e958`: an explicit extraction start offset must match; no fallback to an occurrence elsewhere. |
+| BUG 0006 | 4904478728 | Fixed in `7d6b71da`: check dollar qualification at the cited span in both extraction and ledger validation; offset-free citations keep the conservative all-matches check. |
+
+Node `v26.14.0`: eight targeted suites passed (263 tests). `NODE_OPTIONS=--max-old-space-size=8192 npm run verify` passed: typecheck, 315 test files / 4953 tests passed (3 files / 27 tests skipped), assurance, Helix harness (stale watermark refused), and UI build. UI not visually checked.
 
 ## Approval boundaries
 
