@@ -1,11 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, rename, rm, rmdir, writeFile } from "node:fs/promises";
+import { mkdir, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative } from "node:path";
 import { HttpHelixGraphTransport } from "../../helix-contrib/src/index.js";
 import { FileBlobStore } from "../../ontology/src/blob-store.js";
 import { validateKnowledgeEvent, type KnowledgeEvent } from "../../ontology/src/contracts.js";
-import { WORKSPACE_HELIX_WRITE_LOCK } from "../../ontology/src/helix-adapter.js";
+import { acquireWorkspaceHelixWriteLock } from "../../ontology/src/helix-workspace-lock.js";
 import {
   checkBackupManifest,
   createHelixProjectionBuilder,
@@ -94,9 +94,9 @@ export async function runNodeWorkspaceOperation(
       });
     case "projection rebuild": {
       const projectionName = options.projectionName ?? "workspace";
-      const lock = projectionName === "helix" || projectionName === "ontology-helix"
-        ? join(layout.layout.projectionRoot, WORKSPACE_HELIX_WRITE_LOCK) : undefined;
-      let lockAcquired = false;
+      const needsLock = projectionName === "helix" || projectionName === "ontology-helix";
+      const { projectionRoot } = layout.layout;
+      let releaseLock: (() => Promise<void>) | undefined;
       try {
         const resolvedBuilder = resolveProjectionBuilder({
           projectionName,
@@ -113,11 +113,10 @@ export async function runNodeWorkspaceOperation(
             eventReader,
             builder: resolvedBuilder.builder,
             rebuildId: options.rebuildId ?? generatedRebuildId(),
-            ...(lock === undefined ? {} : {
+            ...(needsLock ? {
               acquireLock: async () => {
                 try {
-                  await mkdir(lock, { mode: 0o700 });
-                  lockAcquired = true;
+                  releaseLock = await acquireWorkspaceHelixWriteLock(projectionRoot);
                 } catch (error) {
                   const code = (error as NodeJS.ErrnoException).code;
                   if (code !== "EEXIST" && code !== "ENOENT") throw error;
@@ -133,13 +132,13 @@ export async function runNodeWorkspaceOperation(
                   };
                 }
               }
-            })
+            } : {})
           });
         } finally {
           await resolvedBuilder.close?.();
         }
       } finally {
-        if (lock && lockAcquired) await rmdir(lock);
+        await releaseLock?.();
       }
     }
     case "diagnostics inspect": {

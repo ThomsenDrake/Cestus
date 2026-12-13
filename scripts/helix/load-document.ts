@@ -15,7 +15,6 @@ import {
 import { FileBlobStore } from "../../packages/ontology/src/blob-store.js";
 import {
   readOntologyWorkspaceFromHelix,
-  finishHelixCliWriteOnInterrupt,
   syncLedgerToHelix
 } from "../../packages/ontology/src/helix-adapter.js";
 import { SQLiteEventLedger } from "../../packages/ontology/src/sqlite-event-ledger.js";
@@ -174,14 +173,14 @@ async function main(): Promise<void> {
         mountedWorkspace,
         actor: { id: options.approvedBy, kind: "human", label: "T5600 Operator" },
         afterLedgerCommit: async (workspace) => {
-          const synced = await finishHelixCliWriteOnInterrupt(() => syncLedgerToHelix({
+          const synced = await syncLedgerToHelix({
             transport,
             databaseName,
             ledger: workspace.ledger,
             projectionRoot: mounted.workspace.paths.projectionRoot,
             blobStore: workspace.blobStore,
             derivativeStore: workspace.derivativeStore
-          }));
+          });
           return {
             ok: true,
             stale: false,
