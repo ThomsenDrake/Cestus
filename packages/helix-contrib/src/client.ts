@@ -526,7 +526,6 @@ export class HttpHelixGraphTransport implements HelixGraphTransport {
         `Target node (${input.toLabel}:${input.toStableKey}) not found when inserting edge ${input.edgeLabel}.`
       );
     }
-    // SDK 3.2.0 types addE as a node stream; always re-read the created edge by stableKey.
     const stored = await this.findEdge(input.databaseName, input.edgeLabel, input.stableKey);
     if (stored === undefined) {
       throw new HelixClientError(
