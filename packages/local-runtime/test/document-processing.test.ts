@@ -1329,6 +1329,27 @@ it("plans one approved corpus large enough for 2621 passages without raising the
   expect("maxOutputTokens" in preview.manifest && preview.manifest.maxOutputTokens).toBe(32768);
 });
 
+it("charges repeated workbook locator bytes to the approved corpus windows", async () => {
+  const f = await fixture();
+  const base = await f.dependencies.resolveSelection(selection);
+  const passages = Array.from({ length: 24 }, (_, index) => ({
+    index, text: `Row ${index}`, locator: {
+      kind: "spreadsheet-row", headers: Array.from({ length: 20 }, (_, column) => `Column ${column} ${"h".repeat(60)}`),
+      cells: Array.from({ length: 20 }, () => "v".repeat(30))
+    }
+  }));
+  const service = createDocumentProcessingService({
+    ...f.dependencies,
+    resolveSelection: async requested => ({ ...base, passages: requested.passageIndexes.map(index => passages[index]!) }),
+    resolveCorpus: async () => ({ ...base, passages })
+  });
+  const preview = await service.previewCorpus({ evidenceId: selection.evidenceId, extractionId: selection.extractionId, budgetUsd: 40 }, actor);
+  const windows = preview.manifest.windows!;
+  expect(windows.length).toBeGreaterThan(1);
+  expect(windows.flatMap(window => window.selection.passageIndexes)).toEqual(passages.map(passage => passage.index));
+  expect(windows.every(window => Buffer.byteLength(JSON.stringify(window.resolved.passages)) <= 32768)).toBe(true);
+});
+
 it("does not dispatch approved context when an accepted entity is no longer export eligible", async () => {
   const f = await fixture();
   let eligible = true;
