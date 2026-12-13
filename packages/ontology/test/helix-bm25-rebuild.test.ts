@@ -2,7 +2,7 @@ import type { ReadBatch } from "@helix-db/helix-db";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   HelixTextIndexError,
   InMemoryHelixGraphTransport,
@@ -109,7 +109,13 @@ describe("passage retrieval across projection rebuild", () => {
       queryHelixPassagesByBm25(client, { databaseName, query: "task force" })
     ).rejects.toMatchObject({ name: "HelixTextIndexError", code: "index_not_found" });
 
+    const recreateIndex = vi.spyOn(transport, "recreateNodeTextIndex");
+    const insertNode = vi.spyOn(transport, "insertNode");
+    recreateIndex.mockRejectedValueOnce(new Error("Index activation failed"));
+    await expect(rebuildHelixFromLedger(input)).rejects.toThrow("Index activation failed");
+    expect(insertNode).not.toHaveBeenCalled();
     const rebuild1 = await rebuildHelixFromLedger(input);
+    expect(recreateIndex.mock.invocationCallOrder[1]).toBeLessThan(insertNode.mock.invocationCallOrder[0]!);
     const contains1 = await queryHelixPassages(client, { databaseName, terms: ["287(g)"] });
     const bm251 = await queryHelixPassagesByBm25(client, { databaseName, query: "task force" });
     expect(contains1.hits.map((hit) => hit.passageId)).toEqual(["passage:ev_statute:parse_ev_statute:0"]);
