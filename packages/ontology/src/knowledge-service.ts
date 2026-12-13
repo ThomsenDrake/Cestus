@@ -185,7 +185,12 @@ export class KnowledgeService {
         ...buildGraphProjection(events).knowledge,
         workspaceId: this.options.workspaceId,
       };
-    const filtered = await this.readableEvents(events, actor);
+    return this.readCandidateProjection(events, actor, events.length);
+  }
+  async readCandidateProjection(
+    events: KnowledgeEvent[], actor: ActorRef, revision: number,
+  ): Promise<KnowledgeWorkspaceDto> {
+    const filtered = await this.readableEvents(events, actor, revision);
     const allowedAssertions = new Set(filtered.flatMap(event => event.type === "knowledge.proposed" ? [event.payload.assertionId] : []));
     const dto = buildGraphProjection(filtered).knowledge;
     const entities = new Set(dto.entities.map((e) => e.entityId));
@@ -206,7 +211,7 @@ export class KnowledgeService {
     return {
       ...dto,
       workspaceId: this.options.workspaceId,
-      revision: events.length,
+      revision,
     };
   }
   async readLegacy(actor: ActorRef) {
@@ -214,7 +219,7 @@ export class KnowledgeService {
     const filtered = await this.readableEvents(events, actor);
     return { ...buildOntologyWorkspaceReadDto(filtered), sourceHighWaterMark: events.length };
   }
-  private async readableEvents(events: KnowledgeEvent[], actor: ActorRef): Promise<KnowledgeEvent[]> {
+  private async readableEvents(events: KnowledgeEvent[], actor: ActorRef, revision = events.length): Promise<KnowledgeEvent[]> {
     actorRefSchema.parse(actor);
     if (actor.kind !== "human")
       throw new KnowledgeCommandError(
@@ -248,7 +253,7 @@ export class KnowledgeService {
         }
       }
     }
-    if ((await this.options.ledger.readAll()).length !== events.length)
+    if ((await this.options.ledger.readAll()).length !== revision)
       throw new ConcurrencyConflictError(
         "Knowledge read changed during authority validation; retry.",
       );

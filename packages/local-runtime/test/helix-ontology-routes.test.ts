@@ -3,7 +3,7 @@ import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   HttpHelixGraphTransport,
   InMemoryHelixGraphTransport,
@@ -13,6 +13,7 @@ import { createPortableIngestionMountResolver } from "../../ingestion/src/portab
 import { createIngestionRuntime } from "../../ingestion/src/runtime.js";
 import { FileBlobStore } from "../../ontology/src/blob-store.js";
 import { rebuildHelixFromLedger, syncLedgerToHelix } from "../../ontology/src/helix-adapter.js";
+import { KnowledgeService } from "../../ontology/src/knowledge-service.js";
 import { SQLiteEventLedger } from "../../ontology/src/sqlite-event-ledger.js";
 import { createPortableWorkspace } from "../../workspace/src/index.js";
 import { runNodeWorkspaceOperation } from "../../workspace-ops/src/node-runner.js";
@@ -308,7 +309,11 @@ describe("Helix-backed ontology HTTP routes (Milestone 2)", () => {
       action: "review", reviews: [{ assertionId: proposal.assertionId, proposalEventId: queue.proposals[0].proposalEventId,
         action: "accept", rationale: "Verified literal facility name.", entityId: "ent_facility" }]
     })).toMatchObject({ helixSync: { ok: true } });
+    const fullAuthorityRead = vi.spyOn(KnowledgeService.prototype, "read");
     const accepted = await api("/api/ontology/knowledge");
+    await api("/api/investigation");
+    expect(fullAuthorityRead).not.toHaveBeenCalled();
+    fullAuthorityRead.mockRestore();
     expect(accepted.proposals).toEqual([expect.objectContaining({ reviewState: "accepted" })]);
     expect(accepted.entities).toEqual([expect.objectContaining({ entityId: "ent_facility" })]);
     hideCitations = true;
