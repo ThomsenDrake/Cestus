@@ -212,17 +212,27 @@ export async function resolveExternalDocumentSelection(workspace: MountedWorkspa
   const content = await readEvidenceContent(workspace, actor, selection.evidenceId, selection.extractionId);
   if (!content.extraction || !content.extractionHash) throw new EvidenceContentError(409, "A completed extraction is required.");
   const events = await workspace.ledger.readAll();
-  authorizeEvidence(events, selection.evidenceId, actor);
-  const governance = buildGovernanceProjection(events).evidenceGovernance.get(selection.evidenceId);
-  const publicSafe = governance?.currentTags.get("public_safe");
-  // knowledge.local_extraction.authorized is intentionally not read here.
-  // A workspace local-only policy never turns non-public evidence into public_safe
-  // and never authorizes this external selection.
-  if (publicSafe?.status !== "active" || publicSafe.source !== "human" || !events.some(event => event.id === publicSafe.eventId && event.type === "evidence.governance.reviewed") || restrictedExportTags.some(tag => governance?.currentTags.get(tag)?.status === "active")) throw new EvidenceContentError(403, "Review this evidence as public_safe and resolve restricted classifications before external processing. A local-only extraction authorization does not grant an external provider.");
+  const authority = externalEvidenceAccess(events, actor)(selection.evidenceId);
   const indexes = selection.passageIndexes;
   if (!indexes.length || indexes.length > 10000 || new Set(indexes).size !== indexes.length || indexes.some(index => !Number.isInteger(index) || index < 0 || !content.extraction!.passages[index])) throw new EvidenceContentError(400, "Select exact existing passages.");
-  const policyEvents = events.filter(event => ("evidenceId" in event.payload && event.payload.evidenceId === selection.evidenceId) || event.type === "governance.policy.installed");
-  return { provenanceEventIds: content.provenanceEventIds, ...coverageMetadata(content.extraction), evidenceId: selection.evidenceId, extractionId: selection.extractionId, sourceHash: content.item.contentHash as Hash, extractionHash: content.extractionHash, policyRevision: hash(JSON.stringify({ policy: activeGovernancePolicyRef(events), events: policyEvents.map(event => event.id) })), classification: "public_safe" as const, classificationEventId: publicSafe.eventId, reviewEventId: publicSafe.eventId, passages: indexes.map(index => ({ index, text: content.extraction!.passages[index]!.text, locator: content.extraction!.passages[index]!.locator })) };
+  return { provenanceEventIds: content.provenanceEventIds, ...coverageMetadata(content.extraction), evidenceId: selection.evidenceId, extractionId: selection.extractionId, sourceHash: content.item.contentHash as Hash, extractionHash: content.extractionHash, ...authority, passages: indexes.map(index => ({ index, text: content.extraction!.passages[index]!.text, locator: content.extraction!.passages[index]!.locator })) };
+}
+
+export function externalEvidenceAccess(events: readonly KnowledgeEvent[], actor: ActorRef) {
+  const access = evidenceAccess(events);
+  const governance = buildGovernanceProjection(events).evidenceGovernance;
+  const reviewed = new Set(events.filter(event => event.type === "evidence.governance.reviewed" && event.context.actor.kind === "human").map(event => event.id));
+  const policy = activeGovernancePolicyRef(events);
+  return (evidenceId: string) => {
+    access.authorize(evidenceId, actor);
+    const tags = governance.get(evidenceId)?.currentTags;
+    const publicSafe = tags?.get("public_safe");
+    if (publicSafe?.status !== "active" || publicSafe.source !== "human" || !reviewed.has(publicSafe.eventId) || restrictedExportTags.some(tag => tags?.get(tag)?.status === "active")) {
+      throw new EvidenceContentError(403, "Review this evidence as public_safe and resolve restricted classifications before external processing. A local-only extraction authorization does not grant an external provider.");
+    }
+    const policyEvents = events.filter(event => ("evidenceId" in event.payload && event.payload.evidenceId === evidenceId) || event.type === "governance.policy.installed");
+    return { policyRevision: hash(JSON.stringify({ policy, events: policyEvents.map(event => event.id) })), classification: "public_safe" as const, classificationEventId: publicSafe.eventId, reviewEventId: publicSafe.eventId };
+  };
 }
 
 function coverageMetadata(extraction: ExtractionArtifact) {

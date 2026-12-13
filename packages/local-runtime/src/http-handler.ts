@@ -47,7 +47,7 @@ import { handleDocumentProcessingHttpRoute } from "./document-processing-http-ro
 import { resolveCorpusDocument, resolveExternalDocumentSelection } from "./evidence-content.js";
 import type { LocalIngestionRuntimeFactory } from "./ingestion-runtime-factory.js";
 import { createDefaultOperatorStatusProviders } from "./operator-status-providers.js";
-import { handleKnowledgeHttpRoute, createWorkspaceKnowledgeService } from "./knowledge-http-routes.js";
+import { handleKnowledgeHttpRoute, createWorkspaceKnowledgeService, resolveExportableEntityContext } from "./knowledge-http-routes.js";
 import { handleOntologyHttpRoute } from "./ontology-http-routes.js";
 import { handleOperatorStatusRoute } from "./operator-status-routes.js";
 import type { OperatorStatusProviderSet } from "./operator-status.js";
@@ -230,7 +230,7 @@ export function createLocalRuntimeHttpHandler(
       resolveComparison: (caseIds, actor) => resolveCaseComparison(mount.workspace, actor, caseIds, readKnowledge),
       resolveSelection: (selection, actor) => resolveExternalDocumentSelection(mount.workspace, actor, selection),
       resolveCorpus: (input, actor) => resolveCorpusDocument(mount.workspace, actor, input),
-      acceptedEntities: async (actor) => (await createWorkspaceKnowledgeService(mount.workspace).read(actor)).entities.map((entity) => ({ label: entity.canonicalLabel, entityType: entity.entityType })),
+      resolveExportableEntityContext: (actor) => resolveExportableEntityContext(mount.workspace, actor),
       recordProposals: async (proposals, actor, invocationId) => {
         const service = createWorkspaceKnowledgeService(mount.workspace);
         for (let offset = 0; offset < proposals.length; offset += 40) {

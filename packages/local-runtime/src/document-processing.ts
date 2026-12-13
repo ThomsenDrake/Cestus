@@ -10,11 +10,12 @@ import { SecretMaterial, StaticSecretStore } from "../../agent/src/secret-store.
 import { assertAgentSecretSafeText, isAgentSecretSafeText } from "../../agent/src/secret-safety.js";
 import type { ActorRef, AppendableKnowledgeEvent, KnowledgeEvent } from "../../ontology/src/contracts.js";
 import { isConcurrencyConflict, type EventLedger } from "../../ontology/src/event-ledger.js";
+import { containsCredentialShapedEvidenceText } from "../../ontology/src/credential-text.js";
 import {
-  documentProcessingDefaultMaxOutputTokens, documentProcessingFailureDiagnosticSchema, documentSelectionSchema, documentSummaryOutputSchema,
+  documentProcessingDefaultMaxOutputTokens, documentProcessingFailureDiagnosticSchema, documentProcessingTransferWindows, documentSelectionSchema, documentSummaryOutputSchema,
   extractionPromptVersionSchema, knowledgeExtractionOutputSchema, mistralMaxOutputTokens, mistralReasoningEffortSchema,
   type DocumentSelection, type DocumentProcessingFailureDiagnostic, type DocumentProcessingState, type ExtractionPromptVersion,
-  type ResolvedDocumentSelection, type DocumentProcessingManifest, type DocumentProcessingJob, type MistralReasoningEffort, type ProviderConfiguration
+  type ResolvedDocumentSelection, type DocumentProcessingManifest, type DocumentProcessingJob, type ExportableEntityContext, type MistralReasoningEffort, type ProviderConfiguration
 } from "../../ontology/src/document-processing-contracts.js";
 import { findQuotedExactNumbers, investigationVocabulary, knowledgeProposalSchema, type KnowledgeProposal, type KnowledgeValue } from "../../ontology/src/knowledge-contracts.js";
 import { matchGroundedText, matchGroundedValue, matchSourceQuote, usesUSDateOrder, type GroundingNormalization } from "../../ontology/src/knowledge-grounding.js";
@@ -30,7 +31,7 @@ export interface DocumentProcessingOptions {
   /** Production boundary must authorize originals AND extraction using current governance. */
   resolveSelection(selection: DocumentSelection, actor: ActorRef): Promise<ResolvedDocumentSelection>;
   resolveCorpus?(input: { evidenceId: string; extractionId: string }, actor: ActorRef): Promise<ResolvedDocumentSelection>;
-  acceptedEntities?(actor: ActorRef): Promise<{ label: string; entityType: string }[]>;
+  resolveExportableEntityContext?(actor: ActorRef): Promise<ExportableEntityContext[]>;
   recordProposals?(proposals: readonly KnowledgeProposal[], actor: ActorRef, invocationId: string): Promise<void>;
   resolveComparison?: (caseIds: string[] | undefined, actor: ActorRef) => Promise<CaseComparisonContext>;
   afterLedgerCommit?: () => Promise<unknown>;
@@ -254,6 +255,11 @@ export class DocumentProcessingService {
     }
     const requestedPromptVersion = retryPromptVersion ?? parsed.promptVersion;
     const selection = { ...parsed.selection, passageIndexes: [...parsed.selection.passageIndexes].sort((a, b) => a - b) };
+    if (parsed.windowIndexes && (parsed.operation !== "knowledge-extraction.v1" ||
+      JSON.stringify(parsed.windowIndexes[0]) !== JSON.stringify(selection.passageIndexes) ||
+      new Set(parsed.windowIndexes.flat()).size !== parsed.windowIndexes.flat().length)) {
+      throw new Error("Extraction windows must cover distinct passages and start with the selected passages.");
+    }
     const resolved = await this.resolve(selection, actor);
     const destination = await this.configuration(reasoningEffort);
     if (originalMistralEffort !== undefined &&
@@ -279,7 +285,7 @@ export class DocumentProcessingService {
     const schemaSnapshot = extractionPolicy?.schema;
     if (schemaSnapshot && (!this.options.workspaceId || !resolved.provenanceEventIds?.length)) throw new Error("Knowledge extraction requires workspace and source provenance.");
     const promptVersion = requestedPromptVersion ?? (schemaSnapshot ? "knowledge-extraction-prompt.v4" : "knowledge-extraction-prompt.v2");
-    const acceptedEntities = schemaSnapshot && this.options.acceptedEntities ? await this.options.acceptedEntities(actor) : [];
+    const acceptedEntities = schemaSnapshot ? await this.exportableEntityContext(actor) : [];
     const systemPrompt = (comparison ? crossCaseSystemPrompt : schemaSnapshot ? extractionSystemPrompt(schemaSnapshot, promptVersion) : summarySystemPrompt)
       + (acceptedEntities.length ? `\nAccepted entities already in this workspace: ${acceptedEntities.map((entity) => `${entity.entityType}: ${entity.label}`).join("; ")}. Use them when the passage refers to them. Do not accept or merge.` : "");
     const promptBinding = schemaSnapshot ? { promptVersion, promptHash: hash(systemPrompt) } : undefined;
@@ -394,10 +400,12 @@ export class DocumentProcessingService {
     const groundingDiagnostics = () => applied.size ? { appliedGroundingNormalizations: [...applied] } : {};
     const timer = setTimeout(() => { timedOut = true; controller.abort(); }, manifest.timeoutMs);
     try {
-      const beforeTransfer = async () => {
-        await this.revalidate(manifest, actor);
+      const beforeTransfer = async (window?: ReturnType<typeof documentProcessingTransferWindows>[number]) => {
+        const revision = (await this.options.ledger.readAll()).length;
+        await this.revalidate(manifest, actor, window);
         const current = await this.rawJob(invocationId, actor);
         if (current.state !== "running") throw new Error("Invocation is no longer authorized to run.");
+        if ((await this.options.ledger.readAll()).length !== revision) throw new Error("Authority changed immediately before transfer.");
         controller.signal.throwIfAborted();
         submitted = true;
       };
@@ -419,21 +427,22 @@ export class DocumentProcessingService {
           ...(manifest.operation === "knowledge-extraction.v1" ? { jsonSchema: extractionJsonSchema } : {}),
           ...(manifest.destination.mistral ? { adapterVersion: manifest.provider, mistral: manifest.destination.mistral } : {})
         });
-        const texts = manifest.windows && manifest.windows.length > 1 ? manifest.windows.map((window) => window.inputText) : [manifest.inputText];
+        const transfers = documentProcessingTransferWindows(manifest);
         const outputs: { outputText: string; usage: { inputUnits: number; outputUnits: number } }[] = [];
         let cursor = 0;
         let active = 0;
-        await Promise.all(Array.from({ length: Math.min(4, texts.length) }, async () => {
-          while (cursor < texts.length) {
+        await Promise.all(Array.from({ length: Math.min(4, transfers.length) }, async () => {
+          while (cursor < transfers.length) {
             const index = cursor++;
-            const inputText = texts[index]!;
+            const transfer = transfers[index]!;
+            const { inputText } = transfer;
             active += 1;
             if (active > 4) throw new Error("Extraction window concurrency exceeded its bound.");
             try {
               outputs[index] = await abortable(provider.invoke({ invocationId, runId: `run_${invocationId.slice(4)}`, modelFamily: manifest.destination.model,
                 inputArtifactHash: hash(inputText), inputText,
                 credentialRef: { credentialRefId, providerId: "provider_document_processing", kind: "api-key-bearer" },
-                signal: controller.signal, beforeTransfer }), controller.signal);
+                signal: controller.signal, beforeTransfer: () => beforeTransfer(transfer) }), controller.signal);
             } finally { active -= 1; }
           }
         }));
@@ -595,6 +604,7 @@ export class DocumentProcessingService {
     const job = await this.get(invocationId, actor);
     const manifest = await this.manifest(job);
     await this.authorizeJob(job, actor);
+    await this.revalidateEntityContext(manifest, actor);
     return { ...job, manifest };
   }
   /** Abort active transfers; callers must wait for their request handlers before closing the ledger. */
@@ -632,14 +642,34 @@ export class DocumentProcessingService {
       usNumericDateOrder: !!this.options.workspaceId && usesUSDateOrder(events, this.options.workspaceId)
     };
   }
-  private async revalidate(manifest: DocumentProcessingManifest, actor: ActorRef) {
+  private async exportableEntityContext(actor: ActorRef): Promise<ExportableEntityContext[]> {
+    const bounded: ExportableEntityContext[] = [];
+    let bytes = 0;
+    for (const entity of await this.options.resolveExportableEntityContext?.(actor) ?? []) {
+      const entry = `${entity.entityType}: ${entity.label}`;
+      const size = Buffer.byteLength(entry) + (bounded.length ? 2 : 0);
+      if (bytes + size > 4096 || containsCredentialShapedEvidenceText(entry)) continue;
+      bounded.push(entity);
+      bytes += size;
+      if (bounded.length === 50) break;
+    }
+    return bounded;
+  }
+
+  private async revalidateEntityContext(manifest: DocumentProcessingManifest, actor: ActorRef) {
+    if (manifest.operation !== "knowledge-extraction.v1") return;
+    if (JSON.stringify(manifest.acceptedEntities ?? []) !== JSON.stringify(await this.exportableEntityContext(actor))) {
+      throw new Error("Export eligibility or accepted entity context changed. Create and approve a new preview.");
+    }
+  }
+
+  private async revalidate(manifest: DocumentProcessingManifest, actor: ActorRef, window?: ReturnType<typeof documentProcessingTransferWindows>[number]) {
     this.assertHuman(actor);
-    if (manifest.actorId !== actor.id || JSON.stringify(await this.configuration(manifest.reasoningEffort)) !== JSON.stringify(manifest.destination) ||
-      JSON.stringify(await this.resolve(manifest.selection, actor)) !== JSON.stringify(manifest.resolved)) {
+    if (manifest.actorId !== actor.id || JSON.stringify(await this.configuration(manifest.reasoningEffort)) !== JSON.stringify(manifest.destination)) {
       throw new Error("Content, classification, policy, authority or destination changed. Create and approve a new preview.");
     }
-    if (manifest.windows) for (const window of manifest.windows) {
-      if (JSON.stringify(await this.resolve(window.selection, actor)) !== JSON.stringify(window.resolved)) {
+    for (const transfer of window ? [window] : documentProcessingTransferWindows(manifest)) {
+      if (JSON.stringify(await this.resolve(transfer.selection, actor)) !== JSON.stringify(transfer.resolved)) {
         throw new Error("Content, classification, policy, authority or destination changed. Create and approve a new preview.");
       }
     }
@@ -648,6 +678,7 @@ export class DocumentProcessingService {
       if (JSON.stringify(current) !== JSON.stringify(manifest.comparison)) throw new Error("Compared knowledge, evidence or governance changed. Prepare a deliberate scoped rerun.");
     }
     if (manifest.operation === "knowledge-extraction.v1") {
+      await this.revalidateEntityContext(manifest, actor);
       const policy = await this.extractionPolicy();
       if (JSON.stringify(manifest.schemaSnapshot) !== JSON.stringify(policy.schema) || (manifest.usNumericDateOrder === true) !== policy.usNumericDateOrder) {
         throw new Error("Reviewed vocabulary schema or date order changed. Create and approve a new preview.");

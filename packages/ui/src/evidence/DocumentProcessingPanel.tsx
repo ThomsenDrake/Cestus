@@ -1,7 +1,7 @@
 import { KnowledgeDateInterpretations } from "../ontology/KnowledgeDateControls.js";
 import { useEffect, useRef, useState } from "react";
 import type { ExtractionArtifact } from "../../../ontology/src/extraction-contracts.js";
-import { documentProcessingDefaultMaxOutputTokens, mistralMaxOutputTokens,
+import { documentProcessingDefaultMaxOutputTokens, documentProcessingTransferWindows, mistralMaxOutputTokens,
   type DocumentProcessingJob, type DocumentProcessingManifest, type MistralReasoningEffort, type ProviderConfiguration } from "../../../ontology/src/document-processing-contracts.js";
 
 import type { KnowledgeProposal } from "../../../ontology/src/knowledge-contracts.js";
@@ -137,6 +137,7 @@ function ProcessingSelection({ evidenceId, extraction, extractionHash }: Props) 
     setPreview(undefined); setOutput(undefined);
   };
 
+  const transfers = preview ? documentProcessingTransferWindows(preview.manifest) : [];
   return <section aria-label="External document processing" className="space-y-3 rounded border border-[var(--console-line)] p-3">
     <h3 className="font-semibold">External document processing</h3>
     <p>Extract proposed entities, facts, relationships and occurrences for the shared ontology. A completed run remains unreviewed until you import and review its proposals in Ontology.</p>
@@ -179,13 +180,19 @@ function ProcessingSelection({ evidenceId, extraction, extractionHash }: Props) 
       <p className="break-all">Destination: {preview.manifest.provider === "codex-chatgpt.v1" ? "Official Codex / ChatGPT subscription" : preview.manifest.destination.endpoint} · Model: {preview.manifest.destination.model} · Operation: {preview.manifest.operation}</p>
       {preview.manifest.schemaSnapshot && <details><summary>Reviewed extraction vocabulary: {preview.manifest.schemaSnapshot.schemaId}</summary><pre className="whitespace-pre-wrap break-words">{JSON.stringify(preview.manifest.schemaSnapshot, null, 2)}</pre><p>This exact vocabulary snapshot is part of the approved transfer. A vocabulary change requires a fresh preview.</p></details>}
       <ProcessingUsage manifest={preview.manifest} />
-      <p>Timeout: {preview.manifest.timeoutMs / 1000} seconds · Maximum response: {preview.manifest.maxResponseBytes} bytes · One invocation at a time.</p>
+      <p>Timeout: {preview.manifest.timeoutMs / 1000} seconds · Maximum per response: {preview.manifest.maxResponseBytes} bytes · One invocation at a time.</p>
       <p className="break-all text-xs">Original: {preview.manifest.resolved.sourceHash} · Extraction: {preview.manifest.resolved.extractionHash} · Approval manifest: {preview.manifestHash}</p>
       {preview.manifest.resolved.pdfCoverage && <>
         <PdfCoverageNotice coverage={preview.manifest.resolved.pdfCoverage} />
         <p>Only the selected extracted passages and their coverage context will be sent. Original PDF pages and images are not transferred.</p>
       </>}
-      <details><summary>Exact outgoing instructions and content</summary><pre className="whitespace-pre-wrap break-words">{preview.manifest.systemPrompt}</pre><pre className="mt-2 whitespace-pre-wrap break-words">{preview.manifest.inputText}</pre></details>
+      <details><summary>Exact outgoing instructions and content</summary>
+        <pre className="whitespace-pre-wrap break-words">{preview.manifest.systemPrompt}</pre>
+        {transfers.map(({ inputText, resolved }, index) => <div key={index}>
+          {transfers.length > 1 && <h5>Window {index + 1} of {transfers.length} · {resolved.passages.length} passages</h5>}
+          <pre className="mt-2 whitespace-pre-wrap break-words">{inputText}</pre>
+        </div>)}
+      </details>
       <p>Approval covers this exact content, destination, model, operation and limits. Content, authority and policy are checked again immediately before transfer.</p>
       {previewJob?.state === "awaiting_approval" && <button className={button} disabled={busy || hasRunning || !readiness?.ready} onClick={() => void action(async () => { await request("/approve", { manifestHash: preview.manifestHash }); await refresh(); })}>Approve this transfer</button>}
       {previewJob?.state === "queued" && <button className={button} disabled={busy || hasRunning || !readiness?.ready} onClick={() => void run(previewJob)}>Run approved operation</button>}
@@ -247,8 +254,10 @@ function ProcessingUsage({ manifest }: { manifest: DocumentProcessingManifest })
     <details><summary>Mandatory Codex definitions included in the transfer</summary><pre className="whitespace-pre-wrap break-words">{JSON.stringify(manifest.destination.mandatoryTools, null, 2)}</pre><p>The official model requires these definitions. Execution is disabled in the qualified profile; external tools, skills, files, web access and inherited instructions are unavailable. Asynchronous questions are not relayed to a person.</p></details>
     <p className="break-all text-xs">Official CLI {manifest.destination.cliVersion} · {manifest.destination.binaryHash} · Official model catalog {manifest.destination.modelCatalogHash}</p>
   </>;
+  const windows = documentProcessingTransferWindows(manifest);
+  const passageCount = windows.reduce((total, window) => total + window.resolved.passages.length, 0);
   return <>
-    <p>{manifest.resolved.passages.length} passages · {manifest.inputBytes} input bytes including instructions · at most {manifest.inputTokenUpperBound} input tokens and {manifest.maxOutputTokens} output tokens.</p>
+    <p>{passageCount} passages across {windows.length} {windows.length === 1 ? "window" : "windows"} · at most {manifest.inputBytes * windows.length} input bytes including instructions · at most {manifest.inputTokenUpperBound * windows.length} input tokens and {manifest.maxOutputTokens * windows.length} output tokens.</p>
     <p>Maximum estimated cost: ${manifest.maximumEstimatedUsd.toFixed(6)} · Budget: ${manifest.budgetUsd}. {manifest.destination.mistral ? "Published prices" : "Operator-supplied prices"}: ${manifest.destination.inputUsdPerMillion} input / ${manifest.destination.outputUsdPerMillion} output per million tokens. Verify pricing with the provider; actual charges depend on provider accounting.</p>
     {manifest.destination.mistral && <p>Reasoning effort: {manifest.destination.mistral.reasoningEffort}. {manifest.destination.mistral.processingLocation} {manifest.destination.mistral.retention}</p>}
     {manifest.retainRejectedOutput && <p>Retain rejected model answer locally if it passes the storage safety checks. The answer will not be importable.</p>}

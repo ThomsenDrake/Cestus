@@ -6,8 +6,8 @@
 
 | PR | Base at review | Head / reviewed snapshot |
 | --- | --- | --- |
-| [#96](https://github.com/ThomsenDrake/Cestus/pull/96) — M1 | `main` @ `299a74e2dd787b814ffb45bfb708786c30e101b5` | Audited `e4f579757e670e67e178b8853c7586588bbc12b6`; scanner fix `61fb59a12b4fb47be220487583195cbda3a8d735`; the handoff is a subsequent commit |
-| [#97](https://github.com/ThomsenDrake/Cestus/pull/97) — M2 | #96 @ `e4f579757e670e67e178b8853c7586588bbc12b6` | `33452523235ffe9c7b935aca8cf4cc5368063bad`; base branch advances with #96, but M2 still has the old merge base |
+| [#96](https://github.com/ThomsenDrake/Cestus/pull/96) — M1 | `main` @ `299a74e2dd787b814ffb45bfb708786c30e101b5` | `ecb1869a3805fa2667269f7c52fff7c21d52e020` |
+| [#97](https://github.com/ThomsenDrake/Cestus/pull/97) — M2 | #96 @ `ecb1869a3805fa2667269f7c52fff7c21d52e020` | Audited `33452523235ffe9c7b935aca8cf4cc5368063bad`; base incorporated in `2b515eadcefdb5b4526dfbbbb8ca296d2ed9ba55` |
 
 [#76](https://github.com/ThomsenDrake/Cestus/pull/76) stays open until the replacement grounding engine is on main. [#54](https://github.com/ThomsenDrake/Cestus/pull/54) is a separate draft upstream audit, not permission to post upstream.
 
@@ -24,12 +24,20 @@
 
 ## Audit and verification
 
-- **#96, fixed in `61fb59a1`:** article exemption now applies only to an unquoted lowercase word on the same line; one-sided shell quotes and quoted title-case values are classified before the prose heuristic. Existing MOA fixtures remain. Workbook issues were addressed at `e4f57975` and passed the later Cursor audit.
-- **#97, open at `33452523`:** the [earlier re-review](https://github.com/ThomsenDrake/Cestus/pull/97#issuecomment-7591687824) cleared closed/required schema properties, bad-envelope isolation, and basic unit attachment. The later audit still blocks on entity export eligibility/caps/revalidation and whole-corpus approval disclosure; typed schema discriminators and repeated-quote/unit/date/text grounding; empty/duplicate salvage, per-window caps, cancellation, diagnostics, mention IDs, raw provenance and atomic/import semantics; retry/preferences, batch selection/linking, and CLI exact-target handling. Start at `document-processing.ts`, `http-handler.ts`, `knowledge-grounding.ts`, `DocumentProcessingPanel.tsx`, `SharedOntologyWorkspace.tsx`, and the local-runtime CLI.
+| Finding | Disposition |
+| --- | --- |
+| #96 workbook parsing | Fixed in `e4f57975`; passed the later Cursor audit. |
+| #96 bearer and quotes | Fixed in `61fb59a1`; existing MOA fixtures remain. Independent review was triggered; findings pending. |
+| #97 export eligibility and approval UI | Fixed in this checkpoint: actor-readable entities need separately reviewed public-safe citation support; context is bounded and revalidated against the approval. Panel and dispatcher share every approved window and the panel shows invocation totals. |
+| #97 earlier closed/required schema, bad envelope isolation, basic unit attachment | [Cleared at `33452523`](https://github.com/ThomsenDrake/Cestus/pull/97#issuecomment-7591687824), subject to the later findings below. |
+| #97 schema and grounding | Open: typed discriminators; repeated-quote offsets, exact normalization reporting, unit/date boundaries. |
+| #97 corpus execution | Open: valid empty and duplicate salvage; per-response limits, timeout/cancellation, per-window diagnostics, nested mentions, raw response hash binding, and partial commits vs. explicit import. The transfer callback now revalidates only its own window; full-scope checks still run at approval, start, and before publication. |
+| #97 controls and review | Open: retry/preferences, hidden selections, bounded batch review/entity linking, and CLI exact targets/default IDs. |
 - **#96 checks (Node 26.14.0):** Eight new synthetic regressions failed before the scanner fix. `npm test -- packages/ontology/test/evidence-service.test.ts packages/local-runtime/test/evidence-search.test.ts packages/local-runtime/test/evidence-http-routes.test.ts packages/ui/test/evidence-workspace.test.tsx`: 101 passed. `NODE_OPTIONS=--max-old-space-size=8192 npm run verify`: 4,907 passed, 27 skipped; typecheck, assurance, Helix harness, and UI build passed. Vite emitted a nonfatal missing TypeScript source-map warning.
+- **#97 trust checkpoint (Node 26.14.0):** `npm test -- packages/local-runtime/test/document-processing.test.ts packages/local-runtime/test/document-processing-journey.test.ts packages/ui/test/document-processing-panel.test.tsx`: 183 passed. Full verification is tracked separately from the targeted checkpoint.
 
 ## Approval boundaries
 
 No merge, model/OCR calls, upstream HelixDB posts, external sends, or changes to `/srv/cestus/repo` on the T5600. A future external action needs Drake's approval of the exact payload/action. Keep development state out of the product ledger, human acceptance explicit, and the live corridor graph untouched.
 
-**Next:** Independently review the complete #96 diff, including the scanner and the workbook paths. Phase 2 on #97 requires a separate go-ahead; do not start M3.
+**Next:** Fix and characterize #97's strict-schema discriminators and citation/grounding issues, then continue through the open audit rows. Do not start M3.
