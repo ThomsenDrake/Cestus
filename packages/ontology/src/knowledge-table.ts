@@ -207,7 +207,9 @@ function knowledgeValue(binding: TableBinding, raw: string, usDateOrder: boolean
 function indexRows(rows: readonly TabularRow[], keyColumns: readonly number[]): Map<string, TabularRow> {
   const indexed = new Map<string, TabularRow>();
   for (const row of rows) {
-    const key = keyColumns.map((column) => cellValue(row, column)).join("\u0000");
+    const parts = keyColumns.map((column) => cellValue(row, column));
+    if (parts.some(part => !part.trim())) throw new TableMappingError(`Row ${row.row} has a blank key column.`);
+    const key = parts.join("\u0000");
     if (indexed.has(key)) throw new TableMappingError("A row key is not unique in the stored sheet.");
     indexed.set(key, row);
   }

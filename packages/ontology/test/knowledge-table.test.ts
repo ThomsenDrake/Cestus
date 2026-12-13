@@ -61,6 +61,11 @@ const mapping = {
 };
 
 describe("tabular snapshot diff", () => {
+  it("rejects a missing key component instead of matching unrelated rows", () => {
+    const prior = sheet([row({ row: 2, cells: { 1: "group", 3: "Orange" } })]);
+    const current = sheet([row({ row: 2, cells: { 1: "group", 3: "Seminole" } })]);
+    expect(() => diffTabularSnapshots(prior, current, [1, 2])).toThrow(/blank key/i);
+  });
   it("reports name changes, County = N/A, removed rows, and a shared signature date on added rows", () => {
     const diff = diffTabularSnapshots(before, after, mapping.keyColumns);
     expect(diff.changed).toEqual([
