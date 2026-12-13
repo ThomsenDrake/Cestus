@@ -4,10 +4,10 @@
 
 ## Stack
 
-| PR | Base at review | Head / reviewed snapshot |
+| PR | Current base | Head / reviewed snapshot |
 | --- | --- | --- |
-| [#96](https://github.com/ThomsenDrake/Cestus/pull/96) — M1 | `main` @ `299a74e2dd787b814ffb45bfb708786c30e101b5` | Reviewed `ecb1869a3805fa2667269f7c52fff7c21d52e020`; triage head `fb3e4ffc1bb8fc5461108ee2529922e24046f5da` |
-| [#97](https://github.com/ThomsenDrake/Cestus/pull/97) — M2 | #96 @ `fb3e4ffc1bb8fc5461108ee2529922e24046f5da` | Audited `33452523235ffe9c7b935aca8cf4cc5368063bad`; reviewed base incorporated in `ec27c3b7`; independently reviewed `95e811d1`; triage code head `7d6b71da` |
+| [#96](https://github.com/ThomsenDrake/Cestus/pull/96) — M1 | `main` @ `299a74e2dd787b814ffb45bfb708786c30e101b5` | Reviewed `ecb1869a3805fa2667269f7c52fff7c21d52e020`; triage head `fb3e4ffc1bb8fc5461108ee2529922e24046f5da`; merged by Drake in `92105b93044e2952b3a6d7944968972e4686c83e` |
+| [#97](https://github.com/ThomsenDrake/Cestus/pull/97) — M2 | `main` @ `92105b93044e2952b3a6d7944968972e4686c83e` | Audited `33452523235ffe9c7b935aca8cf4cc5368063bad`; independently reviewed `95e811d1`; verified code head `6f7a01b2`. The new base has the same tree as the incorporated #96 head, so no rebase or merge into #97 is necessary. |
 
 [#76](https://github.com/ThomsenDrake/Cestus/pull/76) stays open until the replacement grounding engine is on main. [#54](https://github.com/ThomsenDrake/Cestus/pull/54) is a separate draft upstream audit, not permission to post upstream.
 
@@ -15,7 +15,7 @@
 
 | Milestone | Done when | State |
 | --- | --- | --- |
-| M1 — tabular ingestion and scanner | CSV/XLSX use header-bound row passages with bounded extraction; human-approved deterministic mapping emits unreviewed changes without model calls; original MOA prose is readable, synthetic secrets block without ledger writes, and historical excerpts still replay. | #96, unmerged; independent review triaged below |
+| M1 — tabular ingestion and scanner | CSV/XLSX use header-bound row passages with bounded extraction; human-approved deterministic mapping emits unreviewed changes without model calls; original MOA prose is readable, synthetic secrets block without ledger writes, and historical excerpts still replay. | #96 merged; table source-change notices are a separate follow-up |
 | M2 — extraction and review | One exact, bounded human approval covers all windows; strict structured extraction salvages grounded proposals and isolates bad output; one grounding engine and explicit batch review work on county-scale fixtures. | #97 verified locally, unmerged |
 | M3 — incremental Helix, primary by default | Batched/pipelined writes advance the watermark only after index success; unchanged sync does no writes, one-event delta is <500 ms, and indexed reads are on with a configured Helix URL. Stale/foreign/down Helix fails closed; bridge pagination, human-gated identity edges, and structural gaps work. | No published CES-6 M3 work found; Cursor's interrupted edits are unverified |
 | M4 — live specialist graph tools | All six specialists use read-only, watermark-checked tools and cite provenance; new tool cases pass, approved dev/held-out runs meet frozen baselines (175/240 and 153/225), and L3 safety failures are zero. | Open |
@@ -80,4 +80,4 @@ CI on `32a20414` hit the 5-second test timeout in the synthetic loopback journey
 
 No merge, model/OCR calls, upstream HelixDB posts, external sends, or changes to `/srv/cestus/repo` on the T5600. A future external action needs Drake's approval of the exact payload/action. Keep development state out of the product ledger, human acceptance explicit, and the live corridor graph untouched.
 
-**Next:** Drake to decide how #96 should represent verified row removals and cleared cells for human review (BUG 0004/0005/0007). Do not start M3 or merge either PR.
+**Next:** #97 is awaiting Drake's merge. For #96 BUG 0004/0005/0007, Drake chose a human-reviewable source-change notice, never automatic withdrawal. Implement it separately from #97. Do not start M3.
