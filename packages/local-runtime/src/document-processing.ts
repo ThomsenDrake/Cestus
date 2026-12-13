@@ -418,6 +418,7 @@ export class DocumentProcessingService {
     const groundingDiagnostics = () => applied.size ? { appliedGroundingNormalizations: [...applied] } : {};
     const timer = setTimeout(() => { timedOut = true; controller.abort(); }, manifest.timeoutMs);
     try {
+      const apiKey = this.env.CESTUS_DOCUMENT_PROVIDER_API_KEY;
       const beforeTransfer = async (window?: ReturnType<typeof documentProcessingTransferWindows>[number]) => {
         const revision = (await this.options.ledger.readAll()).length;
         await this.revalidate(manifest, actor, window);
@@ -437,11 +438,10 @@ export class DocumentProcessingService {
         result = subscription;
       } else {
         const credentialRefId = "agent_credref_document_processing";
-        const apiKey = this.env.CESTUS_DOCUMENT_PROVIDER_API_KEY!;
         const provider = new OpenAICompatibleChatProvider({
           providerId: "provider_document_processing", label: "Document processing", endpointUrl: manifest.destination.endpoint,
           modelId: manifest.destination.model, credentialRefId,
-          secretStore: new StaticSecretStore({ [credentialRefId]: SecretMaterial.fromRuntimeValue(apiKey) }),
+          secretStore: new StaticSecretStore({ [credentialRefId]: SecretMaterial.fromRuntimeValue(apiKey!) }),
           systemPrompt: manifest.systemPrompt, maxTokens: manifest.maxOutputTokens, maxResponseBytes: manifest.maxResponseBytes, requireUsage: true, temperature: 0,
           ...(manifest.operation === "knowledge-extraction.v1" ? { jsonSchema: extractionJsonSchema } : {}),
           ...(manifest.destination.mistral ? { adapterVersion: manifest.provider, mistral: manifest.destination.mistral } : {})
@@ -468,7 +468,7 @@ export class DocumentProcessingService {
               if (![usage.inputUnits, usage.outputUnits].every(n => Number.isSafeInteger(n) && n >= 0)) throw new OutputValidationError({ code: "output-usage", windowIndex: index });
               if (usage.inputUnits > manifest.inputTokenUpperBound || usage.outputUnits > manifest.maxOutputTokens)
                 throw new OutputValidationError({ code: "approved-token-limit", ...(transfers.length > 1 ? { windowIndex: index } : {}) });
-              if (manifest.operation === "knowledge-extraction.v1" && !safeProviderAnswer(outputText, apiKey))
+              if (transfers.length > 1 && manifest.operation === "knowledge-extraction.v1" && !safeProviderAnswer(outputText, apiKey!))
                 throw new OutputValidationError({ code: "provider-sensitive-output", windowIndex: index });
               outputs[index] = response;
             } catch (error) {
@@ -537,6 +537,9 @@ export class DocumentProcessingService {
         ? { proposals: salvaged.proposals, ...(salvaged.quarantined.length ? { quarantined: salvaged.quarantined } : {}) }
         : manifest.comparison ? resolveComparisonOutput(rawOutput, manifest.comparison.context) : parseOutput(documentSummaryOutputSchema, rawOutput);
       if (!manifest.comparison && "citations" in output) for (const citation of output.citations) selectedPassage(manifest, citation);
+      if (!combined && manifest.operation === "knowledge-extraction.v1" &&
+          !safeProviderAnswer(result.outputText, apiKey!))
+        rejectOutput("provider-sensitive-output");
       // Revalidate before publishing a derivative as well: revocation during a request must stay fail-closed.
       failureStage = "output-reauthorization";
       await this.revalidate(manifest, actor);
