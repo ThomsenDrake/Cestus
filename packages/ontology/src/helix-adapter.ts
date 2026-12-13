@@ -158,6 +158,12 @@ export function computeLedgerLogDigest(events: readonly KnowledgeEvent[]): Conte
   return ledgerLogDigest(events);
 }
 
+export async function assertHelixProjectionVersion(writer: AppendOnlyHelixWriter, revision: number): Promise<void> {
+  if (revision > 0 && !await writer.findNodeByStableKey(investigativeProjectionLabel, investigativeProjectionKey)) {
+    throw new HelixAppendOnlyError("Helix investigative projection schema requires an explicit ledger rebuild.");
+  }
+}
+
 export async function planHelixReplayFromLedger(
   input: PlanHelixReplayInput,
   checkpoint?: {
@@ -788,11 +794,9 @@ export function syncLedgerToHelix(input: SyncHelixInput): Promise<HelixSyncResul
 async function applyLedgerToHelix(input: SyncHelixInput): Promise<HelixSyncResult> {
   const writer = createCestusHelixWriter(input.transport, input.databaseName);
   const current = await writer.readLatestWatermark();
+  await assertHelixProjectionVersion(writer, current?.revision ?? 0);
   if ("ledger" in input && current && input.ledger.readTail) {
     const tail = await input.ledger.readTail(current.revision, { lastEventId: current.lastAuthorityId, logDigest: current.logDigest });
-    if (await writer.findNodeByStableKey(investigativeProjectionLabel, "investigative:v1")) {
-      throw new HelixAppendOnlyError("Helix producer identity changes require an explicit ledger rebuild.");
-    }
     if (tail.events.every(event => event.type === "ingestion.source.label.updated")) {
       if (tail.events.length > 0) {
         await writer.appendWatermark({
@@ -816,10 +820,6 @@ async function applyLedgerToHelix(input: SyncHelixInput): Promise<HelixSyncResul
     if (current.revision > events.length) throw new HelixAppendOnlyError("Helix watermark is ahead of the ledger.");
     assertHelixWatermarkCurrent(input.databaseName, ledgerWatermarkFromEvents(prefix), current);
   }
-  if (await writer.findNodeByStableKey(investigativeProjectionLabel, "investigative:v1")) {
-    throw new HelixAppendOnlyError("Helix producer identity changes require an explicit ledger rebuild.");
-  }
-
   if (current?.revision === events.length) {
     return Object.freeze({
       databaseName: input.databaseName, endpoint: input.transport.endpoint, ledgerEventCount: events.length,
@@ -984,6 +984,7 @@ export async function readOntologyWorkspaceFromHelix(
   const writer = createCestusHelixWriter(input.transport, input.databaseName);
   const watermark = await writer.readLatestWatermark();
   assertHelixWatermarkCurrent(input.databaseName, ledgerWatermarkFromEvents(ledgerEvents), watermark);
+  await assertHelixProjectionVersion(writer, watermark?.revision ?? 0);
 
   const [agencyNodes, documentNodes, extractionNodes, passageNodes, entityNodes, assertionNodes, relationshipEdges] =
     await Promise.all([

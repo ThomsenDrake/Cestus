@@ -1,7 +1,7 @@
 import { sha256ContentHash, type HelixGraphTransport } from "../../helix-contrib/src/index.js";
 import type { MountedWorkspace } from "../../ingestion/src/mount-contract.js";
 import type { ActorRef } from "../../ontology/src/contracts.js";
-import { createCestusHelixWriter } from "../../ontology/src/helix-adapter.js";
+import { assertHelixProjectionVersion, createCestusHelixWriter } from "../../ontology/src/helix-adapter.js";
 import { helixPassageStableKey } from "../../ontology/src/helix-knowledge-replay.js";
 import { helixEntityLabels } from "../../ontology/src/helix-schema.js";
 import { assertHelixWatermarkCurrent, ledgerWatermarkFromEvents } from "../../ontology/src/helix-watermark.js";
@@ -28,6 +28,7 @@ export function createKnowledgeGraphGateway(
       if (!health.ok || !health.ready) throw new KnowledgeGraphUnavailable();
       const initial = await writer.readLatestWatermark();
       assertHelixWatermarkCurrent(databaseName, head, initial);
+      await assertHelixProjectionVersion(writer, initial?.revision ?? 0);
       const [assertions, citations, entities, relationships, matters, memberships, mentions, occurrences, supports, hypotheses] =
         await Promise.all([
           writer.findNodesByLabel("Assertion"), writer.findEdgesByLabel("CITES"),

@@ -51,6 +51,27 @@ function makeStores() {
 }
 
 describe("ontology helix adapter", () => {
+  it("requires a rebuild of a watermarked graph from before address bridges", async () => {
+    const ledger = new InMemoryEventLedger();
+    const event = await ledger.append({
+      type: "ingestion.source.registered", version: 1, streamId: "ingestion_source_src_old", context: ctx("corr_old"),
+      payload: { sourceCollectionId: "src_old", label: "Old synthetic source", mode: "read-only",
+        adapter: { name: "local-filesystem", version: "1.0.0" }, rootUri: "file:///synthetic/old",
+        workspaceUri: "file:///synthetic/workspace" }
+    });
+    const transport = new InMemoryHelixGraphTransport();
+    const input = { transport, databaseName: "ws_upgrade", ledger };
+    const writer = createCestusHelixWriter(transport, input.databaseName);
+    await writer.appendNode({ label: "InvestigativeProjection", stableKey: "investigative:v2",
+      provenance: { sourceId: input.databaseName, sourceEventId: event.id, authorityId: event.id } });
+    const { revision, lastEventId, logDigest } = ledgerWatermarkFromEvents([event]);
+    await writer.appendWatermark({ revision, lastAuthorityId: lastEventId, logDigest,
+      provenance: { sourceId: input.databaseName, sourceEventId: event.id, authorityId: event.id } });
+    await expect(syncLedgerToHelix(input)).rejects.toThrow("explicit ledger rebuild");
+    await rebuildHelixFromLedger({ ...input, events: [event] });
+    await expect(syncLedgerToHelix(input)).resolves.toMatchObject({ nodesInserted: 0, ledgerEventCount: 1 });
+  });
+
   it("accepts only a missing watermark or the empty head when the ledger has no events", () => {
     const empty = ledgerWatermarkFromEvents([]);
     const emptyDigest = computeLedgerLogDigest([]);

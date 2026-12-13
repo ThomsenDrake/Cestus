@@ -3,7 +3,7 @@ import type { KnowledgeCitation } from "./knowledge-contracts.js";
 
 export const investigativeBridgeLabel = "InvestigativeBridge";
 export const investigativeProjectionLabel = "InvestigativeProjection";
-export const investigativeProjectionKey = "investigative:v2";
+export const investigativeProjectionKey = "investigative:v3";
 
 export const bridgeKinds = ["person", "facility", "organization", "contract", "address", "date"] as const;
 export type BridgeKind = typeof bridgeKinds[number];
