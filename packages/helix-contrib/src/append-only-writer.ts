@@ -251,31 +251,21 @@ export class AppendOnlyHelixWriter {
 
   async appendWatermark(input: WatermarkRecordInput): Promise<AppendWriteResult<StoredWatermarkRecord>> {
     this.transport.assertWritePreconditions();
-    if (!Number.isSafeInteger(input.revision) || input.revision < 0) {
-      throw new HelixAppendOnlyError("Watermark revision must be a non-negative safe integer.");
-    }
-    const provenance = validateElementProvenance(input.provenance);
-    const stableKey = `watermark:${input.revision}:${input.lastAuthorityId}:${input.logDigest}`;
+    const { stableKey, properties } = this.prepareWatermark(input);
     const existing = await this.transport.findNode(this.databaseName, WATERMARK_NODE_LABEL, stableKey);
-    if (existing !== undefined) {
-      return Object.freeze({
-        inserted: false,
-        record: Object.freeze({
-          revision: input.revision,
-          lastAuthorityId: input.lastAuthorityId,
-          logDigest: input.logDigest,
-          stableKey
-        })
-      });
+    if (existing === undefined) {
+      if (this.transport.insertFreshReplayNodes) {
+        const [record] = await this.transport.insertFreshReplayNodes(this.databaseName, [
+          { label: WATERMARK_NODE_LABEL, stableKey, properties }
+        ]);
+        if (!record) throw new HelixClientError("Watermark is missing from the write result.");
+        assertReplayProperties(record.properties, properties);
+      } else {
+        await this.transport.insertNode(this.databaseName, WATERMARK_NODE_LABEL, stableKey, properties);
+      }
     }
-    const properties = buildElementProperties(provenance, {
-      revision: input.revision,
-      lastAuthorityId: input.lastAuthorityId,
-      logDigest: input.logDigest
-    });
-    await this.transport.insertNode(this.databaseName, WATERMARK_NODE_LABEL, stableKey, properties);
     return Object.freeze({
-      inserted: true,
+      inserted: existing === undefined,
       record: Object.freeze({
         revision: input.revision,
         lastAuthorityId: input.lastAuthorityId,
@@ -283,6 +273,20 @@ export class AppendOnlyHelixWriter {
         stableKey
       })
     });
+  }
+
+  private prepareWatermark(input: WatermarkRecordInput): FreshReplayNode {
+    if (!Number.isSafeInteger(input.revision) || input.revision < 0) {
+      throw new HelixAppendOnlyError("Watermark revision must be a non-negative safe integer.");
+    }
+    const provenance = validateElementProvenance(input.provenance);
+    const stableKey = `watermark:${input.revision}:${input.lastAuthorityId}:${input.logDigest}`;
+    const properties = buildElementProperties(provenance, {
+      revision: input.revision,
+      lastAuthorityId: input.lastAuthorityId,
+      logDigest: input.logDigest
+    });
+    return { label: WATERMARK_NODE_LABEL, stableKey, properties };
   }
 
   async readLatestWatermark(): Promise<StoredWatermarkRecord | undefined> {
@@ -454,8 +458,7 @@ export class AppendOnlyHelixWriter {
     });
   }
 
-  private async writeFreshReplay(entries: readonly ReplayLogEntry[]): Promise<readonly AppendWriteResult<StoredHelixNode | StoredHelixEdge>[]> {
-    if (!this.transport.insertFreshReplayNodes || !this.transport.insertFreshReplayEdges) return this.writeBatch(entries);
+  private prepareReplay(entries: readonly ReplayLogEntry[]) {
     const nodes: { index: number; input: FreshReplayNode }[] = [];
     const edges: { index: number; input: Omit<FreshReplayEdge, "fromEngineId" | "toEngineId"> }[] = [];
     const nodeKeys = new Set<string>();
@@ -472,7 +475,7 @@ export class AppendOnlyHelixWriter {
         assertNonEmpty("to.stableKey", to.stableKey);
         this.allowlist.assertAllowed(from.label, edgeLabel, to.label);
         const edgeKey = key(edgeLabel, stableKey);
-        if (edgeKeys.has(edgeKey)) return this.writeBatch(entries);
+        if (edgeKeys.has(edgeKey)) return undefined;
         edgeKeys.add(edgeKey);
         edges.push({ index, input: { databaseName: this.databaseName, edgeLabel, stableKey,
           fromLabel: from.label, fromStableKey: from.stableKey, toLabel: to.label, toStableKey: to.stableKey,
@@ -486,11 +489,47 @@ export class AppendOnlyHelixWriter {
         const provenance = validateElementProvenance(node.provenance);
         if (entry.kind === "node") validateSupersedesAuthorityIds(entry.supersedesAuthorityIds, provenance.authorityId);
         const nodeKey = key(label, stableKey);
-        if (nodeKeys.has(nodeKey)) return this.writeBatch(entries);
+        if (nodeKeys.has(nodeKey)) return undefined;
         nodeKeys.add(nodeKey);
         nodes.push({ index, input: { label, stableKey, properties: buildElementProperties(provenance, node.properties) } });
       }
     }
+    return { nodes, edges, nodeKeys, key };
+  }
+
+  async writeDelta(entries: readonly ReplayLogEntry[]) {
+    if (this.transport.insertNewDelta && entries.length > 0 && entries.length <= 64 &&
+        Buffer.byteLength(JSON.stringify(entries)) <= 128 * 1024) {
+      this.transport.assertWritePreconditions();
+      const plan = this.prepareReplay(entries);
+      if (plan) {
+        const { nodes, edges } = plan;
+        const written = await this.transport.insertNewDelta(this.databaseName,
+          nodes.map(({ input }) => input), edges.map(({ input }) => input));
+        if (written) {
+          const results: AppendWriteResult<StoredHelixNode | StoredHelixEdge>[] = [];
+          for (const [offset, { index, input }] of nodes.entries()) {
+            const record = written.nodes[offset]!;
+            assertReplayProperties(record.properties, input.properties);
+            results[index] = { inserted: true, superseded: false, record };
+          }
+          for (const [offset, { index, input }] of edges.entries()) {
+            const record = written.edges[offset]!;
+            assertReplayProperties(record.properties, input.properties);
+            results[index] = { inserted: true, record };
+          }
+          return results;
+        }
+      }
+    }
+    return this.writeBatch(entries);
+  }
+
+  private async writeFreshReplay(entries: readonly ReplayLogEntry[]): Promise<readonly AppendWriteResult<StoredHelixNode | StoredHelixEdge>[]> {
+    if (!this.transport.insertFreshReplayNodes || !this.transport.insertFreshReplayEdges) return this.writeBatch(entries);
+    const plan = this.prepareReplay(entries);
+    if (!plan) return this.writeBatch(entries);
+    const { nodes, edges, nodeKeys, key } = plan;
     for (const { input } of edges) {
       if (!nodeKeys.has(key(input.fromLabel, input.fromStableKey)) ||
           !nodeKeys.has(key(input.toLabel, input.toStableKey))) {

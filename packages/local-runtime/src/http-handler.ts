@@ -212,6 +212,7 @@ export function createLocalRuntimeHttpHandler(
         transport: helixTransport,
         databaseName: resolveHelixDatabaseName(workspace),
         ledger: workspace.ledger,
+        ...(workspace.projectionCacheRoot === undefined ? {} : { projectionRoot: workspace.projectionCacheRoot }),
         blobStore: workspace.blobStore,
         derivativeStore: workspace.derivativeStore,
         incrementalOnly

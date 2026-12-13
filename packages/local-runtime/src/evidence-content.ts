@@ -13,6 +13,7 @@ import { buildGovernanceProjection } from "../../ontology/src/governance-project
 import { activeGovernancePolicyRef } from "../../ontology/src/governance-read-model.js";
 import { restrictedExportTags } from "../../ontology/src/governance-policy.js";
 import { ledgerWatermarkFromEvents } from "../../ontology/src/helix-watermark.js";
+import type { KnowledgeCitationSnapshot } from "../../ontology/src/knowledge-service.js";
 
 export class EvidenceContentError extends Error {
   constructor(readonly status: number, message: string) { super(message); }
@@ -44,12 +45,11 @@ function requireEvidenceAccess(evidenceId: string, actor: ActorRef, item: Eviden
   return item;
 }
 
-async function recheckEvidenceAccess(workspace: MountedWorkspace, events: readonly KnowledgeEvent[], evidenceId: string, actor: ActorRef) {
+async function recheckEvidenceAccess(workspace: MountedWorkspace, events: readonly KnowledgeEvent[], evidenceId: string, actor: ActorRef, head = ledgerWatermarkFromEvents(events)) {
   if (!workspace.ledger.readTail) {
     authorizeEvidence(await workspace.ledger.readAll(), evidenceId, actor);
     return;
   }
-  const head = ledgerWatermarkFromEvents(events);
   const tail = await workspace.ledger.readTail(head.revision, head);
   if (tail.events.length) authorizeEvidence([...events, ...tail.events], evidenceId, actor);
 }
@@ -298,10 +298,10 @@ function coverageMetadata(extraction: ExtractionArtifact) {
 }
 
 /** Ground a knowledge reference in immutable local bytes and current access. */
-export async function resolveKnowledgeCitation(workspace: MountedWorkspace, actor: ActorRef, input: KnowledgeCitation): Promise<string> {
+export async function resolveKnowledgeCitation(workspace: MountedWorkspace, actor: ActorRef, input: KnowledgeCitation, snapshot?: KnowledgeCitationSnapshot): Promise<string> {
   const ref = knowledgeCitationSchema.parse(input);
   if (ref.workspaceId !== workspace.workspaceId) throw new EvidenceContentError(403, "Citation is outside this workspace.");
-  const events = await workspace.ledger.readAll();
+  const events = snapshot?.events ?? await workspace.ledger.readAll();
   const item = authorizeEvidence(events, ref.evidenceId, actor);
   const content = await readContentFromSnapshot(workspace, events, item, actor, ref.extractionId);
   const canonical = content.citations[ref.passageIndex];
@@ -310,6 +310,6 @@ export async function resolveKnowledgeCitation(workspace: MountedWorkspace, acto
     JSON.stringify(canonical.pdfCoverage) !== JSON.stringify(ref.pdfCoverage) ||
     canonical.provenanceEventIds.length !== ref.provenanceEventIds.length || canonical.provenanceEventIds.some(id => !ref.provenanceEventIds.includes(id)) ||
     !(ref.startUtf16 === undefined ? canonical.quote.includes(ref.quote) : canonical.quote.startsWith(ref.quote, ref.startUtf16))) throw new EvidenceContentError(409, "Citation does not match the stored source passage.");
-  await recheckEvidenceAccess(workspace, events, ref.evidenceId, actor);
+  await recheckEvidenceAccess(workspace, events, ref.evidenceId, actor, snapshot?.head);
   return canonical.quote;
 }

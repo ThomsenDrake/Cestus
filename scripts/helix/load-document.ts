@@ -173,11 +173,11 @@ async function main(): Promise<void> {
         mountedWorkspace,
         actor: { id: options.approvedBy, kind: "human", label: "T5600 Operator" },
         afterLedgerCommit: async (workspace) => {
-          const events = await workspace.ledger.readAll();
           const synced = await syncLedgerToHelix({
             transport,
             databaseName,
-            events,
+            ledger: workspace.ledger,
+            projectionRoot: mounted.workspace.paths.projectionRoot,
             blobStore: workspace.blobStore,
             derivativeStore: workspace.derivativeStore
           });
