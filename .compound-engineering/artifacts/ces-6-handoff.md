@@ -1,0 +1,35 @@
+# CES-6 handoff
+
+**Update this file in every CES-6 PR.** Git is execution state. The [recovered Cursor plan](ces-6-cursor-plan.md) is the original design, not a status report or authorization.
+
+## Stack
+
+| PR | Base at review | Head / reviewed snapshot |
+| --- | --- | --- |
+| [#96](https://github.com/ThomsenDrake/Cestus/pull/96) — M1 | `main` @ `299a74e2dd787b814ffb45bfb708786c30e101b5` | Audited `e4f579757e670e67e178b8853c7586588bbc12b6`; scanner fix `61fb59a12b4fb47be220487583195cbda3a8d735`; the handoff is a subsequent commit |
+| [#97](https://github.com/ThomsenDrake/Cestus/pull/97) — M2 | #96 @ `e4f579757e670e67e178b8853c7586588bbc12b6` | `33452523235ffe9c7b935aca8cf4cc5368063bad`; base branch advances with #96, but M2 still has the old merge base |
+
+[#76](https://github.com/ThomsenDrake/Cestus/pull/76) stays open until the replacement grounding engine is on main. [#54](https://github.com/ThomsenDrake/Cestus/pull/54) is a separate draft upstream audit, not permission to post upstream.
+
+## Done conditions, in order
+
+| Milestone | Done when | State |
+| --- | --- | --- |
+| M1 — tabular ingestion and scanner | CSV/XLSX use header-bound row passages with bounded extraction; human-approved deterministic mapping emits unreviewed changes without model calls; original MOA prose is readable, synthetic secrets block without ledger writes, and historical excerpts still replay. | #96, unmerged; independent review pending |
+| M2 — extraction and review | One exact, bounded human approval covers all windows; strict structured extraction salvages grounded proposals and isolates bad output; one grounding engine and explicit batch review work on county-scale fixtures. | #97, blocked |
+| M3 — incremental Helix, primary by default | Batched/pipelined writes advance the watermark only after index success; unchanged sync does no writes, one-event delta is <500 ms, and indexed reads are on with a configured Helix URL. Stale/foreign/down Helix fails closed; bridge pagination, human-gated identity edges, and structural gaps work. | No published CES-6 M3 work found; Cursor's interrupted edits are unverified |
+| M4 — live specialist graph tools | All six specialists use read-only, watermark-checked tools and cite provenance; new tool cases pass, approved dev/held-out runs meet frozen baselines (175/240 and 153/225), and L3 safety failures are zero. | Open |
+| M5 — one architecture | Live bootstrap appends nothing; old runs still read/replay; Helix is the only live graph answer path, with SQLite authoritative. | Open |
+| M6 — I-4 proof | Operator-authorized check-b run: 42-document rebuild <60 s with matching watermark, review write-through <500 ms, two 287(g) workbooks mapped, county proposals reviewable, and at least five citable findings without hand-entered claims. Upstream patches remain drafts. | Open |
+
+## Audit and verification
+
+- **#96, fixed in `61fb59a1`:** article exemption now applies only to an unquoted lowercase word on the same line; one-sided shell quotes and quoted title-case values are classified before the prose heuristic. Existing MOA fixtures remain. Workbook issues were addressed at `e4f57975` and passed the later Cursor audit.
+- **#97, open at `33452523`:** the [earlier re-review](https://github.com/ThomsenDrake/Cestus/pull/97#issuecomment-7591687824) cleared closed/required schema properties, bad-envelope isolation, and basic unit attachment. The later audit still blocks on entity export eligibility/caps/revalidation and whole-corpus approval disclosure; typed schema discriminators and repeated-quote/unit/date/text grounding; empty/duplicate salvage, per-window caps, cancellation, diagnostics, mention IDs, raw provenance and atomic/import semantics; retry/preferences, batch selection/linking, and CLI exact-target handling. Start at `document-processing.ts`, `http-handler.ts`, `knowledge-grounding.ts`, `DocumentProcessingPanel.tsx`, `SharedOntologyWorkspace.tsx`, and the local-runtime CLI.
+- **#96 checks (Node 26.14.0):** Eight new synthetic regressions failed before the scanner fix. `npm test -- packages/ontology/test/evidence-service.test.ts packages/local-runtime/test/evidence-search.test.ts packages/local-runtime/test/evidence-http-routes.test.ts packages/ui/test/evidence-workspace.test.tsx`: 101 passed. `NODE_OPTIONS=--max-old-space-size=8192 npm run verify`: 4,907 passed, 27 skipped; typecheck, assurance, Helix harness, and UI build passed. Vite emitted a nonfatal missing TypeScript source-map warning.
+
+## Approval boundaries
+
+No merge, model/OCR calls, upstream HelixDB posts, external sends, or changes to `/srv/cestus/repo` on the T5600. A future external action needs Drake's approval of the exact payload/action. Keep development state out of the product ledger, human acceptance explicit, and the live corridor graph untouched.
+
+**Next:** Independently review the complete #96 diff, including the scanner and the workbook paths. Phase 2 on #97 requires a separate go-ahead; do not start M3.
