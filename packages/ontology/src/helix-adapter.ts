@@ -19,7 +19,7 @@ import {
   type KnowledgeEvent,
   type KnowledgeEventOf
 } from "./contracts.js";
-import type { EventLedger } from "./event-ledger.js";
+import type { EventLedger, LedgerTail } from "./event-ledger.js";
 import { evaluateEvidenceProposalEligibility } from "./evidence-service.js";
 import {
   extractionArtifactSchema,
@@ -32,6 +32,7 @@ import {
   applyVersion2KnowledgeProjection,
   helixPassageStableKey
 } from "./helix-knowledge-replay.js";
+import { readHelixKnowledgePrefix } from "./helix-knowledge-tail.js";
 import { CESTUS_HELIX_ALLOWLIST, helixEntityLabel, helixEntityLabels } from "./helix-schema.js";
 import { projectIngestionProducers } from "./ingestion-producer.js";
 import {
@@ -163,6 +164,7 @@ export async function planHelixReplayFromLedger(
     readonly revision: number;
     readonly extractions: ReadonlyMap<string, StoredHelixNode>;
     readonly verifyOriginals: boolean;
+    readonly scoped?: boolean;
   }
 ): Promise<HelixReplayPlan> {
   const events: KnowledgeEvent[] = [];
@@ -732,7 +734,7 @@ export async function planHelixReplayFromLedger(
   }
 
   const firstEventId = events[0]?.id;
-  if (firstEventId !== undefined) entries.push({
+  if (firstEventId !== undefined && !checkpoint?.scoped) entries.push({
     kind: "node", label: investigativeProjectionLabel, stableKey: investigativeProjectionKey,
     provenance: { sourceId: input.databaseName, sourceEventId: firstEventId, authorityId: firstEventId }
   });
@@ -788,10 +790,10 @@ async function applyLedgerToHelix(input: SyncHelixInput): Promise<HelixSyncResul
   const current = await writer.readLatestWatermark();
   if ("ledger" in input && current && input.ledger.readTail) {
     const tail = await input.ledger.readTail(current.revision, { lastEventId: current.lastAuthorityId, logDigest: current.logDigest });
+    if (await writer.findNodeByStableKey(investigativeProjectionLabel, "investigative:v1")) {
+      throw new HelixAppendOnlyError("Helix producer identity changes require an explicit ledger rebuild.");
+    }
     if (tail.events.every(event => event.type === "ingestion.source.label.updated")) {
-      if (await writer.findNodeByStableKey(investigativeProjectionLabel, "investigative:v1")) {
-        throw new HelixAppendOnlyError("Helix producer identity changes require an explicit ledger rebuild.");
-      }
       if (tail.events.length > 0) {
         await writer.appendWatermark({
           revision: tail.revision, lastAuthorityId: tail.lastEventId, logDigest: tail.logDigest,
@@ -802,6 +804,10 @@ async function applyLedgerToHelix(input: SyncHelixInput): Promise<HelixSyncResul
         databaseName: input.databaseName, endpoint: input.transport.endpoint, ledgerEventCount: tail.revision,
         lastEventId: tail.revision ? tail.lastEventId : null, nodesInserted: 0, nodesSuperseded: 0, edgesInserted: 0, documents: []
       });
+    }
+    if (current.revision > 0) {
+      const prefix = await readHelixKnowledgePrefix(input.ledger, current.lastAuthorityId, tail.events);
+      if (prefix) return applyScopedTail(input, writer, prefix, tail);
     }
   }
   const events = "ledger" in input ? await input.ledger.readAll() : input.events as readonly KnowledgeEvent[];
@@ -852,13 +858,47 @@ async function applyLedgerToHelix(input: SyncHelixInput): Promise<HelixSyncResul
     });
   }
 
+  return writeReplayDelta(input, writer, plan, previous, current !== undefined);
+}
+
+async function applyScopedTail(
+  input: SyncHelixInput, writer: AppendOnlyHelixWriter, prefix: KnowledgeEvent[], tail: LedgerTail
+): Promise<HelixSyncResult> {
+  const keys = new Set(prefix.flatMap(event => event.type === "ingestion.parse.completed"
+    ? [`extraction:${event.payload.evidenceId}:${event.payload.parseJobId}`] : []));
+  const extractions = new Map<string, StoredHelixNode>();
+  for (const key of keys) {
+    const node = await writer.findNodeByStableKey("ExtractionRecord", key);
+    if (node) extractions.set(key, node);
+  }
+  const checkpoint = { revision: prefix.length, extractions, verifyOriginals: false, scoped: true };
+  const previous = await planHelixReplayFromLedger({ ...input, events: prefix }, checkpoint);
+  const next = await planHelixReplayFromLedger({ ...input, events: [...prefix, ...tail.events] }, checkpoint);
+  if (await replayRequiresRebuild(writer, previous, next)) {
+    throw new HelixAppendOnlyError("Helix projection changes require an explicit ledger rebuild.");
+  }
+  return writeReplayDelta(input, writer, {
+    ...next,
+    ledgerEventCount: tail.revision,
+    lastEventId: tail.lastEventId,
+    watermark: {
+      revision: tail.revision, lastAuthorityId: tail.lastEventId, logDigest: tail.logDigest,
+      provenance: { sourceId: input.databaseName, sourceEventId: tail.lastEventId, authorityId: tail.lastEventId }
+    }
+  }, previous, true);
+}
+
+async function writeReplayDelta(
+  input: SyncHelixInput, writer: AppendOnlyHelixWriter, plan: HelixReplayPlan,
+  previous: HelixReplayPlan | undefined, hasWatermark: boolean
+): Promise<HelixSyncResult> {
   const priorEntries = new Map(previous?.entries.map(entry => [replayKey(entry), JSON.stringify(entry)]));
   const delta = plan.entries.filter(entry => priorEntries.get(replayKey(entry)) !== JSON.stringify(entry));
   const writes = await writer.writeBatch(delta);
   const nodesInserted = writes.filter((write, i) => write.inserted && delta[i]?.kind !== "edge").length;
   const nodesSuperseded = writes.filter(write => write.superseded).length;
   const edgesInserted = writes.filter((write, i) => write.inserted && delta[i]?.kind === "edge").length;
-  if (!current || delta.some(entry => entry.kind === "text-span")) await writer.ensureTextIndexes();
+  if (!hasWatermark || delta.some(entry => entry.kind === "text-span")) await writer.ensureTextIndexes();
   await writer.appendWatermark(plan.watermark);
 
   return Object.freeze({

@@ -2,7 +2,8 @@ import { createHash, randomUUID } from "node:crypto";
 import {
   validateKnowledgeEvent,
   type AppendableKnowledgeEvent,
-  type KnowledgeEvent
+  type KnowledgeEvent,
+  type KnowledgeEventType
 } from "./contracts.js";
 
 export type { AppendableKnowledgeEvent } from "./contracts.js";
@@ -66,6 +67,20 @@ export interface EventLedger {
   readStream(streamId: string): Promise<KnowledgeEvent[]>;
   readAll(): Promise<KnowledgeEvent[]>;
   readTail?(revision: number, expectedPrefix: { lastEventId: string; logDigest: string }): Promise<LedgerTail>;
+  readProjectionDependencies?(
+    throughEventId: string, types: readonly KnowledgeEventType[], references?: readonly string[]
+  ): Promise<IndexedKnowledgeEvent[]>;
+}
+
+export interface IndexedKnowledgeEvent {
+  readonly ordinal: number;
+  readonly event: KnowledgeEvent;
+}
+
+function containsReference(payload: unknown, refs: ReadonlySet<string>): boolean {
+  if (typeof payload === "string") return refs.has(payload);
+  return payload !== null && typeof payload === "object" &&
+    Object.values(payload).some(value => containsReference(value, refs));
 }
 
 interface LedgerDigest { lastEventId: string; logDigest: `sha256:${string}` }
@@ -205,5 +220,17 @@ export class InMemoryEventLedger implements AtomicEventLedger {
     return readLedgerTail((function* () {
       for (let i = 0; i < Math.min(revision, events.length); i++) yield events[i]!.id;
     })(), revision, expectedPrefix, cloneSnapshot(events.slice(revision)));
+  }
+
+  async readProjectionDependencies(
+    throughEventId: string, types: readonly KnowledgeEventType[], references?: readonly string[]
+  ): Promise<IndexedKnowledgeEvent[]> {
+    const boundary = this.events.findIndex(event => event.id === throughEventId);
+    if (boundary < 0) throw new ConcurrencyConflictError("Projection dependency boundary is missing.");
+    const selectedTypes = new Set(types);
+    const refs = references && new Set(references);
+    return this.events.flatMap((event, ordinal) =>
+      ordinal <= boundary && selectedTypes.has(event.type) && (!refs || containsReference(event.payload, refs))
+        ? [{ ordinal, event: cloneSnapshot(event) }] : []);
   }
 }

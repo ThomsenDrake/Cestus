@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { validateKnowledgeEvent, type KnowledgeEvent } from "./contracts.js";
+import { validateKnowledgeEvent, type KnowledgeEvent, type KnowledgeEventType } from "./contracts.js";
 import {
   ConcurrencyConflictError,
   prepareAppendBatch,
@@ -11,6 +11,7 @@ import {
   type AppendableKnowledgeEvent,
   type AppendOptions,
   type EventLedger,
+  type IndexedKnowledgeEvent,
   type LedgerTail
 } from "./event-ledger.js";
 
@@ -99,6 +100,7 @@ export class SQLiteEventLedger implements PrecommitGuardedEventLedger {
         content_fingerprint TEXT NOT NULL,
         event_ids_json TEXT NOT NULL
       );
+      CREATE INDEX IF NOT EXISTS ontology_events_type_sequence ON ontology_events(type, global_sequence);
     `);
   }
 
@@ -334,6 +336,25 @@ export class SQLiteEventLedger implements PrecommitGuardedEventLedger {
       this.db.exec("ROLLBACK");
       throw error;
     }
+  }
+
+  async readProjectionDependencies(
+    throughEventId: string, types: readonly KnowledgeEventType[], references?: readonly string[]
+  ): Promise<IndexedKnowledgeEvent[]> {
+    const boundary = this.db.prepare("SELECT global_sequence FROM ontology_events WHERE id = ?").get(throughEventId);
+    if (typeof boundary?.global_sequence !== "number") throw new ConcurrencyConflictError("Projection dependency boundary is missing.");
+    const rows = this.db.prepare(`
+      SELECT id, type, version, stream_id, stream_sequence, context_json, payload_json, global_sequence
+      FROM ontology_events AS event
+      WHERE type IN (SELECT value FROM json_each(?)) AND global_sequence <= ?
+        AND (? IS NULL OR EXISTS (
+          SELECT 1 FROM json_tree(event.payload_json) AS ref
+          WHERE ref.type = 'text' AND ref.atom IN (SELECT value FROM json_each(?))
+        ))
+      ORDER BY global_sequence
+    `).all(JSON.stringify(types), boundary.global_sequence, references ? JSON.stringify(references) : null,
+      references ? JSON.stringify(references) : null) as unknown as Array<StoredEventRow & { global_sequence: number }>;
+    return rows.map(row => ({ ordinal: row.global_sequence, event: this.eventFromRow(row) }));
   }
 
   close(): void {
