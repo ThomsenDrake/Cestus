@@ -20,6 +20,7 @@ function fixture() {
     memberships: [],
     hypotheses: [],
     proposals: [],
+    tableSourceChanges: [],
     bindings: [],
     bindingHistory: [],
     lineage: [],
