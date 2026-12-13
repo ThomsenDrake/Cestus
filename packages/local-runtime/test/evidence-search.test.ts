@@ -324,7 +324,7 @@ it("rejects tampered, secret-bearing, and nonhuman excerpt replays without writi
   expect(readable.extraction?.text).not.toContain("synthetic-fixture");
   expect((await workspace.ledger.readAll()).length).toBe(before + 8);
 });
-it.each(["clean", "sheet", "unused header", "preamble"])("enforces workbook access for %s fixtures", async (placement) => {
+it.each(["clean", "sheet", "unused header", "preamble", "split header only"])("enforces workbook access for %s fixtures", async (placement) => {
   const workspace = createFakeMountedWorkspace();
   roots.push(workspace.rootDir);
   const sourceRoot = join(workspace.rootDir, "sheets");
@@ -335,6 +335,7 @@ it.each(["clean", "sheet", "unused header", "preamble"])("enforces workbook acce
     "xl/worksheets/sheet1.xml": `<?xml version="1.0"?><worksheet><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>name</t></is></c></row><row r="2"><c r="A2" t="inlineStr"><is><t>Ada</t></is></c></row></sheetData></worksheet>`
   };
   const fixtureText = "Bearer fixture-authorization-value";
+  if (placement === "split header only") files["xl/worksheets/sheet1.xml"] = `<worksheet><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Bearer</t></is></c><c r="B1" t="inlineStr"><is><t>fixture-authorization-value</t></is></c></row></sheetData></worksheet>`;
   if (placement === "sheet") files["xl/workbook.xml"] = files["xl/workbook.xml"]!.replace("Roster", fixtureText);
   if (placement === "unused header") files["xl/worksheets/sheet1.xml"] = files["xl/worksheets/sheet1.xml"]!.replace("</c></row>", `</c><c r="B1" t="inlineStr"><is><t>${fixtureText}</t></is></c></row>`);
   if (placement === "preamble") files["xl/worksheets/sheet1.xml"] = files["xl/worksheets/sheet1.xml"]!
