@@ -36,8 +36,8 @@ export function humanIngestionMountResolver(
       ...(ledger.readTail ? { readTail: (revision, expected) => {
         assertCurrent(); return ledger.readTail!(revision, expected);
       } } : {}),
-      ...(ledger.readProjectionDependencies ? { readProjectionDependencies: (id, types, references) => {
-        assertCurrent(); return ledger.readProjectionDependencies!(id, types, references);
+      ...(ledger.readProjectionDependencies ? { readProjectionDependencies: (id, types, references, options) => {
+        assertCurrent(); return ledger.readProjectionDependencies!(id, types, references, options);
       } } : {})
     },
     blobStore: guardedStore(mounted.paths.blobRoot),

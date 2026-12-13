@@ -47,6 +47,10 @@ describe("SQLiteEventLedger", () => {
         .resolves.toEqual([{ ordinal: 0, event: first }]);
       await expect(ledger.readProjectionDependencies(second.id, ["evidence.ingested"], ["ev_tail"]))
         .resolves.toEqual([{ ordinal: 1, event: second }]);
+      await expect(ledger.readProjectionDependencies(first.id, [], undefined, { eventIds: [first.id, second.id] }))
+        .resolves.toEqual([{ ordinal: 0, event: first }]);
+      await expect(ledger.readProjectionDependencies(second.id, ["evidence.ingested"], undefined, { latestOnly: true }))
+        .resolves.toEqual([{ ordinal: 1, event: second }]);
       await expect(ledger.readTail(prefix.revision, { ...prefix, logDigest: head.logDigest }))
         .rejects.toThrow("does not match the ledger prefix");
     } finally {
