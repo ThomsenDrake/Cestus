@@ -137,7 +137,7 @@ it("gates real production document transfer, preserves exact approval, and reope
   expect(fresh.manifestHash).not.toBe(first.manifestHash);
   await active.request("/api/document-processing/approve", { manifestHash: fresh.manifestHash });
   const cliConfig = join(cwd, "review-cli.json");
-  writeFileSync(cliConfig, JSON.stringify({ operator: config.operator, storage: { strategy: "portable-workspace", workspaceRoot: rootDir },
+  writeFileSync(cliConfig, JSON.stringify({ operator: { id: config.operator.id, label: config.operator.label }, storage: { strategy: "portable-workspace", workspaceRoot: rootDir },
     http: { authToken: config.http.authToken } }), { mode: 0o600 });
   let release!: () => void;
   const providerReached = new Promise<void>(resolve => {
