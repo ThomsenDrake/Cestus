@@ -793,6 +793,21 @@ export async function planHelixReplayFromLedger(
 const applyLocks = new Map<string, Promise<unknown>>();
 export const WORKSPACE_HELIX_WRITE_LOCK = ".helix-rebuild.lock";
 
+export async function finishHelixCliWriteOnInterrupt<T>(write: () => Promise<T>): Promise<T> {
+  let exitCode: number | undefined;
+  const onInterrupt = () => { exitCode ??= 130; };
+  const onTerminate = () => { exitCode ??= 143; };
+  process.on("SIGINT", onInterrupt);
+  process.on("SIGTERM", onTerminate);
+  try {
+    return await write();
+  } finally {
+    process.off("SIGINT", onInterrupt);
+    process.off("SIGTERM", onTerminate);
+    if (exitCode !== undefined) process.exit(exitCode);
+  }
+}
+
 async function serializeProjectionWrite<T>(input: HelixWriteTarget, apply: () => Promise<T>): Promise<T> {
   const target = JSON.stringify([input.transport.endpoint, input.databaseName]);
   const pending = (applyLocks.get(target) ?? Promise.resolve()).catch(() => {}).then(apply);

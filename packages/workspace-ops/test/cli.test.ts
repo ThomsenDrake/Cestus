@@ -469,6 +469,49 @@ describe("cestus-workspace executable", () => {
     }
   });
 
+  it("releases the workspace projection lock after an interrupted Helix rebuild settles", async () => {
+    const rootPath = mkdtempSync(join(tmpdir(), "cestus-workspace-interrupt-"));
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const fakeHelix = createServer(async (_request, response) => {
+      started.resolve();
+      await release.promise;
+      response.writeHead(500).end();
+    });
+    try {
+      createPortableWorkspace({
+        rootDir: rootPath,
+        workspaceId: "ws_interrupted_projection",
+        label: "Interrupted projection",
+        createdAt: "2026-07-06T12:00:00.000Z",
+        createdBy: "workspace-ops-cli-test",
+        coreVersion: "0.1.0"
+      });
+      await new Promise<void>(resolve => fakeHelix.listen(0, "127.0.0.1", resolve));
+      const address = fakeHelix.address();
+      if (!address || typeof address === "string") throw new Error("No fake Helix address");
+      const running = execFileAsync("node", ["--import", "tsx", "packages/workspace-ops/src/node-cli.ts",
+        "projection", "rebuild", "--root", rootPath, "--projection", "helix",
+        "--helix-url", `http://127.0.0.1:${address.port}`
+      ], { env: { ...process.env, DO_NOT_TRACK: "1", HELIX_TELEMETRY_LEVEL: "off" } });
+      const settled = running.catch((error: RejectedExecFileError) => error);
+      await Promise.race([started.promise, settled.then(() => { throw new Error("Rebuild did not reach Helix"); })]);
+      const lock = join(rootPath, "projections", ".helix-rebuild.lock");
+      expect(existsSync(lock)).toBe(true);
+      running.child.kill("SIGINT");
+      await Promise.race([settled, new Promise(resolve => setTimeout(resolve, 30))]);
+      expect(existsSync(lock)).toBe(true);
+      release.resolve();
+      const result = await settled;
+      expect(existsSync(lock)).toBe(false);
+      expect(result).toMatchObject({ code: 130 });
+    } finally {
+      release.resolve();
+      await new Promise<void>(resolve => fakeHelix.close(() => resolve()));
+      rmSync(rootPath, { recursive: true, force: true });
+    }
+  });
+
   it("blocks a second CLI Helix rebuild of the same workspace even under the alias", async () => {
     const rootPath = mkdtempSync(join(tmpdir(), "cestus-workspace-cli-"));
     const started = Promise.withResolvers<void>();

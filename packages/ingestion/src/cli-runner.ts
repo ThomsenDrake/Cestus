@@ -1,5 +1,5 @@
 import { HttpHelixGraphTransport } from "../../helix-contrib/src/index.js";
-import { syncLedgerToHelix } from "../../ontology/src/helix-adapter.js";
+import { finishHelixCliWriteOnInterrupt, syncLedgerToHelix } from "../../ontology/src/helix-adapter.js";
 import {
   formatIngestionCliUsage,
   handleIngestionCommand,
@@ -61,14 +61,14 @@ export async function runIngestionCli(argv: readonly string[] = process.argv.sli
               const databaseName = helixDatabaseOverride || workspace.workspaceId;
               const transport = new HttpHelixGraphTransport({ url: helixUrl, env: process.env });
               try {
-                const synced = await syncLedgerToHelix({
+                const synced = await finishHelixCliWriteOnInterrupt(() => syncLedgerToHelix({
                   transport,
                   databaseName,
                   ledger: workspace.ledger,
                   ...(workspace.projectionCacheRoot === undefined ? {} : { projectionRoot: workspace.projectionCacheRoot }),
                   blobStore: workspace.blobStore,
                   derivativeStore: workspace.derivativeStore
-                });
+                }));
                 return {
                   ok: true,
                   stale: false,
