@@ -689,6 +689,7 @@ describe.runIf(Boolean(liveHelixUrl))("Milestone 2 live HelixDB end-to-end", () 
     const reviewQueue = await api("/api/ontology/knowledge");
     const dependencyRead = vi.spyOn(SQLiteEventLedger.prototype, "readProjectionDependencies");
     const deltaWrite = vi.spyOn(HttpHelixGraphTransport.prototype, "insertNewDelta");
+    const nodeGroups = vi.spyOn(HttpHelixGraphTransport.prototype, "findNodeGroups");
     const reviewStarted = performance.now();
     const committed = await api("/api/ontology/commands", { decisionId: "accept_live_date", expectedRevision: reviewQueue.revision,
       action: "review", reviews: [{ assertionId: proposal.assertionId,
@@ -699,6 +700,11 @@ describe.runIf(Boolean(liveHelixUrl))("Milestone 2 live HelixDB end-to-end", () 
     expect(dependencyRead).toHaveBeenCalled();
     dependencyRead.mockRestore();
     expect(deltaWrite).toHaveBeenCalledTimes(1);
+    expect(nodeGroups).toHaveBeenCalledWith(dbName, [
+      { label: WATERMARK_NODE_LABEL },
+      expect.objectContaining({ label: "InvestigativeProjection" })
+    ]);
+    nodeGroups.mockRestore();
     expect(await deltaWrite.mock.results[0]?.value).toMatchObject({ nodes: expect.any(Array), edges: expect.any(Array) });
     deltaWrite.mockRestore();
     expect(committed).toMatchObject({ events: [expect.objectContaining({ type: "knowledge.reviewed" })], helixSync: { ok: true, stale: false } });

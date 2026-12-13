@@ -1,8 +1,10 @@
 import {
+  BatchCondition,
   Client,
   EdgeRef,
   HelixError,
   NodeRef,
+  Predicate,
   g,
   readBatch,
   writeBatch,
@@ -86,6 +88,11 @@ export interface FreshReplayNode {
   readonly properties: Readonly<Record<string, ScalarPropertyValue>>;
 }
 
+export interface HelixNodeSelector {
+  readonly label: string;
+  readonly stableKey?: string;
+}
+
 export interface FreshReplayEdge extends InsertHelixEdgeInput {
   readonly fromEngineId: string;
   readonly toEngineId: string;
@@ -98,6 +105,8 @@ export interface HelixGraphTransport {
   assertWritePreconditions(): void;
   findNode(databaseName: string, label: string, stableKey: string): Promise<StoredHelixNode | undefined>;
   findNodesByLabel(databaseName: string, label: string): Promise<readonly StoredHelixNode[]>;
+  findNodeGroups?(databaseName: string, selectors: readonly HelixNodeSelector[]): Promise<readonly (readonly StoredHelixNode[])[]>;
+  insertNodeIfAbsent?(databaseName: string, entry: FreshReplayNode): Promise<{ inserted: boolean; record: StoredHelixNode }>;
   insertNode(
     databaseName: string,
     label: string,
@@ -354,6 +363,40 @@ export class HttpHelixGraphTransport implements HelixGraphTransport {
     return result.nodes.map((row) => decodeStoredNode(row, databaseName, label));
   }
 
+  async findNodeGroups(databaseName: string, selectors: readonly HelixNodeSelector[]) {
+    let batch = readBatch();
+    const bindings = selectors.map(({ label, stableKey }, index) => {
+      const binding = `nodes${index}`;
+      const nodes = g().nWithLabel(label).has("_db", databaseName);
+      batch = batch.varAs(binding, (stableKey === undefined ? nodes : nodes.has("stableKey", stableKey)).valueMap());
+      return binding;
+    });
+    const result = await this.client.executeRead(batch.returning(bindings));
+    return selectors.map(({ label, stableKey }, index) => {
+      const rows = result[bindings[index]!];
+      if (!Array.isArray(rows)) throw new HelixClientError("Helix did not return the requested node group.");
+      return rows.map(row => {
+        const decoded = decodeStoredNode(row, databaseName, label);
+        if (stableKey !== undefined && decoded.stableKey !== stableKey) {
+          throw new HelixClientError("Helix returned a mismatched node key.");
+        }
+        return decoded;
+      });
+    });
+  }
+
+  async insertNodeIfAbsent(databaseName: string, { label, stableKey, properties }: FreshReplayNode) {
+    const result = await this.client.executeWrite(writeBatch()
+      .varAs("existing", g().nWithLabel(label).has("_db", databaseName).has("stableKey", stableKey).valueMap())
+      .varAsIf("created", BatchCondition.varEmpty("existing"), g().addN(label, { ...properties, _db: databaseName, stableKey }).valueMap())
+      .returning(["existing", "created"]));
+    const inserted = Array.isArray(result.existing) && result.existing.length === 0;
+    if (!Array.isArray(result.existing) || !Array.isArray(result.created) || (!inserted && result.created.length !== 0)) {
+      throw new HelixClientError("Helix did not return the guarded node write.");
+    }
+    return { inserted, record: decodeReplayRow(inserted ? result.created : result.existing, databaseName, label, stableKey, decodeStoredNode) };
+  }
+
   async insertNode(
     databaseName: string,
     label: string,
@@ -530,11 +573,20 @@ export class HttpHelixGraphTransport implements HelixGraphTransport {
       remember(edge.toLabel, edge.toStableKey);
     }
     const findNode = (label: string, stableKey: string) => g().nWithLabel(label).has("_db", databaseName).has("stableKey", stableKey);
+    const edgeKeys = new Map<string, string[]>();
+    for (const { edgeLabel, stableKey } of edges) {
+      const keys = edgeKeys.get(edgeLabel);
+      if (keys) keys.push(stableKey);
+      else edgeKeys.set(edgeLabel, [stableKey]);
+    }
     let read = readBatch();
     const absence = [
       ...nodes.map(({ label, stableKey }) => findNode(label, stableKey).valueMap(["stableKey"])),
-      ...edges.map(({ edgeLabel, stableKey }) =>
-        g().eWithLabel(edgeLabel).has("_db", databaseName).has("stableKey", stableKey).edgeProperties())
+      ...[...edgeKeys].map(([label, keys]) => {
+        const matches = g().eWithLabel(label).has("_db", databaseName);
+        return (keys.length === 1 ? matches.has("stableKey", keys[0]!) :
+          matches.where(Predicate.isIn("stableKey", keys))).edgeProperties();
+      })
     ].map((query, i) => {
       const binding = `absent${i}`;
       read = read.varAs(binding, query);
