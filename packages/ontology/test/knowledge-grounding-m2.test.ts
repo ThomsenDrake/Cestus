@@ -15,6 +15,7 @@ describe("shared knowledge grounding", () => {
     expect(matchSourceQuote(source, "Ada", { startUtf16: 0 })?.quote).toBe("Ada");
     expect(matchSourceQuote(source, "Ada", { startUtf16: source.lastIndexOf("Ada") })?.startUtf16).toBe(source.lastIndexOf("Ada"));
     expect(matchSourceQuote(source, "missing")).toBeUndefined();
+    expect(matchSourceQuote("Ada paid", "Ada", { startUtf16: 1, exactStart: true })).toBeUndefined();
   });
 
   it("grounds numeric dates under the human date-order setting and percent or per-diem units", () => {
