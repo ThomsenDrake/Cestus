@@ -610,6 +610,34 @@ describe.runIf(Boolean(liveHelixUrl))("Milestone 2 live HelixDB end-to-end", () 
     const workspaceAfterSecond = await api("/api/ontology/workspace");
     expect(workspaceAfterSecond.documents).toHaveLength(2);
 
+    const { citations } = await api(`/api/evidence/${evidenceId}/content`);
+    const knowledge = await api("/api/ontology/knowledge");
+    const subject = { assertionId: "as_live_facility", workspaceId: "ws_helix_m2", kind: "entity",
+      predicate: "name", value: { type: "string", value: "Facility A" }, entityType: "organization",
+      mentionId: "mention_live_facility", evidence: citations, schemaId: "investigation.v1", provenance: { kind: "manual" } };
+    const proposal = { assertionId: "as_live_date", workspaceId: "ws_helix_m2", kind: "fact",
+      predicate: "date", value: { type: "date", value: "2026-03-14" },
+      subjectMentionId: subject.mentionId, evidence: citations, schemaId: "investigation.v1", provenance: { kind: "manual" } };
+    expect(await api("/api/ontology/commands", { decisionId: "propose_live_date", expectedRevision: knowledge.revision,
+      action: "propose", proposals: [subject, proposal] })).toMatchObject({ helixSync: { ok: true, stale: false } });
+    const queue = await api("/api/ontology/knowledge");
+    expect(await api("/api/ontology/commands", { decisionId: "accept_live_facility", expectedRevision: queue.revision,
+      action: "review", reviews: [{ assertionId: subject.assertionId,
+        proposalEventId: queue.proposals.find((item: { assertionId: string }) => item.assertionId === subject.assertionId).proposalEventId,
+        action: "accept", rationale: "Verified the literal subject in the production." }]
+    })).toMatchObject({ helixSync: { ok: true, stale: false } });
+    const reviewQueue = await api("/api/ontology/knowledge");
+    const reviewStarted = performance.now();
+    const committed = await api("/api/ontology/commands", { decisionId: "accept_live_date", expectedRevision: reviewQueue.revision,
+      action: "review", reviews: [{ assertionId: proposal.assertionId,
+        proposalEventId: reviewQueue.proposals.find((item: { assertionId: string }) => item.assertionId === proposal.assertionId).proposalEventId,
+        action: "accept", rationale: "Verified the literal date in the production." }]
+    });
+    const reviewWriteThroughMs = performance.now() - reviewStarted;
+    expect(committed).toMatchObject({ events: [expect.objectContaining({ type: "knowledge.reviewed" })], helixSync: { ok: true, stale: false } });
+    expect((await api("/api/ontology/knowledge")).proposals).toContainEqual(
+      expect.objectContaining({ assertionId: proposal.assertionId, reviewState: "accepted" }));
+
     // Apply append-only label correction and sync incrementally against live Helix.
     const mountedLive = await createPortableIngestionMountResolver().resolve({ workspaceRoot: rootDir });
     if (!mountedLive.ok) throw new Error("expected portable workspace to mount");
@@ -702,7 +730,7 @@ describe.runIf(Boolean(liveHelixUrl))("Milestone 2 live HelixDB end-to-end", () 
       });
       timings.rebuildMs = performance.now() - started;
       expect(rebuild.status, JSON.stringify(rebuild)).toBe("ready");
-      process.stderr.write(`Isolated Helix synthetic fixture timings (ms): ${JSON.stringify(timings)}\n`);
+      process.stderr.write(`Isolated Helix synthetic fixture timings (ms): ${JSON.stringify({ ...timings, reviewWriteThroughMs })}\n`);
 
       const workspaceAfter = await api("/api/ontology/workspace");
       expect(workspaceAfter.documents).toHaveLength(2);
