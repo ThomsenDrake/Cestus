@@ -120,10 +120,18 @@ export interface EvidenceWorkspaceDiagnosticDto {
 }
 
 export function buildEvidenceWorkspaceDto(rawEvents: readonly unknown[]): EvidenceWorkspaceDto {
+  return projectEvidence(rawEvents);
+}
+
+export function buildEvidenceItem(rawEvents: readonly unknown[], evidenceId: string): EvidenceItemDto | undefined {
+  return projectEvidence(rawEvents, evidenceId).items[0];
+}
+
+function projectEvidence(rawEvents: readonly unknown[], onlyEvidenceId?: string): EvidenceWorkspaceDto {
   const projection = buildIngestionProjection(rawEvents);
   const events = validKnowledgeEvents(rawEvents);
   const governance = buildGovernanceProjection(events);
-  const evidenceIds = new Set([
+  const evidenceIds = new Set(onlyEvidenceId !== undefined ? [onlyEvidenceId] : [
     ...projection.evidenceById.keys(),
     ...[...projection.evidenceLinks.values()].map((link) => link.evidenceId)
   ]);
@@ -135,6 +143,7 @@ export function buildEvidenceWorkspaceDto(rawEvents: readonly unknown[]): Eviden
       const links = [...projection.evidenceLinks.values()]
         .filter((link) => link.evidenceId === evidenceId)
         .sort((left, right) => compareCodeUnits(left.linkedEventId, right.linkedEventId));
+      if (evidence === undefined && links.length === 0) return undefined;
       const state = governance.evidenceGovernance.get(evidenceId);
       const eligibility = evaluateEvidenceProposalEligibility(events, evidenceId);
       const occurrenceIds = sortedUnique([
@@ -208,7 +217,7 @@ export function buildEvidenceWorkspaceDto(rawEvents: readonly unknown[]): Eviden
     })
     .filter((item): item is EvidenceItemDto => item !== undefined);
   const visibleEvidenceIds = new Set(items.map((item) => item.evidenceId));
-  const candidates = assertionCandidates(events, projection)
+  const candidates = (onlyEvidenceId === undefined ? assertionCandidates(events, projection) : [])
     .filter((candidate) => visibleEvidenceIds.has(candidate.evidenceReferences[0]?.evidenceId ?? ""))
     .filter((candidate) => {
       if (!containsCredentialShapedValue(candidate)) {

@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -437,6 +438,85 @@ describe("cestus-workspace executable", () => {
       rmSync(rootPath, { recursive: true, force: true });
     }
   });
+
+  it("reports a blocked CLI Helix rebuild when the projection directory is missing", async () => {
+    const rootPath = mkdtempSync(join(tmpdir(), "cestus-workspace-cli-"));
+    try {
+      createPortableWorkspace({
+        rootDir: rootPath,
+        workspaceId: "ws_missing_projection",
+        label: "Missing projection",
+        createdAt: "2026-07-06T12:00:00.000Z",
+        createdBy: "workspace-ops-cli-test",
+        coreVersion: "0.1.0"
+      });
+      const projectionRoot = join(rootPath, "projections");
+      rmSync(projectionRoot, { recursive: true });
+
+      const result = await expectRejectedExecFile([
+        "packages/workspace-ops/bin/cestus-workspace.mjs", "projection", "rebuild",
+        "--root", rootPath, "--projection", "helix", "--helix-url", "http://127.0.0.1:1"
+      ]);
+
+      expect(JSON.parse(result.stdout)).toMatchObject({
+        status: "blocked",
+        diagnostics: [expect.objectContaining({ diagnosticId: "diag_projection_root_unavailable" })]
+      });
+      expect(result.code).toBe(3);
+      expect(existsSync(projectionRoot)).toBe(false);
+    } finally {
+      rmSync(rootPath, { recursive: true, force: true });
+    }
+  });
+
+  it("blocks a second CLI Helix rebuild of the same workspace even under the alias", async () => {
+    const rootPath = mkdtempSync(join(tmpdir(), "cestus-workspace-cli-"));
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    let requests = 0;
+    const fakeHelix = createServer(async (_request, response) => {
+      if (++requests === 1) {
+        started.resolve();
+        await release.promise;
+      }
+      response.writeHead(500).end();
+    });
+    let first: Promise<unknown> | undefined;
+    try {
+      createPortableWorkspace({
+        rootDir: rootPath,
+        workspaceId: "ws_locked_projection",
+        label: "Locked projection",
+        createdAt: "2026-07-06T12:00:00.000Z",
+        createdBy: "workspace-ops-cli-test",
+        coreVersion: "0.1.0"
+      });
+      await new Promise<void>(resolve => fakeHelix.listen(0, "127.0.0.1", resolve));
+      const address = fakeHelix.address();
+      if (!address || typeof address === "string") throw new Error("No fake Helix address");
+      const run = (projection: string) => execFileAsync("node", [
+        "packages/workspace-ops/bin/cestus-workspace.mjs", "projection", "rebuild",
+        "--root", rootPath, "--projection", projection, "--helix-url", `http://127.0.0.1:${address.port}`
+      ], { env: { ...process.env, DO_NOT_TRACK: "1", HELIX_TELEMETRY_LEVEL: "off" } })
+        .catch((error: RejectedExecFileError) => error);
+      first = run("helix");
+      await Promise.race([started.promise, first.then(() => { throw new Error("First rebuild did not reach Helix"); })]);
+      const second = await run("ontology-helix");
+      expect(JSON.parse(second.stdout)).toMatchObject({
+        status: "blocked",
+        diagnostics: [expect.objectContaining({ diagnosticId: "diag_helix_rebuild_locked" })]
+      });
+      expect(requests).toBe(1);
+      release.resolve();
+      await first;
+      expect(existsSync(join(rootPath, "projections", ".helix-rebuild.lock"))).toBe(false);
+    } finally {
+      release.resolve();
+      await first;
+      await new Promise<void>(resolve => fakeHelix.close(() => resolve()));
+      rmSync(rootPath, { recursive: true, force: true });
+    }
+  }, 20_000);
 
   it("runs the operator diagnose command set against one portable workspace", async () => {
     const rootPath = mkdtempSync(join(tmpdir(), "cestus-workspace-cli-"));
