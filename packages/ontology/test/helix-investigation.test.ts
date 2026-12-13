@@ -304,6 +304,24 @@ describe.runIf(Boolean(url))("Milestone 3 on pinned Helix", () => {
     }
   });
 
+  it("continues bridge pages without repeating hits or reviews", async () => {
+    const all = await findCrossAgencyBridges(scope(), { kinds });
+    const hits: typeof all.hits = [];
+    const reviews: typeof all.reviews = [];
+    let cursor: string | undefined;
+    let count = 0;
+    do {
+      const page = await findCrossAgencyBridges(scope(), { kinds, limit: 2, ...(cursor ? { cursor } : {}) });
+      hits.push(...page.hits);
+      reviews.push(...page.reviews);
+      cursor = page.nextCursor;
+      expect(page.truncated).toBe(cursor !== undefined);
+      expect(++count).toBeLessThan(4);
+    } while (cursor);
+    expect(hits).toEqual(all.hits);
+    expect(reviews).toEqual(all.reviews);
+  });
+
   it("does a bounded multi-hop traversal and keeps payments, dates and unbound names out of employment", async () => {
     const start = { label: "Agency", stableKey: "agency:agency_alpha" };
     const hops = [
