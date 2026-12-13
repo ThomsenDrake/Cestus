@@ -122,7 +122,7 @@ export async function handleInvestigationHttpRoute(input: {
           "Insufficient eligible knowledge or this selection exceeds comparison limits. Select up to 12 cases with at most 100 assertions and 24 source passages; unresolved endpoints require review.";
       }
       const saved = context
-        ? await records.read(actor, { caseIds: context.scope.comparedCaseIds }, input.readKnowledge ? dto : undefined)
+        ? await records.read(actor, { caseIds: context.scope.comparedCaseIds })
         : { records: [] };
       const visible = [];
       for (const record of saved.records) {

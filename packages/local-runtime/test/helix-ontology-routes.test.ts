@@ -334,7 +334,7 @@ describe("Helix-backed ontology HTTP routes (Milestone 2)", () => {
     expect(eligible.eligibleCases).toEqual([{ caseId: "case_synthetic", title: "Synthetic case" }]);
     expect(await api("/api/investigation/records", { decisionId: "synthetic_note", expectedRevision: eligible.revision,
       record: { recordId: "note_synthetic", kind: "note", status: "saved", title: "Synthetic note", body: "Review the facility.",
-        caseIds: ["case_synthetic"], supporting: [], contradicting: [], citations: [] }
+        caseIds: ["case_synthetic"], supporting: ["as_facility"], contradicting: [], citations }
     })).toMatchObject({ ok: true, helixSync: { ok: true, stale: false } });
 
     const originalEvidenceId = ingestedEvent.payload.evidenceId;
@@ -382,6 +382,9 @@ describe("Helix-backed ontology HTTP routes (Milestone 2)", () => {
     expect((await api("/api/investigation")).context?.entities).toEqual([
       { entityId: "ent_facility", canonicalLabel: "Facility Alpha", entityType: "organization" }
     ]);
+    expect((await api("/api/investigation")).records).toContainEqual(expect.objectContaining({
+      recordId: "note_synthetic", supporting: ["as_facility"], staleAssertionIds: []
+    }));
     await api("/api/evidence/governance-reviews", { evidenceRef: originalEvidenceId,
       tag: "public_safe", action: "add", rationale: "Restore the synthetic original transfer review." }, 201);
     await api("/api/evidence/governance-reviews", { evidenceRef: aliasEvidenceId,
