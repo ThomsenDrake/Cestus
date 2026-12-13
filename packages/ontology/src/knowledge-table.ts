@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { ExtractionArtifact, EvidenceLocator } from "./extraction-contracts.js";
+import type { ExtractionArtifact, EvidenceLocator, ExtractedTableHeader } from "./extraction-contracts.js";
 import { findQuotedExactNumbers, type KnowledgeCitation, type KnowledgeProposal, type KnowledgeValue } from "./knowledge-contracts.js";
 import { normalizeWrittenDate, partialDateSchema } from "./knowledge-dates.js";
 
@@ -64,9 +64,11 @@ export class TableMappingError extends Error {}
 
 export function tabularSheetFromArtifact(artifact: ExtractionArtifact, sheet: string, headerRow: number): TabularSheet {
   const rows: TabularRow[] = [];
-  let headers: readonly string[] | undefined;
-  let columnStart = 0;
-  let columnEnd = 0;
+  const header: ExtractedTableHeader | undefined = artifact.tableHeaders?.find(header => header.sheet === sheet && header.headerRow === headerRow);
+  if (header?.incompleteRows) throw new TableMappingError("Stored sheet has rows with formulas without cached values; compare complete snapshots.");
+  let headers: readonly string[] | undefined = header?.headers;
+  let columnStart = header?.columnStart ?? 0;
+  let columnEnd = header?.columnEnd ?? 0;
   artifact.passages.forEach((passage, passageIndex) => {
     const locator = passage.locator;
     if (locator.kind !== "csv" && locator.kind !== "xlsx") return;
@@ -75,17 +77,17 @@ export function tabularSheetFromArtifact(artifact: ExtractionArtifact, sheet: st
       headers = locator.headers;
       columnStart = locator.columnStart;
       columnEnd = locator.columnEnd;
-    } else if (headers.join("\u0000") !== locator.headers.join("\u0000") || columnStart !== locator.columnStart || columnEnd !== locator.columnEnd) {
+    } else if (!sameHeaders(headers, locator.headers) || columnStart !== locator.columnStart || columnEnd !== locator.columnEnd) {
       throw new TableMappingError("Stored table rows do not share one header.");
     }
     rows.push({ row: locator.row, passageIndex, text: passage.text, cells: locator.cells, locator });
   });
-  if (headers === undefined) throw new TableMappingError("Stored extraction has no header-bound rows for that sheet.");
+  if (headers === undefined) throw new TableMappingError("Stored extraction has no verified header for that sheet.");
   return { sheet, headerRow, headers, columnStart, columnEnd, rows };
 }
 
 export function diffTabularSnapshots(before: TabularSheet | undefined, after: TabularSheet, keyColumns: readonly number[]): TableDiff {
-  if (before !== undefined && before.headers.join("\u0000") !== after.headers.join("\u0000")) {
+  if (before !== undefined && (!sameHeaders(before.headers, after.headers) || before.columnStart !== after.columnStart || before.columnEnd !== after.columnEnd)) {
     throw new TableMappingError("Snapshots do not share the approved headers.");
   }
   const prior = indexRows(before?.rows ?? [], keyColumns);
@@ -99,7 +101,7 @@ export function diffTabularSnapshots(before: TabularSheet | undefined, after: Ta
     const cells = [...columns].sort((left, right) => left - right).flatMap((column) => {
       const beforeValue = cellValue(previous, column);
       const afterValue = cellValue(row, column);
-      if (beforeValue === afterValue) return [];
+      if (beforeValue === afterValue || cellWasOmitted(previous, column) || cellWasOmitted(row, column)) return [];
       const header = row.cells.find((cell) => cell.column === column)?.header
         ?? previous.cells.find((cell) => cell.column === column)?.header
         ?? headerAt(after, column);
@@ -120,8 +122,9 @@ export function planTableMappingProposals(input: {
   readonly usDateOrder?: boolean;
   readonly rowStart?: number;
   readonly rowEnd?: number;
-}): { proposals: KnowledgeProposal[]; removed: TableDiff["removed"] } {
+}): { proposals: KnowledgeProposal[]; removed: TableDiff["removed"]; cleared: { before: TabularRow; after: TabularRow; column: number }[] } {
   const proposals: KnowledgeProposal[] = [];
+  const cleared: { before: TabularRow; after: TabularRow; column: number }[] = [];
   const mapped = new Set(input.mapping.bindings.map((binding) => binding.column));
   const inRange = (row: number) => (input.rowStart === undefined || row >= input.rowStart) && (input.rowEnd === undefined || row <= input.rowEnd);
   const pushRow = (change: "added" | "changed", key: string, row: TabularRow, columns: readonly number[]) => {
@@ -129,7 +132,7 @@ export function planTableMappingProposals(input: {
     const entity = input.mapping.bindings.find((binding) => binding.kind === "entity");
     if (entity === undefined) throw new TableMappingError("Table mapping requires one entity column.");
     const selected = new Set(columns.filter((column) => mapped.has(column)));
-    if (selected.size === 0) return;
+    if (selected.size === 0 || (change === "changed" && !cellValue(row, entity.column))) return;
     proposals.push(proposalFor(input, change, key, row, entity, mentionId));
     for (const binding of input.mapping.bindings) {
       if (binding.kind === "entity" || !selected.has(binding.column)) continue;
@@ -138,8 +141,12 @@ export function planTableMappingProposals(input: {
     }
   };
   for (const item of input.diff.added) if (inRange(item.row.row)) pushRow("added", item.key, item.row, input.mapping.bindings.map((binding) => binding.column));
-  for (const item of input.diff.changed) if (inRange(item.after.row)) pushRow("changed", item.key, item.after, item.cells.map((cell) => cell.column));
-  return { proposals, removed: input.diff.removed.filter((item) => inRange(item.row.row)) };
+  for (const item of input.diff.changed) if (inRange(item.after.row)) {
+    for (const cell of item.cells) if (mapped.has(cell.column) && cell.before.trim() && !cell.after.trim())
+      cleared.push({ before: item.before, after: item.after, column: cell.column });
+    pushRow("changed", item.key, item.after, item.cells.filter(cell => cell.after.trim()).map(cell => cell.column));
+  }
+  return { proposals, removed: input.diff.removed.filter((item) => inRange(item.row.row)), cleared };
 }
 
 function proposalFor(
@@ -218,6 +225,14 @@ function indexRows(rows: readonly TabularRow[], keyColumns: readonly number[]): 
 
 function cellValue(row: TabularRow, column: number): string {
   return row.cells.find((cell) => cell.column === column)?.value ?? "";
+}
+
+function cellWasOmitted(row: TabularRow, column: number): boolean {
+  return "omittedColumns" in row.locator && row.locator.omittedColumns.includes(column);
+}
+
+function sameHeaders(left: readonly string[], right: readonly string[]): boolean {
+  return left.length === right.length && left.every((header, index) => header === right[index]);
 }
 
 function headerAt(sheet: TabularSheet, column: number): string {
