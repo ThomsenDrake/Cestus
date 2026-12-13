@@ -84,6 +84,7 @@ export interface ProjectionRebuildReadinessInput {
 export interface ProjectionRebuildInput extends ProjectionRebuildReadinessInput {
   readonly builder: ProjectionBuilder;
   readonly rebuildId: string;
+  readonly acquireLock?: () => Promise<WorkspaceDiagnosticInput | undefined>;
 }
 
 type ProjectionReadinessCheck = ProjectionRebuildDto["readiness"]["checks"][number];
@@ -161,11 +162,18 @@ export async function rebuildProjection(
     });
   }
 
-  const ledger = await readAndValidateLedger(input.layout, input.eventReader);
   const projectionRoot = await inspectProjectionRoot(input.layout, input.fileSystem);
+  const lockFailure = projectionRoot.checks.some((check) => check.status === "fail")
+    ? undefined
+    : await input.acquireLock?.();
+  const ledger = await readAndValidateLedger(input.layout, input.eventReader);
   const checks = [...ledger.checks, ...projectionRoot.checks, preservationCheck()];
   const diagnostics = [...ledger.diagnostics, ...projectionRoot.diagnostics];
   const proposedActions = [...ledger.proposedActions];
+  if (lockFailure !== undefined) {
+    checks.push(check("projection_rebuild_lock_available", "fail", lockFailure.message));
+    diagnostics.push(lockFailure);
+  }
   if (checks.some((check) => check.status === "fail")) {
     return createWorkspaceOpsEnvelope({
       command: "projection rebuild",

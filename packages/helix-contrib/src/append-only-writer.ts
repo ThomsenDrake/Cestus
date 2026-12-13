@@ -1,6 +1,8 @@
 import { EndpointAllowlist, type EndpointAllowlistRule } from "./allowlist.js";
 import {
   HelixClientError,
+  type FreshReplayEdge,
+  type FreshReplayNode,
   type HelixGraphTransport,
   type HelixHealthStatus,
   type StoredHelixEdge,
@@ -369,7 +371,7 @@ export class AppendOnlyHelixWriter {
     let totalNodes = 0;
     let totalEdges = 0;
 
-    const results = await this.writeBatch(entries);
+    const results = await this.writeFreshReplay(entries);
     for (const [index, entry] of entries.entries()) {
       const result = results[index]!;
       if (entry.kind === "node") {
@@ -450,6 +452,78 @@ export class AppendOnlyHelixWriter {
       contentHashes: Object.freeze([...contentHashSet].sort((a, b) => a.localeCompare(b))),
       authorityIds: Object.freeze([...authorityIdSet].sort((a, b) => a.localeCompare(b)))
     });
+  }
+
+  private async writeFreshReplay(entries: readonly ReplayLogEntry[]): Promise<readonly AppendWriteResult<StoredHelixNode | StoredHelixEdge>[]> {
+    if (!this.transport.insertFreshReplayNodes || !this.transport.insertFreshReplayEdges) return this.writeBatch(entries);
+    const nodes: { index: number; input: FreshReplayNode }[] = [];
+    const edges: { index: number; input: Omit<FreshReplayEdge, "fromEngineId" | "toEngineId"> }[] = [];
+    const nodeKeys = new Set<string>();
+    const edgeKeys = new Set<string>();
+    const key = (label: string, stableKey: string) => JSON.stringify([label, stableKey]);
+    for (const [index, entry] of entries.entries()) {
+      if (entry.kind === "edge") {
+        const { edgeLabel, stableKey, from, to } = entry;
+        assertNonEmpty("edgeLabel", edgeLabel);
+        assertNonEmpty("stableKey", stableKey);
+        assertNonEmpty("from.label", from.label);
+        assertNonEmpty("from.stableKey", from.stableKey);
+        assertNonEmpty("to.label", to.label);
+        assertNonEmpty("to.stableKey", to.stableKey);
+        this.allowlist.assertAllowed(from.label, edgeLabel, to.label);
+        const edgeKey = key(edgeLabel, stableKey);
+        if (edgeKeys.has(edgeKey)) return this.writeBatch(entries);
+        edgeKeys.add(edgeKey);
+        edges.push({ index, input: { databaseName: this.databaseName, edgeLabel, stableKey,
+          fromLabel: from.label, fromStableKey: from.stableKey, toLabel: to.label, toStableKey: to.stableKey,
+          properties: buildElementProperties(validateElementProvenance(entry.provenance), entry.properties) } });
+      } else {
+        const node = entry.kind === "text-span" ? prepareTextSpanNode(entry) : entry;
+        const { label, stableKey } = node;
+        assertNonEmpty("label", label);
+        assertNonEmpty("stableKey", stableKey);
+        if (label === WATERMARK_NODE_LABEL) throw new HelixAppendOnlyError("Use appendWatermark() for watermark records.");
+        const provenance = validateElementProvenance(node.provenance);
+        if (entry.kind === "node") validateSupersedesAuthorityIds(entry.supersedesAuthorityIds, provenance.authorityId);
+        const nodeKey = key(label, stableKey);
+        if (nodeKeys.has(nodeKey)) return this.writeBatch(entries);
+        nodeKeys.add(nodeKey);
+        nodes.push({ index, input: { label, stableKey, properties: buildElementProperties(provenance, node.properties) } });
+      }
+    }
+    for (const { input } of edges) {
+      if (!nodeKeys.has(key(input.fromLabel, input.fromStableKey)) ||
+          !nodeKeys.has(key(input.toLabel, input.toStableKey))) {
+        throw new HelixAppendOnlyError("Fresh replay edge endpoint is absent from the node plan.");
+      }
+    }
+
+    const results: AppendWriteResult<StoredHelixNode | StoredHelixEdge>[] = [];
+    const nodeIds = new Map<string, string>();
+    for (const chunk of replayChunks(nodes)) {
+      const written = await this.transport.insertFreshReplayNodes(this.databaseName, chunk.map(({ input }) => input));
+      for (const [offset, { index, input }] of chunk.entries()) {
+        const record = written[offset];
+        if (record?.engineId === undefined) throw new HelixClientError("Fresh replay node has no engine ID.");
+        assertReplayProperties(record.properties, input.properties);
+        nodeIds.set(key(input.label, input.stableKey), record.engineId);
+        results[index] = { inserted: true, superseded: false, record };
+      }
+    }
+    for (const chunk of replayChunks(edges)) {
+      const written = await this.transport.insertFreshReplayEdges(chunk.map(({ input }) => ({
+        ...input,
+        fromEngineId: nodeIds.get(key(input.fromLabel, input.fromStableKey))!,
+        toEngineId: nodeIds.get(key(input.toLabel, input.toStableKey))!
+      })));
+      for (const [offset, { index, input }] of chunk.entries()) {
+        const record = written[offset];
+        if (record === undefined) throw new HelixClientError("Fresh replay edge is missing from the write result.");
+        assertReplayProperties(record.properties, input.properties);
+        results[index] = { inserted: true, record };
+      }
+    }
+    return results;
   }
 
   async ensureTextIndexes(): Promise<void> {
@@ -603,6 +677,22 @@ function assertReplayProperties(
   if (Object.entries(expected).some(([key, value]) => stored[key] !== value)) {
     throw new HelixAppendOnlyError("Refusing to replay a stable key with conflicting properties.");
   }
+}
+
+function* replayChunks<T extends { input: unknown }>(entries: readonly T[]): Generator<readonly T[]> {
+  let chunk: T[] = [];
+  let bytes = 0;
+  for (const entry of entries) {
+    const size = Buffer.byteLength(JSON.stringify(entry.input));
+    if (chunk.length === 1024 || (chunk.length && bytes + size > 768 * 1024)) {
+      yield chunk;
+      chunk = [];
+      bytes = 0;
+    }
+    chunk.push(entry);
+    bytes += size;
+  }
+  if (chunk.length) yield chunk;
 }
 
 export function extractElementProvenance(

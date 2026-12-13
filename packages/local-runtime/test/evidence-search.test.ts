@@ -287,6 +287,26 @@ it("excludes a document revoked during storage reads from both snippets and coun
   expect(found.total).toBe(1);
   expect(found.results.some(result => result.evidenceId === target)).toBe(false);
 });
+it("checks the ledger tail before returning an exact citation and refuses a concurrent revocation", async () => {
+  const workspace = await prepared();
+  const match = (await searchEvidence(workspace, actor, query)).results[0]!;
+  const content = await readEvidenceContent(workspace, actor, match.evidenceId, match.extractionId);
+  const citation = content.citations[match.passageIndex]!;
+  const readAll = vi.spyOn(workspace.ledger, "readAll");
+  expect(await resolveKnowledgeCitation(workspace, actor, citation)).toBe(citation.quote);
+  expect(readAll).toHaveBeenCalledTimes(1);
+
+  const get = workspace.derivativeStore.get.bind(workspace.derivativeStore);
+  vi.spyOn(workspace.derivativeStore, "get").mockImplementationOnce(async hash => {
+    const bytes = await get(hash);
+    await new GovernanceService({ ledger: workspace.ledger, actor }).quarantineEvidence({
+      evidenceId: match.evidenceId, quarantineId: "quarantine_during_citation", quarantinedBy: actor.id,
+      reason: "Synthetic concurrent revocation", lockLevel: "all"
+    });
+    return bytes;
+  });
+  await expect(resolveKnowledgeCitation(workspace, actor, citation)).rejects.toMatchObject({ status: 403 });
+});
 it("does not reuse previous snippets when an original or derivative becomes unreadable", async () => {
   const workspace = await prepared();
   expect((await searchEvidence(workspace, actor, query)).total).toBe(2);
