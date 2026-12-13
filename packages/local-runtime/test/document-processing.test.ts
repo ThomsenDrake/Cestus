@@ -50,7 +50,7 @@ function untypedDiscriminators(value: unknown, path = "$"): string[] {
     ...Object.entries(record).flatMap(([key, child]) => untypedDiscriminators(child, `${path}.${key}`))];
 }
 
-async function fixture(options: { delay?: number; timeout?: number; content?: string; contents?: string[]; passage?: string; additionalPassages?: ResolvedDocumentSelection["passages"]; coverage?: ResolvedDocumentSelection["pdfCoverage"]; usage?: { prompt_tokens: number; completion_tokens: number }; respond?: (response: ServerResponse) => void } = {}) {
+async function fixture(options: { delay?: number; timeout?: number; content?: string; contents?: string[]; passage?: string; additionalPassages?: ResolvedDocumentSelection["passages"]; coverage?: ResolvedDocumentSelection["pdfCoverage"]; usage?: { prompt_tokens: number; completion_tokens: number }; respond?: (response: ServerResponse, requestIndex: number) => void } = {}) {
   let requests = 0;
   let lastBody = "";
   const server: Server = createServer((request, response) => {
@@ -58,7 +58,7 @@ async function fixture(options: { delay?: number; timeout?: number; content?: st
     request.on("data", (chunk: Buffer) => { lastBody += chunk.toString(); });
     request.on("end", () => {
       const send = () => {
-        if (options.respond) { options.respond(response); return; }
+        if (options.respond) { options.respond(response, requestIndex); return; }
         const content = options.contents?.[requestIndex] ?? options.content ?? JSON.stringify({ summary: "The violet bridge was closed.", citations: [{ passageIndex: 0, quote: "violet bridge" }] });
         response.setHeader("content-type", "application/json");
         response.end(JSON.stringify({ choices: [{ message: { content } }], usage: options.usage ?? { prompt_tokens: 100, completion_tokens: 40 } }));
@@ -525,10 +525,75 @@ describe("schema-aware knowledge extraction through synthetic loopback transport
     expect(f.requestCount()).toBe(2);
     const stored = await f.service.output(preview.invocationId, actor) as { output: { proposals: { kind: string }[]; quarantined?: { code: string; proposalIndex?: number }[] } };
     expect(stored.output.proposals.some((proposal) => proposal.kind === "entity")).toBe(true);
-    expect(stored.output.quarantined).toEqual(expect.arrayContaining([expect.objectContaining({ code: "output-schema", proposalIndex: 1 })]));
+    expect(stored.output.quarantined).toEqual(expect.arrayContaining([expect.objectContaining({ code: "output-schema", windowIndex: 1 })]));
   });
 
   const entity = { kind: "entity", predicate: "name", value: { type: "string", value: "Violet Agency" }, mentionId: "actor", entityType: "agency", citations: [{ passageIndex: 0, quote: "Violet Agency" }] };
+
+  it("rejects a window over the token cap even when the invocation total fits", async () => {
+    const f = await fixture({ additionalPassages: [{ index: 1, text: "Second window", locator: { kind: "text", block: 2, start: 0, end: 13 } }],
+      respond: (response, index) => response.end(JSON.stringify({ choices: [{ message: { content: '{"proposals":[]}' } }],
+        usage: { prompt_tokens: 100, completion_tokens: index === 0 ? 65 : 1 } })) });
+    const preview = await f.service.preview({ operation: "knowledge-extraction.v1", selection, windowIndexes: [[0], [1]], maxOutputTokens: 64, budgetUsd: 1 }, actor);
+    await f.service.approve({ manifestHash: preview.manifestHash }, actor);
+    expect(await f.service.run(preview.invocationId, actor)).toMatchObject({
+      state: "failed", failureDiagnostic: { code: "approved-token-limit", windowIndex: expect.any(Number) }
+    });
+  });
+
+  it("retries expanded OpenAI-compatible extraction with all original windows and fresh approval", async () => {
+    const f = await fixture({ content: "not JSON", additionalPassages: [
+      { index: 1, text: "Second window", locator: { kind: "text", block: 2, start: 0, end: 13 } }
+    ] });
+    const input = { operation: "knowledge-extraction.v1", selection, budgetUsd: 1 } as const;
+    const preview = await f.service.preview({ ...input, windowIndexes: [[0], [1]], maxOutputTokens: 32768 }, actor);
+    await f.service.approve({ manifestHash: preview.manifestHash }, actor);
+    expect(await f.service.run(preview.invocationId, actor)).toMatchObject({ state: "failed" });
+    const retry = await f.service.preview({ ...input, retryOf: preview.invocationId }, actor);
+    expect(retry.manifest).toMatchObject({ maxOutputTokens: 32768, windows: [
+      { selection: { passageIndexes: [0] } }, { selection: { passageIndexes: [1] } }
+    ] });
+    await expect(f.service.run(retry.invocationId, actor)).rejects.toThrow(/queued/);
+  });
+
+  it("stores the exact raw bytes referenced by every window's proposal provenance", async () => {
+    const contents = [JSON.stringify({ proposals: [entity] }, null, 2),
+      JSON.stringify({ proposals: [{ ...entity, citations: [{ ...entity.citations[0], passageIndex: 1 }] }] })];
+    const f = await fixture({ passage: "Violet Agency", contents, additionalPassages: [
+      { index: 1, text: "Violet Agency", locator: { kind: "text", block: 2, start: 0, end: 13 } }
+    ] });
+    const preview = await f.service.preview({ operation: "knowledge-extraction.v1", selection, windowIndexes: [[0], [1]], budgetUsd: 1 }, actor);
+    await f.service.approve({ manifestHash: preview.manifestHash }, actor);
+    expect(await f.service.run(preview.invocationId, actor)).toMatchObject({ state: "completed" });
+    const stored = await f.service.output(preview.invocationId, actor) as { output: { proposals: { provenance: { outputHash: `sha256:${string}` }; evidence: { passageIndex: number }[] }[] } };
+    expect(stored.output.proposals).toHaveLength(2);
+    for (const proposal of stored.output.proposals) {
+      expect((await f.dependencies.derivativeStore.get(proposal.provenance.outputHash)).toString()).toBe(contents[proposal.evidence[0]!.passageIndex]);
+    }
+  });
+
+  it("completes an empty extraction without a schema failure", async () => {
+    const f = await fixture({ content: '{"proposals":[]}' });
+    const preview = await f.service.preview({ operation: "knowledge-extraction.v1", selection, budgetUsd: 1 }, actor);
+    await f.service.approve({ manifestHash: preview.manifestHash }, actor);
+    expect(await f.service.run(preview.invocationId, actor)).toMatchObject({ state: "completed" });
+    expect(await f.service.output(preview.invocationId, actor)).toMatchObject({ output: { proposals: [] } });
+  });
+
+  it("keeps the first valid mention and quarantines a duplicate without applying its normalization", async () => {
+    const f = await fixture({ passage: "Violet Agency—paid", content: JSON.stringify({ proposals: [
+      entity, { ...entity, citations: [{ passageIndex: 0, quote: "Violet Agency-paid" }] }
+    ] }) });
+    const preview = await f.service.preview({ operation: "knowledge-extraction.v1", selection, budgetUsd: 1 }, actor);
+    await f.service.approve({ manifestHash: preview.manifestHash }, actor);
+    const job = await f.service.run(preview.invocationId, actor);
+    expect(job.state).toBe("completed");
+    expect(job.appliedGroundingNormalizations).toBeUndefined();
+    expect(await f.service.output(preview.invocationId, actor)).toMatchObject({ output: {
+      proposals: [expect.objectContaining({ kind: "entity" })],
+      quarantined: [{ code: "entity-mention-duplicate", proposalIndex: 1, field: "mentionId" }]
+    } });
+  });
   it.each([
     ["numeric currency formatting", { type: "number", value: 1234.5 }, "$1,234.50", "completed"],
     ["explicit unit", { type: "number", value: 1234.5, unit: "USD" }, "USD $1,234.50", "completed"],
@@ -782,7 +847,7 @@ describe("pinned Mistral extraction with synthetic responses", () => {
   it.each([
     { model: "mistral-small-latest" },
     { usage: undefined },
-    { usage: { prompt_tokens: 100, completion_tokens: 2049 } },
+    { usage: { prompt_tokens: 100, completion_tokens: 32769 } },
     { choices: [{ finish_reason: "length", message: { content: '{"proposals":[]}' } }] }
   ])("fails closed on invalid model identity, usage, or incomplete output", async (responseOverride) => {
     const f = await fixture();

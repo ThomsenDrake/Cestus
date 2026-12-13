@@ -31,10 +31,11 @@
 | #97 export eligibility and approval UI | Fixed in `e9bbfc1c`: actor-readable entities need separately reviewed public-safe citation support; context is bounded and revalidated against the approval. Panel and dispatcher share every approved window and the panel shows invocation totals. |
 | #97 earlier closed/required schema, bad envelope isolation, basic unit attachment | [Cleared at `33452523`](https://github.com/ThomsenDrake/Cestus/pull/97#issuecomment-7591687824), subject to the later findings below. |
 | #97 schema and grounding | Fixed in `62b90689`: typed discriminators, repeated-quote offsets, exact normalization reporting, and unit/date boundaries. |
-| #97 corpus execution | Open: valid empty and duplicate salvage; per-response limits, timeout/cancellation, per-window diagnostics, nested mentions, raw response hash binding, and partial commits vs. explicit import. The transfer callback now revalidates only its own window; full-scope checks still run at approval, start, and before publication. |
-| #97 controls and review | Open: retry/preferences, hidden selections, bounded batch review/entity linking, and CLI exact targets/default IDs. |
+| #97 corpus execution | Fixed in this checkpoint: legitimate empty results complete; duplicate IDs quarantine without poisoning siblings; response bytes and usage are limited per window, and failures cancel siblings. Window and proposal indices are separate; nested mention references are namespaced, and proposal hashes reference exact stored response bytes. Transfer revalidates its window; approval, start and publication still check the complete scope. Running extraction no longer appends proposals; explicit import commits one page of up to 40 atomically and skips already-imported proposals on retry. |
+| #97 controls and review | Fixed in this checkpoint: retries retain the original expanded cap and windows; only available reasoning options enter previews; date order loads from the ledger; review batches cap at 80 and cannot act on hidden selections or link several entities to one candidate. CLI generates unique decision IDs and rejects invalid groupings and incomplete target matches. |
 - **#96 checks (Node 26.14.0):** Eight new synthetic regressions failed before the scanner fix. `npm test -- packages/ontology/test/evidence-service.test.ts packages/local-runtime/test/evidence-search.test.ts packages/local-runtime/test/evidence-http-routes.test.ts packages/ui/test/evidence-workspace.test.tsx`: 101 passed. `NODE_OPTIONS=--max-old-space-size=8192 npm run verify`: 4,907 passed, 27 skipped; typecheck, assurance, Helix harness, and UI build passed. Vite emitted a nonfatal missing TypeScript source-map warning.
 - **#97 trust checkpoint (Node 26.14.0):** `npm test -- packages/local-runtime/test/document-processing.test.ts packages/local-runtime/test/document-processing-journey.test.ts packages/ui/test/document-processing-panel.test.tsx`: 183 passed. Full verification is tracked separately from the targeted checkpoint.
+- **#97 functional checkpoint (Node 26.14.0):** targeted document processing, production journey, M2 grounding, processing panel, shared ontology and CLI review suites: 213 passed. Full verification running.
 
 ### #96 independent review at `ecb1869a`
 
@@ -60,4 +61,4 @@ Finding IDs use the prefix `{SEC|BUG}_pr-review-job-d93d68ac10b7450f8cae7ea31256
 
 No merge, model/OCR calls, upstream HelixDB posts, external sends, or changes to `/srv/cestus/repo` on the T5600. A future external action needs Drake's approval of the exact payload/action. Keep development state out of the product ledger, human acceptance explicit, and the live corridor graph untouched.
 
-**Next:** Finish #97 corpus execution and review controls, then run verification. Keep table-removal semantics open for Drake; do not start M3.
+**Next:** Verify the #97 checkpoint. Keep table-removal semantics open for Drake; do not start M3.

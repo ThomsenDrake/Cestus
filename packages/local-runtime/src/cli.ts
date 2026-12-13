@@ -52,14 +52,14 @@ export function parseOntologyReviewArgs(argv: readonly string[]) {
   let group: keyof ReviewFacet = "status";
   let decision: "accept" | "reject" | undefined;
   let rationale = "";
-  let decisionId = "ontology_review";
+  let decisionId = `ontology_review_${randomUUID()}`;
   let entityId: string | undefined;
   const assertionIds: string[] = [];
   for (let index = 0; index < argv.length; index++) {
     const arg = argv[index];
     const next = argv[index + 1];
     const take = () => {
-      if (next === undefined) throw new Error(`Missing value for ${arg}`);
+      if (next === undefined || !next.trim() || next.startsWith("--")) throw new Error(`Missing value for ${arg}`);
       index += 1;
       return next;
     };
@@ -69,7 +69,11 @@ export function parseOntologyReviewArgs(argv: readonly string[]) {
     else if (arg === "--predicate") facet.predicate = take();
     else if (arg === "--entity") facet.entity = take();
     else if (arg === "--source") facet.source = take();
-    else if (arg === "--group") group = take() as keyof ReviewFacet;
+    else if (arg === "--group") {
+      const value = take();
+      if (!["status", "document", "producer", "predicate", "entity", "source"].includes(value)) throw new Error("Invalid review grouping.");
+      group = value as keyof ReviewFacet;
+    }
     else if (arg === "--accept") decision = "accept";
     else if (arg === "--reject") decision = "reject";
     else if (arg === "--rationale") rationale = take();
@@ -79,6 +83,10 @@ export function parseOntologyReviewArgs(argv: readonly string[]) {
     else throw new Error(`Unknown ontology-review argument: ${arg}`);
   }
   if (decision && !rationale.trim()) throw new Error("A review decision requires a rationale.");
+  if (decision && !assertionIds.length) throw new Error("A review decision requires at least one --assertion.");
+  if (new Set(assertionIds).size !== assertionIds.length) throw new Error("Review assertions must be distinct.");
+  if (assertionIds.length > 80) throw new Error("Review at most 80 assertions per decision.");
+  if (entityId && (decision !== "accept" || assertionIds.length !== 1)) throw new Error("--entity-id requires accepting exactly one entity proposal.");
   return { facet: facet as Partial<ReviewFacet>, group, decision, rationale, decisionId, entityId, assertionIds };
 }
 
@@ -86,7 +94,7 @@ export function knowledgeCandidates(body: unknown): ReviewCandidate[] {
   const proposals = typeof body === "object" && body !== null && "proposals" in body && Array.isArray(body.proposals) ? body.proposals : [];
   return proposals.flatMap((item) => {
     if (typeof item !== "object" || item === null) return [];
-    const proposal = item as { assertionId?: string; proposalEventId?: string; reviewState?: string; predicate?: string; kind?: string; entityType?: string; provenance?: { kind?: string; provider?: string }; evidence?: { evidenceId?: string }[] };
+    const proposal = item as { assertionId?: string; proposalEventId?: string; reviewState?: string; predicate?: string; kind?: string; entityType?: string; subjectEntityId?: string; provenance?: { kind?: string; provider?: string }; evidence?: { evidenceId?: string }[] };
     if (!proposal.assertionId || !proposal.proposalEventId || !proposal.predicate || !proposal.kind) return [];
     return [{
       assertionId: proposal.assertionId,
@@ -95,6 +103,7 @@ export function knowledgeCandidates(body: unknown): ReviewCandidate[] {
       predicate: proposal.predicate,
       kind: proposal.kind,
       ...(proposal.entityType === undefined ? {} : { entityType: proposal.entityType }),
+      ...(proposal.subjectEntityId === undefined ? {} : { subjectEntityId: proposal.subjectEntityId }),
       provenanceKind: proposal.provenance?.kind ?? "manual",
       evidenceId: proposal.evidence?.[0]?.evidenceId ?? "unknown",
       producer: proposal.provenance?.kind === "provider" ? proposal.provenance.provider ?? "unknown" : "unknown"
@@ -236,17 +245,20 @@ export async function runLocalRuntimeCli(
 
     if (command === "ontology-review") {
       const filters = parseOntologyReviewArgs(argv.slice(1));
-      const knowledge = dependencies.ontologyKnowledge === undefined
-        ? await requestLocalAgent(dependencies, { method: "GET", url: "/api/ontology/knowledge" })
-        : await dependencies.ontologyKnowledge();
-      const candidates = knowledgeCandidates(knowledge);
-      const filtered = filterReviewCandidates(candidates, filters.facet);
-      if (filters.decision && filters.assertionIds.length > 0) {
-        const reviews = filtered.filter(proposal => filters.assertionIds.includes(proposal.assertionId)).map(proposal => ({
+      const readKnowledge = () => dependencies.ontologyKnowledge === undefined
+        ? requestLocalAgent(dependencies, { method: "GET", url: "/api/ontology/knowledge" })
+        : dependencies.ontologyKnowledge();
+      const knowledge = await readKnowledge();
+      const requested = new Set(filters.assertionIds);
+      const filtered = filterReviewCandidates(knowledgeCandidates(knowledge), filters.facet)
+        .filter(proposal => !requested.size || requested.has(proposal.assertionId));
+      if (filters.decision) {
+        const reviews = filtered.filter(proposal => proposal.reviewState === "proposed").map(proposal => ({
           assertionId: proposal.assertionId, proposalEventId: proposal.proposalEventId, action: filters.decision, rationale: filters.rationale,
           ...(filters.entityId && proposal.kind === "entity" ? { entityId: filters.entityId } : {})
         }));
-        if (reviews.length === 0) throw new Error("No selected proposals matched the review filters.");
+        if (reviews.length !== filters.assertionIds.length) throw new Error("Not all selected proposals matched the review filters.");
+        if (filters.entityId && !reviews[0]?.entityId) throw new Error("--entity-id requires an entity proposal.");
         const revision = typeof knowledge === "object" && knowledge !== null && "revision" in knowledge ? Number(knowledge.revision) : 0;
         const commandBody = { action: "review", decisionId: filters.decisionId, expectedRevision: revision, reviews };
         if (dependencies.ontologyCommand === undefined) await requestLocalAgent(dependencies, { method: "POST", url: "/api/ontology/commands", body: JSON.stringify(commandBody) });

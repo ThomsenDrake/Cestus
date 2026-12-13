@@ -56,6 +56,18 @@ const citation = { workspaceId: "ws_test", evidenceId: "ev_source", sourceConten
 const proposal = { assertionId: "as_alex", workspaceId: "ws_test", schemaId: "investigation.v1", kind: "entity", predicate: "name", value: { type: "string", value: "Alex Reed" }, mentionId: "mention_alex", entityType: "person", evidence: [citation], provenance: { kind: "manual" }, proposalEventId: "evt_proposal", reviewState: "proposed", history: [] };
 
 describe("source grounded review controls", () => {
+  it("loads the recorded date order and clears selections hidden by filters", async () => {
+    const fetcher = vi.fn(async (path: string) => ({ ok: true, json: async () => path === "/api/evidence/workspace"
+      ? { items: [] } : { ...workspace, usDateOrder: true, proposals: [proposal] } }) as Response);
+    vi.stubGlobal("fetch", fetcher);
+    render(<SharedOntologyWorkspace />);
+    expect(await screen.findByLabelText("Numeric date order")).toHaveValue("month-day");
+    fireEvent.click(screen.getByLabelText("Select as_alex"));
+    fireEvent.change(screen.getByLabelText("Filter by status"), { target: { value: "accepted" } });
+    fireEvent.change(screen.getByLabelText("Filter by status"), { target: { value: "" } });
+    expect(screen.getByLabelText("Select as_alex")).not.toBeChecked();
+  });
+
   it("shows the exact additive vocabulary change before sending a separate human approval", async () => {
     const fetcher = vi.fn(async (path: string, _init?: RequestInit) => ({ ok: true, json: async () => path === "/api/evidence/workspace" ? { items: [] } : { ...workspace, revision: 7 } }) as Response);
     vi.stubGlobal("fetch", fetcher); render(<SharedOntologyWorkspace />);
