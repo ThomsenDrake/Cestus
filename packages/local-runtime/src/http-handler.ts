@@ -47,7 +47,7 @@ import { handleDocumentProcessingHttpRoute } from "./document-processing-http-ro
 import { resolveCorpusDocument, resolveExternalDocumentSelection } from "./evidence-content.js";
 import type { LocalIngestionRuntimeFactory } from "./ingestion-runtime-factory.js";
 import { createDefaultOperatorStatusProviders } from "./operator-status-providers.js";
-import { handleKnowledgeHttpRoute, createWorkspaceKnowledgeService, resolveExportableEntityContext } from "./knowledge-http-routes.js";
+import { handleKnowledgeHttpRoute, resolveExportableEntityContext } from "./knowledge-http-routes.js";
 import { handleOntologyHttpRoute } from "./ontology-http-routes.js";
 import { handleOperatorStatusRoute } from "./operator-status-routes.js";
 import type { OperatorStatusProviderSet } from "./operator-status.js";
@@ -231,17 +231,6 @@ export function createLocalRuntimeHttpHandler(
       resolveSelection: (selection, actor) => resolveExternalDocumentSelection(mount.workspace, actor, selection),
       resolveCorpus: (input, actor) => resolveCorpusDocument(mount.workspace, actor, input),
       resolveExportableEntityContext: (actor) => resolveExportableEntityContext(mount.workspace, actor),
-      recordProposals: async (proposals, actor, invocationId) => {
-        const service = createWorkspaceKnowledgeService(mount.workspace);
-        for (let offset = 0; offset < proposals.length; offset += 40) {
-          await service.execute({
-            action: "propose",
-            decisionId: `extract_${invocationId}_${offset}`,
-            expectedRevision: (await mount.workspace.ledger.readAll()).length,
-            proposals: proposals.slice(offset, offset + 40)
-          }, actor);
-        }
-      },
       ...((readKnowledge || specialistGraph) && syncWorkspace ? { afterLedgerCommit: () => syncWorkspace(mount.workspace) } : {})
     });
     await service.recoverInterrupted();

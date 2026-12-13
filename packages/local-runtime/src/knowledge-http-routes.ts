@@ -115,10 +115,19 @@ export async function handleKnowledgeHttpRoute(input: { request: LocalRuntimeReq
     // Provider proposals enter only from a completed knowledge-extraction.v1 output.
     // That operation still requires public_safe. A local-only extraction authorization cannot reach this path.
     if (path === "/api/ontology/import-provider") {
-      const parsed = z.object({ invocationId: z.string().regex(/^inv_[A-Za-z0-9_-]+$/), decisionId: z.string().min(1).max(200), expectedRevision: z.number().int().nonnegative() }).strict().parse(body);
+      const parsed = z.object({ invocationId: z.string().regex(/^inv_[A-Za-z0-9_-]+$/), decisionId: z.string().min(1).max(200), expectedRevision: z.number().int().nonnegative(), page: z.number().int().nonnegative().optional() }).strict().parse(body);
       if (!input.processing) throw new Error("Provider processing output unavailable.");
-      const output = z.object({ schemaVersion: z.literal("knowledge-extraction.v1"), output: z.object({ proposals: z.array(knowledgeProposalSchema).min(1).max(40) }) }).passthrough().parse(await input.processing.output(parsed.invocationId, input.actor));
-      return await commit({ action: "propose", decisionId: parsed.decisionId, expectedRevision: parsed.expectedRevision, proposals: output.output.proposals });
+      const output = z.object({ schemaVersion: z.literal("knowledge-extraction.v1"), output: z.object({ proposals: z.array(knowledgeProposalSchema) }) }).passthrough().parse(await input.processing.output(parsed.invocationId, input.actor));
+      if (parsed.page === undefined && output.output.proposals.length > 40) throw new Error("Select an explicit provider import page.");
+      const offset = (parsed.page ?? 0) * 40;
+      const proposals = output.output.proposals.slice(offset, offset + 40);
+      if (!proposals.length) throw new Error("No proposals on this import page.");
+      const events = await workspace.ledger.readAll();
+      const committed = new Set(events.flatMap(event => event.type === "knowledge.proposed" &&
+        event.payload.provenance.invocationId === parsed.invocationId ? [event.payload.assertionId] : []));
+      const remaining = proposals.filter(proposal => !committed.has(proposal.assertionId));
+      if (!remaining.length) return json(200, { events: [] });
+      return await commit({ action: "propose", decisionId: parsed.decisionId, expectedRevision: parsed.expectedRevision, proposals: remaining });
     }
     if (typeof body === "object" && body !== null && "action" in body && body.action === "propose") {
       const manual = z.object({ proposals: z.array(knowledgeProposalSchema).min(1).max(40) }).passthrough().parse(body);

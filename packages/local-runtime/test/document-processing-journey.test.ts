@@ -216,6 +216,27 @@ it("gates real production document transfer, preserves exact approval, and reope
   expect((await recovered.request("/api/document-processing/preview", extractionPreview)).manifest.systemPrompt).not.toContain("Synthetic Civic Agency");
   expect(bodies).toHaveLength(5);
 
+  const importable = await recovered.request("/api/document-processing/preview", extractionPreview);
+  await recovered.request("/api/document-processing/approve", { manifestHash: importable.manifestHash });
+  responseOverride = { status: 200, body: JSON.stringify({
+    choices: [{ message: { content: JSON.stringify({ proposals: [{ kind: "entity", predicate: "name",
+      value: { type: "string", value: "cobalt lantern" }, mentionId: "lantern", entityType: "object",
+      citations: [{ passageIndex: 0, quote: "cobalt lantern" }] }] }) } }],
+    usage: { prompt_tokens: 100, completion_tokens: 45 }
+  }) };
+  expect(await recovered.request(`/api/document-processing/jobs/${importable.invocationId}/run`, {})).toMatchObject({ state: "completed" });
+  responseOverride = undefined;
+  const beforeImport = await recovered.request(knowledgePath);
+  expect(beforeImport.proposals).toHaveLength(1);
+  const importInput = { invocationId: importable.invocationId, decisionId: "import_fixture", expectedRevision: beforeImport.revision };
+  await recovered.request("/api/ontology/import-provider", importInput);
+  const afterImport = await recovered.request(knowledgePath);
+  expect(afterImport.proposals).toHaveLength(2);
+  expect(afterImport.proposals).toContainEqual(expect.objectContaining({ reviewState: "proposed",
+    provenance: expect.objectContaining({ invocationId: importable.invocationId }) }));
+  await recovered.request("/api/ontology/import-provider", importInput);
+  expect((await recovered.request(knowledgePath)).revision).toBe(afterImport.revision);
+
   if (process.platform !== "win32") {
     vi.stubEnv("CESTUS_DOCUMENT_PROVIDER_TRANSPORT", "mistral");
     vi.stubEnv("CESTUS_DOCUMENT_PROVIDER_MODEL", "mistral-small-2603");

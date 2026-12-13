@@ -14,6 +14,7 @@ export interface ReviewCandidate {
   readonly predicate: string;
   readonly kind: string;
   readonly entityType?: string;
+  readonly subjectEntityId?: string;
   readonly provenanceKind: string;
   readonly evidenceId: string;
   readonly producer: string;
@@ -27,7 +28,7 @@ export function reviewFacet(proposal: ReviewCandidate): ReviewFacet {
     document: proposal.evidenceId || "unknown",
     producer: proposal.producer || "unknown",
     predicate: proposal.predicate,
-    entity: proposal.entityType || "none",
+    entity: proposal.entityType || proposal.subjectEntityId || "none",
     source
   };
 }
@@ -35,7 +36,8 @@ export function reviewFacet(proposal: ReviewCandidate): ReviewFacet {
 export function filterReviewCandidates(proposals: readonly ReviewCandidate[], filters: Partial<ReviewFacet>): ReviewCandidate[] {
   return proposals.filter((proposal) => {
     const facet = reviewFacet(proposal);
-    return (Object.keys(filters) as (keyof ReviewFacet)[]).every((key) => !filters[key] || facet[key] === filters[key]);
+    return (Object.keys(filters) as (keyof ReviewFacet)[]).every((key) => !filters[key] || facet[key] === filters[key] ||
+      (key === "entity" && proposal.subjectEntityId === filters.entity));
   });
 }
 
@@ -43,7 +45,8 @@ export function groupReviewCandidates(proposals: readonly ReviewCandidate[], key
   const groups: Record<string, ReviewCandidate[]> = {};
   for (const proposal of proposals) {
     const name = reviewFacet(proposal)[key];
-    (groups[name] ??= []).push(proposal);
+    if (!Object.hasOwn(groups, name)) Object.defineProperty(groups, name, { value: [], enumerable: true });
+    groups[name]!.push(proposal);
   }
   return groups;
 }

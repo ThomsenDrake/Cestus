@@ -32,7 +32,6 @@ export interface DocumentProcessingOptions {
   resolveSelection(selection: DocumentSelection, actor: ActorRef): Promise<ResolvedDocumentSelection>;
   resolveCorpus?(input: { evidenceId: string; extractionId: string }, actor: ActorRef): Promise<ResolvedDocumentSelection>;
   resolveExportableEntityContext?(actor: ActorRef): Promise<ExportableEntityContext[]>;
-  recordProposals?(proposals: readonly KnowledgeProposal[], actor: ActorRef, invocationId: string): Promise<void>;
   resolveComparison?: (caseIds: string[] | undefined, actor: ActorRef) => Promise<CaseComparisonContext>;
   afterLedgerCommit?: () => Promise<unknown>;
   env?: NodeJS.ProcessEnv;
@@ -226,6 +225,7 @@ export class DocumentProcessingService {
     let reasoningEffort = parsed.reasoningEffort;
     let retainRejectedOutput = parsed.retainRejectedOutput === true;
     let requestedOutputTokens = parsed.maxOutputTokens;
+    let windowIndexes = parsed.windowIndexes;
     let originalMistralEffort: MistralReasoningEffort | undefined;
     if (parsed.retryOf !== undefined) {
       const previous = await this.get(parsed.retryOf, actor);
@@ -235,6 +235,13 @@ export class DocumentProcessingService {
         throw new Error("A retry must keep the original prompt version. Start a new preview to change it.");
       }
       const original = await this.manifest(previous);
+      if (original.windows?.length) {
+        const originalWindows = original.windows.map(window => window.selection.passageIndexes);
+        if (windowIndexes && JSON.stringify(windowIndexes) !== JSON.stringify(originalWindows)) {
+          throw new Error("A retry must keep the original extraction windows. Start a new preview to change them.");
+        }
+        windowIndexes = originalWindows;
+      }
       if (parsed.retainRejectedOutput !== undefined && parsed.retainRejectedOutput !== (original.retainRejectedOutput === true)) {
         throw new Error("A retry must keep the original rejected response retention setting. Start a new preview to change it.");
       }
@@ -249,15 +256,21 @@ export class DocumentProcessingService {
           throw new Error("A retry must keep the original output cap. Start a new preview to change it.");
         }
         requestedOutputTokens = original.maxOutputTokens;
-      } else if (reasoningEffort !== undefined || (requestedOutputTokens ?? 0) > documentProcessingDefaultMaxOutputTokens) {
-        throw new Error("Start a new preview to opt in to Mistral reasoning or an expanded output cap.");
+      } else if (reasoningEffort !== undefined) {
+        throw new Error("Start a new preview to opt in to Mistral reasoning.");
+      } else if (original.provider === "openai-compatible-chat.v1" && original.operation === "knowledge-extraction.v1") {
+        if (requestedOutputTokens !== undefined && requestedOutputTokens !== original.maxOutputTokens)
+          throw new Error("A retry must keep the original output cap. Start a new preview to change it.");
+        requestedOutputTokens = original.maxOutputTokens;
+      } else if ((requestedOutputTokens ?? 0) > documentProcessingDefaultMaxOutputTokens) {
+        throw new Error("Start a new preview to opt in to an expanded output cap.");
       }
     }
     const requestedPromptVersion = retryPromptVersion ?? parsed.promptVersion;
     const selection = { ...parsed.selection, passageIndexes: [...parsed.selection.passageIndexes].sort((a, b) => a - b) };
-    if (parsed.windowIndexes && (parsed.operation !== "knowledge-extraction.v1" ||
-      JSON.stringify(parsed.windowIndexes[0]) !== JSON.stringify(selection.passageIndexes) ||
-      new Set(parsed.windowIndexes.flat()).size !== parsed.windowIndexes.flat().length)) {
+    if (windowIndexes && ((parsed.operation ?? (retryPromptVersion ? "knowledge-extraction.v1" : undefined)) !== "knowledge-extraction.v1" ||
+      JSON.stringify(windowIndexes[0]) !== JSON.stringify(selection.passageIndexes) ||
+      new Set(windowIndexes.flat()).size !== windowIndexes.flat().length)) {
       throw new Error("Extraction windows must cover distinct passages and start with the selected passages.");
     }
     const resolved = await this.resolve(selection, actor);
@@ -289,7 +302,7 @@ export class DocumentProcessingService {
     const systemPrompt = (comparison ? crossCaseSystemPrompt : schemaSnapshot ? extractionSystemPrompt(schemaSnapshot, promptVersion) : summarySystemPrompt)
       + (acceptedEntities.length ? `\nAccepted entities already in this workspace: ${acceptedEntities.map((entity) => `${entity.entityType}: ${entity.label}`).join("; ")}. Use them when the passage refers to them. Do not accept or merge.` : "");
     const promptBinding = schemaSnapshot ? { promptVersion, promptHash: hash(systemPrompt) } : undefined;
-    const windowSelections = (parsed.windowIndexes ?? [selection.passageIndexes]).map((passageIndexes) => ({ evidenceId: selection.evidenceId, extractionId: selection.extractionId, passageIndexes }));
+    const windowSelections = (windowIndexes ?? [selection.passageIndexes]).map((passageIndexes) => ({ evidenceId: selection.evidenceId, extractionId: selection.extractionId, passageIndexes }));
     const resolvedWindows = [];
     for (const windowSelection of windowSelections) {
       const windowResolved = JSON.stringify(windowSelection.passageIndexes) === JSON.stringify(selection.passageIndexes) ? resolved : await this.resolve(windowSelection, actor);
@@ -396,6 +409,8 @@ export class DocumentProcessingService {
     let timedOut = false;
     let failureStage: Diagnostic["code"] = "processing-failure";
     let receivedResult: { outputText: string; usage: { inputUnits: number; outputUnits: number } } | undefined;
+    const rawResponses: string[] = [];
+    let transferError: unknown;
     const applied = new Set<GroundingNormalization>();
     const groundingDiagnostics = () => applied.size ? { appliedGroundingNormalizations: [...applied] } : {};
     const timer = setTimeout(() => { timedOut = true; controller.abort(); }, manifest.timeoutMs);
@@ -432,21 +447,34 @@ export class DocumentProcessingService {
         let cursor = 0;
         let active = 0;
         await Promise.all(Array.from({ length: Math.min(4, transfers.length) }, async () => {
-          while (cursor < transfers.length) {
+          while (cursor < transfers.length && !controller.signal.aborted) {
             const index = cursor++;
             const transfer = transfers[index]!;
             const { inputText } = transfer;
             active += 1;
             if (active > 4) throw new Error("Extraction window concurrency exceeded its bound.");
             try {
-              outputs[index] = await abortable(provider.invoke({ invocationId, runId: `run_${invocationId.slice(4)}`, modelFamily: manifest.destination.model,
+              const response = await abortable(provider.invoke({ invocationId, runId: `run_${invocationId.slice(4)}`, modelFamily: manifest.destination.model,
                 inputArtifactHash: hash(inputText), inputText,
                 credentialRef: { credentialRefId, providerId: "provider_document_processing", kind: "api-key-bearer" },
                 signal: controller.signal, beforeTransfer: () => beforeTransfer(transfer) }), controller.signal);
+              const { outputText, usage } = response;
+              if (transfers.length === 1) { received = true; receivedResult = response; }
+              if (Buffer.byteLength(outputText) > manifest.maxResponseBytes) throw new OutputValidationError({ code: "response-byte-limit", windowIndex: index });
+              if (![usage.inputUnits, usage.outputUnits].every(n => Number.isSafeInteger(n) && n >= 0)) throw new OutputValidationError({ code: "output-usage", windowIndex: index });
+              if (usage.inputUnits > manifest.inputTokenUpperBound || usage.outputUnits > manifest.maxOutputTokens)
+                throw new OutputValidationError({ code: "approved-token-limit", ...(transfers.length > 1 ? { windowIndex: index } : {}) });
+              outputs[index] = response;
+            } catch (error) {
+              if (transfers.length > 1 && !controller.signal.aborted) {
+                transferError = error;
+                controller.abort();
+              }
+              throw error;
             } finally { active -= 1; }
           }
-        }));
-        const proposals: unknown[] = [];
+        })).catch(error => { throw transferError ?? error; });
+        rawResponses.push(...outputs.map(output => output.outputText));
         const quarantined: Diagnostic[] = [];
         const windows = manifest.windows ?? [];
         if (windows.length > 1 && manifest.operation === "knowledge-extraction.v1") {
@@ -454,29 +482,27 @@ export class DocumentProcessingService {
           for (const [index, output] of outputs.entries()) {
             const window = windows[index];
             if (!window || !output) {
-              quarantined.push({ code: "output-json", proposalIndex: index });
+              quarantined.push({ code: "output-json", windowIndex: index });
               continue;
             }
             let parsed: unknown;
             try { parsed = JSON.parse(output.outputText); } catch {
-              quarantined.push({ code: "output-json", proposalIndex: index });
+              quarantined.push({ code: "output-json", windowIndex: index });
               continue;
             }
             try {
               const piece = salvageKnowledgeOutput(prefixWindowMentions(parsed, index), { ...manifest, selection: window.selection, resolved: window.resolved, inputText: window.inputText }, hash(output.outputText), applied);
               resolvedProposals.push(...piece.proposals.map((proposal, proposalIndex) => ({ ...proposal, assertionId: `as_${manifest.invocationId.slice(4)}_w${index}_${proposalIndex}` })));
-              quarantined.push(...piece.quarantined);
+              quarantined.push(...piece.quarantined.map(item => ({ ...item, windowIndex: index })));
             } catch (error) {
               if (!(error instanceof OutputValidationError)) throw error;
-              const windowIndex = documentProcessingFailureDiagnosticSchema.shape.proposalIndex.safeParse(index);
-              quarantined.push({ ...error.diagnostic, ...(windowIndex.success && windowIndex.data !== undefined ? { proposalIndex: windowIndex.data } : {}) });
+              quarantined.push({ ...error.diagnostic, windowIndex: index });
             }
           }
           combined = { proposals: resolvedProposals, quarantined };
-          proposals.push(...resolvedProposals);
         }
-        result = windows.length > 1 && manifest.operation === "knowledge-extraction.v1" ? {
-          outputText: JSON.stringify({ proposals }),
+        result = combined ? {
+          outputText: "",
           usage: {
             inputUnits: outputs.reduce((sum, output) => sum + (output?.usage.inputUnits ?? 0), 0),
             outputUnits: outputs.reduce((sum, output) => sum + (output?.usage.outputUnits ?? 0), 0)
@@ -484,20 +510,23 @@ export class DocumentProcessingService {
         } : outputs[0]!;
       }
       received = true;
-      receivedResult = result;
+      if (!combined) receivedResult = result;
       controller.signal.throwIfAborted();
       let rawOutput: unknown;
-      try { rawOutput = JSON.parse(result.outputText); } catch { rejectOutput("output-json"); }
-      if (Buffer.byteLength(result.outputText) > manifest.maxResponseBytes) rejectOutput("response-byte-limit");
+      if (!combined && Buffer.byteLength(result.outputText) > manifest.maxResponseBytes) rejectOutput("response-byte-limit");
+      if (!combined) {
+        try { rawOutput = JSON.parse(result.outputText); } catch { rejectOutput("output-json"); }
+      }
       if (![result.usage.inputUnits, result.usage.outputUnits].every(n => Number.isSafeInteger(n) && n >= 0)) rejectOutput("output-usage");
       if (manifest.provider !== "codex-chatgpt.v1") {
         const calls = manifest.windows?.length ?? 1;
         if (result.usage.inputUnits > manifest.inputTokenUpperBound * calls || result.usage.outputUnits > manifest.maxOutputTokens * calls) rejectOutput("approved-token-limit");
         if ((result.usage.inputUnits * manifest.destination.inputUsdPerMillion + result.usage.outputUnits * manifest.destination.outputUsdPerMillion) / 1_000_000 > manifest.budgetUsd) rejectOutput("approved-budget-limit");
       }
-      const providerOutputHash = hash(result.outputText);
-      const salvaged = combined ?? (manifest.operation === "knowledge-extraction.v1" ? salvageKnowledgeOutput(rawOutput, manifest, providerOutputHash, applied) : undefined);
-      if (salvaged && salvaged.proposals.length === 0) throw new OutputValidationError(salvaged.quarantined[0] ?? { code: "output-schema" });
+      const providerOutputHashes = rawResponses.map(response => hash(response));
+      const providerOutputHash = combined ? undefined : hash(result.outputText);
+      const salvaged = combined ?? (manifest.operation === "knowledge-extraction.v1" ? salvageKnowledgeOutput(rawOutput, manifest, providerOutputHash!, applied) : undefined);
+      if (salvaged?.proposals.length === 0 && salvaged.quarantined.length) throw new OutputValidationError(salvaged.quarantined[0]!);
       const output = salvaged
         ? { proposals: salvaged.proposals, ...(salvaged.quarantined.length ? { quarantined: salvaged.quarantined } : {}) }
         : manifest.comparison ? resolveComparisonOutput(rawOutput, manifest.comparison.context) : parseOutput(documentSummaryOutputSchema, rawOutput);
@@ -506,21 +535,28 @@ export class DocumentProcessingService {
       failureStage = "output-reauthorization";
       await this.revalidate(manifest, actor);
       failureStage = "output-publication";
-      if (salvaged?.proposals.length && this.options.recordProposals) await this.options.recordProposals(salvaged.proposals, actor, invocationId);
-      if (manifest.operation === "knowledge-extraction.v1" || manifest.comparison) await this.options.derivativeStore.put(Buffer.from(result.outputText));
+      controller.signal.throwIfAborted();
+      if (manifest.operation === "knowledge-extraction.v1" || manifest.comparison) {
+        for (const response of rawResponses.length ? rawResponses : [result.outputText]) {
+          const stored = await this.options.derivativeStore.put(Buffer.from(response));
+          if (stored.contentHash !== hash(response)) throw new Error("Provider response storage integrity check failed.");
+        }
+      }
       const outputBlob = await this.options.derivativeStore.put(Buffer.from(JSON.stringify({
         schemaVersion: manifest.operation, invocationId, manifestHash: job.manifestHash, ...(manifest.comparison ? { comparison: manifest.comparison.context, question: manifest.comparison.question } : {}),
-        ...(manifest.schemaSnapshot ? { schemaSnapshot: manifest.schemaSnapshot, promptVersion: manifest.promptVersion, providerOutputHash } : {}),
+        ...(manifest.schemaSnapshot ? { schemaSnapshot: manifest.schemaSnapshot, promptVersion: manifest.promptVersion,
+          ...(providerOutputHash ? { providerOutputHash } : { providerOutputHashes }) } : {}),
         evidenceId: manifest.resolved.evidenceId, extractionId: manifest.resolved.extractionId,
         sourceHash: manifest.resolved.sourceHash, extractionHash: manifest.resolved.extractionHash,
         provider: manifest.provider, model: manifest.destination.model, proposalState: "unreviewed", output
       })));
+      controller.signal.throwIfAborted();
       await this.finish(invocationId, "completed", "validated-output", actor, { outputHash: outputBlob.contentHash,
         ...groundingDiagnostics(),
         usage: { inputTokens: result.usage.inputUnits, outputTokens: result.usage.outputUnits } });
     } catch (error) {
       const outcome = error instanceof ProviderInvocationError ? error.outcome : undefined;
-      const unknown = submitted && !received && outcome !== "rejected" && outcome !== "invalid-response";
+      const unknown = submitted && !received && !(error instanceof OutputValidationError) && outcome !== "rejected" && outcome !== "invalid-response";
       const reason = unknown ? "submission-uncertain" : !submitted ? timedOut ? "timeout-before-submission" : "selection-or-authority-changed"
         : outcome === "rejected" ? "provider-rejected" : "invalid-output";
       const failureDiagnostic: Diagnostic = error instanceof OutputValidationError ? error.diagnostic : {
@@ -532,6 +568,7 @@ export class DocumentProcessingService {
         reason === "invalid-output" ? { failureDiagnostic, ...groundingDiagnostics(), ...(retained ? { rejectedOutputHash: retained } : {}) } : {});
     } finally {
       clearTimeout(timer);
+      controller.abort();
       this.controllers.delete(invocationId);
     }
     // A governance revocation must hide content, but the caller still receives an honest safe terminal state.
@@ -884,7 +921,9 @@ function rejectedGroundingReason(value: Exclude<KnowledgeValue, { type: "entity"
 
 function prefixWindowMentions(raw: unknown, windowIndex: number): unknown {
   if (typeof raw !== "object" || raw === null || !("proposals" in raw) || !Array.isArray(raw.proposals)) return raw;
-  const prefix = (id: unknown) => typeof id === "string" ? `w${windowIndex}_${id}` : id;
+  const prefix = (id: unknown) => typeof id === "string" && id.length > 0 ? `w${windowIndex}_${id}` : id;
+  const prefixValue = (value: unknown) => typeof value === "object" && value !== null && "mentionId" in value
+    ? { ...value, mentionId: prefix(value.mentionId) } : value;
   return {
     ...raw,
     proposals: raw.proposals.map((item) => {
@@ -897,8 +936,10 @@ function prefixWindowMentions(raw: unknown, windowIndex: number): unknown {
         ...(typeof proposal.mentionId === "string" ? { mentionId: prefix(proposal.mentionId) } : {}),
         ...(typeof proposal.subjectMentionId === "string" ? { subjectMentionId: prefix(proposal.subjectMentionId) } : {}),
         ...(typeof proposal.occurrenceId === "string" ? { occurrenceId: prefix(proposal.occurrenceId) } : {}),
-        ...(typeof value === "object" && value !== null && typeof (value as { mentionId?: unknown }).mentionId === "string"
-          ? { value: { ...value, mentionId: prefix((value as { mentionId: string }).mentionId) } } : {}),
+        ...(typeof value === "object" && value !== null ? { value: prefixValue(value) } : {}),
+        ...(Array.isArray(proposal.attributes) ? { attributes: proposal.attributes.map(attribute =>
+          typeof attribute === "object" && attribute !== null && "value" in attribute
+            ? { ...attribute, value: prefixValue(attribute.value) } : attribute) } : {}),
         ...(Array.isArray(participants) ? { participants: participants.map((participant) => typeof participant === "object" && participant !== null
           ? { ...participant, mentionId: prefix((participant as { mentionId?: unknown }).mentionId) } : participant) } : {})
       };
@@ -918,11 +959,19 @@ export function salvageKnowledgeOutput(raw: unknown, manifest: DocumentProcessin
   const proposals: KnowledgeProposal[] = [];
   const quarantined: Diagnostic[] = [];
   const entities: unknown[] = [];
+  const mentions = new Set<string>();
+  const occurrences = new Set<string>();
   const items = envelope.data.proposals.map(omitNulls);
   const resolveOne = (item: unknown, index: number, companions: unknown[]) => {
-    const resolved = resolveKnowledgeOutput({ proposals: [...companions, item] }, manifest, outputHash, applied);
+    const local = new Set<GroundingNormalization>();
+    const resolved = resolveKnowledgeOutput({ proposals: [...companions, item] }, manifest, outputHash, local);
     const proposal = resolved.at(-1);
     if (proposal === undefined) return;
+    if (proposal.mentionId && mentions.has(proposal.mentionId)) rejectOutput("entity-mention-duplicate", "mentionId", index);
+    if (proposal.occurrenceId && occurrences.has(proposal.occurrenceId)) rejectOutput("occurrence-duplicate", "occurrenceId", index);
+    if (proposal.mentionId) mentions.add(proposal.mentionId);
+    if (proposal.occurrenceId) occurrences.add(proposal.occurrenceId);
+    for (const normalization of local) applied.add(normalization);
     proposals.push({ ...proposal, assertionId: `as_${manifest.invocationId.slice(4)}_${index}` });
   };
   for (const [index, item] of items.entries()) {

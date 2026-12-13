@@ -61,6 +61,7 @@ export const documentProcessingFailureDiagnosticSchema = z.object({
     "output-reauthorization", "output-publication", "processing-failure"
   ]),
   proposalIndex: z.number().int().min(0).max(39).optional(),
+  windowIndex: z.number().int().min(0).max(2999).optional(),
   field: z.enum(["proposals", "summary", "citations", "findings", "kind", "predicate", "value", "mentionId", "entityType",
     "subjectMentionId", "occurrenceId", "participants", "attributes", "occurredTime", "publicationTime"]).optional(),
   schemaIssue: z.enum(["invalid_type", "too_big", "too_small", "invalid_format", "not_multiple_of",

@@ -26,7 +26,10 @@ describe("ontology review", () => {
     expect(code).toBe(0);
     expect(posted).toEqual([expect.objectContaining({ action: "review", expectedRevision: 4, reviews: [expect.objectContaining({ assertionId: "as_model", action: "reject", rationale: "Not supported." })] })]);
     expect(JSON.parse(lines.join(""))).toMatchObject({ count: 1 });
-    expect(parseOntologyReviewArgs(["--accept", "--rationale", "Checked the source."])).toMatchObject({ decision: "accept" });
+    expect(parseOntologyReviewArgs(["--accept", "--rationale", "Checked the source.", "--assertion", "as_model"])).toMatchObject({ decision: "accept" });
+    expect(() => parseOntologyReviewArgs(["--accept", "--rationale", "Checked the source."])).toThrow(/assertion/);
+    expect(() => parseOntologyReviewArgs(["--group", "unsupported"])).toThrow(/grouping/);
+    expect(parseOntologyReviewArgs([]).decisionId).not.toBe(parseOntologyReviewArgs([]).decisionId);
     expect(() => parseOntologyReviewArgs(["--reject"])).toThrow(/rationale/);
   });
 });

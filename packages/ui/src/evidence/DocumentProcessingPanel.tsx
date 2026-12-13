@@ -52,7 +52,7 @@ function ProcessingSelection({ evidenceId, extraction, extractionHash }: Props) 
   const [preview, setPreview] = useState<Preview>();
   const [output, setOutput] = useState<Summary | KnowledgeOutput>();
   const [rejectedOutput, setRejectedOutput] = useState<{ invocationId: string; text: string }>();
-  const [imported, setImported] = useState<string>();
+  const [imported, setImported] = useState<number[]>([]);
   const [error, setError] = useState<string>();
   const [busy, setBusy] = useState(false);
   const [running, setRunning] = useState<string>();
@@ -106,11 +106,11 @@ function ProcessingSelection({ evidenceId, extraction, extractionHash }: Props) 
         selection: retry?.selection ?? { evidenceId, extractionId: extraction.extractionId, passageIndexes: selected },
         ...(subscription ? { subscriptionInvocations: 1 } : {
           budgetUsd: Number(budget),
-          ...(original?.provider === "mistral-chat.v1" ? {} : { maxOutputTokens: operation === "knowledge-extraction.v1" ? Number(maxOutputTokens) : documentProcessingDefaultMaxOutputTokens })
+          ...(original?.provider === "mistral-chat.v1" ? {} : { maxOutputTokens: operation === "knowledge-extraction.v1" ? original && "maxOutputTokens" in original ? original.maxOutputTokens : Number(maxOutputTokens) : documentProcessingDefaultMaxOutputTokens })
         }),
-        ...(operation === "knowledge-extraction.v1" ? { promptVersion } : {}),
+        ...(operation === "knowledge-extraction.v1" ? { promptVersion: original?.promptVersion ?? promptVersion } : {}),
         ...(retry ? { retryOf: retry.invocationId } : {
-          ...(reasoningEffort ? { reasoningEffort } : {}),
+          ...(reasoningEffort && readiness?.mistralReasoningEfforts?.includes(reasoningEffort) ? { reasoningEffort } : {}),
           ...(readiness?.canRetainRejectedOutput && retainRejectedOutput ? { retainRejectedOutput: true } : {})
         })
       });
@@ -155,7 +155,7 @@ function ProcessingSelection({ evidenceId, extraction, extractionHash }: Props) 
         <label className="flex flex-col gap-1">Maximum output tokens<input className={field} type="number" min="64" max={maxAllowedTokens} step="1" value={maxOutputTokens} onChange={event => { setMaxOutputTokens(event.target.value); setPreview(undefined); }} /></label>
         <label className="flex flex-col gap-1">Extraction prompt<select className={field} aria-label="Extraction prompt" value={promptVersion} onChange={event => { setPromptVersion(event.target.value); rememberExtractionPreference("cestus.extraction.prompt", event.target.value); setPreview(undefined); }}><option>knowledge-extraction-prompt.v4</option><option>knowledge-extraction-prompt.v3</option><option>knowledge-extraction-prompt.v2</option></select></label>
         {readiness?.mistralReasoningEfforts && <label className="flex flex-col gap-1">Mistral reasoning effort
-          <select className={field} value={reasoningEffort} onChange={event => { setReasoningEffort(event.target.value as MistralReasoningEffort | ""); setPreview(undefined); }}>
+          <select className={field} value={reasoningEffort && readiness.mistralReasoningEfforts.includes(reasoningEffort) ? reasoningEffort : ""} onChange={event => { setReasoningEffort(event.target.value as MistralReasoningEffort | ""); rememberExtractionPreference("cestus.extraction.reasoning", event.target.value); setPreview(undefined); }}>
             <option value="">Use model default</option>
             {readiness.mistralReasoningEfforts.map(effort => <option key={effort} value={effort}>{effort}</option>)}
           </select>
@@ -168,7 +168,7 @@ function ProcessingSelection({ evidenceId, extraction, extractionHash }: Props) 
       <button className={button} disabled={!selected.length || !validLimits} onClick={() => void makePreview()}>Preview exact transfer</button>
       <button className={button} disabled={!validLimits} onClick={() => void action(async () => {
         setPreview(undefined); setOutput(undefined);
-        const value = await request<Preview>("/preview", { corpus: true, evidenceId, extractionId: extraction.extractionId, budgetUsd: Number(budget), promptVersion, maxOutputTokens: Number(maxOutputTokens), ...(reasoningEffort ? { reasoningEffort } : {}) });
+        const value = await request<Preview>("/preview", { corpus: true, evidenceId, extractionId: extraction.extractionId, budgetUsd: Number(budget), promptVersion, maxOutputTokens: Number(maxOutputTokens), ...(reasoningEffort && readiness?.mistralReasoningEfforts?.includes(reasoningEffort) ? { reasoningEffort } : {}) });
         await refresh();
         if (mounted.current) setPreview(value);
       })}>Preview whole document</button>
@@ -204,6 +204,7 @@ function ProcessingSelection({ evidenceId, extraction, extractionHash }: Props) 
       {jobs.map(job => <article key={job.invocationId} className="space-y-2 border border-[var(--console-line)] p-2">
         <p className="break-all">{job.invocationId} · <strong>{job.state.replaceAll("_", " ")}</strong> · {job.createdAt}{job.reason ? ` · ${job.reason}` : ""}</p>
         {job.failureDiagnostic && <p>Validation failure: {job.failureDiagnostic.code}
+          {job.failureDiagnostic.windowIndex !== undefined && ` · window ${job.failureDiagnostic.windowIndex + 1}`}
           {job.failureDiagnostic.proposalIndex !== undefined && ` · proposal index ${job.failureDiagnostic.proposalIndex}`}
           {job.failureDiagnostic.field && ` · ${job.failureDiagnostic.field}`}
           {job.failureDiagnostic.schemaIssue && ` · ${job.failureDiagnostic.schemaIssue}`}
@@ -214,12 +215,12 @@ function ProcessingSelection({ evidenceId, extraction, extractionHash }: Props) 
         <div className="flex flex-wrap gap-2">
           <button className={button} disabled={busy || hasRunning} onClick={() => void action(async () => { const value = await request<Preview>(`/jobs/${encodeURIComponent(job.invocationId)}/preview`); if (mounted.current) { setPreview(value); setOutput(undefined); } })}>Review saved transfer {job.invocationId}</button>
           {["awaiting_approval", "queued", "running"].includes(job.state) && <button className={button} disabled={busy} onClick={() => void action(async () => { await request(`/jobs/${encodeURIComponent(job.invocationId)}/cancel`, {}); await refresh(); })}>Cancel {job.invocationId}</button>}
-          {job.state === "completed" && <button className={button} disabled={busy} onClick={() => void action(async () => { const value = await request<Summary | KnowledgeOutput>(`/jobs/${encodeURIComponent(job.invocationId)}/output`); if (mounted.current) { setOutput(value); setImported(undefined); } })}>Read result {job.invocationId}</button>}
+          {job.state === "completed" && <button className={button} disabled={busy} onClick={() => void action(async () => { const value = await request<Summary | KnowledgeOutput>(`/jobs/${encodeURIComponent(job.invocationId)}/output`); if (mounted.current) { setOutput(value); setImported([]); } })}>Read result {job.invocationId}</button>}
           {job.state === "failed" && job.rejectedOutputHash && <button className={button} disabled={busy} onClick={() => void action(async () => {
             const value = await request<{ text: string }>(`/jobs/${encodeURIComponent(job.invocationId)}/rejected-output`);
             if (mounted.current) setRejectedOutput({ invocationId: job.invocationId, text: value.text });
           })}>Read rejected answer {job.invocationId}</button>}
-          {["failed", "canceled", "uncertain"].includes(job.state) && <button className={button} disabled={busy || hasRunning || !readiness?.ready || !(readiness.mistralReasoningEfforts ? validBudget : validLimits)} onClick={() => void makePreview(job)}>{subscription ? "Prepare subscription retry" : "Prepare potentially billable retry"} {job.invocationId}</button>}
+          {["failed", "canceled", "uncertain"].includes(job.state) && <button className={button} disabled={busy || hasRunning || !readiness?.ready || (!subscription && !validBudget)} onClick={() => void makePreview(job)}>{subscription ? "Prepare subscription retry" : "Prepare potentially billable retry"} {job.invocationId}</button>}
         </div>
         {rejectedOutput?.invocationId === job.invocationId && <section aria-label="Rejected model answer">
           <p>Untrusted model text. This answer failed validation and cannot be imported.</p>
@@ -232,12 +233,14 @@ function ProcessingSelection({ evidenceId, extraction, extractionHash }: Props) 
       {"schemaVersion" in output && output.schemaVersion === "knowledge-extraction.v1" ? <>
         <h4 className="font-semibold">Unreviewed knowledge proposals</h4><p>Model: {output.model} · Prompt: {output.promptVersion}. Model scores are not probabilities of truth. Importing creates proposals only; each acceptance requires a human decision.</p>
         {output.output.proposals.map(proposal => <article key={proposal.assertionId} className="space-y-2 border border-[var(--console-line)] p-2"><strong>{proposal.kind} · {proposal.predicate}: {displayValue(proposal.value)}</strong>{proposal.modelScore !== undefined && <p>Model score: {proposal.modelScore}</p>}<KnowledgeDateInterpretations proposal={proposal} />{proposal.evidence.map((citation, index) => <blockquote key={index} className="border-l-2 pl-3"><p className="whitespace-pre-wrap break-words">{citation.quote}</p><a className="underline" href={`#evidence/${citation.evidenceId}/${citation.extractionId}/${citation.passageIndex}`}>Supporting passage {citation.passageIndex + 1}</a>{citation.pdfCoverage && <PdfCoverageNotice coverage={citation.pdfCoverage} />}</blockquote>)}</article>)}
-        <button className={button} disabled={busy || imported === output.invocationId} onClick={() => void action(async () => {
+        {output.output.proposals.length === 0 && <p>No supported proposals were returned.</p>}
+        {Array.from({ length: Math.ceil(output.output.proposals.length / 40) }, (_, page) => <button key={page} className={button} disabled={busy || imported.includes(page)} onClick={() => void action(async () => {
           const current = await knowledgeRequest<{ revision: number }>("/api/ontology/knowledge");
-          await knowledgeRequest("/api/ontology/import-provider", { invocationId: output.invocationId, decisionId: newKnowledgeId("import"), expectedRevision: current.revision });
-          if (mounted.current) setImported(output.invocationId);
-        })}>Import proposals for human review</button>
-        {imported === output.invocationId && <p role="status">Proposals imported. Open Ontology to review their values and source passages, then accept or reject them.</p>}
+          await knowledgeRequest("/api/ontology/import-provider", { invocationId: output.invocationId, decisionId: newKnowledgeId("import"), expectedRevision: current.revision,
+            ...(output.output.proposals.length > 40 ? { page } : {}) });
+          if (mounted.current) setImported(pages => [...pages, page]);
+        })}>{output.output.proposals.length > 40 ? `Import proposals ${page * 40 + 1}–${Math.min((page + 1) * 40, output.output.proposals.length)} for human review` : "Import proposals for human review"}</button>)}
+        {imported.length > 0 && <p role="status">Proposals imported. Open Ontology to review their values and source passages, then accept or reject them.</p>}
       </> : "summary" in output.output ? <>
         <h4 className="font-semibold">Unreviewed provider summary</h4><p>Model: {output.model}. This proposal has not been accepted as an investigative fact.</p>
         <p className="whitespace-pre-wrap break-words">{output.output.summary}</p>

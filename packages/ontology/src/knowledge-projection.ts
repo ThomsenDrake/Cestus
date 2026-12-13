@@ -4,6 +4,7 @@ import type {
   KnowledgeValue,
 } from "./knowledge-contracts.js";
 import type { GraphProjection } from "./graph-projection.js";
+import { usesUSDateOrder } from "./knowledge-grounding.js";
 
 export interface KnowledgeReviewHistory {
   eventId: string;
@@ -45,6 +46,7 @@ export interface KnowledgeWorkspaceDto {
   workspaceId: string;
   revision: number;
   selectedCaseId: string | null;
+  usDateOrder?: boolean;
   schema: Payload<"knowledge.schema.recorded"> | null;
   schemaHistory?: (Payload<"knowledge.schema.extended"> & { actorId: string; occurredAt: string })[];
   cases: Payload<"investigation.created">[];
@@ -358,6 +360,7 @@ export function applyKnowledgeEvents(
     workspaceId,
     revision: events.length,
     selectedCaseId,
+    usDateOrder: usesUSDateOrder(events, workspaceId || (events.find(event => event.type === "knowledge.numeric_date_order.set")?.payload.workspaceId ?? "")),
     schema,
     schemaHistory,
     cases: [...cases.values()],
