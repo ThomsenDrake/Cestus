@@ -170,7 +170,7 @@ export interface TableSnapshot {
 export interface KnowledgeServiceOptions {
   ledger: EventLedger;
   workspaceId: string;
-  resolveCitation: (ref: KnowledgeCitation, actor: ActorRef) => Promise<void | string>;
+  resolveCitation: (ref: KnowledgeCitation, actor: ActorRef, snapshot?: readonly KnowledgeEvent[]) => Promise<void | string>;
   authorizeEvidence?: (evidenceId: string, actor: ActorRef) => Promise<void>;
   readTableSnapshot?: (evidenceId: string, extractionId: string, actor: ActorRef) => Promise<TableSnapshot>;
 }
@@ -536,8 +536,8 @@ export class KnowledgeService {
           );
           if (!p || p.proposalEventId !== item.proposalEventId)
             throw new ConcurrencyConflictError("Proposal review is stale.");
-          if (item.action === "accept") await this.validateEvidence(p, actor, usDateOrder);
-          else await this.validateCitationAuthority(p, actor);
+          if (item.action === "accept") await this.validateEvidence(p, actor, usDateOrder, events);
+          else await this.validateCitationAuthority(p, actor, events);
           if (item.action === "accept" || item.action === "reject") {
             if (p.reviewState !== "proposed")
               throw new ConcurrencyConflictError(
@@ -557,7 +557,7 @@ export class KnowledgeService {
                 "A deterministic number or date cannot be accepted without a subject. Propose a manual or provider fact that names the subject and predicate and is grounded in the same quotation.",
               );
             this.validateShape(p, virtual, true);
-            await this.validateEndpoints(p, virtual, actor);
+            await this.validateEndpoints(p, virtual, actor, events);
             if (!dto.schema || !p.schemaSnapshot) throw new KnowledgeCommandError("Review schema is stale.");
             const defined = dto.schema.predicates.find((entry) => entry.name === p.predicate && entry.kind === p.kind);
             if (!defined) throw new KnowledgeCommandError("Unknown vocabulary remains proposed until a reviewed schema supports it.");
@@ -575,7 +575,7 @@ export class KnowledgeService {
                 for (const support of dto.proposals.filter((s) =>
                   existing.assertionIds.includes(s.assertionId),
                 ))
-                  await this.validateCitationAuthority(support, actor);
+                  await this.validateCitationAuthority(support, actor, events);
               const binding = {
                 mentionId: p.mentionId!,
                 entityId,
@@ -623,7 +623,7 @@ export class KnowledgeService {
               throw new KnowledgeCommandError(
                 "Correction requires an accepted replacement or its acceptance in the same decision.",
               );
-            await this.validateCitationAuthority(replacement, actor);
+            await this.validateCitationAuthority(replacement, actor, events);
           }
           emit(
             "knowledge.reviewed",
@@ -856,7 +856,7 @@ export class KnowledgeService {
   }
   // Existing decisions retain their historical interpretation; all uses still resolve
   // canonical citations against current evidence authority. New writes validate grounding below.
-  private async validateCitationAuthority(proposal: KnowledgeProposal, actor: ActorRef) {
+  private async validateCitationAuthority(proposal: KnowledgeProposal, actor: ActorRef, snapshot?: readonly KnowledgeEvent[]) {
     if (
       proposal.workspaceId !== this.options.workspaceId ||
       proposal.evidence.some((e) => e.workspaceId !== this.options.workspaceId)
@@ -864,11 +864,11 @@ export class KnowledgeService {
       throw new KnowledgeCommandError("Evidence belongs to another workspace.");
     const passages: (void | string)[] = [];
     for (const citation of proposal.evidence)
-      passages.push(await this.options.resolveCitation(citation, actor));
+      passages.push(await this.options.resolveCitation(citation, actor, snapshot));
     return passages;
   }
-  private async validateEvidence(proposal: KnowledgeProposal, actor: ActorRef, usDateOrder: boolean) {
-    const passages = await this.validateCitationAuthority(proposal, actor);
+  private async validateEvidence(proposal: KnowledgeProposal, actor: ActorRef, usDateOrder: boolean, snapshot?: readonly KnowledgeEvent[]) {
+    const passages = await this.validateCitationAuthority(proposal, actor, snapshot);
     const grounded = (value: KnowledgeValue) => {
       if (value.type === "entity") return;
       if (!proposal.evidence.some(({ quote, startUtf16 }, index) =>
@@ -891,6 +891,7 @@ export class KnowledgeService {
     p: KnowledgeProposal,
     dto: KnowledgeWorkspaceDto,
     actor: ActorRef,
+    snapshot: readonly KnowledgeEvent[],
   ) {
     const mentions = [
       p.subjectMentionId,
@@ -911,7 +912,7 @@ export class KnowledgeService {
         throw new KnowledgeCommandError(
           "Endpoint identity lacks source provenance.",
         );
-      await this.validateCitationAuthority(support, actor);
+      await this.validateCitationAuthority(support, actor, snapshot);
       if (
         !p.evidence.some((citation) =>
           matchGroundedText(binding.label, citation.quote) !== undefined,

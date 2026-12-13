@@ -309,6 +309,7 @@ describe("Helix-backed ontology HTTP routes (Milestone 2)", () => {
       action: "propose", proposals: [proposal] })).toMatchObject({ helixSync: { ok: true } });
     const queue = await api("/api/ontology/knowledge");
     const readTail = vi.spyOn(SQLiteEventLedger.prototype, "readTail");
+    const readAll = vi.spyOn(SQLiteEventLedger.prototype, "readAll");
     expect(await api("/api/ontology/commands", { decisionId: "accept_facility", expectedRevision: queue.revision,
       action: "review", reviews: [{ assertionId: proposal.assertionId, proposalEventId: queue.proposals[0].proposalEventId,
         action: "accept", rationale: "Verified literal facility name.", entityId: "ent_facility" }]
@@ -317,6 +318,8 @@ describe("Helix-backed ontology HTTP routes (Milestone 2)", () => {
     const tails: Awaited<ReturnType<SQLiteEventLedger["readTail"]>>[] =
       await Promise.all(readTail.mock.results.map(result => result.value));
     expect(tails.some(tail => tail.events.some(event => event.type === "knowledge.reviewed"))).toBe(true);
+    expect(readAll).toHaveBeenCalledTimes(1);
+    readAll.mockRestore();
     readTail.mockRestore();
     const fullAuthorityRead = vi.spyOn(KnowledgeService.prototype, "read");
     const accepted = await api("/api/ontology/knowledge");
