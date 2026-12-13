@@ -261,6 +261,7 @@ function ProcessingUsage({ manifest }: { manifest: DocumentProcessingManifest })
   const passageCount = windows.reduce((total, window) => total + window.resolved.passages.length, 0);
   return <>
     <p>{passageCount} passages across {windows.length} {windows.length === 1 ? "window" : "windows"} · at most {manifest.inputBytes * windows.length} input bytes including instructions · at most {manifest.inputTokenUpperBound * windows.length} input tokens and {manifest.maxOutputTokens * windows.length} output tokens.</p>
+    {manifest.responseSchemaHash && <p className="break-all text-xs">Strict response schema: {manifest.responseSchemaHash}</p>}
     <p>Maximum estimated cost: ${manifest.maximumEstimatedUsd.toFixed(6)} · Budget: ${manifest.budgetUsd}. {manifest.destination.mistral ? "Published prices" : "Operator-supplied prices"}: ${manifest.destination.inputUsdPerMillion} input / ${manifest.destination.outputUsdPerMillion} output per million tokens. Verify pricing with the provider; actual charges depend on provider accounting.</p>
     {manifest.destination.mistral && <p>Reasoning effort: {manifest.destination.mistral.reasoningEffort}. {manifest.destination.mistral.processingLocation} {manifest.destination.mistral.retention}</p>}
     {manifest.retainRejectedOutput && <p>Retain rejected model answer locally if it passes the storage safety checks. The answer will not be importable.</p>}

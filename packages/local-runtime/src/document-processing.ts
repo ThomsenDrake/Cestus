@@ -320,7 +320,7 @@ export class DocumentProcessingService {
     }
     const common = {
       invocationId, actorId: actor.id, selection, resolved, operation, ...(comparison ? { comparison } : {}),
-      ...(schemaSnapshot ? { workspaceId: this.options.workspaceId!, schemaSnapshot, ...promptBinding } : {}),
+      ...(schemaSnapshot ? { workspaceId: this.options.workspaceId!, schemaSnapshot, responseSchemaHash: hash(JSON.stringify(extractionJsonSchema)), ...promptBinding } : {}),
       ...(extractionPolicy?.usNumericDateOrder ? { usNumericDateOrder: true as const } : {}),
       ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
       ...(retainRejectedOutput ? { retainRejectedOutput: true as const } : {}),
@@ -718,6 +718,8 @@ export class DocumentProcessingService {
       if (JSON.stringify(current) !== JSON.stringify(manifest.comparison)) throw new Error("Compared knowledge, evidence or governance changed. Prepare a deliberate scoped rerun.");
     }
     if (manifest.operation === "knowledge-extraction.v1") {
+      if (manifest.responseSchemaHash !== hash(JSON.stringify(extractionJsonSchema)))
+        throw new Error("Provider response schema changed. Create and approve a new preview.");
       await this.revalidateEntityContext(manifest, actor);
       const policy = await this.extractionPolicy();
       if (JSON.stringify(manifest.schemaSnapshot) !== JSON.stringify(policy.schema) || (manifest.usNumericDateOrder === true) !== policy.usNumericDateOrder) {
