@@ -572,6 +572,20 @@ describe("schema-aware knowledge extraction through synthetic loopback transport
     }
   });
 
+  it("does not publish raw windows or proposals when a provider echoes its configured credential", async () => {
+    const good = JSON.stringify({ proposals: [entity] });
+    const bad = JSON.stringify({ rejected: "synthetic-only-value" });
+    const f = await fixture({ passage: "Violet Agency", contents: [good, bad], additionalPassages: [
+      { index: 1, text: "Second window", locator: { kind: "text", block: 2, start: 0, end: 13 } }
+    ] });
+    const preview = await f.service.preview({ operation: "knowledge-extraction.v1", selection, windowIndexes: [[0], [1]], budgetUsd: 1 }, actor);
+    await f.service.approve({ manifestHash: preview.manifestHash }, actor);
+    expect(await f.service.run(preview.invocationId, actor)).toMatchObject({ state: "failed",
+      failureDiagnostic: { code: "provider-sensitive-output" } });
+    const rawHash = `sha256:${createHash("sha256").update(bad).digest("hex")}` as const;
+    await expect(f.dependencies.derivativeStore.get(rawHash)).rejects.toThrow();
+  });
+
   it("completes an empty extraction without a schema failure", async () => {
     const f = await fixture({ content: '{"proposals":[]}' });
     const preview = await f.service.preview({ operation: "knowledge-extraction.v1", selection, budgetUsd: 1 }, actor);
