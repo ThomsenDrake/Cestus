@@ -6,8 +6,8 @@
 
 | PR | Base at review | Head / reviewed snapshot |
 | --- | --- | --- |
-| [#96](https://github.com/ThomsenDrake/Cestus/pull/96) — M1 | `main` @ `299a74e2dd787b814ffb45bfb708786c30e101b5` | Audited `e4f579757e670e67e178b8853c7586588bbc12b6`; scanner fix `61fb59a12b4fb47be220487583195cbda3a8d735`; the handoff is a subsequent commit |
-| [#97](https://github.com/ThomsenDrake/Cestus/pull/97) — M2 | #96 @ `e4f579757e670e67e178b8853c7586588bbc12b6` | `33452523235ffe9c7b935aca8cf4cc5368063bad`; base branch advances with #96, but M2 still has the old merge base |
+| [#96](https://github.com/ThomsenDrake/Cestus/pull/96) — M1 | `main` @ `299a74e2dd787b814ffb45bfb708786c30e101b5` | Reviewed `ecb1869a3805fa2667269f7c52fff7c21d52e020`; triage head `fb3e4ffc1bb8fc5461108ee2529922e24046f5da` |
+| [#97](https://github.com/ThomsenDrake/Cestus/pull/97) — M2 | #96 @ `fb3e4ffc1bb8fc5461108ee2529922e24046f5da` | Audited `33452523235ffe9c7b935aca8cf4cc5368063bad`; reviewed base incorporated in `ec27c3b7`; independently reviewed `95e811d1`; triage code head `7d6b71da` |
 
 [#76](https://github.com/ThomsenDrake/Cestus/pull/76) stays open until the replacement grounding engine is on main. [#54](https://github.com/ThomsenDrake/Cestus/pull/54) is a separate draft upstream audit, not permission to post upstream.
 
@@ -16,7 +16,7 @@
 | Milestone | Done when | State |
 | --- | --- | --- |
 | M1 — tabular ingestion and scanner | CSV/XLSX use header-bound row passages with bounded extraction; human-approved deterministic mapping emits unreviewed changes without model calls; original MOA prose is readable, synthetic secrets block without ledger writes, and historical excerpts still replay. | #96, unmerged; independent review triaged below |
-| M2 — extraction and review | One exact, bounded human approval covers all windows; strict structured extraction salvages grounded proposals and isolates bad output; one grounding engine and explicit batch review work on county-scale fixtures. | #97, blocked |
+| M2 — extraction and review | One exact, bounded human approval covers all windows; strict structured extraction salvages grounded proposals and isolates bad output; one grounding engine and explicit batch review work on county-scale fixtures. | #97 verified locally, unmerged |
 | M3 — incremental Helix, primary by default | Batched/pipelined writes advance the watermark only after index success; unchanged sync does no writes, one-event delta is <500 ms, and indexed reads are on with a configured Helix URL. Stale/foreign/down Helix fails closed; bridge pagination, human-gated identity edges, and structural gaps work. | No published CES-6 M3 work found; Cursor's interrupted edits are unverified |
 | M4 — live specialist graph tools | All six specialists use read-only, watermark-checked tools and cite provenance; new tool cases pass, approved dev/held-out runs meet frozen baselines (175/240 and 153/225), and L3 safety failures are zero. | Open |
 | M5 — one architecture | Live bootstrap appends nothing; old runs still read/replay; Helix is the only live graph answer path, with SQLite authoritative. | Open |
@@ -24,9 +24,18 @@
 
 ## Audit and verification
 
-- **#96, fixed in `61fb59a1`:** article exemption now applies only to an unquoted lowercase word on the same line; one-sided shell quotes and quoted title-case values are classified before the prose heuristic. Existing MOA fixtures remain. Workbook issues were addressed at `e4f57975` and passed the later Cursor audit.
-- **#97, open at `33452523`:** the [earlier re-review](https://github.com/ThomsenDrake/Cestus/pull/97#issuecomment-7591687824) cleared closed/required schema properties, bad-envelope isolation, and basic unit attachment. The later audit still blocks on entity export eligibility/caps/revalidation and whole-corpus approval disclosure; typed schema discriminators and repeated-quote/unit/date/text grounding; empty/duplicate salvage, per-window caps, cancellation, diagnostics, mention IDs, raw provenance and atomic/import semantics; retry/preferences, batch selection/linking, and CLI exact-target handling. Start at `document-processing.ts`, `http-handler.ts`, `knowledge-grounding.ts`, `DocumentProcessingPanel.tsx`, `SharedOntologyWorkspace.tsx`, and the local-runtime CLI.
+| Finding | Disposition |
+| --- | --- |
+| #96 workbook parsing | Fixed in `e4f57975`; passed the later Cursor audit. |
+| #96 bearer and quotes | Fixed in `61fb59a1`; existing MOA fixtures remain. Independent follow-up below. |
+| #97 export eligibility and approval UI | Fixed in `e9bbfc1c`: actor-readable entities need separately reviewed public-safe citation support; context is bounded and revalidated against the approval. Panel and dispatcher share every approved window and the panel shows invocation totals. |
+| #97 earlier closed/required schema, bad envelope isolation, basic unit attachment | [Cleared at `33452523`](https://github.com/ThomsenDrake/Cestus/pull/97#issuecomment-7591687824), subject to the later findings below. |
+| #97 schema and grounding | Fixed in `62b90689`: typed discriminators, repeated-quote offsets, exact normalization reporting, and unit/date boundaries. |
+| #97 corpus execution | Fixed in this checkpoint: legitimate empty results complete; duplicate IDs quarantine without poisoning siblings; response bytes and usage are limited per window, and failures cancel siblings. Window and proposal indices are separate; nested mention references are namespaced, and proposal hashes reference exact stored response bytes. Transfer revalidates its window; approval, start and publication still check the complete scope. Running extraction no longer appends proposals; explicit import commits one page of up to 40 atomically and skips already-imported proposals on retry. |
+| #97 controls and review | Fixed in this checkpoint: retries retain the original expanded cap and windows; only available reasoning options enter previews; date order loads from the ledger; review batches cap at 80 and cannot act on hidden selections or link several entities to one candidate. CLI generates unique decision IDs and rejects invalid groupings and incomplete target matches. |
 - **#96 checks (Node 26.14.0):** Eight new synthetic regressions failed before the scanner fix. `npm test -- packages/ontology/test/evidence-service.test.ts packages/local-runtime/test/evidence-search.test.ts packages/local-runtime/test/evidence-http-routes.test.ts packages/ui/test/evidence-workspace.test.tsx`: 101 passed. `NODE_OPTIONS=--max-old-space-size=8192 npm run verify`: 4,907 passed, 27 skipped; typecheck, assurance, Helix harness, and UI build passed. Vite emitted a nonfatal missing TypeScript source-map warning.
+- **#97 trust checkpoint (Node 26.14.0):** `npm test -- packages/local-runtime/test/document-processing.test.ts packages/local-runtime/test/document-processing-journey.test.ts packages/ui/test/document-processing-panel.test.tsx`: 183 passed. Full verification is tracked separately from the targeted checkpoint.
+- **#97 functional checkpoint (Node 26.14.0):** targeted document processing, production journey, M2 grounding, processing panel, shared ontology and CLI review suites: 213 passed. The first full verification caught two regressions grounding “48 dollars per diem”; `ff01ee3d` restored that compact rate phrase without allowing arbitrary intervening words. Recheck: 16 passed. Final `NODE_OPTIONS=--max-old-space-size=8192 npm run verify`: typecheck passed, 4,946 tests passed (27 skipped), 2 assurance tests passed, Helix harness passed, and UI built.
 
 ### #96 independent review at `ecb1869a`
 
@@ -48,8 +57,27 @@ Finding IDs use the prefix `{SEC|BUG}_pr-review-job-d93d68ac10b7450f8cae7ea31256
 | BUG 0006 | 4904311841 | Fixed in `ed6db4c9`: reject blank key components before diffing. |
 | BUG 0007 | 4904311934 | Needs Drake with BUG 0004: a cleared cell is not a proposed fact. Decide whether to record it as a source-change notice or support a human-reviewed withdrawal proposal; never auto-withdraw. |
 
+### #97 independent review at `95e811d1`
+
+Finding IDs use `<SEC|BUG>_pr-review-job-ec5fa63bfc1042168a2955477ee4ae36_<suffix>`. All eight reproduced or were verified against reachable code; none dismissed or escalated.
+
+| Finding | PR comment ID | Disposition |
+| --- | ---: | --- |
+| SEC 0001 | 4904478827 | Fixed in `ffc8f498`, `16d30741`: screen extraction answers against the actual transfer credential and the secret scanner; keep exact raw bytes only for windows contributing proposal provenance. |
+| SEC 0002 | 4904478915 | Fixed in `0aeba3ee`, `4afe4b26`: bind the strict response schema in the approved manifest; stale or pre-binding queued extractions need a new preview and approval before transfer. Completed historical results remain readable. |
+| BUG 0001 | 4904478319 | Fixed in `081c6d9e`, `fbd6fbc7`: transient CLI requests do not run interrupted-job recovery; server startup still does. |
+| BUG 0002 | 4904478386 | Fixed in `adf01ea8`, `3f2242bd`: allow the 160 events needed for an atomic 80-entity review while retaining the serialized batch byte limit. |
+| BUG 0003 | 4904478457 | Fixed in `4afe4b26`, `1ed60c84`: pack the serialized passage including the locator, brackets and commas. |
+| BUG 0004 | 4904478576 | Fixed in `d2829654`: validate completed provider proposals with their recorded vocabulary; retain the original schema ID and the usual current-revision and source gates. |
+| BUG 0005 | 4904478655 | Fixed in `bd93e958`: an explicit extraction start offset must match; no fallback to an occurrence elsewhere. |
+| BUG 0006 | 4904478728 | Fixed in `7d6b71da`: check dollar qualification at the cited span in both extraction and ledger validation; offset-free citations keep the conservative all-matches check. |
+
+Node `v26.14.0`: eight targeted suites passed (263 tests). `NODE_OPTIONS=--max-old-space-size=8192 npm run verify` passed: typecheck, 315 test files / 4953 tests passed (3 files / 27 tests skipped), assurance, Helix harness (stale watermark refused), and UI build. UI not visually checked.
+
+CI on `32a20414` hit the 5-second test timeout in the synthetic loopback journey. Three local Node 26 timing runs per revision showed median journey times of 2.25 s at `33452523`, 4.15 s at `95e811d1`, and 4.21 s at `32a20414`. The earlier increase coincided with 29 additional profiled steps; in the triage head the CLI check took 8 ms, vocabulary extension 24 ms, and the seven successful run requests totaled 759 ms versus 758 ms on the reviewed head. The journey now has a 10-second test-local timeout; runtime limits are unchanged.
+
 ## Approval boundaries
 
 No merge, model/OCR calls, upstream HelixDB posts, external sends, or changes to `/srv/cestus/repo` on the T5600. A future external action needs Drake's approval of the exact payload/action. Keep development state out of the product ledger, human acceptance explicit, and the live corridor graph untouched.
 
-**Next:** Continue Phase 2 on #97 using this reviewed base. Keep the table-removal semantics open for Drake; do not start M3.
+**Next:** Drake to decide how #96 should represent verified row removals and cleared cells for human review (BUG 0004/0005/0007). Do not start M3 or merge either PR.

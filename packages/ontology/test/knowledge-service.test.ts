@@ -160,7 +160,7 @@ describe("shared knowledge decisions", () => {
     expect(recovered.proposals.find(p => p.assertionId === month.assertionId)?.value).toEqual(month.value);
     expect(recovered.proposals.find(p => p.assertionId === month.assertionId)?.evidence).toEqual(evidence);
   });
-  it("requires a reviewed additive snapshot and an explicit new proposal before unknown vocabulary can be accepted", async () => {
+  it("accepts an existing proposal after a reviewed vocabulary addition without a replacement proposal", async () => {
     const { service, ledger } = setup();
     await command(service, { action: "propose", proposals: [{ ...entity("as_unknown", "m_unknown"), entityType: "cooperative" }] });
     const original = (await service.read()).proposals[0]!;
@@ -172,10 +172,7 @@ describe("shared knowledge decisions", () => {
     expect(extended.schema?.schemaId).toBe("investigation.v2");
     expect(extended.schema?.entityTypes).toContain("cooperative");
     expect(extended.proposals[0]?.schemaSnapshot?.entityTypes).not.toContain("cooperative");
-    await expect(command(service, { action: "review", reviews: [review] })).rejects.toThrow(/schema|vocabulary/i);
-    await command(service, { action: "propose", proposals: [{ ...entity("as_revised", "m_unknown"), entityType: "cooperative", schemaId: extended.schema!.schemaId, derivedFrom: original.assertionId }] });
-    const revised = (await service.read()).proposals.find(p => p.assertionId === "as_revised")!;
-    await command(service, { action: "review", reviews: [{ ...review, assertionId: revised.assertionId, proposalEventId: revised.proposalEventId }] });
+    await command(service, { action: "review", reviews: [review] });
     expect((await service.read()).entities[0]?.entityType).toBe("cooperative");
     expect((await ledger.readAll()).slice(0, before.length)).toEqual(before);
   });

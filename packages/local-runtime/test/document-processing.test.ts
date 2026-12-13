@@ -9,7 +9,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { FileBlobStore } from "../../ontology/src/blob-store.js";
 import { SQLiteEventLedger } from "../../ontology/src/sqlite-event-ledger.js";
 import { KnowledgeService } from "../../ontology/src/knowledge-service.js";
-import { createDocumentProcessingService } from "../src/document-processing.js";
+import { createDocumentProcessingService, extractionJsonSchema } from "../src/document-processing.js";
 import { handleDocumentProcessingHttpRoute } from "../src/document-processing-http-routes.js";
 import { investigationVocabulary } from "../../ontology/src/knowledge-contracts.js";
 import { documentProcessingFailureDiagnosticSchema } from "../../ontology/src/document-processing-contracts.js";
@@ -22,17 +22,46 @@ const cleanup: (() => Promise<unknown>)[] = [];
 afterEach(async () => { for (const fn of cleanup.splice(0).reverse()) await fn(); });
 
 // The loopback endpoint is a protocol fixture, never live-provider acceptance.
-async function fixture(options: { delay?: number; timeout?: number; content?: string; passage?: string; additionalPassages?: ResolvedDocumentSelection["passages"]; coverage?: ResolvedDocumentSelection["pdfCoverage"]; usage?: { prompt_tokens: number; completion_tokens: number }; respond?: (response: ServerResponse) => void } = {}) {
+function objectsMissingAdditionalPropertiesFalse(value: unknown, path = "$"): string[] {
+  if (Array.isArray(value)) return value.flatMap((item, index) => objectsMissingAdditionalPropertiesFalse(item, `${path}[${index}]`));
+  if (typeof value !== "object" || value === null) return [];
+  const record = value as Record<string, unknown>;
+  const missing = record.type === "object" && record.additionalProperties !== false ? [path] : [];
+  return missing.concat(Object.entries(record).flatMap(([key, child]) => key === "additionalProperties" ? [] : objectsMissingAdditionalPropertiesFalse(child, `${path}.${key}`)));
+}
+
+function objectsMissingRequiredProperties(value: unknown, path = "$"): string[] {
+  if (Array.isArray(value)) return value.flatMap((item, index) => objectsMissingRequiredProperties(item, `${path}[${index}]`));
+  if (typeof value !== "object" || value === null) return [];
+  const record = value as Record<string, unknown>;
+  const missing: string[] = [];
+  if (record.type === "object" && typeof record.properties === "object" && record.properties !== null) {
+    const required = new Set(Array.isArray(record.required) ? record.required : []);
+    for (const key of Object.keys(record.properties)) if (!required.has(key)) missing.push(`${path}.properties.${key}`);
+  }
+  return missing.concat(Object.entries(record).flatMap(([key, child]) => objectsMissingRequiredProperties(child, `${path}.${key}`)));
+}
+
+function untypedDiscriminators(value: unknown, path = "$"): string[] {
+  if (Array.isArray(value)) return value.flatMap((item, index) => untypedDiscriminators(item, `${path}[${index}]`));
+  if (typeof value !== "object" || value === null) return [];
+  const record = value as Record<string, unknown>;
+  return [...("const" in record && typeof record.type !== "string" ? [path] : []),
+    ...Object.entries(record).flatMap(([key, child]) => untypedDiscriminators(child, `${path}.${key}`))];
+}
+
+async function fixture(options: { delay?: number; timeout?: number; content?: string; contents?: string[]; passage?: string; additionalPassages?: ResolvedDocumentSelection["passages"]; coverage?: ResolvedDocumentSelection["pdfCoverage"]; usage?: { prompt_tokens: number; completion_tokens: number }; respond?: (response: ServerResponse, requestIndex: number) => void } = {}) {
   let requests = 0;
   let lastBody = "";
   const server: Server = createServer((request, response) => {
-    requests++;
+    const requestIndex = requests++;
     request.on("data", (chunk: Buffer) => { lastBody += chunk.toString(); });
     request.on("end", () => {
       const send = () => {
-        if (options.respond) { options.respond(response); return; }
+        if (options.respond) { options.respond(response, requestIndex); return; }
+        const content = options.contents?.[requestIndex] ?? options.content ?? JSON.stringify({ summary: "The violet bridge was closed.", citations: [{ passageIndex: 0, quote: "violet bridge" }] });
         response.setHeader("content-type", "application/json");
-        response.end(JSON.stringify({ choices: [{ message: { content: options.content ?? JSON.stringify({ summary: "The violet bridge was closed.", citations: [{ passageIndex: 0, quote: "violet bridge" }] }) } }], usage: options.usage ?? { prompt_tokens: 100, completion_tokens: 40 } }));
+        response.end(JSON.stringify({ choices: [{ message: { content } }], usage: options.usage ?? { prompt_tokens: 100, completion_tokens: 40 } }));
       };
       if (options.delay) { const timer = setTimeout(send, options.delay); timer.unref(); } else send();
     });
@@ -65,14 +94,20 @@ async function fixture(options: { delay?: number; timeout?: number; content?: st
     CESTUS_DOCUMENT_PROVIDER_OUTPUT_USD_PER_MILLION: "2"
   };
   const dependencies = { ledger, derivativeStore, env, workspaceId: "workspace_synthetic", timeoutMs: options.timeout ?? 2000,
-    resolveSelection: async () => { if (!allowed) throw new Error("Denied"); return structuredClone(resolved); } };
+    resolveSelection: async (requested?: { passageIndexes: number[] }) => {
+      if (!allowed) throw new Error("Denied");
+      const indexes = requested?.passageIndexes ?? resolved.passages.map((passage) => passage.index);
+      const passages = indexes.map((index) => resolved.passages.find((passage) => passage.index === index));
+      if (passages.some((passage) => passage === undefined)) throw new Error("Denied");
+      return structuredClone({ ...resolved, passages: passages as ResolvedDocumentSelection["passages"] });
+    } };
   const service = createDocumentProcessingService(dependencies);
   return { service, ledger, ledgerPath, env, dependencies,
     reopenLedger: () => { ledger.close(); ledger = new SQLiteEventLedger(ledgerPath); dependencies.ledger = ledger; },
     requestCount: () => requests, requestBody: () => lastBody,
     revoke: () => { allowed = false; },
     change: () => { resolved = { ...resolved, policyRevision: "policy_revision_2" }; },
-    approve: async () => { const preview = await service.preview({ selection, budgetUsd: 0.05 }, actor); await service.approve({ manifestHash: preview.manifestHash }, actor); return preview; }
+    approve: async () => { const preview = await service.preview({ selection, budgetUsd: 1 }, actor); await service.approve({ manifestHash: preview.manifestHash }, actor); return preview; }
   };
 }
 
@@ -84,10 +119,13 @@ describe("bounded external document processing (synthetic loopback protocol test
         const knowledge = new KnowledgeService({ ledger: f.ledger, workspaceId: f.dependencies.workspaceId, resolveCitation: async () => {} });
         await knowledge.execute({ action: "setNumericDateOrder", order: "month-day", rationale: "Synthetic US form", expectedRevision: 0, decisionId: "date_order" }, actor);
       }
-      const preview = await f.service.preview({ operation: "knowledge-extraction.v1", selection, budgetUsd: 0.05 }, actor);
+      const preview = await f.service.preview({ operation: "knowledge-extraction.v1", selection, budgetUsd: 1 }, actor);
       await f.service.approve({ manifestHash: preview.manifestHash }, actor);
       const result = await f.service.run(preview.invocationId, actor);
-      expect(result.state === "completed").toBe(usDates ? entry.on : entry.off);
+      const stored = result.state === "completed" ? await f.service.output(preview.invocationId, actor) as { output: { proposals: unknown[]; quarantined?: unknown[] } } : undefined;
+      const kept = stored !== undefined && stored.output.proposals.length === entry.output.proposals.length && (stored.output.quarantined?.length ?? 0) === 0;
+      expect(kept).toBe(usDates ? entry.on : entry.off);
+      if (stored && !kept) expect(stored.output.quarantined?.length).toBeGreaterThan(0);
       if (entry.name === "unique typography and layout") {
         expect(result.appliedGroundingNormalizations).toEqual(expect.arrayContaining(["line-breaks", "curly-quotes"]));
         expect(await f.service.output(preview.invocationId, actor)).toMatchObject({
@@ -100,7 +138,7 @@ describe("bounded external document processing (synthetic loopback protocol test
 
   it("opts into requester scoping only in a separately bound v4 preview", async () => {
     const f = await fixture({ passage: frozenRequesterScope.passage });
-    const input = { operation: "knowledge-extraction.v1", selection, budgetUsd: 0.05 } as const;
+    const input = { operation: "knowledge-extraction.v1", selection, budgetUsd: 1 } as const;
     const v3 = await f.service.preview({ ...input, promptVersion: "knowledge-extraction-prompt.v3" }, actor);
     const v4 = await f.service.preview({ ...input, promptVersion: "knowledge-extraction-prompt.v4" }, actor);
     expect(v3.manifest.systemPrompt).not.toContain("current requester");
@@ -117,7 +155,7 @@ describe("bounded external document processing (synthetic loopback protocol test
 
   it("requires a new preview if a human changes the date policy", async () => {
     const f = await fixture();
-    const preview = await f.service.preview({ operation: "knowledge-extraction.v1", selection, budgetUsd: 0.05 }, actor);
+    const preview = await f.service.preview({ operation: "knowledge-extraction.v1", selection, budgetUsd: 1 }, actor);
     await f.service.approve({ manifestHash: preview.manifestHash }, actor);
     const knowledge = new KnowledgeService({ ledger: f.ledger, workspaceId: f.dependencies.workspaceId, resolveCitation: async () => {} });
     await knowledge.execute({ action: "setNumericDateOrder", order: "month-day", rationale: "Synthetic US form", expectedRevision: 2, decisionId: "date_order" }, actor);
@@ -127,12 +165,12 @@ describe("bounded external document processing (synthetic loopback protocol test
 
   it("binds the default or focused extraction prompt to its exact preview and approval receipts", async () => {
     const f = await fixture();
-    const input = { operation: "knowledge-extraction.v1", selection, budgetUsd: 0.05 } as const;
-    const v2 = await f.service.preview(input, actor);
-    expect(v2.manifest).toMatchObject({
-      promptVersion: "knowledge-extraction-prompt.v2",
-      promptHash: "sha256:bd547c808728931bc17275235837ce5d51e7d9eb2c3197ae03d3378802875f20"
-    });
+    const input = { operation: "knowledge-extraction.v1", selection, budgetUsd: 1 } as const;
+    const v4Default = await f.service.preview(input, actor);
+    expect(v4Default.manifest.promptVersion).toBe("knowledge-extraction-prompt.v4");
+    expect(v4Default.manifest.promptHash).toBe(`sha256:${createHash("sha256").update(v4Default.manifest.systemPrompt).digest("hex")}`);
+    expect(v4Default.manifest.systemPrompt).toContain("current requester");
+    expect("maxOutputTokens" in v4Default.manifest && v4Default.manifest.maxOutputTokens).toBe(32768);
     const v3 = await f.service.preview({ ...input, promptVersion: "knowledge-extraction-prompt.v3" }, actor);
     const binding = {
       promptVersion: "knowledge-extraction-prompt.v3",
@@ -145,7 +183,7 @@ describe("bounded external document processing (synthetic loopback protocol test
     expect(v3.manifest.systemPrompt).toContain("using the shortest exact substring");
     expect(v3.manifest).toMatchObject({ inputTokenUpperBound: Buffer.byteLength(v3.manifest.systemPrompt) + Buffer.byteLength(v3.manifest.inputText) + 512 });
     await f.service.approve({ manifestHash: v3.manifestHash }, actor);
-    expect((await f.service.get(v2.invocationId, actor)).state).toBe("awaiting_approval");
+    expect((await f.service.get(v4Default.invocationId, actor)).state).toBe("awaiting_approval");
     f.reopenLedger();
     const reopened = createDocumentProcessingService(f.dependencies);
     expect(await reopened.previewDetails(v3.invocationId, actor)).toMatchObject({ manifest: binding, state: "queued" });
@@ -158,7 +196,7 @@ describe("bounded external document processing (synthetic loopback protocol test
 
   it("does not queue a mismatched prompt approval even when the manifest hash matches", async () => {
     const f = await fixture();
-    const preview = await f.service.preview({ operation: "knowledge-extraction.v1", promptVersion: "knowledge-extraction-prompt.v3", selection, budgetUsd: 0.05 }, actor);
+    const preview = await f.service.preview({ operation: "knowledge-extraction.v1", promptVersion: "knowledge-extraction-prompt.v3", selection, budgetUsd: 1 }, actor);
     const streamId = `document_processing_${preview.invocationId}`;
     const [record] = await f.ledger.readStream(streamId);
     await f.ledger.append({ streamId, type: "document.processing.approved", version: 1, context: record!.context,
@@ -171,7 +209,7 @@ describe("bounded external document processing (synthetic loopback protocol test
 
   it("keeps the v3 prompt on a fresh history retry when the request omits the prompt version", async () => {
     const f = await fixture();
-    const input = { operation: "knowledge-extraction.v1", selection, budgetUsd: 0.05 } as const;
+    const input = { operation: "knowledge-extraction.v1", selection, budgetUsd: 1 } as const;
     const original = await f.service.preview({ ...input, promptVersion: "knowledge-extraction-prompt.v3" }, actor);
     await f.service.cancel(original.invocationId, actor);
     const retryInput = { ...input, retryOf: original.invocationId };
@@ -190,17 +228,17 @@ describe("bounded external document processing (synthetic loopback protocol test
 
   it("rejects an extraction prompt version on non-extraction previews", async () => {
     const f = await fixture();
-    await expect(f.service.preview({ selection, budgetUsd: 0.05, promptVersion: "knowledge-extraction-prompt.v3" }, actor)).rejects.toThrow(/only.*extraction/i);
+    await expect(f.service.preview({ selection, budgetUsd: 1, promptVersion: "knowledge-extraction-prompt.v3" }, actor)).rejects.toThrow(/only.*extraction/i);
     expect(await f.ledger.readAll()).toEqual([]);
     expect(f.requestCount()).toBe(0);
   });
 
   it("can still approve a legacy v2 extraction preview without prompt metadata in its receipt", async () => {
     const f = await fixture();
-    const current = await f.service.preview({ operation: "knowledge-extraction.v1", selection, budgetUsd: 0.05 }, actor);
+    const current = await f.service.preview({ operation: "knowledge-extraction.v1", selection, budgetUsd: 1 }, actor);
     const [record] = await f.ledger.readStream(`document_processing_${current.invocationId}`);
     const invocationId = "inv_legacy_v2";
-    const legacy = { ...current.manifest, invocationId };
+    const legacy = { ...current.manifest, invocationId, promptVersion: "knowledge-extraction-prompt.v2" as const, maxOutputTokens: 512, maxResponseBytes: 65536 };
     delete legacy.promptHash;
     const { contentHash: manifestHash } = await f.dependencies.derivativeStore.put(Buffer.from(JSON.stringify(legacy)));
     const streamId = `document_processing_${invocationId}`;
@@ -209,6 +247,25 @@ describe("bounded external document processing (synthetic loopback protocol test
     }, { expectedNextSequence: 1 });
     expect(await f.service.approve({ manifestHash }, actor)).toMatchObject({ invocationId, state: "queued" });
     expect((await f.ledger.readStream(streamId)).at(-1)?.payload).toEqual({ invocationId, manifestHash, approvedBy: actor.id });
+    expect(f.requestCount()).toBe(0);
+  });
+
+  it.each([undefined, `sha256:${"0".repeat(64)}`])("blocks a queued extraction with an absent or stale response schema binding", async responseSchemaHash => {
+    const f = await fixture();
+    const current = await f.service.preview({ operation: "knowledge-extraction.v1", selection, budgetUsd: 1 }, actor);
+    const approved = await f.service.approve({ manifestHash: current.manifestHash }, actor);
+    const records = await f.ledger.readStream(`document_processing_${current.invocationId}`);
+    const invocationId = "inv_stale_response_schema";
+    const manifest = { ...current.manifest, invocationId, responseSchemaHash };
+    const { contentHash: manifestHash } = await f.dependencies.derivativeStore.put(Buffer.from(JSON.stringify(manifest)));
+    const streamId = `document_processing_${invocationId}`;
+    for (const record of records) {
+      if (record.type !== "document.processing.previewed" && record.type !== "document.processing.approved") throw new Error("Unexpected fixture event");
+      await f.ledger.append({ streamId, version: 1, context: record.context, type: record.type,
+        payload: { ...record.payload, invocationId, manifestHash } } as Parameters<typeof f.ledger.append>[0]);
+    }
+    expect(approved.state).toBe("queued");
+    await expect(f.service.run(invocationId, actor)).rejects.toThrow(/schema changed/);
     expect(f.requestCount()).toBe(0);
   });
 
@@ -233,7 +290,7 @@ describe("bounded external document processing (synthetic loopback protocol test
       usage: { prompt_tokens: 100, completion_tokens: 0 }
     })));
     cleanup.push(async () => vi.unstubAllGlobals());
-    const preview = await f.service.preview({ operation: "knowledge-extraction.v1", selection, budgetUsd: 0.05 }, actor);
+    const preview = await f.service.preview({ operation: "knowledge-extraction.v1", selection, budgetUsd: 1 }, actor);
     await f.service.approve({ manifestHash: preview.manifestHash }, actor);
     expect(await f.service.run(preview.invocationId, actor)).toMatchObject({
       state: "failed", reason: "invalid-output", failureDiagnostic: { code: "provider-empty-content" }
@@ -247,7 +304,7 @@ describe("bounded external document processing (synthetic loopback protocol test
       ...f.dependencies,
       afterLedgerCommit: async () => { revisions.push((await f.ledger.readAll()).length); }
     });
-    const preview = await service.preview({ selection, budgetUsd: 0.05 }, actor);
+    const preview = await service.preview({ selection, budgetUsd: 1 }, actor);
     await service.approve({ manifestHash: preview.manifestHash }, actor);
     expect(revisions).toEqual([1, 2]);
     expect(f.requestCount()).toBe(0);
@@ -258,12 +315,12 @@ describe("bounded external document processing (synthetic loopback protocol test
     expect(JSON.stringify(await f.service.readiness())).not.toContain(f.env.CESTUS_DOCUMENT_PROVIDER_API_KEY);
     f.env.CESTUS_DOCUMENT_PROVIDER_ENDPOINT = "https://example.test/v1?key=hidden";
     expect((await f.service.readiness()).ready).toBe(false);
-    await expect(f.service.preview({ selection, budgetUsd: 0.05 }, actor)).rejects.toThrow();
+    await expect(f.service.preview({ selection, budgetUsd: 1 }, actor)).rejects.toThrow();
     expect(f.requestCount()).toBe(0);
   });
   it("rejects unapproved and tampered approvals with zero requests and keeps selected text out of ledger", async () => {
     const f = await fixture();
-    const preview = await f.service.preview({ selection, budgetUsd: 0.05 }, actor);
+    const preview = await f.service.preview({ selection, budgetUsd: 1 }, actor);
     expect(JSON.stringify(await f.ledger.readAll())).not.toContain("violet bridge");
     await expect(f.service.run(preview.invocationId, actor)).rejects.toThrow(/queued/);
     await expect(f.service.approve({ manifestHash: `sha256:${"c".repeat(64)}` }, actor)).rejects.toThrow();
@@ -327,7 +384,7 @@ describe("bounded external document processing (synthetic loopback protocol test
     const restarted = createDocumentProcessingService(f.dependencies);
     await restarted.recoverInterrupted();
     await expect(restarted.run(preview.invocationId, actor)).rejects.toThrow();
-    const retry = await restarted.preview({ selection, budgetUsd: 0.05, retryOf: preview.invocationId }, actor);
+    const retry = await restarted.preview({ selection, budgetUsd: 1, retryOf: preview.invocationId }, actor);
     expect(retry.warning).toContain("potentially billable");
     expect(retry.invocationId).not.toBe(preview.invocationId);
     expect(f.requestCount()).toBe(1);
@@ -390,7 +447,7 @@ describe("bounded external document processing (synthetic loopback protocol test
     await restarted.recoverInterrupted();
     expect(await restarted.get(preview.invocationId, actor)).toMatchObject({ state });
     await expect(restarted.run(preview.invocationId, actor)).rejects.toThrow();
-    const retry = await restarted.preview({ selection, budgetUsd: 0.05, retryOf: preview.invocationId }, actor);
+    const retry = await restarted.preview({ selection, budgetUsd: 1, retryOf: preview.invocationId }, actor);
     expect(retry.warning).toContain("potentially billable");
     await expect(restarted.run(retry.invocationId, actor)).rejects.toThrow();
     expect(f.requestCount()).toBe(1);
@@ -426,15 +483,150 @@ describe("bounded external document processing (synthetic loopback protocol test
   it("rejects insufficient budget, duplicate selection and non-human approval before transfer", async () => {
     const f = await fixture();
     await expect(f.service.preview({ selection, budgetUsd: 0.000001 }, actor)).rejects.toThrow(/cap/);
-    await expect(f.service.preview({ selection: { ...selection, passageIndexes: [0, 0] }, budgetUsd: 0.05 }, actor)).rejects.toThrow();
-    await expect(f.service.preview({ selection, budgetUsd: 0.05 }, { ...actor, kind: "agent" })).rejects.toThrow(/human/);
+    await expect(f.service.preview({ selection: { ...selection, passageIndexes: [0, 0] }, budgetUsd: 1 }, actor)).rejects.toThrow();
+    await expect(f.service.preview({ selection, budgetUsd: 1 }, { ...actor, kind: "agent" })).rejects.toThrow(/human/);
     expect(f.requestCount()).toBe(0);
   });
 });
 
 
 describe("schema-aware knowledge extraction through synthetic loopback transport", () => {
+  it("sends a strict extraction schema that closes every object", () => {
+    expect(objectsMissingAdditionalPropertiesFalse(extractionJsonSchema.schema)).toEqual([]);
+    expect(objectsMissingRequiredProperties(extractionJsonSchema.schema)).toEqual([]);
+    expect(untypedDiscriminators(extractionJsonSchema.schema)).toEqual([]);
+  });
+
+  it("binds a repeated quote to the supplied passage-relative offset", async () => {
+    const passage = "Violet Agency paid Violet Agency";
+    const content = JSON.stringify({ proposals: [{ kind: "entity", predicate: "name", value: { type: "string", value: "Violet Agency" }, mentionId: "agency", entityType: "agency",
+      citations: [{ passageIndex: 0, quote: "Violet Agency", startUtf16: passage.lastIndexOf("Violet Agency") }] }] });
+    const f = await fixture({ passage, content });
+    const preview = await f.service.preview({ operation: "knowledge-extraction.v1", selection, budgetUsd: 1 }, actor);
+    await f.service.approve({ manifestHash: preview.manifestHash }, actor);
+    expect(await f.service.run(preview.invocationId, actor)).toMatchObject({ state: "completed" });
+    expect(await f.service.output(preview.invocationId, actor)).toMatchObject({ output: { proposals: [{ evidence: [{ quote: "Violet Agency", startUtf16: 19 }] }] } });
+  });
+
+  it("keeps a proposal when strict mode fills omitted fields with null", async () => {
+    const absent = { subjectMentionId: null, occurrenceId: null, participants: null, attributes: null, occurredTime: null, publicationTime: null, modelScore: null };
+    const content = JSON.stringify({ proposals: [
+      { ...absent, kind: "entity", predicate: "name", value: { type: "string", value: "Violet Agency" }, citations: [{ passageIndex: 0, quote: "Violet Agency" }], mentionId: "actor", entityType: "agency" },
+      { ...absent, kind: "fact", predicate: "amount", subjectMentionId: "actor", value: { type: "number", value: 12, unit: null }, citations: [{ passageIndex: 0, quote: "paid 12" }], mentionId: null, entityType: null }
+    ] });
+    const f = await fixture({ passage: "Violet Agency paid 12", content });
+    const preview = await f.service.preview({ operation: "knowledge-extraction.v1", selection, budgetUsd: 1 }, actor);
+    await f.service.approve({ manifestHash: preview.manifestHash }, actor);
+    expect(await f.service.run(preview.invocationId, actor)).toMatchObject({ state: "completed" });
+    const stored = await f.service.output(preview.invocationId, actor) as { output: { proposals: { kind: string }[] } };
+    expect(stored.output.proposals.map((proposal) => proposal.kind)).toEqual(["entity", "fact"]);
+  });
+
+  it.each([
+    ["an extra key", { proposals: [], unexpected: true }],
+    ["more than 40 proposals", { proposals: Array.from({ length: 41 }, () => ({ kind: "note" })) }]
+  ])("keeps the other windows' proposals when one envelope has %s", async (_label, bad) => {
+    const good = { proposals: [{ kind: "entity", predicate: "name", value: { type: "string", value: "Violet Agency" }, mentionId: "actor", entityType: "agency", citations: [{ passageIndex: 0, quote: "Violet Agency" }] }] };
+    const f = await fixture({
+      passage: "Violet Agency",
+      additionalPassages: [{ index: 1, text: "Unrelated window.", locator: { kind: "text", block: 2, start: 0, end: 18 } }],
+      contents: [JSON.stringify(good), JSON.stringify(bad)]
+    });
+    const preview = await f.service.preview({
+      operation: "knowledge-extraction.v1",
+      selection,
+      windowIndexes: [[0], [1]],
+      budgetUsd: 1
+    }, actor);
+    expect(preview.manifest.windows).toHaveLength(2);
+    await f.service.approve({ manifestHash: preview.manifestHash }, actor);
+    expect(await f.service.run(preview.invocationId, actor)).toMatchObject({ state: "completed" });
+    expect(f.requestCount()).toBe(2);
+    const stored = await f.service.output(preview.invocationId, actor) as { output: { proposals: { kind: string }[]; quarantined?: { code: string; proposalIndex?: number }[] } };
+    expect(stored.output.proposals.some((proposal) => proposal.kind === "entity")).toBe(true);
+    expect(stored.output.quarantined).toEqual(expect.arrayContaining([expect.objectContaining({ code: "output-schema", windowIndex: 1 })]));
+  });
+
   const entity = { kind: "entity", predicate: "name", value: { type: "string", value: "Violet Agency" }, mentionId: "actor", entityType: "agency", citations: [{ passageIndex: 0, quote: "Violet Agency" }] };
+
+  it("rejects a window over the token cap even when the invocation total fits", async () => {
+    const f = await fixture({ additionalPassages: [{ index: 1, text: "Second window", locator: { kind: "text", block: 2, start: 0, end: 13 } }],
+      respond: (response, index) => response.end(JSON.stringify({ choices: [{ message: { content: '{"proposals":[]}' } }],
+        usage: { prompt_tokens: 100, completion_tokens: index === 0 ? 65 : 1 } })) });
+    const preview = await f.service.preview({ operation: "knowledge-extraction.v1", selection, windowIndexes: [[0], [1]], maxOutputTokens: 64, budgetUsd: 1 }, actor);
+    await f.service.approve({ manifestHash: preview.manifestHash }, actor);
+    expect(await f.service.run(preview.invocationId, actor)).toMatchObject({
+      state: "failed", failureDiagnostic: { code: "approved-token-limit", windowIndex: expect.any(Number) }
+    });
+  });
+
+  it("retries expanded OpenAI-compatible extraction with all original windows and fresh approval", async () => {
+    const f = await fixture({ content: "not JSON", additionalPassages: [
+      { index: 1, text: "Second window", locator: { kind: "text", block: 2, start: 0, end: 13 } }
+    ] });
+    const input = { operation: "knowledge-extraction.v1", selection, budgetUsd: 1 } as const;
+    const preview = await f.service.preview({ ...input, windowIndexes: [[0], [1]], maxOutputTokens: 32768 }, actor);
+    await f.service.approve({ manifestHash: preview.manifestHash }, actor);
+    expect(await f.service.run(preview.invocationId, actor)).toMatchObject({ state: "failed" });
+    const retry = await f.service.preview({ ...input, retryOf: preview.invocationId }, actor);
+    expect(retry.manifest).toMatchObject({ maxOutputTokens: 32768, windows: [
+      { selection: { passageIndexes: [0] } }, { selection: { passageIndexes: [1] } }
+    ] });
+    await expect(f.service.run(retry.invocationId, actor)).rejects.toThrow(/queued/);
+  });
+
+  it("stores the exact raw bytes referenced by every window's proposal provenance", async () => {
+    const contents = [JSON.stringify({ proposals: [entity] }, null, 2),
+      JSON.stringify({ proposals: [{ ...entity, citations: [{ ...entity.citations[0], passageIndex: 1 }] }] })];
+    const f = await fixture({ passage: "Violet Agency", contents, additionalPassages: [
+      { index: 1, text: "Violet Agency", locator: { kind: "text", block: 2, start: 0, end: 13 } }
+    ] });
+    const preview = await f.service.preview({ operation: "knowledge-extraction.v1", selection, windowIndexes: [[0], [1]], budgetUsd: 1 }, actor);
+    await f.service.approve({ manifestHash: preview.manifestHash }, actor);
+    expect(await f.service.run(preview.invocationId, actor)).toMatchObject({ state: "completed" });
+    const stored = await f.service.output(preview.invocationId, actor) as { output: { proposals: { provenance: { outputHash: `sha256:${string}` }; evidence: { passageIndex: number }[] }[] } };
+    expect(stored.output.proposals).toHaveLength(2);
+    for (const proposal of stored.output.proposals) {
+      expect((await f.dependencies.derivativeStore.get(proposal.provenance.outputHash)).toString()).toBe(contents[proposal.evidence[0]!.passageIndex]);
+    }
+  });
+
+  it("does not publish raw windows or proposals when a provider echoes its configured credential", async () => {
+    const good = JSON.stringify({ proposals: [entity] });
+    const bad = JSON.stringify({ rejected: "synthetic-only-value" });
+    const f = await fixture({ passage: "Violet Agency", contents: [good, bad], additionalPassages: [
+      { index: 1, text: "Second window", locator: { kind: "text", block: 2, start: 0, end: 13 } }
+    ] });
+    const preview = await f.service.preview({ operation: "knowledge-extraction.v1", selection, windowIndexes: [[0], [1]], budgetUsd: 1 }, actor);
+    await f.service.approve({ manifestHash: preview.manifestHash }, actor);
+    expect(await f.service.run(preview.invocationId, actor)).toMatchObject({ state: "failed",
+      failureDiagnostic: { code: "provider-sensitive-output" } });
+    const rawHash = `sha256:${createHash("sha256").update(bad).digest("hex")}` as const;
+    await expect(f.dependencies.derivativeStore.get(rawHash)).rejects.toThrow();
+  });
+
+  it("completes an empty extraction without a schema failure", async () => {
+    const f = await fixture({ content: '{"proposals":[]}' });
+    const preview = await f.service.preview({ operation: "knowledge-extraction.v1", selection, budgetUsd: 1 }, actor);
+    await f.service.approve({ manifestHash: preview.manifestHash }, actor);
+    expect(await f.service.run(preview.invocationId, actor)).toMatchObject({ state: "completed" });
+    expect(await f.service.output(preview.invocationId, actor)).toMatchObject({ output: { proposals: [] } });
+  });
+
+  it("keeps the first valid mention and quarantines a duplicate without applying its normalization", async () => {
+    const f = await fixture({ passage: "Violet Agency—paid", content: JSON.stringify({ proposals: [
+      entity, { ...entity, citations: [{ passageIndex: 0, quote: "Violet Agency-paid" }] }
+    ] }) });
+    const preview = await f.service.preview({ operation: "knowledge-extraction.v1", selection, budgetUsd: 1 }, actor);
+    await f.service.approve({ manifestHash: preview.manifestHash }, actor);
+    const job = await f.service.run(preview.invocationId, actor);
+    expect(job.state).toBe("completed");
+    expect(job.appliedGroundingNormalizations).toBeUndefined();
+    expect(await f.service.output(preview.invocationId, actor)).toMatchObject({ output: {
+      proposals: [expect.objectContaining({ kind: "entity" })],
+      quarantined: [{ code: "entity-mention-duplicate", proposalIndex: 1, field: "mentionId" }]
+    } });
+  });
   it.each([
     ["numeric currency formatting", { type: "number", value: 1234.5 }, "$1,234.50", "completed"],
     ["explicit unit", { type: "number", value: 1234.5, unit: "USD" }, "USD $1,234.50", "completed"],
@@ -448,7 +640,7 @@ describe("schema-aware knowledge extraction through synthetic loopback transport
     ["exact string", { type: "string", value: "Violet Agency" }, "Violet Agency", "completed"],
     ["line break", { type: "string", value: "Violet Agency" }, "Violet\r\n Agency", "completed", "line-breaks"],
     ["curly quotes", { type: "string", value: "Agency's \"notice\"" }, "Agency’s “notice”", "completed", "curly-quotes"],
-    ["typographic dash", { type: "string", value: "Notice - North" }, "Notice – North", "failed", "dashes"],
+    ["typographic dash", { type: "string", value: "Notice - North" }, "Notice – North", "completed", "dashes"],
     ["case", { type: "string", value: "Violet Agency" }, "VIOLET AGENCY", "completed", "case"],
     ["OCR substitution", { type: "string", value: "Violet Agency" }, "Vi0let Agency", "failed", "literal-not-found"]
   ] as const)("preserves literal grounding for %s", async (_label, value, quote, state, reason?) => {
@@ -456,19 +648,22 @@ describe("schema-aware knowledge extraction through synthetic loopback transport
     const fact = { kind: "fact", predicate: value.type === "number" ? "amount" : "description",
       subjectMentionId: "actor", value, citations: [{ passageIndex: 0, quote },
         { passageIndex: 7, quote: "USD" }, { passageIndex: 7, quote: additional.text }] };
-    const f = await fixture({ passage: `Violet Agency sent notice. ${quote}`, additionalPassages: [additional], content: JSON.stringify({ proposals: [entity, fact] }) });
-    const preview = await f.service.preview({ operation: "knowledge-extraction.v1", selection: { ...selection, passageIndexes: [0, 7] }, budgetUsd: 0.05 }, actor);
+    const cited = { ...entity, value: { type: "string", value: "Case file" }, citations: [{ passageIndex: 0, quote: "Case file" }] };
+    const f = await fixture({ passage: `Case file. ${quote}`, additionalPassages: [additional], content: JSON.stringify({ proposals: [cited, fact] }) });
+    const preview = await f.service.preview({ operation: "knowledge-extraction.v1", selection: { ...selection, passageIndexes: [0, 7] }, budgetUsd: 1 }, actor);
     await f.service.approve({ manifestHash: preview.manifestHash }, actor);
     const result = await f.service.run(preview.invocationId, actor);
-    expect(result.state).toBe(state);
+    const diagnostic = { code: "value-not-grounded", field: "value", proposalIndex: 1,
+      grounding: { reason, passageIndexes: [0, 7] } };
     if (state === "failed") {
-      const diagnostic = { code: "value-not-grounded", field: "value", proposalIndex: 1,
-        grounding: { reason, passageIndexes: [0, 7] } };
-      expect(result.failureDiagnostic).toEqual(diagnostic);
-      await expect(f.service.output(preview.invocationId, actor)).rejects.toThrow();
-      f.reopenLedger();
-      expect((await createDocumentProcessingService(f.dependencies).get(preview.invocationId, actor)).failureDiagnostic).toEqual(diagnostic);
+      expect(result.state).toBe("completed");
+      expect(result.failureDiagnostic).toBeUndefined();
+      const stored = await f.service.output(preview.invocationId, actor) as { output: { proposals: { kind: string; predicate: string }[]; quarantined: unknown[] } };
+      expect(stored.output.proposals.some(proposal => proposal.kind === "entity")).toBe(true);
+      expect(stored.output.proposals.some(proposal => proposal.predicate === fact.predicate && proposal.kind === "fact")).toBe(false);
+      expect(stored.output.quarantined).toContainEqual(diagnostic);
     } else {
+      expect(result.state).toBe("completed");
       expect(result.failureDiagnostic).toBeUndefined();
       expect(result.appliedGroundingNormalizations).toEqual(reason ? [reason] : undefined);
     }
@@ -509,15 +704,21 @@ describe("schema-aware knowledge extraction through synthetic loopback transport
     const fact = { kind: "fact", predicate: "amount", subjectMentionId: "actor",
       value: { type: "number", value: quote === "$12" ? 12 : quote.startsWith("-") ? -100 : 100, unit: "USD" }, citations: [{ passageIndex: 0, quote }] };
     const f = await fixture({ passage: `Violet Agency. ${source}`, content: JSON.stringify({ proposals: [entity, fact] }) });
-    const preview = await f.service.preview({ operation: "knowledge-extraction.v1", selection, budgetUsd: 0.05 }, actor);
+    const preview = await f.service.preview({ operation: "knowledge-extraction.v1", selection, budgetUsd: 1 }, actor);
     await f.service.approve({ manifestHash: preview.manifestHash }, actor);
-    expect((await f.service.run(preview.invocationId, actor)).state).toBe(state);
+    const job = await f.service.run(preview.invocationId, actor);
+    expect(job.state).toBe("completed");
+    if (state === "failed") {
+      const stored = await f.service.output(preview.invocationId, actor) as { output: { proposals: { predicate: string }[]; quarantined?: unknown[] } };
+      expect(stored.output.proposals.some(proposal => proposal.predicate === "amount")).toBe(false);
+      expect(stored.output.quarantined?.length).toBeGreaterThan(0);
+    }
   });
 
   it("snapshots schema and resolves trusted grounded proposals without accepting them", async () => {
     const f = await fixture({ passage: "Violet Agency paid 250 in 2024.", content: JSON.stringify({ proposals: [entity, { kind: "fact", predicate: "amount", subjectMentionId: "actor", value: { type: "number", value: 250 }, citations: [{ passageIndex: 0, quote: "paid 250" }] }] }) });
-    const preview = await f.service.preview({ operation: "knowledge-extraction.v1", selection, budgetUsd: 0.05 }, actor);
-    expect(preview.manifest).toMatchObject({ operation: "knowledge-extraction.v1", promptVersion: "knowledge-extraction-prompt.v2", schemaSnapshot: { schemaId: "investigation.v1" } });
+    const preview = await f.service.preview({ operation: "knowledge-extraction.v1", selection, budgetUsd: 1 }, actor);
+    expect(preview.manifest).toMatchObject({ operation: "knowledge-extraction.v1", promptVersion: "knowledge-extraction-prompt.v4", schemaSnapshot: { schemaId: "investigation.v1" }, maxOutputTokens: 32768 });
     await f.service.approve({ manifestHash: preview.manifestHash }, actor);
     expect(await f.service.run(preview.invocationId, actor)).toMatchObject({ state: "completed" });
     expect(await f.service.output(preview.invocationId, actor)).toMatchObject({ schemaVersion: "knowledge-extraction.v1", output: { proposals: [
@@ -534,7 +735,7 @@ describe("schema-aware knowledge extraction through synthetic loopback transport
     { kind: "relationship", predicate: "paid", subjectMentionId: "missing", value: { type: "entity", mentionId: "missing" }, citations: entity.citations }
   ])("rejects forged citations, known-type mismatch, trusted fields and unresolved endpoints", async (proposal) => {
     const f = await fixture({ passage: "Violet Agency paid 250 in 2024.", content: JSON.stringify({ proposals: [proposal] }) });
-    const preview = await f.service.preview({ operation: "knowledge-extraction.v1", selection, budgetUsd: 0.05 }, actor);
+    const preview = await f.service.preview({ operation: "knowledge-extraction.v1", selection, budgetUsd: 1 }, actor);
     await f.service.approve({ manifestHash: preview.manifestHash }, actor);
     expect(await f.service.run(preview.invocationId, actor)).toMatchObject({ state: "failed", reason: "invalid-output" });
     await expect(f.service.output(preview.invocationId, actor)).rejects.toThrow();
@@ -552,7 +753,7 @@ describe("pinned Mistral extraction with synthetic responses", () => {
     }));
     vi.stubGlobal("fetch", fetch);
     cleanup.push(async () => vi.unstubAllGlobals());
-    const input = { operation: "knowledge-extraction.v1", selection, budgetUsd: 0.05 } as const;
+    const input = { operation: "knowledge-extraction.v1", selection, budgetUsd: 1 } as const;
     const preview = await f.service.preview({ ...input, retainRejectedOutput: true }, actor);
     expect(preview.manifest).toMatchObject({ retainRejectedOutput: true });
     expect(fetch).not.toHaveBeenCalled();
@@ -592,7 +793,7 @@ describe("pinned Mistral extraction with synthetic responses", () => {
       choices: [{ finish_reason: "stop", message: { content } }]
     })));
     cleanup.push(async () => vi.unstubAllGlobals());
-    const preview = await f.service.preview({ operation: "knowledge-extraction.v1", selection, budgetUsd: 0.05, retainRejectedOutput: true }, actor);
+    const preview = await f.service.preview({ operation: "knowledge-extraction.v1", selection, budgetUsd: 1, retainRejectedOutput: true }, actor);
     await f.service.approve({ manifestHash: preview.manifestHash }, actor);
     const put = vi.spyOn(f.dependencies.derivativeStore, "put");
     const result = await f.service.run(preview.invocationId, actor);
@@ -607,7 +808,7 @@ describe("pinned Mistral extraction with synthetic responses", () => {
     ["provider-envelope", {}, '{"proposals":[]}', { choices: [] }, {}],
     ["provider-model", {}, '{"proposals":[]}', { model: "synthetic-wrong-model" }, {}],
     ["provider-usage", {}, '{"proposals":[]}', { usage: { prompt_tokens: -1 } }, {}],
-    ["approved-token-limit", {}, '{"proposals":[]}', { usage: { prompt_tokens: 100, completion_tokens: 2049 } }, {}],
+    ["approved-token-limit", {}, '{"proposals":[]}', { usage: { prompt_tokens: 100, completion_tokens: 32769 } }, {}],
     ["output-json", {}, "{synthetic-untrusted-text", {}, {}],
     ["output-schema", {}, '{"proposals":[{"synthetic-untrusted-text":true}]}', {}, { proposalIndex: 0, field: "kind", schemaIssue: "invalid_value" }],
     ["output-schema", {}, '{"proposals":[],"synthetic-untrusted-text":true}', {}, { schemaIssue: "unrecognized_keys" }],
@@ -621,7 +822,7 @@ describe("pinned Mistral extraction with synthetic responses", () => {
       choices: [{ finish_reason: "stop", message: { content }, ...choice }], ...envelope
     })));
     cleanup.push(async () => vi.unstubAllGlobals());
-    const preview = await f.service.preview({ operation: "knowledge-extraction.v1", selection, budgetUsd: 0.05 }, actor);
+    const preview = await f.service.preview({ operation: "knowledge-extraction.v1", selection, budgetUsd: 1 }, actor);
     expect(preview.manifest).not.toHaveProperty("retainRejectedOutput");
     await f.service.approve({ manifestHash: preview.manifestHash }, actor);
     const put = vi.spyOn(f.dependencies.derivativeStore, "put");
@@ -645,17 +846,17 @@ describe("pinned Mistral extraction with synthetic responses", () => {
     const f = await fixture();
     Object.assign(f.env, { CESTUS_DOCUMENT_PROVIDER_TRANSPORT: "mistral", CESTUS_DOCUMENT_PROVIDER_MODEL: model });
     const fetch = vi.fn(async () => Response.json({ model: returnedModel,
-      choices: [{ finish_reason: "stop", message: { content: [{ type: "thinking", thinking: [] }, { type: "text", text: '{"proposals":[]}' }] } }],
+      choices: [{ finish_reason: "stop", message: { content: [{ type: "thinking", thinking: [] }, { type: "text", text: '{"proposals":[{"kind":"entity","predicate":"name","mentionId":"bridge","entityType":"agency","value":{"type":"string","value":"violet bridge"},"citations":[{"passageIndex":0,"quote":"violet bridge"}]}]}' }] } }],
       usage: { prompt_tokens: 100, completion_tokens: 40 } }));
     vi.stubGlobal("fetch", fetch);
     cleanup.push(async () => vi.unstubAllGlobals());
-    const input = { operation: "knowledge-extraction.v1", selection, budgetUsd: 0.05 } as const;
+    const input = { operation: "knowledge-extraction.v1", selection, budgetUsd: 1 } as const;
     const preview = await f.service.preview(input, actor);
     expect(preview.manifest).toMatchObject({ provider: "mistral-chat.v1", destination: {
       endpoint: "https://api.mistral.ai/v1/chat/completions", model, inputUsdPerMillion, outputUsdPerMillion,
       mistral: { processingLocation: expect.stringContaining("no processing-location commitment"), retention: expect.stringContaining("30 rolling days") }
     } });
-    expect(preview.manifest).toMatchObject({ maxOutputTokens: 2048, maxResponseBytes: 65536, timeoutMs: 2000 });
+    expect(preview.manifest).toMatchObject({ maxOutputTokens: 32768, maxResponseBytes: 1048576, timeoutMs: 2000 });
     expect(preview.manifest).not.toHaveProperty("reasoningEffort");
     expect(preview.manifestHash).toBe(`sha256:${createHash("sha256").update(JSON.stringify(preview.manifest)).digest("hex")}`);
     await expect(f.service.run(preview.invocationId, actor)).rejects.toThrow();
@@ -665,21 +866,21 @@ describe("pinned Mistral extraction with synthetic responses", () => {
     expect(receipts).toHaveLength(2);
     for (const { payload } of receipts) {
       expect(payload).not.toHaveProperty("reasoningEffort");
-      expect(payload).not.toHaveProperty("maxOutputTokens");
+      expect(payload).toMatchObject({ maxOutputTokens: 32768 });
     }
     expect(await f.service.run(preview.invocationId, actor)).toMatchObject({ state: "completed", usage: { inputTokens: 100, outputTokens: 40 } });
     expect(fetch).toHaveBeenCalledExactlyOnceWith("https://api.mistral.ai/v1/chat/completions", expect.objectContaining({
       redirect: "error", method: "POST", body: expect.any(String)
     }));
     const [, request] = fetch.mock.calls[0] as unknown as [string, RequestInit];
-    expect(JSON.parse(String(request.body))).toMatchObject({ model, max_tokens: 2048, response_format: { type: "json_object" }, reasoning_effort,
+    expect(JSON.parse(String(request.body))).toMatchObject({ model, max_tokens: 32768, response_format: { type: "json_schema", json_schema: { name: "knowledge_extraction", strict: true } }, reasoning_effort,
       messages: [{ role: "system", content: preview.manifest.systemPrompt }, { role: "user", content: preview.manifest.inputText }] });
   });
 
   it.each([
     { model: "mistral-small-latest" },
     { usage: undefined },
-    { usage: { prompt_tokens: 100, completion_tokens: 2049 } },
+    { usage: { prompt_tokens: 100, completion_tokens: 32769 } },
     { choices: [{ finish_reason: "length", message: { content: '{"proposals":[]}' } }] }
   ])("fails closed on invalid model identity, usage, or incomplete output", async (responseOverride) => {
     const f = await fixture();
@@ -688,7 +889,7 @@ describe("pinned Mistral extraction with synthetic responses", () => {
       usage: { prompt_tokens: 100, completion_tokens: 40 },
       choices: [{ finish_reason: "stop", message: { content: '{"proposals":[]}' } }], ...responseOverride })));
     cleanup.push(async () => vi.unstubAllGlobals());
-    const preview = await f.service.preview({ operation: "knowledge-extraction.v1", selection, budgetUsd: 0.05 }, actor);
+    const preview = await f.service.preview({ operation: "knowledge-extraction.v1", selection, budgetUsd: 1 }, actor);
     await f.service.approve({ manifestHash: preview.manifestHash }, actor);
     expect(await f.service.run(preview.invocationId, actor)).toMatchObject({ state: "failed", reason: "invalid-output" });
   });
@@ -738,7 +939,8 @@ describe("pinned Mistral extraction with synthetic responses", () => {
     const f = await fixture();
     const input = { operation: "knowledge-extraction.v1", selection, budgetUsd: 1 } as const;
     await expect(f.service.preview({ ...input, reasoningEffort: "high" }, actor)).rejects.toThrow(/only supported for Mistral/);
-    await expect(f.service.preview({ ...input, maxOutputTokens: 32768 }, actor)).rejects.toThrow(/Only Mistral/);
+    const capped = await f.service.preview({ ...input, maxOutputTokens: 32768 }, actor);
+    expect("maxOutputTokens" in capped.manifest && capped.manifest.maxOutputTokens).toBe(32768);
     Object.assign(f.env, { CESTUS_DOCUMENT_PROVIDER_TRANSPORT: "mistral", CESTUS_DOCUMENT_PROVIDER_MODEL: "mistral-large-4-0" });
     const preview = await f.service.preview({ ...input, reasoningEffort: "medium", maxOutputTokens: 32768 }, actor);
     const streamId = `document_processing_${preview.invocationId}`;
@@ -759,7 +961,7 @@ describe("pinned Mistral extraction with synthetic responses", () => {
     cleanup.push(async () => vi.unstubAllGlobals());
     const profile = { CESTUS_DOCUMENT_PROVIDER_TRANSPORT: "mistral", CESTUS_DOCUMENT_PROVIDER_MODEL: "mistral-small-latest" };
     Object.assign(f.env, profile);
-    const input = { operation: "knowledge-extraction.v1", selection, budgetUsd: 0.05 } as const;
+    const input = { operation: "knowledge-extraction.v1", selection, budgetUsd: 1 } as const;
     await expect(f.service.preview(input, actor)).rejects.toThrow("supported extraction model");
     f.env.CESTUS_DOCUMENT_PROVIDER_MODEL = "mistral-small-2603";
     await expect(f.service.preview({ ...input, operation: "document-summary.v1" }, actor)).rejects.toThrow("knowledge extraction only");
@@ -788,7 +990,7 @@ it("preserves partial coverage, all four proposal kinds and explicitly unknown v
   ];
   const coverage = { status: "partial" as const, pages: [{ page: 1, status: "text-extracted" as const }, { page: 2, status: "unextracted" as const }] };
   const f = await fixture({ passage, coverage, content: JSON.stringify({ proposals }) });
-  const preview = await f.service.preview({ operation: "knowledge-extraction.v1", selection, budgetUsd: 0.05 }, actor);
+  const preview = await f.service.preview({ operation: "knowledge-extraction.v1", selection, budgetUsd: 1 }, actor);
   expect(JSON.parse(preview.manifest.inputText)).toMatchObject({ pdfCoverage: coverage, sourceHash: `sha256:${"a".repeat(64)}` });
   await f.service.approve({ manifestHash: preview.manifestHash }, actor);
   expect(await f.service.run(preview.invocationId, actor)).toMatchObject({ state: "completed" });
@@ -809,9 +1011,13 @@ it.each([
   const entity = { kind: "entity", predicate: "name", mentionId: "actor", entityType: "agency", value: { type: "string", value: "Violet Agency" }, citations: [{ passageIndex: 0, quote: "Violet Agency" }] };
   const fact = { kind: "fact", predicate: value.type === "number" ? "amount" : value.type === "date" ? "date" : "description", subjectMentionId: "actor", value, citations: [{ passageIndex: 0, quote }] };
   const f = await fixture({ passage: "Violet Agency paid 250 in 2024-03.", content: JSON.stringify({ proposals: [entity, fact] }) });
-  const preview = await f.service.preview({ operation: "knowledge-extraction.v1", selection, budgetUsd: 0.05 }, actor);
+  const preview = await f.service.preview({ operation: "knowledge-extraction.v1", selection, budgetUsd: 1 }, actor);
   await f.service.approve({ manifestHash: preview.manifestHash }, actor);
-  expect(await f.service.run(preview.invocationId, actor)).toMatchObject({ state: "failed", reason: "invalid-output" });
+  const result = await f.service.run(preview.invocationId, actor);
+  expect(result.state).toBe("completed");
+  const output = await f.service.output(preview.invocationId, actor) as { output: { proposals: { value: { value?: unknown } }[]; quarantined: unknown[] } };
+  expect(output.output.proposals.some(proposal => proposal.value.value === value.value)).toBe(false);
+  expect(output.output.quarantined.length).toBeGreaterThan(0);
 });
 
 it("passes changed source names, amounts and dates through to distinct provider proposals", async () => {
@@ -824,7 +1030,7 @@ it("passes changed source names, amounts and dates through to distinct provider 
       { kind: "fact", predicate: "amount", subjectMentionId: "payer", value: { type: "number", value: amount }, citations },
       { kind: "fact", predicate: "date", subjectMentionId: "payer", value: { type: "date", value: date }, citations }
     ] }) });
-    const preview = await f.service.preview({ operation: "knowledge-extraction.v1", selection, budgetUsd: 0.05 }, actor);
+    const preview = await f.service.preview({ operation: "knowledge-extraction.v1", selection, budgetUsd: 1 }, actor);
     await f.service.approve({ manifestHash: preview.manifestHash }, actor);
     expect(await f.service.run(preview.invocationId, actor)).toMatchObject({ state: "completed" });
     const result = await f.service.output(preview.invocationId, actor) as { output: { proposals: { value: { value: unknown } }[] } };
@@ -848,7 +1054,7 @@ it("snapshots the reviewed active vocabulary for extraction and keeps schema mea
     { kind: "fact", predicate: "registered_on", subjectMentionId: "ship", value: { type: "date", value: "2026-09-05" }, citations }
   ] }) });
   const schema = await recordExtendedVocabulary(f);
-  const preview = await f.service.preview({ operation: "knowledge-extraction.v1", selection, budgetUsd: 0.05 }, actor);
+  const preview = await f.service.preview({ operation: "knowledge-extraction.v1", selection, budgetUsd: 1 }, actor);
   expect(preview.manifest.schemaSnapshot).toEqual(schema);
   expect(preview.manifest.systemPrompt).toContain('"vessel"');
   await f.service.approve({ manifestHash: preview.manifestHash }, actor);
@@ -861,7 +1067,7 @@ it("snapshots the reviewed active vocabulary for extraction and keeps schema mea
 
 it.each(["approval", "transfer"])("rejects a stale vocabulary at %s without transferring evidence", async (gate) => {
   const f = await fixture();
-  const preview = await f.service.preview({ operation: "knowledge-extraction.v1", selection, budgetUsd: 0.05 }, actor);
+  const preview = await f.service.preview({ operation: "knowledge-extraction.v1", selection, budgetUsd: 1 }, actor);
   if (gate === "transfer") await f.service.approve({ manifestHash: preview.manifestHash }, actor);
   await recordExtendedVocabulary(f);
   await expect(gate === "approval" ? f.service.approve({ manifestHash: preview.manifestHash }, actor) : f.service.run(preview.invocationId, actor)).rejects.toThrow(/schema|vocabulary/i);
@@ -870,7 +1076,7 @@ it.each(["approval", "transfer"])("rejects a stale vocabulary at %s without tran
 
 it("rejects a schema revision that changes at the final transport gate", async () => {
   const f = await fixture();
-  const preview = await f.service.preview({ operation: "knowledge-extraction.v1", selection, budgetUsd: 0.05 }, actor);
+  const preview = await f.service.preview({ operation: "knowledge-extraction.v1", selection, budgetUsd: 1 }, actor);
   await f.service.approve({ manifestHash: preview.manifestHash }, actor);
   const resolve = f.dependencies.resolveSelection;
   let changed = false;
@@ -892,7 +1098,7 @@ it("preserves explicit written-date normalization in facts, occurrence/publicati
     { kind: "fact", predicate: "date", subjectMentionId: "agency", value: { type: "date", value: "2026-09-05", normalization: day }, citations },
     { kind: "occurrence", predicate: "payment", occurrenceId: "payment", value: { type: "string", value: "payment" }, participants: [{ role: "payer", mentionId: "agency" }], occurredTime: { start: "2026-09-05", startNormalization: day, uncertain: false }, publicationTime: { start: "2026-09", startNormalization: month, uncertain: false }, citations }
   ] }) });
-  const preview = await f.service.preview({ operation: "knowledge-extraction.v1", selection, budgetUsd: 0.05 }, actor);
+  const preview = await f.service.preview({ operation: "knowledge-extraction.v1", selection, budgetUsd: 1 }, actor);
   await f.service.approve({ manifestHash: preview.manifestHash }, actor);
   expect(await f.service.run(preview.invocationId, actor)).toMatchObject({ state: "completed" });
   const output = await f.service.output(preview.invocationId, actor);
@@ -915,9 +1121,12 @@ it.each([
     { kind: "entity", predicate: "name", mentionId: "agency", entityType: "agency", value: { type: "string", value: "Violet Agency" }, citations },
     { kind: "fact", predicate: "date", subjectMentionId: "agency", value: { type: "date", value: date, normalization: { method: "written-date.v1", sourceExpression: expression, citationIndex: index } }, citations }
   ] }) });
-  const preview = await f.service.preview({ operation: "knowledge-extraction.v1", selection, budgetUsd: 0.05 }, actor);
+  const preview = await f.service.preview({ operation: "knowledge-extraction.v1", selection, budgetUsd: 1 }, actor);
   await f.service.approve({ manifestHash: preview.manifestHash }, actor);
-  expect(await f.service.run(preview.invocationId, actor)).toMatchObject({ state: "failed", reason: "invalid-output" });
+  expect((await f.service.run(preview.invocationId, actor)).state).toBe("completed");
+  const output = await f.service.output(preview.invocationId, actor) as { output: { proposals: { predicate: string }[]; quarantined: unknown[] } };
+  expect(output.output.proposals.some(proposal => proposal.predicate === "date")).toBe(false);
+  expect(output.output.quarantined.length).toBeGreaterThan(0);
 });
 
 it.each(["value kind", "endpoint type"])("validates an additive predicate's %s using its manifest schema", async (invalid) => {
@@ -928,9 +1137,12 @@ it.each(["value kind", "endpoint type"])("validates an additive predicate's %s u
     { kind: "fact", predicate: "registered_on", subjectMentionId: "ship", value: { type: invalid === "value kind" ? "string" : "date", value: "2026-09-05" }, citations }
   ] }) });
   await recordExtendedVocabulary(f);
-  const preview = await f.service.preview({ operation: "knowledge-extraction.v1", selection, budgetUsd: 0.05 }, actor);
+  const preview = await f.service.preview({ operation: "knowledge-extraction.v1", selection, budgetUsd: 1 }, actor);
   await f.service.approve({ manifestHash: preview.manifestHash }, actor);
-  expect(await f.service.run(preview.invocationId, actor)).toMatchObject({ state: "failed", reason: "invalid-output" });
+  expect((await f.service.run(preview.invocationId, actor)).state).toBe("completed");
+  const output = await f.service.output(preview.invocationId, actor) as { output: { proposals: { predicate: string }[]; quarantined: unknown[] } };
+  expect(output.output.proposals.some(proposal => proposal.predicate === "registered_on")).toBe(false);
+  expect(output.output.quarantined.length).toBeGreaterThan(0);
 });
 
 it.each(["entity type", "participant type", "subject-scoped attribute", "non-fact attribute", "valid"])("validates entity, participant and attribute vocabulary constraints: %s", async (invalid) => {
@@ -945,9 +1157,16 @@ it.each(["entity type", "participant type", "subject-scoped attribute", "non-fac
     { name: "vessel_name", kind: "entity", valueType: "string", fromTypes: ["vessel"], toTypes: [] },
     { name: "voyage", kind: "occurrence", valueType: "string", fromTypes: ["vessel"], toTypes: [] }
   ]);
-  const preview = await f.service.preview({ operation: "knowledge-extraction.v1", selection, budgetUsd: 0.05 }, actor);
+  const preview = await f.service.preview({ operation: "knowledge-extraction.v1", selection, budgetUsd: 1 }, actor);
   await f.service.approve({ manifestHash: preview.manifestHash }, actor);
-  expect(await f.service.run(preview.invocationId, actor)).toMatchObject(invalid === "valid" ? { state: "completed" } : { state: "failed", reason: "invalid-output" });
+  const result = await f.service.run(preview.invocationId, actor);
+  if (invalid === "valid") expect(result.state).toBe("completed");
+  else if (result.state === "failed") expect(result.reason).toBe("invalid-output");
+  else {
+    const output = await f.service.output(preview.invocationId, actor) as { output: { proposals: { kind: string; predicate: string; entityType?: string }[]; quarantined: unknown[] } };
+    expect(output.output.quarantined.length).toBeGreaterThan(0);
+    expect(output.output.proposals.some(proposal => invalid === "entity type" ? proposal.predicate === "vessel_name" && proposal.entityType === "agency" : proposal.kind === "occurrence")).toBe(false);
+  }
 });
 
 function subscriptionSnapshot(overrides: Partial<CodexSubscriptionSnapshot> = {}): CodexSubscriptionSnapshot {
@@ -961,10 +1180,11 @@ it("uses an explicit subscription invocation cap without API pricing or automati
   let calls = 0;
   const subscriptionProvider = { prepare: async () => snapshot, invoke: async (input: { beforeTransfer: () => void | Promise<void> }) => {
     await input.beforeTransfer(); calls++;
-    return { model: "gpt-6-astra", outputText: JSON.stringify({ proposals: [] }), usage: { inputUnits: 100, outputUnits: 12 } };
+    return { model: "gpt-6-astra", outputText: JSON.stringify({ summary: "The violet bridge was closed.", citations: [{ passageIndex: 0, quote: "violet bridge" }] }), usage: { inputUnits: 100, outputUnits: 12 } };
   } };
   const service = createDocumentProcessingService({ ...f.dependencies, env: { ...f.env, CESTUS_DOCUMENT_PROVIDER_TRANSPORT: "codex-chatgpt" }, subscriptionProvider });
-  const preview = await service.preview({ selection, operation: "knowledge-extraction.v1", subscriptionInvocations: 1 }, actor);
+  await expect(service.preview({ selection, operation: "knowledge-extraction.v1", subscriptionInvocations: 1 }, actor)).rejects.toThrow(/strict JSON Schema/);
+  const preview = await service.preview({ selection, subscriptionInvocations: 1 }, actor);
   expect(preview.manifest.provider).toBe("codex-chatgpt.v1");
   expect(preview.manifest).not.toHaveProperty("budgetUsd");
   expect(preview.manifest).not.toHaveProperty("maximumEstimatedUsd");
@@ -1084,4 +1304,78 @@ it("reports a timeout before submission without claiming that evidence authority
  await service.approve({manifestHash:preview.manifestHash},actor);
  expect(await service.run(preview.invocationId,actor)).toMatchObject({state:"failed",reason:"timeout-before-submission"});
  expect(f.requestCount()).toBe(0);
+});
+
+it("plans one approved corpus large enough for 2621 passages without raising the transfer window", async () => {
+  const f = await fixture();
+  const passages = Array.from({ length: 2621 }, (_, index) => ({ index, text: `Row ${index}`, locator: { kind: "text" as const, block: 1, start: 0, end: 8 } }));
+  const document = {
+    evidenceId: selection.evidenceId, extractionId: selection.extractionId,
+    sourceHash: `sha256:${"a".repeat(64)}` as const, extractionHash: `sha256:${"b".repeat(64)}` as const,
+    provenanceEventIds: ["evt_source", "evt_extraction"], policyRevision: "policy_revision_1", classification: "public_safe" as const,
+    classificationEventId: "evt_classification", reviewEventId: "evt_review", passages
+  };
+  const service = createDocumentProcessingService({
+    ...f.dependencies,
+    resolveSelection: async (requested) => ({ ...document, passages: requested.passageIndexes.map(index => document.passages[index]!) }),
+    resolveCorpus: async () => document,
+    resolveExportableEntityContext: async () => [{ label: "Ada Morales", entityType: "person", authorityHash: "synthetic-review" }]
+  });
+  const preview = await service.previewCorpus({ evidenceId: selection.evidenceId, extractionId: selection.extractionId, budgetUsd: 40 }, actor);
+  expect(preview.manifest.windows?.length).toBeGreaterThan(100);
+  expect(preview.manifest.windows?.every(window => window.selection.passageIndexes.length <= 24 && Buffer.byteLength(window.inputText) <= 32768)).toBe(true);
+  expect(preview.manifest.systemPrompt).toContain("Ada Morales");
+  expect(preview.manifest.promptVersion).toBe("knowledge-extraction-prompt.v4");
+  expect("maxOutputTokens" in preview.manifest && preview.manifest.maxOutputTokens).toBe(32768);
+});
+
+it("charges repeated workbook locator bytes to the approved corpus windows", async () => {
+  const f = await fixture();
+  const base = await f.dependencies.resolveSelection(selection);
+  const passages = Array.from({ length: 24 }, (_, index) => ({
+    index, text: `Row ${index}`, locator: {
+      kind: "spreadsheet-row", headers: Array.from({ length: 20 }, (_, column) => `Column ${column} ${"h".repeat(60)}`),
+      cells: Array.from({ length: 20 }, () => "v".repeat(30))
+    }
+  }));
+  const service = createDocumentProcessingService({
+    ...f.dependencies,
+    resolveSelection: async requested => ({ ...base, passages: requested.passageIndexes.map(index => passages[index]!) }),
+    resolveCorpus: async () => ({ ...base, passages })
+  });
+  const preview = await service.previewCorpus({ evidenceId: selection.evidenceId, extractionId: selection.extractionId, budgetUsd: 40 }, actor);
+  const windows = preview.manifest.windows!;
+  expect(windows.length).toBeGreaterThan(1);
+  expect(windows.flatMap(window => window.selection.passageIndexes)).toEqual(passages.map(passage => passage.index));
+  expect(windows.every(window => Buffer.byteLength(JSON.stringify(window.resolved.passages)) <= 32768)).toBe(true);
+});
+
+it("does not dispatch approved context when an accepted entity is no longer export eligible", async () => {
+  const f = await fixture();
+  let eligible = true;
+  const service = createDocumentProcessingService({
+    ...f.dependencies,
+    resolveExportableEntityContext: async () => eligible ? [{ label: "Synthetic Agency", entityType: "agency", authorityHash: "synthetic-review" }] : []
+  });
+  const preview = await service.preview({ operation: "knowledge-extraction.v1", selection, budgetUsd: 1 }, actor);
+  expect(preview.manifest.systemPrompt).toContain("Synthetic Agency");
+  await service.approve({ manifestHash: preview.manifestHash }, actor);
+  eligible = false;
+  await expect(service.run(preview.invocationId, actor)).rejects.toThrow(/entity context/i);
+  expect(f.requestCount()).toBe(0);
+});
+
+it("bounds exportable entity context by UTF-8 bytes and count", async () => {
+  const f = await fixture();
+  const service = createDocumentProcessingService({
+    ...f.dependencies,
+    resolveExportableEntityContext: async () => [
+      { label: "界".repeat(1400), entityType: "agency", authorityHash: "0" },
+      ...Array.from({ length: 51 }, (_, index) => ({ label: `Agency ${index}`, entityType: "agency", authorityHash: String(index + 1) }))
+    ]
+  });
+  const preview = await service.preview({ operation: "knowledge-extraction.v1", selection, budgetUsd: 1 }, actor);
+  expect(preview.manifest.acceptedEntities).toHaveLength(50);
+  expect(preview.manifest.systemPrompt).not.toContain("界");
+  expect(preview.manifest.systemPrompt).not.toContain("Agency 50");
 });

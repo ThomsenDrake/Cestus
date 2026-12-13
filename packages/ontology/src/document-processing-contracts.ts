@@ -51,7 +51,7 @@ export const documentProcessingApprovedSchema = z.object({
 export const documentProcessingFailureDiagnosticSchema = z.object({
   code: z.enum([
     "provider-envelope-json", "provider-envelope", "provider-truncated", "provider-finish-reason", "provider-model",
-    "provider-empty-content", "provider-usage", "provider-invalid-response", "output-json", "output-schema",
+    "provider-empty-content", "provider-usage", "provider-invalid-response", "provider-sensitive-output", "output-json", "output-schema",
     "proposal-schema", "comparison-validation", "citation-not-selected", "citation-quote-mismatch",
     "extraction-context-missing", "entity-mention-invalid", "entity-mention-duplicate", "predicate-kind-or-value-type",
     "predicate-entity-type", "mention-unresolved", "endpoint-not-grounded", "value-not-grounded",
@@ -61,6 +61,7 @@ export const documentProcessingFailureDiagnosticSchema = z.object({
     "output-reauthorization", "output-publication", "processing-failure"
   ]),
   proposalIndex: z.number().int().min(0).max(39).optional(),
+  windowIndex: z.number().int().min(0).max(2999).optional(),
   field: z.enum(["proposals", "summary", "citations", "findings", "kind", "predicate", "value", "mentionId", "entityType",
     "subjectMentionId", "occurrenceId", "participants", "attributes", "occurredTime", "publicationTime"]).optional(),
   schemaIssue: z.enum(["invalid_type", "too_big", "too_small", "invalid_format", "not_multiple_of",
@@ -106,7 +107,7 @@ export const documentSummaryOutputSchema = z.object({
 /** Provider-local fields only; authority, IDs and evidence references are resolved by the server. */
 export const providerKnowledgeProposalSchema = knowledgeProposalSchema.omit({
   assertionId: true, workspaceId: true, evidence: true, schemaId: true, provenance: true, derivedFrom: true
-}).extend({ citations: documentSummaryOutputSchema.shape.citations }).strict();
+}).extend({ citations: z.array(documentSummaryOutputSchema.shape.citations.element.extend({ startUtf16: z.number().int().nonnegative().optional() })).min(1).max(24) }).strict();
 export const knowledgeExtractionOutputSchema = z.object({
   proposals: z.array(providerKnowledgeProposalSchema).max(40)
 }).strict();
@@ -151,6 +152,11 @@ export interface CodexSubscriptionSnapshot {
   maxInvocations: 1;
 }
 export type ProviderConfiguration = ApiProviderConfiguration | CodexSubscriptionSnapshot;
+export interface ExportableEntityContext {
+  label: string;
+  entityType: string;
+  authorityHash: string;
+}
 interface DocumentProcessingManifestBase {
   invocationId: string;
   actorId: string;
@@ -163,10 +169,13 @@ interface DocumentProcessingManifestBase {
   reasoningEffort?: MistralReasoningEffort;
   retainRejectedOutput?: true;
   schemaSnapshot?: z.infer<typeof vocabularySchema>;
+  responseSchemaHash?: string;
   usNumericDateOrder?: true;
   comparison?: import("./cross-case-output.js").ApprovedComparison;
   inputText: string;
   systemPrompt: string;
+  windows?: { inputText: string; selection: DocumentSelection; resolved: ResolvedDocumentSelection }[];
+  acceptedEntities?: ExportableEntityContext[];
   inputBytes: number;
   maxResponseBytes: number;
   timeoutMs: number;
@@ -186,6 +195,13 @@ export type DocumentProcessingManifest = DocumentProcessingManifestBase & ({
   destination: CodexSubscriptionSnapshot;
   subscriptionInvocations: 1;
 });
+
+export function documentProcessingTransferWindows(manifest: DocumentProcessingManifest) {
+  return manifest.provider !== "codex-chatgpt.v1" && manifest.windows && manifest.windows.length > 1
+    ? manifest.windows
+    : [{ inputText: manifest.inputText, selection: manifest.selection, resolved: manifest.resolved }];
+}
+
 export interface DocumentProcessingJob {
   invocationId: string;
   manifestHash: string;

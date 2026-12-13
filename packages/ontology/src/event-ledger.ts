@@ -26,10 +26,10 @@ export function prepareAppendBatch(events: AppendableKnowledgeEvent[], options: 
   fingerprint: string;
   receiptKey: string;
 } {
-  if (!Array.isArray(events) || events.length < 1 || events.length > 100 ||
+  if (!Array.isArray(events) || events.length < 1 || events.length > 160 ||
     !options || typeof options.decisionId !== "string" || !/^[A-Za-z0-9_.:-]{1,200}$/.test(options.decisionId) ||
     !Number.isSafeInteger(options.expectedGlobalEventCount) || options.expectedGlobalEventCount < 0) {
-    throw new Error("Invalid batch: require 1–100 events, a stable decision identity, and a nonnegative revision.");
+    throw new Error("Invalid batch: require 1–160 events, a stable decision identity, and a nonnegative revision.");
   }
   if (options.expectedNextSequences !== undefined &&
     (options.expectedNextSequences === null || typeof options.expectedNextSequences !== "object" ||
