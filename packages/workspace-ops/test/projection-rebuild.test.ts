@@ -111,6 +111,7 @@ describe("projection rebuild", () => {
           acquireLock: async () => {
             expect(locked).toBe(false);
             locked = acquired = true;
+            return undefined;
           }
         });
       } finally {
