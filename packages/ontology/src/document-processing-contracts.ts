@@ -106,7 +106,7 @@ export const documentSummaryOutputSchema = z.object({
 /** Provider-local fields only; authority, IDs and evidence references are resolved by the server. */
 export const providerKnowledgeProposalSchema = knowledgeProposalSchema.omit({
   assertionId: true, workspaceId: true, evidence: true, schemaId: true, provenance: true, derivedFrom: true
-}).extend({ citations: documentSummaryOutputSchema.shape.citations }).strict();
+}).extend({ citations: z.array(documentSummaryOutputSchema.shape.citations.element.extend({ startUtf16: z.number().int().nonnegative().optional() })).min(1).max(24) }).strict();
 export const knowledgeExtractionOutputSchema = z.object({
   proposals: z.array(providerKnowledgeProposalSchema).max(40)
 }).strict();

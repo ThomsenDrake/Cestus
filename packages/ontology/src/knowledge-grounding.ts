@@ -33,6 +33,7 @@ function containsTerm(text: string, term: string): boolean {
 }
 
 function textChanges(source: string, submitted: string): GroundingNormalization[] {
+  if (source === submitted) return [];
   const changes: GroundingNormalization[] = [];
   if (layout(source) !== source || layout(submitted) !== submitted) changes.push("line-breaks");
   if (typography(source) !== source || typography(submitted) !== submitted) changes.push("curly-quotes");
@@ -48,7 +49,7 @@ export interface SourceQuoteMatch {
 }
 
 /** One unique source slice. A start offset may pick among repeated spans. Zero or many remaining matches fail. */
-export function matchSourceQuote(source: string, submitted: string, hint?: { readonly startUtf16?: number }): SourceQuoteMatch | undefined {
+export function matchSourceQuote(source: string, submitted: string, hint?: { readonly startUtf16?: number; readonly exactStart?: boolean }): SourceQuoteMatch | undefined {
   const needle = fold(submitted).trim();
   if (!needle) return undefined;
   const folded: string[] = [];
@@ -72,8 +73,12 @@ export function matchSourceQuote(source: string, submitted: string, hint?: { rea
     const quote = source.slice(startUtf16, endUtf16);
     found.push({ quote, startUtf16, endUtf16, applied: textChanges(quote, submitted.trim()) });
   }
-  const hinted = hint?.startUtf16 === undefined ? found : found.filter((match) => hint.startUtf16! >= match.startUtf16 && hint.startUtf16! < match.endUtf16);
-  return hinted.length === 1 ? hinted[0] : undefined;
+  const start = hint?.startUtf16;
+  const hinted = start === undefined ? found : found.filter((match) =>
+    hint?.exactStart ? start === match.startUtf16 : start >= match.startUtf16 && start < match.endUtf16);
+  const candidates = hinted.length === 0 && hint?.exactStart ? found : hinted;
+  const exact = candidates.filter(match => match.quote === submitted.trim());
+  return exact.length === 1 ? exact[0] : candidates.length === 1 ? candidates[0] : undefined;
 }
 
 export function matchGroundedText(value: string, quote: string): GroundingNormalization[] | undefined {
@@ -117,7 +122,8 @@ function unitPattern(unit: string): RegExp {
   if (name === "hour" || name === "hours") return /\bhours?\b/gi;
   if (name === "day" || name === "days") return /\bdays?\b/gi;
   if (name === "per-diem" || name === "per diem") return /\bper[-\s]diem\b/gi;
-  return new RegExp(name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi");
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(?<![\\p{L}\\p{M}_])${escaped}(?![\\p{L}\\p{M}_])`, "giu");
 }
 
 /** The unit belongs to the nearest exact number, not to every number in the quote. */
@@ -131,6 +137,8 @@ function unitAttached(unit: string, quote: string, token: { start: number; end: 
     let bestDistance = Number.POSITIVE_INFINITY;
     for (const candidate of tokens) {
       if (candidate.end > span.start && candidate.start < span.end) continue;
+      const gap = candidate.end <= span.start ? quote.slice(candidate.end, span.start) : quote.slice(span.end, candidate.start);
+      if (!/^[\p{Zs}\t]*$/u.test(gap)) continue;
       const distance = candidate.end <= span.start ? span.start - candidate.end : candidate.start - span.end;
       const beforeUnit = candidate.end <= span.start;
       const bestBefore = best !== undefined && best.end <= span.start;
@@ -155,7 +163,7 @@ export function matchGroundedValue(value: Exclude<KnowledgeValue, { type: "entit
     if (attached) return [];
     if (unit !== "USD") return undefined;
   }
-  if (isKnowledgeValueGrounded(value, quote)) return [];
+  if (!(value.type === "number" && value.unit !== undefined) && isKnowledgeValueGrounded(value, quote)) return [];
   if (value.type === "string") return matchGroundedText(value.value, quote);
   if (value.type === "number" && value.unit === "USD") {
     for (const token of findQuotedExactNumbers(quote)) {
@@ -177,10 +185,12 @@ export function matchGroundedValue(value: Exclude<KnowledgeValue, { type: "entit
       if (usDateOrder && readings.length === 2 && value.value === monthDay) return ["numeric-date-us"];
     }
     for (const date of quote.matchAll(/(?<![\p{L}\p{N}_/-])(\d{4})\/(\d{2})\/(\d{2})(?![\p{L}\p{N}_/-])/gu)) {
+      if (value.normalization && value.normalization.sourceExpression !== date[0]) continue;
       const iso = `${date[1]}-${date[2]}-${date[3]}`;
       if (partialDateSchema.safeParse(iso).success && value.value === iso) return ["numeric-date"];
     }
     for (const date of quote.matchAll(/(?<![\p{L}\p{N}_/-])(\d{1,2})-(\d{1,2})-(\d{4})(?![\p{L}\p{N}_/-])/gu)) {
+      if (value.normalization && value.normalization.sourceExpression !== date[0]) continue;
       const month = date[1]!.padStart(2, "0"), day = date[2]!.padStart(2, "0"), year = date[3]!;
       const monthDay = `${year}-${month}-${day}`;
       const dayMonth = `${year}-${day}-${month}`;
@@ -188,9 +198,10 @@ export function matchGroundedValue(value: Exclude<KnowledgeValue, { type: "entit
       if (readings.length === 1 && value.value === readings[0]) return ["numeric-date"];
       if (usDateOrder && readings.length === 2 && value.value === monthDay) return ["numeric-date-us"];
     }
-    for (const date of quote.matchAll(/(?<![\p{L}\p{N}_/-])(\d{1,2})[/-](\d{1,2})[/-](\d{2})(?![\p{L}\p{N}_/-])/gu)) {
+    for (const date of quote.matchAll(/(?<![\p{L}\p{N}_/-])(\d{1,2})([/-])(\d{1,2})\2(\d{2})(?![\p{L}\p{N}_/-])/gu)) {
       if (!usDateOrder) continue;
-      const year = twoDigitYear(date[3]!), month = date[1]!.padStart(2, "0"), day = date[2]!.padStart(2, "0");
+      if (value.normalization && value.normalization.sourceExpression !== date[0]) continue;
+      const year = twoDigitYear(date[4]!), month = date[1]!.padStart(2, "0"), day = date[3]!.padStart(2, "0");
       const iso = `${year}-${month}-${day}`;
       if (partialDateSchema.safeParse(iso).success && value.value === iso) return ["numeric-date-us"];
     }

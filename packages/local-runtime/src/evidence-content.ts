@@ -249,7 +249,7 @@ export async function resolveKnowledgeCitation(workspace: MountedWorkspace, acto
     JSON.stringify(canonical.locator) !== JSON.stringify(ref.locator) ||
     JSON.stringify(canonical.pdfCoverage) !== JSON.stringify(ref.pdfCoverage) ||
     canonical.provenanceEventIds.length !== ref.provenanceEventIds.length || canonical.provenanceEventIds.some(id => !ref.provenanceEventIds.includes(id)) ||
-    !canonical.quote.includes(ref.quote)) throw new EvidenceContentError(409, "Citation does not match the stored source passage.");
+    !(ref.startUtf16 === undefined ? canonical.quote.includes(ref.quote) : canonical.quote.startsWith(ref.quote, ref.startUtf16))) throw new EvidenceContentError(409, "Citation does not match the stored source passage.");
   authorizeEvidence(await workspace.ledger.readAll(), ref.evidenceId, actor);
   return canonical.quote;
 }

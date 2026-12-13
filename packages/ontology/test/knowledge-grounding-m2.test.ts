@@ -28,4 +28,21 @@ describe("shared knowledge grounding", () => {
     expect(matchGroundedValue({ type: "number", value: 48, unit: "per-diem" }, "48 per diem", false)).toEqual([]);
     expect(matchGroundedValue({ type: "number", value: 6, unit: "hours" }, "held 6 hours", false)).toEqual([]);
   });
+
+  it("does not report changes to verbatim typography and layout", () => {
+    const quote = "“Notice”—North\npaid 12%";
+    expect(matchSourceQuote(quote, quote)?.applied).toEqual([]);
+  });
+
+  it.each(["2024/03/04", "03-04-2024", "3/4/24"])("requires the declared date expression to match %s", (quote) => {
+    const date = { type: "date" as const, value: "2024-03-04" };
+    expect(matchGroundedValue({ ...date, normalization: { method: "written-date.v1", sourceExpression: quote, citationIndex: 0 } }, quote, true)).toBeDefined();
+    expect(matchGroundedValue({ ...date, normalization: { method: "written-date.v1", sourceExpression: "March 4, 2024", citationIndex: 0 } }, quote, true)).toBeUndefined();
+  });
+
+  it("rejects mixed date separators and units not attached to the amount", () => {
+    expect(matchGroundedValue({ type: "date", value: "2024-03-04" }, "signed 3/4-24", true)).toBeUndefined();
+    expect(matchGroundedValue({ type: "number", value: 12, unit: "m" }, "12 members", false)).toBeUndefined();
+    expect(matchGroundedValue({ type: "number", value: 12, unit: "days" }, "12 officers attended the day shift", false)).toBeUndefined();
+  });
 });
