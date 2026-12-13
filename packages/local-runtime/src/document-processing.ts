@@ -66,11 +66,11 @@ const dateNormalizationSchema = closedObject({
 });
 const knowledgeValueSchema = {
   anyOf: [
-    closedObject({ type: { const: "string" }, value: { type: "string" } }),
-    closedObject({ type: { const: "number" }, value: { type: "number" }, unit: nullable({ type: "string" }) }),
-    closedObject({ type: { const: "boolean" }, value: { type: "boolean" } }),
-    closedObject({ type: { const: "date" }, value: { type: "string" }, normalization: nullable(dateNormalizationSchema) }),
-    closedObject({ type: { const: "entity" }, mentionId: { type: "string" } })
+    closedObject({ type: { type: "string", const: "string" }, value: { type: "string" } }),
+    closedObject({ type: { type: "string", const: "number" }, value: { type: "number" }, unit: nullable({ type: "string" }) }),
+    closedObject({ type: { type: "string", const: "boolean" }, value: { type: "boolean" } }),
+    closedObject({ type: { type: "string", const: "date" }, value: { type: "string" }, normalization: nullable(dateNormalizationSchema) }),
+    closedObject({ type: { type: "string", const: "entity" }, mentionId: { type: "string" } })
   ]
 };
 const knowledgeTimeSchema = closedObject({
@@ -80,7 +80,7 @@ const knowledgeTimeSchema = closedObject({
   startNormalization: nullable(dateNormalizationSchema),
   endNormalization: nullable(dateNormalizationSchema)
 });
-const citationSchema = closedObject({ passageIndex: { type: "integer" }, quote: { type: "string" } });
+const citationSchema = closedObject({ passageIndex: { type: "integer" }, quote: { type: "string" }, startUtf16: nullable({ type: "integer" }) });
 const participantSchema = closedObject({ role: { type: "string" }, mentionId: { type: "string" } });
 const attributeSchema = closedObject({ predicate: { type: "string" }, value: knowledgeValueSchema });
 const proposalSchema = closedObject({
@@ -841,7 +841,7 @@ Each proposal has kind (entity, fact, relationship, occurrence), predicate, valu
 Entity proposals require unique mentionId, entityType, predicate name and string name value. Facts require subjectMentionId. Relationships require subjectMentionId and entity value. Every mention reference must point to an entity proposal in THIS response. Use separate mentions for unresolved same-name people. Occurrences require local occurrenceId, literal string value and participants [{"role":"payer","mentionId":"local mention"}]. Optional attributes [{"predicate":"amount","value":{"type":"number","value":250}}] must be grounded in the occurrence citations.
 Dates written in unambiguous English may use explicit normalization: {"type":"date","value":"2026-09-05","normalization":{"method":"written-date.v1","sourceExpression":"September 5, 2026","citationIndex":0}}. citationIndex identifies this proposal's citations array, not a passage index. The exact sourceExpression must occur in that citation. Supported written dates preserve full year, month or day precision; never guess numeric date order, missing year/day, relative dates, locale or time zone. If unsupported or ambiguous, leave the interpretation unresolved instead of inventing a date.
 Optional occurredTime and publicationTime are separate objects {"start":"2024-03","uncertain":true,"end":"2024-04"}. Preserve year/month/day precision; never invent dates or confuse publication, discovery, ingestion and real occurrence times. Include dates only when supported in the quoted text. Time qualifiers may include startNormalization and endNormalization with the same normalization object for their respective bounds. Partial or unknown PDF coverage means missing text or visual evidence is unknown; this is not OCR or complete visual coverage.
-Citations must contain the literal value or the explicit written-date source expression, and for relationships both endpoint names. ${citationInstructions} Never supply assertionId, workspaceId, evidence, schemaId, provenance or derivedFrom.
+Citations must contain the literal value or the explicit written-date source expression, and for relationships both endpoint names. ${citationInstructions}${version === "knowledge-extraction-prompt.v4" ? " Set startUtf16 to the zero-based UTF-16 offset within the selected passage when a quote repeats, otherwise null." : ""} Never supply assertionId, workspaceId, evidence, schemaId, provenance or derivedFrom.
 Example for source "Violet Agency paid 250": {"proposals":[{"kind":"entity","predicate":"name","mentionId":"payer","entityType":"agency","value":{"type":"string","value":"Violet Agency"},"citations":[{"passageIndex":0,"quote":"Violet Agency"}]},{"kind":"fact","predicate":"amount","subjectMentionId":"payer","value":{"type":"number","value":250},"citations":[{"passageIndex":0,"quote":"Violet Agency paid 250"}]}]}`;
 }
 
@@ -992,11 +992,11 @@ export function resolveKnowledgeOutput(raw: unknown, manifest: DocumentProcessin
     const citations = submittedCitations.map(citation => {
       const passage = manifest.resolved.passages.find(entry => entry.index === citation.passageIndex);
       if (!passage) return fail("citation-not-selected", "citations");
-      const match = matchSourceQuote(passage.text, citation.quote);
+      const match = matchSourceQuote(passage.text, citation.quote, citation.startUtf16 === undefined ? undefined : { startUtf16: citation.startUtf16, exactStart: true });
       if (!match) return fail("citation-quote-mismatch", "citations");
       recordMatch(match.applied);
       passageTexts.set(citation.passageIndex, passage.text);
-      return { ...citation, quote: match.quote };
+      return { ...citation, quote: match.quote, ...(citation.startUtf16 === undefined ? {} : { startUtf16: match.startUtf16 }) };
     });
     const hasLabel = (label: string) => citations.some(({ quote }) => recordMatch(matchGroundedText(label, quote)));
     const predicate = schema.predicates.find(entry => entry.name === candidate.predicate);

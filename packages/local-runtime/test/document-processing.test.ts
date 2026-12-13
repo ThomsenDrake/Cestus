@@ -42,6 +42,14 @@ function objectsMissingRequiredProperties(value: unknown, path = "$"): string[] 
   return missing.concat(Object.entries(record).flatMap(([key, child]) => objectsMissingRequiredProperties(child, `${path}.${key}`)));
 }
 
+function untypedDiscriminators(value: unknown, path = "$"): string[] {
+  if (Array.isArray(value)) return value.flatMap((item, index) => untypedDiscriminators(item, `${path}[${index}]`));
+  if (typeof value !== "object" || value === null) return [];
+  const record = value as Record<string, unknown>;
+  return [...("const" in record && typeof record.type !== "string" ? [path] : []),
+    ...Object.entries(record).flatMap(([key, child]) => untypedDiscriminators(child, `${path}.${key}`))];
+}
+
 async function fixture(options: { delay?: number; timeout?: number; content?: string; contents?: string[]; passage?: string; additionalPassages?: ResolvedDocumentSelection["passages"]; coverage?: ResolvedDocumentSelection["pdfCoverage"]; usage?: { prompt_tokens: number; completion_tokens: number }; respond?: (response: ServerResponse) => void } = {}) {
   let requests = 0;
   let lastBody = "";
@@ -467,6 +475,18 @@ describe("schema-aware knowledge extraction through synthetic loopback transport
   it("sends a strict extraction schema that closes every object", () => {
     expect(objectsMissingAdditionalPropertiesFalse(extractionJsonSchema.schema)).toEqual([]);
     expect(objectsMissingRequiredProperties(extractionJsonSchema.schema)).toEqual([]);
+    expect(untypedDiscriminators(extractionJsonSchema.schema)).toEqual([]);
+  });
+
+  it("binds a repeated quote to the supplied passage-relative offset", async () => {
+    const passage = "Violet Agency paid Violet Agency";
+    const content = JSON.stringify({ proposals: [{ kind: "entity", predicate: "name", value: { type: "string", value: "Violet Agency" }, mentionId: "agency", entityType: "agency",
+      citations: [{ passageIndex: 0, quote: "Violet Agency", startUtf16: passage.lastIndexOf("Violet Agency") }] }] });
+    const f = await fixture({ passage, content });
+    const preview = await f.service.preview({ operation: "knowledge-extraction.v1", selection, budgetUsd: 1 }, actor);
+    await f.service.approve({ manifestHash: preview.manifestHash }, actor);
+    expect(await f.service.run(preview.invocationId, actor)).toMatchObject({ state: "completed" });
+    expect(await f.service.output(preview.invocationId, actor)).toMatchObject({ output: { proposals: [{ evidence: [{ quote: "Violet Agency", startUtf16: 19 }] }] } });
   });
 
   it("keeps a proposal when strict mode fills omitted fields with null", async () => {

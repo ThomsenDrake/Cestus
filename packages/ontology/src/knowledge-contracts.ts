@@ -12,7 +12,7 @@ export const knowledgeValueSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("date"), value: partialDate, normalization: dateNormalizationSchema.optional() }).strict(),
   z.object({ type: z.literal("entity"), mentionId: id }).strict()
 ]);
-export const knowledgeCitationSchema = boundedEvidenceReferenceSchema.extend({ quote: text, passageIndex: z.number().int().nonnegative(), pdfCoverage: z.union([pdfCoverageSchema, z.object({ status: z.literal("unknown") }).strict()]).optional() }).strict();
+export const knowledgeCitationSchema = boundedEvidenceReferenceSchema.extend({ quote: text, passageIndex: z.number().int().nonnegative(), startUtf16: z.number().int().nonnegative().optional(), pdfCoverage: z.union([pdfCoverageSchema, z.object({ status: z.literal("unknown") }).strict()]).optional() }).strict();
 export const knowledgeProposalSchema = z.object({
   assertionId: z.string().regex(/^as_[a-zA-Z0-9_-]+$/), workspaceId: id,
   kind: z.enum(["entity", "fact", "relationship", "occurrence"]), predicate: id, value: knowledgeValueSchema,
