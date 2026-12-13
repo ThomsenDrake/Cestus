@@ -5,6 +5,7 @@ import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import { ConcurrencyConflictError, isConcurrencyConflict } from "../src/event-ledger.js";
+import { ledgerWatermarkFromEvents } from "../src/helix-watermark.js";
 import { guardedDecisionEventId, openReadOnlyEventLedger, SQLiteEventLedger } from "../src/sqlite-event-ledger.js";
 import { describeEventLedgerContract, evidenceEvent } from "./ledger-contract.test-helper.js";
 
@@ -33,6 +34,22 @@ describeEventLedgerContract("SQLiteEventLedger", {
 });
 
 describe("SQLiteEventLedger", () => {
+  it("validates the watermark prefix and returns only the ordered event tail", async () => {
+    const ledger = new SQLiteEventLedger(dbPath());
+    try {
+      const first = await ledger.append(evidenceEvent("ev_prefix"));
+      const second = await ledger.append(evidenceEvent("ev_tail"));
+      const prefix = ledgerWatermarkFromEvents([first]);
+      const head = ledgerWatermarkFromEvents([first, second]);
+      await expect(ledger.readTail(prefix.revision, prefix)).resolves.toEqual({ ...head, events: [second] });
+      await expect(ledger.readTail(head.revision, head)).resolves.toEqual({ ...head, events: [] });
+      await expect(ledger.readTail(prefix.revision, { ...prefix, logDigest: head.logDigest }))
+        .rejects.toThrow("does not match the ledger prefix");
+    } finally {
+      ledger.close();
+    }
+  });
+
   it("reads an existing ledger read-only without creating or rewriting it", async () => {
     const path = dbPath();
     const writer = new SQLiteEventLedger(path);

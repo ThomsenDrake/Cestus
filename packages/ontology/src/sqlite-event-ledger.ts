@@ -6,10 +6,12 @@ import { validateKnowledgeEvent, type KnowledgeEvent } from "./contracts.js";
 import {
   ConcurrencyConflictError,
   prepareAppendBatch,
+  readLedgerTail,
   type AppendBatchOptions,
   type AppendableKnowledgeEvent,
   type AppendOptions,
-  type EventLedger
+  type EventLedger,
+  type LedgerTail
 } from "./event-ledger.js";
 
 type ResidentApprovalDraft = Omit<AppendableKnowledgeEvent<"agent.resident-domain.human-approved.v1">, "payload"> & {
@@ -307,6 +309,31 @@ export class SQLiteEventLedger implements PrecommitGuardedEventLedger {
       .all() as unknown as StoredEventRow[];
 
     return rows.map((row) => this.eventFromRow(row));
+  }
+
+  async readTail(revision: number, expectedPrefix: { lastEventId: string; logDigest: string }): Promise<LedgerTail> {
+    if (!Number.isSafeInteger(revision) || revision < 0) throw new Error("Invalid ledger revision.");
+    this.db.exec("BEGIN");
+    try {
+      const boundary = revision === 0 ? undefined : this.db.prepare(
+        "SELECT global_sequence FROM ontology_events ORDER BY global_sequence LIMIT 1 OFFSET ?"
+      ).get(revision - 1);
+      const sequence = boundary?.global_sequence ?? 0;
+      if (typeof sequence !== "number") throw new Error("Invalid ledger sequence.");
+      const prefix = this.db.prepare("SELECT id FROM ontology_events WHERE global_sequence <= ? ORDER BY global_sequence");
+      const rows = this.db.prepare(`
+        SELECT id, type, version, stream_id, stream_sequence, context_json, payload_json
+        FROM ontology_events WHERE global_sequence > ? ORDER BY global_sequence
+      `).all(sequence) as unknown as StoredEventRow[];
+      const tail = readLedgerTail((function* () {
+        for (const row of prefix.iterate(sequence)) yield String(row.id);
+      })(), revision, expectedPrefix, rows.map(row => this.eventFromRow(row)));
+      this.db.exec("COMMIT");
+      return tail;
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
   }
 
   close(): void {

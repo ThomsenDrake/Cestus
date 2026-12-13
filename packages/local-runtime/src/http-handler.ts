@@ -211,7 +211,7 @@ export function createLocalRuntimeHttpHandler(
       const synced = await syncLedgerToHelix({
         transport: helixTransport,
         databaseName: resolveHelixDatabaseName(workspace),
-        events: await workspace.ledger.readAll(),
+        ledger: workspace.ledger,
         blobStore: workspace.blobStore,
         derivativeStore: workspace.derivativeStore,
         incrementalOnly
