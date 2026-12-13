@@ -332,7 +332,8 @@ async function requestLocalAgent(
   const config = resolveLocalRuntimeConfig(configInputFrom(dependencies));
   const handler = createLocalRuntimeHttpHandler({
     config,
-    actor: requireConfiguredOperator(config)
+    actor: requireConfiguredOperator(config),
+    recoverInterruptedDocumentProcessing: false
   });
 
   try {

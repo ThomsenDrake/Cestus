@@ -83,6 +83,7 @@ export type OntologyReaderForTest = (input: {
 export interface CreateLocalRuntimeHttpHandlerInput {
   readonly config: ResolvedLocalRuntimeConfig;
   readonly actor: ActorRef;
+  readonly recoverInterruptedDocumentProcessing?: boolean;
   readonly now?: PrrRuntimeNow;
   readonly requestIdFactory?: () => string;
   readonly deadlineCalculator?: DeadlineCalculator;
@@ -233,7 +234,7 @@ export function createLocalRuntimeHttpHandler(
       resolveExportableEntityContext: (actor) => resolveExportableEntityContext(mount.workspace, actor),
       ...((readKnowledge || specialistGraph) && syncWorkspace ? { afterLedgerCommit: () => syncWorkspace(mount.workspace) } : {})
     });
-    await service.recoverInterrupted();
+    if (input.recoverInterruptedDocumentProcessing !== false) await service.recoverInterrupted();
     return service;
   }).catch(() => undefined);
   const effectiveIngestionRuntimeFactory: LocalIngestionRuntimeFactory | undefined =

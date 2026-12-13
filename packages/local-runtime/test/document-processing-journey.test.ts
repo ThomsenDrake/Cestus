@@ -9,6 +9,7 @@ import { InMemoryHelixGraphTransport } from "../../helix-contrib/src/index.js";
 import { readHelixWatermark } from "../../ontology/src/helix-watermark.js";
 import { SQLiteEventLedger } from "../../ontology/src/sqlite-event-ledger.js";
 import { createPortableWorkspace } from "../../workspace/src/index.js";
+import { runLocalRuntimeCli } from "../src/cli.js";
 import { resolveLocalRuntimeConfig } from "../src/config.js";
 import { startLocalRuntimeServer, type LocalRuntimeServerHandle } from "../src/server.js";
 
@@ -28,6 +29,7 @@ afterEach(async () => {
 it("gates real production document transfer, preserves exact approval, and reopens its result after restart (synthetic loopback protocol)", async () => {
   const bodies: string[] = [];
   let responseOverride: { status: number; body: string } | undefined;
+  let holdResponse: ((send: () => void) => void) | undefined;
   const upstream = createServer((request, response) => {
     const chunks: Buffer[] = [];
     request.on("data", (chunk: Buffer) => chunks.push(chunk));
@@ -35,13 +37,15 @@ it("gates real production document transfer, preserves exact approval, and reope
       bodies.push(Buffer.concat(chunks).toString("utf8"));
       response.setHeader("content-type", "application/json");
       if (responseOverride) { response.statusCode = responseOverride.status; response.end(responseOverride.body); return; }
-      response.end(JSON.stringify({
+      const send = () => response.end(JSON.stringify({
         choices: [{ message: { content: JSON.stringify({
           summary: "The synthetic record links the two incidents.",
           citations: [{ passageIndex: 0, quote: "cobalt lantern" }]
         }) } }],
         usage: { prompt_tokens: 100, completion_tokens: 45 }
       }));
+      if (holdResponse) holdResponse(send);
+      else send();
     });
   });
   upstreams.push(upstream);
@@ -132,7 +136,24 @@ it("gates real production document transfer, preserves exact approval, and reope
   const fresh = await active.request("/api/document-processing/preview", previewInput);
   expect(fresh.manifestHash).not.toBe(first.manifestHash);
   await active.request("/api/document-processing/approve", { manifestHash: fresh.manifestHash });
-  expect(await active.request(`/api/document-processing/jobs/${fresh.invocationId}/run`, {})).toMatchObject({ state: "completed" });
+  const cliConfig = join(cwd, "review-cli.json");
+  writeFileSync(cliConfig, JSON.stringify({ operator: config.operator, storage: { strategy: "portable-workspace", workspaceRoot: rootDir },
+    http: { authToken: config.http.authToken } }), { mode: 0o600 });
+  let release!: () => void;
+  const providerReached = new Promise<void>(resolve => {
+    holdResponse = send => { release = send; resolve(); };
+  });
+  const running = active.request(`/api/document-processing/jobs/${fresh.invocationId}/run`, {});
+  await providerReached;
+  try {
+    const errors: string[] = [];
+    expect(await runLocalRuntimeCli(["ontology-review"], { cwd, env: { CESTUS_LOCAL_CONFIG_PATH: cliConfig },
+      stdout: () => {}, stderr: line => errors.push(line) }), errors.join("\n")).toBe(0);
+  } finally {
+    holdResponse = undefined;
+    release();
+  }
+  expect(await running).toMatchObject({ state: "completed" });
   const outputPath = `/api/document-processing/jobs/${fresh.invocationId}/output`;
   const output = await active.request(outputPath);
   expect(output).toMatchObject({ invocationId: fresh.invocationId, evidenceId, proposalState: "unreviewed", output: { citations: [{ passageIndex: 0, quote: "cobalt lantern" }] } });
