@@ -11,6 +11,7 @@ export function humanIngestionMountResolver(
 ): IngestionWorkspaceMountResolver | undefined {
   const mounted = handle.mountedWorkspace;
   if (!mounted || actor.kind !== "human") return undefined;
+  const ledger = handle.ledger;
   let unavailable = false;
   function assertCurrent() {
     if (unavailable || !inspectPortableWorkspaceCurrentness(handle).ok) {
@@ -30,8 +31,14 @@ export function humanIngestionMountResolver(
     ledger: {
       appendBatch(events, options) { assertCurrent(); if (!hasAtomicAppendBatch(handle.ledger)) throw new Error("Atomic decision authority is unavailable."); return handle.ledger.appendBatch(events, options); },
       append(event, options) { assertCurrent(); return handle.ledger.append(event, options); },
-      readAll() { assertCurrent(); return handle.ledger.readAll(); },
-      readStream(id) { assertCurrent(); return handle.ledger.readStream(id); }
+      readAll() { assertCurrent(); return ledger.readAll(); },
+      readStream(id) { assertCurrent(); return ledger.readStream(id); },
+      ...(ledger.readTail ? { readTail: (revision, expected) => {
+        assertCurrent(); return ledger.readTail!(revision, expected);
+      } } : {}),
+      ...(ledger.readProjectionDependencies ? { readProjectionDependencies: (id, types, references) => {
+        assertCurrent(); return ledger.readProjectionDependencies!(id, types, references);
+      } } : {})
     },
     blobStore: guardedStore(mounted.paths.blobRoot),
     derivativeStore: guardedStore(mounted.paths.derivativeRoot),
