@@ -283,7 +283,7 @@ const checkSourcedNarrative = (value: string, label: string, ctx: z.RefinementCt
 const sourcedNarrativeText = (label: string, reviewText = (value: string) => value) =>
   shortSafeText(label).superRefine((value, ctx) => checkSourcedNarrative(reviewText(value), label, ctx));
 const withoutAdvisoryDenial = (value: string) =>
-  value.replace(/\b(records?\s+no\s+)acceptance(?=(?:\s+or\s+external\s+actions?)?\.?\s*$)/i, "$1");
+  value.replace(/^\s*((?:(?:the|this)\s+(?:draft|timeline)\s+(?:is\s+advisory\s+and\s+)?)?records\s+no\s+)acceptance(?=(?:\s+or\s+external\s+actions?)?\.?\s*$)/i, "$1");
 const withoutExistingAssertionAttribution = (value: string, assertionIds: readonly string[]) => {
   if (assertionIds.length === 0) return value;
   return value.replace(

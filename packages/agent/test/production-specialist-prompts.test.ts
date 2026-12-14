@@ -1667,10 +1667,22 @@ describe("production specialist prompt registrations", () => {
 
     const disclaimer = "The draft is advisory and records no acceptance or external action.";
     expect(timeline(disclaimer).runType).toBe("timeline-builder");
+    expect(timeline("This timeline records no acceptance.").runType).toBe("timeline-builder");
+    expect(timeline("Records no acceptance or external actions").runType).toBe("timeline-builder");
     expect(() => timeline("The draft records acceptance of the claim.")).toThrow(/governed authority/i);
     expect(() => timeline(`${disclaimer} Finalize the timeline.`)).toThrow(/governed authority/i);
     expect(() => timeline("The draft records no acceptance except for the dated claim.")).toThrow(/governed authority/i);
     expect(() => timeline(`${disclaimer} The report was published.`)).toThrow(/external effect/i);
+  });
+
+  it.each([
+    "It is false that the draft records no acceptance.",
+    "Reviewer confirmed the draft records no acceptance"
+  ])("rejects a timeline disclaimer with a prefix: %s", (prompt) => {
+    expect(() => validateProductionSpecialistProviderOutput({
+      runType: "timeline-builder",
+      value: { timelineItems: [], omissionReasons: [], omittedSources: [], unresolvedPrompts: [prompt] }
+    })).toThrow(/governed authority/i);
   });
 
   it("requires normalized safe dates for timeline ranges", () => {
