@@ -4201,6 +4201,8 @@ async function replayMountedTimelineDraftCandidate(input: {
   const citedEvidenceIds = new Set<string>();
   const items: MountedTimelineDraftContext["items"][number][] = [];
   let knowledgeGraph: ReturnType<typeof buildGraphProjection> | undefined;
+  let historicalKnowledge: { events: readonly KnowledgeEvent[]; graph: ReturnType<typeof buildGraphProjection> } | undefined;
+  let withdrawnCitation = false;
   for (const item of artifact.items) {
     if (!/^timeline_[a-zA-Z0-9_-]+$/.test(item.itemId) || typeof item.summary !== "string" ||
       item.summary.length === 0 || !Array.isArray(item.evidence) || !Array.isArray(item.assertions) ||
@@ -4232,9 +4234,18 @@ async function replayMountedTimelineDraftCandidate(input: {
       const proposed = eventById.get(citation.proposedByEventId);
       const accepted = eventById.get(citation.acceptedByEventId);
       const sourceEventIds = uniqueStrings(citation.sourceEventIds);
-      const rich = proposed?.type === "knowledge.proposed"
+      let rich = proposed?.type === "knowledge.proposed"
         ? acceptedKnowledgeSource(knowledgeGraph ??= buildGraphProjection(input.events), input.events, citation.assertionId)
         : undefined;
+      if (!rich && knowledgeGraph?.knowledge.proposals.some(proposal =>
+        proposal.proposalEventId === citation.proposedByEventId && proposal.reviewState === "withdrawn")) {
+        if (!historicalKnowledge) {
+          const historicalEvents = input.events.slice(0, input.events.indexOf(input.recorded));
+          historicalKnowledge = { events: historicalEvents, graph: buildGraphProjection(historicalEvents) };
+        }
+        rich = acceptedKnowledgeSource(historicalKnowledge.graph, historicalKnowledge.events, citation.assertionId);
+        withdrawnCitation ||= rich !== undefined;
+      }
       const exactAuthority = rich
         ? rich.evidenceId === citation.evidenceId &&
           rich.evidenceContentHash === citation.evidenceContentHash &&
@@ -4305,7 +4316,7 @@ async function replayMountedTimelineDraftCandidate(input: {
       sourceEventIds: Object.freeze(exactItemEventIds)
     }));
   }
-  if (citedEvidenceIds.size === 0 || [...citedEvidenceIds].some((evidenceId) => !selectedById.has(evidenceId))) {
+  if (withdrawnCitation || citedEvidenceIds.size === 0 || [...citedEvidenceIds].some((evidenceId) => !selectedById.has(evidenceId))) {
     return undefined;
   }
   const sourceEventIds = [...uniqueStrings(items.flatMap((item) => item.sourceEventIds))].sort();
@@ -4547,26 +4558,29 @@ function groundedMountedSourcedInvestigationOutput(input: {
   const assertionItems = plainRecord(plainRecord(exactResolvedContextPack(input.contextPacks, "accepted-graph-projection.v1").payload)?.items);
   const timelineAssertions = Array.isArray(assertionItems?.assertions) ? assertionItems.assertions.map(plainRecord) : [];
   const graphDates = [...(input.graphContext?.dates ?? [])].sort((left, right) =>
-    left.date.localeCompare(right.date) || left.stableKey.localeCompare(right.stableKey));
-  for (const { stableKey, date, evidenceId, contentHash, assertionId, rangeEnd, uncertain } of graphDates) {
+    right.sources.length - left.sources.length || left.date.localeCompare(right.date) || left.stableKey.localeCompare(right.stableKey));
+  for (const { stableKey, date, sources, assertionId, rangeEnd, uncertain } of graphDates) {
     if (seenDates.has(stableKey)) continue;
-    const alreadyCited = datedEvidenceIds.has(evidenceId);
-    if (alreadyCited && !timelineAssertions.some(row => row?.assertionId === assertionId &&
-      row.evidenceId === evidenceId && row.evidenceContentHash === contentHash)) continue;
+    const direct = sources.filter(source => !datedEvidenceIds.has(source.evidenceId));
+    const repeated = sources.filter(source => datedEvidenceIds.has(source.evidenceId));
+    const primary = sources.find(source => timelineAssertions.some(row => row?.assertionId === assertionId &&
+      row.evidenceId === source.evidenceId && row.evidenceContentHash === source.contentHash));
+    if (repeated.some(source => source !== primary)) continue;
+    const assertionRefs = primary && (repeated.length || rangeEnd !== undefined) ? [assertionId] : [];
+    const evidenceRefs = direct.map(source => source.evidenceId);
     seenDates.add(stableKey);
     timelineItems.push({
       itemId: `timeline_helix_${createHash("sha256").update(stableKey).digest("hex").slice(0, 24)}`,
       ...(rangeEnd === undefined
         ? { date, precision: date.length === 4 ? "year" : date.length === 7 ? "month" : "day" }
         : { dateRange: { start: date, end: rangeEnd }, precision: "range" }),
-      evidenceRefs: alreadyCited ? [] : [evidenceId], assertionRefs: alreadyCited ? [assertionId] : [],
-      prrEventRefs: [], contentHashRefs: [contentHash],
+      evidenceRefs, assertionRefs, prrEventRefs: [], contentHashRefs: [...new Set(sources.map(source => source.contentHash))],
       summary: rangeEnd === undefined ? "The cited source records this date." : "The cited source records this date range.",
       uncertaintyCategories: uncertain ? ["date-uncertain"] : [],
       uncertaintyNotes: uncertain ? ["The cited source does not establish an exact date."] : [],
-      uncertaintySourceRefs: uncertain ? [alreadyCited ? assertionId : evidenceId] : []
+      uncertaintySourceRefs: uncertain ? (repeated.length ? [...evidenceRefs, ...assertionRefs] : evidenceRefs) : []
     });
-    datedEvidenceIds.add(evidenceId);
+    for (const evidenceId of evidenceRefs) datedEvidenceIds.add(evidenceId);
   }
   appendAcceptedAssertionTimelineItems({
     timelineItems,
@@ -4718,13 +4732,13 @@ function groundedMountedReportPacketInput(input: {
     sourceRefs: Object.freeze(item.assertionIds.filter((assertionId) => acceptedRefs.has(assertionId)))
   }));
   for (const [index, diff] of (input.graphContext?.comparisons ?? []).entries()) {
-    if (!diff.changed.length && !diff.removed.length && !diff.added.length) continue;
+    if (!diff.skippedReason && !diff.changed.length && !diff.removed.length && !diff.added.length) continue;
     const sourceRefs = [diff.before, diff.after].map(snapshot =>
       acceptedAssertions.find(assertion => assertion.evidenceId === snapshot.evidenceId)?.assertionId);
     if (sourceRefs[0] === undefined || sourceRefs[1] === undefined) continue;
     uncertaintyNotes.push(Object.freeze({
       noteId: `uncertainty_workbook_${index}`,
-      summary: "The cited workbook snapshots have mapped row differences; review both sources before drawing conclusions.",
+      summary: diff.skippedReason ?? "The cited workbook snapshots have mapped row differences; review both sources before drawing conclusions.",
       sourceRefs: Object.freeze([sourceRefs[0], sourceRefs[1]])
     }));
   }

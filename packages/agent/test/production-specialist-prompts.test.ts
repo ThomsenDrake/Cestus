@@ -1649,6 +1649,8 @@ describe("production specialist prompt registrations", () => {
     });
 
     expect(timeline("2026-01", "2026-02-03").runType).toBe("timeline-builder");
+    expect(timeline("2025-03-14", "2025-03").runType).toBe("timeline-builder");
+    expect(() => timeline("2025-03-14", "2025-02")).toThrow(/range must be ordered/i);
     expect(() => timeline("sk-live-secret", "2026-02-03")).toThrow();
     expect(() => timeline("The report was published", "2026-02-03")).toThrow();
     expect(() => timeline("Anthropic error: timeout", "2026-02-03")).toThrow(/raw provider error/i);
