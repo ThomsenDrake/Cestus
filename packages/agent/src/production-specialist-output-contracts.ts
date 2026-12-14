@@ -377,6 +377,10 @@ const evidenceTriageClassifyOutputSchema = z.object({
 const timelineBuilderSourcedTimelineOutputSchema = z.object({
   timelineItems: z.array(z.object({
     itemId: id("timeline_"), date: normalizedDate.optional(), dateRange: z.object({ start: normalizedDate, end: normalizedDate }).strict().optional(),
+    rangeEndpointRefs: z.object({
+      start: ref, end: ref, kind: z.enum(["occurred", "published"]),
+      proposalEventId: id("evt_"), acceptedEventId: id("evt_")
+    }).strict().optional(),
     precision: z.enum(["year", "month", "day", "range", "unknown"]), evidenceRefs: z.array(ref).max(24), assertionRefs: z.array(ref).max(24), prrEventRefs: z.array(ref).max(24),
     contentHashRefs: z.array(hash).min(1).max(24), summary: sourcedNarrativeText("timeline item summary"),
     uncertaintyCategories: z.array(z.enum(["date-uncertain", "source-conflict", "incomplete-source", "inference-required"])).max(8),
@@ -397,7 +401,10 @@ const timelineBuilderSourcedTimelineOutputSchema = z.object({
         ctx.addIssue({ code: "custom", message: "timeline date range must be ordered" });
       }
     }
-    if (value.evidenceRefs.length + value.assertionRefs.length + value.prrEventRefs.length === 0) ctx.addIssue({ code: "custom", message: "timeline item requires at least one source ref" });
+    if (value.rangeEndpointRefs !== undefined && value.dateRange === undefined) {
+      ctx.addIssue({ code: "custom", message: "timeline range endpoint refs require a date range" });
+    }
+    if (value.rangeEndpointRefs === undefined && value.evidenceRefs.length + value.assertionRefs.length + value.prrEventRefs.length === 0) ctx.addIssue({ code: "custom", message: "timeline item requires at least one source ref" });
     if (value.uncertaintyCategories.length > 0 && (value.uncertaintyNotes.length === 0 || value.uncertaintySourceRefs.length === 0)) {
       ctx.addIssue({ code: "custom", message: "timeline uncertainty requires notes and exact source refs" });
     }

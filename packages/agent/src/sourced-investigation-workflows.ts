@@ -86,6 +86,13 @@ export interface SourcedTimelineArtifactItem {
   readonly itemId: string;
   readonly date?: string;
   readonly dateRange?: { readonly start: string; readonly end: string };
+  readonly rangeEndpoints?: {
+    readonly start: EvidenceCitation;
+    readonly end: EvidenceCitation;
+    readonly kind: "occurred" | "published";
+    readonly proposalEventId: string;
+    readonly acceptedEventId: string;
+  };
   readonly precision: "year" | "month" | "day" | "range" | "unknown";
   readonly summary: string;
   readonly evidence: readonly EvidenceCitation[];
@@ -477,10 +484,22 @@ function buildTimelineArtifact(
     const evidence = item.evidenceRefs.map((ref) => requiredCatalogRef(catalog.evidence, ref, "timeline evidence"));
     const assertions = item.assertionRefs.map((ref) => requiredCatalogRef(catalog.assertions, ref, "timeline assertion"));
     const prrEvents = item.prrEventRefs.map((ref) => requiredCatalogRef(catalog.prrEvents, ref, "timeline PRR event"));
-    const citedRefs = new Set([...item.evidenceRefs, ...item.assertionRefs, ...item.prrEventRefs]);
+    const endpoints = item.rangeEndpointRefs;
+    if (endpoints && (input.execution.mode !== "local" ||
+        !catalog.sourceEventIds.includes(endpoints.proposalEventId) || !catalog.sourceEventIds.includes(endpoints.acceptedEventId))) {
+      throw new Error("Timeline range endpoints require exact local graph provenance.");
+    }
+    const rangeEndpoints = endpoints && {
+      ...endpoints,
+      start: requiredCatalogRef(catalog.evidence, endpoints.start, "timeline range start evidence"),
+      end: requiredCatalogRef(catalog.evidence, endpoints.end, "timeline range end evidence")
+    };
+    const citedRefs = new Set([...item.evidenceRefs, ...item.assertionRefs, ...item.prrEventRefs,
+      ...(endpoints ? [endpoints.start, endpoints.end] : [])]);
     if (citedRefs.size === 0) throw new Error("Timeline item requires at least one exact source ref; unsourced items are rejected.");
     const expectedHashes = uniqueSorted([
       ...evidence.map((citation) => citation.contentHash),
+      ...(rangeEndpoints ? [rangeEndpoints.start.contentHash, rangeEndpoints.end.contentHash] : []),
       ...assertions.map((citation) => citation.evidenceContentHash),
       ...prrEvents.flatMap((citation) => citation.contentHashes)
     ]);
@@ -500,6 +519,7 @@ function buildTimelineArtifact(
       itemId: item.itemId,
       ...(item.date === undefined ? {} : { date: item.date }),
       ...(item.dateRange === undefined ? {} : { dateRange: { ...item.dateRange } }),
+      ...(rangeEndpoints === undefined ? {} : { rangeEndpoints }),
       precision: item.precision,
       summary: item.summary,
       evidence,
@@ -522,6 +542,8 @@ function buildTimelineArtifact(
   const selectedEvidenceIds = [...catalog.evidence.keys()];
   const directEvidenceCitations = output.timelineItems.flatMap((item) => item.evidenceRefs);
   const omittedEvidenceIds = output.omittedSources.map((omission) => omission.sourceRef);
+  const endpointEvidenceIds = items.flatMap(item => item.rangeEndpoints
+    ? [item.rangeEndpoints.start.evidenceId, item.rangeEndpoints.end.evidenceId] : []);
   const citedCounts = new Map<string, number>();
   for (const evidenceId of directEvidenceCitations) {
     citedCounts.set(evidenceId, (citedCounts.get(evidenceId) ?? 0) + 1);
@@ -533,8 +555,8 @@ function buildTimelineArtifact(
   if (
     [...citedCounts.values()].some((count) => count !== 1) ||
     [...omittedCounts.values()].some((count) => count !== 1) ||
-    [...citedCounts.keys()].some((evidenceId) => omittedCounts.has(evidenceId)) ||
-    !sameStringSet([...citedCounts.keys(), ...omittedCounts.keys()], selectedEvidenceIds)
+    [...citedCounts.keys(), ...endpointEvidenceIds].some((evidenceId) => omittedCounts.has(evidenceId)) ||
+    !sameStringSet([...new Set([...citedCounts.keys(), ...endpointEvidenceIds, ...omittedCounts.keys()])], selectedEvidenceIds)
   ) {
     throw new Error(
       "Timeline selected evidence coverage must cite or explicitly omit every selected evidence ID exactly once."
