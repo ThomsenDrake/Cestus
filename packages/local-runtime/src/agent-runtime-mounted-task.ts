@@ -4563,18 +4563,23 @@ function groundedMountedSourcedInvestigationOutput(input: {
     if (seenDates.has(stableKey)) continue;
     const direct = sources.filter(source => !datedEvidenceIds.has(source.evidenceId));
     const repeated = sources.filter(source => datedEvidenceIds.has(source.evidenceId));
-    const primary = sources.find(source => timelineAssertions.some(row => row?.assertionId === assertionId &&
-      row.evidenceId === source.evidenceId && row.evidenceContentHash === source.contentHash));
-    if (repeated.some(source => source !== primary)) continue;
-    const assertionRefs = primary && (repeated.length || rangeEnd !== undefined) ? [assertionId] : [];
+    const assertion = timelineAssertions.find(row => row?.assertionId === assertionId);
+    const primary = typeof assertion?.evidenceId === "string" ? evidenceById.get(assertion.evidenceId) : undefined;
+    const exactAssertion = primary !== undefined && primary.contentHash === assertion?.evidenceContentHash;
+    if (repeated.some(source => !exactAssertion || source.evidenceId !== primary.evidenceId ||
+      source.contentHash !== primary.contentHash)) continue;
+    if (rangeEnd !== undefined && !exactAssertion) continue;
+    const citeAssertion = exactAssertion && (repeated.length > 0 || rangeEnd !== undefined);
+    const assertionRefs = citeAssertion ? [assertionId] : [];
     const evidenceRefs = direct.map(source => source.evidenceId);
+    const contentHashRefs = [...new Set([...direct.map(source => source.contentHash), ...(citeAssertion ? [primary.contentHash] : [])])];
     seenDates.add(stableKey);
     timelineItems.push({
       itemId: `timeline_helix_${createHash("sha256").update(stableKey).digest("hex").slice(0, 24)}`,
       ...(rangeEnd === undefined
         ? { date, precision: date.length === 4 ? "year" : date.length === 7 ? "month" : "day" }
         : { dateRange: { start: date, end: rangeEnd }, precision: "range" }),
-      evidenceRefs, assertionRefs, prrEventRefs: [], contentHashRefs: [...new Set(sources.map(source => source.contentHash))],
+      evidenceRefs, assertionRefs, prrEventRefs: [], contentHashRefs,
       summary: rangeEnd === undefined ? "The cited source records this date." : "The cited source records this date range.",
       uncertaintyCategories: uncertain ? ["date-uncertain"] : [],
       uncertaintyNotes: uncertain ? ["The cited source does not establish an exact date."] : [],
