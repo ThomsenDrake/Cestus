@@ -205,14 +205,8 @@ export async function handleAgentHttpRoute(
     });
 
     if (path.startsWith("/api/agent/specialists/ontology-bootstrap/")) {
-      if (input.request.method !== "GET" && !await requireResidentIdentityReady(input)) {
-        return json(409, residentIdentityNotReadyDiagnostic());
-      }
       const ontologyBootstrapResponse = await handleAgentOntologyBootstrapRoute({
         request: input.request,
-        handle: input.handle,
-        actor: input.actor,
-        now: input.now,
         runtime
       });
       if (ontologyBootstrapResponse !== undefined) {
