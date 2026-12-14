@@ -42,7 +42,11 @@ export function createWorkspaceKnowledgeService(workspace: MountedWorkspace) {
 }
 
 export async function resolveExportableEntityContext(workspace: MountedWorkspace, actor: ActorRef, readKnowledge: ReadWorkspaceKnowledge): Promise<ExportableEntityContext[]> {
-  const knowledge = await readKnowledge(workspace, actor, createWorkspaceKnowledgeService(workspace));
+  const knowledge = await readKnowledge(workspace, actor, createWorkspaceKnowledgeService(workspace)).catch(error => {
+    if (error instanceof KnowledgeGraphUnavailable) return undefined;
+    throw error;
+  });
+  if (knowledge === undefined) return [];
   const events = await workspace.ledger.readAll();
   if (events.length !== knowledge.revision) throw new Error("Entity context authority changed; create a fresh preview.");
   const authorizeExport = externalEvidenceAccess(events, actor);
