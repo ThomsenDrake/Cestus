@@ -1,7 +1,8 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import * as ontologyContracts from "../../ontology/src/contracts.js";
 import { validateKnowledgeEvent, type KnowledgeEvent } from "../../ontology/src/contracts.js";
 import { buildIngestionProjection } from "../src/projection.js";
-import { buildEvidenceWorkspaceDto, buildIngestionReviewDto } from "../src/read-api.js";
+import { buildEvidenceItem, buildEvidenceWorkspaceDto, buildIngestionReviewDto } from "../src/read-api.js";
 import { diagnosticRecordedEvent, goldenIngestionLedgerEvents } from "./fixtures/golden-ingestion-ledger.js";
 
 const evidenceIngestedEvent: KnowledgeEvent = {
@@ -74,6 +75,25 @@ const quarantinedEvent: KnowledgeEvent = {
 };
 
 describe("ingestion read API", () => {
+  it("validates each event once while sharing the result with evidence authorization", () => {
+    const events = [...goldenIngestionLedgerEvents, evidenceIngestedEvent, {
+      ...classifiedEvent, payload: { ...classifiedEvent.payload, policy: null }
+    }];
+    const validate = vi.spyOn(ontologyContracts, "validateKnowledgeEvent");
+    try {
+      const item = buildEvidenceItem(events, evidenceIngestedEvent.payload.evidenceId);
+      expect(item).toMatchObject({ selectableForAssertionCandidate: true, governanceTags: [] });
+      expect(validate).toHaveBeenCalledTimes(events.length);
+      validate.mockClear();
+      const workspace = buildEvidenceWorkspaceDto(events);
+      expect(workspace.items).toEqual([item]);
+      expect(workspace.diagnostics).toContainEqual(expect.objectContaining({ code: "projection-error" }));
+      expect(validate).toHaveBeenCalledTimes(events.length);
+    } finally {
+      validate.mockRestore();
+    }
+  });
+
   it("resolves duplicate occurrences into one provenance-complete evidence item", () => {
     const dto = buildEvidenceWorkspaceDto([
       ...goldenIngestionLedgerEvents,
