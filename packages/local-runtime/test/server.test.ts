@@ -26,7 +26,7 @@ afterEach(async () => {
 });
 
 describe("startLocalRuntimeServer", () => {
-  it("serves the bootstrap launch deprecation header alongside HTTP security headers", async () => {
+  it("serves a retired bootstrap launch response with HTTP security headers", async () => {
     const workspaceRoot = tempDir();
     createPortableWorkspace({
       rootDir: workspaceRoot,
@@ -46,13 +46,12 @@ describe("startLocalRuntimeServer", () => {
       body: "{}"
     });
 
-    expect(response.status).toBe(400);
+    expect(response.status).toBe(410);
     expect(response.headers.get("content-type")).toBe("application/json; charset=utf-8");
     expect(response.headers.get("cache-control")).toBe("no-store");
     expect(response.headers.get("referrer-policy")).toBe("no-referrer");
     expect(response.headers.get("x-content-type-options")).toBe("nosniff");
     expect(response.headers.get("x-frame-options")).toBe("DENY");
-    expect(response.headers.get("deprecation")).toBe("@1796515200");
   });
 
   it("accepts browser-normalized IPv6 loopback origins", async () => {

@@ -233,7 +233,8 @@ export function createLocalRuntimeHttpHandler(
       resolveComparison: (caseIds, actor) => resolveCaseComparison(mount.workspace, actor, caseIds, readKnowledge),
       resolveSelection: (selection, actor) => resolveExternalDocumentSelection(mount.workspace, actor, selection),
       resolveCorpus: (input, actor) => resolveCorpusDocument(mount.workspace, actor, input),
-      resolveExportableEntityContext: (actor) => resolveExportableEntityContext(mount.workspace, actor),
+      ...(readKnowledge ? { resolveExportableEntityContext: (actor: ActorRef) =>
+        resolveExportableEntityContext(mount.workspace, actor, readKnowledge) } : {}),
       ...((readKnowledge || specialistGraph) && syncWorkspace ? { afterLedgerCommit: () => syncWorkspace(mount.workspace) } : {})
     });
     if (input.recoverInterruptedDocumentProcessing !== false) await service.recoverInterrupted();

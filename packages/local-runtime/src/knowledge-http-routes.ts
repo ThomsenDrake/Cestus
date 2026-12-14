@@ -41,8 +41,12 @@ export function createWorkspaceKnowledgeService(workspace: MountedWorkspace) {
   });
 }
 
-export async function resolveExportableEntityContext(workspace: MountedWorkspace, actor: ActorRef): Promise<ExportableEntityContext[]> {
-  const knowledge = await createWorkspaceKnowledgeService(workspace).read(actor);
+export async function resolveExportableEntityContext(workspace: MountedWorkspace, actor: ActorRef, readKnowledge: ReadWorkspaceKnowledge): Promise<ExportableEntityContext[]> {
+  const knowledge = await readKnowledge(workspace, actor, createWorkspaceKnowledgeService(workspace)).catch(error => {
+    if (error instanceof KnowledgeGraphUnavailable) return undefined;
+    throw error;
+  });
+  if (knowledge === undefined) return [];
   const events = await workspace.ledger.readAll();
   if (events.length !== knowledge.revision) throw new Error("Entity context authority changed; create a fresh preview.");
   const authorizeExport = externalEvidenceAccess(events, actor);
@@ -85,8 +89,10 @@ export async function handleKnowledgeHttpRoute(input: { request: LocalRuntimeReq
     return json(200, helixSync === undefined ? events : { events, helixSync });
   };
   try {
-    if (input.request.method === "GET" && path === "/api/ontology/knowledge") return json(200, input.readKnowledge
-      ? await input.readKnowledge(workspace, input.actor, service) : await service.read(input.actor));
+    if (input.request.method === "GET" && path === "/api/ontology/knowledge") {
+      if (!input.readKnowledge) throw new KnowledgeGraphUnavailable("Helix projection is not configured.");
+      return json(200, await input.readKnowledge(workspace, input.actor, service));
+    }
     if (input.request.method !== "POST") return json(405, { ok: false, message: "Use the displayed review controls." });
     if (path === "/api/ontology/sync") {
       if (!input.syncWorkspace) return json(503, { ok: false, message: "Helix projection is not configured." });

@@ -44,11 +44,15 @@ export async function resolveCaseComparison(
   caseIds?: string[],
   readKnowledge?: ReadWorkspaceKnowledge,
 ) {
-  const authority = comparisonKnowledgeService(workspace);
   return prepareCaseComparison(
-    readKnowledge ? await readKnowledge(workspace, actor, authority) : await authority.read(actor),
+    await readInvestigationKnowledge(workspace, actor, readKnowledge),
     caseIds,
   );
+}
+
+function readInvestigationKnowledge(workspace: MountedWorkspace, actor: ActorRef, readKnowledge?: ReadWorkspaceKnowledge) {
+  if (!readKnowledge) throw new KnowledgeGraphUnavailable("Helix projection is not configured.");
+  return readKnowledge(workspace, actor, comparisonKnowledgeService(workspace));
 }
 export async function handleInvestigationHttpRoute(input: {
   request: LocalRuntimeRequest;
@@ -90,8 +94,7 @@ export async function handleInvestigationHttpRoute(input: {
               .array(z.string().min(1).max(200))
               .max(12)
               .parse(selected ? selected.split(",") : []);
-      const authority = comparisonKnowledgeService(workspace);
-      const dto = input.readKnowledge ? await input.readKnowledge(workspace, actor, authority) : await authority.read(actor);
+      const dto = await readInvestigationKnowledge(workspace, actor, input.readKnowledge);
       const revision = dto.revision;
       const eligible = dto.cases.filter((c) =>
         dto.proposals.some(
