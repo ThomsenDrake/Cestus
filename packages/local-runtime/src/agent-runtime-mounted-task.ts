@@ -4521,7 +4521,9 @@ function groundedMountedSourcedInvestigationOutput(input: {
     for (const diff of comparisons) {
       if (candidates.length >= 48 || diff.before.contentHash === diff.after.contentHash) break;
       const evidenceIds = [diff.before.evidenceId, diff.after.evidenceId].sort();
-      const candidateId = `contradiction_workbook_${createHash("sha256").update(JSON.stringify([evidenceIds, diff.sheet, diff.headerRow])).digest("hex").slice(0, 24)}`;
+      const pair = [evidenceIds, diff.sheet, diff.headerRow];
+      if (diff.priorSheet !== diff.sheet || diff.priorHeaderRow !== diff.headerRow) pair.push(diff.priorSheet, diff.priorHeaderRow);
+      const candidateId = `contradiction_workbook_${createHash("sha256").update(JSON.stringify(pair)).digest("hex").slice(0, 24)}`;
       if (candidates.some(candidate => candidate.candidateId === candidateId)) continue;
       candidates.push({
         candidateId, comparedSourceRefs: evidenceIds, evidenceIds,

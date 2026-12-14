@@ -600,13 +600,18 @@ export async function compareInvestigativeTabularSnapshots(scope: InvestigativeR
   readonly afterExtractionId?: string;
   readonly sheet: string;
   readonly headerRow: number;
+  readonly priorSheet?: string;
+  readonly priorHeaderRow?: number;
   readonly keyColumns: readonly number[];
   readonly limit?: number;
 }) {
   const limit = limitFor(query.limit);
   const ids = [query.beforeEvidenceId, query.afterEvidenceId];
+  const priorSheet = query.priorSheet ?? query.sheet;
+  const priorHeaderRow = query.priorHeaderRow ?? query.headerRow;
   if (ids[0] === ids[1] || ids.some(id => !scope.evidenceIds?.includes(id)) ||
       !query.sheet.trim() || query.sheet.length > 500 || !Number.isSafeInteger(query.headerRow) || query.headerRow < 1 ||
+      !priorSheet.trim() || priorSheet.length > 500 || !Number.isSafeInteger(priorHeaderRow) || priorHeaderRow < 1 ||
       query.keyColumns.length < 1 || query.keyColumns.length > 16 ||
       new Set(query.keyColumns).size !== query.keyColumns.length ||
       query.keyColumns.some(column => !Number.isSafeInteger(column) || column < 1))
@@ -618,7 +623,7 @@ export async function compareInvestigativeTabularSnapshots(scope: InvestigativeR
     const rows = decode(await scope.client.executeRead(batch), "snapshots", scope, "ExtractionRecord", rowBudget + 1);
     if (rows.length > rowBudget || rows.some(row => !ids.some(id => row.properties.evidenceId === id)))
       throw new Error("Invalid bounded workbook snapshot result.");
-    const load = async (evidenceId: string, expectedExtractionId?: string) => {
+    const load = async (evidenceId: string, sheet: string, headerRow: number, expectedExtractionId?: string) => {
       const original = events.findLast(event => event.type === "evidence.ingested" && event.payload.evidenceId === evidenceId);
       const terminal = new Map<string, Extract<KnowledgeEvent, { type: "ingestion.parse.completed" }>>();
       for (const event of events) {
@@ -648,7 +653,7 @@ export async function compareInvestigativeTabularSnapshots(scope: InvestigativeR
       if (artifact.evidenceId !== evidenceId || artifact.extractionId !== extractionId ||
           artifact.sourceContentHash !== contentHash || containsCredentialShapedEvidenceText(artifact.text))
         throw new Error("Workbook does not match a safe canonical extraction.");
-      const table = tabularSheetFromArtifact(artifact, query.sheet, query.headerRow);
+      const table = tabularSheetFromArtifact(artifact, sheet, headerRow);
       if (table.rows.length > 10_000 || query.keyColumns.some(column => column < table.columnStart || column > table.columnEnd))
         throw new Error("Workbook comparison exceeds bounds or has a key outside the mapped columns.");
       if (table.rows.some(row => containsCredentialShapedEvidenceText(row.text) ||
@@ -657,11 +662,12 @@ export async function compareInvestigativeTabularSnapshots(scope: InvestigativeR
       return { table, citation: { evidenceId, contentHash, extractionId, sourceEventIds: [original.id, extraction.id] } };
     };
     const [before, after] = await Promise.all([
-      load(query.beforeEvidenceId, query.beforeExtractionId), load(query.afterEvidenceId, query.afterExtractionId)
+      load(query.beforeEvidenceId, priorSheet, priorHeaderRow, query.beforeExtractionId),
+      load(query.afterEvidenceId, query.sheet, query.headerRow, query.afterExtractionId)
     ]);
     const diff = diffTabularSnapshots(before.table, after.table, query.keyColumns);
     return {
-      before: before.citation, after: after.citation, sheet: query.sheet, headerRow: query.headerRow,
+      before: before.citation, after: after.citation, sheet: query.sheet, headerRow: query.headerRow, priorSheet, priorHeaderRow,
       added: diff.added.slice(0, limit), removed: diff.removed.slice(0, limit), changed: diff.changed.slice(0, limit),
       truncated: [diff.added, diff.removed, diff.changed].some(rows => rows.length > limit)
     };
