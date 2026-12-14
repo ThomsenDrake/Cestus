@@ -1625,6 +1625,54 @@ describe("production specialist prompt registrations", () => {
     expect(triage("Public filing instructions say the request should be mailed to the records office.").runType).toBe("evidence-triage");
   });
 
+  it("distinguishes existing assertion citations in contradiction rationales from new decisions", () => {
+    const contradiction = (rationale: string, assertionIds = ["assertion_existing"]) =>
+      validateProductionSpecialistProviderOutput({
+        runType: "contradiction-finder",
+        value: {
+          candidates: [{
+            candidateId: "contradiction_counts",
+            comparedSourceRefs: ["ev_register", "ev_audit", ...assertionIds],
+            evidenceIds: ["ev_register", "ev_audit"],
+            evidenceContentHashes: [],
+            assertionIds,
+            timelineItemIds: [],
+            prrEventRefs: [],
+            category: "quantitative-conflict",
+            confidence: 0.5,
+            confidenceCaveat: "The sources may count different units.",
+            rationale,
+            uncertaintyRefs: [],
+            alternativeExplanations: ["The audit may count incomplete entries."],
+            requestedFollowupEvidence: ["Obtain the count definitions used in each source."],
+            requiredReviewerAction: "review"
+          }]
+        }
+      });
+
+    const citation = "The two sources differ; accepted assertion assertion_existing cites the register.";
+    expect(contradiction(citation).runType).toBe("contradiction-finder");
+    expect(contradiction("The accepted assertion cites the register.").runType).toBe("contradiction-finder");
+    expect(() => contradiction(citation, [])).toThrow(/governed authority/i);
+    expect(() => contradiction(citation, ["assertion_other"])).toThrow(/governed authority/i);
+    expect(() => contradiction("I accepted assertion assertion_existing.")).toThrow(/governed authority/i);
+    expect(() => contradiction(`${citation} Supersede the assertion.`)).toThrow(/governed authority/i);
+  });
+
+  it("distinguishes timeline advisory disclaimers from authority decisions", () => {
+    const timeline = (prompt: string) => validateProductionSpecialistProviderOutput({
+      runType: "timeline-builder",
+      value: { timelineItems: [], omissionReasons: [], omittedSources: [], unresolvedPrompts: [prompt] }
+    });
+
+    const disclaimer = "The draft is advisory and records no acceptance or external action.";
+    expect(timeline(disclaimer).runType).toBe("timeline-builder");
+    expect(() => timeline("The draft records acceptance of the claim.")).toThrow(/governed authority/i);
+    expect(() => timeline(`${disclaimer} Finalize the timeline.`)).toThrow(/governed authority/i);
+    expect(() => timeline("The draft records no acceptance except for the dated claim.")).toThrow(/governed authority/i);
+    expect(() => timeline(`${disclaimer} The report was published.`)).toThrow(/external effect/i);
+  });
+
   it("requires normalized safe dates for timeline ranges", () => {
     const timeline = (start: string, end: string) => validateProductionSpecialistProviderOutput({
       runType: "timeline-builder",
