@@ -654,8 +654,8 @@ export async function compareInvestigativeTabularSnapshots(scope: InvestigativeR
           artifact.sourceContentHash !== contentHash || containsCredentialShapedEvidenceText(artifact.text))
         throw new Error("Workbook does not match a safe canonical extraction.");
       const table = tabularSheetFromArtifact(artifact, sheet, headerRow);
-      if (table.rows.length > 10_000 || query.keyColumns.some(column => column < table.columnStart || column > table.columnEnd))
-        throw new Error("Workbook comparison exceeds bounds or has a key outside the mapped columns.");
+      if (query.keyColumns.some(column => column < table.columnStart || column > table.columnEnd))
+        throw new Error("Workbook comparison has a key outside the mapped columns.");
       if (table.rows.some(row => containsCredentialShapedEvidenceText(row.text) ||
           row.cells.some(cell => containsCredentialShapedEvidenceText(cell.value))))
         throw new Error("Workbook does not match a safe canonical extraction.");
@@ -665,11 +665,17 @@ export async function compareInvestigativeTabularSnapshots(scope: InvestigativeR
       load(query.beforeEvidenceId, priorSheet, priorHeaderRow, query.beforeExtractionId),
       load(query.afterEvidenceId, query.sheet, query.headerRow, query.afterExtractionId)
     ]);
+    const snapshots = { before: before.citation, after: after.citation, sheet: query.sheet, headerRow: query.headerRow, priorSheet, priorHeaderRow };
+    if (before.table.rows.length > 10_000 || after.table.rows.length > 10_000) return {
+      ...snapshots, added: [], removed: [], changed: [], truncated: true,
+      skippedReason: "Workbook comparison skipped because a mapped snapshot exceeds the 10,000-row limit."
+    };
     const diff = diffTabularSnapshots(before.table, after.table, query.keyColumns);
     return {
-      before: before.citation, after: after.citation, sheet: query.sheet, headerRow: query.headerRow, priorSheet, priorHeaderRow,
+      ...snapshots,
       added: diff.added.slice(0, limit), removed: diff.removed.slice(0, limit), changed: diff.changed.slice(0, limit),
-      truncated: [diff.added, diff.removed, diff.changed].some(rows => rows.length > limit)
+      truncated: [diff.added, diff.removed, diff.changed].some(rows => rows.length > limit),
+      skippedReason: undefined
     };
   });
 }
