@@ -4599,12 +4599,16 @@ function groundedMountedSourcedInvestigationOutput(input: {
       : ["Selected evidence without a complete cited date was omitted."],
     omittedSources: omittedEvidence.map((binding) => ({
       sourceRef: binding.evidenceId,
-      reason: input.graphContext?.incompleteDateEvidenceIds.has(binding.evidenceId)
-        ? "The graph did not establish a complete, citable date range for this selected evidence."
-        : "No structured canonical source date is recorded for this selected evidence."
+      reason: input.graphContext?.boundedDateEvidenceIds.has(binding.evidenceId)
+        ? "The bounded graph scan did not establish a citable date for this selected evidence."
+        : input.graphContext?.incompleteDateEvidenceIds.has(binding.evidenceId)
+          ? "The graph did not establish a complete, citable date range for this selected evidence."
+          : "No structured canonical source date is recorded for this selected evidence."
     })),
     unresolvedPrompts: omittedEvidence.map((binding) =>
-      `Record an exact source date or date range for ${binding.evidenceId} before adding a timeline item.`
+      input.graphContext?.boundedDateEvidenceIds.has(binding.evidenceId)
+        ? `Review ${binding.evidenceId} for a date outside the bounded graph scan.`
+        : `Record an exact source date or date range for ${binding.evidenceId} before adding a timeline item.`
     )
   };
 }

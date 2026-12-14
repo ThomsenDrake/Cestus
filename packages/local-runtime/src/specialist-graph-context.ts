@@ -28,6 +28,7 @@ export interface MountedSpecialistGraphContext {
   readonly dates: readonly { readonly stableKey: string; readonly date: string; readonly assertionId: string;
     readonly evidenceId: string; readonly contentHash: ContentHash; readonly rangeEnd?: string; readonly uncertain: boolean }[];
   readonly incompleteDateEvidenceIds: ReadonlySet<string>;
+  readonly boundedDateEvidenceIds: ReadonlySet<string>;
   readonly comparisons: readonly Awaited<ReturnType<typeof compareInvestigativeTabularSnapshots>>[];
   readonly assertCurrent: (events: readonly KnowledgeEvent[]) => void;
 }
@@ -109,12 +110,19 @@ export async function readMountedSpecialistGraph(input: {
   };
   const tools = bindSpecialistReads(scope);
   const sourced = input.runType === "timeline-builder" || input.runType === "contradiction-finder" || input.runType === "report-builder";
-  const neighborhood = sourced ? await Promise.all(evidenceIds.slice(0, 8).map(evidenceId =>
-    tools.helix_traverse_neighborhood({
+  const neighborhoodEvidenceLimit = 8;
+  const boundedDateEvidenceIds = new Set(sourced ? evidenceIds.slice(neighborhoodEvidenceLimit) : []);
+  const neighborhood = sourced ? await Promise.all(evidenceIds.slice(0, neighborhoodEvidenceLimit).map(async evidenceId => {
+    const result = await tools.helix_traverse_neighborhood({
       start: { label: "Document", stableKey: `doc:${evidenceId}` },
       hops: [{ direction: "out", edge: "HAS_PASSAGE", toLabel: "Passage" },
         { direction: "in", edge: "CITES", toLabel: "Date" }], limit: 8
-    }))) : [];
+    });
+    return { evidenceId, result };
+  })) : [];
+  for (const { evidenceId, result } of neighborhood) {
+    if (result.truncated) boundedDateEvidenceIds.add(evidenceId);
+  }
   const comparisonInputs = new Map<string, Parameters<typeof tools.helix_compare_tabular_snapshots>[0]>();
   if (input.runType === "contradiction-finder" || input.runType === "report-builder") {
     for (const event of events) {
@@ -180,7 +188,7 @@ export async function readMountedSpecialistGraph(input: {
   }
   for (const passage of passages.hits)
     record(passage.evidenceId, passage.contentHash, JSON.stringify(passage), passage.sourceEventIds);
-  const dateRows = neighborhood.flatMap(result => result.layers[1] ?? []);
+  const dateRows = neighborhood.flatMap(({ result }) => result.layers[1] ?? []);
   const dates: MountedSpecialistGraphContext["dates"][number][] = [];
   const incompleteDateEvidenceIds = new Set<string>();
   const eventsById = new Map(events.map(event => [event.id, event]));
@@ -231,7 +239,7 @@ export async function readMountedSpecialistGraph(input: {
         [...comparison.before.sourceEventIds, ...comparison.after.sourceEventIds]);
   }
   await scope.authorizeLocalRead(await scope.readEvents());
-  return { assertCurrent, dates, incompleteDateEvidenceIds, comparisons, passageHitCount: passages.hits.length, findings: new Map([...findings].map(([id, finding]) => [id, Object.freeze({
+  return { assertCurrent, dates, incompleteDateEvidenceIds, boundedDateEvidenceIds, comparisons, passageHitCount: passages.hits.length, findings: new Map([...findings].map(([id, finding]) => [id, Object.freeze({
     narrative: [...finding.messages].sort().join(" "),
     sourceEventIds: Object.freeze([...finding.sourceEventIds].sort()),
     missingGroundedDate: finding.missingGroundedDate,
