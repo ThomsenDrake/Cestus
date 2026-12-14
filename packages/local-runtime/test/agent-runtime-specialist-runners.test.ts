@@ -124,13 +124,14 @@ afterEach(async () => {
 });
 
 describe("untrusted specialist runner", () => {
-  it.each(["one date", "two dates", "renamed snapshot", "large renamed snapshot", "uncertain range", "split range", "partial split range", "date beyond traversal", "withdrawn date", "withdrawn split range", "skipped comparison without accepted workbook assertion"] as const)("consumes Helix dates and a mapped workbook comparison: %s", async (scenario) => {
+  it.each(["one date", "two dates", "renamed snapshot", "large renamed snapshot", "uncertain range", "split range", "partial split range", "date beyond traversal", "withdrawn date", "withdrawn split range", "third occurrence source", "skipped comparison without accepted workbook assertion"] as const)("consumes Helix dates and a mapped workbook comparison: %s", async (scenario) => {
     const twoDates = scenario === "two dates" || scenario === "withdrawn date";
     const unassertedWorkbook = scenario === "skipped comparison without accepted workbook assertion";
     const oversizedSnapshot = scenario === "large renamed snapshot" || unassertedWorkbook;
     const renamedSnapshot = scenario === "renamed snapshot" || oversizedSnapshot;
     const withdrawnSplitRange = scenario === "withdrawn split range";
-    const splitRange = scenario === "split range" || scenario === "partial split range" || withdrawnSplitRange;
+    const thirdOccurrenceSource = withdrawnSplitRange || scenario === "third occurrence source";
+    const splitRange = scenario === "split range" || scenario === "partial split range" || thirdOccurrenceSource;
     const rangeEnd = scenario === "partial split range" ? "2025-03" : "2025-03-18";
     const transport = new InMemoryHelixGraphTransport();
     const databaseName = "ws_synthetic_workbook";
@@ -159,7 +160,7 @@ describe("untrusted specialist runner", () => {
       unrelatedTimelineIncludesFirstEvidence: true,
       mediaType: "text/csv", sourceBytes: Buffer.from("id,date,county\n1,2025-03-14,Orange"),
       secondEvidence: unassertedWorkbook ? "undated" : "accepted-assertion", secondWorkbookBytes: Buffer.from("id,date,county\n1,2025-03-14,N/A"),
-      ...(withdrawnSplitRange ? { thirdWorkbookBytes: Buffer.from("id,date,county\n1,undated,Seminole") } : {})
+      ...(thirdOccurrenceSource ? { thirdWorkbookBytes: Buffer.from("id,date,county\n1,undated,Seminole") } : {})
     });
     const mount = fixture.handle.mountedWorkspace!;
     const ledger = fixture.handle.ledger;
@@ -203,7 +204,7 @@ describe("untrusted specialist runner", () => {
         provenanceEventIds: [original.id, parsed.id] };
       refs.push({ ...root, sheet: locator.sheet, headerRow: locator.headerRow, passageIndex });
       citations.push({ ...root, workspaceId: mount.workspaceId, locator, quote: text, passageIndex });
-      if (index === (withdrawnSplitRange ? 2 : splitRange ? 1 : 0)) {
+      if (index === (thirdOccurrenceSource ? 2 : splitRange ? 1 : 0)) {
         await ledger.append({ type: "knowledge.schema.recorded", version: 2, streamId: "knowledge", context, payload: investigationVocabulary });
         for (const date of twoDates ? ["2025-03-14", "2025-03-18"] : ["2025-03-14"]) {
           const assertionId = `as_workbook_date_${date}`;
@@ -215,7 +216,7 @@ describe("untrusted specialist runner", () => {
           const proposal = await ledger.append({ type: "knowledge.proposed", version: 2, streamId: "knowledge", context,
             payload: { workspaceId: mount.workspaceId, assertionId, schemaId: investigationVocabulary.schemaId,
               ...dateProposal, provenance: { kind: "manual" },
-              evidence: withdrawnSplitRange ? [citations[2]!, citations[0]!, citations[1]!] : splitRange ? citations : [citations[index]!] } });
+              evidence: thirdOccurrenceSource ? [citations[2]!, citations[0]!, citations[1]!] : splitRange ? citations : [citations[index]!] } });
         await ledger.append({ type: "knowledge.reviewed", version: 2, streamId: "knowledge", context,
           payload: { assertionId, proposalEventId: proposal.id, action: "accept", rationale: "Checked workbook date", decisionId: `accept_workbook_${date}` } });
         }
@@ -257,7 +258,7 @@ describe("untrusted specialist runner", () => {
         const item = (artifact as { items: { itemId: string; evidence: { evidenceId: string }[];
           assertions: { assertionId: string; evidenceId: string }[] }[] }).items.find(item => item.itemId.startsWith("timeline_helix_"));
         expect(item).toMatchObject({ dateRange: { start: "2025-03-14", end: rangeEnd },
-          assertions: [expect.objectContaining({ assertionId: "as_workbook_date_2025-03-14", evidenceId: evidenceIds[withdrawnSplitRange ? 2 : 0] })],
+          assertions: [expect.objectContaining({ assertionId: "as_workbook_date_2025-03-14", evidenceId: evidenceIds[thirdOccurrenceSource ? 2 : 0] })],
           uncertainty: { categories: ["date-uncertain"] } });
         expect(new Set([...(item?.evidence ?? []), ...(item?.assertions ?? [])].map(ref => ref.evidenceId))).toEqual(new Set(evidenceIds));
       }
@@ -295,7 +296,7 @@ describe("untrusted specialist runner", () => {
       fixture.advancePastLeaseExpiry();
     }
     expect(calls.filter(binding => binding === "snapshots")).toHaveLength(2);
-    expect(calls.filter(binding => binding === "result1")).toHaveLength(withdrawnSplitRange ? 12 : scenario === "withdrawn date" ? 8 : 6);
+    expect(calls.filter(binding => binding === "result1")).toHaveLength(withdrawnSplitRange ? 12 : thirdOccurrenceSource ? 9 : scenario === "withdrawn date" ? 8 : 6);
   }, 45_000);
 
   it("uses watermarked Helix gap findings in a mounted planner handoff", async () => {

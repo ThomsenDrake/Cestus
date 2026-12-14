@@ -4561,15 +4561,18 @@ function groundedMountedSourcedInvestigationOutput(input: {
     right.sources.length - left.sources.length || left.date.localeCompare(right.date) || left.stableKey.localeCompare(right.stableKey));
   for (const { stableKey, date, sources, assertionId, rangeEnd, uncertain } of graphDates) {
     if (seenDates.has(stableKey)) continue;
-    const direct = sources.filter(source => !datedEvidenceIds.has(source.evidenceId));
-    const repeated = sources.filter(source => datedEvidenceIds.has(source.evidenceId));
     const assertion = timelineAssertions.find(row => row?.assertionId === assertionId);
     const primary = typeof assertion?.evidenceId === "string" ? evidenceById.get(assertion.evidenceId) : undefined;
     const exactAssertion = primary !== undefined && primary.contentHash === assertion?.evidenceContentHash;
+    if (rangeEnd !== undefined && !exactAssertion) continue;
+    const repeated = sources.filter(source => datedEvidenceIds.has(source.evidenceId));
     if (repeated.some(source => !exactAssertion || source.evidenceId !== primary.evidenceId ||
       source.contentHash !== primary.contentHash)) continue;
-    if (rangeEnd !== undefined && !exactAssertion) continue;
     const citeAssertion = exactAssertion && (repeated.length > 0 || rangeEnd !== undefined);
+    const citedSources = citeAssertion && !sources.some(source => source.evidenceId === primary.evidenceId)
+      ? [...sources, primary]
+      : sources;
+    const direct = citedSources.filter(source => !datedEvidenceIds.has(source.evidenceId));
     const assertionRefs = citeAssertion ? [assertionId] : [];
     const evidenceRefs = direct.map(source => source.evidenceId);
     const contentHashRefs = [...new Set([...direct.map(source => source.contentHash), ...(citeAssertion ? [primary.contentHash] : [])])];
