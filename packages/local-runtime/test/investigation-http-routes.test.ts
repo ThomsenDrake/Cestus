@@ -1,12 +1,5 @@
 import { expect, it, vi } from "vitest";
 import { handleInvestigationHttpRoute } from "../src/investigation-http-routes.js";
-vi.mock("../../ontology/src/knowledge-service.js", () => ({
-  KnowledgeService: class {
-    async read() {
-      return { cases: [], proposals: [], memberships: [], entities: [] };
-    }
-  },
-}));
 vi.mock("../../ontology/src/case-comparison.js", () => ({
   prepareCaseComparison: () => ({
     secret: "revoked case context",
@@ -38,6 +31,7 @@ it("fails closed when authority changes after the aggregate context was captured
     workspace,
     processing,
     actor: { id: "human", kind: "human", label: "Reviewer" },
+    readKnowledge: async () => ({ revision: 1, cases: [], proposals: [], memberships: [], entities: [] }),
   } as never);
   expect(response.status).toBe(409);
   expect(JSON.stringify(response)).not.toContain("revoked case context");

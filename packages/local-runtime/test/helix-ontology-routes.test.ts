@@ -86,6 +86,13 @@ describe("Helix-backed ontology HTTP routes (Milestone 2)", () => {
     const body = JSON.parse(response.body);
     expect(body.status).toBe("degraded");
     expect(body.diagnostics[0].code).toBe("ledger-unavailable");
+    for (const url of ["/api/ontology/knowledge", "/api/investigation"]) {
+      const unavailable = await activeHandler({
+        method: "GET", url, headers: { authorization: "Bearer synthetic-token" }
+      });
+      expect(unavailable.status).toBe(503);
+      expect(JSON.parse(unavailable.body)).toEqual(expect.objectContaining({ message: "Helix projection is not configured." }));
+    }
   });
 
   it("refuses a projection sync while another process holds the workspace projection lock", async () => {
@@ -441,6 +448,7 @@ describe("Helix-backed ontology HTTP routes (Milestone 2)", () => {
     expect((await api("/api/ontology/knowledge")).proposals).toEqual([]);
 
     const current = await api("/api/ontology/knowledge");
+    const currentInvestigation = await api("/api/investigation");
     await transport.dropDatabase("ws_helix_m2");
     await transport.insertNode("ws_helix_m2", WATERMARK_NODE_LABEL, "watermark:foreign",
       { revision: current.revision, lastAuthorityId: "evt_foreign", logDigest: `sha256:${"f".repeat(64)}` });
@@ -454,6 +462,7 @@ describe("Helix-backed ontology HTTP routes (Milestone 2)", () => {
       canonical.close();
     }
     expect(await api("/api/ontology/knowledge")).toEqual(current);
+    expect(await api("/api/investigation")).toEqual(currentInvestigation);
   });
 
   it("syncs a second import into an existing source and an append-only source label update with zero lag", async () => {
