@@ -3,7 +3,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, expect, it } from "vitest";
+import { InMemoryHelixGraphTransport } from "../../helix-contrib/src/index.js";
 import { SQLiteEventLedger } from "../../ontology/src/sqlite-event-ledger.js";
+import { FileBlobStore } from "../../ontology/src/blob-store.js";
+import { rebuildHelixFromLedger } from "../../ontology/src/helix-adapter.js";
 import { createPortableWorkspace } from "../../workspace/src/index.js";
 import { resolveLocalRuntimeConfig } from "../src/config.js";
 import { startLocalRuntimeServer, type LocalRuntimeServerHandle } from "../src/server.js";
@@ -19,9 +22,20 @@ it("exposes canonical passage citations through the production evidence route", 
   new SQLiteEventLedger(join(rootDir, "ledger/ontology.sqlite")).close();
   const sourceRoot = join(directory, "selected"); mkdirSync(sourceRoot);
   writeFileSync(join(sourceRoot, "record.txt"), "Alex Vale received 1200 in 2025-03. Registered September 5, 2026.\n");
-  const base = resolveLocalRuntimeConfig({ cwd: directory, env: { CESTUS_LOCAL_STORAGE: "portable-workspace", CESTUS_WORKSPACE_ROOT: rootDir, CESTUS_LOCAL_AUTH_TOKEN: "synthetic-session-value" } });
+  const base = resolveLocalRuntimeConfig({ cwd: directory, env: { CESTUS_LOCAL_STORAGE: "portable-workspace", CESTUS_WORKSPACE_ROOT: rootDir, CESTUS_LOCAL_AUTH_TOKEN: "synthetic-session-value", CESTUS_HELIX_URL: "http://127.0.0.1:6969" } });
+  const transport = new InMemoryHelixGraphTransport();
+  async function rebuild() {
+    const ledger = new SQLiteEventLedger(base.storage.sqlitePath);
+    try {
+      await rebuildHelixFromLedger({ transport, databaseName: "ws_knowledge_test", events: await ledger.readAll(),
+        blobStore: new FileBlobStore(join(rootDir, "blobs")), derivativeStore: new FileBlobStore(join(rootDir, "derivatives")) });
+    } finally {
+      ledger.close();
+    }
+  }
   runtime = await startLocalRuntimeServer({
     config: { ...base, operator: { id: "operator_knowledge", kind: "human", label: "Synthetic investigator" }, http: { ...base.http, port: 0 } },
+    helixTransportForTest: transport,
     ontologyReaderForTest: pureOntologyReaderForTest
   });
   const address = runtime.server.address(); if (!address || typeof address === "string") throw new Error("No address");
@@ -45,7 +59,12 @@ it("exposes canonical passage citations through the production evidence route", 
   let sequence = 0;
   async function command(body: Record<string, unknown>, status = 200) {
     const current = await request("/api/ontology/knowledge");
-    return request("/api/ontology/commands", { decisionId: `http_${++sequence}`, expectedRevision: current.revision, ...body }, status);
+    const result = await request("/api/ontology/commands", { decisionId: `http_${++sequence}`, expectedRevision: current.revision, ...body }, status);
+    if (result.helixSync?.ok === false) {
+      await request("/api/ontology/knowledge", undefined, 503);
+      await rebuild();
+    }
+    return result;
   }
   await command({ action: "createCase", caseId: "case_award", title: "Synthetic award", question: "Who was paid?", scope: "Fictional records", notes: "" });
   await command({ action: "createCase", caseId: "case_overlap", title: "Synthetic overlap", question: "Same actor?", scope: "Fictional records", notes: "" });

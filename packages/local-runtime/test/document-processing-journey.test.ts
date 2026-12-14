@@ -148,7 +148,8 @@ it("gates real production document transfer, preserves exact approval, and reope
   try {
     const errors: string[] = [];
     expect(await runLocalRuntimeCli(["ontology-review"], { cwd, env: { CESTUS_LOCAL_CONFIG_PATH: cliConfig },
-      stdout: () => {}, stderr: line => errors.push(line) }), errors.join("\n")).toBe(0);
+      stdout: () => {}, stderr: line => errors.push(line) }), errors.join("\n")).toBe(1);
+    expect(errors).not.toEqual([]);
   } finally {
     holdResponse = undefined;
     release();
