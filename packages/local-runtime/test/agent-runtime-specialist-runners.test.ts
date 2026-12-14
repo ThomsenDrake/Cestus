@@ -124,9 +124,11 @@ afterEach(async () => {
 });
 
 describe("untrusted specialist runner", () => {
-  it.each(["one date", "two dates", "renamed snapshot", "large renamed snapshot", "uncertain range", "split range", "partial split range", "date beyond traversal", "withdrawn date", "withdrawn split range"] as const)("consumes Helix dates and a mapped workbook comparison: %s", async (scenario) => {
+  it.each(["one date", "two dates", "renamed snapshot", "large renamed snapshot", "uncertain range", "split range", "partial split range", "date beyond traversal", "withdrawn date", "withdrawn split range", "skipped comparison without accepted workbook assertion"] as const)("consumes Helix dates and a mapped workbook comparison: %s", async (scenario) => {
     const twoDates = scenario === "two dates" || scenario === "withdrawn date";
-    const renamedSnapshot = scenario === "renamed snapshot" || scenario === "large renamed snapshot";
+    const unassertedWorkbook = scenario === "skipped comparison without accepted workbook assertion";
+    const oversizedSnapshot = scenario === "large renamed snapshot" || unassertedWorkbook;
+    const renamedSnapshot = scenario === "renamed snapshot" || oversizedSnapshot;
     const withdrawnSplitRange = scenario === "withdrawn split range";
     const splitRange = scenario === "split range" || scenario === "partial split range" || withdrawnSplitRange;
     const rangeEnd = scenario === "partial split range" ? "2025-03" : "2025-03-18";
@@ -156,7 +158,7 @@ describe("untrusted specialist runner", () => {
       specialistGraph: { client: { executeRead }, databaseName }, canonicalDatedFacts: scenario !== "date beyond traversal",
       unrelatedTimelineIncludesFirstEvidence: true,
       mediaType: "text/csv", sourceBytes: Buffer.from("id,date,county\n1,2025-03-14,Orange"),
-      secondEvidence: "accepted-assertion", secondWorkbookBytes: Buffer.from("id,date,county\n1,2025-03-14,N/A"),
+      secondEvidence: unassertedWorkbook ? "undated" : "accepted-assertion", secondWorkbookBytes: Buffer.from("id,date,county\n1,2025-03-14,N/A"),
       ...(withdrawnSplitRange ? { thirdWorkbookBytes: Buffer.from("id,date,county\n1,undated,Seminole") } : {})
     });
     const mount = fixture.handle.mountedWorkspace!;
@@ -185,7 +187,7 @@ describe("untrusted specialist runner", () => {
         ? [...Array.from({ length: 8 }, (_, i) => ({ locator: { ...locator, row: i + 3 }, text: "Undated roster entry" })), { locator, text }]
         : [{ locator, text }];
       const passageIndex = passages.length - 1;
-      if (renamed && scenario === "large renamed snapshot") {
+      if (renamed && oversizedSnapshot) {
         for (let row = 5; row <= 10_004; row++) passages.push({
           locator: { ...locator, row, cells: locator.cells.map(cell => cell.column === 1 ? { ...cell, value: String(row) } : cell) },
           text: `id: ${row}\ndate: 2025-03-14\ncounty: N/A`
@@ -276,19 +278,20 @@ describe("untrusted specialist runner", () => {
         expect(items).toMatchObject([{ dateRange: { start: "2025-03-14", end: "2025-03-18" }, precision: "range",
           uncertainty: { categories: ["date-uncertain"], sourceRefs: [evidenceIds[0]] } }]);
       }
-      if (runType === "contradiction-finder" && scenario === "large renamed snapshot") {
+      if (runType === "contradiction-finder" && oversizedSnapshot) {
         expect(artifact).toMatchObject({ candidates: [] });
         const { contextPackRefs } = artifact as { contextPackRefs: { contextPackId: string; contentHash: `sha256:${string}` }[] };
         const summary = contextPackRefs.find(ref => ref.contextPackId === "evidence-summary.v1")!;
         expect(JSON.stringify(await readMountedSourcedOutputArtifact(fixture.handle, summary.contentHash))).toContain("Workbook comparison skipped");
       }
-      if (runType === "contradiction-finder" && scenario !== "large renamed snapshot") expect(artifact).toMatchObject({ candidates: expect.arrayContaining([
+      if (runType === "contradiction-finder" && !oversizedSnapshot) expect(artifact).toMatchObject({ candidates: expect.arrayContaining([
         expect.objectContaining({ candidateId: expect.stringMatching(/^contradiction_workbook_/), comparedSourceRefs: evidenceIds.slice(0, 2) })
       ]) });
       if (runType === "report-builder") expect(artifact).toMatchObject({ riskNotes: expect.arrayContaining([
-        expect.objectContaining({ riskNoteId: "uncertainty_workbook_0", sourceRefs: expect.arrayContaining(["as_sourced_factory_001", "as_sourced_factory_002"]) })
+        expect.objectContaining({ riskNoteId: "uncertainty_workbook_0", sourceRefs: unassertedWorkbook
+          ? ["as_sourced_factory_001"] : expect.arrayContaining(["as_sourced_factory_001", "as_sourced_factory_002"]) })
       ]) });
-      if (runType === "report-builder" && scenario === "large renamed snapshot") expect(JSON.stringify(artifact)).toContain("Workbook comparison skipped");
+      if (runType === "report-builder" && oversizedSnapshot) expect(JSON.stringify(artifact)).toContain("Workbook comparison skipped");
       fixture.advancePastLeaseExpiry();
     }
     expect(calls.filter(binding => binding === "snapshots")).toHaveLength(2);
@@ -3870,7 +3873,7 @@ async function mountedSourcedResidentFactoryFixture(options: {
   ]) {
     const secondOnly = taskId === unrelatedTimelineTaskId &&
       options.unrelatedTimelineIncludesFirstEvidence !== true;
-    const includeSecond = secondOnly || options.secondEvidence === "accepted-assertion" ||
+    const includeSecond = secondOnly || options.secondWorkbookBytes !== undefined || options.secondEvidence === "accepted-assertion" ||
       options.secondEvidence === "conflicting-assertion" ||
       (taskId === contradictionTaskId && options.contradictionIncludesSecondEvidence === true);
     const created = await setup.createTask({
