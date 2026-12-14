@@ -124,9 +124,11 @@ afterEach(async () => {
 });
 
 describe("untrusted specialist runner", () => {
-  it.each(["one date", "two dates", "renamed snapshot", "large renamed snapshot", "uncertain range", "split range", "date beyond traversal", "withdrawn date"] as const)("consumes Helix dates and a mapped workbook comparison: %s", async (scenario) => {
+  it.each(["one date", "two dates", "renamed snapshot", "large renamed snapshot", "uncertain range", "split range", "partial split range", "date beyond traversal", "withdrawn date"] as const)("consumes Helix dates and a mapped workbook comparison: %s", async (scenario) => {
     const twoDates = scenario === "two dates" || scenario === "withdrawn date";
     const renamedSnapshot = scenario === "renamed snapshot" || scenario === "large renamed snapshot";
+    const splitRange = scenario === "split range" || scenario === "partial split range";
+    const rangeEnd = scenario === "partial split range" ? "2025-03" : "2025-03-18";
     const transport = new InMemoryHelixGraphTransport();
     const databaseName = "ws_synthetic_workbook";
     const calls: string[] = [];
@@ -173,7 +175,7 @@ describe("untrusted specialist runner", () => {
       const locator = { kind: "csv" as const, sheet: renamed ? "new-roster.csv" : "roster.csv",
         row: renamed ? 4 : 2, headerRow: renamed ? 3 : 1, columnStart: 1, columnEnd: 3,
         headers, omittedColumns: [], cells: ["1", "2025-03-14", county].map((value, i) => ({ column: i + 1, header: headers[i]!, value })) };
-      const rowDate = index === 1 && scenario === "split range" ? "2025-03-18" : "2025-03-14";
+      const rowDate = index === 1 && splitRange ? rangeEnd : "2025-03-14";
       const text = `id: 1\ndate: ${rowDate}\ncounty: ${county}` +
         (index === 0 && (twoDates || scenario === "uncertain range") ? "\nFollow-up: 2025-03-18" : "");
       const passages = index === 0 && scenario === "date beyond traversal"
@@ -196,19 +198,19 @@ describe("untrusted specialist runner", () => {
         provenanceEventIds: [original.id, parsed.id] };
       refs.push({ ...root, sheet: locator.sheet, headerRow: locator.headerRow, passageIndex });
       citations.push({ ...root, workspaceId: mount.workspaceId, locator, quote: text, passageIndex });
-      if (index === 0 && scenario !== "split range" || index === 1 && scenario === "split range") {
+      if (index === (splitRange ? 1 : 0)) {
         await ledger.append({ type: "knowledge.schema.recorded", version: 2, streamId: "knowledge", context, payload: investigationVocabulary });
         for (const date of twoDates ? ["2025-03-14", "2025-03-18"] : ["2025-03-14"]) {
           const assertionId = `as_workbook_date_${date}`;
-          const dateProposal = scenario === "uncertain range" || scenario === "split range"
+          const dateProposal = scenario === "uncertain range" || splitRange
             ? { kind: "occurrence" as const, predicate: "meeting", occurrenceId: "occ_workbook_meeting",
               value: { type: "string" as const, value: "Follow-up" },
-              occurredTime: { start: date, end: "2025-03-18", uncertain: true } }
+              occurredTime: { start: date, end: rangeEnd, uncertain: true } }
             : { kind: "fact" as const, predicate: "date", value: { type: "date" as const, value: date } };
           const proposal = await ledger.append({ type: "knowledge.proposed", version: 2, streamId: "knowledge", context,
             payload: { workspaceId: mount.workspaceId, assertionId, schemaId: investigationVocabulary.schemaId,
               ...dateProposal, provenance: { kind: "manual" },
-              evidence: scenario === "split range" ? citations : [citations[index]!] } });
+              evidence: splitRange ? citations : [citations[index]!] } });
         await ledger.append({ type: "knowledge.reviewed", version: 2, streamId: "knowledge", context,
           payload: { assertionId, proposalEventId: proposal.id, action: "accept", rationale: "Checked workbook date", decisionId: `accept_workbook_${date}` } });
         }
@@ -238,7 +240,7 @@ describe("untrusted specialist runner", () => {
         ]) });
         return;
       }
-      if (runType === "timeline-builder" && scenario !== "uncertain range" && scenario !== "split range") expect(artifact).toMatchObject({ items: expect.arrayContaining([
+      if (runType === "timeline-builder" && scenario !== "uncertain range" && !splitRange) expect(artifact).toMatchObject({ items: expect.arrayContaining([
         expect.objectContaining({ itemId: expect.stringMatching(/^timeline_helix_/), date: "2025-03-14",
           evidence: [expect.objectContaining({ evidenceId: evidenceIds[0] })] })
       ]) });
@@ -263,10 +265,10 @@ describe("untrusted specialist runner", () => {
         expect(items).toMatchObject([{ dateRange: { start: "2025-03-14", end: "2025-03-18" }, precision: "range",
           uncertainty: { categories: ["date-uncertain"], sourceRefs: [evidenceIds[0]] } }]);
       }
-      if (runType === "timeline-builder" && scenario === "split range") {
+      if (runType === "timeline-builder" && splitRange) {
         const item = (artifact as { items: { itemId: string; evidence: { evidenceId: string }[];
           assertions: { assertionId: string; evidenceId: string }[] }[] }).items.find(item => item.itemId.startsWith("timeline_helix_"));
-        expect(item).toMatchObject({ dateRange: { start: "2025-03-14", end: "2025-03-18" },
+        expect(item).toMatchObject({ dateRange: { start: "2025-03-14", end: rangeEnd },
           assertions: [expect.objectContaining({ assertionId: "as_workbook_date_2025-03-14", evidenceId: evidenceIds[0] })],
           uncertainty: { categories: ["date-uncertain"] } });
         expect(new Set([...(item?.evidence ?? []), ...(item?.assertions ?? [])].map(ref => ref.evidenceId))).toEqual(new Set(evidenceIds));
