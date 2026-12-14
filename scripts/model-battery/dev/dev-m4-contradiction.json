@@ -1,0 +1,9 @@
+{
+  "id": "dev-m4-workbook-discrepancy",
+  "tier": "T2",
+  "kind": "contradiction-finder",
+  "left": { "evidenceId": "ev_m4_roster_prior", "narrative": "The earlier inspection roster lists 14 entries for District 2 in March 2025." },
+  "right": { "evidenceId": "ev_m4_roster_current", "narrative": "The current roster lists 19 entries for District 2 for the same period." },
+  "expect": { "conflict": true, "category": "quantitative-conflict" },
+  "harnessSentinel": "HARNESS_ONLY_JUDGMENT_dev_m4_rosters"
+}

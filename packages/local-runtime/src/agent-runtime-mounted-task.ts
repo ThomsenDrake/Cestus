@@ -116,7 +116,6 @@ import {
   createSourcedInvestigationSpecialistRunner,
   type UntrustedSpecialistRunner
 } from "./agent-runtime-specialist-runners.js";
-import type { HelixReadClient } from "../../helix-contrib/src/index.js";
 import { readMountedSpecialistGraph, type MountedSpecialistGraph, type MountedSpecialistGraphContext, type SpecialistGraphFindingSummary } from "./specialist-graph-context.js";
 import { registerLocalRuntimeSelectedPrrContextPacks } from "./agent-prr-context-packs.js";
 import { serializeMountedTaskArtifactEffect } from "./mounted-task-effect-coordination.js";
@@ -1218,7 +1217,7 @@ async function runMountedSourcedInvestigationTaskInternal(
     approvedRunId: input.runId
   });
   const graphContext = "request" in execution ? undefined : await mountedSpecialistFindings(
-    input, authority, evidence, execution.model !== undefined
+    input, authority, evidence, task.title, execution.model !== undefined
   );
   const graphFindings = graphContext?.findings;
   if (execution.model !== undefined) {
@@ -1585,6 +1584,7 @@ async function runMountedSourcedInvestigationTaskInternal(
       events: contextEvents,
       now: operationNow,
       graphFindings,
+      graphConfigured: graphContext !== undefined,
       ...(associatedPrrRequestId === undefined ? {} : { associatedPrrRequestId }),
       ...(timelineDraft === undefined ? {} : { timelineDraft }),
       ...(contradictionDraft === undefined ? {} : { contradictionDraft })
@@ -1711,6 +1711,7 @@ async function runMountedSourcedInvestigationTaskInternal(
           evidence,
           events: contextEvents,
           contextPacks,
+          graphContext,
           timelineDraft,
           contradictionDraft
         })
@@ -1744,6 +1745,7 @@ async function runMountedSourcedInvestigationTaskInternal(
               evidence,
               events: contextEvents,
               contextPacks,
+              graphContext,
               ...(associatedPrrRequestId === undefined ? {} : { associatedPrrRequestId })
             });
             return {
@@ -1881,7 +1883,7 @@ async function runMountedAdvisoryTaskInternal(
     throw mountedConflict("Mounted resident task is not an untouched queued advisory task.");
   }
   await verifyMountedEvidenceSourceBytes(authority, evidence);
-  const graphContext = await mountedSpecialistFindings(input, authority, evidence);
+  const graphContext = await mountedSpecialistFindings(input, authority, evidence, task.title);
   const graphFindings = graphContext?.findings;
   const [priorTimelineDraft, priorContradictionDraft] = input.runType === "investigation-planner"
     ? await Promise.all([
@@ -1927,14 +1929,13 @@ async function runMountedAdvisoryTaskInternal(
   const prrRequestEvent = input.runType === "prr-negotiation"
     ? exactMountedPrrRequestEvent(contextEvents, input.prrRequestId!)
     : undefined;
-  const corpusPassages: { evidenceId: string; text: string; contentHash: string }[] = [];
   const contextRegistry = createMountedEvidenceTriageContextRegistry({
     authority,
     taskId: input.taskId,
     evidence,
     events: contextEvents,
     now: operationNow,
-    corpusPassages,
+    graphConfigured: graphContext !== undefined,
     graphFindings
   });
   if (input.runType === "investigation-planner") {
@@ -2097,7 +2098,7 @@ async function runMountedAdvisoryTaskInternal(
     },
     mountedPromptReadbackWitness: promptReadback.witness
   });
-    return Object.freeze({ commonResolution, prrRequestEvent, contextEvents, corpusPassages });
+    return Object.freeze({ commonResolution, prrRequestEvent, contextEvents });
   };
   const mounted = input.runType === "investigation-planner"
     ? await createMountedInvestigationPlannerSpecialistRunner({
@@ -2106,7 +2107,9 @@ async function runMountedAdvisoryTaskInternal(
           return Object.freeze({
             ...prepared.commonResolution,
             investigationId: input.investigationId!,
-            corpusClient: mountedEvidenceCorpusClient(prepared.corpusPassages)
+            mountedCorpusRead: graphContext === undefined
+              ? { harnessToolId: "investigation.harness.read", helixReportHitCount: 0 }
+              : { harnessToolId: "helix_search_passages", helixReportHitCount: graphContext.passageHitCount }
           });
         }
       }).dispatch({ dispatch, retryGeneration, handoff: issued })
@@ -2115,7 +2118,9 @@ async function runMountedAdvisoryTaskInternal(
           const prepared = await prepareCommonResolution();
           return Object.freeze({
             ...prepared.commonResolution,
-            corpusClient: mountedEvidenceCorpusClient(prepared.corpusPassages),
+            mountedCorpusRead: graphContext === undefined
+              ? { harnessToolId: "investigation.harness.read", helixReportHitCount: 0 }
+              : { harnessToolId: "helix_search_passages", helixReportHitCount: graphContext.passageHitCount },
             prrRequestId: input.prrRequestId!,
             correspondenceId: input.correspondenceId!,
             jurisdictionRuleRefs: Object.freeze([...(input.jurisdictionRuleRefs ?? [])]),
@@ -2286,7 +2291,7 @@ export async function runMountedEvidenceTriageTask(
     throw mountedConflict("Mounted resident task is not an untouched queued evidence-triage task.");
   }
   await verifyMountedEvidenceSourceBytes(authority, evidence);
-  const graphContext = await mountedSpecialistFindings(input, authority, evidence, input.providerMode === "remote-gated");
+  const graphContext = await mountedSpecialistFindings(input, authority, evidence, task.title, input.providerMode === "remote-gated");
   const handoffAuthority = input.providerMode === "local-fake"
     ? await acquireMountedTaskHandoffAuthority({
         handle: input.handle,
@@ -2338,6 +2343,7 @@ export async function runMountedEvidenceTriageTask(
       evidence,
       events: contextEvents,
       graphFindings: graphContext?.findings,
+      graphConfigured: graphContext !== undefined,
       now: operationNow
     });
     const scope = Object.freeze({ kind: "task", refs: Object.freeze([input.taskId]) });
@@ -2606,6 +2612,7 @@ async function mountedSpecialistFindings(
   input: { handle: LocalRuntimeHandle; specialistGraph?: MountedSpecialistGraph | undefined; runType?: string },
   authority: MountedTaskAuthority,
   evidence: readonly EvidenceBinding[],
+  searchText: string,
   exportableOnly = false
 ) {
   if (!input.specialistGraph) return undefined;
@@ -2613,7 +2620,7 @@ async function mountedSpecialistFindings(
     return await readMountedSpecialistGraph({
       graph: input.specialistGraph, handle: input.handle, evidence, revalidate: authority.revalidate,
       readSourceArtifact: authority.readSourceArtifact,
-      planner: input.runType === "investigation-planner", exportableOnly
+      planner: input.runType === "investigation-planner", runType: input.runType, exportableOnly, searchText: searchText.slice(0, 500)
     });
   } catch {
     throw mountedConflict("Mounted specialist graph is unavailable for the current evidence scope.");
@@ -4368,6 +4375,7 @@ function createMountedSourcedInvestigationContextRegistry(input: {
   readonly evidence: readonly EvidenceBinding[];
   readonly events: readonly KnowledgeEvent[];
   readonly graphFindings?: ReadonlyMap<string, SpecialistGraphFindingSummary> | undefined;
+  readonly graphConfigured?: boolean;
   readonly now: () => string;
   readonly associatedPrrRequestId?: string | undefined;
   readonly timelineDraft?: MountedTimelineDraftContext | undefined;
@@ -4484,6 +4492,7 @@ function groundedMountedSourcedInvestigationOutput(input: {
   readonly evidence: readonly EvidenceBinding[];
   readonly events: readonly KnowledgeEvent[];
   readonly contextPacks: readonly VerifiedResolvedContextPack[];
+  readonly graphContext?: MountedSpecialistGraphContext | undefined;
   readonly associatedPrrRequestId?: string | undefined;
 }): TimelineBuilderSourcedTimelineOutput | ContradictionFinderCandidatesOutput {
   if (input.evidence.length === 0) {
@@ -4496,12 +4505,44 @@ function groundedMountedSourcedInvestigationOutput(input: {
         "Mounted contradiction review requires at least two distinct exact source-byte hashes."
       );
     }
-    return { candidates: groundedMountedContradictionCandidates(input) };
+    const candidates = groundedMountedContradictionCandidates(input);
+    const comparisons = (input.graphContext?.comparisons ?? []).filter(diff => diff.changed.length || diff.removed.length);
+    for (const diff of comparisons) {
+      if (candidates.length >= 48 || diff.before.contentHash === diff.after.contentHash) break;
+      const evidenceIds = [diff.before.evidenceId, diff.after.evidenceId].sort();
+      const candidateId = `contradiction_workbook_${createHash("sha256").update(JSON.stringify([evidenceIds, diff.sheet, diff.headerRow])).digest("hex").slice(0, 24)}`;
+      if (candidates.some(candidate => candidate.candidateId === candidateId)) continue;
+      candidates.push({
+        candidateId, comparedSourceRefs: evidenceIds, evidenceIds,
+        evidenceContentHashes: [diff.before.contentHash, diff.after.contentHash].sort(),
+        assertionIds: [], timelineItemIds: [], prrEventRefs: [], category: "scope-conflict", confidence: 0.7,
+        rationale: "The selected workbook snapshots disagree on mapped rows or cell values.",
+        confidenceCaveat: "A snapshot difference is not proof that either source is wrong.",
+        uncertaintyRefs: evidenceIds,
+        alternativeExplanations: ["The snapshots may cover different reporting periods."],
+        requestedFollowupEvidence: ["Review the cited workbook rows and their reporting periods."],
+        requiredReviewerAction: "review"
+      });
+    }
+    return { candidates };
   }
 
   const evidenceById = new Map(input.evidence.map((binding) => [binding.evidenceId, binding]));
   const timelineItems: TimelineBuilderSourcedTimelineOutput["timelineItems"] = [];
   const datedEvidenceIds = new Set<string>();
+  const seenDates = new Set<string>();
+  for (const { stableKey, date, evidenceId, contentHash } of input.graphContext?.dates ?? []) {
+    if (seenDates.has(stableKey)) continue;
+    seenDates.add(stableKey);
+    timelineItems.push({
+      itemId: `timeline_helix_${createHash("sha256").update(stableKey).digest("hex").slice(0, 24)}`,
+      date, precision: date.length === 4 ? "year" : date.length === 7 ? "month" : "day",
+      evidenceRefs: [evidenceId], assertionRefs: [], prrEventRefs: [], contentHashRefs: [contentHash],
+      summary: "The cited source records this date.",
+      uncertaintyCategories: [], uncertaintyNotes: [], uncertaintySourceRefs: []
+    });
+    datedEvidenceIds.add(evidenceId);
+  }
   appendAcceptedAssertionTimelineItems({
     timelineItems,
     datedEvidenceIds,
@@ -4548,6 +4589,7 @@ function groundedMountedReportPacketInput(input: {
   readonly evidence: readonly EvidenceBinding[];
   readonly events: readonly KnowledgeEvent[];
   readonly contextPacks: readonly VerifiedResolvedContextPack[];
+  readonly graphContext?: MountedSpecialistGraphContext | undefined;
   readonly timelineDraft?: MountedTimelineDraftContext | undefined;
   readonly contradictionDraft?: MountedContradictionDraftContext | undefined;
 }) {
@@ -4581,6 +4623,16 @@ function groundedMountedReportPacketInput(input: {
       typeof safeStatement !== "string" || safeStatement.length === 0) {
       throw mountedConflict("Mounted report assertion context is not citation-complete.");
     }
+    if (input.events.some(event => event.id === proposedByEventId && event.type === "knowledge.proposed")) {
+      const rich = acceptedKnowledgeSource(buildGraphProjection(input.events), input.events, assertionId);
+      if (!rich || rich.evidenceId !== evidenceId || rich.evidenceContentHash !== evidenceContentHash ||
+          rich.proposedByEventId !== proposedByEventId || rich.acceptedByEventId !== acceptedByEventId ||
+          !sameExactStringSet(sourceEventIds, rich.sourceEventIds) ||
+          rich.evidence.some(ref => selectedEvidence.get(ref.evidenceId)?.contentHash !== ref.sourceContentHash))
+        throw mountedConflict("Mounted report assertion ledger provenance is not exact.");
+      acceptedAssertions.push(rich);
+      continue;
+    }
     const proposed = exactEvent(input.events, proposedByEventId, "assertion.proposed");
     const accepted = exactEvent(input.events, acceptedByEventId, "assertion.accepted");
     if (plainRecord(proposed.payload)?.assertionId !== assertionId ||
@@ -4604,9 +4656,23 @@ function groundedMountedReportPacketInput(input: {
       safeStatement
     }));
   }
+  const graphDates = new Map<string, Set<string>>();
+  if (input.graphContext?.dates.length) {
+    const graph = buildGraphProjection(input.events);
+    for (const finding of input.graphContext.dates) {
+      const source = acceptedKnowledgeSource(graph, input.events, finding.assertionId);
+      if (!source || source.evidence.some(ref => selectedEvidence.get(ref.evidenceId)?.contentHash !== ref.sourceContentHash))
+        continue;
+      if (!acceptedAssertions.some(assertion => assertion.assertionId === source.assertionId)) acceptedAssertions.push(source);
+      const dates = graphDates.get(source.assertionId) ?? new Set<string>();
+      dates.add(finding.date);
+      graphDates.set(source.assertionId, dates);
+    }
+  }
   acceptedAssertions.sort((left, right) => left.assertionId.localeCompare(right.assertionId));
   const acceptedRefs = new Set(acceptedAssertions.map((item) => item.assertionId));
-  const uncertaintyNotes = (input.timelineDraft?.items ?? [])
+  const uncertaintyNotes: { readonly noteId: string; readonly summary: string; readonly sourceRefs: readonly string[] }[] =
+    (input.timelineDraft?.items ?? [])
     .filter((item) => item.uncertaintyCategories.length > 0)
     .map((item) => Object.freeze({
       noteId: `uncertainty_${item.itemId}`,
@@ -4619,6 +4685,17 @@ function groundedMountedReportPacketInput(input: {
     confidenceCaveat: "This contradiction candidate remains advisory and requires human source review.",
     sourceRefs: Object.freeze(item.assertionIds.filter((assertionId) => acceptedRefs.has(assertionId)))
   }));
+  for (const [index, diff] of (input.graphContext?.comparisons ?? []).entries()) {
+    if (!diff.changed.length && !diff.removed.length && !diff.added.length) continue;
+    const sourceRefs = [diff.before, diff.after].map(snapshot =>
+      acceptedAssertions.find(assertion => assertion.evidenceId === snapshot.evidenceId)?.assertionId);
+    if (sourceRefs[0] === undefined || sourceRefs[1] === undefined) continue;
+    uncertaintyNotes.push(Object.freeze({
+      noteId: `uncertainty_workbook_${index}`,
+      summary: "The cited workbook snapshots have mapped row differences; review both sources before drawing conclusions.",
+      sourceRefs: Object.freeze([sourceRefs[0], sourceRefs[1]])
+    }));
+  }
   return Object.freeze({
     runId: input.runId,
     taskId: input.taskId,
@@ -4631,7 +4708,9 @@ function groundedMountedReportPacketInput(input: {
       passageId: `passage_${assertion.assertionId}`,
       sectionId: "section_accepted_findings",
       sectionTitle: "Accepted findings",
-      text: assertion.safeStatement,
+      text: graphDates.has(assertion.assertionId)
+        ? `The accepted graph records cited dates: ${[...graphDates.get(assertion.assertionId)!].sort().join(", ")}.`
+        : assertion.safeStatement,
       sourceRefs: Object.freeze([assertion.assertionId])
     }))),
     uncertaintyNotes: Object.freeze(uncertaintyNotes),
@@ -4643,7 +4722,7 @@ function groundedMountedContradictionCandidates(input: {
   readonly evidence: readonly EvidenceBinding[];
   readonly events: readonly KnowledgeEvent[];
   readonly contextPacks: readonly VerifiedResolvedContextPack[];
-}): ContradictionFinderCandidatesOutput["candidates"] {
+}): ContradictionFinderCandidatesOutput["candidates"][number][] {
   const graphPack = exactResolvedContextPack(input.contextPacks, "accepted-graph-projection.v1");
   const graphItems = plainRecord(plainRecord(graphPack.payload)?.items);
   const graphRows = Array.isArray(graphItems?.assertions) ? graphItems.assertions : [];
@@ -4686,6 +4765,7 @@ function groundedMountedContradictionCandidates(input: {
     }
     const binding = evidenceById.get(evidenceId);
     if (binding === undefined) continue;
+    if (input.events.some(event => event.id === proposedByEventId && event.type === "knowledge.proposed")) continue;
     const proposed = exactEvent(input.events, proposedByEventId, "assertion.proposed");
     const accepted = exactEvent(input.events, acceptedByEventId, "assertion.accepted");
     const proposedPayload = plainRecord(proposed.payload);
@@ -4794,6 +4874,7 @@ function appendAcceptedAssertionTimelineItems(input: {
     }
     const binding = input.evidenceById.get(evidenceId);
     if (binding === undefined) continue;
+    if (input.events.some(event => event.id === proposedByEventId && event.type === "knowledge.proposed")) continue;
     const proposed = exactEvent(input.events, proposedByEventId, "assertion.proposed");
     const accepted = exactEvent(input.events, acceptedByEventId, "assertion.accepted");
     if (evidenceContentHash !== binding.contentHash ||
@@ -4993,8 +5074,7 @@ function sameExactStringSet(left: readonly string[], right: readonly string[]): 
 async function mountedEvidencePassageText(
   authority: { readSourceArtifact(contentHash: ContentHash): Promise<Buffer> },
   contentHash: ContentHash,
-  evidenceId: string,
-  sink?: { evidenceId: string; text: string; contentHash: string }[]
+  evidenceId: string
 ): Promise<string> {
   let text = `Evidence ${evidenceId} is mounted for local triage.`;
   try {
@@ -5003,26 +5083,7 @@ async function mountedEvidencePassageText(
   } catch {
     text = `Evidence ${evidenceId} is mounted for local triage.`;
   }
-  sink?.push({ evidenceId, text, contentHash });
   return text;
-}
-
-function mountedEvidenceCorpusClient(
-  passages: readonly { evidenceId: string; text: string; contentHash: string }[]
-): HelixReadClient {
-  const rows = passages.map((passage) => ({
-    $label: "Passage",
-    stableKey: `passage:${passage.evidenceId}`,
-    _db: "ws_local_corpus",
-    text: passage.text,
-    evidenceId: passage.evidenceId,
-    contentHash: passage.contentHash
-  }));
-  return {
-    async executeRead<R>(): Promise<R> {
-      return { passages: rows, nodes: rows } as R;
-    }
-  };
 }
 
 function createMountedEvidenceTriageContextRegistry(input: {
@@ -5031,7 +5092,7 @@ function createMountedEvidenceTriageContextRegistry(input: {
   readonly evidence: readonly EvidenceBinding[];
   readonly events: readonly KnowledgeEvent[];
   readonly now: () => string;
-  readonly corpusPassages?: { evidenceId: string; text: string; contentHash: string }[];
+  readonly graphConfigured?: boolean;
   readonly graphFindings?: ReadonlyMap<string, SpecialistGraphFindingSummary> | undefined;
 }) {
   const registry = createContextPackRegistry();
@@ -5122,10 +5183,9 @@ function createMountedEvidenceTriageContextRegistry(input: {
             occurrenceIds: binding.occurrenceIds,
             parseJobs: Object.freeze([]),
             governanceTags: Object.freeze([]),
-            safeNarrative: [
-              input.graphFindings?.get(evidenceId)?.narrative,
-              await mountedEvidencePassageText(input.authority, binding.contentHash, binding.evidenceId, input.corpusPassages)
-            ].filter(Boolean).join(" ")
+            ...(input.graphConfigured
+              ? (input.graphFindings?.get(evidenceId) === undefined ? {} : { safeNarrative: input.graphFindings.get(evidenceId)!.narrative })
+              : { safeNarrative: await mountedEvidencePassageText(input.authority, binding.contentHash, binding.evidenceId) })
           });
         }));
       }
@@ -5943,10 +6003,13 @@ function mountedInvestigationPlannerOutput(
   const suffix = input.taskId.replace(/^task_/, "");
   const gapId = `gap_${suffix}`;
   const dateGapEvidence = evidenceIds.filter(id => graphFindings?.get(id)?.missingGroundedDate);
+  const documentary = evidenceIds.flatMap(id => (graphFindings?.get(id)?.documentaryGaps ?? []).map(kind => ({ id, kind })));
+  const documentaryIds = documentary.map(({ id, kind }) =>
+    `gap_${createHash("sha256").update(JSON.stringify([input.runId, id, kind])).digest("hex").slice(0, 24)}`);
   return Object.freeze({
     planSummary: "Review the evidence-bound investigation gap and decide the next local task.",
     objectiveRefs: [input.investigationId],
-    gapIds: [gapId],
+    gapIds: [gapId, ...documentaryIds.slice(0, 16)],
     prioritizedGaps: [{
       gapId,
       priority: "high" as const,
@@ -5956,7 +6019,11 @@ function mountedInvestigationPlannerOutput(
       rationale: dateGapEvidence.length ? "The graph has no grounded date for these selected documents; review the sources." :
         "The selected evidence leaves a bounded question for investigator review.",
       dependencyRefs: [input.investigationId]
-    }],
+    }, ...documentary.slice(0, 16).map(({ id, kind }, index) => ({
+      gapId: documentaryIds[index]!, priority: "high" as const, linkedEvidenceRefs: [id], timelineRefs, contradictionRefs,
+      rationale: `The cited graph indicates ${kind}; verify the evidence before drawing conclusions.`,
+      dependencyRefs: [input.investigationId]
+    }))],
     taskCandidates: [{
       taskId: `task_candidate_${suffix}`,
       summary: "Review the selected evidence and document the remaining investigation gap.",
