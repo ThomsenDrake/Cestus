@@ -258,7 +258,4 @@ cd "$s/repo"
 - **M6 offline workbook check failed.** Hash-verified stored ICE workbook artifacts contain 19,904 and 20,004 XLSX passages, respectively, but none has a structured header binding (`headerRow` and `headers`), and neither artifact has `tableHeaders`. These older extractions cannot satisfy the workbook mapping/roster-diff proof as stored. Source-cited specialist findings, county proposal generation, the PRR drafts, and the live battery were not run; they require later milestones and provider calls. No new proposal claims were planted.
 - Removed the dedicated scratch container and volume and verified both were absent. The scratch directory, ledger, and `logs/rebuild.log`, `logs/pre-stop-counts.json`, and `logs/pre-stop-elapsed-seconds.txt` remain. No model/OCR calls, upstream posts, or changes to `/srv/cestus/repo`.
 
-**Next:** Resume M4 off main. The full I-4 proof remains open; after a successful scratch rebuild, verify its exact watermark before taking unchanged sync and human-review timings.
-||||||| c31c98f2
-
 **Next:** Review the M4 branch and keep the I-4 rebuild gate open; do not merge or run the real-model battery without Drake.
