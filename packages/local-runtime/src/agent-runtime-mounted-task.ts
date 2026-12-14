@@ -4211,18 +4211,19 @@ async function replayMountedTimelineDraftCandidate(input: {
   const items: MountedTimelineDraftContext["items"][number][] = [];
   let knowledgeGraph: ReturnType<typeof buildGraphProjection> | undefined;
   let historicalKnowledge: { events: readonly KnowledgeEvent[]; graph: ReturnType<typeof buildGraphProjection> } | undefined;
-  let withdrawnCitation = false;
+  let retiredCitation = false;
   const resolveAccepted = (assertionId: string, proposalEventId: string) => {
     const graph = knowledgeGraph ??= buildGraphProjection(input.events);
     let rich = acceptedKnowledgeSource(graph, input.events, assertionId);
     if (!rich && graph.knowledge.proposals.some(proposal =>
-      proposal.proposalEventId === proposalEventId && proposal.reviewState === "withdrawn")) {
+      proposal.proposalEventId === proposalEventId &&
+      (proposal.reviewState === "withdrawn" || proposal.reviewState === "superseded"))) {
       if (!historicalKnowledge) {
         const historicalEvents = input.events.slice(0, input.events.indexOf(input.recorded));
         historicalKnowledge = { events: historicalEvents, graph: buildGraphProjection(historicalEvents) };
       }
       rich = acceptedKnowledgeSource(historicalKnowledge.graph, historicalKnowledge.events, assertionId);
-      withdrawnCitation ||= rich !== undefined;
+      retiredCitation ||= rich !== undefined;
     }
     return rich;
   };
@@ -4364,7 +4365,7 @@ async function replayMountedTimelineDraftCandidate(input: {
       sourceEventIds: Object.freeze(exactItemEventIds)
     }));
   }
-  if (withdrawnCitation || citedEvidenceIds.size === 0 || [...citedEvidenceIds].some((evidenceId) => !selectedById.has(evidenceId))) {
+  if (retiredCitation || citedEvidenceIds.size === 0 || [...citedEvidenceIds].some((evidenceId) => !selectedById.has(evidenceId))) {
     return undefined;
   }
   const sourceEventIds = [...uniqueStrings(items.flatMap((item) => item.sourceEventIds))].sort();
