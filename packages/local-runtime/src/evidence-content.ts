@@ -5,13 +5,15 @@ import { isDeepStrictEqual } from "node:util";
 import { extractionArtifactSchema, extractionMediaType, type ExtractionArtifact } from "../../ontology/src/extraction-contracts.js";
 import { knowledgeCitationSchema, type KnowledgeCitation } from "../../ontology/src/knowledge-contracts.js";
 import type { MountedWorkspace } from "../../ingestion/src/mount-contract.js";
-import { buildEvidenceWorkspaceDto, type EvidenceItemDto } from "../../ingestion/src/read-api.js";
+import { buildEvidenceItem, buildEvidenceWorkspaceDto, type EvidenceItemDto } from "../../ingestion/src/read-api.js";
 import { readXlsxSheets } from "../../ingestion/src/xlsx-workbook.js";
 import { type ActorRef, type EvidenceDerivation, type KnowledgeEvent, type KnowledgeEventOf } from "../../ontology/src/contracts.js";
 import { containsCredentialShapedEvidenceText, credentialShapedEvidenceRegions } from "../../ontology/src/evidence-service.js";
 import { buildGovernanceProjection } from "../../ontology/src/governance-projection.js";
 import { activeGovernancePolicyRef } from "../../ontology/src/governance-read-model.js";
 import { restrictedExportTags } from "../../ontology/src/governance-policy.js";
+import { ledgerWatermarkFromEvents } from "../../ontology/src/helix-watermark.js";
+import type { KnowledgeCitationSnapshot } from "../../ontology/src/knowledge-service.js";
 
 export class EvidenceContentError extends Error {
   constructor(readonly status: number, message: string) { super(message); }
@@ -26,17 +28,30 @@ export function evidenceAccess(events: readonly KnowledgeEvent[]) {
   const items = new Map(buildEvidenceWorkspaceDto(events).items.map(item => [item.evidenceId, item]));
   const redacted = new Set(events.filter(event => event.type === "evidence.redaction.applied").map(event => event.payload.evidenceId));
   return { items, authorize(evidenceId: string, actor: ActorRef): EvidenceItemDto {
-    if (actor.kind !== "human" || !/^ev_[A-Za-z0-9_-]+$/.test(evidenceId)) throw new EvidenceContentError(403, "Evidence access is not authorized.");
-    const item = items.get(evidenceId);
-    if (!item?.contentHash || !item.selectableForAssertionCandidate || item.governanceTags.some(tag => tag.tag === "credential_risk" && tag.status === "active") || redacted.has(evidenceId)) {
-      throw new EvidenceContentError(403, "Content is unavailable under current provenance or governance. Review the evidence; redacted views require a supported safe derivative.");
-    }
-    return item;
+    return requireEvidenceAccess(evidenceId, actor, items.get(evidenceId), redacted.has(evidenceId));
   } };
 }
 
 export function authorizeEvidence(events: readonly KnowledgeEvent[], evidenceId: string, actor: ActorRef): EvidenceItemDto {
-  return evidenceAccess(events).authorize(evidenceId, actor);
+  return requireEvidenceAccess(evidenceId, actor, buildEvidenceItem(events, evidenceId),
+    events.some(event => event.type === "evidence.redaction.applied" && event.payload.evidenceId === evidenceId));
+}
+
+function requireEvidenceAccess(evidenceId: string, actor: ActorRef, item: EvidenceItemDto | undefined, redacted: boolean): EvidenceItemDto {
+  if (actor.kind !== "human" || !/^ev_[A-Za-z0-9_-]+$/.test(evidenceId)) throw new EvidenceContentError(403, "Evidence access is not authorized.");
+  if (!item?.contentHash || !item.selectableForAssertionCandidate || item.governanceTags.some(tag => tag.tag === "credential_risk" && tag.status === "active") || redacted) {
+    throw new EvidenceContentError(403, "Content is unavailable under current provenance or governance. Review the evidence; redacted views require a supported safe derivative.");
+  }
+  return item;
+}
+
+async function recheckEvidenceAccess(workspace: MountedWorkspace, events: readonly KnowledgeEvent[], evidenceId: string, actor: ActorRef, head = ledgerWatermarkFromEvents(events)) {
+  if (!workspace.ledger.readTail) {
+    authorizeEvidence(await workspace.ledger.readAll(), evidenceId, actor);
+    return;
+  }
+  const tail = await workspace.ledger.readTail(head.revision, head);
+  if (tail.events.length) authorizeEvidence([...events, ...tail.events], evidenceId, actor);
 }
 
 async function loadExtraction(workspace: MountedWorkspace, source: { evidenceId: string; contentHash?: string }, event: KnowledgeEventOf<"ingestion.parse.completed">) {
@@ -98,7 +113,7 @@ export async function readEvidenceContent(workspace: MountedWorkspace, actor: Ac
   const events = await workspace.ledger.readAll();
   const item = authorizeEvidence(events, evidenceId, actor);
   const content = await readContentFromSnapshot(workspace, events, item, actor, extractionId);
-  authorizeEvidence(await workspace.ledger.readAll(), evidenceId, actor);
+  await recheckEvidenceAccess(workspace, events, evidenceId, actor);
   return content;
 }
 
@@ -283,16 +298,18 @@ function coverageMetadata(extraction: ExtractionArtifact) {
 }
 
 /** Ground a knowledge reference in immutable local bytes and current access. */
-export async function resolveKnowledgeCitation(workspace: MountedWorkspace, actor: ActorRef, input: KnowledgeCitation): Promise<string> {
+export async function resolveKnowledgeCitation(workspace: MountedWorkspace, actor: ActorRef, input: KnowledgeCitation, snapshot?: KnowledgeCitationSnapshot): Promise<string> {
   const ref = knowledgeCitationSchema.parse(input);
   if (ref.workspaceId !== workspace.workspaceId) throw new EvidenceContentError(403, "Citation is outside this workspace.");
-  const content = await readEvidenceContent(workspace, actor, ref.evidenceId, ref.extractionId);
+  const events = snapshot?.events ?? await workspace.ledger.readAll();
+  const item = authorizeEvidence(events, ref.evidenceId, actor);
+  const content = await readContentFromSnapshot(workspace, events, item, actor, ref.extractionId);
   const canonical = content.citations[ref.passageIndex];
   if (!canonical || canonical.sourceContentHash !== ref.sourceContentHash || canonical.extractionContentHash !== ref.extractionContentHash ||
     JSON.stringify(canonical.locator) !== JSON.stringify(ref.locator) ||
     JSON.stringify(canonical.pdfCoverage) !== JSON.stringify(ref.pdfCoverage) ||
     canonical.provenanceEventIds.length !== ref.provenanceEventIds.length || canonical.provenanceEventIds.some(id => !ref.provenanceEventIds.includes(id)) ||
     !(ref.startUtf16 === undefined ? canonical.quote.includes(ref.quote) : canonical.quote.startsWith(ref.quote, ref.startUtf16))) throw new EvidenceContentError(409, "Citation does not match the stored source passage.");
-  authorizeEvidence(await workspace.ledger.readAll(), ref.evidenceId, actor);
+  await recheckEvidenceAccess(workspace, events, ref.evidenceId, actor, snapshot?.head);
   return canonical.quote;
 }

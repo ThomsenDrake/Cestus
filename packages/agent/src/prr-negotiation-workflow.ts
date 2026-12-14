@@ -19,7 +19,8 @@ import {
   corpusTermsFromPacks,
   jurisdictionPackName,
   residentStatutoryReview,
-  specialistOutputCrossContaminated
+  specialistOutputCrossContaminated,
+  type CorpusReadBinding
 } from "./investigative-specialist-tools.js";
 import { createAgentToolGateway } from "./tool-gateway.js";
 import {
@@ -56,6 +57,7 @@ export interface RunPrrNegotiationWorkflowInput extends SpecialistRunnerBaseInpu
   readonly handoffStore?: SpecialistHandoffManifestStore;
   readonly corpusClient?: HelixReadClient;
   readonly corpusDatabaseName?: string;
+  readonly mountedCorpusRead?: Omit<CorpusReadBinding, "hits">;
 }
 
 export interface RunPrrNegotiationWorkflowResult {
@@ -120,11 +122,13 @@ export async function runPrrNegotiationWorkflow(
     return blockedPrrContextHandoff(input, prepared.contextPackRefs);
   }
   const corpusTerms = corpusTermsFromPacks(resolvedBeforeModel);
-  if (input.corpusClient === undefined) {
+  if (input.corpusClient === undefined && input.mountedCorpusRead === undefined) {
     return blockedPrrContextHandoff(input, prepared.contextPackRefs);
   }
   const corpusDatabaseName = input.corpusDatabaseName ?? "ws_local_corpus";
-  const corpusRead = corpusTerms.length === 0
+  const corpusRead = input.corpusClient === undefined
+    ? input.mountedCorpusRead!
+    : corpusTerms.length === 0
     ? await corpusReadWithoutSearchTerms({
       runId: input.runId,
       taskId: input.taskId,

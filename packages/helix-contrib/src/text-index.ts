@@ -15,8 +15,7 @@ import {
 import type { ScalarPropertyValue } from "./text-span.js";
 
 /**
- * Whole-index BM25 cap documented for Helix server v0.0.19.
- * `createTextIndexNodes` and `textSearchNodes` are on `@helix-db/helix-db` 3.2.0.
+ * Whole-index BM25 cap documented for Helix server.
  * `createTextIndexNodes` encodes `CreateIndex` with `if_not_exists: true`.
  */
 export const HELIX_TEXT_SEARCH_LIMIT = 800;

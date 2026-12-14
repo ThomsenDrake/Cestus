@@ -4,10 +4,12 @@ import {
   HelixClient, HttpHelixGraphTransport, InMemoryHelixGraphTransport, sha256ContentHash, WATERMARK_NODE_LABEL, type ContentHash
 } from "../../helix-contrib/src/index.js";
 import { InMemoryEventLedger } from "../src/event-ledger.js";
-import { extractionMediaType, localExtractorIdentity } from "../src/extraction-contracts.js";
+import { extractionArtifactSchema, extractionMediaType, localExtractorIdentity } from "../src/extraction-contracts.js";
 import { CESTUS_PASSAGE_TEXT_INDEX, planHelixReplayFromLedger, rebuildHelixFromLedger } from "../src/helix-adapter.js";
-import { findCrossAgencyBridges, findInvestigativeGaps, readInvestigativeNeighborhood } from "../src/helix-investigation.js";
+import { investigativeProjectionKey, investigativeProjectionLabel } from "../src/helix-bridge.js";
+import { compareInvestigativeTabularSnapshots, findCrossAgencyBridges, findInvestigativeGaps, readInvestigativeNeighborhood, searchInvestigativePassages } from "../src/helix-investigation.js";
 import { queryHelixPassages, queryHelixPassagesByBm25 } from "../src/helix-text-query.js";
+import { ledgerWatermarkFromEvents } from "../src/helix-watermark.js";
 import { investigationVocabulary, type KnowledgeCitation, type KnowledgeProposal } from "../src/knowledge-contracts.js";
 import { KnowledgeService } from "../src/knowledge-service.js";
 
@@ -168,7 +170,7 @@ async function fixture({ factDates = true, duplicatePersonCitation = false, prop
 }
 
 it("projects grounded review bridges without writing bindings for unbound mentions", async () => {
-  const { ledger, blobStore, derivativeStore } = await fixture();
+  const { ledger, blobStore, derivativeStore, citations } = await fixture();
   const plan = await planHelixReplayFromLedger({ databaseName: workspaceId, events: await ledger.readAll(), blobStore, derivativeStore });
   const bridges = plan.entries.filter(entry => entry.kind === "node" && entry.label === "InvestigativeBridge");
   expect(bridges.map(entry => entry.properties?.assertionId)).toEqual(expect.arrayContaining(["as_gamma_name", "as_alpha_date", "as_beta_date"]));
@@ -203,6 +205,187 @@ it("projects accepted slash dates under the policy at review time", async () => 
     expect.objectContaining({ kind: "edge", edgeLabel: "CITES", from: { label: "Date", stableKey: "date:as_slash_0:fact" } }),
     expect.objectContaining({ kind: "edge", edgeLabel: "CITES", from: { label: "Date", stableKey: "date:as_slash_1:fact" } })
   ]));
+});
+
+it("refuses a neighborhood response outside the selected evidence even with a current watermark", async () => {
+  const { ledger, blobStore, derivativeStore, citations } = await fixture();
+  const events = await ledger.readAll();
+  const { revision, lastEventId, logDigest } = ledgerWatermarkFromEvents(events);
+  const node = ($label: string, stableKey: string, properties: object) =>
+    ({ $label, _db: workspaceId, stableKey, ...properties });
+  const executeRead = vi.fn();
+  const client = { async executeRead<R>(batch: Parameters<HelixClient["executeRead"]>[0]): Promise<R> {
+    return executeRead(batch) as R;
+  } };
+  const start = { label: "Document", stableKey: "doc:ev_alpha" };
+  const hops = [{ edge: "HAS_PASSAGE", direction: "out", toLabel: "Passage" }] as const;
+  const scope = {
+    client, databaseName: workspaceId, workspaceId, blobStore, derivativeStore,
+    readEvents: () => ledger.readAll(), authorizeLocalRead: () => {}, evidenceIds: ["ev_alpha"]
+  };
+  const watermark = { nodes: [node(WATERMARK_NODE_LABEL, "watermark:fixture", {
+    revision, lastAuthorityId: lastEventId, logDigest, sourceId: workspaceId, sourceEventId: lastEventId, authorityId: lastEventId
+  })] };
+  const marker = { marker: [node(investigativeProjectionLabel, investigativeProjectionKey, {
+    sourceId: workspaceId, sourceEventId: events[0]!.id, authorityId: events[0]!.id
+  })] };
+  function returnPassage(evidenceId: string) {
+    const cite = citations.find(cite => cite.evidenceId === evidenceId)!;
+    const stableKey = `passage:${evidenceId}:${cite.extractionId}:0`;
+    executeRead.mockResolvedValueOnce(watermark).mockResolvedValueOnce(marker)
+      .mockResolvedValueOnce({ result0: [node("Passage", stableKey, { sourceId: evidenceId, evidenceId,
+        contentHash: cite.sourceContentHash, authorityId: cite.provenanceEventIds[1], sourceEventId: cite.provenanceEventIds[1], extractionId: cite.extractionId,
+        extractionContentHash: cite.extractionContentHash, passageIndex: 0, locator: JSON.stringify(cite.locator) })] });
+    return stableKey;
+  }
+  const selected = returnPassage("ev_alpha");
+  executeRead.mockResolvedValueOnce(watermark);
+  await expect(readInvestigativeNeighborhood(scope, { start, hops })).resolves.toMatchObject({
+    layers: [[{ label: "Passage", stableKey: selected, properties: { passageIndex: 0 },
+      citation: { evidenceId: "ev_alpha", locator: citations[0]!.locator }, quote: citations[0]!.quote }]], truncated: false
+  });
+  returnPassage("ev_beta");
+  executeRead.mockResolvedValueOnce(watermark);
+  await expect(readInvestigativeNeighborhood(scope, { start, hops })).rejects.toThrow("outside the selected evidence");
+});
+
+it("returns only byte-verified selected BM25 passages and refuses stale reads", async () => {
+  const { ledger, blobStore, derivativeStore, citations } = await fixture();
+  const events = await ledger.readAll();
+  const { revision, lastEventId, logDigest } = ledgerWatermarkFromEvents(events);
+  const watermark = { nodes: [{ $label: WATERMARK_NODE_LABEL, _db: workspaceId, stableKey: "watermark:fixture",
+    revision, lastAuthorityId: lastEventId, logDigest, sourceId: workspaceId, sourceEventId: lastEventId, authorityId: lastEventId }] };
+  const marker = { marker: [{ $label: investigativeProjectionLabel, _db: workspaceId,
+    stableKey: investigativeProjectionKey, sourceId: workspaceId, sourceEventId: events[0]!.id, authorityId: events[0]!.id }] };
+  const cite = citations[0]!;
+  const row = { $label: "Passage", $score: 2, _db: workspaceId, stableKey: "passage:ev_alpha:parse_alpha:0",
+    evidenceId: cite.evidenceId, sourceId: cite.evidenceId, contentHash: cite.sourceContentHash,
+    extractionId: cite.extractionId, extractionContentHash: cite.extractionContentHash,
+    authorityId: cite.provenanceEventIds[1], passageIndex: 0, locator: JSON.stringify(cite.locator), text: cite.quote };
+  const executeRead = vi.fn();
+  const scope = {
+    client: { async executeRead<R>(batch: Parameters<HelixClient["executeRead"]>[0]): Promise<R> {
+      return executeRead(batch) as R;
+    } },
+    databaseName: workspaceId, workspaceId, blobStore, derivativeStore,
+    readEvents: () => ledger.readAll(), authorizeLocalRead: () => {}, evidenceIds: [cite.evidenceId]
+  };
+  const query = { text: "Roster", limit: 2 };
+  executeRead.mockResolvedValueOnce(watermark).mockResolvedValueOnce(marker)
+    .mockResolvedValueOnce({ passages: [row] }).mockResolvedValueOnce(watermark);
+  await expect(searchInvestigativePassages(scope, query)).resolves.toMatchObject({
+    hits: [{ evidenceId: cite.evidenceId, quote: cite.quote, locator: cite.locator, contentHash: cite.sourceContentHash,
+      sourceEventIds: cite.provenanceEventIds }], truncated: false
+  });
+  executeRead.mockResolvedValueOnce(watermark).mockResolvedValueOnce(marker)
+    .mockResolvedValueOnce({ passages: [{ ...row, text: "fabricated quote" }] });
+  await expect(searchInvestigativePassages(scope, query)).rejects.toThrow("safe canonical passage");
+  executeRead.mockResolvedValueOnce(watermark).mockResolvedValueOnce(marker)
+    .mockResolvedValueOnce({ passages: [{ ...row, evidenceId: "ev_beta" }] });
+  await expect(searchInvestigativePassages(scope, query)).rejects.toThrow("no current selected evidence provenance");
+  executeRead.mockResolvedValueOnce({ nodes: [] });
+  await expect(searchInvestigativePassages(scope, query)).rejects.toThrow("HELIX_PROJECTION_LAG");
+  executeRead.mockResolvedValueOnce({ nodes: [{ ...watermark.nodes[0], sourceId: "ws_foreign" }] });
+  await expect(searchInvestigativePassages(scope, query)).rejects.toThrow("watermark provenance");
+});
+
+it("compares two selected tabular snapshots without changing the ledger", async () => {
+  const ledger = new InMemoryEventLedger();
+  const blobStore = memoryStore();
+  const derivativeStore = memoryStore();
+  const headers = ["id", "county"];
+  const rows = [];
+  for (const [phase, county] of [["before", "Orange"], ["after", "N/A"]]) {
+    const evidenceId = `ev_${phase}`;
+    const extractionId = `parse_${phase}`;
+    const contentHash = blobStore.put(`id,county\n1,${county}`);
+    const text = `id: 1\ncounty: ${county}`;
+    const extractionHash = derivativeStore.put(JSON.stringify({
+      schemaVersion: "evidence-extraction.v1", extractionId, evidenceId, sourceContentHash: contentHash,
+      extractor: localExtractorIdentity, format: "csv", text, passages: [{
+        text, locator: { kind: "csv", sheet: "roster.csv", row: 2, headerRow: 1, columnStart: 1,
+          columnEnd: 2, headers, omittedColumns: [], cells: [
+            { column: 1, header: "id", value: "1" }, { column: 2, header: "county", value: county }
+          ] }
+      }]
+    }));
+    await ledger.append({ type: "evidence.ingested", version: 1, streamId: evidenceId, context,
+      payload: { evidenceId, source: { kind: "file", label: "roster.csv" }, contentHash, mediaType: "text/csv", sizeBytes: 20 } });
+    const completed = await ledger.append({ type: "ingestion.parse.completed", version: 1, streamId: extractionId, context,
+      payload: { sourceCollectionId: "src_table", importBatchId: "imp_table", evidenceId, parseJobId: extractionId, lane: "local",
+        parser: localExtractorIdentity, outputHash: extractionHash, outputMediaType: extractionMediaType, completedAt: context.occurredAt } });
+    rows.push({ $label: "ExtractionRecord", _db: workspaceId, stableKey: `extraction:${evidenceId}:${extractionId}`,
+      evidenceId, sourceId: evidenceId, contentHash, extractionId, extractionHash, authorityId: completed.id });
+  }
+  const schema = { ...investigationVocabulary, entityTypes: [...investigationVocabulary.entityTypes, "agreement"] };
+  await ledger.append({ type: "knowledge.schema.recorded", version: 2, streamId: "knowledge", context, payload: schema });
+  const afterRow = rows[1]!;
+  const artifact = extractionArtifactSchema.parse(JSON.parse((await derivativeStore.get(afterRow.extractionHash)).toString("utf8")));
+  const passage = artifact.passages[0]!;
+  const original = (await ledger.readAll()).find(event => event.type === "evidence.ingested" && event.payload.evidenceId === afterRow.evidenceId)!;
+  const accepted = new Map<string, string>();
+  for (const entityType of ["agency", "agreement"]) {
+    const assertionId = `as_${entityType}`, mentionId = `mention_${entityType}`, entityId = `ent_${entityType}`;
+    const proposed = await ledger.append({ type: "knowledge.proposed", version: 2, streamId: "knowledge", context,
+      payload: { assertionId, workspaceId, schemaId: investigationVocabulary.schemaId,
+        kind: "entity", predicate: "name", entityType, mentionId, value: { type: "string", value: "N/A" },
+        evidence: [{ workspaceId, evidenceId: afterRow.evidenceId, sourceContentHash: afterRow.contentHash,
+          extractionId: afterRow.extractionId, extractionContentHash: afterRow.extractionHash, passageIndex: 0,
+          locator: passage.locator, quote: passage.text,
+          provenanceEventIds: [original.id, afterRow.authorityId] }], provenance: { kind: "manual" } } });
+    await ledger.append({ type: "knowledge.mention.bound", version: 2, streamId: "knowledge", context,
+      payload: { assertionId, mentionId, entityId, entityType, label: "N/A", previousEntityId: null,
+        rationale: "Synthetic binding", decisionId: `bind_${entityType}` } });
+    const review = await ledger.append({ type: "knowledge.reviewed", version: 2, streamId: "knowledge", context,
+      payload: { assertionId, proposalEventId: proposed.id, action: "accept", rationale: "Synthetic review", decisionId: `accept_${entityType}` } });
+    accepted.set(entityType, review.id);
+  }
+  const events = await ledger.readAll();
+  const { revision, lastEventId, logDigest } = ledgerWatermarkFromEvents(events);
+  const watermark = { nodes: [{ $label: WATERMARK_NODE_LABEL, _db: workspaceId, stableKey: "watermark:fixture",
+    revision, lastAuthorityId: lastEventId, logDigest, sourceId: workspaceId, sourceEventId: lastEventId, authorityId: lastEventId }] };
+  const marker = { marker: [{ $label: investigativeProjectionLabel, _db: workspaceId, stableKey: investigativeProjectionKey,
+    sourceId: workspaceId, authorityId: events[0]!.id, sourceEventId: events[0]!.id }] };
+  const executeRead = vi.fn().mockResolvedValueOnce(watermark).mockResolvedValueOnce(marker)
+    .mockResolvedValueOnce({ snapshots: rows }).mockResolvedValueOnce(watermark);
+  const scope = { databaseName: workspaceId, workspaceId, readEvents: () => ledger.readAll(), authorizeLocalRead: () => {},
+    client: { async executeRead<R>(batch: Parameters<HelixClient["executeRead"]>[0]): Promise<R> {
+      return executeRead(batch) as R;
+    } }, blobStore, derivativeStore, evidenceIds: ["ev_before", "ev_after"]
+  };
+  const query = { beforeEvidenceId: "ev_before", afterEvidenceId: "ev_after", sheet: "roster.csv", headerRow: 1, keyColumns: [1] };
+  await expect(compareInvestigativeTabularSnapshots(scope, query)).resolves.toMatchObject({
+    before: { evidenceId: "ev_before" }, after: { evidenceId: "ev_after" }, added: [], removed: [],
+    changed: [{ cells: [{ column: 2, header: "county", before: "Orange", after: "N/A" }] }], truncated: false
+  });
+  expect(await ledger.readAll()).toEqual(events);
+  await expect(compareInvestigativeTabularSnapshots({ ...scope, evidenceIds: ["ev_after"] }, query)).rejects.toThrow("two selected workbooks");
+  expect(executeRead).toHaveBeenCalledTimes(4);
+  const after = rows[1]!;
+  const countyRow = { ...after, $label: "Passage", stableKey: `passage:${after.evidenceId}:${after.extractionId}:0`,
+    extractionContentHash: after.extractionHash, sourceEventId: after.authorityId, passageIndex: 0, locator: JSON.stringify(passage.locator) };
+  executeRead.mockResolvedValueOnce(watermark).mockResolvedValueOnce(marker)
+    .mockResolvedValueOnce({ documentaryGaps: [countyRow] }).mockResolvedValueOnce(watermark);
+  await expect(findInvestigativeGaps(scope, { kind: "county-na-blindspots" })).resolves.toMatchObject({
+    gaps: [{ evidenceId: after.evidenceId, contentHash: after.contentHash, quote: passage.text,
+      locator: passage.locator, sourceEventIds: [original.id, after.authorityId] }],
+    truncated: false
+  });
+  for (const [kind, entityType, label] of [
+    ["roster-agency-without-production", "agency", "Agency"], ["agreement-without-invoice", "agreement", "Agreement"]
+  ] as const) {
+    const authorityId = accepted.get(entityType)!;
+    executeRead.mockResolvedValueOnce(watermark).mockResolvedValueOnce(marker).mockResolvedValueOnce({
+      documentaryGaps: [{ ...after, $label: label, stableKey: `entity:ent_${entityType}`,
+        entityId: `ent_${entityType}`, entityType, canonicalLabel: "N/A", reviewState: "accepted",
+        authorityId, sourceEventId: authorityId }], producers: []
+    }).mockResolvedValueOnce(watermark);
+    await expect(findInvestigativeGaps(scope, { kind })).resolves.toMatchObject({
+      gaps: [{ evidenceId: after.evidenceId, contentHash: after.contentHash, quote: passage.text,
+        locator: passage.locator, sourceEventIds: expect.arrayContaining([original.id, authorityId, after.authorityId]) }]
+    });
+  }
+  expect(await ledger.readAll()).toEqual(events);
 });
 
 describe.runIf(Boolean(url))("Milestone 3 on pinned Helix", () => {
@@ -329,7 +512,7 @@ describe.runIf(Boolean(url))("Milestone 3 on pinned Helix", () => {
       { direction: "out", edge: "INCLUDES", toLabel: "Document" },
       { direction: "out", edge: "HAS_PASSAGE", toLabel: "Passage" }
     ] as const;
-    await expect(readInvestigativeNeighborhood(scope(), { start, hops, limit: 1 })).resolves.toEqual({
+    await expect(readInvestigativeNeighborhood(scope(), { start, hops, limit: 1 })).resolves.toMatchObject({
       truncated: false, layers: [[{ label: "Production", stableKey: "production:src_alpha:imp_alpha" }],
         [{ label: "Document", stableKey: "doc:ev_alpha" }], [{ label: "Passage", stableKey: "passage:ev_alpha:parse_alpha:0" }]]
     });
@@ -395,7 +578,7 @@ describe.runIf(Boolean(url))("Milestone 3 on pinned Helix", () => {
         start: { label: "Occurrence", stableKey: "occurrence:occ_shared" },
         hops: [{ edge: "HAS_DATE", direction: "out", toLabel: "Date" }]
       });
-      expect(datesOnOccurrence.layers).toEqual([[{ label: "Date", stableKey: "date:as_shared_1:occurred-start" }]]);
+      expect(datesOnOccurrence.layers).toMatchObject([[{ label: "Date", stableKey: "date:as_shared_1:occurred-start" }]]);
     } finally {
       input = original;
       await rebuild();

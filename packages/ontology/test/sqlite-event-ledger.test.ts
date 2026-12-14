@@ -34,6 +34,27 @@ describeEventLedgerContract("SQLiteEventLedger", {
 });
 
 describe("SQLiteEventLedger", () => {
+  it("retains global ordinals and digest when review snapshots omit processing payloads", async () => {
+    const ledger = new SQLiteEventLedger(dbPath());
+    try {
+      const first = await ledger.append(evidenceEvent("ev_first"));
+      const processing = await ledger.append({
+        type: "document.processing.state.changed",
+        version: 1,
+        streamId: "document_processing_inv_scope_test",
+        context: first.context,
+        payload: { invocationId: "inv_scope_test", state: "running", reason: "submission-started" }
+      });
+      const last = await ledger.append(evidenceEvent("ev_last"));
+      const head = ledgerWatermarkFromEvents([first, processing, last]);
+      await expect(ledger.readKnowledgeReviewSnapshot("knowledge-decision:review")).resolves.toEqual({
+        ...head, entries: [{ ordinal: 0, event: first }, { ordinal: 2, event: last }]
+      });
+    } finally {
+      ledger.close();
+    }
+  });
+
   it("validates the watermark prefix and returns only the ordered event tail", async () => {
     const ledger = new SQLiteEventLedger(dbPath());
     try {

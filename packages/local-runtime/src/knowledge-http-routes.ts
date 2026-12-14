@@ -29,7 +29,7 @@ export function createWorkspaceKnowledgeService(workspace: MountedWorkspace) {
         throw new KnowledgeCommandError(error instanceof Error ? error.message : "Stored table extraction is unavailable.");
       }
     },
-    resolveCitation: (ref, actor) => resolveKnowledgeCitation(workspace, actor, ref),
+    resolveCitation: (ref, actor, snapshot) => resolveKnowledgeCitation(workspace, actor, ref, snapshot),
     // Legacy whole-document provenance needs current policy authority, not a fabricated passage or derivative.
     authorizeEvidence: async (id, actor) => {
       const events = await workspace.ledger.readAll();

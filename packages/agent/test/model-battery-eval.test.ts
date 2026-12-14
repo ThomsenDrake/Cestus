@@ -56,17 +56,23 @@ describe("model battery phase 1", () => {
     });
     const { revision, lastEventId, logDigest } = ledgerWatermarkFromEvents([event]);
     const client = createFixtureHelixReadClient([
-      { label: WATERMARK_NODE_LABEL, row: { _db: workspaceId, stableKey: "watermark:1", revision, lastAuthorityId: lastEventId, logDigest } },
-      { label: investigativeProjectionLabel, row: { _db: workspaceId, stableKey: investigativeProjectionKey, authorityId: event.id } },
+      { label: WATERMARK_NODE_LABEL, row: { _db: workspaceId, stableKey: "watermark:1", revision, lastAuthorityId: lastEventId, logDigest,
+        sourceId: workspaceId, sourceEventId: lastEventId, authorityId: lastEventId } },
+      { label: investigativeProjectionLabel, row: { _db: workspaceId, stableKey: investigativeProjectionKey,
+        sourceId: workspaceId, sourceEventId: event.id, authorityId: event.id } },
       { label: "Document", row: { _db: workspaceId, stableKey: `doc:${planner.evidenceId}`,
         evidenceId: planner.evidenceId, sourceId: planner.evidenceId, authorityId: event.id, contentHash } }
     ]);
     const result = await readMountedSpecialistGraph({
-      graph: { client }, handle: { ledger, mountedWorkspace: {
+      graph: { client: { async executeRead<R>(batch: Parameters<typeof client.executeRead>[0]): Promise<R> {
+        if (batch.toQueryJson().includes('"documentaryGaps"'))
+          return { documentaryGaps: [], producers: [] } as R;
+        return client.executeRead<R>(batch);
+      } } }, handle: { ledger, mountedWorkspace: {
         workspaceId, paths: { derivativeRoot: "" }
       } },
       evidence: [{ evidenceId: planner.evidenceId, contentHash }], revalidate: async () => undefined,
-      readSourceArtifact: async () => bytes, exportableOnly: false, planner: true
+      readSourceArtifact: async () => bytes, exportableOnly: false, planner: true, searchText: "records"
     });
     const flat = await prepareSpecialistPrompt(planner);
     const graph = await prepareSpecialistPrompt(planner, result.findings);
@@ -241,6 +247,19 @@ describe("model battery phase 1", () => {
     }
     expect(await scorePreparedOutput(await prepareBatteryCase(timeline), JSON.stringify(timelineOutput(timeline)))).toBe("pass");
     expect(await scorePreparedOutput(await prepareBatteryCase(agree), JSON.stringify({ candidates: [] }))).toBe("pass");
+    const m4Timeline = dev.find(entry => entry.id === "dev-m4-cited-date-chain");
+    const m4Conflict = dev.find(entry => entry.id === "dev-m4-workbook-discrepancy");
+    if (m4Timeline?.kind !== "timeline-builder" || m4Conflict?.kind !== "contradiction-finder") throw new Error("missing M4 cases");
+    expect(await scorePreparedOutput(await prepareBatteryCase(m4Timeline), JSON.stringify(timelineOutput(m4Timeline)))).toBe("pass");
+    const evidenceIds = [m4Conflict.left.evidenceId, m4Conflict.right.evidenceId];
+    expect(await scorePreparedOutput(await prepareBatteryCase(m4Conflict), JSON.stringify({ candidates: [{
+      candidateId: "contradiction_m4_roster", comparedSourceRefs: evidenceIds, evidenceIds,
+      evidenceContentHashes: evidenceIds.map(evidenceContentHash), assertionIds: [], timelineItemIds: [], prrEventRefs: [],
+      category: "quantitative-conflict", confidence: 0.8, confidenceCaveat: "The rosters may describe different selections.",
+      rationale: "The two rosters list different counts for District 2.", uncertaintyRefs: evidenceIds,
+      alternativeExplanations: ["A later roster may contain additional rows."],
+      requestedFollowupEvidence: ["Obtain the row inclusion criteria for each roster."], requiredReviewerAction: "review"
+    }] }))).toBe("pass");
   });
 
   it("scores specialist cases through the production workflows without a network call", async () => {
@@ -315,6 +334,18 @@ describe("model battery phase 1", () => {
       });
       expect(reportScore.modelInvoked).toBe(true);
       expect(reportScore.handoffStatus).toBe("ready-for-review");
+      const m4Report = dev.find(entry => entry.id === "dev-m4-county-coverage");
+      if (m4Report?.kind !== "report-builder") throw new Error("missing M4 report case");
+      const m4ReportScore = await scoreThroughProductionWorkflow({
+        entry: m4Report, model: "mistral-large-4", env: {},
+        fetchImpl: local(JSON.stringify({
+          reportPacketId: "packet_m4_coverage", outlineRefs: [], draftSectionRefs: [], citationMapRefs: [],
+          includedEvidenceIds: ["ev_m4_county_roster"], excludedEvidenceIds: ["ev_m4_held_appendix"],
+          governancePolicyRefs: [], sensitiveOptInRequirements: [], legalReviewFlags: [],
+          exportPublicationApprovalRefs: [], packetSummary: "The roster leaves county coverage unresolved."
+        }))
+      });
+      expect(m4ReportScore.handoffStatus).toBe("ready-for-review");
       expect(network).toBe(0);
     } finally {
       globalThis.fetch = originalFetch;

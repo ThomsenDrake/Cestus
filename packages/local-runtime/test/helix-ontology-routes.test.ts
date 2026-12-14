@@ -88,6 +88,40 @@ describe("Helix-backed ontology HTTP routes (Milestone 2)", () => {
     expect(body.diagnostics[0].code).toBe("ledger-unavailable");
   });
 
+  it("refuses a projection sync while another process holds the workspace projection lock", async () => {
+    const { dir, rootDir } = createTestWorkspace("cestus-helix-sync-lock-");
+    const transport = new InMemoryHelixGraphTransport();
+    const watermarkRead = vi.spyOn(transport, "findNodesByLabel");
+    activeHandler = createLocalRuntimeHttpHandler({
+      config: resolveLocalRuntimeConfig({
+        cwd: dir,
+        env: {
+          CESTUS_LOCAL_STORAGE: "portable-workspace",
+          CESTUS_WORKSPACE_ROOT: rootDir,
+          CESTUS_LOCAL_AUTH_TOKEN: "synthetic-token",
+          CESTUS_HELIX_URL: "http://127.0.0.1:6969"
+        }
+      }),
+      actor: { id: "operator_m2", kind: "human", label: "M2 Investigator" },
+      helixTransportForTest: transport
+    });
+    const lockDir = join(rootDir, "projections", ".helix-rebuild.lock");
+    mkdirSync(lockDir);
+    const sync = () => activeHandler!({
+      method: "POST",
+      url: "/api/ontology/sync",
+      headers: { authorization: "Bearer synthetic-token" }
+    });
+
+    const blocked = await sync();
+    expect(JSON.parse(blocked.body)).toMatchObject({
+      helixSync: { ok: false, stale: true, message: expect.stringContaining("Another Helix projection write") }
+    });
+    expect(watermarkRead).not.toHaveBeenCalled();
+    rmSync(lockDir, { recursive: true });
+    expect(JSON.parse((await sync()).body)).toMatchObject({ helixSync: { ok: true, stale: false } });
+  });
+
   it("ingests a document into Helix, serves it from /api/ontology/workspace, fails closed when Helix stops, and rebuilds identically", async () => {
     const { dir, rootDir, sourceRoot, sampleText } = createTestWorkspace("cestus-helix-route-");
     let duringGraphRead: (() => Promise<void>) | undefined;
@@ -309,11 +343,17 @@ describe("Helix-backed ontology HTTP routes (Milestone 2)", () => {
       action: "propose", proposals: [proposal] })).toMatchObject({ helixSync: { ok: true } });
     const queue = await api("/api/ontology/knowledge");
     const readTail = vi.spyOn(SQLiteEventLedger.prototype, "readTail");
+    const readAll = vi.spyOn(SQLiteEventLedger.prototype, "readAll");
     expect(await api("/api/ontology/commands", { decisionId: "accept_facility", expectedRevision: queue.revision,
       action: "review", reviews: [{ assertionId: proposal.assertionId, proposalEventId: queue.proposals[0].proposalEventId,
         action: "accept", rationale: "Verified literal facility name.", entityId: "ent_facility" }]
     })).toMatchObject({ helixSync: { ok: true } });
     expect(readTail).toHaveBeenCalledWith(queue.revision, expect.any(Object));
+    const tails: Awaited<ReturnType<SQLiteEventLedger["readTail"]>>[] =
+      await Promise.all(readTail.mock.results.map(result => result.value));
+    expect(tails.some(tail => tail.events.some(event => event.type === "knowledge.reviewed"))).toBe(true);
+    expect(readAll).not.toHaveBeenCalled();
+    readAll.mockRestore();
     readTail.mockRestore();
     const fullAuthorityRead = vi.spyOn(KnowledgeService.prototype, "read");
     const accepted = await api("/api/ontology/knowledge");
@@ -648,6 +688,8 @@ describe.runIf(Boolean(liveHelixUrl))("Milestone 2 live HelixDB end-to-end", () 
     })).toMatchObject({ helixSync: { ok: true, stale: false } });
     const reviewQueue = await api("/api/ontology/knowledge");
     const dependencyRead = vi.spyOn(SQLiteEventLedger.prototype, "readProjectionDependencies");
+    const deltaWrite = vi.spyOn(HttpHelixGraphTransport.prototype, "insertNewDelta");
+    const nodeGroups = vi.spyOn(HttpHelixGraphTransport.prototype, "findNodeGroups");
     const reviewStarted = performance.now();
     const committed = await api("/api/ontology/commands", { decisionId: "accept_live_date", expectedRevision: reviewQueue.revision,
       action: "review", reviews: [{ assertionId: proposal.assertionId,
@@ -657,6 +699,14 @@ describe.runIf(Boolean(liveHelixUrl))("Milestone 2 live HelixDB end-to-end", () 
     const reviewWriteThroughMs = performance.now() - reviewStarted;
     expect(dependencyRead).toHaveBeenCalled();
     dependencyRead.mockRestore();
+    expect(deltaWrite).toHaveBeenCalledTimes(1);
+    expect(nodeGroups).toHaveBeenCalledWith(dbName, [
+      { label: WATERMARK_NODE_LABEL },
+      expect.objectContaining({ label: "InvestigativeProjection" })
+    ]);
+    nodeGroups.mockRestore();
+    expect(await deltaWrite.mock.results[0]?.value).toMatchObject({ nodes: expect.any(Array), edges: expect.any(Array) });
+    deltaWrite.mockRestore();
     expect(committed).toMatchObject({ events: [expect.objectContaining({ type: "knowledge.reviewed" })], helixSync: { ok: true, stale: false } });
     expect((await api("/api/ontology/knowledge")).proposals).toContainEqual(
       expect.objectContaining({ assertionId: proposal.assertionId, reviewState: "accepted" }));
