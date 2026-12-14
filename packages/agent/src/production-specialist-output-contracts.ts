@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { knowledgeTimeSchema } from "../../ontology/src/knowledge-dates.js";
 import { assertAgentSecretSafeText } from "./secret-safety.js";
 import type { AgentSpecialistRunType } from "./specialists.js";
 
@@ -392,7 +393,7 @@ const timelineBuilderSourcedTimelineOutputSchema = z.object({
       if (value.precision !== "range") {
         ctx.addIssue({ code: "custom", message: "timeline date range requires range precision" });
       }
-      if (value.dateRange.start > value.dateRange.end) {
+      if (!knowledgeTimeSchema.safeParse({ ...value.dateRange, uncertain: false }).success) {
         ctx.addIssue({ code: "custom", message: "timeline date range must be ordered" });
       }
     }

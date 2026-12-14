@@ -8,6 +8,7 @@ import {
   readInvestigativeNeighborhood, searchInvestigativePassages, type InvestigativeReadScope
 } from "../../ontology/src/helix-investigation.js";
 import { ledgerWatermarkFromEvents } from "../../ontology/src/helix-watermark.js";
+import { knowledgeTimeSchema } from "../../ontology/src/knowledge-dates.js";
 import type { LocalRuntimeHandle } from "./runtime-factory.js";
 
 export interface MountedSpecialistGraph {
@@ -224,7 +225,7 @@ export async function readMountedSpecialistGraph(input: {
     times.set(key, group);
   }
   for (const [stableKey, { assertionId, time, start, end }] of times) {
-    if (!start || (time.end !== undefined && (!end || time.start > time.end))) {
+    if (!start || (time.end !== undefined && !end) || !knowledgeTimeSchema.safeParse(time).success) {
       if (start) incompleteDateEvidenceIds.add(start.evidenceId);
       if (end) incompleteDateEvidenceIds.add(end.evidenceId);
       continue;
