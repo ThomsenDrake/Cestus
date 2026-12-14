@@ -1,8 +1,4 @@
-import {
-  validateKnowledgeEvent,
-  type KnowledgeEvent,
-  type KnowledgeEventOf
-} from "../../ontology/src/contracts.js";
+import type { KnowledgeEvent, KnowledgeEventOf } from "../../ontology/src/contracts.js";
 import {
   containsCredentialShapedEvidenceText,
   evaluateEvidenceProposalEligibility
@@ -128,8 +124,8 @@ export function buildEvidenceItem(rawEvents: readonly unknown[], evidenceId: str
 }
 
 function projectEvidence(rawEvents: readonly unknown[], onlyEvidenceId?: string): EvidenceWorkspaceDto {
-  const projection = buildIngestionProjection(rawEvents);
-  const events = validKnowledgeEvents(rawEvents);
+  const events: KnowledgeEvent[] = [];
+  const projection = buildIngestionProjection(rawEvents, event => events.push(event));
   const governance = buildGovernanceProjection(events);
   const evidenceIds = new Set(onlyEvidenceId !== undefined ? [onlyEvidenceId] : [
     ...projection.evidenceById.keys(),
@@ -439,17 +435,6 @@ function diagnosticsForSource(
       message: diagnostic.message
     }))
     .sort((left, right) => compareCodeUnits(left.diagnosticId, right.diagnosticId));
-}
-
-function validKnowledgeEvents(rawEvents: readonly unknown[]): KnowledgeEvent[] {
-  const events: KnowledgeEvent[] = [];
-  for (const rawEvent of rawEvents) {
-    const result = validateKnowledgeEvent(rawEvent);
-    if (result.success) {
-      events.push(result.data);
-    }
-  }
-  return events;
 }
 
 function sourceCollectionsForLinks(
