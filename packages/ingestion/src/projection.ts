@@ -117,7 +117,7 @@ export interface IngestionProjection {
   diagnosticsBySourceCollectionId: Map<string, string[]>;
 }
 
-export function buildIngestionProjection(events: readonly unknown[]): IngestionProjection {
+export function buildIngestionProjection(events: readonly unknown[], onValidatedEvent?: (event: KnowledgeEvent) => void): IngestionProjection {
   const projection: IngestionProjection = {
     sources: new Map(),
     scans: new Map(),
@@ -159,6 +159,7 @@ export function buildIngestionProjection(events: readonly unknown[]): IngestionP
     }
 
     const event = eventResult.data;
+    onValidatedEvent?.(event);
 
     switch (event.type) {
       case "ingestion.source.registered":
