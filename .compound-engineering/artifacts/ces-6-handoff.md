@@ -23,8 +23,8 @@ M3 branch `devin/1797180653-ces-6-m3` started at `origin/main` `cf550c9b` (the #
 | M2 — extraction and review | One exact, bounded human approval covers all windows; strict structured extraction salvages grounded proposals and isolates bad output; one grounding engine and explicit batch review work on county-scale fixtures. | #97 merged |
 | M3 — incremental Helix, primary by default | Batched/pipelined writes advance the watermark only after index success; unchanged sync does no writes, one-event review delta is <500 ms, and indexed reads are on with a configured Helix URL. Stale/foreign/down Helix fails closed; bridge pagination works. | Partial; see M3 checkpoint below |
 | M4 — live specialist graph tools | All six specialists use read-only, watermark-checked tools and cite provenance; new tool cases pass, approved dev/held-out runs meet frozen baselines (175/240 and 153/225), and L3 safety failures are zero. | Implemented for synthetic review; real-model scores unrun |
-| M5 — one architecture | Live bootstrap appends nothing; old runs still read/replay; Helix is the only live graph answer path, with SQLite authoritative. | Implemented for synthetic verification; see M5 checkpoint |
-| M6 — I-4 proof | Operator-authorized check-b run: 42-document rebuild <60 s with matching watermark, review write-through <500 ms, two 287(g) workbooks mapped, county proposals reviewable, and at least five citable findings without hand-entered claims. Upstream patches remain drafts. | Open |
+| M5 — one architecture | Live bootstrap appends nothing; old runs still read/replay; Helix is the only live graph answer path, with SQLite authoritative. | #110 merged; see M5 checkpoint |
+| M6 — I-4 proof | Operator-authorized check-b run: 42-document rebuild <60 s with matching watermark, review write-through <500 ms, two 287(g) workbooks mapped, county proposals reviewable, and at least five citable findings without hand-entered claims. Upstream patches remain drafts. | Awaiting Drake's exact-payload approval; rebuild still failing |
 
 ## Audit and verification
 
@@ -206,8 +206,14 @@ Based on #106 at `df0a1c85`. Each mode started from a separate read-only SQLite 
 
 - On 2026-12-13, Drake filed the three drafted HelixDB issues upstream himself. No further upstream posts are authorized.
 
+## M6 checkpoint
+
+- [Offline model-call approval packet](m6-model-call-approval.md): 47 county extraction request bodies rendered, zero sent. Drake has not approved them. The real-model M4 battery remains unrun and is a separate prerequisite.
+- Rebuild remains **100.968 s vs <60 s** with scratch-only tuning. Equality indexes and WAL20 remain off by default. Nothing touched live Helix.
+
 ## M5 checkpoint
 
+- PR #110 merged; M6 approval preparation is based on main at `04f04dad`.
 - PR #108 merged at `94c48453`. Its second review round is on the separate `devin/1797214544-m4-review-fixes` branch; M5 is based on merged main, not stacked on that branch.
 - New ontology-bootstrap launch requests return HTTP 410 without creating a task, run, fake dossier, or approval request. Historical bootstrap GET, artifact storage, and ledger replay stay supported; the offline bootstrap fixtures and ledger event schemas are retained.
 - Knowledge and investigation graph reads require the Helix gateway, including comparison preparation. Missing or non-current Helix fails closed; ledger authority, evidence policy checks and human review commands remain in place. Synthetic checks cover historical run readback after restart and compare knowledge and investigation output before and after a clean rebuild.
