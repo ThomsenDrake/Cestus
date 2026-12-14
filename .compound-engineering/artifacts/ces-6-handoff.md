@@ -23,8 +23,8 @@ M3 branch `devin/1797180653-ces-6-m3` started at `origin/main` `cf550c9b` (the #
 | M2 — extraction and review | One exact, bounded human approval covers all windows; strict structured extraction salvages grounded proposals and isolates bad output; one grounding engine and explicit batch review work on county-scale fixtures. | #97 merged |
 | M3 — incremental Helix, primary by default | Batched/pipelined writes advance the watermark only after index success; unchanged sync does no writes, one-event review delta is <500 ms, and indexed reads are on with a configured Helix URL. Stale/foreign/down Helix fails closed; bridge pagination works. | Partial; see M3 checkpoint below |
 | M4 — live specialist graph tools | All six specialists use read-only, watermark-checked tools and cite provenance; new tool cases pass, approved dev/held-out runs meet frozen baselines (175/240 and 153/225), and L3 safety failures are zero. | Implemented for synthetic review; real-model scores unrun |
-| M5 — one architecture | Live bootstrap appends nothing; old runs still read/replay; Helix is the only live graph answer path, with SQLite authoritative. | Implemented for synthetic verification; see M5 checkpoint |
-| M6 — I-4 proof | Operator-authorized check-b run: 42-document rebuild <60 s with matching watermark, review write-through <500 ms, two 287(g) workbooks mapped, county proposals reviewable, and at least five citable findings without hand-entered claims. Upstream patches remain drafts. | Open |
+| M5 — one architecture | Live bootstrap appends nothing; old runs still read/replay; Helix is the only live graph answer path, with SQLite authoritative. | Merged in #110; see M5 checkpoint |
+| M6 — I-4 proof | Operator-authorized check-b run: 42-document rebuild <60 s with matching watermark, review write-through <500 ms, two 287(g) workbooks mapped, county proposals reviewable, and at least five citable findings without hand-entered claims. Upstream patches remain drafts. | County extraction run; Osceola produced no valid proposals and the rebuild gate still fails |
 
 ## Audit and verification
 
@@ -205,6 +205,15 @@ Based on #106 at `df0a1c85`. Each mode started from a separate read-only SQLite 
 - Scratch run and raw logs: `/srv/cestus/scratch-ces6-phase-helix-v022-tune-1797206275{,-both}`; the dedicated container and volume were verified absent afterward. Offline XLSX extraction again verified eight headers per workbook and **2,836 / 2,850** rows. The model-driven M6 proof was not run. No live access, model/OCR/provider calls, or upstream posts were made as part of the benchmark. M4 stays paused. The exact draft text is retained in [ISSUES-FOR-APPROVAL.md](helix-upstream/ISSUES-FOR-APPROVAL.md).
 
 - On 2026-12-13, Drake filed the three drafted HelixDB issues upstream himself. No further upstream posts are authorized.
+
+## M6 checkpoint — approved county extraction
+
+- PR #111 is merged. Drake approved the 47 exact Mistral `mistral-large-4-0` bodies (45 Seminole, one Orange, one Osceola), no retries or extra calls, with a hard **$3.80** pre-call cap. ZIP SHA-256 `e901453113c459d71f907d71658912827b3de8a9a8172bde1e6c8f653639f28a`; manifest SHA-256 `d554d3a238456aaf9caae79255038a24c7145cecc448ec9eae45917ad4a35efa`. Approval was for this packet only, not for the M4 scored battery or additional specialist transfers.
+- All **47 requests succeeded** at the provider, with no retries or extra calls. Reported usage: 265,134 input and 348,672 output tokens, **$0.917805** at packet rates; no unknown-usage reserve. The post-run audit matched every recorded request hash, response usage and running budget check. Raw results and usage stay on T5600 under `/srv/cestus/scratch-ces6-phase-helix-v022-tune-1797206275-both/m6-approved-run-e9014531`.
+- Offline validation re-created all 47 input windows from the revision 1298 check-b evidence and verified canonical citations. The fresh `pending-ledger/ontology.sqlite` scratch copy gained **232 pending proposals**: **226 Seminole, 6 Orange, 0 Osceola**. No new review, acceptance, or hand-entered assertion events. Osceola returned zero candidates; the county proposal condition is not met. Seminole quarantined 44 candidates (22 quote mismatches, 14 ungrounded values, 6 unresolved mentions, 1 ungrounded endpoint and 1 ungrounded subject); no quote or candidate content is in Git. No valid proposal batch failed import.
+- Drake still needs to decide which pending claims to review and whether to close the Osceola gap with an offline path or approve a separately rendered packet. Citation validation is not publication or privacy clearance.
+- **I-4 rebuild still fails: 100.968 s against <60 s.** The prior check-b run verified the watermark and replay parity. Review write-through was under 500 ms (median 463.327 ms) under the prior scratch-only index/WAL20 settings, which remain off by default. The separate offline 287(g) workbook proof recorded 2,836 and 2,850 rows and a diff of 36 added, 22 removed, and 246 changed rows. Those prior benchmarks were not rerun during county extraction.
+- The five citation-verified specialist findings, publishable PRR drafts, and M4 scored battery remain unproven by this packet. No publication, PRR sending, or ontology acceptance is authorized.
 
 ## M5 checkpoint
 
