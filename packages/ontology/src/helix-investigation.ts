@@ -1,6 +1,7 @@
 import { g, NodeRef, Order, Predicate, readBatch, sub, type ReadBatch, type Traversal } from "@helix-db/helix-db";
+import { isDeepStrictEqual } from "node:util";
 import {
-  isValidContentHash, sha256ContentHash, storedNodesFromReadRows, type ContentHash, type HelixReadClient, type StoredHelixNode
+  isValidContentHash, searchNodeTextIndex, sha256ContentHash, storedNodesFromReadRows, type ContentHash, type HelixReadClient, type StoredHelixNode
 } from "../../helix-contrib/src/index.js";
 import type { KnowledgeEvent } from "./contracts.js";
 import { containsCredentialShapedEvidenceText } from "./evidence-service.js";
@@ -10,12 +11,14 @@ import { buildGraphProjection } from "./graph-projection.js";
 import type { ReadOnlyBlobStore } from "./helix-adapter.js";
 import { bridgeKinds, investigativeBridgeLabel, investigativeProjectionKey, investigativeProjectionLabel, mentionBridgeKind,
   normalizeBridgeValue, quoteNamesBridge, type BridgeKind } from "./helix-bridge.js";
+import { helixPassageStableKey } from "./helix-knowledge-replay.js";
 import { CESTUS_HELIX_ALLOWLIST } from "./helix-schema.js";
 import { assertHelixWatermarkCurrent, ledgerWatermarkFromEvents, readHelixWatermark } from "./helix-watermark.js";
 import { projectIngestionProducers } from "./ingestion-producer.js";
 import type { KnowledgeCitation } from "./knowledge-contracts.js";
 import { matchGroundedValue, usesUSDateOrder } from "./knowledge-grounding.js";
 import type { ReviewedKnowledgeProposal } from "./knowledge-projection.js";
+import { diffTabularSnapshots, tabularSheetFromArtifact } from "./knowledge-table.js";
 
 type Nodes = Traversal<"nodes", "read">;
 type Edges = Traversal<"edges", "read">;
@@ -61,7 +64,8 @@ async function currentRead<T>(scope: InvestigativeReadScope, run: (events: reado
   const events = await scope.readEvents();
   await scope.authorizeLocalRead(events);
   const head = ledgerWatermarkFromEvents(events);
-  const watermark = await readHelixWatermark(scope.client, scope.databaseName);
+  const readWatermark = () => readHelixWatermark(scope.client, scope.databaseName, { requireProvenance: true });
+  const watermark = await readWatermark();
   const projectionEvents = scope.allowAgentLedgerTail && watermark && watermark.revision > 0 &&
     watermark.revision < events.length && events.slice(watermark.revision).every(event => event.type.startsWith("agent."))
     ? events.slice(0, watermark.revision) : events;
@@ -71,10 +75,12 @@ async function currentRead<T>(scope: InvestigativeReadScope, run: (events: reado
   const marker = readBatch().varAs("marker", graph.start(investigativeProjectionLabel)
     .has("stableKey", investigativeProjectionKey).limit(2).valueMap()).returning(["marker"]);
   const markers = decode(await scope.client.executeRead(marker), "marker", scope, investigativeProjectionLabel, 2);
-  if (markers.length !== 1 || markers[0]!.properties.authorityId !== events[0]?.id)
+  const firstEventId = events[0]?.id;
+  if (!firstEventId || markers.length !== 1 || markers[0]!.properties.authorityId !== firstEventId ||
+      markers[0]!.properties.sourceEventId !== firstEventId || markers[0]!.properties.sourceId !== scope.databaseName)
     throw new Error("Investigative projection is not initialized; sync the ledger before querying.");
   const result = await run(events, graph);
-  assertHelixWatermarkCurrent(scope.databaseName, projectionHead, await readHelixWatermark(scope.client, scope.databaseName));
+  assertHelixWatermarkCurrent(scope.databaseName, projectionHead, await readWatermark());
   const current = await scope.readEvents();
   await scope.authorizeLocalRead(current);
   assertHelixWatermarkCurrent(scope.databaseName, ledgerWatermarkFromEvents(current), {
@@ -86,7 +92,9 @@ async function currentRead<T>(scope: InvestigativeReadScope, run: (events: reado
 function scopedGraph(databaseName: string, events: readonly KnowledgeEvent[]) {
   const governance = buildGovernanceProjection(events);
   const hidden = [...governance.evidenceGovernance.values()]
-    .filter(state => state.quarantined || state.tombstoned).map(state => state.evidenceId);
+    .filter(state => state.quarantined || state.tombstoned || state.currentTags.get("credential_risk")?.status === "active")
+    .map(state => state.evidenceId);
+  for (const event of events) if (event.type === "evidence.redaction.applied") hidden.push(event.payload.evidenceId);
   const visible = Predicate.not(Predicate.isIn("sourceId", hidden));
   const nodes = (start: Nodes): Nodes => {
     const scoped = start.has("_db", databaseName);
@@ -97,8 +105,9 @@ function scopedGraph(databaseName: string, events: readonly KnowledgeEvent[]) {
     return hidden.length ? scoped.where(visible) : scoped;
   };
   const relationshipEdges = new Set(["RELATES_TO", "paid", "awarded", "employed_by", "owns", "associated_with"]);
-  const hop = (start: Nodes, direction: "out" | "in", label: string) => {
+  const hop = (start: Nodes, direction: "out" | "in", label: string, evidence?: Predicate) => {
     let next = edges(direction === "out" ? start.outE(label) : start.inE(label));
+    if (evidence) next = next.where(evidence);
     if (relationshipEdges.has(label)) next = next.edgeHas("reviewState", "accepted");
     return nodes(direction === "out" ? next.outN() : next.inN());
   };
@@ -114,6 +123,85 @@ function decode(rows: Record<string, unknown>, binding: string, scope: Investiga
       throw new Error("Helix result is outside the requested graph scope.");
   }
   return nodes;
+}
+
+export async function searchInvestigativePassages(scope: InvestigativeReadScope, query: {
+  readonly text: string;
+  readonly evidenceId?: string;
+  readonly limit?: number;
+}) {
+  const limit = limitFor(query.limit);
+  if (!query.text.trim() || query.text.length > 500) throw new Error("Invalid passage search query.");
+  return currentRead(scope, async (events, graph) => {
+    const selected = new Set(scope.evidenceIds);
+    if (scope.evidenceIds === undefined || selected.size > 100 ||
+        (query.evidenceId !== undefined && !selected.has(query.evidenceId)))
+      throw new Error("Passage search requires a bounded selected evidence scope.");
+    const permits = (id: string) => selected.has(id) && !graph.hidden.has(id) &&
+      (query.evidenceId === undefined || query.evidenceId === id);
+    const originals = new Map<string, Extract<KnowledgeEvent, { type: "evidence.ingested" }>>();
+    const latest = new Map<string, Extract<KnowledgeEvent, { type: "ingestion.parse.completed" }>>();
+    const terminal = new Map<string, Extract<KnowledgeEvent, { type: "ingestion.parse.completed" }>>();
+    for (const event of events) {
+      if (event.type === "evidence.ingested" && permits(event.payload.evidenceId))
+        originals.set(event.payload.evidenceId, event);
+      if ((event.type === "ingestion.parse.completed" || event.type === "ingestion.parse.failed") && permits(event.payload.evidenceId)) {
+        const key = JSON.stringify([event.payload.evidenceId, event.payload.parseJobId]);
+        terminal.delete(key);
+        if (event.type === "ingestion.parse.completed") terminal.set(key, event);
+      }
+    }
+    for (const event of terminal.values()) latest.set(event.payload.evidenceId, event);
+    if (!latest.size) return { hits: [], truncated: false };
+    const ranked = await searchNodeTextIndex(scope.client, {
+      label: "Passage", property: "text", tenantValue: scope.databaseName, queryText: query.text,
+      k: limit + 1, binding: "passages",
+      candidates: { property: "extractionId", values: [...new Set([...latest.values()].map(event => event.payload.parseJobId))] },
+      properties: ["evidenceId", "sourceId", "contentHash", "extractionId", "extractionContentHash", "authorityId", "passageIndex", "locator"]
+    });
+    if (ranked.length > limit + 1) throw new Error("Invalid bounded Helix passage result.");
+    const hits = [];
+    let omitted = false;
+    for (const { node, score } of ranked) {
+      const { evidenceId, sourceId, contentHash, extractionId, extractionContentHash, authorityId, passageIndex, locator } = node.properties;
+      const original = typeof evidenceId === "string" ? originals.get(evidenceId) : undefined;
+      const extraction = typeof evidenceId === "string" ? latest.get(evidenceId) : undefined;
+      if (node.label !== "Passage" || node.properties._db !== scope.databaseName || !original || !extraction ||
+          typeof evidenceId !== "string" || sourceId !== evidenceId || contentHash !== original.payload.contentHash ||
+          typeof contentHash !== "string" || !isValidContentHash(contentHash) ||
+          extractionId !== extraction.payload.parseJobId || extractionContentHash !== extraction.payload.outputHash ||
+          typeof extractionContentHash !== "string" || !isValidContentHash(extractionContentHash) ||
+          extraction.payload.outputMediaType !== extractionMediaType || authorityId !== extraction.id ||
+          typeof passageIndex !== "number" || !Number.isSafeInteger(passageIndex) || passageIndex < 0 ||
+          node.stableKey !== helixPassageStableKey(evidenceId, extractionId, passageIndex))
+        throw new Error("Helix passage has no current selected evidence provenance.");
+      if (hits.length === limit) {
+        omitted = true;
+        continue;
+      }
+      const [bytes, derivative] = await Promise.all([
+        scope.blobStore.get(contentHash), scope.derivativeStore.get(extractionContentHash)
+      ]);
+      if (sha256ContentHash(bytes) !== contentHash || sha256ContentHash(derivative) !== extractionContentHash)
+        throw new Error("Helix passage bytes do not match canonical hashes.");
+      const artifact = extractionArtifactSchema.parse(JSON.parse(derivative.toString("utf8")));
+      const passage = artifact.passages[passageIndex];
+      if (!passage || artifact.evidenceId !== evidenceId || artifact.extractionId !== extractionId ||
+          artifact.sourceContentHash !== contentHash || JSON.stringify(passage.locator) !== locator ||
+          passage.text !== node.properties.text || containsCredentialShapedEvidenceText(artifact.text) ||
+          containsCredentialShapedEvidenceText(passage.text))
+        throw new Error("Helix passage does not match a safe canonical passage.");
+      if (passage.text.length > 2_000) {
+        omitted = true;
+        continue;
+      }
+      hits.push({
+        passageId: node.stableKey, score, evidenceId, contentHash, extractionId,
+        quote: passage.text, locator: passage.locator, sourceEventIds: [original.id, extraction.id]
+      });
+    }
+    return { hits, truncated: omitted };
+  });
 }
 
 export async function findCrossAgencyBridges(scope: InvestigativeReadScope, query: {
@@ -352,6 +440,109 @@ export interface InvestigativeHop {
   readonly toLabel: string;
 }
 
+type NeighborhoodCitation = {
+  readonly sourceEventIds: readonly string[];
+  readonly evidenceId?: string;
+  readonly contentHash?: ContentHash;
+  readonly locator?: KnowledgeCitation["locator"];
+};
+
+const neighborhoodProperties = new Set([
+  "name", "producerAgencyId", "sourceCollectionId", "importBatchId", "entityId", "entityType",
+  "canonicalLabel", "date", "role", "occurrenceId", "assertionId", "caseId", "evidenceId",
+  "extractionId", "passageIndex", "mediaType"
+]);
+
+async function verifyNeighborhoodReference(scope: InvestigativeReadScope, events: readonly KnowledgeEvent[], ref: KnowledgeCitation) {
+  const original = events.find(event => event.type === "evidence.ingested" &&
+    event.payload.evidenceId === ref.evidenceId && event.payload.contentHash === ref.sourceContentHash);
+  const parse = events.find(event => event.type === "ingestion.parse.completed" &&
+    event.payload.evidenceId === ref.evidenceId && event.payload.parseJobId === ref.extractionId &&
+    event.payload.outputHash === ref.extractionContentHash && event.payload.outputMediaType === extractionMediaType);
+  if (!original || !parse || ref.provenanceEventIds.length !== 2 ||
+      !ref.provenanceEventIds.includes(original.id) || !ref.provenanceEventIds.includes(parse.id) ||
+      !isValidContentHash(ref.extractionContentHash))
+    throw new Error("Neighborhood citation lacks canonical extraction provenance.");
+  const bytes = await scope.derivativeStore.get(ref.extractionContentHash);
+  if (sha256ContentHash(bytes) !== ref.extractionContentHash) throw new Error("Neighborhood extraction hash changed.");
+  const artifact = extractionArtifactSchema.parse(JSON.parse(bytes.toString("utf8")));
+  const passage = artifact.passages[ref.passageIndex];
+  if (!passage || artifact.evidenceId !== ref.evidenceId || artifact.sourceContentHash !== ref.sourceContentHash ||
+      artifact.extractionId !== ref.extractionId || !isDeepStrictEqual(passage.locator, ref.locator) ||
+      !passage.text.includes(ref.quote) || containsCredentialShapedEvidenceText(artifact.text) ||
+      containsCredentialShapedEvidenceText(passage.text))
+    throw new Error("Neighborhood citation does not match a safe canonical passage.");
+  return [original.id, parse.id];
+}
+
+async function citeNeighborhoodNode(scope: InvestigativeReadScope, events: readonly KnowledgeEvent[],
+  row: StoredHelixNode, hidden: ReadonlySet<string>) {
+  const { sourceId, contentHash, authorityId, sourceEventId, locator } = row.properties;
+  const authority = events.find(event => event.id === authorityId);
+  if (!authority || typeof sourceId !== "string" || (sourceEventId !== undefined && sourceEventId !== authorityId))
+    throw new Error("Neighborhood node has no ledger authority.");
+  let citation: NeighborhoodCitation;
+  let quote: string | undefined;
+  let citedEvents: readonly string[] = [];
+  if (typeof contentHash === "string" && isValidContentHash(contentHash)) {
+    const original = events.find(event => event.type === "evidence.ingested" &&
+      event.payload.evidenceId === sourceId && event.payload.contentHash === contentHash);
+    if (!original || hidden.has(sourceId) || sha256ContentHash(await scope.blobStore.get(contentHash)) !== contentHash)
+      throw new Error("Neighborhood evidence does not match the ledger.");
+    let verifiedLocator: KnowledgeCitation["locator"] | undefined;
+    if (row.label === "Passage") {
+      const { extractionId, extractionContentHash, passageIndex } = row.properties;
+      if (authority.type !== "ingestion.parse.completed" || authority.payload.evidenceId !== sourceId ||
+          authority.payload.parseJobId !== extractionId || authority.payload.outputHash !== extractionContentHash ||
+          authority.payload.outputMediaType !== extractionMediaType ||
+          typeof extractionContentHash !== "string" || !isValidContentHash(extractionContentHash) ||
+          typeof passageIndex !== "number" || !Number.isSafeInteger(passageIndex) ||
+          row.stableKey !== helixPassageStableKey(sourceId, authority.payload.parseJobId, passageIndex))
+        throw new Error("Neighborhood passage authority does not match the ledger.");
+      const bytes = await scope.derivativeStore.get(extractionContentHash);
+      if (sha256ContentHash(bytes) !== extractionContentHash) throw new Error("Neighborhood extraction hash changed.");
+      const artifact = extractionArtifactSchema.parse(JSON.parse(bytes.toString("utf8")));
+      const passage = artifact.passages[passageIndex];
+      if (!passage || artifact.evidenceId !== sourceId || artifact.sourceContentHash !== contentHash ||
+          artifact.extractionId !== extractionId || JSON.stringify(passage.locator) !== locator ||
+          containsCredentialShapedEvidenceText(artifact.text) || containsCredentialShapedEvidenceText(passage.text))
+        throw new Error("Neighborhood passage locator does not match the extraction.");
+      verifiedLocator = passage.locator;
+      if (passage.text.length <= 2_000 && !containsCredentialShapedEvidenceText(passage.text))
+        quote = passage.text;
+    } else if (row.label === "Date") {
+      const proposal = buildGraphProjection(events).knowledge.proposals.find(item =>
+        item.workspaceId === scope.workspaceId && item.reviewState === "accepted" &&
+        item.history.findLast(entry => entry.action === "accept")?.eventId === authorityId);
+      const date = row.properties.date;
+      const role = row.properties.role;
+      const supporting = proposal?.evidence.find((item, index) => typeof role === "string" && typeof date === "string" &&
+        item.evidenceId === sourceId && item.sourceContentHash === contentHash && JSON.stringify(item.locator) === locator &&
+        bridgeValue(proposal, role, item, index, usesUSDateOrder(events, scope.workspaceId, authority.id))?.value === date);
+      if (!proposal || !supporting || row.stableKey !== `date:${proposal.assertionId}:${role}`)
+        throw new Error("Neighborhood date does not match an accepted cited date.");
+      citedEvents = [proposal.proposalEventId, ...await verifyNeighborhoodReference(scope, events, supporting)];
+      verifiedLocator = supporting.locator;
+      if (supporting.quote.length <= 2_000 && !containsCredentialShapedEvidenceText(supporting.quote))
+        quote = supporting.quote;
+    }
+    citation = { evidenceId: sourceId, contentHash, sourceEventIds: [...new Set([original.id, authority.id, ...citedEvents])],
+      ...(verifiedLocator === undefined ? {} : { locator: verifiedLocator }) };
+  } else {
+    if (scope.evidenceIds !== undefined || sourceEventId !== authorityId)
+      throw new Error("Neighborhood node is outside the selected evidence.");
+    citation = { sourceEventIds: [authority.id] };
+  }
+  return {
+    label: row.label, stableKey: row.stableKey,
+    properties: Object.fromEntries(Object.entries(row.properties).filter(([key, value]) =>
+      neighborhoodProperties.has(key) && (typeof value !== "string" ||
+        (value.length <= 500 && !containsCredentialShapedEvidenceText(value))) &&
+      (typeof value === "string" || typeof value === "number" || typeof value === "boolean"))),
+    citation, ...(quote === undefined ? {} : { quote })
+  };
+}
+
 export async function readInvestigativeNeighborhood(scope: InvestigativeReadScope, query: {
   readonly start: { readonly label: string; readonly stableKey: string };
   readonly hops: readonly InvestigativeHop[];
@@ -368,36 +559,122 @@ export async function readInvestigativeNeighborhood(scope: InvestigativeReadScop
     ))) throw new Error("Neighborhood hop is not in the accepted graph schema.");
     from = hop.toLabel;
   }
-  return currentRead(scope, async (_events, graph) => {
-    let batch = readBatch().varAs("seed", graph.start(query.start.label).has("stableKey", query.start.stableKey).limit(1));
+  return currentRead(scope, async (events, graph) => {
+    const evidenceIds = scope.evidenceIds === undefined ? undefined : new Set(scope.evidenceIds);
+    if (evidenceIds?.size === 0) return { layers: query.hops.map(() => []), truncated: false };
+    const evidence = evidenceIds && Predicate.isIn("sourceId", [...evidenceIds]);
+    const withinEvidence = (nodes: Nodes) => evidence ? nodes.where(evidence) : nodes;
+    let batch = readBatch().varAs("seed", withinEvidence(graph.start(query.start.label))
+      .has("stableKey", query.start.stableKey).limit(1));
     let previous = "seed";
     const names: string[] = [];
     for (const [index, hop] of query.hops.entries()) {
       const window = `hop${index}`;
-      batch = batch.varAs(window, ordered(graph.hop(g().n(NodeRef.var(previous)).limit(limit), hop.direction, hop.edge)
-        .hasLabel(hop.toLabel), limit + 1));
+      batch = batch.varAs(window, ordered(withinEvidence(
+        graph.hop(g().n(NodeRef.var(previous)).limit(limit), hop.direction, hop.edge, evidence).hasLabel(hop.toLabel)
+      ), limit + 1));
       previous = window;
       names.push(`result${index}`);
       batch = batch.varAs(names[index]!, g().n(NodeRef.var(window)).valueMap());
     }
     const result = await scope.client.executeRead(batch.returning(names));
     let truncated = false;
-    const layers = names.map((name, index) => {
+    const layers = await Promise.all(names.map(async (name, index) => {
       const rows = decode(result, name, scope, query.hops[index]!.toLabel, limit + 1);
+      if (evidenceIds && rows.some(row => typeof row.properties.sourceId !== "string" || !evidenceIds.has(row.properties.sourceId)))
+        throw new Error("Helix neighborhood result is outside the selected evidence.");
       truncated ||= rows.length > limit;
-      return rows.slice(0, limit).map(row => ({ label: row.label, stableKey: row.stableKey }));
-    });
+      return Promise.all(rows.slice(0, limit).map(row => citeNeighborhoodNode(scope, events, row, graph.hidden)));
+    }));
     return { layers, truncated };
   });
 }
 
-export type InvestigativeGap = "missing-employment" | "missing-grounded-date" | "missing-place";
+export type InvestigativeGap = "missing-employment" | "missing-grounded-date" | "missing-place" |
+  "roster-agency-without-production" | "agreement-without-invoice" | "county-na-blindspots";
+
+export async function compareInvestigativeTabularSnapshots(scope: InvestigativeReadScope, query: {
+  readonly beforeEvidenceId: string;
+  readonly afterEvidenceId: string;
+  readonly beforeExtractionId?: string;
+  readonly afterExtractionId?: string;
+  readonly sheet: string;
+  readonly headerRow: number;
+  readonly keyColumns: readonly number[];
+  readonly limit?: number;
+}) {
+  const limit = limitFor(query.limit);
+  const ids = [query.beforeEvidenceId, query.afterEvidenceId];
+  if (ids[0] === ids[1] || ids.some(id => !scope.evidenceIds?.includes(id)) ||
+      !query.sheet.trim() || query.sheet.length > 500 || !Number.isSafeInteger(query.headerRow) || query.headerRow < 1 ||
+      query.keyColumns.length < 1 || query.keyColumns.length > 16 ||
+      new Set(query.keyColumns).size !== query.keyColumns.length ||
+      query.keyColumns.some(column => !Number.isSafeInteger(column) || column < 1))
+    throw new Error("Comparison requires two selected workbooks and a bounded row key.");
+  return currentRead(scope, async (events, graph) => {
+    if (ids.some(id => graph.hidden.has(id))) throw new Error("Workbook evidence is unavailable.");
+    const batch = readBatch().varAs("snapshots", ordered(graph.start("ExtractionRecord")
+      .where(Predicate.isIn("evidenceId", ids)), rowBudget + 1).valueMap()).returning(["snapshots"]);
+    const rows = decode(await scope.client.executeRead(batch), "snapshots", scope, "ExtractionRecord", rowBudget + 1);
+    if (rows.length > rowBudget || rows.some(row => !ids.some(id => row.properties.evidenceId === id)))
+      throw new Error("Invalid bounded workbook snapshot result.");
+    const load = async (evidenceId: string, expectedExtractionId?: string) => {
+      const original = events.findLast(event => event.type === "evidence.ingested" && event.payload.evidenceId === evidenceId);
+      const terminal = new Map<string, Extract<KnowledgeEvent, { type: "ingestion.parse.completed" }>>();
+      for (const event of events) {
+        if ((event.type === "ingestion.parse.completed" || event.type === "ingestion.parse.failed") &&
+            event.payload.evidenceId === evidenceId) {
+          terminal.delete(event.payload.parseJobId);
+          if (event.type === "ingestion.parse.completed") terminal.set(event.payload.parseJobId, event);
+        }
+      }
+      const extraction = expectedExtractionId === undefined ? [...terminal.values()].at(-1) : terminal.get(expectedExtractionId);
+      if (original?.type !== "evidence.ingested" || extraction?.type !== "ingestion.parse.completed" ||
+          extraction.payload.outputMediaType !== extractionMediaType)
+        throw new Error("Workbook has no canonical extraction.");
+      const contentHash = original.payload.contentHash;
+      const extractionHash = extraction.payload.outputHash;
+      const extractionId = extraction.payload.parseJobId;
+      const matching = rows.filter(row => row.stableKey === `extraction:${evidenceId}:${extractionId}`);
+      const node = matching[0]?.properties;
+      if (matching.length !== 1 || !node || node.sourceId !== evidenceId || node.evidenceId !== evidenceId ||
+          node.authorityId !== extraction.id || node.extractionId !== extractionId || node.contentHash !== contentHash ||
+          node.extractionHash !== extractionHash || !isValidContentHash(contentHash) || !isValidContentHash(extractionHash))
+        throw new Error("Helix workbook snapshot does not match canonical provenance.");
+      const [bytes, derivative] = await Promise.all([scope.blobStore.get(contentHash), scope.derivativeStore.get(extractionHash)]);
+      if (sha256ContentHash(bytes) !== contentHash || sha256ContentHash(derivative) !== extractionHash)
+        throw new Error("Workbook bytes do not match canonical hashes.");
+      const artifact = extractionArtifactSchema.parse(JSON.parse(derivative.toString("utf8")));
+      if (artifact.evidenceId !== evidenceId || artifact.extractionId !== extractionId ||
+          artifact.sourceContentHash !== contentHash || containsCredentialShapedEvidenceText(artifact.text))
+        throw new Error("Workbook does not match a safe canonical extraction.");
+      const table = tabularSheetFromArtifact(artifact, query.sheet, query.headerRow);
+      if (table.rows.length > 10_000 || query.keyColumns.some(column => column < table.columnStart || column > table.columnEnd))
+        throw new Error("Workbook comparison exceeds bounds or has a key outside the mapped columns.");
+      if (table.rows.some(row => containsCredentialShapedEvidenceText(row.text) ||
+          row.cells.some(cell => containsCredentialShapedEvidenceText(cell.value))))
+        throw new Error("Workbook does not match a safe canonical extraction.");
+      return { table, citation: { evidenceId, contentHash, extractionId, sourceEventIds: [original.id, extraction.id] } };
+    };
+    const [before, after] = await Promise.all([
+      load(query.beforeEvidenceId, query.beforeExtractionId), load(query.afterEvidenceId, query.afterExtractionId)
+    ]);
+    const diff = diffTabularSnapshots(before.table, after.table, query.keyColumns);
+    return {
+      before: before.citation, after: after.citation, sheet: query.sheet, headerRow: query.headerRow,
+      added: diff.added.slice(0, limit), removed: diff.removed.slice(0, limit), changed: diff.changed.slice(0, limit),
+      truncated: [diff.added, diff.removed, diff.changed].some(rows => rows.length > limit)
+    };
+  });
+}
 
 export async function findInvestigativeGaps(scope: InvestigativeReadScope, query: {
   readonly kind: InvestigativeGap;
   readonly limit?: number;
 }) {
   const limit = limitFor(query.limit);
+  if (query.kind === "roster-agency-without-production" || query.kind === "agreement-without-invoice" ||
+      query.kind === "county-na-blindspots") return findDocumentaryGaps(scope, query.kind, limit);
   return currentRead(scope, async (events, graph) => {
     const { start, hop, edges, nodes } = graph;
     let label: string;
@@ -437,5 +714,97 @@ export async function findInvestigativeGaps(scope: InvestigativeReadScope, query
       return { label: row.label, stableKey: row.stableKey, evidenceId, contentHash, sourceEventId: original.id };
     });
     return { gaps, truncated: rows.length > limit };
+  });
+}
+
+async function findDocumentaryGaps(scope: InvestigativeReadScope,
+  kind: "roster-agency-without-production" | "agreement-without-invoice" | "county-na-blindspots", limit: number) {
+  return currentRead(scope, async (events, graph) => {
+    if (scope.evidenceIds?.length === 0) return { gaps: [], truncated: false };
+    const withinEvidence = (nodes: Nodes) => scope.evidenceIds
+      ? nodes.where(Predicate.isIn("sourceId", [...scope.evidenceIds])) : nodes;
+    const label = kind === "county-na-blindspots" ? "Passage" : kind === "agreement-without-invoice" ? "Agreement" : "Agency";
+    let candidates = withinEvidence(graph.start(label));
+    let batch = readBatch();
+    if (kind === "agreement-without-invoice") {
+      const invoices = graph.start("Entity").has("entityType", "invoice").has("reviewState", "accepted");
+      const linked = invoices.union([
+        sub().inE("RELATES_TO").edgeHas("_db", scope.databaseName).edgeHas("reviewState", "accepted").inN(),
+        sub().outE("RELATES_TO").edgeHas("_db", scope.databaseName).edgeHas("reviewState", "accepted").outN()
+      ]).has("_db", scope.databaseName).hasLabel("Agreement");
+      batch = batch.varAs("linked", linked);
+      candidates = candidates.has("reviewState", "accepted").without("linked");
+    } else if (kind === "county-na-blindspots") {
+      candidates = candidates.where(Predicate.isIn("locatorKind", ["csv", "xlsx"]));
+    } else {
+      candidates = candidates.has("entityType", "agency").has("reviewState", "accepted");
+      const producers = graph.hop(graph.start("Production"), "in", "PRODUCED").hasLabel("Agency");
+      batch = batch.varAs("producers", ordered(producers, rowBudget + 1).valueMap());
+    }
+    const result = await scope.client.executeRead<Record<string, unknown>>(batch
+      .varAs("documentaryGaps", ordered(candidates, rowBudget + 1).valueMap())
+      .returning(kind === "roster-agency-without-production" ? ["documentaryGaps", "producers"] : ["documentaryGaps"]));
+    const rows = decode(result, "documentaryGaps", scope, label, rowBudget + 1);
+    const producers = result.producers;
+    if (kind === "roster-agency-without-production" &&
+        (!Array.isArray(producers) || producers.length > rowBudget))
+      throw new Error("Documentary gap query exceeds its source budget; narrow the evidence scope.");
+    const agencies = kind === "roster-agency-without-production" ? projectIngestionProducers(events).agencies : undefined;
+    const producerNames = new Set(!agencies ? [] :
+      decode(result, "producers", scope, "Agency", rowBudget).map(row => {
+        const { sourceId, authorityId, sourceEventId, producerAgencyId, name, role } = row.properties;
+        const agency = agencies.get(String(producerAgencyId));
+        if (!agency || agency.registration.id !== authorityId || sourceEventId !== authorityId || role !== "producer" ||
+            sourceId !== producerAgencyId || row.stableKey !== `agency:${producerAgencyId}` ||
+            typeof name !== "string" || agency.producer.name !== name)
+          throw new Error("Helix producer does not match the ledger.");
+        return normalizeBridgeValue("organization", name);
+      }));
+    const knowledge = kind === "county-na-blindspots" ? undefined : buildGraphProjection(events).knowledge;
+    const gaps = [];
+    for (const row of rows.slice(0, rowBudget)) {
+      if (scope.evidenceIds && !scope.evidenceIds.some(id => row.properties.sourceId === id))
+        throw new Error("Helix gap is outside the selected evidence.");
+      const cited = await citeNeighborhoodNode(scope, events, row, graph.hidden);
+      const { citation } = cited;
+      const { evidenceId, contentHash, sourceEventIds } = citation;
+      if (!evidenceId || !contentHash) throw new Error("Helix gap has no evidence citation.");
+      let locator = citation.locator;
+      let quote: string | undefined;
+      if (kind === "county-na-blindspots") {
+        if (locator?.kind !== "csv" && locator?.kind !== "xlsx") continue;
+        if (!("cells" in locator) || !locator.cells.some(cell =>
+          cell.header.trim().toLowerCase() === "county" && /^n\s*\/\s*a$/i.test(cell.value.trim()))) continue;
+        quote = cited.quote;
+        if (quote === undefined) continue;
+      } else {
+        const entityId = row.properties.entityId;
+        const proposal = knowledge?.proposals.find(item => item.workspaceId === scope.workspaceId &&
+          item.reviewState === "accepted" && item.kind === "entity" &&
+          item.entityType === (kind === "agreement-without-invoice" ? "agreement" : "agency") &&
+          item.mentionId !== undefined && knowledge.bindings.some(binding =>
+            binding.mentionId === item.mentionId && binding.entityId === entityId) &&
+          item.evidence.some(ref => ref.evidenceId === evidenceId && ref.sourceContentHash === contentHash &&
+            (kind !== "roster-agency-without-production" || ref.locator.kind === "csv" || ref.locator.kind === "xlsx")));
+        const ref = proposal?.evidence.find(ref => ref.evidenceId === evidenceId && ref.sourceContentHash === contentHash &&
+          (kind !== "roster-agency-without-production" || ref.locator.kind === "csv" || ref.locator.kind === "xlsx"));
+        if (!proposal || !ref || proposal.value.type !== "string") continue;
+        if (kind === "roster-agency-without-production" &&
+            producerNames.has(normalizeBridgeValue("organization", proposal.value.value))) continue;
+        const supporting = await verifyNeighborhoodReference(scope, events, ref);
+        locator = ref.locator;
+        quote = ref.quote;
+        if (quote.length > 2_000 || containsCredentialShapedEvidenceText(quote)) continue;
+        gaps.push({ label, stableKey: row.stableKey, evidenceId, contentHash, sourceEventId: sourceEventIds[0]!,
+          sourceEventIds: [...new Set([...sourceEventIds, ...supporting, proposal.proposalEventId,
+            ...proposal.history.filter(entry => entry.action === "accept").slice(-1).map(entry => entry.eventId)])], locator, quote });
+        if (gaps.length > limit) break;
+        continue;
+      }
+      gaps.push({ label, stableKey: row.stableKey, evidenceId, contentHash, sourceEventId: sourceEventIds[0]!,
+        sourceEventIds, locator, quote });
+      if (gaps.length > limit) break;
+    }
+    return { gaps: gaps.slice(0, limit), truncated: rows.length > rowBudget || gaps.length > limit };
   });
 }
