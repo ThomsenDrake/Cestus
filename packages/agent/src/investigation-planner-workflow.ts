@@ -16,7 +16,8 @@ import {
   corpusTermsFromPacks,
   jurisdictionPackName,
   residentStatutoryReview,
-  specialistOutputCrossContaminated
+  specialistOutputCrossContaminated,
+  type CorpusReadBinding
 } from "./investigative-specialist-tools.js";
 import type { PromptArtifactEnvelope } from "./prompt-artifacts.js";
 import {
@@ -49,6 +50,7 @@ export interface RunInvestigationPlannerWorkflowInput extends SpecialistRunnerBa
   readonly handoffAuthorityWitness?: MountedSpecialistHandoffAuthorityWitness | undefined;
   readonly corpusClient?: HelixReadClient;
   readonly corpusDatabaseName?: string;
+  readonly mountedCorpusRead?: Omit<CorpusReadBinding, "hits">;
 }
 
 export interface InvestigationPlannerWorkflowDiagnostic {
@@ -138,11 +140,13 @@ export async function runInvestigationPlannerWorkflow(
   const invocationId = `inv_${input.runId}_investigation_planner`;
   const plannerPacks = prepared.promptArtifact.resolvedContextPacks ?? [];
   const corpusTerms = corpusTermsFromPacks(plannerPacks);
-  if (input.corpusClient === undefined) {
+  if (input.corpusClient === undefined && input.mountedCorpusRead === undefined) {
     return blockedHandoff(input, "A local corpus reader is required before planning.");
   }
   const corpusDatabaseName = input.corpusDatabaseName ?? "ws_local_corpus";
-  const corpusRead = corpusTerms.length === 0
+  const corpusRead = input.corpusClient === undefined
+    ? input.mountedCorpusRead!
+    : corpusTerms.length === 0
     ? await corpusReadWithoutSearchTerms({
       runId: input.runId,
       taskId: input.taskId,
