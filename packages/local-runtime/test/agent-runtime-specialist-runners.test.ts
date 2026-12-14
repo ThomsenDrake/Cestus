@@ -124,10 +124,18 @@ afterEach(async () => {
 });
 
 describe("untrusted specialist runner", () => {
-  it.each(["one date", "two dates", "renamed snapshot", "large renamed snapshot", "uncertain range", "split range", "partial split range", "date beyond traversal", "withdrawn date"] as const)("consumes Helix dates and a mapped workbook comparison: %s", async (scenario) => {
+  it.each(["one date", "two dates", "renamed snapshot", "large renamed snapshot", "uncertain range", "split range", "partial split range", "date beyond traversal", "withdrawn date", "withdrawn split range", "superseded split range", "third occurrence source", "two split ranges", "primary reused as endpoint", "unselected occurrence source", "skipped comparison without accepted workbook assertion"] as const)("consumes Helix dates and a mapped workbook comparison: %s", async (scenario) => {
     const twoDates = scenario === "two dates" || scenario === "withdrawn date";
-    const renamedSnapshot = scenario === "renamed snapshot" || scenario === "large renamed snapshot";
-    const splitRange = scenario === "split range" || scenario === "partial split range";
+    const unassertedWorkbook = scenario === "skipped comparison without accepted workbook assertion";
+    const oversizedSnapshot = scenario === "large renamed snapshot" || unassertedWorkbook;
+    const renamedSnapshot = scenario === "renamed snapshot" || oversizedSnapshot;
+    const withdrawnSplitRange = scenario === "withdrawn split range";
+    const supersededSplitRange = scenario === "superseded split range";
+    const unselectedOccurrenceSource = scenario === "unselected occurrence source" || supersededSplitRange;
+    const twoSplitRanges = scenario === "two split ranges";
+    const primaryReusedAsEndpoint = scenario === "primary reused as endpoint";
+    const thirdOccurrenceSource = withdrawnSplitRange || scenario === "third occurrence source" || unselectedOccurrenceSource || primaryReusedAsEndpoint;
+    const splitRange = scenario === "split range" || scenario === "partial split range" || thirdOccurrenceSource || twoSplitRanges;
     const rangeEnd = scenario === "partial split range" ? "2025-03" : "2025-03-18";
     const transport = new InMemoryHelixGraphTransport();
     const databaseName = "ws_synthetic_workbook";
@@ -145,7 +153,8 @@ describe("untrusted specialist runner", () => {
         const selected = binding === "result0" ? nodes.filter(node =>
           query.read && batch.toQueryJson().includes(`doc:${node.properties.evidenceId}`)) :
           binding === "result1" ? nodes.filter(node => scenario !== "date beyond traversal" &&
-            batch.toQueryJson().includes(`doc:${node.properties.sourceId}`)) : nodes;
+            batch.toQueryJson().includes(`doc:${node.properties.sourceId}`)) :
+            binding === "snapshots" ? nodes.filter(node => batch.toQueryJson().includes(JSON.stringify(node.properties.evidenceId))) : nodes;
         return [binding, (binding === "result0" ? selected.slice(0, 9) : selected).map(node => ({ $label: node.label, ...node.properties }))];
       }));
       return Object.fromEntries(results) as R;
@@ -154,13 +163,15 @@ describe("untrusted specialist runner", () => {
       specialistGraph: { client: { executeRead }, databaseName }, canonicalDatedFacts: scenario !== "date beyond traversal",
       unrelatedTimelineIncludesFirstEvidence: true,
       mediaType: "text/csv", sourceBytes: Buffer.from("id,date,county\n1,2025-03-14,Orange"),
-      secondEvidence: "accepted-assertion", secondWorkbookBytes: Buffer.from("id,date,county\n1,2025-03-14,N/A")
+      secondEvidence: unassertedWorkbook ? "undated" : "accepted-assertion", secondWorkbookBytes: Buffer.from("id,date,county\n1,2025-03-14,N/A"),
+      ...(thirdOccurrenceSource ? { thirdWorkbookBytes: Buffer.from("id,date,county\n1,undated,Seminole") } : {}),
+      excludeThirdFromTask: unselectedOccurrenceSource
     });
     const mount = fixture.handle.mountedWorkspace!;
     const ledger = fixture.handle.ledger;
     const blobStore = new FileBlobStore(mount.paths.blobRoot);
     const derivativeStore = new FileBlobStore(mount.paths.derivativeRoot);
-    const evidenceIds = [fixture.evidenceId, fixture.secondEvidenceId!];
+    const evidenceIds = [fixture.evidenceId, fixture.secondEvidenceId!, ...(fixture.thirdEvidenceId ? [fixture.thirdEvidenceId] : [])];
     const originals = (await ledger.readAll()).filter(event => event.type === "evidence.ingested" && evidenceIds.includes(event.payload.evidenceId));
     const context = { ...originals[0]!.context, actor: { id: "actor_workbook_reviewer", kind: "human" as const, label: "Workbook reviewer" } };
     const refs = [];
@@ -175,14 +186,16 @@ describe("untrusted specialist runner", () => {
       const locator = { kind: "csv" as const, sheet: renamed ? "new-roster.csv" : "roster.csv",
         row: renamed ? 4 : 2, headerRow: renamed ? 3 : 1, columnStart: 1, columnEnd: 3,
         headers, omittedColumns: [], cells: ["1", "2025-03-14", county].map((value, i) => ({ column: i + 1, header: headers[i]!, value })) };
-      const rowDate = index === 1 && splitRange ? rangeEnd : "2025-03-14";
+      const rowDate = index === 2 ? "undated" : index === 1 && splitRange ? rangeEnd : "2025-03-14";
       const text = `id: 1\ndate: ${rowDate}\ncounty: ${county}` +
-        (index === 0 && (twoDates || scenario === "uncertain range") ? "\nFollow-up: 2025-03-18" : "");
+        (index === 0 && (twoDates || scenario === "uncertain range") ? "\nFollow-up: 2025-03-18" : "") +
+        (twoSplitRanges || (primaryReusedAsEndpoint && index !== 0)
+          ? `\nPublished: ${index === 1 ? "2025-04-02" : "2025-04-01"}` : "");
       const passages = index === 0 && scenario === "date beyond traversal"
         ? [...Array.from({ length: 8 }, (_, i) => ({ locator: { ...locator, row: i + 3 }, text: "Undated roster entry" })), { locator, text }]
         : [{ locator, text }];
       const passageIndex = passages.length - 1;
-      if (renamed && scenario === "large renamed snapshot") {
+      if (renamed && oversizedSnapshot) {
         for (let row = 5; row <= 10_004; row++) passages.push({
           locator: { ...locator, row, cells: locator.cells.map(cell => cell.column === 1 ? { ...cell, value: String(row) } : cell) },
           text: `id: ${row}\ndate: 2025-03-14\ncounty: N/A`
@@ -198,28 +211,41 @@ describe("untrusted specialist runner", () => {
         provenanceEventIds: [original.id, parsed.id] };
       refs.push({ ...root, sheet: locator.sheet, headerRow: locator.headerRow, passageIndex });
       citations.push({ ...root, workspaceId: mount.workspaceId, locator, quote: text, passageIndex });
-      if (index === (splitRange ? 1 : 0)) {
+      if (index === (thirdOccurrenceSource ? 2 : splitRange ? 1 : 0)) {
         await ledger.append({ type: "knowledge.schema.recorded", version: 2, streamId: "knowledge", context, payload: investigationVocabulary });
         for (const date of twoDates ? ["2025-03-14", "2025-03-18"] : ["2025-03-14"]) {
           const assertionId = `as_workbook_date_${date}`;
           const dateProposal = scenario === "uncertain range" || splitRange
             ? { kind: "occurrence" as const, predicate: "meeting", occurrenceId: "occ_workbook_meeting",
               value: { type: "string" as const, value: "Follow-up" },
-              occurredTime: { start: date, end: rangeEnd, uncertain: true } }
+              occurredTime: { start: date, end: rangeEnd, uncertain: true },
+              ...(twoSplitRanges ? { publicationTime: { start: "2025-04-01", end: "2025-04-02", uncertain: false } } : {}) }
             : { kind: "fact" as const, predicate: "date", value: { type: "date" as const, value: date } };
           const proposal = await ledger.append({ type: "knowledge.proposed", version: 2, streamId: "knowledge", context,
             payload: { workspaceId: mount.workspaceId, assertionId, schemaId: investigationVocabulary.schemaId,
               ...dateProposal, provenance: { kind: "manual" },
-              evidence: splitRange ? citations : [citations[index]!] } });
+              evidence: thirdOccurrenceSource && !unselectedOccurrenceSource ? [citations[2]!, citations[0]!, citations[1]!] : splitRange ? citations : [citations[index]!] } });
         await ledger.append({ type: "knowledge.reviewed", version: 2, streamId: "knowledge", context,
           payload: { assertionId, proposalEventId: proposal.id, action: "accept", rationale: "Checked workbook date", decisionId: `accept_workbook_${date}` } });
         }
       }
     }
+    if (primaryReusedAsEndpoint) {
+      const assertionId = "as_other_workbook_meeting";
+      const proposal = await ledger.append({ type: "knowledge.proposed", version: 2, streamId: "knowledge", context,
+        payload: { workspaceId: mount.workspaceId, assertionId, schemaId: investigationVocabulary.schemaId,
+          kind: "occurrence", predicate: "meeting", occurrenceId: "occ_other_workbook_meeting",
+          value: { type: "string", value: "Follow-up" },
+          occurredTime: { start: "2025-04-01", end: "2025-04-02", uncertain: true },
+          provenance: { kind: "manual" }, evidence: citations } });
+      await ledger.append({ type: "knowledge.reviewed", version: 2, streamId: "knowledge", context,
+        payload: { assertionId, proposalEventId: proposal.id, action: "accept", rationale: "Checked workbook date", decisionId: "accept_other_meeting" } });
+    }
     await ledger.append({ type: "knowledge.table.source_changed", version: 2, streamId: "knowledge", context,
       payload: { workspaceId: mount.workspaceId, decisionId: "map_workbook", kind: "cell-cleared", prior: refs[0]!,
         current: refs[1]!, priorRow: 2, currentRow: renamedSnapshot ? 4 : 2, column: 3, keyColumns: [1] } });
     await rebuildHelixFromLedger({ databaseName, transport, events: await ledger.readAll(), blobStore, derivativeStore });
+    const selectedEvidenceIds = unselectedOccurrenceSource ? evidenceIds.slice(0, 2) : evidenceIds;
     if (scenario === "date beyond traversal") {
       expect(await transport.findNodesByLabel(databaseName, "Date")).toMatchObject([{ properties: { date: "2025-03-14" } }]);
     }
@@ -228,7 +254,7 @@ describe("untrusted specialist runner", () => {
       ["contradiction-finder", fixture.contradictionTaskId, fixture.contradictionRunId],
       ["report-builder", fixture.reportTaskId, fixture.reportRunId]
     ] as const) {
-      const { recorded } = await fixture.supervision.executeSourcedInvestigation({ runType, taskId, runId, evidenceIds }) as {
+      const { recorded } = await fixture.supervision.executeSourcedInvestigation({ runType, taskId, runId, evidenceIds: selectedEvidenceIds }) as {
         recorded: { manifest: { outputArtifacts: readonly { artifactHash: `sha256:${string}` }[] } };
       };
       const [output] = recorded.manifest.outputArtifacts;
@@ -248,15 +274,46 @@ describe("untrusted specialist runner", () => {
         expect.objectContaining({ date: "2025-03-18", evidence: [],
           assertions: [expect.objectContaining({ assertionId: "as_workbook_date_2025-03-18", evidenceId: evidenceIds[0] })] })
       ]) });
-      if (runType === "timeline-builder" && scenario === "withdrawn date") {
-        const assertionId = "as_workbook_date_2025-03-18";
+      if (runType === "timeline-builder" && (twoSplitRanges || primaryReusedAsEndpoint || unselectedOccurrenceSource)) {
+        const ranges = (artifact as { items: { dateRange?: unknown }[] }).items.filter(item => item.dateRange !== undefined);
+        expect(ranges).toMatchObject([
+          { dateRange: { start: "2025-03-14", end: rangeEnd },
+            rangeEndpoints: { start: { evidenceId: evidenceIds[0] }, end: { evidenceId: evidenceIds[1] } },
+            ...(unselectedOccurrenceSource ? { assertions: [], evidence: [] } : {}) },
+          ...(twoSplitRanges || primaryReusedAsEndpoint ? [{ dateRange: { start: "2025-04-01", end: "2025-04-02" },
+            rangeEndpoints: { start: { evidenceId: evidenceIds[primaryReusedAsEndpoint ? 2 : 0] },
+              end: { evidenceId: evidenceIds[1] } } }] : [])
+        ]);
+      }
+      if (runType === "timeline-builder" && splitRange && !unselectedOccurrenceSource && !twoSplitRanges) {
+        const item = (artifact as { items: { itemId: string; evidence: { evidenceId: string }[];
+          rangeEndpoints?: { start: { evidenceId: string }; end: { evidenceId: string } };
+          assertions: { assertionId: string; evidenceId: string }[] }[] }).items.find(item => item.itemId.startsWith("timeline_helix_"));
+        expect(item).toMatchObject({ dateRange: { start: "2025-03-14", end: rangeEnd },
+          rangeEndpoints: { start: { evidenceId: evidenceIds[0] }, end: { evidenceId: evidenceIds[1] } },
+          assertions: [expect.objectContaining({ assertionId: "as_workbook_date_2025-03-14", evidenceId: evidenceIds[thirdOccurrenceSource ? 2 : 0] })],
+          uncertainty: { categories: ["date-uncertain"] } });
+        expect(new Set([...(item?.evidence ?? []), ...(item?.assertions ?? []),
+          ...(item?.rangeEndpoints ? [item.rangeEndpoints.start, item.rangeEndpoints.end] : [])].map(ref => ref.evidenceId))).toEqual(new Set(evidenceIds));
+      }
+      if (runType === "timeline-builder" && (scenario === "withdrawn date" || withdrawnSplitRange || supersededSplitRange)) {
+        const assertionId = withdrawnSplitRange || supersededSplitRange ? "as_workbook_date_2025-03-14" : "as_workbook_date_2025-03-18";
         const proposal = (await ledger.readAll()).find(event => event.type === "knowledge.proposed" && event.payload.assertionId === assertionId)!;
+        if (supersededSplitRange) {
+          if (proposal.type !== "knowledge.proposed") throw new Error("Missing original occurrence.");
+          const replacement = await ledger.append({ type: "knowledge.proposed", version: 2, streamId: "knowledge", context,
+            payload: { ...proposal.payload, assertionId: "as_replacement_workbook_meeting", evidence: citations.slice(0, 2) } });
+          await ledger.append({ type: "knowledge.reviewed", version: 2, streamId: "knowledge", context,
+            payload: { assertionId: "as_replacement_workbook_meeting", proposalEventId: replacement.id,
+              action: "accept", rationale: "Checked replacement occurrence", decisionId: "accept_replacement_workbook_date" } });
+        }
         await ledger.append({ type: "knowledge.reviewed", version: 2, streamId: "knowledge", context,
-          payload: { assertionId, proposalEventId: proposal.id, action: "withdraw", rationale: "Date no longer supported", decisionId: "withdraw_workbook_date" } });
+          payload: { assertionId, proposalEventId: proposal.id, rationale: "Date no longer supported", decisionId: "retire_workbook_date",
+            ...(supersededSplitRange ? { action: "supersede", replacementId: "as_replacement_workbook_meeting" } : { action: "withdraw" }) } });
         await rebuildHelixFromLedger({ databaseName, transport, events: await ledger.readAll(), blobStore, derivativeStore });
         fixture.advancePastLeaseExpiry();
         const replacement = await runMountedSourcedResidentRequest(fixture, {
-          runType, taskId: fixture.unrelatedTimelineTaskId!, runId: fixture.unrelatedTimelineRunId!, evidenceIds
+          runType, taskId: fixture.unrelatedTimelineTaskId!, runId: fixture.unrelatedTimelineRunId!, evidenceIds: selectedEvidenceIds
         });
         expect(replacement.status, replacement.body).toBe(200);
       }
@@ -265,31 +322,34 @@ describe("untrusted specialist runner", () => {
         expect(items).toMatchObject([{ dateRange: { start: "2025-03-14", end: "2025-03-18" }, precision: "range",
           uncertainty: { categories: ["date-uncertain"], sourceRefs: [evidenceIds[0]] } }]);
       }
-      if (runType === "timeline-builder" && splitRange) {
-        const item = (artifact as { items: { itemId: string; evidence: { evidenceId: string }[];
-          assertions: { assertionId: string; evidenceId: string }[] }[] }).items.find(item => item.itemId.startsWith("timeline_helix_"));
-        expect(item).toMatchObject({ dateRange: { start: "2025-03-14", end: rangeEnd },
-          assertions: [expect.objectContaining({ assertionId: "as_workbook_date_2025-03-14", evidenceId: evidenceIds[0] })],
-          uncertainty: { categories: ["date-uncertain"] } });
-        expect(new Set([...(item?.evidence ?? []), ...(item?.assertions ?? [])].map(ref => ref.evidenceId))).toEqual(new Set(evidenceIds));
-      }
-      if (runType === "contradiction-finder" && scenario === "large renamed snapshot") {
+      if (runType === "contradiction-finder" && oversizedSnapshot) {
         expect(artifact).toMatchObject({ candidates: [] });
         const { contextPackRefs } = artifact as { contextPackRefs: { contextPackId: string; contentHash: `sha256:${string}` }[] };
         const summary = contextPackRefs.find(ref => ref.contextPackId === "evidence-summary.v1")!;
         expect(JSON.stringify(await readMountedSourcedOutputArtifact(fixture.handle, summary.contentHash))).toContain("Workbook comparison skipped");
       }
-      if (runType === "contradiction-finder" && scenario !== "large renamed snapshot") expect(artifact).toMatchObject({ candidates: expect.arrayContaining([
-        expect.objectContaining({ candidateId: expect.stringMatching(/^contradiction_workbook_/), comparedSourceRefs: evidenceIds })
+      if (runType === "contradiction-finder" && !oversizedSnapshot) expect(artifact).toMatchObject({ candidates: expect.arrayContaining([
+        expect.objectContaining({ candidateId: expect.stringMatching(/^contradiction_workbook_/), comparedSourceRefs: evidenceIds.slice(0, 2) })
       ]) });
       if (runType === "report-builder") expect(artifact).toMatchObject({ riskNotes: expect.arrayContaining([
-        expect.objectContaining({ riskNoteId: "uncertainty_workbook_0", sourceRefs: expect.arrayContaining(["as_sourced_factory_001", "as_sourced_factory_002"]) })
+        expect.objectContaining({ riskNoteId: "uncertainty_workbook_0", sourceRefs: unassertedWorkbook
+          ? ["as_sourced_factory_001"] : expect.arrayContaining([
+            supersededSplitRange ? "as_replacement_workbook_meeting" :
+              primaryReusedAsEndpoint ? "as_other_workbook_meeting" : "as_sourced_factory_001", "as_sourced_factory_002"
+          ]) })
       ]) });
-      if (runType === "report-builder" && scenario === "large renamed snapshot") expect(JSON.stringify(artifact)).toContain("Workbook comparison skipped");
+      if (runType === "report-builder" && oversizedSnapshot) expect(JSON.stringify(artifact)).toContain("Workbook comparison skipped");
+      if (runType === "report-builder" && (scenario === "split range" || scenario === "unselected occurrence source")) {
+        expect(artifact).toMatchObject({ riskNotes: expect.arrayContaining([
+          expect.objectContaining({ riskNoteId: expect.stringMatching(/^uncertainty_timeline_helix_/),
+            sourceRefs: unselectedOccurrenceSource ? [] : ["as_workbook_date_2025-03-14"] })
+        ]) });
+      }
       fixture.advancePastLeaseExpiry();
     }
     expect(calls.filter(binding => binding === "snapshots")).toHaveLength(2);
-    expect(calls.filter(binding => binding === "result1")).toHaveLength(scenario === "withdrawn date" ? 8 : 6);
+    expect(calls.filter(binding => binding === "result1")).toHaveLength(withdrawnSplitRange ? 12 : selectedEvidenceIds.length === 3 ? 9 :
+      scenario === "withdrawn date" || supersededSplitRange ? 8 : 6);
   }, 45_000);
 
   it("uses watermarked Helix gap findings in a mounted planner handoff", async () => {
@@ -3422,6 +3482,8 @@ async function mountedSourcedResidentFactoryFixture(options: {
   readonly secondEvidence?: "undated" | "accepted-assertion" | "conflicting-assertion";
   readonly secondEvidenceSameSourceBytes?: boolean;
   readonly secondWorkbookBytes?: Buffer;
+  readonly thirdWorkbookBytes?: Buffer;
+  readonly excludeThirdFromTask?: boolean;
   readonly secondAssertionObject?: string | number | boolean | null;
   readonly contradictionIncludesSecondEvidence?: boolean;
   readonly unrelatedTimelineIncludesFirstEvidence?: boolean;
@@ -3435,6 +3497,7 @@ async function mountedSourcedResidentFactoryFixture(options: {
   advancePastLeaseExpiry(): void;
   advanceClock(milliseconds: number): void;
   readonly evidenceId: string;
+  readonly thirdEvidenceId?: string;
   readonly timelineTaskId: string;
   readonly timelineRunId: string;
   readonly contradictionTaskId: string;
@@ -3826,6 +3889,25 @@ async function mountedSourcedResidentFactoryFixture(options: {
       });
     }
   }
+  let thirdEvidence: { evidenceId: string; eventIds: string[]; contentHash: `sha256:${string}` } | undefined;
+  if (options.thirdWorkbookBytes) {
+    const evidenceId = "ev_sourced_factory_003";
+    const source = await new FileBlobStore(mounted.paths.blobRoot).put(options.thirdWorkbookBytes);
+    const context = { ...ingested.context, correlationId: "corr_sourced_factory_evidence_third" };
+    const thirdIngested = await handle.ledger.append({
+      type: "evidence.ingested", version: 1, streamId: `evidence_${evidenceId}`, context,
+      payload: { evidenceId, source: { kind: "file", label: "sourced-factory-third.csv" },
+        contentHash: source.contentHash, mediaType: "text/csv", sizeBytes: source.sizeBytes }
+    });
+    const thirdLinked = await handle.ledger.append({
+      type: "ingestion.evidence.linked", version: 1, streamId: "ingestion_evidence_link_src_sourced_factory_third_imp_sourced_factory_third",
+      context: { ...context, causationId: thirdIngested.id },
+      payload: { evidenceId, sourceCollectionId: "src_sourced_factory_third", importBatchId: "imp_sourced_factory_third",
+        contentHash: source.contentHash, occurrenceIds: ["occ_sourced_factory_third"] }
+    });
+    await appendReviewProvenance(thirdLinked, thirdIngested, "_third");
+    thirdEvidence = { evidenceId, eventIds: [thirdIngested.id, thirdLinked.id], contentHash: source.contentHash };
+  }
   const timelineTaskId = "task_sourced_factory_timeline";
   const contradictionTaskId = "task_sourced_factory_contradiction";
   const reportTaskId = "task_sourced_factory_report";
@@ -3846,7 +3928,7 @@ async function mountedSourcedResidentFactoryFixture(options: {
   ]) {
     const secondOnly = taskId === unrelatedTimelineTaskId &&
       options.unrelatedTimelineIncludesFirstEvidence !== true;
-    const includeSecond = secondOnly || options.secondEvidence === "accepted-assertion" ||
+    const includeSecond = secondOnly || options.secondWorkbookBytes !== undefined || options.secondEvidence === "accepted-assertion" ||
       options.secondEvidence === "conflicting-assertion" ||
       (taskId === contradictionTaskId && options.contradictionIncludesSecondEvidence === true);
     const created = await setup.createTask({
@@ -3857,11 +3939,13 @@ async function mountedSourcedResidentFactoryFixture(options: {
       sourceEventIds: [
         ...(secondOnly ? [] : [ingested.id, linked.id, ...firstTaskSourceEventIds]),
         ...(taskId === prrTaskId ? [advisoryPrrCreated.id] : []),
-        ...(includeSecond ? secondTaskSourceEventIds : [])
+        ...(includeSecond ? secondTaskSourceEventIds : []),
+        ...(thirdEvidence && !options.excludeThirdFromTask ? thirdEvidence.eventIds : [])
       ],
       inputArtifactHashes: [
         ...(secondOnly ? [] : [source.contentHash]),
-        ...(includeSecond && secondSourceHash !== undefined ? [secondSourceHash] : [])
+        ...(includeSecond && secondSourceHash !== undefined ? [secondSourceHash] : []),
+        ...(thirdEvidence && !options.excludeThirdFromTask ? [thirdEvidence.contentHash] : [])
       ]
     });
     if (!created.ok) throw new Error("sourced resident factory fixture task was not created");
@@ -3934,6 +4018,7 @@ async function mountedSourcedResidentFactoryFixture(options: {
     prrTaskId,
     prrRunId: "run_sourced_factory_prr",
     ...(canonicalDatedFacts === undefined ? {} : { canonicalDatedFacts }),
+    ...(thirdEvidence ? { thirdEvidenceId: thirdEvidence.evidenceId } : {}),
     ...(secondEvidenceId === undefined || secondEvidenceFacts === undefined ? {} : {
       secondEvidenceId,
       secondEvidenceFacts,

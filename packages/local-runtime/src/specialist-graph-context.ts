@@ -28,7 +28,9 @@ export interface MountedSpecialistGraphContext {
   readonly passageHitCount: number;
   readonly dates: readonly { readonly stableKey: string; readonly date: string; readonly assertionId: string;
     readonly sources: readonly { readonly evidenceId: string; readonly contentHash: ContentHash }[];
-    readonly rangeEnd?: string; readonly uncertain: boolean }[];
+    readonly rangeEnd?: string; readonly uncertain: boolean;
+    readonly rangeEndpointRefs?: Readonly<{ start: string; end: string; kind: "occurred" | "published";
+      proposalEventId: string; acceptedEventId: string }> }[];
   readonly incompleteDateEvidenceIds: ReadonlySet<string>;
   readonly boundedDateEvidenceIds: ReadonlySet<string>;
   readonly comparisons: readonly Awaited<ReturnType<typeof compareInvestigativeTabularSnapshots>>[];
@@ -196,6 +198,9 @@ export async function readMountedSpecialistGraph(input: {
   const eventsById = new Map(events.map(event => [event.id, event]));
   const times = new Map<string, {
     readonly assertionId: string;
+    readonly kind: "occurred" | "published";
+    readonly proposalEventId: string;
+    readonly acceptedEventId: string;
     readonly time: NonNullable<Extract<KnowledgeEvent, { type: "knowledge.proposed" }>["payload"]["occurredTime"]>;
     start?: MountedSpecialistGraphContext["dates"][number]["sources"][number];
     end?: MountedSpecialistGraphContext["dates"][number]["sources"][number];
@@ -215,16 +220,22 @@ export async function readMountedSpecialistGraph(input: {
     }
     const match = /^(occurred|published)-(start|end)$/.exec(role);
     if (!match) continue;
-    const time = match[1] === "occurred" ? occurredTime : publicationTime;
+    const kind = match[1] === "occurred" ? "occurred" : "published";
+    const time = kind === "occurred" ? occurredTime : publicationTime;
     const endpoint = match[2] === "start" ? "start" : "end";
-    const prefix = `date:${assertionId}:${match[1]}-`;
+    const prefix = `date:${assertionId}:${kind}-`;
     if (!time || time[endpoint] !== date || row.stableKey !== `${prefix}${endpoint}`) continue;
+    const accepted = sourceEventIds.map(id => eventsById.get(id)).find(event =>
+      event?.type === "knowledge.reviewed" && event.context.actor.kind === "human" &&
+      event.payload.action === "accept" && event.payload.proposalEventId === proposal.id &&
+      event.payload.assertionId === assertionId);
+    if (!accepted) continue;
     const key = `${prefix}start`;
-    const group = times.get(key) ?? { assertionId, time };
+    const group = times.get(key) ?? { assertionId, time, kind, proposalEventId: proposal.id, acceptedEventId: accepted.id };
     group[endpoint] ??= source;
     times.set(key, group);
   }
-  for (const [stableKey, { assertionId, time, start, end }] of times) {
+  for (const [stableKey, { assertionId, time, start, end, kind, proposalEventId, acceptedEventId }] of times) {
     if (!start || (time.end !== undefined && !end) || !knowledgeTimeSchema.safeParse(time).success) {
       if (start) incompleteDateEvidenceIds.add(start.evidenceId);
       if (end) incompleteDateEvidenceIds.add(end.evidenceId);
@@ -233,7 +244,10 @@ export async function readMountedSpecialistGraph(input: {
     dates.push({
       stableKey, date: time.start, assertionId, uncertain: time.uncertain,
       sources: end && end.evidenceId !== start.evidenceId ? [start, end] : [start],
-      ...(time.end === undefined ? {} : { rangeEnd: time.end })
+      ...(time.end !== undefined && end ? {
+        rangeEnd: time.end,
+        rangeEndpointRefs: { start: start.evidenceId, end: end.evidenceId, kind, proposalEventId, acceptedEventId }
+      } : {})
     });
   }
   for (const { kind, result } of documentary) {

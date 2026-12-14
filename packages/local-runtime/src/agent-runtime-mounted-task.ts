@@ -74,6 +74,7 @@ import { resolveJurisdictionPack } from "../../prr/src/draft-events.js";
 import { buildGovernanceProjection } from "../../ontology/src/governance-projection.js";
 import { defaultGovernancePolicy } from "../../ontology/src/governance-policy.js";
 import { buildGraphProjection } from "../../ontology/src/graph-projection.js";
+import { matchGroundedValue, usesUSDateOrder } from "../../ontology/src/knowledge-grounding.js";
 import type {
   ActorRef,
   AppendableKnowledgeEvent,
@@ -784,6 +785,7 @@ interface RunMountedAdvisoryTaskInput {
 
 interface MountedTimelineDraftContext {
   readonly sourceEventIds: readonly string[];
+  readonly rangeAssertionByItemId?: ReadonlyMap<string, string>;
   readonly artifacts: readonly {
     readonly contentHash: ContentHash;
     readonly bytes: Buffer;
@@ -4185,6 +4187,14 @@ async function replayMountedTimelineDraftCandidate(input: {
     }
     for (const citation of item.evidence) candidateCitedEvidenceIds.add(citation.evidenceId);
     for (const citation of item.assertions) candidateCitedEvidenceIds.add(citation.evidenceId);
+    if (item.rangeEndpoints !== undefined) {
+      if (!item.rangeEndpoints?.start || !item.rangeEndpoints?.end ||
+        typeof item.rangeEndpoints.start.evidenceId !== "string" || typeof item.rangeEndpoints.end.evidenceId !== "string") {
+        throw mountedConflict("Prior sourced timeline range endpoint citations are invalid.");
+      }
+      candidateCitedEvidenceIds.add(item.rangeEndpoints.start.evidenceId);
+      candidateCitedEvidenceIds.add(item.rangeEndpoints.end.evidenceId);
+    }
   }
   if (candidateCitedEvidenceIds.size === 0 ||
     [...candidateCitedEvidenceIds].some((evidenceId) => !selectedById.has(evidenceId))) {
@@ -4200,15 +4210,31 @@ async function replayMountedTimelineDraftCandidate(input: {
 
   const citedEvidenceIds = new Set<string>();
   const items: MountedTimelineDraftContext["items"][number][] = [];
+  const rangeAssertionByItemId = new Map<string, string>();
   let knowledgeGraph: ReturnType<typeof buildGraphProjection> | undefined;
   let historicalKnowledge: { events: readonly KnowledgeEvent[]; graph: ReturnType<typeof buildGraphProjection> } | undefined;
-  let withdrawnCitation = false;
+  let retiredCitation = false;
+  const resolveAccepted = (assertionId: string, proposalEventId: string) => {
+    const graph = knowledgeGraph ??= buildGraphProjection(input.events);
+    let rich = acceptedKnowledgeSource(graph, input.events, assertionId);
+    if (!rich && graph.knowledge.proposals.some(proposal =>
+      proposal.proposalEventId === proposalEventId &&
+      (proposal.reviewState === "withdrawn" || proposal.reviewState === "superseded"))) {
+      if (!historicalKnowledge) {
+        const historicalEvents = input.events.slice(0, input.events.indexOf(input.recorded));
+        historicalKnowledge = { events: historicalEvents, graph: buildGraphProjection(historicalEvents) };
+      }
+      rich = acceptedKnowledgeSource(historicalKnowledge.graph, historicalKnowledge.events, assertionId);
+      retiredCitation ||= rich !== undefined;
+    }
+    return rich;
+  };
   for (const item of artifact.items) {
     if (!/^timeline_[a-zA-Z0-9_-]+$/.test(item.itemId) || typeof item.summary !== "string" ||
       item.summary.length === 0 || !Array.isArray(item.evidence) || !Array.isArray(item.assertions) ||
       !Array.isArray(item.prrEvents) || !Array.isArray(item.contentHashRefs) ||
       !Array.isArray(item.uncertainty?.categories) ||
-      (item.evidence.length === 0 && item.assertions.length === 0 && item.prrEvents.length === 0)) {
+      (item.rangeEndpoints === undefined && item.evidence.length === 0 && item.assertions.length === 0 && item.prrEvents.length === 0)) {
       throw mountedConflict("Prior sourced timeline item is invalid.");
     }
     const itemEventIds: string[] = [];
@@ -4228,24 +4254,50 @@ async function replayMountedTimelineDraftCandidate(input: {
       itemEventIds.push(citation.ingestionEventId);
       itemHashes.push(citation.contentHash);
     }
+    if (item.rangeEndpoints !== undefined) {
+      const { start, end, kind, proposalEventId, acceptedEventId } = item.rangeEndpoints;
+      const proposal = eventById.get(proposalEventId);
+      const accepted = proposal?.type === "knowledge.proposed" && proposal.payload.kind === "occurrence"
+        ? resolveAccepted(proposal.payload.assertionId, proposalEventId)
+        : undefined;
+      const time = proposal?.type === "knowledge.proposed" && (kind === "occurred" || kind === "published")
+        ? kind === "occurred" ? proposal.payload.occurredTime : proposal.payload.publicationTime
+        : undefined;
+      if (!accepted || accepted.proposedByEventId !== proposalEventId || accepted.acceptedByEventId !== acceptedEventId ||
+        !item.dateRange || !time?.end || time.start !== item.dateRange.start || time.end !== item.dateRange.end ||
+        time.uncertain !== item.uncertainty.categories.includes("date-uncertain") || proposal?.type !== "knowledge.proposed") {
+        throw mountedConflict("Prior sourced timeline range does not match its exact accepted occurrence.");
+      }
+      const usDateOrder = usesUSDateOrder(input.events, proposal.payload.workspaceId, acceptedEventId);
+      for (const [citation, value, normalization] of [
+        [start, time.start, time.startNormalization], [end, time.end, time.endNormalization]
+      ] as const) {
+        const binding = selectedById.get(citation.evidenceId);
+        const ingested = eventById.get(citation.ingestionEventId);
+        if (binding === undefined || citation.contentHash !== binding.contentHash ||
+          citation.ingestionEventId !== binding.evidenceEventId || ingested?.type !== "evidence.ingested" ||
+          ingested.payload.evidenceId !== citation.evidenceId || ingested.payload.contentHash !== citation.contentHash ||
+          !accepted.evidence.some((ref, index) => ref.evidenceId === citation.evidenceId &&
+            ref.sourceContentHash === citation.contentHash && (!normalization || normalization.citationIndex === index) &&
+            matchGroundedValue({ type: "date", value, ...(normalization ? { normalization } : {}) }, ref.quote, usDateOrder) !== undefined)) {
+          throw mountedConflict("Prior sourced timeline range endpoint citation is not current and exact.");
+        }
+        citedEvidenceIds.add(citation.evidenceId);
+        itemEventIds.push(citation.ingestionEventId);
+        itemHashes.push(citation.contentHash);
+      }
+      itemEventIds.push(proposalEventId, acceptedEventId);
+      rangeAssertionByItemId.set(item.itemId, accepted.assertionId);
+    }
     const assertionIds = new Set<string>();
     for (const citation of item.assertions) {
       const binding = selectedById.get(citation.evidenceId);
       const proposed = eventById.get(citation.proposedByEventId);
       const accepted = eventById.get(citation.acceptedByEventId);
       const sourceEventIds = uniqueStrings(citation.sourceEventIds);
-      let rich = proposed?.type === "knowledge.proposed"
-        ? acceptedKnowledgeSource(knowledgeGraph ??= buildGraphProjection(input.events), input.events, citation.assertionId)
+      const rich = proposed?.type === "knowledge.proposed"
+        ? resolveAccepted(citation.assertionId, citation.proposedByEventId)
         : undefined;
-      if (!rich && knowledgeGraph?.knowledge.proposals.some(proposal =>
-        proposal.proposalEventId === citation.proposedByEventId && proposal.reviewState === "withdrawn")) {
-        if (!historicalKnowledge) {
-          const historicalEvents = input.events.slice(0, input.events.indexOf(input.recorded));
-          historicalKnowledge = { events: historicalEvents, graph: buildGraphProjection(historicalEvents) };
-        }
-        rich = acceptedKnowledgeSource(historicalKnowledge.graph, historicalKnowledge.events, citation.assertionId);
-        withdrawnCitation ||= rich !== undefined;
-      }
       const exactAuthority = rich
         ? rich.evidenceId === citation.evidenceId &&
           rich.evidenceContentHash === citation.evidenceContentHash &&
@@ -4316,12 +4368,13 @@ async function replayMountedTimelineDraftCandidate(input: {
       sourceEventIds: Object.freeze(exactItemEventIds)
     }));
   }
-  if (withdrawnCitation || citedEvidenceIds.size === 0 || [...citedEvidenceIds].some((evidenceId) => !selectedById.has(evidenceId))) {
+  if (retiredCitation || citedEvidenceIds.size === 0 || [...citedEvidenceIds].some((evidenceId) => !selectedById.has(evidenceId))) {
     return undefined;
   }
   const sourceEventIds = [...uniqueStrings(items.flatMap((item) => item.sourceEventIds))].sort();
   return Object.freeze({
     sourceEventIds: Object.freeze(sourceEventIds),
+    rangeAssertionByItemId,
     artifacts: Object.freeze([{ contentHash: artifactHash, bytes: Buffer.from(bytes) }]),
     items: Object.freeze(items)
   });
@@ -4554,33 +4607,46 @@ function groundedMountedSourcedInvestigationOutput(input: {
   const evidenceById = new Map(input.evidence.map((binding) => [binding.evidenceId, binding]));
   const timelineItems: TimelineBuilderSourcedTimelineOutput["timelineItems"] = [];
   const datedEvidenceIds = new Set<string>();
+  const rangeEvidenceIds = new Set<string>();
   const seenDates = new Set<string>();
   const assertionItems = plainRecord(plainRecord(exactResolvedContextPack(input.contextPacks, "accepted-graph-projection.v1").payload)?.items);
   const timelineAssertions = Array.isArray(assertionItems?.assertions) ? assertionItems.assertions.map(plainRecord) : [];
   const graphDates = [...(input.graphContext?.dates ?? [])].sort((left, right) =>
     right.sources.length - left.sources.length || left.date.localeCompare(right.date) || left.stableKey.localeCompare(right.stableKey));
-  for (const { stableKey, date, sources, assertionId, rangeEnd, uncertain } of graphDates) {
+  for (const { stableKey, date, sources, assertionId, rangeEnd, rangeEndpointRefs, uncertain } of graphDates) {
     if (seenDates.has(stableKey)) continue;
-    const direct = sources.filter(source => !datedEvidenceIds.has(source.evidenceId));
+    const assertion = timelineAssertions.find(row => row?.assertionId === assertionId);
+    const primary = typeof assertion?.evidenceId === "string" ? evidenceById.get(assertion.evidenceId) : undefined;
+    const exactAssertion = primary !== undefined && primary.contentHash === assertion?.evidenceContentHash;
+    if (rangeEnd !== undefined && rangeEndpointRefs === undefined) continue;
     const repeated = sources.filter(source => datedEvidenceIds.has(source.evidenceId));
-    const primary = sources.find(source => timelineAssertions.some(row => row?.assertionId === assertionId &&
-      row.evidenceId === source.evidenceId && row.evidenceContentHash === source.contentHash));
-    if (repeated.some(source => source !== primary)) continue;
-    const assertionRefs = primary && (repeated.length || rangeEnd !== undefined) ? [assertionId] : [];
+    if (!rangeEndpointRefs && repeated.some(source => !exactAssertion || source.evidenceId !== primary.evidenceId ||
+      source.contentHash !== primary.contentHash)) continue;
+    const citeAssertion = exactAssertion && (repeated.length > 0 || rangeEndpointRefs !== undefined);
+    const citedSources = rangeEndpointRefs
+      ? citeAssertion && !sources.some(source => source.evidenceId === primary.evidenceId) ? [primary] : []
+      : sources;
+    const direct = citedSources.filter(source => !datedEvidenceIds.has(source.evidenceId));
+    const assertionRefs = citeAssertion ? [assertionId] : [];
     const evidenceRefs = direct.map(source => source.evidenceId);
+    const endpointRefs = rangeEndpointRefs ? [...new Set([rangeEndpointRefs.start, rangeEndpointRefs.end])] : [];
+    const contentHashRefs = [...new Set([...direct.map(source => source.contentHash),
+      ...(rangeEndpointRefs ? sources.map(source => source.contentHash) : []), ...(citeAssertion ? [primary.contentHash] : [])])];
     seenDates.add(stableKey);
     timelineItems.push({
       itemId: `timeline_helix_${createHash("sha256").update(stableKey).digest("hex").slice(0, 24)}`,
       ...(rangeEnd === undefined
         ? { date, precision: date.length === 4 ? "year" : date.length === 7 ? "month" : "day" }
-        : { dateRange: { start: date, end: rangeEnd }, precision: "range" }),
-      evidenceRefs, assertionRefs, prrEventRefs: [], contentHashRefs: [...new Set(sources.map(source => source.contentHash))],
+        : { dateRange: { start: date, end: rangeEnd }, precision: "range", rangeEndpointRefs }),
+      evidenceRefs, assertionRefs, prrEventRefs: [], contentHashRefs,
       summary: rangeEnd === undefined ? "The cited source records this date." : "The cited source records this date range.",
       uncertaintyCategories: uncertain ? ["date-uncertain"] : [],
       uncertaintyNotes: uncertain ? ["The cited source does not establish an exact date."] : [],
-      uncertaintySourceRefs: uncertain ? (repeated.length ? [...evidenceRefs, ...assertionRefs] : evidenceRefs) : []
+      uncertaintySourceRefs: uncertain ? (rangeEndpointRefs ? endpointRefs
+        : repeated.length ? [...evidenceRefs, ...assertionRefs] : evidenceRefs) : []
     });
     for (const evidenceId of evidenceRefs) datedEvidenceIds.add(evidenceId);
+    for (const evidenceId of endpointRefs) rangeEvidenceIds.add(evidenceId);
   }
   appendAcceptedAssertionTimelineItems({
     timelineItems,
@@ -4604,7 +4670,7 @@ function groundedMountedSourcedInvestigationOutput(input: {
     left.itemId.localeCompare(right.itemId)
   );
   const omittedEvidence = input.evidence
-    .filter((binding) => !datedEvidenceIds.has(binding.evidenceId))
+    .filter((binding) => !datedEvidenceIds.has(binding.evidenceId) && !rangeEvidenceIds.has(binding.evidenceId))
     .sort((left, right) => left.evidenceId.localeCompare(right.evidenceId));
   return {
     timelineItems,
@@ -4720,11 +4786,15 @@ function groundedMountedReportPacketInput(input: {
   const uncertaintyNotes: { readonly noteId: string; readonly summary: string; readonly sourceRefs: readonly string[] }[] =
     (input.timelineDraft?.items ?? [])
     .filter((item) => item.uncertaintyCategories.length > 0)
-    .map((item) => Object.freeze({
-      noteId: `uncertainty_${item.itemId}`,
-      summary: `Timeline item ${item.itemId} retains uncertainty categories: ${item.uncertaintyCategories.join(", ")}.`,
-      sourceRefs: Object.freeze([...acceptedRefs])
-    }));
+    .map((item) => {
+      const rangeAssertionId = input.timelineDraft?.rangeAssertionByItemId?.get(item.itemId);
+      return Object.freeze({
+        noteId: `uncertainty_${item.itemId}`,
+        summary: `Timeline item ${item.itemId} retains uncertainty categories: ${item.uncertaintyCategories.join(", ")}.`,
+        sourceRefs: Object.freeze(rangeAssertionId === undefined ? [...acceptedRefs] :
+          acceptedRefs.has(rangeAssertionId) ? [rangeAssertionId] : [])
+      });
+    });
   const contradictionCandidates = (input.contradictionDraft?.items ?? []).map((item) => Object.freeze({
     candidateId: item.candidateId,
     rationale: item.rationale,
@@ -4735,11 +4805,11 @@ function groundedMountedReportPacketInput(input: {
     if (!diff.skippedReason && !diff.changed.length && !diff.removed.length && !diff.added.length) continue;
     const sourceRefs = [diff.before, diff.after].map(snapshot =>
       acceptedAssertions.find(assertion => assertion.evidenceId === snapshot.evidenceId)?.assertionId);
-    if (sourceRefs[0] === undefined || sourceRefs[1] === undefined) continue;
+    if (!diff.skippedReason && (sourceRefs[0] === undefined || sourceRefs[1] === undefined)) continue;
     uncertaintyNotes.push(Object.freeze({
       noteId: `uncertainty_workbook_${index}`,
       summary: diff.skippedReason ?? "The cited workbook snapshots have mapped row differences; review both sources before drawing conclusions.",
-      sourceRefs: Object.freeze([sourceRefs[0], sourceRefs[1]])
+      sourceRefs: Object.freeze(sourceRefs.filter((ref): ref is string => ref !== undefined))
     }));
   }
   return Object.freeze({
