@@ -124,7 +124,7 @@ afterEach(async () => {
 });
 
 describe("untrusted specialist runner", () => {
-  it.each(["one date", "two dates", "renamed snapshot", "uncertain range"] as const)("consumes Helix dates and a mapped workbook comparison: %s", async (scenario) => {
+  it.each(["one date", "two dates", "renamed snapshot", "uncertain range", "date beyond traversal"] as const)("consumes Helix dates and a mapped workbook comparison: %s", async (scenario) => {
     const transport = new InMemoryHelixGraphTransport();
     const databaseName = "ws_synthetic_workbook";
     const calls: string[] = [];
@@ -140,13 +140,13 @@ describe("untrusted specialist runner", () => {
         const nodes = await transport.findNodesByLabel(databaseName, label);
         const selected = binding === "result0" ? nodes.filter(node =>
           query.read && batch.toQueryJson().includes(`doc:${node.properties.evidenceId}`)) :
-          binding === "result1" && !batch.toQueryJson().includes("doc:ev_sourced_factory_001") ? [] : nodes;
+          binding === "result1" && (scenario === "date beyond traversal" || !batch.toQueryJson().includes("doc:ev_sourced_factory_001")) ? [] : nodes;
         return [binding, selected.map(node => ({ $label: node.label, ...node.properties }))];
       }));
       return Object.fromEntries(results) as R;
     };
     const fixture = await mountedSourcedResidentFactoryFixture({
-      specialistGraph: { client: { executeRead }, databaseName }, canonicalDatedFacts: true,
+      specialistGraph: { client: { executeRead }, databaseName }, canonicalDatedFacts: scenario !== "date beyond traversal",
       mediaType: "text/csv", sourceBytes: Buffer.from("id,date,county\n1,2025-03-14,Orange"),
       secondEvidence: "accepted-assertion", secondWorkbookBytes: Buffer.from("id,date,county\n1,2025-03-14,N/A")
     });
@@ -170,15 +170,19 @@ describe("untrusted specialist runner", () => {
         headers, omittedColumns: [], cells: ["1", "2025-03-14", county].map((value, i) => ({ column: i + 1, header: headers[i]!, value })) };
       const text = `id: 1\ndate: 2025-03-14\ncounty: ${county}` +
         (index === 0 && (scenario === "two dates" || scenario === "uncertain range") ? "\nFollow-up: 2025-03-18" : "");
+      const passages = index === 0 && scenario === "date beyond traversal"
+        ? [...Array.from({ length: 8 }, (_, i) => ({ locator: { ...locator, row: i + 3 }, text: "Undated roster entry" })), { locator, text }]
+        : [{ locator, text }];
+      const passageIndex = passages.length - 1;
       const derivative = await derivativeStore.put(Buffer.from(JSON.stringify({ schemaVersion: "evidence-extraction.v1", extractionId,
-        evidenceId, sourceContentHash: contentHash, extractor: localExtractorIdentity, format: "csv", text, passages: [{ locator, text }] })));
+        evidenceId, sourceContentHash: contentHash, extractor: localExtractorIdentity, format: "csv", text: passages.map(p => p.text).join("\n"), passages })));
       const parsed = await ledger.append({ type: "ingestion.parse.completed", version: 1, streamId: extractionId, context,
         payload: { sourceCollectionId: "src_workbook", importBatchId: "imp_workbook", evidenceId, parseJobId: extractionId,
           lane: "local", parser: localExtractorIdentity, outputHash: derivative.contentHash, outputMediaType: extractionMediaType,
           completedAt: context.occurredAt } });
       const root = { evidenceId, extractionId, sourceContentHash: contentHash, extractionContentHash: derivative.contentHash,
         provenanceEventIds: [original.id, parsed.id] };
-      refs.push({ ...root, sheet: locator.sheet, headerRow: locator.headerRow, passageIndex: 0 });
+      refs.push({ ...root, sheet: locator.sheet, headerRow: locator.headerRow, passageIndex });
       if (index === 0) {
         await ledger.append({ type: "knowledge.schema.recorded", version: 2, streamId: "knowledge", context, payload: investigationVocabulary });
         for (const date of scenario === "two dates" ? ["2025-03-14", "2025-03-18"] : ["2025-03-14"]) {
@@ -191,7 +195,7 @@ describe("untrusted specialist runner", () => {
           const proposal = await ledger.append({ type: "knowledge.proposed", version: 2, streamId: "knowledge", context,
             payload: { workspaceId: mount.workspaceId, assertionId, schemaId: investigationVocabulary.schemaId,
               ...dateProposal, provenance: { kind: "manual" },
-            evidence: [{ ...root, workspaceId: mount.workspaceId, locator, quote: text, passageIndex: 0 }] } });
+              evidence: [{ ...root, workspaceId: mount.workspaceId, locator, quote: text, passageIndex }] } });
         await ledger.append({ type: "knowledge.reviewed", version: 2, streamId: "knowledge", context,
           payload: { assertionId, proposalEventId: proposal.id, action: "accept", rationale: "Checked workbook date", decisionId: `accept_workbook_${date}` } });
         }
@@ -201,6 +205,9 @@ describe("untrusted specialist runner", () => {
       payload: { workspaceId: mount.workspaceId, decisionId: "map_workbook", kind: "cell-cleared", prior: refs[0]!,
         current: refs[1]!, priorRow: 2, currentRow: scenario === "renamed snapshot" ? 4 : 2, column: 3, keyColumns: [1] } });
     await rebuildHelixFromLedger({ databaseName, transport, events: await ledger.readAll(), blobStore, derivativeStore });
+    if (scenario === "date beyond traversal") {
+      expect(await transport.findNodesByLabel(databaseName, "Date")).toMatchObject([{ properties: { date: "2025-03-14" } }]);
+    }
     for (const [runType, taskId, runId] of [
       ["timeline-builder", fixture.timelineTaskId, fixture.timelineRunId],
       ["contradiction-finder", fixture.contradictionTaskId, fixture.contradictionRunId],
@@ -212,6 +219,12 @@ describe("untrusted specialist runner", () => {
       const [output] = recorded.manifest.outputArtifacts;
       if (!output) throw new Error("Missing mounted specialist output.");
       const artifact = await readMountedSourcedOutputArtifact(fixture.handle, output.artifactHash);
+      if (runType === "timeline-builder" && scenario === "date beyond traversal") {
+        expect(artifact).toMatchObject({ omittedSources: expect.arrayContaining([
+          { sourceRef: evidenceIds[0], reason: "The bounded graph scan did not establish a citable date for this selected evidence." }
+        ]) });
+        return;
+      }
       if (runType === "timeline-builder" && scenario !== "uncertain range") expect(artifact).toMatchObject({ items: expect.arrayContaining([
         expect.objectContaining({ itemId: expect.stringMatching(/^timeline_helix_/), date: "2025-03-14",
           evidence: [expect.objectContaining({ evidenceId: evidenceIds[0] })] })
