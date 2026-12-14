@@ -1,6 +1,6 @@
 # helix-contrib
 
-Apache-2.0 generic helpers over `@helix-db/helix-db` (`3.2.0`), shaped for
+Apache-2.0 generic helpers over `@helix-db/helix-db` (`4.1.0`), shaped for
 upstream contribution to HelixDB.
 
 ## Scope
@@ -19,8 +19,8 @@ This package contains no application-specific domain types. It provides:
 - **Endpoint allowlist** validating `(fromLabel, edgeLabel, toLabel)` before write.
 - **Generic text-span node** storing a locator, text, and `sha256:` span hash.
 - **BM25 text index** helpers over `createTextIndexNodes` and `textSearchNodes` in
-  `@helix-db/helix-db` `3.2.0`: tenant-scoped node indexes, idempotent create, and a
+  `@helix-db/helix-db` `4.1.0`: tenant-scoped node indexes, idempotent create, and a
   search that fails closed when the server reports `index_not_found`.
-- **Thin `@helix-db/helix-db` `3.2.0` client wrapper** over `POST /v2/query` with
+- **Thin `@helix-db/helix-db` `4.1.0` client wrapper** over `POST /v2/query` with
   `/healthz`, `/readyz`, `/v2/diagnostics`, and a telemetry-off write precondition
   (`DO_NOT_TRACK` and `HELIX_TELEMETRY_LEVEL=off`).
