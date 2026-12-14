@@ -124,7 +124,7 @@ afterEach(async () => {
 });
 
 describe("untrusted specialist runner", () => {
-  it.each(["one date", "two dates"] as const)("consumes Helix dates and a mapped workbook comparison: %s", async (scenario) => {
+  it.each(["one date", "two dates", "renamed snapshot"] as const)("consumes Helix dates and a mapped workbook comparison: %s", async (scenario) => {
     const transport = new InMemoryHelixGraphTransport();
     const databaseName = "ws_synthetic_workbook";
     const calls: string[] = [];
@@ -164,7 +164,9 @@ describe("untrusted specialist runner", () => {
       const extractionId = `parse_workbook_${index}`;
       const county = index === 0 ? "Orange" : "N/A";
       const headers = ["id", "date", "county"];
-      const locator = { kind: "csv" as const, sheet: "roster.csv", row: 2, headerRow: 1, columnStart: 1, columnEnd: 3,
+      const renamed = index === 1 && scenario === "renamed snapshot";
+      const locator = { kind: "csv" as const, sheet: renamed ? "new-roster.csv" : "roster.csv",
+        row: renamed ? 4 : 2, headerRow: renamed ? 3 : 1, columnStart: 1, columnEnd: 3,
         headers, omittedColumns: [], cells: ["1", "2025-03-14", county].map((value, i) => ({ column: i + 1, header: headers[i]!, value })) };
       const text = `id: 1\ndate: 2025-03-14\ncounty: ${county}` +
         (index === 0 && scenario === "two dates" ? "\nFollow-up: 2025-03-18" : "");
@@ -192,7 +194,7 @@ describe("untrusted specialist runner", () => {
     }
     await ledger.append({ type: "knowledge.table.source_changed", version: 2, streamId: "knowledge", context,
       payload: { workspaceId: mount.workspaceId, decisionId: "map_workbook", kind: "cell-cleared", prior: refs[0]!,
-        current: refs[1]!, priorRow: 2, currentRow: 2, column: 3, keyColumns: [1] } });
+        current: refs[1]!, priorRow: 2, currentRow: scenario === "renamed snapshot" ? 4 : 2, column: 3, keyColumns: [1] } });
     await rebuildHelixFromLedger({ databaseName, transport, events: await ledger.readAll(), blobStore, derivativeStore });
     for (const [runType, taskId, runId] of [
       ["timeline-builder", fixture.timelineTaskId, fixture.timelineRunId],

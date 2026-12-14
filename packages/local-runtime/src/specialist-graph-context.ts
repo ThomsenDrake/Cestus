@@ -120,11 +120,11 @@ export async function readMountedSpecialistGraph(input: {
       if (event.type !== "knowledge.table.source_changed" || event.payload.workspaceId !== workspace.workspaceId) continue;
       const { prior, current, keyColumns } = event.payload;
       if (prior.evidenceId === current.evidenceId || !evidenceIds.includes(prior.evidenceId) ||
-          !evidenceIds.includes(current.evidenceId) || prior.sheet !== current.sheet ||
-          prior.headerRow !== current.headerRow || !keyColumns || comparisonInputs.size >= 4) continue;
+          !evidenceIds.includes(current.evidenceId) || !keyColumns || comparisonInputs.size >= 4) continue;
       const comparison = { beforeEvidenceId: prior.evidenceId, afterEvidenceId: current.evidenceId,
         beforeExtractionId: prior.extractionId, afterExtractionId: current.extractionId,
-        sheet: current.sheet, headerRow: current.headerRow, keyColumns, limit: 8 };
+        sheet: current.sheet, headerRow: current.headerRow, priorSheet: prior.sheet, priorHeaderRow: prior.headerRow,
+        keyColumns, limit: 8 };
       comparisonInputs.set(JSON.stringify(comparison), comparison);
     }
   }
@@ -196,7 +196,8 @@ export async function readMountedSpecialistGraph(input: {
     }
   }
   for (const comparison of comparisons) {
-    const description = { kind: "tabular-comparison", sheet: comparison.sheet, before: comparison.before,
+    const description = { kind: "tabular-comparison", sheet: comparison.sheet, headerRow: comparison.headerRow,
+      priorSheet: comparison.priorSheet, priorHeaderRow: comparison.priorHeaderRow, before: comparison.before,
       after: comparison.after, added: comparison.added.length, removed: comparison.removed.length,
       changed: comparison.changed.length, truncated: comparison.truncated };
     for (const source of [comparison.before, comparison.after])
