@@ -1,5 +1,5 @@
 /** @vitest-environment jsdom */
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { buildAgentCockpit } from "../../agent/src/cockpit.js";
 import { App } from "../src/App.js";
@@ -424,12 +424,18 @@ describe("agent app integration", () => {
       />
     );
 
-    fireEvent.click(screen.getByRole("link", { name: "Agent" }));
-    await screen.findByRole("region", { name: "Agent approval cockpit" });
-    fireEvent.change(screen.getByLabelText("Decision rationale"), {
+    await act(async () => {
+      fireEvent.click(screen.getByRole("link", { name: "Agent" }));
+    });
+    const cockpit = screen.getByRole("region", { name: "Agent approval cockpit" });
+    fireEvent.change(within(cockpit).getByLabelText("Decision rationale"), {
       target: { value: "Approved exact provider preview." }
     });
-    fireEvent.click(screen.getByRole("button", { name: "Approve exact preview" }));
+    const approve = within(cockpit).getByRole("button", { name: "Approve exact preview" });
+    expect(approve).toBeEnabled();
+    await act(async () => {
+      fireEvent.click(approve);
+    });
 
     expect(approvals).toEqual([{
       toolRequestId: "toolreq_provider_transfer",

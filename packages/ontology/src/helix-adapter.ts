@@ -3,6 +3,7 @@ import {
   HelixAppendOnlyError,
   WATERMARK_NODE_LABEL,
   extractElementProvenance,
+  latestStoredWatermark,
   prepareTextSpanNode,
   provenanceRecordsEqual,
   sha256ContentHash,
@@ -35,6 +36,7 @@ import {
 } from "./helix-knowledge-replay.js";
 import { readHelixKnowledgePrefix } from "./helix-knowledge-tail.js";
 import { CESTUS_HELIX_ALLOWLIST, helixEntityLabel, helixEntityLabels } from "./helix-schema.js";
+import { acquireWorkspaceHelixWriteLock } from "./helix-workspace-lock.js";
 import { projectIngestionProducers } from "./ingestion-producer.js";
 import {
   assertHelixWatermarkCurrent,
@@ -135,7 +137,8 @@ export interface HelixReplayInput extends PlanHelixReplayInput, HelixWriteTarget
   readonly incrementalOnly?: boolean;
 }
 
-export type SyncHelixInput = HelixReplayInput | (Omit<HelixReplayInput, "events"> & { readonly ledger: EventLedger });
+export type SyncHelixInput = (HelixReplayInput | (Omit<HelixReplayInput, "events"> & { readonly ledger: EventLedger })) &
+  { readonly projectionRoot?: string };
 
 export interface ReadOntologyFromHelixInput {
   readonly transport: HelixGraphTransport;
@@ -801,22 +804,45 @@ async function serializeProjectionWrite<T>(input: HelixWriteTarget, apply: () =>
 }
 
 export function syncLedgerToHelix(input: SyncHelixInput): Promise<HelixSyncResult> {
-  return serializeProjectionWrite(input, () => applyLedgerToHelix(input));
+  return serializeProjectionWrite(input, async () => {
+    if (input.projectionRoot === undefined) return applyLedgerToHelix(input);
+    let release: () => Promise<void>;
+    try {
+      release = await acquireWorkspaceHelixWriteLock(input.projectionRoot);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+        throw new Error("Another Helix projection write holds this workspace lock. Retry after it finishes.");
+      }
+      throw new Error("Projection root is not available for a Helix sync.", { cause: error });
+    }
+    try {
+      return await applyLedgerToHelix(input);
+    } finally {
+      await release();
+    }
+  });
 }
 
 async function applyLedgerToHelix(input: SyncHelixInput): Promise<HelixSyncResult> {
   const writer = createCestusHelixWriter(input.transport, input.databaseName);
-  const current = await writer.readLatestWatermark();
+  const [watermarks, marker] = await writer.findNodeGroups([
+    { label: WATERMARK_NODE_LABEL },
+    { label: investigativeProjectionLabel, stableKey: investigativeProjectionKey }
+  ]);
+  const current = latestStoredWatermark(watermarks!);
   if (current) {
-    const node = await writer.findNodeByStableKey(WATERMARK_NODE_LABEL, current.stableKey);
-    const provenance = node && extractElementProvenance(node.properties);
-    if (provenance?.sourceId !== input.databaseName || !("sourceEventId" in provenance) ||
-        provenance.sourceEventId !== current.lastAuthorityId ||
-        provenance.authorityId !== current.lastAuthorityId) {
+    const heads = watermarks!.filter(node => node.stableKey === current.stableKey);
+    if (heads.some(node => {
+      const provenance = extractElementProvenance(node.properties);
+      return provenance?.sourceId !== input.databaseName || !("sourceEventId" in provenance) ||
+        provenance.sourceEventId !== current.lastAuthorityId || provenance.authorityId !== current.lastAuthorityId;
+    })) {
       throw new HelixAppendOnlyError("Stored Helix watermark provenance does not match its ledger authority.");
     }
+    if (current.revision > 0 && !marker?.length) {
+      throw new HelixAppendOnlyError("Helix investigative projection schema requires an explicit ledger rebuild.");
+    }
   }
-  await assertHelixProjectionVersion(writer, current?.revision ?? 0);
   if ("ledger" in input && current && input.ledger.readTail) {
     const tail = await input.ledger.readTail(current.revision, { lastEventId: current.lastAuthorityId, logDigest: current.logDigest });
     if (tail.events.every(event => event.type === "ingestion.source.label.updated" || event.type.startsWith("agent."))) {
@@ -891,12 +917,12 @@ async function applyScopedTail(
     throw new HelixAppendOnlyError("Helix ontology checkpoint changes require an explicit ledger rebuild.");
   }
   const before = prefix.records.map(({ event }) => event);
-  const keys = new Set(before.flatMap(event => event.type === "ingestion.parse.completed"
-    ? [`extraction:${event.payload.evidenceId}:${event.payload.parseJobId}`] : []));
+  const keys = [...new Set(before.flatMap(event => event.type === "ingestion.parse.completed"
+    ? [`extraction:${event.payload.evidenceId}:${event.payload.parseJobId}`] : []))];
   const extractions = new Map<string, StoredHelixNode>();
-  for (const key of keys) {
-    const node = await writer.findNodeByStableKey("ExtractionRecord", key);
-    if (node) extractions.set(key, node);
+  const extractionGroups = await writer.findNodeGroups(keys.map(stableKey => ({ label: "ExtractionRecord", stableKey })));
+  for (const [index, group] of extractionGroups.entries()) {
+    if (group[0]) extractions.set(keys[index]!, group[0]);
   }
   const revision = tail.revision - tail.events.length;
   const ordinals = new Map(prefix.records.map(({ event, ordinal }) => [event.id, ordinal]));
@@ -929,11 +955,21 @@ async function writeReplayDelta(
 ): Promise<HelixSyncResult> {
   const priorEntries = new Map(previous?.entries.map(entry => [replayKey(entry), JSON.stringify(entry)]));
   const delta = plan.entries.filter(entry => priorEntries.get(replayKey(entry)) !== JSON.stringify(entry));
-  const writes = await writer.writeBatch(delta);
+  const needsIndex = !hasWatermark || delta.some(entry => entry.kind === "text-span");
+  const writes = needsIndex ? await writer.writeBatch(delta) : await (async () => {
+    const updates = delta.filter(entry => priorEntries.has(replayKey(entry)));
+    const additions = delta.filter(entry => !priorEntries.has(replayKey(entry)));
+    const updated = await writer.writeBatch(updates);
+    const added = await writer.writeDelta(additions);
+    let updateIndex = 0;
+    let additionIndex = 0;
+    return delta.map(entry => priorEntries.has(replayKey(entry))
+      ? updated[updateIndex++]! : added[additionIndex++]!);
+  })();
   const nodesInserted = writes.filter((write, i) => write.inserted && delta[i]?.kind !== "edge").length;
   const nodesSuperseded = writes.filter(write => write.superseded).length;
   const edgesInserted = writes.filter((write, i) => write.inserted && delta[i]?.kind === "edge").length;
-  if (!hasWatermark || delta.some(entry => entry.kind === "text-span")) await writer.ensureTextIndexes();
+  if (needsIndex) await writer.ensureTextIndexes();
   await writer.appendWatermark(plan.watermark);
 
   return Object.freeze({

@@ -1,7 +1,10 @@
 import {
+  BatchCondition,
   Client,
+  EdgeRef,
   HelixError,
   NodeRef,
+  Predicate,
   g,
   readBatch,
   writeBatch,
@@ -79,6 +82,22 @@ export interface InsertHelixEdgeInput {
   readonly properties: Readonly<Record<string, ScalarPropertyValue>>;
 }
 
+export interface FreshReplayNode {
+  readonly label: string;
+  readonly stableKey: string;
+  readonly properties: Readonly<Record<string, ScalarPropertyValue>>;
+}
+
+export interface HelixNodeSelector {
+  readonly label: string;
+  readonly stableKey?: string;
+}
+
+export interface FreshReplayEdge extends InsertHelixEdgeInput {
+  readonly fromEngineId: string;
+  readonly toEngineId: string;
+}
+
 export interface HelixGraphTransport {
   readonly endpoint: string;
   healthCheck(): Promise<HelixHealthStatus>;
@@ -86,6 +105,8 @@ export interface HelixGraphTransport {
   assertWritePreconditions(): void;
   findNode(databaseName: string, label: string, stableKey: string): Promise<StoredHelixNode | undefined>;
   findNodesByLabel(databaseName: string, label: string): Promise<readonly StoredHelixNode[]>;
+  findNodeGroups?(databaseName: string, selectors: readonly HelixNodeSelector[]): Promise<readonly (readonly StoredHelixNode[])[]>;
+  insertNodeIfAbsent?(databaseName: string, entry: FreshReplayNode): Promise<{ inserted: boolean; record: StoredHelixNode }>;
   insertNode(
     databaseName: string,
     label: string,
@@ -102,6 +123,11 @@ export interface HelixGraphTransport {
   findEdge(databaseName: string, edgeLabel: string, stableKey: string): Promise<StoredHelixEdge | undefined>;
   findEdgesByLabel(databaseName: string, edgeLabel: string): Promise<readonly StoredHelixEdge[]>;
   insertEdge(input: InsertHelixEdgeInput): Promise<StoredHelixEdge>;
+  insertFreshReplayNodes?(databaseName: string, entries: readonly FreshReplayNode[]): Promise<readonly StoredHelixNode[]>;
+  insertFreshReplayEdges?(entries: readonly FreshReplayEdge[]): Promise<readonly StoredHelixEdge[]>;
+  insertNewDelta?(
+    databaseName: string, nodes: readonly FreshReplayNode[], edges: readonly InsertHelixEdgeInput[]
+  ): Promise<{ nodes: readonly StoredHelixNode[]; edges: readonly StoredHelixEdge[] } | undefined>;
   dropDatabase(databaseName: string): Promise<void>;
   dropSyntheticNode(databaseName: string, label: string, stableKey: string): Promise<void>;
   ensureNodeTextIndex(spec: NodeTextIndexSpec): Promise<void>;
@@ -337,6 +363,40 @@ export class HttpHelixGraphTransport implements HelixGraphTransport {
     return result.nodes.map((row) => decodeStoredNode(row, databaseName, label));
   }
 
+  async findNodeGroups(databaseName: string, selectors: readonly HelixNodeSelector[]) {
+    let batch = readBatch();
+    const bindings = selectors.map(({ label, stableKey }, index) => {
+      const binding = `nodes${index}`;
+      const nodes = g().nWithLabel(label).has("_db", databaseName);
+      batch = batch.varAs(binding, (stableKey === undefined ? nodes : nodes.has("stableKey", stableKey)).valueMap());
+      return binding;
+    });
+    const result = await this.client.executeRead(batch.returning(bindings));
+    return selectors.map(({ label, stableKey }, index) => {
+      const rows = result[bindings[index]!];
+      if (!Array.isArray(rows)) throw new HelixClientError("Helix did not return the requested node group.");
+      return rows.map(row => {
+        const decoded = decodeStoredNode(row, databaseName, label);
+        if (stableKey !== undefined && decoded.stableKey !== stableKey) {
+          throw new HelixClientError("Helix returned a mismatched node key.");
+        }
+        return decoded;
+      });
+    });
+  }
+
+  async insertNodeIfAbsent(databaseName: string, { label, stableKey, properties }: FreshReplayNode) {
+    const result = await this.client.executeWrite(writeBatch()
+      .varAs("existing", g().nWithLabel(label).has("_db", databaseName).has("stableKey", stableKey).valueMap())
+      .varAsIf("created", BatchCondition.varEmpty("existing"), g().addN(label, { ...properties, _db: databaseName, stableKey }).valueMap())
+      .returning(["existing", "created"]));
+    const inserted = Array.isArray(result.existing) && result.existing.length === 0;
+    if (!Array.isArray(result.existing) || !Array.isArray(result.created) || (!inserted && result.created.length !== 0)) {
+      throw new HelixClientError("Helix did not return the guarded node write.");
+    }
+    return { inserted, record: decodeReplayRow(inserted ? result.created : result.existing, databaseName, label, stableKey, decodeStoredNode) };
+  }
+
   async insertNode(
     databaseName: string,
     label: string,
@@ -357,6 +417,18 @@ export class HttpHelixGraphTransport implements HelixGraphTransport {
       throw new HelixClientError(`Inserted node (${label}:${stableKey}) could not be read back from Helix.`);
     }
     return stored;
+  }
+
+  async insertFreshReplayNodes(databaseName: string, entries: readonly FreshReplayNode[]): Promise<readonly StoredHelixNode[]> {
+    let batch = writeBatch();
+    const names = entries.map(({ label, stableKey, properties }, index) => {
+      const name = `n${index}`;
+      batch = batch.varAs(name, g().addN(label, { ...properties, _db: databaseName, stableKey }).valueMap());
+      return name;
+    });
+    const result = await this.client.executeWrite(batch.returning(names));
+    return entries.map(({ label, stableKey }, index) =>
+      decodeReplayRow(result[names[index]!], databaseName, label, stableKey, decodeStoredNode));
   }
 
   async supersedeNode(
@@ -454,7 +526,6 @@ export class HttpHelixGraphTransport implements HelixGraphTransport {
         `Target node (${input.toLabel}:${input.toStableKey}) not found when inserting edge ${input.edgeLabel}.`
       );
     }
-    // SDK 3.2.0 types addE as a node stream; always re-read the created edge by stableKey.
     const stored = await this.findEdge(input.databaseName, input.edgeLabel, input.stableKey);
     if (stored === undefined) {
       throw new HelixClientError(
@@ -462,6 +533,110 @@ export class HttpHelixGraphTransport implements HelixGraphTransport {
       );
     }
     return stored;
+  }
+
+  async insertFreshReplayEdges(entries: readonly FreshReplayEdge[]): Promise<readonly StoredHelixEdge[]> {
+    let batch = writeBatch();
+    const names = entries.map((entry, index) => {
+      const created = `e${index}`;
+      const name = `r${index}`;
+      const from = NodeRef.id(BigInt(entry.fromEngineId));
+      const to = NodeRef.id(BigInt(entry.toEngineId));
+      batch = batch.varAs(created, g().n(from).addE(entry.edgeLabel, to, {
+        ...entry.properties, _db: entry.databaseName, stableKey: entry.stableKey,
+        _fromStableKey: entry.fromStableKey, _toStableKey: entry.toStableKey
+      })).varAs(name, g().e(EdgeRef.var(created)).edgeProperties());
+      return name;
+    });
+    const result = await this.client.executeWrite(batch.returning(names));
+    return entries.map((entry, index) => {
+      const stored = decodeReplayRow(result[names[index]!], entry.databaseName, entry.edgeLabel, entry.stableKey, decodeStoredEdge);
+      if (stored.fromEngineId !== entry.fromEngineId || stored.toEngineId !== entry.toEngineId ||
+          stored.fromStableKey !== entry.fromStableKey || stored.toStableKey !== entry.toStableKey) {
+        throw new HelixClientError("Fresh replay edge endpoints do not match.");
+      }
+      return stored;
+    });
+  }
+
+  async insertNewDelta(databaseName: string, nodes: readonly FreshReplayNode[], edges: readonly InsertHelixEdgeInput[]) {
+    const key = (label: string, stableKey: string) => JSON.stringify([label, stableKey]);
+    const nodeVars = new Map(nodes.map((node, i) => [key(node.label, node.stableKey), `node${i}`]));
+    const external = new Map<string, { label: string; stableKey: string; binding: string }>();
+    const remember = (label: string, stableKey: string) => {
+      const id = key(label, stableKey);
+      if (!nodeVars.has(id) && !external.has(id)) external.set(id, { label, stableKey, binding: `endpoint${external.size}` });
+    };
+    for (const edge of edges) {
+      remember(edge.fromLabel, edge.fromStableKey);
+      remember(edge.toLabel, edge.toStableKey);
+    }
+    const findNode = (label: string, stableKey: string) => g().nWithLabel(label).has("_db", databaseName).has("stableKey", stableKey);
+    const edgeKeys = new Map<string, string[]>();
+    for (const { edgeLabel, stableKey } of edges) {
+      const keys = edgeKeys.get(edgeLabel);
+      if (keys) keys.push(stableKey);
+      else edgeKeys.set(edgeLabel, [stableKey]);
+    }
+    let read = readBatch();
+    const absence = [
+      ...nodes.map(({ label, stableKey }) => findNode(label, stableKey).valueMap(["stableKey"])),
+      ...[...edgeKeys].map(([label, keys]) => {
+        const matches = g().eWithLabel(label).has("_db", databaseName);
+        return (keys.length === 1 ? matches.has("stableKey", keys[0]!) :
+          matches.where(Predicate.isIn("stableKey", keys))).edgeProperties();
+      })
+    ].map((query, i) => {
+      const binding = `absent${i}`;
+      read = read.varAs(binding, query);
+      return binding;
+    });
+    for (const { label, stableKey, binding } of external.values()) {
+      read = read.varAs(binding, findNode(label, stableKey).valueMap());
+    }
+    const found = await this.client.executeRead(read.returning([...absence, ...[...external.values()].map(e => e.binding)]));
+    if (absence.some(binding => !Array.isArray(found[binding]) || found[binding].length !== 0)) return undefined;
+    const engineIds = new Map([...external].map(([id, { label, stableKey, binding }]) =>
+      [id, decodeReplayRow(found[binding], databaseName, label, stableKey, decodeStoredNode).engineId!] as const));
+    const nodeRef = (label: string, stableKey: string) => {
+      const id = key(label, stableKey);
+      const binding = nodeVars.get(id);
+      return binding === undefined ? NodeRef.id(BigInt(engineIds.get(id)!)) : NodeRef.var(binding);
+    };
+    let write = writeBatch();
+    const nodeResults = nodes.map(({ label, stableKey, properties }, i) => {
+      const created = `node${i}`;
+      const binding = `nr${i}`;
+      write = write.varAs(created, g().addN(label, { ...properties, _db: databaseName, stableKey }))
+        .varAs(binding, g().n(NodeRef.var(created)).valueMap());
+      return binding;
+    });
+    const edgeResults = edges.map((edge, i) => {
+      const created = `edge${i}`;
+      const binding = `er${i}`;
+      write = write.varAs(created, g().n(nodeRef(edge.fromLabel, edge.fromStableKey))
+        .addE(edge.edgeLabel, nodeRef(edge.toLabel, edge.toStableKey), {
+          ...edge.properties, _db: databaseName, stableKey: edge.stableKey,
+          _fromStableKey: edge.fromStableKey, _toStableKey: edge.toStableKey
+        })).varAs(binding, g().e(EdgeRef.var(created)).edgeProperties());
+      return binding;
+    });
+    const result = await this.client.executeWrite(write.returning([...nodeResults, ...edgeResults]));
+    const writtenNodes = nodes.map(({ label, stableKey }, i) => {
+      const stored = decodeReplayRow(result[nodeResults[i]!], databaseName, label, stableKey, decodeStoredNode);
+      engineIds.set(key(label, stableKey), stored.engineId!);
+      return stored;
+    });
+    const writtenEdges = edges.map((edge, i) => {
+      const stored = decodeReplayRow(result[edgeResults[i]!], databaseName, edge.edgeLabel, edge.stableKey, decodeStoredEdge);
+      if (stored.fromEngineId !== engineIds.get(key(edge.fromLabel, edge.fromStableKey)) ||
+          stored.toEngineId !== engineIds.get(key(edge.toLabel, edge.toStableKey)) ||
+          stored.fromStableKey !== edge.fromStableKey || stored.toStableKey !== edge.toStableKey) {
+        throw new HelixClientError("Delta edge endpoints do not match.");
+      }
+      return stored;
+    });
+    return { nodes: writtenNodes, edges: writtenEdges };
   }
 
   async dropDatabase(databaseName: string): Promise<void> {
@@ -808,6 +983,20 @@ function decodeStoredNode(raw: unknown, fallbackDb: string, fallbackLabel: strin
     stableKey,
     properties
   });
+}
+
+function decodeReplayRow<T extends StoredHelixNode | StoredHelixEdge>(
+  rows: unknown, databaseName: string, label: string, stableKey: string,
+  decode: (raw: unknown, databaseName: string, label: string) => T
+): T {
+  const raw = Array.isArray(rows) && rows.length === 1 ? asRecord(rows[0]) : {};
+  const record = decode(raw, "", "");
+  if (record.databaseName !== databaseName || record.label !== label || record.stableKey !== stableKey ||
+      record.engineId === undefined || !/^\d+$/.test(record.engineId) ||
+      (typeof raw.$id === "number" && !Number.isSafeInteger(raw.$id))) {
+    throw new HelixClientError("Fresh replay element could not be verified in the write result.");
+  }
+  return record;
 }
 
 function decodeStoredEdge(raw: unknown, fallbackDb: string, fallbackLabel: string): StoredHelixEdge {
