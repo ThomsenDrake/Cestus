@@ -821,7 +821,7 @@ export class KnowledgeService {
             });
             const priorRef = ref(prior, before);
             const currentRef = ref(current, after);
-            const notice = { workspaceId: this.options.workspaceId, decisionId: command.decisionId };
+            const notice = { workspaceId: this.options.workspaceId, decisionId: command.decisionId, keyColumns: command.keyColumns };
             for (const { row } of planned.removed)
               emit("knowledge.table.source_changed", { ...notice, kind: "row-removed",
                 prior: { ...priorRef, passageIndex: row.passageIndex }, priorRow: row.row, current: currentRef });

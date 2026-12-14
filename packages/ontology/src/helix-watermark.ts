@@ -94,7 +94,8 @@ export function assertHelixWatermarkCurrent(
 
 export async function readHelixWatermark(
   client: HelixReadClient,
-  databaseName: string
+  databaseName: string,
+  options: { readonly requireProvenance?: boolean } = {}
 ): Promise<HelixWatermarkView | undefined> {
   if (databaseName.trim().length === 0) {
     throw new Error("databaseName must be a non-empty string.");
@@ -103,6 +104,11 @@ export async function readHelixWatermark(
   const latest = latestStoredWatermark(nodes);
   if (latest === undefined) {
     return undefined;
+  }
+  if (options.requireProvenance && nodes.some(node => node.properties.revision === latest.revision &&
+      (node.properties._db !== databaseName || node.properties.sourceId !== databaseName ||
+       node.properties.sourceEventId !== latest.lastAuthorityId || node.properties.authorityId !== latest.lastAuthorityId))) {
+    throw new Error("Stored Helix watermark provenance does not match its ledger authority.");
   }
   return Object.freeze({
     revision: latest.revision,
