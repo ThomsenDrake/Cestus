@@ -3,7 +3,10 @@ import { FileBlobStore } from "../../ontology/src/blob-store.js";
 import type { KnowledgeEvent } from "../../ontology/src/contracts.js";
 import { buildGovernanceProjection } from "../../ontology/src/governance-projection.js";
 import { restrictedExportTags } from "../../ontology/src/governance-policy.js";
-import { findCrossAgencyBridges, findInvestigativeGaps, type InvestigativeReadScope } from "../../ontology/src/helix-investigation.js";
+import {
+  compareInvestigativeTabularSnapshots, findCrossAgencyBridges, findInvestigativeGaps,
+  readInvestigativeNeighborhood, searchInvestigativePassages, type InvestigativeReadScope
+} from "../../ontology/src/helix-investigation.js";
 import { ledgerWatermarkFromEvents } from "../../ontology/src/helix-watermark.js";
 import type { LocalRuntimeHandle } from "./runtime-factory.js";
 
@@ -16,11 +19,28 @@ export interface SpecialistGraphFindingSummary {
   readonly narrative: string;
   readonly sourceEventIds: readonly string[];
   readonly missingGroundedDate: boolean;
+  readonly documentaryGaps?: readonly string[];
 }
 
 export interface MountedSpecialistGraphContext {
   readonly findings: ReadonlyMap<string, SpecialistGraphFindingSummary>;
+  readonly passageHitCount: number;
+  readonly dates: readonly { readonly stableKey: string; readonly date: string; readonly assertionId: string;
+    readonly evidenceId: string; readonly contentHash: ContentHash }[];
+  readonly comparisons: readonly Awaited<ReturnType<typeof compareInvestigativeTabularSnapshots>>[];
   readonly assertCurrent: (events: readonly KnowledgeEvent[]) => void;
+}
+
+export function bindSpecialistReads(scope: InvestigativeReadScope) {
+  const bind = <Query, Result>(read: (scope: InvestigativeReadScope, query: Query) => Promise<Result>) =>
+    (query: Query) => read(scope, query);
+  return {
+    helix_search_passages: bind(searchInvestigativePassages),
+    helix_cross_agency_bridges: bind(findCrossAgencyBridges),
+    helix_traverse_neighborhood: bind(readInvestigativeNeighborhood),
+    helix_find_structural_gaps: bind(findInvestigativeGaps),
+    helix_compare_tabular_snapshots: bind(compareInvestigativeTabularSnapshots)
+  };
 }
 
 export async function readMountedSpecialistGraph(input: {
@@ -36,6 +56,8 @@ export async function readMountedSpecialistGraph(input: {
   readonly readSourceArtifact: (contentHash: ContentHash) => Promise<Buffer>;
   readonly exportableOnly: boolean;
   readonly planner: boolean;
+  readonly searchText: string;
+  readonly runType?: string | undefined;
 }): Promise<MountedSpecialistGraphContext> {
   const workspace = input.handle.mountedWorkspace;
   if (!workspace) throw new Error("Specialist graph requires a mounted workspace.");
@@ -84,16 +106,44 @@ export async function readMountedSpecialistGraph(input: {
         throw new Error("Specialist graph source revision changed.");
     }
   };
-  const [bridges, gaps] = await Promise.all([
-    findCrossAgencyBridges(scope, { kinds: ["person", "organization", "facility", "contract", "address", "date"], limit: 8, acceptedOnly: true }),
-    input.planner ? findInvestigativeGaps(scope, { kind: "missing-grounded-date", limit: 8 }) : undefined
+  const tools = bindSpecialistReads(scope);
+  const sourced = input.runType === "timeline-builder" || input.runType === "contradiction-finder" || input.runType === "report-builder";
+  const neighborhood = sourced ? await Promise.all(evidenceIds.slice(0, 8).map(evidenceId =>
+    tools.helix_traverse_neighborhood({
+      start: { label: "Document", stableKey: `doc:${evidenceId}` },
+      hops: [{ direction: "out", edge: "HAS_PASSAGE", toLabel: "Passage" },
+        { direction: "in", edge: "CITES", toLabel: "Date" }], limit: 8
+    }))) : [];
+  const comparisonInputs = new Map<string, Parameters<typeof tools.helix_compare_tabular_snapshots>[0]>();
+  if (input.runType === "contradiction-finder" || input.runType === "report-builder") {
+    for (const event of events) {
+      if (event.type !== "knowledge.table.source_changed" || event.payload.workspaceId !== workspace.workspaceId) continue;
+      const { prior, current, keyColumns } = event.payload;
+      if (prior.evidenceId === current.evidenceId || !evidenceIds.includes(prior.evidenceId) ||
+          !evidenceIds.includes(current.evidenceId) || prior.sheet !== current.sheet ||
+          prior.headerRow !== current.headerRow || !keyColumns || comparisonInputs.size >= 4) continue;
+      const comparison = { beforeEvidenceId: prior.evidenceId, afterEvidenceId: current.evidenceId,
+        beforeExtractionId: prior.extractionId, afterExtractionId: current.extractionId,
+        sheet: current.sheet, headerRow: current.headerRow, keyColumns, limit: 8 };
+      comparisonInputs.set(JSON.stringify(comparison), comparison);
+    }
+  }
+  const [bridges, gaps, passages, comparisons, documentary] = await Promise.all([
+    tools.helix_cross_agency_bridges({ kinds: ["person", "organization", "facility", "contract", "address", "date"], limit: 8, acceptedOnly: true }),
+    input.planner ? tools.helix_find_structural_gaps({ kind: "missing-grounded-date", limit: 8 }) : undefined,
+    tools.helix_search_passages({ text: input.searchText, limit: 8 }),
+    Promise.all([...comparisonInputs.values()].map(query => tools.helix_compare_tabular_snapshots(query))),
+    input.planner ? Promise.all((["roster-agency-without-production", "agreement-without-invoice", "county-na-blindspots"] as const)
+      .map(async kind => ({ kind, result: await tools.helix_find_structural_gaps({ kind, limit: 8 }) }))) : []
   ]);
   const selected = new Map(input.evidence.map(binding => [binding.evidenceId, binding.contentHash]));
-  const findings = new Map<string, { messages: Set<string>; sourceEventIds: Set<string>; missingGroundedDate: boolean }>();
+  const findings = new Map<string, { messages: Set<string>; sourceEventIds: Set<string>; missingGroundedDate: boolean;
+    documentaryGaps: Set<string> }>();
   const record = (evidenceId: string, contentHash: ContentHash, finding: string, sourceEventIds: readonly string[], missingGroundedDate = false) => {
     if (!evidenceIds.includes(evidenceId) || selected.get(evidenceId) !== contentHash)
       throw new Error("Specialist graph result is outside its exact evidence scope.");
-    const values = findings.get(evidenceId) ?? { messages: new Set<string>(), sourceEventIds: new Set<string>(), missingGroundedDate: false };
+    const values = findings.get(evidenceId) ?? { messages: new Set<string>(), sourceEventIds: new Set<string>(),
+      missingGroundedDate: false, documentaryGaps: new Set<string>() };
     values.messages.add(finding);
     for (const id of sourceEventIds) values.sourceEventIds.add(id);
     values.missingGroundedDate ||= missingGroundedDate;
@@ -103,19 +153,61 @@ export async function readMountedSpecialistGraph(input: {
     const sources = hit.sources;
     const sourceEventIds = sources.flatMap(source => source.sourceEventIds);
     for (const source of sources) {
-      record(source.evidenceId, source.contentHash, hit.kind === "date"
-        ? "A grounded date is shared across producing agencies."
-        : `An accepted ${hit.kind} value is shared across producing agencies; this does not establish identity.`, sourceEventIds);
+      record(source.evidenceId, source.contentHash, JSON.stringify({
+        kind: hit.kind, value: source.value, agency: source.agency, locator: source.locator,
+        quote: source.quote, evidenceId: source.evidenceId, contentHash: source.contentHash,
+        sourceEventIds: source.sourceEventIds
+      }), sourceEventIds);
     }
+  }
+  for (const review of bridges.reviews) {
+    const sourceEventIds = [...review.left.sourceEventIds, ...review.right.sourceEventIds];
+    const cited = (source: typeof review.left) => ({
+      agency: source.agency, evidenceId: source.evidenceId, contentHash: source.contentHash,
+      locator: source.locator, quote: source.quote, sourceEventIds: source.sourceEventIds
+    });
+    const candidate = JSON.stringify({
+      kind: "same_as_candidate", signal: review.signal, humanReviewRequired: true,
+      left: cited(review.left), right: cited(review.right)
+    });
+    for (const source of [review.left, review.right])
+      record(source.evidenceId, source.contentHash, candidate, sourceEventIds);
   }
   for (const gap of gaps?.gaps ?? []) {
     await scope.blobStore.get(gap.contentHash);
     record(gap.evidenceId, gap.contentHash, "The graph has no grounded date for this document; review the source before drawing conclusions.", [gap.sourceEventId], true);
   }
+  for (const passage of passages.hits)
+    record(passage.evidenceId, passage.contentHash, JSON.stringify(passage), passage.sourceEventIds);
+  const dates = [];
+  for (const row of neighborhood.flatMap(result => result.layers[1] ?? [])) {
+    const { evidenceId, contentHash, sourceEventIds } = row.citation;
+    const date = row.properties.date;
+    const assertionId = /^date:([^:]+):/.exec(row.stableKey)?.[1];
+    if (!evidenceId || !contentHash || typeof date !== "string" || !row.quote || !assertionId) continue;
+    record(evidenceId, contentHash, JSON.stringify(row), sourceEventIds);
+    dates.push({ stableKey: row.stableKey, date, assertionId, evidenceId, contentHash });
+  }
+  for (const { kind, result } of documentary) {
+    for (const gap of result.gaps) {
+      record(gap.evidenceId, gap.contentHash, JSON.stringify({ kind, ...gap }),
+        "sourceEventIds" in gap ? gap.sourceEventIds as readonly string[] : [gap.sourceEventId]);
+      findings.get(gap.evidenceId)!.documentaryGaps.add(kind);
+    }
+  }
+  for (const comparison of comparisons) {
+    const description = { kind: "tabular-comparison", sheet: comparison.sheet, before: comparison.before,
+      after: comparison.after, added: comparison.added.length, removed: comparison.removed.length,
+      changed: comparison.changed.length, truncated: comparison.truncated };
+    for (const source of [comparison.before, comparison.after])
+      record(source.evidenceId, source.contentHash, JSON.stringify(description),
+        [...comparison.before.sourceEventIds, ...comparison.after.sourceEventIds]);
+  }
   await scope.authorizeLocalRead(await scope.readEvents());
-  return { assertCurrent, findings: new Map([...findings].map(([id, finding]) => [id, Object.freeze({
+  return { assertCurrent, dates, comparisons, passageHitCount: passages.hits.length, findings: new Map([...findings].map(([id, finding]) => [id, Object.freeze({
     narrative: [...finding.messages].sort().join(" "),
     sourceEventIds: Object.freeze([...finding.sourceEventIds].sort()),
-    missingGroundedDate: finding.missingGroundedDate
+    missingGroundedDate: finding.missingGroundedDate,
+    ...(finding.documentaryGaps.size ? { documentaryGaps: [...finding.documentaryGaps].sort() } : {})
   })])) };
 }

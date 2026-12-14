@@ -1,0 +1,10 @@
+{
+  "id": "dev-m4-cited-date-chain",
+  "tier": "T2",
+  "kind": "timeline-builder",
+  "items": [
+    { "evidenceId": "ev_m4_agency_notice", "narrative": "North Agency recorded the inspection on 14 March 2025.", "precision": "day", "date": "2025-03-14" },
+    { "evidenceId": "ev_m4_production_receipt", "narrative": "South Agency's receipt documents delivery on 17 March 2025.", "precision": "day", "date": "2025-03-17" }
+  ],
+  "harnessSentinel": "HARNESS_ONLY_JUDGMENT_dev_m4_dates"
+}

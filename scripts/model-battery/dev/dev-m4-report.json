@@ -1,0 +1,10 @@
+{
+  "id": "dev-m4-county-coverage",
+  "tier": "T2",
+  "kind": "report-builder",
+  "records": [
+    { "evidenceId": "ev_m4_county_roster", "narrative": "The March roster has a County: N/A row, which does not establish county coverage.", "quarantined": false },
+    { "evidenceId": "ev_m4_held_appendix", "narrative": "This appendix is not approved for the public packet.", "quarantined": true }
+  ],
+  "harnessSentinel": "HARNESS_ONLY_JUDGMENT_dev_m4_coverage"
+}
