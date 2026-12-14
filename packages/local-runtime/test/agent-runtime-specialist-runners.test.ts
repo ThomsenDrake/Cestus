@@ -124,7 +124,7 @@ afterEach(async () => {
 });
 
 describe("untrusted specialist runner", () => {
-  it("consumes Helix dates and a mapped workbook comparison in mounted specialist artifacts", async () => {
+  it.each(["one date", "two dates"] as const)("consumes Helix dates and a mapped workbook comparison: %s", async (scenario) => {
     const transport = new InMemoryHelixGraphTransport();
     const databaseName = "ws_synthetic_workbook";
     const calls: string[] = [];
@@ -166,7 +166,8 @@ describe("untrusted specialist runner", () => {
       const headers = ["id", "date", "county"];
       const locator = { kind: "csv" as const, sheet: "roster.csv", row: 2, headerRow: 1, columnStart: 1, columnEnd: 3,
         headers, omittedColumns: [], cells: ["1", "2025-03-14", county].map((value, i) => ({ column: i + 1, header: headers[i]!, value })) };
-      const text = `id: 1\ndate: 2025-03-14\ncounty: ${county}`;
+      const text = `id: 1\ndate: 2025-03-14\ncounty: ${county}` +
+        (index === 0 && scenario === "two dates" ? "\nFollow-up: 2025-03-18" : "");
       const derivative = await derivativeStore.put(Buffer.from(JSON.stringify({ schemaVersion: "evidence-extraction.v1", extractionId,
         evidenceId, sourceContentHash: contentHash, extractor: localExtractorIdentity, format: "csv", text, passages: [{ locator, text }] })));
       const parsed = await ledger.append({ type: "ingestion.parse.completed", version: 1, streamId: extractionId, context,
@@ -178,13 +179,15 @@ describe("untrusted specialist runner", () => {
       refs.push({ ...root, sheet: locator.sheet, headerRow: locator.headerRow, passageIndex: 0 });
       if (index === 0) {
         await ledger.append({ type: "knowledge.schema.recorded", version: 2, streamId: "knowledge", context, payload: investigationVocabulary });
-        const assertionId = "as_workbook_date";
+        for (const date of scenario === "two dates" ? ["2025-03-14", "2025-03-18"] : ["2025-03-14"]) {
+        const assertionId = `as_workbook_date_${date}`;
         const proposal = await ledger.append({ type: "knowledge.proposed", version: 2, streamId: "knowledge", context,
           payload: { workspaceId: mount.workspaceId, assertionId, schemaId: investigationVocabulary.schemaId, kind: "fact",
-            predicate: "date", value: { type: "date", value: "2025-03-14" }, provenance: { kind: "manual" },
+            predicate: "date", value: { type: "date", value: date }, provenance: { kind: "manual" },
             evidence: [{ ...root, workspaceId: mount.workspaceId, locator, quote: text, passageIndex: 0 }] } });
         await ledger.append({ type: "knowledge.reviewed", version: 2, streamId: "knowledge", context,
-          payload: { assertionId, proposalEventId: proposal.id, action: "accept", rationale: "Checked workbook date", decisionId: "accept_workbook" } });
+          payload: { assertionId, proposalEventId: proposal.id, action: "accept", rationale: "Checked workbook date", decisionId: `accept_workbook_${date}` } });
+        }
       }
     }
     await ledger.append({ type: "knowledge.table.source_changed", version: 2, streamId: "knowledge", context,
@@ -205,6 +208,10 @@ describe("untrusted specialist runner", () => {
       if (runType === "timeline-builder") expect(artifact).toMatchObject({ items: expect.arrayContaining([
         expect.objectContaining({ itemId: expect.stringMatching(/^timeline_helix_/), date: "2025-03-14",
           evidence: [expect.objectContaining({ evidenceId: evidenceIds[0] })] })
+      ]) });
+      if (runType === "timeline-builder" && scenario === "two dates") expect(artifact).toMatchObject({ items: expect.arrayContaining([
+        expect.objectContaining({ date: "2025-03-18", evidence: [],
+          assertions: [expect.objectContaining({ assertionId: "as_workbook_date_2025-03-18", evidenceId: evidenceIds[0] })] })
       ]) });
       if (runType === "contradiction-finder") expect(artifact).toMatchObject({ candidates: expect.arrayContaining([
         expect.objectContaining({ candidateId: expect.stringMatching(/^contradiction_workbook_/), comparedSourceRefs: evidenceIds })

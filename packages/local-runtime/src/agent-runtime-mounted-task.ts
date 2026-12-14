@@ -4200,6 +4200,7 @@ async function replayMountedTimelineDraftCandidate(input: {
 
   const citedEvidenceIds = new Set<string>();
   const items: MountedTimelineDraftContext["items"][number][] = [];
+  let knowledgeGraph: ReturnType<typeof buildGraphProjection> | undefined;
   for (const item of artifact.items) {
     if (!/^timeline_[a-zA-Z0-9_-]+$/.test(item.itemId) || typeof item.summary !== "string" ||
       item.summary.length === 0 || !Array.isArray(item.evidence) || !Array.isArray(item.assertions) ||
@@ -4231,17 +4232,27 @@ async function replayMountedTimelineDraftCandidate(input: {
       const proposed = eventById.get(citation.proposedByEventId);
       const accepted = eventById.get(citation.acceptedByEventId);
       const sourceEventIds = uniqueStrings(citation.sourceEventIds);
+      const rich = proposed?.type === "knowledge.proposed"
+        ? acceptedKnowledgeSource(knowledgeGraph ??= buildGraphProjection(input.events), input.events, citation.assertionId)
+        : undefined;
+      const exactAuthority = rich
+        ? rich.evidenceId === citation.evidenceId &&
+          rich.evidenceContentHash === citation.evidenceContentHash &&
+          rich.proposedByEventId === citation.proposedByEventId &&
+          rich.acceptedByEventId === citation.acceptedByEventId &&
+          sameStringSet(sourceEventIds, rich.sourceEventIds) &&
+          rich.evidence.every(ref => selectedById.get(ref.evidenceId)?.contentHash === ref.sourceContentHash)
+        : proposed?.type === "assertion.proposed" &&
+          proposed.payload.assertionId === citation.assertionId &&
+          proposed.payload.evidenceId === citation.evidenceId &&
+          accepted?.type === "assertion.accepted" && accepted.payload.assertionId === citation.assertionId &&
+          accepted.context.causationId === citation.proposedByEventId &&
+          accepted.context.actor.kind === "human" &&
+          accepted.payload.acceptedBy === accepted.context.actor.id &&
+          sameStringSet(sourceEventIds, [citation.proposedByEventId, citation.acceptedByEventId]);
       if (binding === undefined || assertionIds.has(citation.assertionId) ||
         citation.evidenceContentHash !== binding.contentHash ||
-        sourceEventIds.length !== citation.sourceEventIds.length ||
-        !sameStringSet(sourceEventIds, [citation.proposedByEventId, citation.acceptedByEventId]) ||
-        proposed?.type !== "assertion.proposed" ||
-        proposed.payload.assertionId !== citation.assertionId ||
-        proposed.payload.evidenceId !== citation.evidenceId ||
-        accepted?.type !== "assertion.accepted" || accepted.payload.assertionId !== citation.assertionId ||
-        accepted.context.causationId !== citation.proposedByEventId ||
-        accepted.context.actor.kind !== "human" ||
-        accepted.payload.acceptedBy !== accepted.context.actor.id) {
+        sourceEventIds.length !== citation.sourceEventIds.length || !exactAuthority) {
         throw mountedConflict("Prior sourced timeline assertion citation is not current and exact.");
       }
       if (citation.rowHash !== undefined) {
@@ -4531,13 +4542,21 @@ function groundedMountedSourcedInvestigationOutput(input: {
   const timelineItems: TimelineBuilderSourcedTimelineOutput["timelineItems"] = [];
   const datedEvidenceIds = new Set<string>();
   const seenDates = new Set<string>();
-  for (const { stableKey, date, evidenceId, contentHash } of input.graphContext?.dates ?? []) {
+  const assertionItems = plainRecord(plainRecord(exactResolvedContextPack(input.contextPacks, "accepted-graph-projection.v1").payload)?.items);
+  const timelineAssertions = Array.isArray(assertionItems?.assertions) ? assertionItems.assertions.map(plainRecord) : [];
+  const graphDates = [...(input.graphContext?.dates ?? [])].sort((left, right) =>
+    left.date.localeCompare(right.date) || left.stableKey.localeCompare(right.stableKey));
+  for (const { stableKey, date, evidenceId, contentHash, assertionId } of graphDates) {
     if (seenDates.has(stableKey)) continue;
+    const alreadyCited = datedEvidenceIds.has(evidenceId);
+    if (alreadyCited && !timelineAssertions.some(row => row?.assertionId === assertionId &&
+      row.evidenceId === evidenceId && row.evidenceContentHash === contentHash)) continue;
     seenDates.add(stableKey);
     timelineItems.push({
       itemId: `timeline_helix_${createHash("sha256").update(stableKey).digest("hex").slice(0, 24)}`,
       date, precision: date.length === 4 ? "year" : date.length === 7 ? "month" : "day",
-      evidenceRefs: [evidenceId], assertionRefs: [], prrEventRefs: [], contentHashRefs: [contentHash],
+      evidenceRefs: alreadyCited ? [] : [evidenceId], assertionRefs: alreadyCited ? [assertionId] : [],
+      prrEventRefs: [], contentHashRefs: [contentHash],
       summary: "The cited source records this date.",
       uncertaintyCategories: [], uncertaintyNotes: [], uncertaintySourceRefs: []
     });
