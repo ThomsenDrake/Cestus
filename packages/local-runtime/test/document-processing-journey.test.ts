@@ -290,4 +290,24 @@ it("gates real production document transfer, preserves exact approval, and reope
     }
   }
 
+  await recovered.request("/api/evidence/governance-reviews", {
+    evidenceRef: entityEvidence.evidenceId, tag: "export_restricted", action: "remove", rationale: "Restore export for the synthetic agency"
+  }, 201);
+  const withHints = await recovered.request("/api/document-processing/preview", extractionPreview);
+  expect(withHints.manifest.systemPrompt).toContain("Synthetic Civic Agency");
+  await recovered.request("/api/document-processing/approve", { manifestHash: withHints.manifestHash });
+  const beforeWithdrawal = await recovered.request(knowledgePath);
+  const grounded = beforeWithdrawal.proposals.find((proposal: { assertionId: string }) => proposal.assertionId === "as_processing_context");
+  expect(await recovered.request(commandsPath, {
+    action: "review", decisionId: "processing_context_withdraw", expectedRevision: beforeWithdrawal.revision,
+    reviews: [{ assertionId: grounded.assertionId, proposalEventId: grounded.proposalEventId, action: "withdraw", rationale: "Withdraw the unrelated synthetic agency" }]
+  })).toMatchObject({ helixSync: { ok: false } });
+  await recovered.request(knowledgePath, undefined, 503);
+  const callsBefore = bodies.length;
+  await recovered.request(`/api/document-processing/jobs/${withHints.invocationId}/run`, {}, 409);
+  expect(bodies).toHaveLength(callsBefore);
+  const withoutHints = await recovered.request("/api/document-processing/preview", extractionPreview);
+  expect(withoutHints.manifest).not.toHaveProperty("acceptedEntities");
+  await recovered.request("/api/document-processing/approve", { manifestHash: withoutHints.manifestHash });
+
 }, 10_000);
