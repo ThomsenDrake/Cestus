@@ -4201,6 +4201,8 @@ async function replayMountedTimelineDraftCandidate(input: {
   const citedEvidenceIds = new Set<string>();
   const items: MountedTimelineDraftContext["items"][number][] = [];
   let knowledgeGraph: ReturnType<typeof buildGraphProjection> | undefined;
+  let historicalKnowledge: { events: readonly KnowledgeEvent[]; graph: ReturnType<typeof buildGraphProjection> } | undefined;
+  let withdrawnCitation = false;
   for (const item of artifact.items) {
     if (!/^timeline_[a-zA-Z0-9_-]+$/.test(item.itemId) || typeof item.summary !== "string" ||
       item.summary.length === 0 || !Array.isArray(item.evidence) || !Array.isArray(item.assertions) ||
@@ -4232,9 +4234,18 @@ async function replayMountedTimelineDraftCandidate(input: {
       const proposed = eventById.get(citation.proposedByEventId);
       const accepted = eventById.get(citation.acceptedByEventId);
       const sourceEventIds = uniqueStrings(citation.sourceEventIds);
-      const rich = proposed?.type === "knowledge.proposed"
+      let rich = proposed?.type === "knowledge.proposed"
         ? acceptedKnowledgeSource(knowledgeGraph ??= buildGraphProjection(input.events), input.events, citation.assertionId)
         : undefined;
+      if (!rich && knowledgeGraph?.knowledge.proposals.some(proposal =>
+        proposal.proposalEventId === citation.proposedByEventId && proposal.reviewState === "withdrawn")) {
+        if (!historicalKnowledge) {
+          const historicalEvents = input.events.slice(0, input.events.indexOf(input.recorded));
+          historicalKnowledge = { events: historicalEvents, graph: buildGraphProjection(historicalEvents) };
+        }
+        rich = acceptedKnowledgeSource(historicalKnowledge.graph, historicalKnowledge.events, citation.assertionId);
+        withdrawnCitation ||= rich !== undefined;
+      }
       const exactAuthority = rich
         ? rich.evidenceId === citation.evidenceId &&
           rich.evidenceContentHash === citation.evidenceContentHash &&
@@ -4305,7 +4316,7 @@ async function replayMountedTimelineDraftCandidate(input: {
       sourceEventIds: Object.freeze(exactItemEventIds)
     }));
   }
-  if (citedEvidenceIds.size === 0 || [...citedEvidenceIds].some((evidenceId) => !selectedById.has(evidenceId))) {
+  if (withdrawnCitation || citedEvidenceIds.size === 0 || [...citedEvidenceIds].some((evidenceId) => !selectedById.has(evidenceId))) {
     return undefined;
   }
   const sourceEventIds = [...uniqueStrings(items.flatMap((item) => item.sourceEventIds))].sort();
