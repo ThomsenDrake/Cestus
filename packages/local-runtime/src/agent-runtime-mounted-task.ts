@@ -785,6 +785,7 @@ interface RunMountedAdvisoryTaskInput {
 
 interface MountedTimelineDraftContext {
   readonly sourceEventIds: readonly string[];
+  readonly rangeAssertionByItemId?: ReadonlyMap<string, string>;
   readonly artifacts: readonly {
     readonly contentHash: ContentHash;
     readonly bytes: Buffer;
@@ -4209,6 +4210,7 @@ async function replayMountedTimelineDraftCandidate(input: {
 
   const citedEvidenceIds = new Set<string>();
   const items: MountedTimelineDraftContext["items"][number][] = [];
+  const rangeAssertionByItemId = new Map<string, string>();
   let knowledgeGraph: ReturnType<typeof buildGraphProjection> | undefined;
   let historicalKnowledge: { events: readonly KnowledgeEvent[]; graph: ReturnType<typeof buildGraphProjection> } | undefined;
   let retiredCitation = false;
@@ -4285,6 +4287,7 @@ async function replayMountedTimelineDraftCandidate(input: {
         itemHashes.push(citation.contentHash);
       }
       itemEventIds.push(proposalEventId, acceptedEventId);
+      rangeAssertionByItemId.set(item.itemId, accepted.assertionId);
     }
     const assertionIds = new Set<string>();
     for (const citation of item.assertions) {
@@ -4371,6 +4374,7 @@ async function replayMountedTimelineDraftCandidate(input: {
   const sourceEventIds = [...uniqueStrings(items.flatMap((item) => item.sourceEventIds))].sort();
   return Object.freeze({
     sourceEventIds: Object.freeze(sourceEventIds),
+    rangeAssertionByItemId,
     artifacts: Object.freeze([{ contentHash: artifactHash, bytes: Buffer.from(bytes) }]),
     items: Object.freeze(items)
   });
@@ -4782,11 +4786,15 @@ function groundedMountedReportPacketInput(input: {
   const uncertaintyNotes: { readonly noteId: string; readonly summary: string; readonly sourceRefs: readonly string[] }[] =
     (input.timelineDraft?.items ?? [])
     .filter((item) => item.uncertaintyCategories.length > 0)
-    .map((item) => Object.freeze({
-      noteId: `uncertainty_${item.itemId}`,
-      summary: `Timeline item ${item.itemId} retains uncertainty categories: ${item.uncertaintyCategories.join(", ")}.`,
-      sourceRefs: Object.freeze([...acceptedRefs])
-    }));
+    .map((item) => {
+      const rangeAssertionId = input.timelineDraft?.rangeAssertionByItemId?.get(item.itemId);
+      return Object.freeze({
+        noteId: `uncertainty_${item.itemId}`,
+        summary: `Timeline item ${item.itemId} retains uncertainty categories: ${item.uncertaintyCategories.join(", ")}.`,
+        sourceRefs: Object.freeze(rangeAssertionId === undefined ? [...acceptedRefs] :
+          acceptedRefs.has(rangeAssertionId) ? [rangeAssertionId] : [])
+      });
+    });
   const contradictionCandidates = (input.contradictionDraft?.items ?? []).map((item) => Object.freeze({
     candidateId: item.candidateId,
     rationale: item.rationale,

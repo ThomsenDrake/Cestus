@@ -339,6 +339,12 @@ describe("untrusted specialist runner", () => {
           ]) })
       ]) });
       if (runType === "report-builder" && oversizedSnapshot) expect(JSON.stringify(artifact)).toContain("Workbook comparison skipped");
+      if (runType === "report-builder" && (scenario === "split range" || scenario === "unselected occurrence source")) {
+        expect(artifact).toMatchObject({ riskNotes: expect.arrayContaining([
+          expect.objectContaining({ riskNoteId: expect.stringMatching(/^uncertainty_timeline_helix_/),
+            sourceRefs: unselectedOccurrenceSource ? [] : ["as_workbook_date_2025-03-14"] })
+        ]) });
+      }
       fixture.advancePastLeaseExpiry();
     }
     expect(calls.filter(binding => binding === "snapshots")).toHaveLength(2);
