@@ -26,7 +26,8 @@ export interface MountedSpecialistGraphContext {
   readonly findings: ReadonlyMap<string, SpecialistGraphFindingSummary>;
   readonly passageHitCount: number;
   readonly dates: readonly { readonly stableKey: string; readonly date: string; readonly assertionId: string;
-    readonly evidenceId: string; readonly contentHash: ContentHash; readonly rangeEnd?: string; readonly uncertain: boolean }[];
+    readonly sources: readonly { readonly evidenceId: string; readonly contentHash: ContentHash }[];
+    readonly rangeEnd?: string; readonly uncertain: boolean }[];
   readonly incompleteDateEvidenceIds: ReadonlySet<string>;
   readonly boundedDateEvidenceIds: ReadonlySet<string>;
   readonly comparisons: readonly Awaited<ReturnType<typeof compareInvestigativeTabularSnapshots>>[];
@@ -192,6 +193,12 @@ export async function readMountedSpecialistGraph(input: {
   const dates: MountedSpecialistGraphContext["dates"][number][] = [];
   const incompleteDateEvidenceIds = new Set<string>();
   const eventsById = new Map(events.map(event => [event.id, event]));
+  const times = new Map<string, {
+    readonly assertionId: string;
+    readonly time: NonNullable<Extract<KnowledgeEvent, { type: "knowledge.proposed" }>["payload"]["occurredTime"]>;
+    start?: MountedSpecialistGraphContext["dates"][number]["sources"][number];
+    end?: MountedSpecialistGraphContext["dates"][number]["sources"][number];
+  }>();
   for (const row of dateRows) {
     const { evidenceId, contentHash, sourceEventIds } = row.citation;
     const { date, role } = row.properties;
@@ -200,25 +207,31 @@ export async function readMountedSpecialistGraph(input: {
         proposal?.type !== "knowledge.proposed") continue;
     const { assertionId, occurredTime, publicationTime } = proposal.payload;
     record(evidenceId, contentHash, JSON.stringify(row), sourceEventIds);
+    const source = { evidenceId, contentHash };
     if (role === "fact") {
-      dates.push({ stableKey: row.stableKey, date, assertionId, evidenceId, contentHash, uncertain: false });
+      dates.push({ stableKey: row.stableKey, date, assertionId, sources: [source], uncertain: false });
       continue;
     }
-    const occurred = role.startsWith("occurred-");
-    const time = occurred ? occurredTime : publicationTime;
-    if (!time) continue;
-    const startKey = `date:${assertionId}:${occurred ? "occurred" : "published"}-start`;
-    const endKey = `${startKey.slice(0, -5)}end`;
-    const endpoint = (key: string, value: string) => dateRows.some(item =>
-      item.stableKey === key && item.properties.date === value && item.quote &&
-      item.citation.evidenceId === evidenceId && item.citation.contentHash === contentHash);
-    if (!endpoint(startKey, time.start) ||
-        (time.end !== undefined && (time.start > time.end || !endpoint(endKey, time.end)))) {
-      incompleteDateEvidenceIds.add(evidenceId);
+    const match = /^(occurred|published)-(start|end)$/.exec(role);
+    if (!match) continue;
+    const time = match[1] === "occurred" ? occurredTime : publicationTime;
+    const endpoint = match[2] === "start" ? "start" : "end";
+    const prefix = `date:${assertionId}:${match[1]}-`;
+    if (!time || time[endpoint] !== date || row.stableKey !== `${prefix}${endpoint}`) continue;
+    const key = `${prefix}start`;
+    const group = times.get(key) ?? { assertionId, time };
+    group[endpoint] ??= source;
+    times.set(key, group);
+  }
+  for (const [stableKey, { assertionId, time, start, end }] of times) {
+    if (!start || (time.end !== undefined && (!end || time.start > time.end))) {
+      if (start) incompleteDateEvidenceIds.add(start.evidenceId);
+      if (end) incompleteDateEvidenceIds.add(end.evidenceId);
       continue;
     }
-    if (row.stableKey === startKey) dates.push({
-      stableKey: startKey, date: time.start, assertionId, evidenceId, contentHash, uncertain: time.uncertain,
+    dates.push({
+      stableKey, date: time.start, assertionId, uncertain: time.uncertain,
+      sources: end && end.evidenceId !== start.evidenceId ? [start, end] : [start],
       ...(time.end === undefined ? {} : { rangeEnd: time.end })
     });
   }

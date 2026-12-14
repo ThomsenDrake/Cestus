@@ -4558,26 +4558,29 @@ function groundedMountedSourcedInvestigationOutput(input: {
   const assertionItems = plainRecord(plainRecord(exactResolvedContextPack(input.contextPacks, "accepted-graph-projection.v1").payload)?.items);
   const timelineAssertions = Array.isArray(assertionItems?.assertions) ? assertionItems.assertions.map(plainRecord) : [];
   const graphDates = [...(input.graphContext?.dates ?? [])].sort((left, right) =>
-    left.date.localeCompare(right.date) || left.stableKey.localeCompare(right.stableKey));
-  for (const { stableKey, date, evidenceId, contentHash, assertionId, rangeEnd, uncertain } of graphDates) {
+    right.sources.length - left.sources.length || left.date.localeCompare(right.date) || left.stableKey.localeCompare(right.stableKey));
+  for (const { stableKey, date, sources, assertionId, rangeEnd, uncertain } of graphDates) {
     if (seenDates.has(stableKey)) continue;
-    const alreadyCited = datedEvidenceIds.has(evidenceId);
-    if (alreadyCited && !timelineAssertions.some(row => row?.assertionId === assertionId &&
-      row.evidenceId === evidenceId && row.evidenceContentHash === contentHash)) continue;
+    const direct = sources.filter(source => !datedEvidenceIds.has(source.evidenceId));
+    const repeated = sources.filter(source => datedEvidenceIds.has(source.evidenceId));
+    const primary = sources.find(source => timelineAssertions.some(row => row?.assertionId === assertionId &&
+      row.evidenceId === source.evidenceId && row.evidenceContentHash === source.contentHash));
+    if (repeated.some(source => source !== primary)) continue;
+    const assertionRefs = primary && (repeated.length || rangeEnd !== undefined) ? [assertionId] : [];
+    const evidenceRefs = direct.map(source => source.evidenceId);
     seenDates.add(stableKey);
     timelineItems.push({
       itemId: `timeline_helix_${createHash("sha256").update(stableKey).digest("hex").slice(0, 24)}`,
       ...(rangeEnd === undefined
         ? { date, precision: date.length === 4 ? "year" : date.length === 7 ? "month" : "day" }
         : { dateRange: { start: date, end: rangeEnd }, precision: "range" }),
-      evidenceRefs: alreadyCited ? [] : [evidenceId], assertionRefs: alreadyCited ? [assertionId] : [],
-      prrEventRefs: [], contentHashRefs: [contentHash],
+      evidenceRefs, assertionRefs, prrEventRefs: [], contentHashRefs: [...new Set(sources.map(source => source.contentHash))],
       summary: rangeEnd === undefined ? "The cited source records this date." : "The cited source records this date range.",
       uncertaintyCategories: uncertain ? ["date-uncertain"] : [],
       uncertaintyNotes: uncertain ? ["The cited source does not establish an exact date."] : [],
-      uncertaintySourceRefs: uncertain ? [alreadyCited ? assertionId : evidenceId] : []
+      uncertaintySourceRefs: uncertain ? (repeated.length ? [...evidenceRefs, ...assertionRefs] : evidenceRefs) : []
     });
-    datedEvidenceIds.add(evidenceId);
+    for (const evidenceId of evidenceRefs) datedEvidenceIds.add(evidenceId);
   }
   appendAcceptedAssertionTimelineItems({
     timelineItems,
