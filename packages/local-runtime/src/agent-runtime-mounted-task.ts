@@ -4729,13 +4729,13 @@ function groundedMountedReportPacketInput(input: {
     sourceRefs: Object.freeze(item.assertionIds.filter((assertionId) => acceptedRefs.has(assertionId)))
   }));
   for (const [index, diff] of (input.graphContext?.comparisons ?? []).entries()) {
-    if (!diff.changed.length && !diff.removed.length && !diff.added.length) continue;
+    if (!diff.skippedReason && !diff.changed.length && !diff.removed.length && !diff.added.length) continue;
     const sourceRefs = [diff.before, diff.after].map(snapshot =>
       acceptedAssertions.find(assertion => assertion.evidenceId === snapshot.evidenceId)?.assertionId);
     if (sourceRefs[0] === undefined || sourceRefs[1] === undefined) continue;
     uncertaintyNotes.push(Object.freeze({
       noteId: `uncertainty_workbook_${index}`,
-      summary: "The cited workbook snapshots have mapped row differences; review both sources before drawing conclusions.",
+      summary: diff.skippedReason ?? "The cited workbook snapshots have mapped row differences; review both sources before drawing conclusions.",
       sourceRefs: Object.freeze([sourceRefs[0], sourceRefs[1]])
     }));
   }

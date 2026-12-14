@@ -235,7 +235,7 @@ export async function readMountedSpecialistGraph(input: {
       after: comparison.after, added: comparison.added.length, removed: comparison.removed.length,
       changed: comparison.changed.length, truncated: comparison.truncated };
     for (const source of [comparison.before, comparison.after])
-      record(source.evidenceId, source.contentHash, JSON.stringify(description),
+      record(source.evidenceId, source.contentHash, comparison.skippedReason ?? JSON.stringify(description),
         [...comparison.before.sourceEventIds, ...comparison.after.sourceEventIds]);
   }
   await scope.authorizeLocalRead(await scope.readEvents());
