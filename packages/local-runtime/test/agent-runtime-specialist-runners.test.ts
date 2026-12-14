@@ -124,13 +124,14 @@ afterEach(async () => {
 });
 
 describe("untrusted specialist runner", () => {
-  it.each(["one date", "two dates", "renamed snapshot", "large renamed snapshot", "uncertain range", "split range", "partial split range", "date beyond traversal", "withdrawn date", "withdrawn split range", "third occurrence source", "two split ranges", "primary reused as endpoint", "unselected occurrence source", "skipped comparison without accepted workbook assertion"] as const)("consumes Helix dates and a mapped workbook comparison: %s", async (scenario) => {
+  it.each(["one date", "two dates", "renamed snapshot", "large renamed snapshot", "uncertain range", "split range", "partial split range", "date beyond traversal", "withdrawn date", "withdrawn split range", "superseded split range", "third occurrence source", "two split ranges", "primary reused as endpoint", "unselected occurrence source", "skipped comparison without accepted workbook assertion"] as const)("consumes Helix dates and a mapped workbook comparison: %s", async (scenario) => {
     const twoDates = scenario === "two dates" || scenario === "withdrawn date";
     const unassertedWorkbook = scenario === "skipped comparison without accepted workbook assertion";
     const oversizedSnapshot = scenario === "large renamed snapshot" || unassertedWorkbook;
     const renamedSnapshot = scenario === "renamed snapshot" || oversizedSnapshot;
     const withdrawnSplitRange = scenario === "withdrawn split range";
-    const unselectedOccurrenceSource = scenario === "unselected occurrence source";
+    const supersededSplitRange = scenario === "superseded split range";
+    const unselectedOccurrenceSource = scenario === "unselected occurrence source" || supersededSplitRange;
     const twoSplitRanges = scenario === "two split ranges";
     const primaryReusedAsEndpoint = scenario === "primary reused as endpoint";
     const thirdOccurrenceSource = withdrawnSplitRange || scenario === "third occurrence source" || unselectedOccurrenceSource || primaryReusedAsEndpoint;
@@ -295,15 +296,24 @@ describe("untrusted specialist runner", () => {
         expect(new Set([...(item?.evidence ?? []), ...(item?.assertions ?? []),
           ...(item?.rangeEndpoints ? [item.rangeEndpoints.start, item.rangeEndpoints.end] : [])].map(ref => ref.evidenceId))).toEqual(new Set(evidenceIds));
       }
-      if (runType === "timeline-builder" && (scenario === "withdrawn date" || withdrawnSplitRange)) {
-        const assertionId = withdrawnSplitRange ? "as_workbook_date_2025-03-14" : "as_workbook_date_2025-03-18";
+      if (runType === "timeline-builder" && (scenario === "withdrawn date" || withdrawnSplitRange || supersededSplitRange)) {
+        const assertionId = withdrawnSplitRange || supersededSplitRange ? "as_workbook_date_2025-03-14" : "as_workbook_date_2025-03-18";
         const proposal = (await ledger.readAll()).find(event => event.type === "knowledge.proposed" && event.payload.assertionId === assertionId)!;
+        if (supersededSplitRange) {
+          if (proposal.type !== "knowledge.proposed") throw new Error("Missing original occurrence.");
+          const replacement = await ledger.append({ type: "knowledge.proposed", version: 2, streamId: "knowledge", context,
+            payload: { ...proposal.payload, assertionId: "as_replacement_workbook_meeting", evidence: citations.slice(0, 2) } });
+          await ledger.append({ type: "knowledge.reviewed", version: 2, streamId: "knowledge", context,
+            payload: { assertionId: "as_replacement_workbook_meeting", proposalEventId: replacement.id,
+              action: "accept", rationale: "Checked replacement occurrence", decisionId: "accept_replacement_workbook_date" } });
+        }
         await ledger.append({ type: "knowledge.reviewed", version: 2, streamId: "knowledge", context,
-          payload: { assertionId, proposalEventId: proposal.id, action: "withdraw", rationale: "Date no longer supported", decisionId: "withdraw_workbook_date" } });
+          payload: { assertionId, proposalEventId: proposal.id, rationale: "Date no longer supported", decisionId: "retire_workbook_date",
+            ...(supersededSplitRange ? { action: "supersede", replacementId: "as_replacement_workbook_meeting" } : { action: "withdraw" }) } });
         await rebuildHelixFromLedger({ databaseName, transport, events: await ledger.readAll(), blobStore, derivativeStore });
         fixture.advancePastLeaseExpiry();
         const replacement = await runMountedSourcedResidentRequest(fixture, {
-          runType, taskId: fixture.unrelatedTimelineTaskId!, runId: fixture.unrelatedTimelineRunId!, evidenceIds
+          runType, taskId: fixture.unrelatedTimelineTaskId!, runId: fixture.unrelatedTimelineRunId!, evidenceIds: selectedEvidenceIds
         });
         expect(replacement.status, replacement.body).toBe(200);
       }
@@ -324,14 +334,16 @@ describe("untrusted specialist runner", () => {
       if (runType === "report-builder") expect(artifact).toMatchObject({ riskNotes: expect.arrayContaining([
         expect.objectContaining({ riskNoteId: "uncertainty_workbook_0", sourceRefs: unassertedWorkbook
           ? ["as_sourced_factory_001"] : expect.arrayContaining([
-            primaryReusedAsEndpoint ? "as_other_workbook_meeting" : "as_sourced_factory_001", "as_sourced_factory_002"
+            supersededSplitRange ? "as_replacement_workbook_meeting" :
+              primaryReusedAsEndpoint ? "as_other_workbook_meeting" : "as_sourced_factory_001", "as_sourced_factory_002"
           ]) })
       ]) });
       if (runType === "report-builder" && oversizedSnapshot) expect(JSON.stringify(artifact)).toContain("Workbook comparison skipped");
       fixture.advancePastLeaseExpiry();
     }
     expect(calls.filter(binding => binding === "snapshots")).toHaveLength(2);
-    expect(calls.filter(binding => binding === "result1")).toHaveLength(withdrawnSplitRange ? 12 : selectedEvidenceIds.length === 3 ? 9 : scenario === "withdrawn date" ? 8 : 6);
+    expect(calls.filter(binding => binding === "result1")).toHaveLength(withdrawnSplitRange ? 12 : selectedEvidenceIds.length === 3 ? 9 :
+      scenario === "withdrawn date" || supersededSplitRange ? 8 : 6);
   }, 45_000);
 
   it("uses watermarked Helix gap findings in a mounted planner handoff", async () => {
