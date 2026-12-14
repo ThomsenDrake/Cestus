@@ -124,8 +124,9 @@ afterEach(async () => {
 });
 
 describe("untrusted specialist runner", () => {
-  it.each(["one date", "two dates", "renamed snapshot", "uncertain range", "date beyond traversal", "withdrawn date"] as const)("consumes Helix dates and a mapped workbook comparison: %s", async (scenario) => {
+  it.each(["one date", "two dates", "renamed snapshot", "large renamed snapshot", "uncertain range", "date beyond traversal", "withdrawn date"] as const)("consumes Helix dates and a mapped workbook comparison: %s", async (scenario) => {
     const twoDates = scenario === "two dates" || scenario === "withdrawn date";
+    const renamedSnapshot = scenario === "renamed snapshot" || scenario === "large renamed snapshot";
     const transport = new InMemoryHelixGraphTransport();
     const databaseName = "ws_synthetic_workbook";
     const calls: string[] = [];
@@ -142,7 +143,7 @@ describe("untrusted specialist runner", () => {
         const selected = binding === "result0" ? nodes.filter(node =>
           query.read && batch.toQueryJson().includes(`doc:${node.properties.evidenceId}`)) :
           binding === "result1" && (scenario === "date beyond traversal" || !batch.toQueryJson().includes("doc:ev_sourced_factory_001")) ? [] : nodes;
-        return [binding, selected.map(node => ({ $label: node.label, ...node.properties }))];
+        return [binding, (binding === "result0" ? selected.slice(0, 9) : selected).map(node => ({ $label: node.label, ...node.properties }))];
       }));
       return Object.fromEntries(results) as R;
     };
@@ -166,7 +167,7 @@ describe("untrusted specialist runner", () => {
       const extractionId = `parse_workbook_${index}`;
       const county = index === 0 ? "Orange" : "N/A";
       const headers = ["id", "date", "county"];
-      const renamed = index === 1 && scenario === "renamed snapshot";
+      const renamed = index === 1 && renamedSnapshot;
       const locator = { kind: "csv" as const, sheet: renamed ? "new-roster.csv" : "roster.csv",
         row: renamed ? 4 : 2, headerRow: renamed ? 3 : 1, columnStart: 1, columnEnd: 3,
         headers, omittedColumns: [], cells: ["1", "2025-03-14", county].map((value, i) => ({ column: i + 1, header: headers[i]!, value })) };
@@ -176,6 +177,12 @@ describe("untrusted specialist runner", () => {
         ? [...Array.from({ length: 8 }, (_, i) => ({ locator: { ...locator, row: i + 3 }, text: "Undated roster entry" })), { locator, text }]
         : [{ locator, text }];
       const passageIndex = passages.length - 1;
+      if (renamed && scenario === "large renamed snapshot") {
+        for (let row = 5; row <= 10_004; row++) passages.push({
+          locator: { ...locator, row, cells: locator.cells.map(cell => cell.column === 1 ? { ...cell, value: String(row) } : cell) },
+          text: `id: ${row}\ndate: 2025-03-14\ncounty: N/A`
+        });
+      }
       const derivative = await derivativeStore.put(Buffer.from(JSON.stringify({ schemaVersion: "evidence-extraction.v1", extractionId,
         evidenceId, sourceContentHash: contentHash, extractor: localExtractorIdentity, format: "csv", text: passages.map(p => p.text).join("\n"), passages })));
       const parsed = await ledger.append({ type: "ingestion.parse.completed", version: 1, streamId: extractionId, context,
@@ -205,7 +212,7 @@ describe("untrusted specialist runner", () => {
     }
     await ledger.append({ type: "knowledge.table.source_changed", version: 2, streamId: "knowledge", context,
       payload: { workspaceId: mount.workspaceId, decisionId: "map_workbook", kind: "cell-cleared", prior: refs[0]!,
-        current: refs[1]!, priorRow: 2, currentRow: scenario === "renamed snapshot" ? 4 : 2, column: 3, keyColumns: [1] } });
+        current: refs[1]!, priorRow: 2, currentRow: renamedSnapshot ? 4 : 2, column: 3, keyColumns: [1] } });
     await rebuildHelixFromLedger({ databaseName, transport, events: await ledger.readAll(), blobStore, derivativeStore });
     if (scenario === "date beyond traversal") {
       expect(await transport.findNodesByLabel(databaseName, "Date")).toMatchObject([{ properties: { date: "2025-03-14" } }]);
@@ -252,17 +259,24 @@ describe("untrusted specialist runner", () => {
         expect(items).toMatchObject([{ dateRange: { start: "2025-03-14", end: "2025-03-18" }, precision: "range",
           uncertainty: { categories: ["date-uncertain"], sourceRefs: [evidenceIds[0]] } }]);
       }
-      if (runType === "contradiction-finder") expect(artifact).toMatchObject({ candidates: expect.arrayContaining([
+      if (runType === "contradiction-finder" && scenario === "large renamed snapshot") {
+        expect(artifact).toMatchObject({ candidates: [] });
+        const { contextPackRefs } = artifact as { contextPackRefs: { contextPackId: string; contentHash: `sha256:${string}` }[] };
+        const summary = contextPackRefs.find(ref => ref.contextPackId === "evidence-summary.v1")!;
+        expect(JSON.stringify(await readMountedSourcedOutputArtifact(fixture.handle, summary.contentHash))).toContain("Workbook comparison skipped");
+      }
+      if (runType === "contradiction-finder" && scenario !== "large renamed snapshot") expect(artifact).toMatchObject({ candidates: expect.arrayContaining([
         expect.objectContaining({ candidateId: expect.stringMatching(/^contradiction_workbook_/), comparedSourceRefs: evidenceIds })
       ]) });
       if (runType === "report-builder") expect(artifact).toMatchObject({ riskNotes: expect.arrayContaining([
         expect.objectContaining({ riskNoteId: "uncertainty_workbook_0", sourceRefs: expect.arrayContaining(["as_sourced_factory_001", "as_sourced_factory_002"]) })
       ]) });
+      if (runType === "report-builder" && scenario === "large renamed snapshot") expect(JSON.stringify(artifact)).toContain("Workbook comparison skipped");
       fixture.advancePastLeaseExpiry();
     }
     expect(calls.filter(binding => binding === "snapshots")).toHaveLength(2);
     expect(calls.filter(binding => binding === "result1")).toHaveLength(scenario === "withdrawn date" ? 8 : 6);
-  }, mountedSourcedMultiWorkflowTimeoutMs);
+  }, 45_000);
 
   it("uses watermarked Helix gap findings in a mounted planner handoff", async () => {
     const databaseName = "ws_synthetic_specialist_graph";
