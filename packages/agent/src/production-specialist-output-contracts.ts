@@ -271,14 +271,27 @@ const optionalInvestigativeText = (label: string) => z.preprocess((value) => {
 const sourcedNarrativeGovernedMorphology = /\b(?:accept(?:s|ed|ing)?|acceptance|reject(?:s|ed|ing)?|rejection|contest(?:s|ed|ing)?|contestation|supersed(?:e|es|ed|ing)|supersession|re[\s-]?link(?:s|ed|ing)?|finaliz(?:e|es|ed|ing)|finalization)\b/i;
 const sourcedNarrativeMatchView = (value: string) =>
   value.normalize("NFKC").replace(/[\p{P}\p{M}\p{Cf}]+/gu, "");
-const sourcedNarrativeText = (label: string) => shortSafeText(label).superRefine((value, ctx) => {
+const checkSourcedNarrative = (value: string, label: string, ctx: z.RefinementCtx, path: string[] = []) => {
   if (sourcedNarrativeGovernedMorphology.test(sourcedNarrativeMatchView(value))) {
     ctx.addIssue({
       code: "custom",
+      path,
       message: `${label} must remain source-descriptive and use typed reviewer action fields instead of governed authority morphology`
     });
   }
-});
+};
+const sourcedNarrativeText = (label: string, reviewText = (value: string) => value) =>
+  shortSafeText(label).superRefine((value, ctx) => checkSourcedNarrative(reviewText(value), label, ctx));
+const withoutAdvisoryDenial = (value: string) =>
+  value.replace(/^\s*((?:(?:the|this)\s+(?:draft|timeline)\s+(?:is\s+advisory\s+and\s+)?)?records\s+no\s+)acceptance(?=(?:\s+or\s+external\s+actions?)?\.?\s*$)/i, "$1");
+const withoutExistingAssertionAttribution = (value: string, assertionIds: readonly string[]) => {
+  if (assertionIds.length === 0) return value;
+  return value.replace(
+    /(^|[;.!?]\s*|\b(?:the|an|this|that)\s+)accepted(\s+assertion\b)(?:\s+([a-z][a-z0-9._:-]*))?(?=\s+(?:cites|references|anchors|identifies|points\s+to|is\s+(?:linked|anchored|attributed)\s+to)\b)/gi,
+    (match, prefix: string, noun: string, assertionId: string | undefined) =>
+      assertionId === undefined || assertionIds.includes(assertionId) ? `${prefix}${noun} ${assertionId ?? ""}` : match
+  );
+};
 const id = (prefix: string) => safeText(`${prefix} identifier`).regex(new RegExp(`^${prefix}[a-zA-Z0-9_-]+$`));
 const canonicalReferencePattern = /^(?:sha256:[a-f0-9]{64}|(?=[a-zA-Z0-9._:-]{3,200}$)(?=[a-zA-Z0-9._:-]*[_:.])[a-zA-Z][a-zA-Z0-9._:-]*)$/;
 const jurisdictionRuleReferencePattern = /^jurisdiction-rule:[a-zA-Z0-9._-]+@[a-zA-Z0-9._-]+:[a-zA-Z0-9._-]+$/;
@@ -411,18 +424,24 @@ const timelineBuilderSourcedTimelineOutputSchema = z.object({
   })).max(100),
   omissionReasons: z.array(sourcedNarrativeText("timeline omission reason")).max(24),
   omittedSources: z.array(z.object({ sourceRef: ref, reason: sourcedNarrativeText("timeline omitted-source reason") }).strict()).max(24),
-  unresolvedPrompts: z.array(sourcedNarrativeText("timeline unresolved prompt")).max(24)
+  unresolvedPrompts: z.array(sourcedNarrativeText("timeline unresolved prompt", withoutAdvisoryDenial)).max(24)
 }).strict();
 
 const contradictionFinderCandidatesOutputSchema = z.object({
   candidates: z.array(z.object({
     candidateId: id("contradiction_"), comparedSourceRefs: z.array(ref).min(2).max(24), evidenceIds: z.array(id("ev_")).max(24), evidenceContentHashes: z.array(hash).max(24), assertionIds: z.array(ref).max(24), timelineItemIds: z.array(id("timeline_")).max(24),
     prrEventRefs: z.array(ref).max(24), category: z.enum(["direct-conflict", "timeline-conflict", "attribution-conflict", "quantitative-conflict", "scope-conflict"]),
-    confidence: z.number().min(0).max(1), confidenceCaveat: sourcedNarrativeText("contradiction confidence caveat"), rationale: sourcedNarrativeText("contradiction rationale"),
+    confidence: z.number().min(0).max(1), confidenceCaveat: sourcedNarrativeText("contradiction confidence caveat"), rationale: shortSafeText("contradiction rationale"),
     uncertaintyRefs: z.array(ref).max(24), alternativeExplanations: z.array(sourcedNarrativeText("alternative explanation")).min(1).max(12),
     requestedFollowupEvidence: z.array(sourcedNarrativeText("requested follow-up evidence")).min(1).max(24),
     requiredReviewerAction: z.enum(["review", "request-evidence", "request-claim-link-review"])
   }).strict().superRefine((value, ctx) => {
+    checkSourcedNarrative(
+      withoutExistingAssertionAttribution(value.rationale, value.assertionIds),
+      "contradiction rationale",
+      ctx,
+      ["rationale"]
+    );
     if (new Set(value.comparedSourceRefs).size < 2) {
       ctx.addIssue({ code: "custom", message: "contradiction candidate requires two distinct exact source refs" });
     }
