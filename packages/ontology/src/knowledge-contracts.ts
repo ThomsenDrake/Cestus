@@ -32,7 +32,8 @@ const tableSnapshotRefSchema = boundedEvidenceReferenceSchema.omit({ workspaceId
 }).strict();
 const rowRef = tableSnapshotRefSchema.extend({ passageIndex: z.number().int().nonnegative() }).strict();
 const tableSourceChangeFields = {
-  decisionId: id, workspaceId: id, prior: rowRef, priorRow: z.number().int().positive()
+  decisionId: id, workspaceId: id, prior: rowRef, priorRow: z.number().int().positive(),
+  keyColumns: z.array(z.number().int().positive()).min(1).max(8).optional()
 };
 const tableSourceChangeSchema = z.discriminatedUnion("kind", [
   z.object({ ...tableSourceChangeFields, kind: z.literal("row-removed"), current: tableSnapshotRefSchema }).strict(),

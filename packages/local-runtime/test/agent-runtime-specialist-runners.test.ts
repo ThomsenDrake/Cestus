@@ -1,6 +1,8 @@
 import { createFixtureHelixReadClient } from "../../agent/fixtures/fixture-helix-read-client.js";
-import { HelixClient, HttpHelixGraphTransport } from "../../helix-contrib/src/index.js";
+import { HelixClient, HttpHelixGraphTransport, InMemoryHelixGraphTransport, WATERMARK_NODE_LABEL } from "../../helix-contrib/src/index.js";
 import { rebuildHelixFromLedger } from "../../ontology/src/helix-adapter.js";
+import { extractionMediaType, localExtractorIdentity } from "../../ontology/src/extraction-contracts.js";
+import { investigationVocabulary } from "../../ontology/src/knowledge-contracts.js";
 import type { MountedSpecialistGraph } from "../src/specialist-graph-context.js";
 import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
@@ -122,6 +124,168 @@ afterEach(async () => {
 });
 
 describe("untrusted specialist runner", () => {
+  it.each(["one date", "two dates", "renamed snapshot", "uncertain range", "date beyond traversal"] as const)("consumes Helix dates and a mapped workbook comparison: %s", async (scenario) => {
+    const transport = new InMemoryHelixGraphTransport();
+    const databaseName = "ws_synthetic_workbook";
+    const calls: string[] = [];
+    const executeRead: MountedSpecialistGraph["client"]["executeRead"] = async <R>(batch: Parameters<HelixClient["executeRead"]>[0]) => {
+      const { query } = JSON.parse(batch.toQueryJson());
+      const labels: Record<string, string> = { nodes: WATERMARK_NODE_LABEL, marker: "InvestigativeProjection",
+        result0: "Passage", result1: "Date", snapshots: "ExtractionRecord" };
+      const results = await Promise.all((query.read.returns as string[]).map(async binding => {
+        calls.push(binding);
+        if (binding === "passages" || binding === "bridges") return [binding, []];
+        const label = labels[binding];
+        if (!label) throw new Error(`Unexpected Helix binding: ${binding}`);
+        const nodes = await transport.findNodesByLabel(databaseName, label);
+        const selected = binding === "result0" ? nodes.filter(node =>
+          query.read && batch.toQueryJson().includes(`doc:${node.properties.evidenceId}`)) :
+          binding === "result1" && (scenario === "date beyond traversal" || !batch.toQueryJson().includes("doc:ev_sourced_factory_001")) ? [] : nodes;
+        return [binding, selected.map(node => ({ $label: node.label, ...node.properties }))];
+      }));
+      return Object.fromEntries(results) as R;
+    };
+    const fixture = await mountedSourcedResidentFactoryFixture({
+      specialistGraph: { client: { executeRead }, databaseName }, canonicalDatedFacts: scenario !== "date beyond traversal",
+      mediaType: "text/csv", sourceBytes: Buffer.from("id,date,county\n1,2025-03-14,Orange"),
+      secondEvidence: "accepted-assertion", secondWorkbookBytes: Buffer.from("id,date,county\n1,2025-03-14,N/A")
+    });
+    const mount = fixture.handle.mountedWorkspace!;
+    const ledger = fixture.handle.ledger;
+    const blobStore = new FileBlobStore(mount.paths.blobRoot);
+    const derivativeStore = new FileBlobStore(mount.paths.derivativeRoot);
+    const evidenceIds = [fixture.evidenceId, fixture.secondEvidenceId!];
+    const originals = (await ledger.readAll()).filter(event => event.type === "evidence.ingested" && evidenceIds.includes(event.payload.evidenceId));
+    const context = { ...originals[0]!.context, actor: { id: "actor_workbook_reviewer", kind: "human" as const, label: "Workbook reviewer" } };
+    const refs = [];
+    for (const [index, original] of originals.entries()) {
+      if (original.type !== "evidence.ingested") throw new Error("Expected source ingestion.");
+      const { evidenceId, contentHash } = original.payload;
+      const extractionId = `parse_workbook_${index}`;
+      const county = index === 0 ? "Orange" : "N/A";
+      const headers = ["id", "date", "county"];
+      const renamed = index === 1 && scenario === "renamed snapshot";
+      const locator = { kind: "csv" as const, sheet: renamed ? "new-roster.csv" : "roster.csv",
+        row: renamed ? 4 : 2, headerRow: renamed ? 3 : 1, columnStart: 1, columnEnd: 3,
+        headers, omittedColumns: [], cells: ["1", "2025-03-14", county].map((value, i) => ({ column: i + 1, header: headers[i]!, value })) };
+      const text = `id: 1\ndate: 2025-03-14\ncounty: ${county}` +
+        (index === 0 && (scenario === "two dates" || scenario === "uncertain range") ? "\nFollow-up: 2025-03-18" : "");
+      const passages = index === 0 && scenario === "date beyond traversal"
+        ? [...Array.from({ length: 8 }, (_, i) => ({ locator: { ...locator, row: i + 3 }, text: "Undated roster entry" })), { locator, text }]
+        : [{ locator, text }];
+      const passageIndex = passages.length - 1;
+      const derivative = await derivativeStore.put(Buffer.from(JSON.stringify({ schemaVersion: "evidence-extraction.v1", extractionId,
+        evidenceId, sourceContentHash: contentHash, extractor: localExtractorIdentity, format: "csv", text: passages.map(p => p.text).join("\n"), passages })));
+      const parsed = await ledger.append({ type: "ingestion.parse.completed", version: 1, streamId: extractionId, context,
+        payload: { sourceCollectionId: "src_workbook", importBatchId: "imp_workbook", evidenceId, parseJobId: extractionId,
+          lane: "local", parser: localExtractorIdentity, outputHash: derivative.contentHash, outputMediaType: extractionMediaType,
+          completedAt: context.occurredAt } });
+      const root = { evidenceId, extractionId, sourceContentHash: contentHash, extractionContentHash: derivative.contentHash,
+        provenanceEventIds: [original.id, parsed.id] };
+      refs.push({ ...root, sheet: locator.sheet, headerRow: locator.headerRow, passageIndex });
+      if (index === 0) {
+        await ledger.append({ type: "knowledge.schema.recorded", version: 2, streamId: "knowledge", context, payload: investigationVocabulary });
+        for (const date of scenario === "two dates" ? ["2025-03-14", "2025-03-18"] : ["2025-03-14"]) {
+          const assertionId = `as_workbook_date_${date}`;
+          const dateProposal = scenario === "uncertain range"
+            ? { kind: "occurrence" as const, predicate: "meeting", occurrenceId: "occ_workbook_meeting",
+              value: { type: "string" as const, value: "Follow-up" },
+              occurredTime: { start: date, end: "2025-03-18", uncertain: true } }
+            : { kind: "fact" as const, predicate: "date", value: { type: "date" as const, value: date } };
+          const proposal = await ledger.append({ type: "knowledge.proposed", version: 2, streamId: "knowledge", context,
+            payload: { workspaceId: mount.workspaceId, assertionId, schemaId: investigationVocabulary.schemaId,
+              ...dateProposal, provenance: { kind: "manual" },
+              evidence: [{ ...root, workspaceId: mount.workspaceId, locator, quote: text, passageIndex }] } });
+        await ledger.append({ type: "knowledge.reviewed", version: 2, streamId: "knowledge", context,
+          payload: { assertionId, proposalEventId: proposal.id, action: "accept", rationale: "Checked workbook date", decisionId: `accept_workbook_${date}` } });
+        }
+      }
+    }
+    await ledger.append({ type: "knowledge.table.source_changed", version: 2, streamId: "knowledge", context,
+      payload: { workspaceId: mount.workspaceId, decisionId: "map_workbook", kind: "cell-cleared", prior: refs[0]!,
+        current: refs[1]!, priorRow: 2, currentRow: scenario === "renamed snapshot" ? 4 : 2, column: 3, keyColumns: [1] } });
+    await rebuildHelixFromLedger({ databaseName, transport, events: await ledger.readAll(), blobStore, derivativeStore });
+    if (scenario === "date beyond traversal") {
+      expect(await transport.findNodesByLabel(databaseName, "Date")).toMatchObject([{ properties: { date: "2025-03-14" } }]);
+    }
+    for (const [runType, taskId, runId] of [
+      ["timeline-builder", fixture.timelineTaskId, fixture.timelineRunId],
+      ["contradiction-finder", fixture.contradictionTaskId, fixture.contradictionRunId],
+      ["report-builder", fixture.reportTaskId, fixture.reportRunId]
+    ] as const) {
+      const { recorded } = await fixture.supervision.executeSourcedInvestigation({ runType, taskId, runId, evidenceIds }) as {
+        recorded: { manifest: { outputArtifacts: readonly { artifactHash: `sha256:${string}` }[] } };
+      };
+      const [output] = recorded.manifest.outputArtifacts;
+      if (!output) throw new Error("Missing mounted specialist output.");
+      const artifact = await readMountedSourcedOutputArtifact(fixture.handle, output.artifactHash);
+      if (runType === "timeline-builder" && scenario === "date beyond traversal") {
+        expect(artifact).toMatchObject({ omittedSources: expect.arrayContaining([
+          { sourceRef: evidenceIds[0], reason: "The bounded graph scan did not establish a citable date for this selected evidence." }
+        ]) });
+        return;
+      }
+      if (runType === "timeline-builder" && scenario !== "uncertain range") expect(artifact).toMatchObject({ items: expect.arrayContaining([
+        expect.objectContaining({ itemId: expect.stringMatching(/^timeline_helix_/), date: "2025-03-14",
+          evidence: [expect.objectContaining({ evidenceId: evidenceIds[0] })] })
+      ]) });
+      if (runType === "timeline-builder" && scenario === "two dates") expect(artifact).toMatchObject({ items: expect.arrayContaining([
+        expect.objectContaining({ date: "2025-03-18", evidence: [],
+          assertions: [expect.objectContaining({ assertionId: "as_workbook_date_2025-03-18", evidenceId: evidenceIds[0] })] })
+      ]) });
+      if (runType === "timeline-builder" && scenario === "uncertain range") {
+        const items = (artifact as { items: { itemId: string }[] }).items.filter(item => item.itemId.startsWith("timeline_helix_"));
+        expect(items).toMatchObject([{ dateRange: { start: "2025-03-14", end: "2025-03-18" }, precision: "range",
+          uncertainty: { categories: ["date-uncertain"], sourceRefs: [evidenceIds[0]] } }]);
+      }
+      if (runType === "contradiction-finder") expect(artifact).toMatchObject({ candidates: expect.arrayContaining([
+        expect.objectContaining({ candidateId: expect.stringMatching(/^contradiction_workbook_/), comparedSourceRefs: evidenceIds })
+      ]) });
+      if (runType === "report-builder") expect(artifact).toMatchObject({ riskNotes: expect.arrayContaining([
+        expect.objectContaining({ riskNoteId: "uncertainty_workbook_0", sourceRefs: expect.arrayContaining(["as_sourced_factory_001", "as_sourced_factory_002"]) })
+      ]) });
+      fixture.advancePastLeaseExpiry();
+    }
+    expect(calls.filter(binding => binding === "snapshots")).toHaveLength(2);
+    expect(calls.filter(binding => binding === "result1")).toHaveLength(6);
+  }, mountedSourcedMultiWorkflowTimeoutMs);
+
+  it("uses watermarked Helix gap findings in a mounted planner handoff", async () => {
+    const databaseName = "ws_synthetic_specialist_graph";
+    const transport = new InMemoryHelixGraphTransport();
+    const executeRead = vi.fn(async (batch: Parameters<HelixClient["executeRead"]>[0]) => {
+      const { query } = JSON.parse(batch.toQueryJson());
+      const binding = query.read.returns[0] as string;
+      if (binding === "documentaryGaps") return { documentaryGaps: [], producers: [] };
+      const labels: Record<string, string> = { nodes: WATERMARK_NODE_LABEL, marker: "InvestigativeProjection", gaps: "Document" };
+      if (labels[binding] === undefined) throw new Error("Unexpected graph query.");
+      const nodes = await transport.findNodesByLabel(databaseName, labels[binding]!);
+      return { [binding]: nodes.map(node => ({ $label: node.label, ...node.properties })) };
+    });
+    const fixture = await mountedSourcedResidentFactoryFixture({ specialistGraph: {
+      databaseName,
+      client: { async executeRead<R>(batch: Parameters<HelixClient["executeRead"]>[0]): Promise<R> {
+        return await executeRead(batch) as R;
+      } }
+    } });
+    const workspace = fixture.handle.mountedWorkspace!;
+    await rebuildHelixFromLedger({
+      databaseName, transport, events: await fixture.handle.ledger.readAll(),
+      blobStore: new FileBlobStore(workspace.paths.blobRoot),
+      derivativeStore: new FileBlobStore(workspace.paths.derivativeRoot)
+    });
+    const result = await fixture.supervision.executeSourcedInvestigation({
+      taskId: fixture.plannerTaskId, runId: fixture.plannerRunId, runType: "investigation-planner",
+      investigationId: "inv_sourced_factory_001"
+    }) as { recorded: { handoff: { outputArtifacts: readonly { artifactKind: string; artifactHash: `sha256:${string}` }[] } } };
+    const artifact = result.recorded.handoff.outputArtifacts.find(item => item.artifactKind === "investigation-plan-artifact");
+    expect(await readMountedSourcedOutputArtifact(fixture.handle, artifact!.artifactHash)).toMatchObject({
+      prioritizedGaps: [{ linkedEvidenceRefs: [fixture.evidenceId], rationale: expect.stringContaining("no grounded date") }],
+      prrDrafts: []
+    });
+    expect(executeRead.mock.calls.some(([batch]) => batch.toQueryJson().includes('"gaps"'))).toBe(true);
+  }, mountedSourcedMultiWorkflowTimeoutMs);
+
   it.runIf(Boolean(process.env.HELIX_LIVE_TEST_URL))("uses a scoped graph date gap instead of the flat planner rationale", async () => {
     const client = new HelixClient({
       url: process.env.HELIX_LIVE_TEST_URL!,
@@ -3215,6 +3379,7 @@ async function mountedSourcedResidentFactoryFixture(options: {
   readonly canonicalAssertionObject?: string | number | boolean | null;
   readonly secondEvidence?: "undated" | "accepted-assertion" | "conflicting-assertion";
   readonly secondEvidenceSameSourceBytes?: boolean;
+  readonly secondWorkbookBytes?: Buffer;
   readonly secondAssertionObject?: string | number | boolean | null;
   readonly contradictionIncludesSecondEvidence?: boolean;
   readonly unrelatedTimelineIncludesFirstEvidence?: boolean;
@@ -3507,9 +3672,9 @@ async function mountedSourcedResidentFactoryFixture(options: {
   if (options.secondEvidence !== undefined) {
     secondEvidenceId = "ev_sourced_factory_002";
     const secondSource = await new FileBlobStore(mounted.paths.blobRoot).put(
-      options.secondEvidenceSameSourceBytes === true
+      options.secondWorkbookBytes ?? (options.secondEvidenceSameSourceBytes === true
         ? Buffer.from("mounted resident sourced evidence bytes", "utf8")
-        : Buffer.from("mounted resident second sourced evidence bytes", "utf8")
+        : Buffer.from("mounted resident second sourced evidence bytes", "utf8"))
     );
     secondSourceHash = secondSource.contentHash;
     const secondIngested = await handle.ledger.append({
@@ -3527,7 +3692,7 @@ async function mountedSourcedResidentFactoryFixture(options: {
         evidenceId: secondEvidenceId,
         source: { kind: "file", label: "sourced-factory-second.txt" },
         contentHash: secondSource.contentHash,
-        mediaType: "text/plain",
+        mediaType: options.secondWorkbookBytes === undefined ? "text/plain" : "text/csv",
         sizeBytes: secondSource.sizeBytes
       }
     } satisfies AppendableKnowledgeEvent<"evidence.ingested">);
