@@ -26,7 +26,8 @@ export interface MountedSpecialistGraphContext {
   readonly findings: ReadonlyMap<string, SpecialistGraphFindingSummary>;
   readonly passageHitCount: number;
   readonly dates: readonly { readonly stableKey: string; readonly date: string; readonly assertionId: string;
-    readonly evidenceId: string; readonly contentHash: ContentHash }[];
+    readonly evidenceId: string; readonly contentHash: ContentHash; readonly rangeEnd?: string; readonly uncertain: boolean }[];
+  readonly incompleteDateEvidenceIds: ReadonlySet<string>;
   readonly comparisons: readonly Awaited<ReturnType<typeof compareInvestigativeTabularSnapshots>>[];
   readonly assertCurrent: (events: readonly KnowledgeEvent[]) => void;
 }
@@ -179,14 +180,39 @@ export async function readMountedSpecialistGraph(input: {
   }
   for (const passage of passages.hits)
     record(passage.evidenceId, passage.contentHash, JSON.stringify(passage), passage.sourceEventIds);
-  const dates = [];
-  for (const row of neighborhood.flatMap(result => result.layers[1] ?? [])) {
+  const dateRows = neighborhood.flatMap(result => result.layers[1] ?? []);
+  const dates: MountedSpecialistGraphContext["dates"][number][] = [];
+  const incompleteDateEvidenceIds = new Set<string>();
+  const eventsById = new Map(events.map(event => [event.id, event]));
+  for (const row of dateRows) {
     const { evidenceId, contentHash, sourceEventIds } = row.citation;
-    const date = row.properties.date;
-    const assertionId = /^date:([^:]+):/.exec(row.stableKey)?.[1];
-    if (!evidenceId || !contentHash || typeof date !== "string" || !row.quote || !assertionId) continue;
+    const { date, role } = row.properties;
+    const proposal = sourceEventIds.map(id => eventsById.get(id)).find(event => event?.type === "knowledge.proposed");
+    if (!evidenceId || !contentHash || typeof date !== "string" || typeof role !== "string" || !row.quote ||
+        proposal?.type !== "knowledge.proposed") continue;
+    const { assertionId, occurredTime, publicationTime } = proposal.payload;
     record(evidenceId, contentHash, JSON.stringify(row), sourceEventIds);
-    dates.push({ stableKey: row.stableKey, date, assertionId, evidenceId, contentHash });
+    if (role === "fact") {
+      dates.push({ stableKey: row.stableKey, date, assertionId, evidenceId, contentHash, uncertain: false });
+      continue;
+    }
+    const occurred = role.startsWith("occurred-");
+    const time = occurred ? occurredTime : publicationTime;
+    if (!time) continue;
+    const startKey = `date:${assertionId}:${occurred ? "occurred" : "published"}-start`;
+    const endKey = `${startKey.slice(0, -5)}end`;
+    const endpoint = (key: string, value: string) => dateRows.some(item =>
+      item.stableKey === key && item.properties.date === value && item.quote &&
+      item.citation.evidenceId === evidenceId && item.citation.contentHash === contentHash);
+    if (!endpoint(startKey, time.start) ||
+        (time.end !== undefined && (time.start > time.end || !endpoint(endKey, time.end)))) {
+      incompleteDateEvidenceIds.add(evidenceId);
+      continue;
+    }
+    if (row.stableKey === startKey) dates.push({
+      stableKey: startKey, date: time.start, assertionId, evidenceId, contentHash, uncertain: time.uncertain,
+      ...(time.end === undefined ? {} : { rangeEnd: time.end })
+    });
   }
   for (const { kind, result } of documentary) {
     for (const gap of result.gaps) {
@@ -205,7 +231,7 @@ export async function readMountedSpecialistGraph(input: {
         [...comparison.before.sourceEventIds, ...comparison.after.sourceEventIds]);
   }
   await scope.authorizeLocalRead(await scope.readEvents());
-  return { assertCurrent, dates, comparisons, passageHitCount: passages.hits.length, findings: new Map([...findings].map(([id, finding]) => [id, Object.freeze({
+  return { assertCurrent, dates, incompleteDateEvidenceIds, comparisons, passageHitCount: passages.hits.length, findings: new Map([...findings].map(([id, finding]) => [id, Object.freeze({
     narrative: [...finding.messages].sort().join(" "),
     sourceEventIds: Object.freeze([...finding.sourceEventIds].sort()),
     missingGroundedDate: finding.missingGroundedDate,

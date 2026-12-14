@@ -124,7 +124,7 @@ afterEach(async () => {
 });
 
 describe("untrusted specialist runner", () => {
-  it.each(["one date", "two dates", "renamed snapshot"] as const)("consumes Helix dates and a mapped workbook comparison: %s", async (scenario) => {
+  it.each(["one date", "two dates", "renamed snapshot", "uncertain range"] as const)("consumes Helix dates and a mapped workbook comparison: %s", async (scenario) => {
     const transport = new InMemoryHelixGraphTransport();
     const databaseName = "ws_synthetic_workbook";
     const calls: string[] = [];
@@ -169,7 +169,7 @@ describe("untrusted specialist runner", () => {
         row: renamed ? 4 : 2, headerRow: renamed ? 3 : 1, columnStart: 1, columnEnd: 3,
         headers, omittedColumns: [], cells: ["1", "2025-03-14", county].map((value, i) => ({ column: i + 1, header: headers[i]!, value })) };
       const text = `id: 1\ndate: 2025-03-14\ncounty: ${county}` +
-        (index === 0 && scenario === "two dates" ? "\nFollow-up: 2025-03-18" : "");
+        (index === 0 && (scenario === "two dates" || scenario === "uncertain range") ? "\nFollow-up: 2025-03-18" : "");
       const derivative = await derivativeStore.put(Buffer.from(JSON.stringify({ schemaVersion: "evidence-extraction.v1", extractionId,
         evidenceId, sourceContentHash: contentHash, extractor: localExtractorIdentity, format: "csv", text, passages: [{ locator, text }] })));
       const parsed = await ledger.append({ type: "ingestion.parse.completed", version: 1, streamId: extractionId, context,
@@ -182,10 +182,15 @@ describe("untrusted specialist runner", () => {
       if (index === 0) {
         await ledger.append({ type: "knowledge.schema.recorded", version: 2, streamId: "knowledge", context, payload: investigationVocabulary });
         for (const date of scenario === "two dates" ? ["2025-03-14", "2025-03-18"] : ["2025-03-14"]) {
-        const assertionId = `as_workbook_date_${date}`;
-        const proposal = await ledger.append({ type: "knowledge.proposed", version: 2, streamId: "knowledge", context,
-          payload: { workspaceId: mount.workspaceId, assertionId, schemaId: investigationVocabulary.schemaId, kind: "fact",
-            predicate: "date", value: { type: "date", value: date }, provenance: { kind: "manual" },
+          const assertionId = `as_workbook_date_${date}`;
+          const dateProposal = scenario === "uncertain range"
+            ? { kind: "occurrence" as const, predicate: "meeting", occurrenceId: "occ_workbook_meeting",
+              value: { type: "string" as const, value: "Follow-up" },
+              occurredTime: { start: date, end: "2025-03-18", uncertain: true } }
+            : { kind: "fact" as const, predicate: "date", value: { type: "date" as const, value: date } };
+          const proposal = await ledger.append({ type: "knowledge.proposed", version: 2, streamId: "knowledge", context,
+            payload: { workspaceId: mount.workspaceId, assertionId, schemaId: investigationVocabulary.schemaId,
+              ...dateProposal, provenance: { kind: "manual" },
             evidence: [{ ...root, workspaceId: mount.workspaceId, locator, quote: text, passageIndex: 0 }] } });
         await ledger.append({ type: "knowledge.reviewed", version: 2, streamId: "knowledge", context,
           payload: { assertionId, proposalEventId: proposal.id, action: "accept", rationale: "Checked workbook date", decisionId: `accept_workbook_${date}` } });
@@ -207,7 +212,7 @@ describe("untrusted specialist runner", () => {
       const [output] = recorded.manifest.outputArtifacts;
       if (!output) throw new Error("Missing mounted specialist output.");
       const artifact = await readMountedSourcedOutputArtifact(fixture.handle, output.artifactHash);
-      if (runType === "timeline-builder") expect(artifact).toMatchObject({ items: expect.arrayContaining([
+      if (runType === "timeline-builder" && scenario !== "uncertain range") expect(artifact).toMatchObject({ items: expect.arrayContaining([
         expect.objectContaining({ itemId: expect.stringMatching(/^timeline_helix_/), date: "2025-03-14",
           evidence: [expect.objectContaining({ evidenceId: evidenceIds[0] })] })
       ]) });
@@ -215,6 +220,11 @@ describe("untrusted specialist runner", () => {
         expect.objectContaining({ date: "2025-03-18", evidence: [],
           assertions: [expect.objectContaining({ assertionId: "as_workbook_date_2025-03-18", evidenceId: evidenceIds[0] })] })
       ]) });
+      if (runType === "timeline-builder" && scenario === "uncertain range") {
+        const items = (artifact as { items: { itemId: string }[] }).items.filter(item => item.itemId.startsWith("timeline_helix_"));
+        expect(items).toMatchObject([{ dateRange: { start: "2025-03-14", end: "2025-03-18" }, precision: "range",
+          uncertainty: { categories: ["date-uncertain"], sourceRefs: [evidenceIds[0]] } }]);
+      }
       if (runType === "contradiction-finder") expect(artifact).toMatchObject({ candidates: expect.arrayContaining([
         expect.objectContaining({ candidateId: expect.stringMatching(/^contradiction_workbook_/), comparedSourceRefs: evidenceIds })
       ]) });

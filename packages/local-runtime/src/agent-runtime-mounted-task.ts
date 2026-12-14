@@ -4548,7 +4548,7 @@ function groundedMountedSourcedInvestigationOutput(input: {
   const timelineAssertions = Array.isArray(assertionItems?.assertions) ? assertionItems.assertions.map(plainRecord) : [];
   const graphDates = [...(input.graphContext?.dates ?? [])].sort((left, right) =>
     left.date.localeCompare(right.date) || left.stableKey.localeCompare(right.stableKey));
-  for (const { stableKey, date, evidenceId, contentHash, assertionId } of graphDates) {
+  for (const { stableKey, date, evidenceId, contentHash, assertionId, rangeEnd, uncertain } of graphDates) {
     if (seenDates.has(stableKey)) continue;
     const alreadyCited = datedEvidenceIds.has(evidenceId);
     if (alreadyCited && !timelineAssertions.some(row => row?.assertionId === assertionId &&
@@ -4556,11 +4556,15 @@ function groundedMountedSourcedInvestigationOutput(input: {
     seenDates.add(stableKey);
     timelineItems.push({
       itemId: `timeline_helix_${createHash("sha256").update(stableKey).digest("hex").slice(0, 24)}`,
-      date, precision: date.length === 4 ? "year" : date.length === 7 ? "month" : "day",
+      ...(rangeEnd === undefined
+        ? { date, precision: date.length === 4 ? "year" : date.length === 7 ? "month" : "day" }
+        : { dateRange: { start: date, end: rangeEnd }, precision: "range" }),
       evidenceRefs: alreadyCited ? [] : [evidenceId], assertionRefs: alreadyCited ? [assertionId] : [],
       prrEventRefs: [], contentHashRefs: [contentHash],
-      summary: "The cited source records this date.",
-      uncertaintyCategories: [], uncertaintyNotes: [], uncertaintySourceRefs: []
+      summary: rangeEnd === undefined ? "The cited source records this date." : "The cited source records this date range.",
+      uncertaintyCategories: uncertain ? ["date-uncertain"] : [],
+      uncertaintyNotes: uncertain ? ["The cited source does not establish an exact date."] : [],
+      uncertaintySourceRefs: uncertain ? [alreadyCited ? assertionId : evidenceId] : []
     });
     datedEvidenceIds.add(evidenceId);
   }
@@ -4592,10 +4596,12 @@ function groundedMountedSourcedInvestigationOutput(input: {
     timelineItems,
     omissionReasons: omittedEvidence.length === 0
       ? []
-      : ["Selected evidence without a structured canonical source date was omitted."],
+      : ["Selected evidence without a complete cited date was omitted."],
     omittedSources: omittedEvidence.map((binding) => ({
       sourceRef: binding.evidenceId,
-      reason: "No structured canonical source date is recorded for this selected evidence."
+      reason: input.graphContext?.incompleteDateEvidenceIds.has(binding.evidenceId)
+        ? "The graph did not establish a complete, citable date range for this selected evidence."
+        : "No structured canonical source date is recorded for this selected evidence."
     })),
     unresolvedPrompts: omittedEvidence.map((binding) =>
       `Record an exact source date or date range for ${binding.evidenceId} before adding a timeline item.`
@@ -4686,7 +4692,8 @@ function groundedMountedReportPacketInput(input: {
         continue;
       if (!acceptedAssertions.some(assertion => assertion.assertionId === source.assertionId)) acceptedAssertions.push(source);
       const dates = graphDates.get(source.assertionId) ?? new Set<string>();
-      dates.add(finding.date);
+      const time = finding.rangeEnd === undefined ? finding.date : `${finding.date} to ${finding.rangeEnd}`;
+      dates.add(finding.uncertain ? `${time} (uncertain)` : time);
       graphDates.set(source.assertionId, dates);
     }
   }
