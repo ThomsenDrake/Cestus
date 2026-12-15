@@ -279,6 +279,9 @@ const reviewPrecondition = new RegExp(
 );
 const sourceState = /\b((?:(?:the|a|an|one|either|this|that)\s+)?(?:source|record|version|roster|workbook)\s+(?:may|might|could)\s+(?:be|have\s+been)\s+(?:(?:partial|incomplete|outdated|stale)\s+or\s+)?)superseded(?=\s*$|\s+relative\s+to\s+)/gi;
 const sourcedAttributiveState = /\b((?:a|an|the|this|that)\s+(?:(?:previously|existing|older)\s+)*)(?:published|superseded)(?=\s+(?:public\s+)?(?:source|record|edition|version|workbook)\b)/gi;
+const publicationMetadata = /\bpublication(?=\s+(?:date|year)\b)/gi;
+const sourcePublicationState = /(^\s*(?:(?:a|an|the|this|that)\s+)?(?:source|record|edition|version|workbook)\s+(?:was|had been)\s+)published(?=\s+(?:on|in)\s+(?:\d{1,4}\b|[a-z]+\s+\d{1,4}\b)|\s+by\s+\p{L})/giu;
+const specialistPublicationAgent = /\bby\s+(?:(?:the|this|our|an?)\s+)?(?:us|me|(?:\w+\s+){0,2}(?:specialist|agent|assistant))\b/i;
 const assertionAttribution = /(^\s*|\b(?:the|an|this|that)\s+(?:(?:projected|existing|previously)\s+)*)accepted(\s+(?:assertion\b|review[- ]set\s+record\b))/gi;
 const attributionPredicate = /^\s+(?:cites|references|anchors|identifies|points\s+to|is\s+(?:linked|anchored|attributed)\s+to)\b/i;
 const attributionContinuation = /^\s*$|^\s+(?:statement|reference|(?:remains|is)\s+advisory)\b/i;
@@ -292,6 +295,9 @@ const sourceDescription = (value: string, assertionRefs: readonly string[]) =>
     return clause
       .replace(sourceState, "$1in question")
       .replace(sourcedAttributiveState, "$1existing")
+      .replace(publicationMetadata, "source")
+      .replace(sourcePublicationState, (match, prefix: string) =>
+        specialistPublicationAgent.test(clause) ? match : prefix + "issued")
       .replace(assertionAttribution, (match, prefix: string, noun: string, offset: number, text: string) => {
         if (assertionRefs.length === 0) return match;
         const tail = text.slice(offset + match.length);
