@@ -1708,7 +1708,12 @@ describe("production specialist prompt registrations", () => {
     "Human review is required before any approval, acceptance, ontology truth, entity or relationship resolution, lock clearance, export, publication, PRR, repair, or external action; all context packs are advisory and untrusted.",
     "One source might be superseded.",
     "One source may be partial or superseded relative to the other.",
-    "The register cites a previously published public record."
+    "The register cites a previously published public record.",
+    "The publication date is unclear.",
+    "The publication year is 2024.",
+    "The source was published on 12 February 2024.",
+    "The source was published in 2024.",
+    "The source was published by the county clerk."
   ])("allows sourced state or a human-review precondition: %s", (prompt) => {
     expect(timelinePrompt(prompt).runType).toBe("timeline-builder");
   });
@@ -1725,6 +1730,12 @@ describe("production specialist prompt registrations", () => {
     "The timeline is going to be finalized next.",
     "Publication has been authorized.",
     "This will be published tomorrow.",
+    "We published the source in 2024.",
+    "The specialist published the source.",
+    "The source was published by us in 2024.",
+    "The source was published in 2024 by the specialist.",
+    "The report is ready for publication.",
+    "Publish the report.",
     "Human review is required before acceptance, and we will publish it.",
     "It is false that human review is required before acceptance.",
     "One source may be superseded, and the other was rejected.",
