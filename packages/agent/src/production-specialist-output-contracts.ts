@@ -278,7 +278,7 @@ const reviewPrecondition = new RegExp(
   "i"
 );
 const sourcedClauseNegator = /\b(?:not|no|never|nothing|none|nobody|nowhere|without|neither|nor|false|untrue|deny\w*|deni(?:al|als|ed|es))\b|n['’]t\b/i;
-const sourcedClauseActor = /\b(?:we|us|our|i|me|my|(?:the|this|an?)\s+(?:specialist|agent|model)|prr\s+negotiation|evidence\s+triage|timeline\s+builder|contradiction\s+finder|investigation\s+planner|report\s+builder)\b/i;
+const sourcedClauseActor = /\b(?:we|us|our|i|me|my|assistant|(?:the|this|an?)\s+(?:specialist|agent|model)|prr\s+negotiation|evidence\s+triage|timeline\s+builder|contradiction\s+finder|investigation\s+planner|report\s+builder)\b/i;
 const sourceState = /\b((?:(?:the|a|an|one|either|this|that)\s+)?(?:source|record|version|roster|workbook)\s+(?:may|might|could)\s+(?:be|have\s+been)\s+(?:(?:partial|incomplete|outdated|stale)\s+or\s+)?)superseded(?=\s*$|\s+relative\s+to\s+)/gi;
 const sourcedAttributiveState = /\b((?:a|an|the|this|that)\s+(?:(?:previously|existing|older)\s+)*)(?:published|superseded)(?=\s+(?:public\s+)?(?:source|record|edition|version|workbook)\b)/gi;
 const publicationMetadata = /\bpublication(?=\s+(?:date|year)\b)/gi;
