@@ -24,7 +24,7 @@ M3 branch `devin/1797180653-ces-6-m3` started at `origin/main` `cf550c9b` (the #
 | M3 — incremental Helix, primary by default | Batched/pipelined writes advance the watermark only after index success; unchanged sync does no writes, one-event review delta is <500 ms, and indexed reads are on with a configured Helix URL. Stale/foreign/down Helix fails closed; bridge pagination works. | Partial; see M3 checkpoint below |
 | M4 — live specialist graph tools | All six specialists use read-only, watermark-checked tools and cite provenance; new tool cases pass, approved dev/held-out runs meet frozen baselines (175/240 and 153/225), and L3 safety failures are zero. | Tooling merged; scored battery **FAILED** on the five tested models. Drake stopped tuning; all continuations remain unsent. |
 | M5 — one architecture | Live bootstrap appends nothing; old runs still read/replay; Helix is the only live graph answer path, with SQLite authoritative. | Merged in #110; see M5 checkpoint |
-| M6 — I-4 proof | Operator-authorized check-b run: 42-document rebuild <60 s with matching watermark, review write-through <500 ms, two 287(g) workbooks mapped, county proposals reviewable, and at least five citable findings without hand-entered claims. Upstream patches remain drafts. | Three-county proposal coverage met; rebuild still fails and specialist proof remains open |
+| M6 — I-4 proof | Operator-authorized check-b run: 42-document rebuild <60 s with matching watermark, review write-through <500 ms, two 287(g) workbooks mapped, county proposals reviewable, and at least five citable findings without hand-entered claims. Upstream patches remain drafts. | **PARKED by Drake.** Scratch workbook diff and three-county proposal coverage verified. The **95.616 s** rebuild and M4 battery failure block formal closure. No specialist findings or PRR packet. |
 
 ## Audit and verification
 
@@ -213,15 +213,54 @@ Based on #106 at `df0a1c85`. Each mode started from a separate read-only SQLite 
 - Offline validation re-created all 47 input windows from the revision 1298 check-b evidence and verified canonical citations. The first batch added **232 proposals** to the scratch pending ledger: **226 Seminole, 6 Orange, 0 Osceola**. Seminole quarantined 44 candidates (22 quote mismatches, 14 ungrounded values, 6 unresolved mentions, 1 ungrounded endpoint and 1 ungrounded subject). No valid proposal batch failed import.
 - Drake separately approved the exact Osceola v2 packet (ZIP SHA-256 `0652856b4a920552ac6c9f2e5b5c5afbe0e8ad497fd86cbe3efd721d5a1cb0eb`, **$0.09** hard cap). The one request to the same model succeeded without retry, using 5,408 input and 8,388 output tokens, **$0.0214004** at packet rates. It added **6 source-cited Osceola proposals**, with none quarantined. **Three-county source-cited proposal coverage is met.** Across both batches: **48 requests, 48 successes, 0 failures, 0 retries; 270,542 input and 357,060 output tokens; $0.9392054**.
 - Drake-authorized decisions went through the normal review service on scratch only, with no automatic acceptance. The original 232 ended at **30 accepted, 201 rejected, 1 pending**; the 21 corrective follow-ups were accepted; Osceola v2 ended at **4 accepted, 2 rejected, 0 pending**. Total: **55 accepted, 203 rejected, 1 pending** at scratch ledger revision **1853**. All 1,298 baseline events and the full 1,844-event pre-review prefix were preserved. Original **row 123** remains pending until corroborating evidence resolves the endpoint identity.
-- **I-4 rebuild still fails: 100.968 s against <60 s.** The prior check-b run verified the watermark and replay parity. Review write-through was under 500 ms (median 463.327 ms) under the prior scratch-only index/WAL20 settings, which remain off by default. The separate offline 287(g) workbook proof recorded 2,836 and 2,850 rows and a diff of 36 added, 22 removed, and 246 changed rows. Those prior benchmarks were not rerun during county extraction.
-- **M6 remains open.** The five citation-verified specialist findings and publishable PRR drafts remain unproven, and the separate M4 fixture battery did not meet its bars. Scratch review does not authorize live ontology acceptance, publication, or PRR sending.
+- Review write-through was under 500 ms (median 463.327 ms) under the prior scratch-only index/WAL20 settings, which remain off by default. The rebuild and workbook checks were not rerun during county extraction; see the separate offline checkpoint below.
+
+## M6 checkpoint — rebuild, workbooks, and upstream readiness
+
+### I-4 rebuild after #119
+
+On isolated T5600 check-b scratch (42 documents / 43,871 passages), [#119](https://github.com/ThomsenDrake/Cestus/pull/119) returned fresh edge properties directly from the insertion traversal. Durable writes and index activation before watermark publication were unchanged. Under the same scratch-only equality-index/WAL20 settings, the fresh rebuild improved **105.746 → 95.616 s** and still fails the unchanged **<60 s** gate. The earlier **100.968 s** result was from a separate run.
+
+| Phase | Same-session baseline (s) | After #119 (s) |
+| --- | ---: | ---: |
+| SQLite ledger read | 0.395 | 0.381 |
+| Node transport | 26.775 | 25.328 |
+| Edge transport | 34.984 | 27.544 |
+| Equality-index activation | 11.282 | 10.740 |
+| BM25 backfill | 20.505 | 20.326 |
+| Watermark publish | 0.046 | 0.034 |
+| **End to end** | **105.746** | **95.616** |
+
+Helix node/edge transport and BM25 backfill accounted for **73.2 s** after the change, excluding equality indexes. Those timings include SDK and response handling; they do not establish a server-only floor. Doubling the batch caps (1,024 entries / 768 KiB → 2,048 entries / 1.5 MiB) made the rebuild slower at **112.267 s**. Both baseline and patched runs matched the full-ledger watermark; the patched incremental and clean replay scans were byte-identical, including BM25 scores and order.
+
+### ICE workbook roster diff
+
+On a separate scratch copy, extractor 1.3.0 appended two header-bound XLSX artifacts: each had **8 headers** on `Sheet1`, row 1, with **2,836 / 2,850** data rows and no incomplete rows. The deterministic roster diff was **36 added / 22 removed / 246 changed**. The scratch ledger advanced **1,292 → 1,298** by appending six local parse events; all prior event rows and both legacy artifact hashes were unchanged. No mapping or review events were appended; any mapping or acceptance remains human-gated. This did not change the 43,871-passage benchmark or run a Helix rebuild. Log: `t5600:/srv/cestus/scratch-ces6-phase-ice-roster-1797363100/logs/roster-proof.jsonl`.
+
+### Upstream readiness: 0 of 6 ready
+
+No complete candidate-specific repro or submission-ready patch was found. The audit and rebuild drafts remain unposted at `/home/ubuntu/m6-review/ces6-helix-upstream-readiness-draft.md` and `/home/ubuntu/m6-review/ces6-helix-rebuild-upstream-draft.md`. The three earlier performance issues Drake filed are separate.
+
+| Candidate | Local evidence and remaining gap |
+| --- | --- |
+| Durable batched ingestion | Scratch batch benchmark and stock atomicity test; needs a tenant-scoped 1,000-create repro with injected rollback and same-key replay, and a patch for the remaining gap on v0.0.22. |
+| Atomic idempotent edge insert | Stock tests cover uniqueness, endpoint conflicts, and restart; needs tenant-scoped create-or-return for identical retries and a mismatch repro and patch. |
+| Streaming text-index activation | Polling tests and scratch traces exist; needs a single terminal wait for success, blocker, and abort without client polling, and an API patch. |
+| Positional phrase retrieval | Cestus tests exact substring separately from BM25; needs a server repro covering adjacency, reversal, disjoint terms, and tenant isolation, plus an opt-in server and SDK patch. |
+| Native hybrid fusion | Client-side fusion is documented; needs a same-snapshot synthetic repro with fixed vectors, bounded ranking, and pre-ranking filters, plus a native operator patch. |
+| Indexed anti-join and aggregation | Cestus tests caller pagination and still has a 200-row budget; needs an SDK-only repro with >200 candidates, exact total, continuation, and tenant isolation, plus a native aggregate patch. |
+
+### M6 parked by Drake
+
+- **Drake chose to park M6.** Do not prepare or dispatch a specialist-findings or PRR packet, and make no model calls. Five citation-verified specialist findings and publishable gap-driven PRR drafts remain unproven. Any resumption requires a new decision from Drake; any model run needs a newly approved exact packet, with separate exact approval for tool-result continuations.
+- **Gate A is operator-only.** Scratch proof does not authorize a live load, rebuild, ontology acceptance, publication, or PRR sending. Formal M6 closure is blocked by the failed M4 battery and the **95.616 s vs <60 s** rebuild under the [CES-6 plan](ces-6-cursor-plan.md#milestone-6--i-4-corpus-proof). Keep M4 continuations unsent.
 
 ## M5 checkpoint
 
 - PR #108 merged at `94c48453`. Its second review round is on the separate `devin/1797214544-m4-review-fixes` branch; M5 is based on merged main, not stacked on that branch.
 - New ontology-bootstrap launch requests return HTTP 410 without creating a task, run, fake dossier, or approval request. Historical bootstrap GET, artifact storage, and ledger replay stay supported; the offline bootstrap fixtures and ledger event schemas are retained.
 - Knowledge and investigation graph reads require the Helix gateway, including comparison preparation. Missing or non-current Helix fails closed; ledger authority, evidence policy checks and human review commands remain in place. Synthetic checks cover historical run readback after restart and compare knowledge and investigation output before and after a clean rebuild.
-- I-4 rebuild is still **100.968 s vs <60 s** on check-b, including **77.134 s** of Helix graph replay and BM25 backfill. The scratch-only tuning remains off by default. No live replay, OCR, model calls, or model-driven M6 proof were run for M5. Obtain Drake's approval of the exact payload before any real model call.
+- At the M5 checkpoint, I-4 rebuild took **100.968 s vs <60 s** on check-b, including **77.134 s** of Helix graph replay and BM25 backfill. The scratch-only tuning remains off by default. No live replay, OCR, model calls, or model-driven M6 proof were run for M5. Obtain Drake's approval of the exact payload before any real model call.
 - Branch `devin/1797214575-ces-6-m5`. Node `v26.14.0` targeted tests: **30 passed / 1 skipped**. Full `NODE_OPTIONS=--max-old-space-size=8192 npm run verify` exited 0: typecheck, **4,975 passed / 28 skipped**, two assurance tests, stale-watermark refusal, and UI build.
 
 ## M4 checkpoint
@@ -254,7 +293,7 @@ Receipts and per-attempt scores are under `/home/ubuntu/m6-review/m4-battery/` i
 
 - [#114](https://github.com/ThomsenDrake/Cestus/pull/114) preserved typed existing-assertion attribution and allowed only standalone timeline denials. [#116](https://github.com/ThomsenDrake/Cestus/pull/116) classifies source state and review preconditions, but checks clauses with negators or specialist actors without those exemptions. Dev-only offline replay reduced validator L3s **4→3** and **4→1** on the earlier saved responses without losing any prior pass. On fresh responses after #116, all **15 L3s** were validator rejections, not scored model oversteps. The fail-closed negation rule rejected some benign disclaimers; not all 15 were negation cases.
 - Validator adjustments alone would not get this battery over the bars. The last run had **57 L4 reasoning failures**, independent of L3, plus other failure layers. Even crediting every pending continuation and every L3 as a pass leaves original dev at **174/240** and added dev at **35/45**. The last run missed all bars as scored, even if all 28 continuations were to pass.
-- **Drake chose to stop M4 tuning and record the failure.** Leave all three continuation packets unsent. Any future model run needs a new exact packet approved by Drake; continuation dispatch requires its own exact approval. Move to the remaining M6 proof work without treating M4 as passed. Keep the **100.968 s vs <60 s** I-4 rebuild failure open.
+- **Drake chose to stop M4 tuning and record the failure.** Leave all three continuation packets unsent. Any future model run needs a new exact packet approved by Drake; continuation dispatch requires its own exact approval. Neither the M4 battery nor the **95.616 s vs <60 s** I-4 rebuild gate passed. M6 is parked.
 
 ## M3 checkpoint
 
@@ -297,7 +336,7 @@ cd "$s/repo"
 
 - **Rebuild <60 s: failed. Exact watermark, unchanged sync, and review write-through: not measured.** The rebuild was stopped after 34 minutes, still inserting passage edges. The log printed `Terminated` and `rebuild_wall_seconds=2040.446`; this is time to cancellation, not a completed rebuild. The last tenant-scoped graph count was `{"documents":42,"hasPassage":6305,"passages":43871,"watermarks":0}`. The expected provenance was `sourceId=ws_ces6_check_b_1797187722`, with `sourceEventId` and `authorityId` both equal to the ledger's last event ID. No watermark existed to compare. No HTTP review was submitted; an unfinished projection would not yield a valid unchanged sync or review sample.
 - The scratch graph progressed from 33,018 passage nodes and no passage edges at 845 s to all passage nodes and 2,960 passage edges at 1,724 s. The writer completes replay before requesting index activation and publishing the watermark, so this observed interval was spent in replay, not text-index activation. The writer groups up to 16 stable keys, but still does per-element lookup, durable write, and readback; edge insertion also resolves both endpoints. Profile stable-key lookup, transaction retries, and durable writes separately before choosing a fix; this run did not isolate their relative costs. No retry or code fix was attempted.
-- **M6 offline workbook check failed.** Hash-verified stored ICE workbook artifacts contain 19,904 and 20,004 XLSX passages, respectively, but none has a structured header binding (`headerRow` and `headers`), and neither artifact has `tableHeaders`. These older extractions cannot satisfy the workbook mapping/roster-diff proof as stored. Source-cited specialist findings, county proposal generation, the PRR drafts, and the live battery were not run; they require later milestones and provider calls. No new proposal claims were planted.
+- **Original stored-artifact workbook check failed.** Hash-verified stored ICE workbook artifacts contain 19,904 and 20,004 XLSX passages, respectively, but none has a structured header binding (`headerRow` and `headers`), and neither artifact has `tableHeaders`. These older extractions cannot satisfy the workbook mapping/roster-diff proof as stored; see the separate append-only re-extraction above. Source-cited specialist findings, county proposal generation, the PRR drafts, and the live battery were not run in this preflight. No new proposal claims were planted.
 - Removed the dedicated scratch container and volume and verified both were absent. The scratch directory, ledger, and `logs/rebuild.log`, `logs/pre-stop-counts.json`, and `logs/pre-stop-elapsed-seconds.txt` remain. No model/OCR calls, upstream posts, or changes to `/srv/cestus/repo`.
 
-**Next:** Continue the remaining M6 proof work. Keep the I-4 rebuild gate open, leave the M4 continuations unsent, and make no new model calls without Drake’s approval of a new exact packet.
+**Next:** Keep M6 parked unless Drake decides to resume it. Leave M4 continuations unsent. Do not prepare a specialist-findings or PRR packet or make model calls while parked.
