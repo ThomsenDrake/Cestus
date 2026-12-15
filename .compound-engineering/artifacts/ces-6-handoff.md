@@ -255,6 +255,35 @@ Based on #106 at `df0a1c85`. Each mode started from a separate read-only SQLite 
 - PR #100 review job `478d479a409b44309a2fe92015eb2042`: BUG 0001 fixed in `335a95ed` (after mounting and creating a task, knowledge went from 503 to current); BUG 0002 fixed in `b5c9dd0a` (loss of export clearance falsely marked a locally readable link stale; the pre-M3 route did not pass the export DTO to record validation); BUG 0003 fixed in `41e98f31` (current-watermark pre-address graph requires explicit rebuild to the v3 projection); BUG 0004 fixed in `fe66fab7` (forward guarded tail and dependency methods; acceptance previously invoked SQLite `readTail` zero times).
 - Upstream drafts only: (1) durable multi-operation write batches with stable-key uniqueness and atomic commit, so a retry cannot duplicate edges or leave a partially visible graph; (2) create-or-wait index DDL that returns the durable terminal status or blocker, and isolates generations during background index changes; (3) tenant-scoped bridge aggregate with an opaque cursor and explicit continuation (test a result larger than a page and verify a foreign tenant is absent). Do not post upstream.
 - Node `v26.14.0` full `NODE_OPTIONS=--max-old-space-size=8192 npm run verify` for the scoped follow-up exited 0: typecheck, **4,963 tests passed / 28 skipped**, two assurance tests, stale-watermark refusal, and UI build. Vite emitted the existing nonfatal missing `typescript.js.map` warning.
-- T5600/I-4 remains operator-gated: full 42-document / 43,871-passage rebuild under 60 s with exact revision, last event ID and digest match; representative human review write-through under 500 ms; and the separate M6 source-cited proof. No T5600 or provider calls were made.
+- Drake merged PR #100 at `c31c98f2`. Local synthetic results above do not establish the T5600/I-4 gates.
+
+### I-4 scratch preflight on T5600
+
+- Scratch path: `/srv/cestus/scratch-ces6-1797187591`. Prepared a Git archive of `c31c98f2`, Node `v26.14.0`, and copied blobs and derivatives from `/srv/cestus/i4-workspace`. Copied SQLite using Python's backup API with the source opened `mode=ro`; `PRAGMA quick_check` returned `ok`. Free space before copying was 70 GiB.
+- **Corpus mismatch; timing gates not run.** The specified source has manifest ID `ws_i4_corridor`, not the planned `ws_i4_check_b_m1b_20261207`. The copy has 38 ingestion events, 40 active extraction artifacts, and 23,396 stored passages, not the expected 42 documents / 43,871 passages. The counts are from the scratch ledger and hash-verified derivative files, not Helix. There are no `knowledge.proposed` or `knowledge.reviewed` events in this snapshot.
+- Scratch ledger head: revision `328`, event `evt_bb97b3fac9ad47bb8a33f10d3632cebf`, digest `sha256:abe6b5038bd25f0bb6667f025019780a1d3f08ab4b7da49da29b222062bca44d`. No rebuild, watermark readback, unchanged sync, review write-through, or M6 source-cited proof was run. The scratch-only container and volume on loopback port `26969` were removed; the scratch files remain. The live workspace was read only for the copy, the live Helix container was not queried or changed, and no model/OCR calls were made.
+
+### I-4 check-b scratch measurements on T5600
+
+- `/srv/cestus/i4-check-b` matches the expected corpus size: 42 documents, 60 stored extraction artifacts, and 43,871 passages, with 98 proposal and 80 review events. Its manifest ID is `ws_i4_corridor`, not the historical `ws_i4_check_b_m1b_20261207`; the run identifies the corpus by path and counts. The smaller corridor baseline was dropped before any timings were taken.
+- Copied the ledger into `/srv/cestus/scratch-ces6-check-b-1797187722` using Python's `source.backup(target)`, with the source opened via `sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)`; integrity returned `ok` at 1,292 events. Ledger head: `1292`, `evt_b4c28c21cac04e6781e6fb6b9d801454`, `sha256:c631a0413fc15e036c316d9960e1935a092bb0ab6c4ac8129aca339d36a44978`.
+- Used main `c31c98f2`, Node `v26.14.0`, and the pinned Helix v0.0.19 image `sha256:ad133cac47d17b8cc8ce9c75f6b68e270fde11a8e65b11139fdcc9502e5b7bf4`. The scratch container and volume were both named `cestus-helix-ces6-check-b-1797187722`, bound to `127.0.0.1:26969`. Database: `ws_ces6_check_b_1797187722`. Existing workspaces and Helix instances were not modified.
+
+```bash
+s=/srv/cestus/scratch-ces6-check-b-1797187722
+node_bin=/srv/cestus/scratch-ces6-1797187591/tools/node-v26.14.0-linux-x64/bin
+cd "$s/repo"
+{ TIMEFORMAT='rebuild_wall_seconds=%R'
+  time env -i HOME=/srv/cestus/scratch-ces6-1797187591/tools PATH="$node_bin:/usr/bin:/bin" \
+    DO_NOT_TRACK=1 HELIX_TELEMETRY_LEVEL=off NODE_OPTIONS=--max-old-space-size=8192 \
+    npm run workspace:ops -- projection rebuild --root "$s/workspace" --projection helix \
+    --helix-url http://127.0.0.1:26969 --helix-database ws_ces6_check_b_1797187722
+} > "$s/logs/rebuild.log" 2>&1
+```
+
+- **Rebuild <60 s: failed. Exact watermark, unchanged sync, and review write-through: not measured.** The rebuild was stopped after 34 minutes, still inserting passage edges. The log printed `Terminated` and `rebuild_wall_seconds=2040.446`; this is time to cancellation, not a completed rebuild. The last tenant-scoped graph count was `{"documents":42,"hasPassage":6305,"passages":43871,"watermarks":0}`. The expected provenance was `sourceId=ws_ces6_check_b_1797187722`, with `sourceEventId` and `authorityId` both equal to the ledger's last event ID. No watermark existed to compare. No HTTP review was submitted; an unfinished projection would not yield a valid unchanged sync or review sample.
+- The scratch graph progressed from 33,018 passage nodes and no passage edges at 845 s to all passage nodes and 2,960 passage edges at 1,724 s. The writer completes replay before requesting index activation and publishing the watermark, so this observed interval was spent in replay, not text-index activation. The writer groups up to 16 stable keys, but still does per-element lookup, durable write, and readback; edge insertion also resolves both endpoints. Profile stable-key lookup, transaction retries, and durable writes separately before choosing a fix; this run did not isolate their relative costs. No retry or code fix was attempted.
+- **M6 offline workbook check failed.** Hash-verified stored ICE workbook artifacts contain 19,904 and 20,004 XLSX passages, respectively, but none has a structured header binding (`headerRow` and `headers`), and neither artifact has `tableHeaders`. These older extractions cannot satisfy the workbook mapping/roster-diff proof as stored. Source-cited specialist findings, county proposal generation, the PRR drafts, and the live battery were not run; they require later milestones and provider calls. No new proposal claims were planted.
+- Removed the dedicated scratch container and volume and verified both were absent. The scratch directory, ledger, and `logs/rebuild.log`, `logs/pre-stop-counts.json`, and `logs/pre-stop-elapsed-seconds.txt` remain. No model/OCR calls, upstream posts, or changes to `/srv/cestus/repo`.
 
 **Next:** Keep the I-4 rebuild gate open. Do not dispatch the M4 rerun or any continuation without Drake’s separate approval of its exact packet.
