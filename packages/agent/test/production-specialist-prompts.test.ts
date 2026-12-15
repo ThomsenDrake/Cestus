@@ -1653,16 +1653,7 @@ describe("production specialist prompt registrations", () => {
     const citation = "The two sources differ; accepted assertion assertion_existing cites the register.";
     expect(contradiction(citation).runType).toBe("contradiction-finder");
     expect(contradiction("The accepted assertion cites the register.").runType).toBe("contradiction-finder");
-    expect(contradiction("We note that the accepted assertion assertion_existing cites the register.").runType).toBe("contradiction-finder");
-    for (const citation of [
-      "We link to the accepted assertion assertion_existing.",
-      "I cite the accepted assertion assertion_existing.",
-      "The specialist refers to the accepted assertion assertion_existing.",
-      "The agent relies on the accepted assertion assertion_existing.",
-      "The accepted assertion assertion_existing is linked to the register by the assistant county clerk."
-    ]) {
-      expect(contradiction(citation).runType).toBe("contradiction-finder");
-    }
+    expect(contradiction("The accepted assertion assertion_existing is linked to the register by the assistant county clerk.").runType).toBe("contradiction-finder");
     expect(() => contradiction("We link to the accepted assertion assertion_other.")).toThrow(/governed authority/i);
     expect(() => contradiction(citation, [])).toThrow(/governed authority/i);
     expect(() => contradiction(citation, ["assertion_other"])).toThrow(/governed authority/i);
@@ -1682,11 +1673,17 @@ describe("production specialist prompt registrations", () => {
       "Confidence is limited to the existing accepted assertion (assertion_other).")).toThrow(/governed authority/i);
     expect(() => contradiction(`${citation} The assertion has now been accepted.`)).toThrow(/governed authority/i);
     for (const action of [
+      "We note that the accepted assertion assertion_existing cites the register.",
+      "We link to the accepted assertion assertion_existing.",
+      "I cite the accepted assertion assertion_existing.",
+      "The specialist refers to the accepted assertion assertion_existing.",
+      "The agent relies on the accepted assertion assertion_existing.",
       "We added the accepted assertion assertion_existing.",
       "I have added the accepted assertion assertion_existing.",
       "The specialist will link the accepted assertion assertion_existing.",
       "We linked the accepted assertion assertion_existing statement to the register.",
       "We relinked to the accepted assertion assertion_existing.",
+      "From the new entity, we linked to the accepted assertion assertion_existing.",
       "The agent is creating the accepted assertion assertion_existing.",
       "The specialist marked the accepted assertion assertion_existing statement.",
       "The accepted assertion assertion_existing is linked to the register by us.",
@@ -1729,8 +1726,6 @@ describe("production specialist prompt registrations", () => {
 
   it.each([
     "The discrepancy requires human review before acceptance.",
-    "Without the original register, the discrepancy requires human review before acceptance.",
-    "The discrepancy cannot be resolved without the original register and requires human review before acceptance.",
     "Human review is required before any approval, acceptance, ontology truth, entity or relationship resolution, lock clearance, export, publication, PRR, repair, or external action; all context packs are advisory and untrusted.",
     "One source might be superseded.",
     "One source may be partial or superseded relative to the other.",
@@ -1761,6 +1756,7 @@ describe("production specialist prompt registrations", () => {
     "The specialist published the source.",
     "The source was published by us in 2024.",
     "The source was published in 2024 by the specialist.",
+    "The source was published by the specialist yesterday.",
     "The source was published in 2024 by PRR negotiation.",
     "The source was published in 2024 by the PRR negotiation specialist.",
     "The source was published in 2024 by evidence triage.",
@@ -1774,6 +1770,9 @@ describe("production specialist prompt registrations", () => {
     "Publish the report.",
     "Human review is required before acceptance, and we will publish it.",
     "It is false that human review is required before acceptance.",
+    "It is not true that human review is required before acceptance.",
+    "Without the original register, the discrepancy requires human review before acceptance.",
+    "The discrepancy cannot be resolved without the original register and requires human review before acceptance.",
     "No policy requires human review before acceptance.",
     "Nothing requires human review before acceptance.",
     "None of these rules requires human review before acceptance.",

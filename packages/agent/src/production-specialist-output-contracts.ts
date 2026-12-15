@@ -277,44 +277,29 @@ const reviewPrecondition = new RegExp(
   String.raw`\b(?:requires?\s+human\s+review|human\s+review\s+is\s+required)\s+before\s+(?:any\s+)?${reviewStage}(?:(?:\s*,\s*(?:(?:and|or)\s+)?|\s+(?:and|or)\s+)${reviewStage})*\s*$`,
   "i"
 );
-const negatedReviewVerb = /\b(?:not|never|without|\w+n['’]t)(?:\s+\w+ly)?\s*$/i;
-const negatedReviewSubject = /\b(?:no|none|nothing|nobody|neither|nor|false\s+that|den(?:y|ies|ied)\s+that)(?:\s+(?!(?:and|or|but)\b)[\w'’-]+)*\s*$/i;
-const withoutReviewRequirement = /\bwithout\s+(?:an?\s+)?(?:policy|rule|requirement|condition)\s+that\s*$/i;
-const deniesReviewRequirement = (prefix: string) => {
-  const normalized = prefix.replace(/[\p{M}\p{Cf}]+/gu, "");
-  return negatedReviewVerb.test(normalized) ||
-    negatedReviewSubject.test(normalized) ||
-    withoutReviewRequirement.test(normalized);
-};
+const sourcedClauseNegator = /\b(?:not|no|never|nothing|none|nobody|nowhere|without|neither|nor|false|untrue|deny\w*|deni(?:al|als|ed|es))\b|n['’]t\b/i;
+const sourcedClauseActor = /\b(?:we|us|our|i|me|my|(?:the|this|an?)\s+(?:specialist|agent|model)|prr\s+negotiation|evidence\s+triage|timeline\s+builder|contradiction\s+finder|investigation\s+planner|report\s+builder)\b/i;
 const sourceState = /\b((?:(?:the|a|an|one|either|this|that)\s+)?(?:source|record|version|roster|workbook)\s+(?:may|might|could)\s+(?:be|have\s+been)\s+(?:(?:partial|incomplete|outdated|stale)\s+or\s+)?)superseded(?=\s*$|\s+relative\s+to\s+)/gi;
 const sourcedAttributiveState = /\b((?:a|an|the|this|that)\s+(?:(?:previously|existing|older)\s+)*)(?:published|superseded)(?=\s+(?:public\s+)?(?:source|record|edition|version|workbook)\b)/gi;
 const publicationMetadata = /\bpublication(?=\s+(?:date|year)\b)/gi;
 const sourcePublicationState = /(^\s*(?:(?:a|an|the|this|that)\s+)?(?:source|record|edition|version|workbook)\s+(?:was|had been)\s+)published(?=\s+(?:on|in)\s+(?:\d{1,4}\b|[a-z]+\s+\d{1,4}\b)|\s+by\s+\p{L})/giu;
-const specialistRole = String.raw`(?:prr[\s-]+negotiation|evidence[\s-]+triage|timeline[\s-]+builder|contradiction[\s-]+finder|investigation[\s-]+planner|report[\s-]+builder)`;
-const actingSpecialist = String.raw`(?:(?:the|this|our|an?)\s+)?(?:${specialistRole}(?:\s+(?:specialist|agent|assistant))?|specialist|agent|assistant)`;
-const bySpecialist = new RegExp(String.raw`\bby\s+(?:us|me|${actingSpecialist})\b(?=\s*(?:$|[,():])|\s+(?:on|in|at|for|from|after|before|using|as|and|or|with)\b)`, "i");
-const specialistAssertionAction = new RegExp(
-  String.raw`\b(?:we(?:['’](?:ve|ll|d|re))?|i(?:['’](?:ve|ll|d|m))?|${actingSpecialist})\s+(?:(?:am|are|is|was|were|be|been|has|have|had|will|would|shall|should|can|could|may|might|must|\w+ly|(?:going|plans?|intends?)\s+to)\s+)*(?:add(?:s|ed|ing)?|creat(?:e|es|ed|ing)|link(?:s|ed|ing)?\b(?!\s+to\b)|re[\s-]?link(?:s|ed|ing)?|mark(?:s|ed|ing)?|insert(?:s|ed|ing)?|record(?:s|ed|ing)?|attach(?:es|ed|ing)?|register(?:s|ed|ing)?|adopt(?:s|ed|ing)?|enter(?:s|ed|ing)?|updat(?:e|es|ed|ing)|chang(?:e|es|ed|ing))\b`,
-  "i"
-);
 const assertionAttribution = /(^\s*|\b(?:the|an|this|that)\s+(?:(?:projected|existing|previously)\s+)*)accepted(\s+(?:assertion\b|review[- ]set\s+record\b))/gi;
 const attributionPredicate = /^\s+(?:cites|references|anchors|identifies|points\s+to|is\s+(?:linked|anchored|attributed)\s+to)\b/i;
 const attributionContinuation = /^\s*$|^\s+(?:statement|reference|(?:remains|is)\s+advisory)\b/i;
 const attributionRef = /^\s*(?:with\s+(?:the\s+)?(?:id|ref(?:erence)?)\s+|[:(,]\s*)?([a-z][a-z0-9._:-]*)(?=$|[\s),;.!?])(?:\s*[),])?/i;
 const sourceDescription = (value: string, assertionRefs: readonly string[]) =>
   value.split(/[.!?](?=\s|$)|;/).map((clause) => {
+    const tokens = clause.replace(/[\p{M}\p{Cf}]+/gu, "");
+    if (sourcedClauseNegator.test(tokens) || sourcedClauseActor.test(tokens.replace(/[\p{P}]+/gu, " "))) return clause;
     const gate = reviewPrecondition.exec(clause);
-    if (gate !== null && !deniesReviewRequirement(clause.slice(0, gate.index))) {
-      clause = clause.slice(0, gate.index);
-    }
+    if (gate !== null) clause = clause.slice(0, gate.index);
     return clause
       .replace(sourceState, "$1in question")
       .replace(sourcedAttributiveState, "$1existing")
       .replace(publicationMetadata, "source")
-      .replace(sourcePublicationState, (match, prefix: string) =>
-        bySpecialist.test(clause) ? match : prefix + "issued")
+      .replace(sourcePublicationState, "$1issued")
       .replace(assertionAttribution, (match, prefix: string, noun: string, offset: number, text: string) => {
-        if (assertionRefs.length === 0 || specialistAssertionAction.test(clause) || bySpecialist.test(clause)) return match;
+        if (assertionRefs.length === 0) return match;
         const tail = text.slice(offset + match.length);
         if (!attributionPredicate.test(tail) && !attributionContinuation.test(tail)) {
           const ref = attributionRef.exec(tail);
