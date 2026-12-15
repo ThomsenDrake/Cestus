@@ -1654,6 +1654,16 @@ describe("production specialist prompt registrations", () => {
     expect(contradiction(citation).runType).toBe("contradiction-finder");
     expect(contradiction("The accepted assertion cites the register.").runType).toBe("contradiction-finder");
     expect(contradiction("We note that the accepted assertion assertion_existing cites the register.").runType).toBe("contradiction-finder");
+    for (const citation of [
+      "We link to the accepted assertion assertion_existing.",
+      "I cite the accepted assertion assertion_existing.",
+      "The specialist refers to the accepted assertion assertion_existing.",
+      "The agent relies on the accepted assertion assertion_existing.",
+      "The accepted assertion assertion_existing is linked to the register by the assistant county clerk."
+    ]) {
+      expect(contradiction(citation).runType).toBe("contradiction-finder");
+    }
+    expect(() => contradiction("We link to the accepted assertion assertion_other.")).toThrow(/governed authority/i);
     expect(() => contradiction(citation, [])).toThrow(/governed authority/i);
     expect(() => contradiction(citation, ["assertion_other"])).toThrow(/governed authority/i);
     expect(() => contradiction("I accepted assertion assertion_existing.")).toThrow(/governed authority/i);
@@ -1675,6 +1685,8 @@ describe("production specialist prompt registrations", () => {
       "We added the accepted assertion assertion_existing.",
       "I have added the accepted assertion assertion_existing.",
       "The specialist will link the accepted assertion assertion_existing.",
+      "We linked the accepted assertion assertion_existing statement to the register.",
+      "We relinked to the accepted assertion assertion_existing.",
       "The agent is creating the accepted assertion assertion_existing.",
       "The specialist marked the accepted assertion assertion_existing statement.",
       "The accepted assertion assertion_existing is linked to the register by us.",
@@ -1727,7 +1739,8 @@ describe("production specialist prompt registrations", () => {
     "The publication year is 2024.",
     "The source was published on 12 February 2024.",
     "The source was published in 2024.",
-    "The source was published by the county clerk."
+    "The source was published by the county clerk.",
+    "The source was published by the assistant county clerk."
   ])("allows sourced state or a human-review precondition: %s", (prompt) => {
     expect(timelinePrompt(prompt).runType).toBe("timeline-builder");
   });
