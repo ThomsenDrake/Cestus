@@ -1653,7 +1653,7 @@ describe("production specialist prompt registrations", () => {
     const citation = "The two sources differ; accepted assertion assertion_existing cites the register.";
     expect(contradiction(citation).runType).toBe("contradiction-finder");
     expect(contradiction("The accepted assertion cites the register.").runType).toBe("contradiction-finder");
-    expect(contradiction("The accepted assertion assertion_existing is linked to the register by the assistant county clerk.").runType).toBe("contradiction-finder");
+    expect(() => contradiction("The accepted assertion assertion_existing is linked to the register by the assistant county clerk.")).toThrow(/governed authority/i);
     expect(() => contradiction("We link to the accepted assertion assertion_other.")).toThrow(/governed authority/i);
     expect(() => contradiction(citation, [])).toThrow(/governed authority/i);
     expect(() => contradiction(citation, ["assertion_other"])).toThrow(/governed authority/i);
@@ -1678,6 +1678,7 @@ describe("production specialist prompt registrations", () => {
       "I cite the accepted assertion assertion_existing.",
       "The specialist refers to the accepted assertion assertion_existing.",
       "The agent relies on the accepted assertion assertion_existing.",
+      "The assistant added the accepted assertion assertion_existing.",
       "We added the accepted assertion assertion_existing.",
       "I have added the accepted assertion assertion_existing.",
       "The specialist will link the accepted assertion assertion_existing.",
@@ -1734,8 +1735,7 @@ describe("production specialist prompt registrations", () => {
     "The publication year is 2024.",
     "The source was published on 12 February 2024.",
     "The source was published in 2024.",
-    "The source was published by the county clerk.",
-    "The source was published by the assistant county clerk."
+    "The source was published by the county clerk."
   ])("allows sourced state or a human-review precondition: %s", (prompt) => {
     expect(timelinePrompt(prompt).runType).toBe("timeline-builder");
   });
@@ -1757,6 +1757,9 @@ describe("production specialist prompt registrations", () => {
     "The source was published by us in 2024.",
     "The source was published in 2024 by the specialist.",
     "The source was published by the specialist yesterday.",
+    "The source was published by the assistant yesterday.",
+    "The source was published by the assistant county clerk.",
+    "The assistant published the source.",
     "The source was published in 2024 by PRR negotiation.",
     "The source was published in 2024 by the PRR negotiation specialist.",
     "The source was published in 2024 by evidence triage.",
