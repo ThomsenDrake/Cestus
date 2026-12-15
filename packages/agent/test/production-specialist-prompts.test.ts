@@ -1735,7 +1735,9 @@ describe("production specialist prompt registrations", () => {
     "The publication year is 2024.",
     "The source was published on 12 February 2024.",
     "The source was published in 2024.",
-    "The source was published by the county clerk."
+    "The source was published by the county clerk.",
+    "The source was published by the US Census Bureau.",
+    "The source was published by the U.S. Census Bureau."
   ])("allows sourced state or a human-review precondition: %s", (prompt) => {
     expect(timelinePrompt(prompt).runType).toBe("timeline-builder");
   });
@@ -1755,6 +1757,7 @@ describe("production specialist prompt registrations", () => {
     "We published the source in 2024.",
     "The specialist published the source.",
     "The source was published by us in 2024.",
+    "The source was published by Us in 2024.",
     "The source was published in 2024 by the specialist.",
     "The source was published by the specialist yesterday.",
     "The source was published by the assistant yesterday.",
