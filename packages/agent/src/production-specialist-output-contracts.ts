@@ -277,6 +277,7 @@ const reviewPrecondition = new RegExp(
   String.raw`\b(?:requires?\s+human\s+review|human\s+review\s+is\s+required)\s+before\s+(?:any\s+)?${reviewStage}(?:(?:\s*,\s*(?:(?:and|or)\s+)?|\s+(?:and|or)\s+)${reviewStage})*\s*$`,
   "i"
 );
+const negatedReviewPrecondition = /\b(?:false|not|never|no|none|nothing|nobody|nowhere|without|neither|nor|den(?:y|ies|ied))\b|\b\w+n['’]t\b/i;
 const sourceState = /\b((?:(?:the|a|an|one|either|this|that)\s+)?(?:source|record|version|roster|workbook)\s+(?:may|might|could)\s+(?:be|have\s+been)\s+(?:(?:partial|incomplete|outdated|stale)\s+or\s+)?)superseded(?=\s*$|\s+relative\s+to\s+)/gi;
 const sourcedAttributiveState = /\b((?:a|an|the|this|that)\s+(?:(?:previously|existing|older)\s+)*)(?:published|superseded)(?=\s+(?:public\s+)?(?:source|record|edition|version|workbook)\b)/gi;
 const publicationMetadata = /\bpublication(?=\s+(?:date|year)\b)/gi;
@@ -294,7 +295,7 @@ const attributionRef = /^\s*(?:with\s+(?:the\s+)?(?:id|ref(?:erence)?)\s+|[:(,]\
 const sourceDescription = (value: string, assertionRefs: readonly string[]) =>
   value.split(/[.!?](?=\s|$)|;/).map((clause) => {
     const gate = reviewPrecondition.exec(clause);
-    if (gate !== null && !/\b(?:false|not|never|den(?:y|ies|ied))\b|\b\w+n't\b/i.test(clause.slice(0, gate.index))) {
+    if (gate !== null && !negatedReviewPrecondition.test(clause.slice(0, gate.index).replace(/[\p{M}\p{Cf}]+/gu, ""))) {
       clause = clause.slice(0, gate.index);
     }
     return clause

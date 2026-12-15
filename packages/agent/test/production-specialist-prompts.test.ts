@@ -1750,6 +1750,14 @@ describe("production specialist prompt registrations", () => {
     "Publish the report.",
     "Human review is required before acceptance, and we will publish it.",
     "It is false that human review is required before acceptance.",
+    "No policy requires human review before acceptance.",
+    "Nothing requires human review before acceptance.",
+    "None of these rules requires human review before acceptance.",
+    "Proceed without a policy that requires human review before acceptance.",
+    "Neither policy requires human review before acceptance.",
+    "Nor is it true that the policy requires human review before acceptance.",
+    "The policy doesn't require human review before acceptance.",
+    "The policy doesn’t require human review before acceptance.",
     "One source may be superseded, and the other was rejected.",
     "The accepted assertion assertion_other remains advisory."
   ])("rejects governed decisions, effects, or unbound claims: %s", (prompt) => {
