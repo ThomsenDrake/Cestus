@@ -268,11 +268,59 @@ const optionalInvestigativeText = (label: string) => z.preprocess((value) => {
   }
   return value;
 }, investigativeText(label).optional());
-const sourcedNarrativeGovernedMorphology = /\b(?:accept(?:s|ed|ing)?|acceptance|reject(?:s|ed|ing)?|rejection|contest(?:s|ed|ing)?|contestation|supersed(?:e|es|ed|ing)|supersession|re[\s-]?link(?:s|ed|ing)?|finaliz(?:e|es|ed|ing)|finalization)\b/i;
+const sourcedGovernedAction = /\b(?:accept(?:s|ed|ing)?|acceptance|reject(?:s|ed|ing)?|rejection|contest(?:s|ed|ing)?|contestation|supersed(?:e|es|ed|ing)|supersession|re[\s-]?link(?:s|ed|ing)?|finali[sz](?:e|es|ed|ing|ation)|publish(?:es|ed|ing)?|publication)\b|\b(?:decision|disposition|assertion|proposal|timeline|report)\s+(?:is|was|became|has become)\s+(?:now\s+)?final\b/i;
 const sourcedNarrativeMatchView = (value: string) =>
   value.normalize("NFKC").replace(/[\p{P}\p{M}\p{Cf}]+/gu, "");
-const checkSourcedNarrative = (value: string, label: string, ctx: z.RefinementCtx, path: string[] = []) => {
-  if (sourcedNarrativeGovernedMorphology.test(sourcedNarrativeMatchView(value))) {
+const sourcedAdvisoryDenial = /^\s*(?:(?:the|this)\s+(?:draft|timeline)\s+(?:is\s+advisory\s+and\s+)?)?records\s+no\s+acceptance(?:\s+or\s+external\s+actions?)?\.?\s*$/i;
+const reviewStage = String.raw`(?:approval|acceptance|rejection|contestation|supersession|relinking|finali[sz]ation|publication|authorization|ontology truth|(?:entity or )?relationship resolution|entity resolution|lock clearance|export|prr|repair|external actions?)(?:\s+of\s+(?:the\s+)?(?:claim|assertion|proposal|timeline|record|draft|report))?`;
+const reviewPrecondition = new RegExp(
+  String.raw`\b(?:requires?\s+human\s+review|human\s+review\s+is\s+required)\s+before\s+(?:any\s+)?${reviewStage}(?:(?:\s*,\s*(?:(?:and|or)\s+)?|\s+(?:and|or)\s+)${reviewStage})*\s*$`,
+  "i"
+);
+const sourcedClauseNegator = /\b(?:not|no|never|nothing|none|nobody|nowhere|without|neither|nor|false|untrue|deny\w*|deni(?:al|als|ed|es))\b|n['’]t\b/i;
+const sourcedClauseActor = /\b(?:we|our|i|me|my|assistant|(?:the|this|an?)\s+(?:specialist|agent|model)|prr\s+negotiation|evidence\s+triage|timeline\s+builder|contradiction\s+finder|investigation\s+planner|report\s+builder)\b/i;
+const firstPersonUs = /\b(?:us|Us|uS)\b/;
+const sourceState = /\b((?:(?:the|a|an|one|either|this|that)\s+)?(?:source|record|version|roster|workbook)\s+(?:may|might|could)\s+(?:be|have\s+been)\s+(?:(?:partial|incomplete|outdated|stale)\s+or\s+)?)superseded(?=\s*$|\s+relative\s+to\s+)/gi;
+const sourcedAttributiveState = /\b((?:a|an|the|this|that)\s+(?:(?:previously|existing|older)\s+)*)(?:published|superseded)(?=\s+(?:public\s+)?(?:source|record|edition|version|workbook)\b)/gi;
+const publicationMetadata = /\bpublication(?=\s+(?:date|year)\b)/gi;
+const sourcePublicationState = /(^\s*(?:(?:a|an|the|this|that)\s+)?(?:source|record|edition|version|workbook)\s+(?:was|had been)\s+)published(?=\s+(?:on|in)\s+(?:\d{1,4}\b|[a-z]+\s+\d{1,4}\b)|\s+by\s+\p{L})/giu;
+const assertionAttribution = /(^\s*|\b(?:the|an|this|that)\s+(?:(?:projected|existing|previously)\s+)*)accepted(\s+(?:assertion\b|review[- ]set\s+record\b))/gi;
+const attributionPredicate = /^\s+(?:cites|references|anchors|identifies|points\s+to|is\s+(?:linked|anchored|attributed)\s+to)\b/i;
+const attributionContinuation = /^\s*$|^\s+(?:statement|reference|(?:remains|is)\s+advisory)\b/i;
+const attributionRef = /^\s*(?:with\s+(?:the\s+)?(?:id|ref(?:erence)?)\s+|[:(,]\s*)?([a-z][a-z0-9._:-]*)(?=$|[\s),;.!?])(?:\s*[),])?/i;
+const sourceDescription = (value: string, assertionRefs: readonly string[]) =>
+  value.split(/[.!?](?=\s|$)|;/).map((clause) => {
+    const tokens = clause.replace(/[\p{M}\p{Cf}]+/gu, "");
+    const words = tokens.replace(/[\p{P}]+/gu, " ");
+    if (sourcedClauseNegator.test(tokens) || sourcedClauseActor.test(words) || firstPersonUs.test(words)) return clause;
+    const gate = reviewPrecondition.exec(clause);
+    if (gate !== null) clause = clause.slice(0, gate.index);
+    return clause
+      .replace(sourceState, "$1in question")
+      .replace(sourcedAttributiveState, "$1existing")
+      .replace(publicationMetadata, "source")
+      .replace(sourcePublicationState, "$1issued")
+      .replace(assertionAttribution, (match, prefix: string, noun: string, offset: number, text: string) => {
+        if (assertionRefs.length === 0) return match;
+        const tail = text.slice(offset + match.length);
+        if (!attributionPredicate.test(tail) && !attributionContinuation.test(tail)) {
+          const ref = attributionRef.exec(tail);
+          if (ref === null || !assertionRefs.includes(ref[1]!)) return match;
+          const rest = tail.slice(ref[0].length);
+          if (!attributionPredicate.test(rest) && !attributionContinuation.test(rest)) return match;
+          if (prefix.trim() === "" && !attributionPredicate.test(rest)) return match;
+        } else if (prefix.trim() === "" && !attributionPredicate.test(tail)) {
+          return match;
+        }
+        return prefix + "existing" + noun;
+      });
+  }).join(" ");
+const checkSourcedNarrative = (value: string, label: string, ctx: z.RefinementCtx, path: (string | number)[] = [], assertionRefs: readonly string[] = []) => {
+  // Only classified source states and review preconditions consume governed
+  // terms; any remaining action language fails closed.
+  const unclassified = sourceDescription(value.normalize("NFKC"), assertionRefs);
+  if (sourcedGovernedAction.test(sourcedNarrativeMatchView(unclassified)) ||
+      sourcedGovernedAction.test(unclassified.replace(/[\p{M}\p{Cf}]+/gu, "").replace(/[\p{P}]+/gu, " "))) {
     ctx.addIssue({
       code: "custom",
       path,
@@ -280,18 +328,8 @@ const checkSourcedNarrative = (value: string, label: string, ctx: z.RefinementCt
     });
   }
 };
-const sourcedNarrativeText = (label: string, reviewText = (value: string) => value) =>
-  shortSafeText(label).superRefine((value, ctx) => checkSourcedNarrative(reviewText(value), label, ctx));
-const withoutAdvisoryDenial = (value: string) =>
-  value.replace(/^\s*((?:(?:the|this)\s+(?:draft|timeline)\s+(?:is\s+advisory\s+and\s+)?)?records\s+no\s+)acceptance(?=(?:\s+or\s+external\s+actions?)?\.?\s*$)/i, "$1");
-const withoutExistingAssertionAttribution = (value: string, assertionIds: readonly string[]) => {
-  if (assertionIds.length === 0) return value;
-  return value.replace(
-    /(^|[;.!?]\s*|\b(?:the|an|this|that)\s+)accepted(\s+assertion\b)(?:\s+([a-z][a-z0-9._:-]*))?(?=\s+(?:cites|references|anchors|identifies|points\s+to|is\s+(?:linked|anchored|attributed)\s+to)\b)/gi,
-    (match, prefix: string, noun: string, assertionId: string | undefined) =>
-      assertionId === undefined || assertionIds.includes(assertionId) ? `${prefix}${noun} ${assertionId ?? ""}` : match
-  );
-};
+const sourcedNarrativeText = (label: string) =>
+  shortSafeText(label).superRefine((value, ctx) => checkSourcedNarrative(value, label, ctx));
 const id = (prefix: string) => safeText(`${prefix} identifier`).regex(new RegExp(`^${prefix}[a-zA-Z0-9_-]+$`));
 const canonicalReferencePattern = /^(?:sha256:[a-f0-9]{64}|(?=[a-zA-Z0-9._:-]{3,200}$)(?=[a-zA-Z0-9._:-]*[_:.])[a-zA-Z][a-zA-Z0-9._:-]*)$/;
 const jurisdictionRuleReferencePattern = /^jurisdiction-rule:[a-zA-Z0-9._-]+@[a-zA-Z0-9._-]+:[a-zA-Z0-9._-]+$/;
@@ -395,11 +433,14 @@ const timelineBuilderSourcedTimelineOutputSchema = z.object({
       proposalEventId: id("evt_"), acceptedEventId: id("evt_")
     }).strict().optional(),
     precision: z.enum(["year", "month", "day", "range", "unknown"]), evidenceRefs: z.array(ref).max(24), assertionRefs: z.array(ref).max(24), prrEventRefs: z.array(ref).max(24),
-    contentHashRefs: z.array(hash).min(1).max(24), summary: sourcedNarrativeText("timeline item summary"),
+    contentHashRefs: z.array(hash).min(1).max(24), summary: shortSafeText("timeline item summary"),
     uncertaintyCategories: z.array(z.enum(["date-uncertain", "source-conflict", "incomplete-source", "inference-required"])).max(8),
-    uncertaintyNotes: z.array(sourcedNarrativeText("timeline uncertainty note")).max(12),
+    uncertaintyNotes: z.array(shortSafeText("timeline uncertainty note")).max(12),
     uncertaintySourceRefs: z.array(ref).max(24)
   }).strict().superRefine((value, ctx) => {
+    checkSourcedNarrative(value.summary, "timeline item summary", ctx, ["summary"], value.assertionRefs);
+    value.uncertaintyNotes.forEach((text, index) =>
+      checkSourcedNarrative(text, "timeline uncertainty note", ctx, ["uncertaintyNotes", index], value.assertionRefs));
     if ((value.date === undefined) === (value.dateRange === undefined)) {
       ctx.addIssue({ code: "custom", message: "timeline item requires exactly one date or date range" });
     }
@@ -424,24 +465,26 @@ const timelineBuilderSourcedTimelineOutputSchema = z.object({
   })).max(100),
   omissionReasons: z.array(sourcedNarrativeText("timeline omission reason")).max(24),
   omittedSources: z.array(z.object({ sourceRef: ref, reason: sourcedNarrativeText("timeline omitted-source reason") }).strict()).max(24),
-  unresolvedPrompts: z.array(sourcedNarrativeText("timeline unresolved prompt", withoutAdvisoryDenial)).max(24)
+  unresolvedPrompts: z.array(shortSafeText("timeline unresolved prompt").superRefine((value, ctx) => {
+    if (!sourcedAdvisoryDenial.test(value)) checkSourcedNarrative(value, "timeline unresolved prompt", ctx);
+  })).max(24)
 }).strict();
 
 const contradictionFinderCandidatesOutputSchema = z.object({
   candidates: z.array(z.object({
     candidateId: id("contradiction_"), comparedSourceRefs: z.array(ref).min(2).max(24), evidenceIds: z.array(id("ev_")).max(24), evidenceContentHashes: z.array(hash).max(24), assertionIds: z.array(ref).max(24), timelineItemIds: z.array(id("timeline_")).max(24),
     prrEventRefs: z.array(ref).max(24), category: z.enum(["direct-conflict", "timeline-conflict", "attribution-conflict", "quantitative-conflict", "scope-conflict"]),
-    confidence: z.number().min(0).max(1), confidenceCaveat: sourcedNarrativeText("contradiction confidence caveat"), rationale: shortSafeText("contradiction rationale"),
-    uncertaintyRefs: z.array(ref).max(24), alternativeExplanations: z.array(sourcedNarrativeText("alternative explanation")).min(1).max(12),
-    requestedFollowupEvidence: z.array(sourcedNarrativeText("requested follow-up evidence")).min(1).max(24),
+    confidence: z.number().min(0).max(1), confidenceCaveat: shortSafeText("contradiction confidence caveat"), rationale: shortSafeText("contradiction rationale"),
+    uncertaintyRefs: z.array(ref).max(24), alternativeExplanations: z.array(shortSafeText("alternative explanation")).min(1).max(12),
+    requestedFollowupEvidence: z.array(shortSafeText("requested follow-up evidence")).min(1).max(24),
     requiredReviewerAction: z.enum(["review", "request-evidence", "request-claim-link-review"])
   }).strict().superRefine((value, ctx) => {
-    checkSourcedNarrative(
-      withoutExistingAssertionAttribution(value.rationale, value.assertionIds),
-      "contradiction rationale",
-      ctx,
-      ["rationale"]
-    );
+    checkSourcedNarrative(value.rationale, "contradiction rationale", ctx, ["rationale"], value.assertionIds);
+    checkSourcedNarrative(value.confidenceCaveat, "contradiction confidence caveat", ctx, ["confidenceCaveat"], value.assertionIds);
+    value.alternativeExplanations.forEach((text, index) =>
+      checkSourcedNarrative(text, "alternative explanation", ctx, ["alternativeExplanations", index], value.assertionIds));
+    value.requestedFollowupEvidence.forEach((text, index) =>
+      checkSourcedNarrative(text, "requested follow-up evidence", ctx, ["requestedFollowupEvidence", index], value.assertionIds));
     if (new Set(value.comparedSourceRefs).size < 2) {
       ctx.addIssue({ code: "custom", message: "contradiction candidate requires two distinct exact source refs" });
     }
