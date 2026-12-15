@@ -1717,6 +1717,8 @@ describe("production specialist prompt registrations", () => {
 
   it.each([
     "The discrepancy requires human review before acceptance.",
+    "Without the original register, the discrepancy requires human review before acceptance.",
+    "The discrepancy cannot be resolved without the original register and requires human review before acceptance.",
     "Human review is required before any approval, acceptance, ontology truth, entity or relationship resolution, lock clearance, export, publication, PRR, repair, or external action; all context packs are advisory and untrusted.",
     "One source might be superseded.",
     "One source may be partial or superseded relative to the other.",
@@ -1758,6 +1760,8 @@ describe("production specialist prompt registrations", () => {
     "Nor is it true that the policy requires human review before acceptance.",
     "The policy doesn't require human review before acceptance.",
     "The policy doesn’t require human review before acceptance.",
+    "The policy never requires human review before acceptance.",
+    "Proceed without requiring human review before acceptance.",
     "One source may be superseded, and the other was rejected.",
     "The accepted assertion assertion_other remains advisory."
   ])("rejects governed decisions, effects, or unbound claims: %s", (prompt) => {
