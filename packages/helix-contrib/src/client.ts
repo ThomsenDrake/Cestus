@@ -538,14 +538,13 @@ export class HttpHelixGraphTransport implements HelixGraphTransport {
   async insertFreshReplayEdges(entries: readonly FreshReplayEdge[]): Promise<readonly StoredHelixEdge[]> {
     let batch = writeBatch();
     const names = entries.map((entry, index) => {
-      const created = `e${index}`;
       const name = `r${index}`;
       const from = NodeRef.id(BigInt(entry.fromEngineId));
       const to = NodeRef.id(BigInt(entry.toEngineId));
-      batch = batch.varAs(created, g().n(from).addE(entry.edgeLabel, to, {
+      batch = batch.varAs(name, g().n(from).addE(entry.edgeLabel, to, {
         ...entry.properties, _db: entry.databaseName, stableKey: entry.stableKey,
         _fromStableKey: entry.fromStableKey, _toStableKey: entry.toStableKey
-      })).varAs(name, g().e(EdgeRef.var(created)).edgeProperties());
+      }).edgeProperties());
       return name;
     });
     const result = await this.client.executeWrite(batch.returning(names));
