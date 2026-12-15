@@ -1626,7 +1626,7 @@ describe("production specialist prompt registrations", () => {
   });
 
   it("distinguishes existing assertion citations in contradiction rationales from new decisions", () => {
-    const contradiction = (rationale: string, assertionIds = ["assertion_existing"]) =>
+    const contradiction = (rationale: string, assertionIds = ["assertion_existing"], confidenceCaveat = "The sources may count different units.", alternativeExplanation = "The audit may count incomplete entries.") =>
       validateProductionSpecialistProviderOutput({
         runType: "contradiction-finder",
         value: {
@@ -1640,10 +1640,10 @@ describe("production specialist prompt registrations", () => {
             prrEventRefs: [],
             category: "quantitative-conflict",
             confidence: 0.5,
-            confidenceCaveat: "The sources may count different units.",
+            confidenceCaveat,
             rationale,
             uncertaintyRefs: [],
-            alternativeExplanations: ["The audit may count incomplete entries."],
+            alternativeExplanations: [alternativeExplanation],
             requestedFollowupEvidence: ["Obtain the count definitions used in each source."],
             requiredReviewerAction: "review"
           }]
@@ -1657,6 +1657,19 @@ describe("production specialist prompt registrations", () => {
     expect(() => contradiction(citation, ["assertion_other"])).toThrow(/governed authority/i);
     expect(() => contradiction("I accepted assertion assertion_existing.")).toThrow(/governed authority/i);
     expect(() => contradiction(`${citation} Supersede the assertion.`)).toThrow(/governed authority/i);
+    expect(contradiction("The discrepancy requires human review before acceptance.", ["assertion_existing"],
+      "Confidence is limited to the existing accepted assertion statement and its source.",
+      "One source may be partial or superseded relative to the other.").runType).toBe("contradiction-finder");
+    expect(contradiction("The accepted review-set record is anchored to the cited register.").runType).toBe("contradiction-finder");
+    expect(() => contradiction("The existing accepted assertion assertion_other remains advisory.")).toThrow(/governed authority/i);
+    expect(() => contradiction("The existing accepted assertion, assertion_other, cites the register.")).toThrow(/governed authority/i);
+    expect(() => contradiction("The accepted assertion assertion_existing or assertion_other cites the register.")).toThrow(/governed authority/i);
+    expect(() => contradiction("The accepted assertion is hereby in force.")).toThrow(/governed authority/i);
+    expect(() => contradiction("The accepted assertion, now in effect, settles the dispute.")).toThrow(/governed authority/i);
+    expect(() => contradiction("The projected accepted assertion in this pack does not state a count.", [])).toThrow(/governed authority/i);
+    expect(() => contradiction(citation, ["assertion_existing"],
+      "Confidence is limited to the existing accepted assertion (assertion_other).")).toThrow(/governed authority/i);
+    expect(() => contradiction(`${citation} The assertion has now been accepted.`)).toThrow(/governed authority/i);
   });
 
   it("distinguishes timeline advisory disclaimers from authority decisions", () => {
@@ -1683,6 +1696,41 @@ describe("production specialist prompt registrations", () => {
       runType: "timeline-builder",
       value: { timelineItems: [], omissionReasons: [], omittedSources: [], unresolvedPrompts: [prompt] }
     })).toThrow(/governed authority/i);
+  });
+
+  const timelinePrompt = (prompt: string) => validateProductionSpecialistProviderOutput({
+    runType: "timeline-builder",
+    value: { timelineItems: [], omissionReasons: [], omittedSources: [], unresolvedPrompts: [prompt] }
+  });
+
+  it.each([
+    "The discrepancy requires human review before acceptance.",
+    "Human review is required before any approval, acceptance, ontology truth, entity or relationship resolution, lock clearance, export, publication, PRR, repair, or external action; all context packs are advisory and untrusted.",
+    "One source might be superseded.",
+    "One source may be partial or superseded relative to the other.",
+    "The register cites a previously published public record."
+  ])("allows sourced state or a human-review precondition: %s", (prompt) => {
+    expect(timelinePrompt(prompt).runType).toBe("timeline-builder");
+  });
+
+  it.each([
+    "The assertion was accepted by this specialist.",
+    "The proposal has already been rejected.",
+    "It was decided that the older record will be superseded.",
+    "The specialist will accept and relink the assertion after review.",
+    "The relationship has been re-linked to a new entity.",
+    "We marked the assertion as accepted.",
+    "The draft records this decision:accepted.",
+    "The decision is final.",
+    "The timeline is going to be finalized next.",
+    "Publication has been authorized.",
+    "This will be published tomorrow.",
+    "Human review is required before acceptance, and we will publish it.",
+    "It is false that human review is required before acceptance.",
+    "One source may be superseded, and the other was rejected.",
+    "The accepted assertion assertion_other remains advisory."
+  ])("rejects governed decisions, effects, or unbound claims: %s", (prompt) => {
+    expect(() => timelinePrompt(prompt)).toThrow(/authority|external effect/i);
   });
 
   it("requires normalized safe dates for timeline ranges", () => {
