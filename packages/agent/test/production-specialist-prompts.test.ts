@@ -1653,6 +1653,7 @@ describe("production specialist prompt registrations", () => {
     const citation = "The two sources differ; accepted assertion assertion_existing cites the register.";
     expect(contradiction(citation).runType).toBe("contradiction-finder");
     expect(contradiction("The accepted assertion cites the register.").runType).toBe("contradiction-finder");
+    expect(contradiction("We note that the accepted assertion assertion_existing cites the register.").runType).toBe("contradiction-finder");
     expect(() => contradiction(citation, [])).toThrow(/governed authority/i);
     expect(() => contradiction(citation, ["assertion_other"])).toThrow(/governed authority/i);
     expect(() => contradiction("I accepted assertion assertion_existing.")).toThrow(/governed authority/i);
@@ -1670,6 +1671,17 @@ describe("production specialist prompt registrations", () => {
     expect(() => contradiction(citation, ["assertion_existing"],
       "Confidence is limited to the existing accepted assertion (assertion_other).")).toThrow(/governed authority/i);
     expect(() => contradiction(`${citation} The assertion has now been accepted.`)).toThrow(/governed authority/i);
+    for (const action of [
+      "We added the accepted assertion assertion_existing.",
+      "I have added the accepted assertion assertion_existing.",
+      "The specialist will link the accepted assertion assertion_existing.",
+      "The agent is creating the accepted assertion assertion_existing.",
+      "The specialist marked the accepted assertion assertion_existing statement.",
+      "The accepted assertion assertion_existing is linked to the register by us.",
+      "The accepted assertion assertion_existing was added by us."
+    ]) {
+      expect(() => contradiction(action), action).toThrow(/governed authority/i);
+    }
   });
 
   it("distinguishes timeline advisory disclaimers from authority decisions", () => {
