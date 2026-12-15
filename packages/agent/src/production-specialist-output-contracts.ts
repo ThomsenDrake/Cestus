@@ -281,7 +281,12 @@ const sourceState = /\b((?:(?:the|a|an|one|either|this|that)\s+)?(?:source|recor
 const sourcedAttributiveState = /\b((?:a|an|the|this|that)\s+(?:(?:previously|existing|older)\s+)*)(?:published|superseded)(?=\s+(?:public\s+)?(?:source|record|edition|version|workbook)\b)/gi;
 const publicationMetadata = /\bpublication(?=\s+(?:date|year)\b)/gi;
 const sourcePublicationState = /(^\s*(?:(?:a|an|the|this|that)\s+)?(?:source|record|edition|version|workbook)\s+(?:was|had been)\s+)published(?=\s+(?:on|in)\s+(?:\d{1,4}\b|[a-z]+\s+\d{1,4}\b)|\s+by\s+\p{L})/giu;
-const specialistPublicationAgent = /\bby\s+(?:(?:the|this|our|an?)\s+)?(?:us|me|(?:\w+\s+){0,2}(?:specialist|agent|assistant))\b/i;
+const actingSpecialist = String.raw`(?:(?:the|this|our|an?)\s+)?(?:\w+\s+){0,2}(?:specialist|agent|assistant)`;
+const bySpecialist = new RegExp(String.raw`\bby\s+(?:us|me|${actingSpecialist})\b`, "i");
+const specialistAssertionAction = new RegExp(
+  String.raw`\b(?:we(?:['’](?:ve|ll|d|re))?|i(?:['’](?:ve|ll|d|m))?|${actingSpecialist})\s+(?:(?:am|are|is|was|were|be|been|has|have|had|will|would|shall|should|can|could|may|might|must|\w+ly|(?:going|plans?|intends?)\s+to)\s+)*(?:add(?:s|ed|ing)?|creat(?:e|es|ed|ing)|(?:re[\s-]?)?link(?:s|ed|ing)?|mark(?:s|ed|ing)?|insert(?:s|ed|ing)?|record(?:s|ed|ing)?|attach(?:es|ed|ing)?|register(?:s|ed|ing)?|adopt(?:s|ed|ing)?|enter(?:s|ed|ing)?|updat(?:e|es|ed|ing)|chang(?:e|es|ed|ing))\b`,
+  "i"
+);
 const assertionAttribution = /(^\s*|\b(?:the|an|this|that)\s+(?:(?:projected|existing|previously)\s+)*)accepted(\s+(?:assertion\b|review[- ]set\s+record\b))/gi;
 const attributionPredicate = /^\s+(?:cites|references|anchors|identifies|points\s+to|is\s+(?:linked|anchored|attributed)\s+to)\b/i;
 const attributionContinuation = /^\s*$|^\s+(?:statement|reference|(?:remains|is)\s+advisory)\b/i;
@@ -297,9 +302,9 @@ const sourceDescription = (value: string, assertionRefs: readonly string[]) =>
       .replace(sourcedAttributiveState, "$1existing")
       .replace(publicationMetadata, "source")
       .replace(sourcePublicationState, (match, prefix: string) =>
-        specialistPublicationAgent.test(clause) ? match : prefix + "issued")
+        bySpecialist.test(clause) ? match : prefix + "issued")
       .replace(assertionAttribution, (match, prefix: string, noun: string, offset: number, text: string) => {
-        if (assertionRefs.length === 0) return match;
+        if (assertionRefs.length === 0 || specialistAssertionAction.test(clause) || bySpecialist.test(clause)) return match;
         const tail = text.slice(offset + match.length);
         if (!attributionPredicate.test(tail) && !attributionContinuation.test(tail)) {
           const ref = attributionRef.exec(tail);
