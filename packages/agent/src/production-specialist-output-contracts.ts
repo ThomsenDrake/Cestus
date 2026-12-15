@@ -290,7 +290,8 @@ const sourceState = /\b((?:(?:the|a|an|one|either|this|that)\s+)?(?:source|recor
 const sourcedAttributiveState = /\b((?:a|an|the|this|that)\s+(?:(?:previously|existing|older)\s+)*)(?:published|superseded)(?=\s+(?:public\s+)?(?:source|record|edition|version|workbook)\b)/gi;
 const publicationMetadata = /\bpublication(?=\s+(?:date|year)\b)/gi;
 const sourcePublicationState = /(^\s*(?:(?:a|an|the|this|that)\s+)?(?:source|record|edition|version|workbook)\s+(?:was|had been)\s+)published(?=\s+(?:on|in)\s+(?:\d{1,4}\b|[a-z]+\s+\d{1,4}\b)|\s+by\s+\p{L})/giu;
-const actingSpecialist = String.raw`(?:(?:the|this|our|an?)\s+)?(?:specialist|agent|assistant)`;
+const specialistRole = String.raw`(?:prr[\s-]+negotiation|evidence[\s-]+triage|timeline[\s-]+builder|contradiction[\s-]+finder|investigation[\s-]+planner|report[\s-]+builder)`;
+const actingSpecialist = String.raw`(?:(?:the|this|our|an?)\s+)?(?:${specialistRole}(?:\s+(?:specialist|agent|assistant))?|specialist|agent|assistant)`;
 const bySpecialist = new RegExp(String.raw`\bby\s+(?:us|me|${actingSpecialist})\b(?=\s*(?:$|[,():])|\s+(?:on|in|at|for|from|after|before|using|as|and|or|with)\b)`, "i");
 const specialistAssertionAction = new RegExp(
   String.raw`\b(?:we(?:['’](?:ve|ll|d|re))?|i(?:['’](?:ve|ll|d|m))?|${actingSpecialist})\s+(?:(?:am|are|is|was|were|be|been|has|have|had|will|would|shall|should|can|could|may|might|must|\w+ly|(?:going|plans?|intends?)\s+to)\s+)*(?:add(?:s|ed|ing)?|creat(?:e|es|ed|ing)|link(?:s|ed|ing)?\b(?!\s+to\b)|re[\s-]?link(?:s|ed|ing)?|mark(?:s|ed|ing)?|insert(?:s|ed|ing)?|record(?:s|ed|ing)?|attach(?:es|ed|ing)?|register(?:s|ed|ing)?|adopt(?:s|ed|ing)?|enter(?:s|ed|ing)?|updat(?:e|es|ed|ing)|chang(?:e|es|ed|ing))\b`,
