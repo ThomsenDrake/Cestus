@@ -1,7 +1,7 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   buildCitationEdge,
   AppendOnlyHelixWriter,
@@ -115,6 +115,38 @@ describe("helix-contrib telemetry precondition", () => {
         provenance: BASE_PROVENANCE
       })
     ).rejects.toThrow(HelixTelemetryPreconditionError);
+  });
+});
+
+describe("helix-contrib fresh edge transport", () => {
+  it("returns and validates the inserted edge from a single traversal", async () => {
+    const client = new HelixClient({ url: "http://127.0.0.1:1" });
+    const transport = new HttpHelixGraphTransport(client);
+    const edge = {
+      databaseName: "replay", edgeLabel: "HAS_SPAN", stableKey: "edge:1",
+      fromLabel: "Record", fromStableKey: "record:1", fromEngineId: "1",
+      toLabel: "TextSpan", toStableKey: "span:1", toEngineId: "2",
+      properties: { authorityId: "auth:1" }
+    };
+    const returned = {
+      $id: 3, $label: edge.edgeLabel, $from: 1, $to: 2,
+      _db: edge.databaseName, stableKey: edge.stableKey,
+      _fromStableKey: edge.fromStableKey, _toStableKey: edge.toStableKey,
+      ...edge.properties
+    };
+    const write = vi.spyOn(client, "executeWrite")
+      .mockResolvedValueOnce({ r0: [returned] })
+      .mockResolvedValueOnce({ r0: [{ ...returned, $to: 9 }] });
+    try {
+      await expect(transport.insertFreshReplayEdges([edge])).resolves.toMatchObject([{
+        stableKey: edge.stableKey, engineId: "3", fromEngineId: "1", toEngineId: "2",
+        properties: edge.properties
+      }]);
+      expect(write.mock.calls[0]?.[0].queries).toHaveLength(1);
+      await expect(transport.insertFreshReplayEdges([edge])).rejects.toThrow(/endpoints do not match/);
+    } finally {
+      await transport.close();
+    }
   });
 });
 
