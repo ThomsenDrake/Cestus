@@ -127,3 +127,7 @@ npm run local:runtime:configure -- --storage portable-workspace --workspace ./my
 ```
 
 Read next: [`SECURITY.md`](SECURITY.md) · [`docs/helix-primary-plan.md`](docs/helix-primary-plan.md) · [`CONCEPTS.md`](CONCEPTS.md)
+
+## License
+
+Cestus is licensed under the [Apache License 2.0](LICENSE).
