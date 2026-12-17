@@ -14,6 +14,13 @@ import {
 } from "@helix-db/helix-db";
 import { executeInMemoryRead, executeInMemoryTextIndexWrite } from "./in-memory-read.js";
 import {
+  assertStableKeyEqualityIndexSpec,
+  createStableKeyEqualityIndex,
+  dropStableKeyEqualityIndex as dropStableKeyEqualityIndexOnServer,
+  stableKeyEqualityIndexKey,
+  type StableKeyEqualityIndexSpec
+} from "./equality-index.js";
+import {
   InMemoryTextIndexRegistry,
   createNodeTextIndex,
   dropNodeTextIndex as dropNodeTextIndexOnServer,
@@ -133,6 +140,9 @@ export interface HelixGraphTransport {
   ensureNodeTextIndex(spec: NodeTextIndexSpec): Promise<void>;
   dropNodeTextIndex(spec: NodeTextIndexSpec): Promise<void>;
   recreateNodeTextIndex(spec: NodeTextIndexSpec): Promise<void>;
+  ensureStableKeyEqualityIndex(spec: StableKeyEqualityIndexSpec): Promise<void>;
+  dropStableKeyEqualityIndex(spec: StableKeyEqualityIndexSpec): Promise<void>;
+  recreateStableKeyEqualityIndex(spec: StableKeyEqualityIndexSpec): Promise<void>;
 }
 
 export class HelixTelemetryPreconditionError extends Error {
@@ -184,6 +194,7 @@ export class HelixClient {
   private readonly fetchImpl: typeof fetch;
   private readonly timeoutMs: number;
   readonly textIndexActivation: TextIndexActivationControl;
+  private readonly readyEqualityIndexes = new Set<string>();
 
   constructor(options: HelixClientOptions) {
     const parsed = parseBaseUrl(options.url);
@@ -298,6 +309,18 @@ export class HelixClient {
     } catch (error) {
       throw wrapSdkError("Helix write query failed", error);
     }
+  }
+
+  hasReadyEqualityIndex(spec: StableKeyEqualityIndexSpec): boolean {
+    return this.readyEqualityIndexes.has(stableKeyEqualityIndexKey(spec));
+  }
+
+  rememberEqualityIndex(spec: StableKeyEqualityIndexSpec): void {
+    this.readyEqualityIndexes.add(stableKeyEqualityIndexKey(spec));
+  }
+
+  forgetEqualityIndex(spec: StableKeyEqualityIndexSpec): void {
+    this.readyEqualityIndexes.delete(stableKeyEqualityIndexKey(spec));
   }
 
   async close(): Promise<void> {
@@ -674,6 +697,25 @@ export class HttpHelixGraphTransport implements HelixGraphTransport {
     return recreateNodeTextIndexOnServer(this.client, spec, this.client.textIndexActivation);
   }
 
+  async ensureStableKeyEqualityIndex(spec: StableKeyEqualityIndexSpec): Promise<void> {
+    const checked = assertStableKeyEqualityIndexSpec(spec);
+    if (this.client.hasReadyEqualityIndex(checked)) return;
+    await createStableKeyEqualityIndex(this.client, checked, this.client.textIndexActivation);
+    this.client.rememberEqualityIndex(checked);
+  }
+
+  async dropStableKeyEqualityIndex(spec: StableKeyEqualityIndexSpec): Promise<void> {
+    this.assertWritePreconditions();
+    const checked = assertStableKeyEqualityIndexSpec(spec);
+    this.client.forgetEqualityIndex(checked);
+    await dropStableKeyEqualityIndexOnServer(this.client, checked, this.client.textIndexActivation);
+  }
+
+  async recreateStableKeyEqualityIndex(spec: StableKeyEqualityIndexSpec): Promise<void> {
+    await this.dropStableKeyEqualityIndex(spec);
+    await this.ensureStableKeyEqualityIndex(spec);
+  }
+
   close(): Promise<void> {
     return this.client.close();
   }
@@ -687,6 +729,7 @@ export class InMemoryHelixGraphTransport implements HelixGraphTransport {
   private readonly nodes: StoredHelixNode[] = [];
   private readonly edges: StoredHelixEdge[] = [];
   private readonly textIndexes = new InMemoryTextIndexRegistry();
+  private readonly equalityIndexes: StableKeyEqualityIndexSpec[] = [];
 
   constructor(options: { readonly endpoint?: string; readonly env?: HelixEnv } = {}) {
     this.endpoint = options.endpoint ?? "memory://helix-test";
@@ -857,6 +900,32 @@ export class InMemoryHelixGraphTransport implements HelixGraphTransport {
   async recreateNodeTextIndex(spec: NodeTextIndexSpec): Promise<void> {
     await this.dropNodeTextIndex(spec);
     await this.ensureNodeTextIndex(spec);
+  }
+
+  async ensureStableKeyEqualityIndex(spec: StableKeyEqualityIndexSpec): Promise<void> {
+    this.assertWritePreconditions();
+    this.assertHealthy();
+    const checked = assertStableKeyEqualityIndexSpec(spec);
+    const key = stableKeyEqualityIndexKey(checked);
+    if (this.equalityIndexes.some((existing) => stableKeyEqualityIndexKey(existing) === key)) return;
+    this.equalityIndexes.push(checked);
+  }
+
+  async dropStableKeyEqualityIndex(spec: StableKeyEqualityIndexSpec): Promise<void> {
+    this.assertWritePreconditions();
+    this.assertHealthy();
+    const key = stableKeyEqualityIndexKey(assertStableKeyEqualityIndexSpec(spec));
+    const index = this.equalityIndexes.findIndex((existing) => stableKeyEqualityIndexKey(existing) === key);
+    if (index >= 0) this.equalityIndexes.splice(index, 1);
+  }
+
+  async recreateStableKeyEqualityIndex(spec: StableKeyEqualityIndexSpec): Promise<void> {
+    await this.dropStableKeyEqualityIndex(spec);
+    await this.ensureStableKeyEqualityIndex(spec);
+  }
+
+  installedStableKeyEqualityIndexes(): readonly StableKeyEqualityIndexSpec[] {
+    return Object.freeze([...this.equalityIndexes]);
   }
 
   hasActiveNodeTextIndex(label: string, property: string): boolean {
