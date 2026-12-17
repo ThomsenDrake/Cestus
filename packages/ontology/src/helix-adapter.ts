@@ -852,6 +852,7 @@ async function applyLedgerToHelix(input: SyncHelixInput): Promise<HelixSyncResul
   if ("ledger" in input && current && input.ledger.readTail) {
     const tail = await input.ledger.readTail(current.revision, { lastEventId: current.lastAuthorityId, logDigest: current.logDigest });
     if (tail.events.every(event => event.type === "ingestion.source.label.updated" || event.type.startsWith("agent."))) {
+      await writer.ensureEqualityIndexes();
       if (tail.events.length > 0) {
         await writer.appendWatermark({
           revision: tail.revision, lastAuthorityId: tail.lastEventId, logDigest: tail.logDigest,
@@ -875,6 +876,7 @@ async function applyLedgerToHelix(input: SyncHelixInput): Promise<HelixSyncResul
     assertHelixWatermarkCurrent(input.databaseName, ledgerWatermarkFromEvents(prefix), current);
   }
   if (current?.revision === events.length) {
+    await writer.ensureEqualityIndexes();
     return Object.freeze({
       databaseName: input.databaseName, endpoint: input.transport.endpoint, ledgerEventCount: events.length,
       lastEventId: events.at(-1)?.id ?? null, nodesInserted: 0, nodesSuperseded: 0, edgesInserted: 0, documents: []

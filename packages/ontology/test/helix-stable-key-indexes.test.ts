@@ -5,6 +5,7 @@ import { join } from "node:path";
 import type { ReadBatch } from "@helix-db/helix-db";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  AppendOnlyHelixWriter,
   HelixClient,
   HelixTextIndexError,
   HttpHelixGraphTransport,
@@ -21,8 +22,9 @@ import type { AppendableKnowledgeEvent } from "../src/contracts.js";
 import { InMemoryEventLedger } from "../src/event-ledger.js";
 import { extractionMediaType, localExtractorIdentity } from "../src/extraction-contracts.js";
 import { rebuildHelixFromLedger, syncLedgerToHelix } from "../src/helix-adapter.js";
-import { investigativeProjectionLabel } from "../src/helix-bridge.js";
-import { CESTUS_STABLE_KEY_EQUALITY_INDEXES, helixEntityLabels } from "../src/helix-schema.js";
+import { investigativeProjectionKey, investigativeProjectionLabel } from "../src/helix-bridge.js";
+import { ledgerWatermarkFromEvents } from "../src/helix-watermark.js";
+import { CESTUS_HELIX_ALLOWLIST, CESTUS_STABLE_KEY_EQUALITY_INDEXES, helixEntityLabels } from "../src/helix-schema.js";
 import { queryHelixPassages, queryHelixPassagesByBm25 } from "../src/helix-text-query.js";
 
 const actor = { id: "actor_test", kind: "human" as const, label: "Test Investigator" };
@@ -105,6 +107,64 @@ describe("default stableKey equality indexes", () => {
     expect(rebuildEvents.indexOf("watermark")).toBeGreaterThan(rebuildEvents.indexOf("text"));
     expect(await retrieval(transport, "ws_stable_key")).toEqual(before);
     expect(await graphSnapshot(transport, "ws_stable_key")).toEqual(graphBefore);
+  });
+
+  it("installs missing stableKey indexes when a current projection syncs a source rename", async () => {
+    const transport = new InMemoryHelixGraphTransport();
+    const databaseName = "ws_label_only";
+    const ledger = new InMemoryEventLedger();
+    const registered = await ledger.append({
+      type: "ingestion.source.registered",
+      version: 1,
+      streamId: "ingestion_source_src_seminole",
+      context: ctx("corr_reg"),
+      payload: {
+        sourceCollectionId: "src_seminole",
+        label: "Seminole County Sheriff",
+        mode: "read-only",
+        adapter: { name: "local-filesystem", version: "1.0.0" },
+        rootUri: "file:///synthetic/seminole",
+        workspaceUri: "file:///synthetic/workspace"
+      }
+    } as AppendableKnowledgeEvent<"ingestion.source.registered">);
+    const writer = new AppendOnlyHelixWriter({
+      transport,
+      databaseName,
+      allowlist: CESTUS_HELIX_ALLOWLIST
+    });
+    await writer.appendNode({
+      label: investigativeProjectionLabel,
+      stableKey: investigativeProjectionKey,
+      provenance: { sourceId: databaseName, sourceEventId: registered.id, authorityId: registered.id }
+    });
+    const head = ledgerWatermarkFromEvents(await ledger.readAll());
+    await writer.appendWatermark({
+      revision: head.revision,
+      lastAuthorityId: head.lastEventId,
+      logDigest: head.logDigest,
+      provenance: { sourceId: databaseName, sourceEventId: registered.id, authorityId: registered.id }
+    });
+    expect(transport.installedStableKeyEqualityIndexes()).toEqual([]);
+
+    await ledger.append({
+      type: "ingestion.source.label.updated",
+      version: 1,
+      streamId: "ingestion_source_src_seminole",
+      context: { ...ctx("corr_label"), causationId: registered.id },
+      payload: {
+        sourceCollectionId: "src_seminole",
+        label: "Seminole County Sheriff's Office",
+        previousLabel: "Seminole County Sheriff",
+        rationale: "Use the office name",
+        actor
+      }
+    } as AppendableKnowledgeEvent<"ingestion.source.label.updated">, { expectedNextSequence: 2 });
+
+    const synced = await syncLedgerToHelix({ transport, databaseName, ledger });
+    expect(synced).toMatchObject({ nodesInserted: 0, edgesInserted: 0, ledgerEventCount: 2 });
+    expect(transport.installedStableKeyEqualityIndexes().map(indexKey)).toEqual(
+      CESTUS_STABLE_KEY_EQUALITY_INDEXES.map(indexKey)
+    );
   });
 });
 
