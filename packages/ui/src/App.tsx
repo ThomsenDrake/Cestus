@@ -1412,6 +1412,10 @@ function lifecycleFor(
     return undefined;
   }
   return {
+    importSubmittedRequests: (input: unknown) => adapter.importSubmittedRequests(input),
+    recordAgencyResponse: (input: unknown) => adapter.recordAgencyResponse(input),
+    recordFeeEstimate: (input: unknown) => adapter.recordFeeEstimate(input),
+    linkRequestEvidence: (input: unknown) => adapter.linkRequestEvidence(input),
     draftFeeChallenge: (prrRequestId: string) => adapter.draftFeeChallenge({ prrRequestId }),
     draftElectedOfficialEscalation: (prrRequestId: string) => adapter.draftElectedOfficialEscalation({ prrRequestId }),
     approveFeeChallenge: (prrRequestId: string, draftId: string) => adapter.approveFeeChallenge({

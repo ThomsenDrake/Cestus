@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { FileBlobStore } from "../../ontology/src/blob-store.js";
 import { InMemoryEventLedger } from "../../ontology/src/event-ledger.js";
+import { investigationVocabulary } from "../../ontology/src/knowledge-contracts.js";
 import { PrrEvidenceBridge } from "../src/evidence-bridge.js";
 import {
   approveElectedOfficialEscalation,
@@ -265,6 +266,201 @@ describe("recorded PRR lifecycle", () => {
     expect(types).toContain("prr.legal-escalation.confirmed");
     expect(types).not.toContain("prr.followup.sent");
   });
+
+  it("rejects an import before any ledger write and accepts the corrected retry", async () => {
+    const ledger = new InMemoryEventLedger();
+    const rejected = await importSubmittedRequests(dependencies(ledger), {
+      requests: [{
+        ...submittedRequest("prr_i4_retry"),
+        status: "awaitingProduction",
+        production: {
+          productionId: "prod_retry",
+          label: "Production",
+          receivedAt: "2026-06-01T15:00:00.000Z",
+          evidenceIds: ["ev_missing_quote"]
+        }
+      }]
+    });
+    expect(rejected.ok).toBe(false);
+    expect(rejected.committedEventIds).toEqual([]);
+    expect(await ledger.readAll()).toHaveLength(0);
+
+    const evidenceId = await ingestQuote(ledger, "ev_retry_quote", "prr_i4_retry");
+    const retried = await importSubmittedRequests(dependencies(ledger), {
+      requests: [{
+        ...submittedRequest("prr_i4_retry"),
+        status: "awaitingProduction",
+        production: {
+          productionId: "prod_retry",
+          label: "Production",
+          receivedAt: "2026-06-01T15:00:00.000Z",
+          evidenceIds: [evidenceId]
+        }
+      }]
+    });
+    expect(retried.ok).toBe(true);
+    expect(retried.projectedStatus).toBe("awaitingProduction");
+
+    const beforeFee = (await ledger.readAll()).length;
+    const fee = await recordFeeEstimate(dependencies(ledger), {
+      prrRequestId: "prr_i4_retry",
+      amountCents: 100,
+      basis: "statutory",
+      currency: "USD",
+      evidenceIds: ["ev_still_missing"],
+      correspondence: {
+        correspondenceId: "corr_fee_missing",
+        provider: "himalaya",
+        providerMessageId: "fee-missing",
+        subject: "Quote",
+        from: { name: "Clerk" },
+        receivedAt: "2026-06-02T15:00:00.000Z",
+        evidenceIds: ["ev_still_missing"]
+      }
+    });
+    expect(fee.ok).toBe(false);
+    expect(fee.committedEventIds).toEqual([]);
+    expect(await ledger.readAll()).toHaveLength(beforeFee);
+  });
+
+  it("keeps an acknowledgement acknowledged when a fee quote is recorded with the reply", async () => {
+    const ledger = new InMemoryEventLedger();
+    const imported = await importSubmittedRequests(dependencies(ledger), {
+      requests: [{
+        ...submittedRequest("prr_i4_ack", "acknowledged"),
+        submissionDate: "2026-03-02",
+        response: {
+          correspondenceId: "corr_ack",
+          provider: "himalaya",
+          providerMessageId: "ack-1",
+          subject: "Request received",
+          from: { name: "Records clerk" },
+          receivedAt: "2026-03-19T15:00:00.000Z"
+        },
+        fee: { amountCents: 5000, basis: "statutory", currency: "USD" }
+      }]
+    });
+    expect(imported.ok).toBe(true);
+    expect(imported.projectedStatus).toBe("acknowledged");
+    expect(imported.workspace.requestDetails[0]?.feeEstimate?.amountCents).toBe(5000);
+    const draft = await draftElectedOfficialEscalation(dependencies(ledger), { prrRequestId: "prr_i4_ack" });
+    expect(draft.packet?.body).toContain("2026-03-02 prr.request.sent");
+    expect(draft.packet?.body).toContain("2026-03-19 prr.correspondence.received");
+    expect(draft.packet?.body.indexOf("2026-03-02 prr.request.sent")).toBeLessThan(
+      draft.packet?.body.indexOf("2026-03-19 prr.correspondence.received") ?? 0
+    );
+    expect(draft.packet?.body).not.toContain("2026-07-03 prr.request.sent");
+  });
+
+  it("does not reopen a closed request when a local fee challenge is approved", async () => {
+    const ledger = new InMemoryEventLedger();
+    const evidenceId = await ingestQuote(ledger);
+    await importSubmittedRequests(dependencies(ledger), {
+      requests: [{
+        ...submittedRequest("prr_i4_closed"),
+        status: "closed",
+        fee: { amountCents: 1000, basis: "statutory", currency: "USD", evidenceIds: [evidenceId] },
+        closed: { closedAt: "2026-06-02T12:00:00.000Z", reason: "withdrawn" }
+      }]
+    });
+    const draft = await draftFeeChallenge(dependencies(ledger), { prrRequestId: "prr_i4_closed" });
+    const approved = await approveFeeChallenge(dependencies(ledger), {
+      prrRequestId: "prr_i4_closed",
+      draftId: draft.packet?.draftId,
+      confirmApproval: true
+    });
+    expect(approved.ok).toBe(false);
+    expect(approved.committedEventIds).toEqual([]);
+    expect((await ledger.readAll()).some((event) => event.type === "prr.fee.challenged")).toBe(false);
+    expect((await draftFeeChallenge(dependencies(ledger), { prrRequestId: "prr_i4_closed" })).workspace.cards
+      .find((card) => card.prrRequestId === "prr_i4_closed")?.status).toBe("closed");
+  });
+
+  it("grounds drafts in accepted knowledge facts and denial evidence", async () => {
+    const ledger = new InMemoryEventLedger();
+    const evidenceId = await ingestQuote(ledger);
+    await importSubmittedRequests(dependencies(ledger), {
+      requests: [{
+        ...submittedRequest("prr_i4_denied", "denied"),
+        denial: {
+          denialId: "denial_pinellas",
+          receivedAt: "2026-05-20T15:00:00.000Z",
+          reason: "The custodian denied the request.",
+          sourceEvidenceId: evidenceId
+        }
+      }]
+    });
+    await ledger.append({
+      type: "knowledge.schema.recorded",
+      version: 2,
+      streamId: "knowledge_schema",
+      context: context(),
+      payload: investigationVocabulary
+    });
+    const proposed = await ledger.append({
+      type: "knowledge.proposed",
+      version: 2,
+      streamId: "knowledge",
+      context: context(),
+      payload: {
+        assertionId: "as_knowledge_amount",
+        workspaceId: "ws_test",
+        kind: "fact",
+        predicate: "amount",
+        value: { type: "number", value: 646430.72 },
+        evidence: [{
+          workspaceId: "ws_test",
+          evidenceId,
+          sourceContentHash: `sha256:${"a".repeat(64)}`,
+          extractionId: "ext_quote",
+          extractionContentHash: `sha256:${"b".repeat(64)}`,
+          locator: { kind: "text", block: 1, start: 0, end: 12 },
+          provenanceEventIds: ["evt_quote"],
+          quote: "646430.72",
+          passageIndex: 0
+        }],
+        schemaId: "investigation.v1",
+        provenance: { kind: "manual" }
+      }
+    });
+    await ledger.append({
+      type: "knowledge.reviewed",
+      version: 2,
+      streamId: "knowledge",
+      context: context(),
+      payload: {
+        assertionId: "as_knowledge_amount",
+        proposalEventId: proposed.id,
+        action: "accept",
+        rationale: "The quote states this amount.",
+        decisionId: "decision_quote"
+      }
+    });
+    const escalation = await draftElectedOfficialEscalation(dependencies(ledger), { prrRequestId: "prr_i4_denied" });
+    expect(escalation.packet?.acceptedFactIds).toContain("as_knowledge_amount");
+    expect(escalation.packet?.evidenceIds).toContain(evidenceId);
+    const approved = await approveElectedOfficialEscalation(dependencies(ledger), {
+      prrRequestId: "prr_i4_denied",
+      draftId: escalation.packet?.draftId,
+      confirmApproval: true
+    });
+    expect(approved.ok).toBe(true);
+  });
+
+  it("addresses a federal elected-official draft to the congressional role", async () => {
+    const ledger = new InMemoryEventLedger();
+    await importSubmittedRequests(dependencies(ledger), {
+      requests: [{
+        ...submittedRequest("prr_i4_ftc"),
+        jurisdictionPack: { name: "us-federal-foia", version: "0.1.0" },
+        agency: { name: "Federal Trade Commission", email: "foia@example.gov" },
+        agencyKind: "federal-agency"
+      }]
+    });
+    const draft = await draftElectedOfficialEscalation(dependencies(ledger), { prrRequestId: "prr_i4_ftc" });
+    expect(draft.packet?.addressee).toBe("Congressional committee of jurisdiction");
+    expect(draft.packet?.addressee).not.toMatch(/FOIA officer/);
+  });
 });
 
 function context() {
@@ -277,15 +473,15 @@ function context() {
   };
 }
 
-async function ingestQuote(ledger: InMemoryEventLedger): Promise<string> {
+async function ingestQuote(ledger: InMemoryEventLedger, evidenceId = "ev_pinellas_quote", prrRequestId = "prr_i4_pinellas"): Promise<string> {
   const bridge = new PrrEvidenceBridge({
     ledger,
     blobStore: new FileBlobStore(join(mkdtempSync(join(tmpdir(), "prr-quote-")), "blobs")),
     actor
   });
   const ingested = await bridge.ingestProductionArtifact({
-    prrRequestId: "prr_i4_pinellas",
-    evidenceId: "ev_pinellas_quote",
+    prrRequestId,
+    evidenceId,
     filename: "pinellas-quote.pdf",
     mediaType: "application/pdf",
     content: Buffer.from("quote bytes")

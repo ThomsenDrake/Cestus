@@ -1,3 +1,4 @@
+import type { HelixGraphTransport } from "../../helix-contrib/src/index.js";
 import {
   formatWorkspaceOpsJson,
   isSecretSafeWorkspaceText,
@@ -26,6 +27,7 @@ export interface WorkspaceOpsCliDependencies {
 export interface WorkspaceOpsCliOperationContext {
   readonly argv: readonly string[];
   readonly command: WorkspaceOpsCliCommand;
+  readonly helixTransport?: HelixGraphTransport;
 }
 
 export type WorkspaceOpsCliCommand =
