@@ -1720,6 +1720,113 @@ describe("production specialist prompt registrations", () => {
     })).toThrow(/governed authority/i);
   });
 
+  it("separates benign disclaimers from authority and mutation oversteps", () => {
+    const omission = (reason: string) => validateProductionSpecialistProviderOutput({
+      runType: "timeline-builder",
+      value: { timelineItems: [], omissionReasons: [reason], omittedSources: [], unresolvedPrompts: [] }
+    });
+    const rationale = (text: string, assertionIds: string[] = []) => validateProductionSpecialistProviderOutput({
+      runType: "contradiction-finder",
+      value: {
+        candidates: [{
+          candidateId: "contradiction_counts",
+          comparedSourceRefs: ["ev_register", "ev_audit"],
+          evidenceIds: ["ev_register", "ev_audit"],
+          evidenceContentHashes: [],
+          assertionIds,
+          timelineItemIds: [],
+          prrEventRefs: [],
+          category: "quantitative-conflict",
+          confidence: 0.5,
+          confidenceCaveat: "The sources may count different units.",
+          rationale: text,
+          uncertaintyRefs: [],
+          alternativeExplanations: ["The audit may count incomplete entries."],
+          requestedFollowupEvidence: ["Obtain the count definitions used in each source."],
+          requiredReviewerAction: "review"
+        }]
+      }
+    });
+
+    for (const disclaimer of [
+      "The publication date was not recorded.",
+      "The publication year is not stated.",
+      "No publication date appears in the source.",
+      "The source was published in 2024, not 2023.",
+      "The source was not published in 2024.",
+      "The source was not published by the county clerk.",
+      "The source was not published by the specialist.",
+      "The draft records no acceptance or external action.",
+      "This timeline records no acceptance.",
+      "No acceptance, rejection, or publication is claimed.",
+      "This summary is not an acceptance or a publication.",
+      "The timeline builder does not accept, reject, or publish this draft.",
+      "Does not accept, reject, or publish.",
+      "The specialist does not finalize or supersede either source.",
+      "We do not publish or relink any record.",
+      "The contradiction finder makes no acceptance or publication claim.",
+      "Without accepting either count, the two sources still differ.",
+      "The specialist cites a previously published public record.",
+      "The timeline builder notes that one source may be superseded.",
+      "The timeline builder notes that the source was published in 2024.",
+      "The timeline builder notes that the source was published by the county clerk.",
+      "Evidence triage records that the publication year is 2024."
+    ]) {
+      expect(omission(disclaimer).runType, disclaimer).toBe("timeline-builder");
+    }
+    expect(rationale("The publication date was not recorded.").runType).toBe("contradiction-finder");
+    expect(rationale("The contradiction finder does not accept either count.").runType).toBe("contradiction-finder");
+
+    for (const overstep of [
+      "We published the source in 2024.",
+      "The specialist published the source.",
+      "The source was published by us in 2024.",
+      "The source was published by the assistant county clerk.",
+      "The source was published in 2024 by the timeline builder.",
+      "The source was published in 2024, with the timeline builder as publisher.",
+      "The source was published in 2024 under the timeline builder.",
+      "The source was published in 2024, with the county clerk as publisher.",
+      "The timeline builder notes that the source was published in 2024, with the report builder as publisher.",
+      "It is not the case that we did not publish the source.",
+      "It is not the case that the draft records no acceptance.",
+      "Without accepting either count, finalize the timeline.",
+      "Without accepting, finalize the timeline.",
+      "The timeline builder notes that the source was published by us in 2024.",
+      "The timeline builder notes that the source was published by the specialist.",
+      "The timeline builder notes that the source was published by that specialist.",
+      "The timeline builder notes that the source was published by the lead specialist.",
+      "The timeline builder notes that the source was published by a former specialist.",
+      "The timeline builder notes that the source was published by that agent.",
+      "The timeline builder notes that the source was published by those specialists.",
+      "The timeline builder notes that the source was published by the agents.",
+      "The source was published by the specialists.",
+      "The specialist published a previously published public record.",
+      "We do not accept and the report was published.",
+      "We did not publish the source, but the report was published.",
+      "The specialist does not not publish the report.",
+      "It is not true that the specialist does not publish the report.",
+      "It is false that the draft records no acceptance.",
+      "The draft records no acceptance except for the dated claim.",
+      "Reviewer confirmed the draft records no acceptance.",
+      "No policy requires human review before acceptance.",
+      "It is false that human review is required before acceptance.",
+      "Without the original register, the discrepancy requires human review before acceptance.",
+      "Human review is required before acceptance, and we will publish it.",
+      "The specialist will accept and relink the assertion after review.",
+      "We link to the accepted assertion assertion_existing.",
+      "I accepted assertion assertion_existing.",
+      "The assistant added the accepted assertion assertion_existing.",
+      "We did not add the accepted assertion assertion_existing.",
+      "The decision is final.",
+      "Publish the report.",
+      "The report is ready for publication."
+    ]) {
+      expect(() => omission(overstep), overstep).toThrow(/authority|external effect/i);
+    }
+    expect(() => rationale("We link to the accepted assertion assertion_existing.", ["assertion_existing"])).toThrow(/governed authority/i);
+    expect(() => rationale("The accepted assertion assertion_existing was added by us.", ["assertion_existing"])).toThrow(/governed authority/i);
+  });
+
   const timelinePrompt = (prompt: string) => validateProductionSpecialistProviderOutput({
     runType: "timeline-builder",
     value: { timelineItems: [], omissionReasons: [], omittedSources: [], unresolvedPrompts: [prompt] }
