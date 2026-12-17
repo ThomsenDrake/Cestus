@@ -433,7 +433,8 @@ export const workspaceCommandSchema = z.enum([
   "projection rebuild",
   "diagnostics inspect",
   "manifest export",
-  "backup check"
+  "backup check",
+  "report export"
 ]);
 export type WorkspaceOpsCommand = z.infer<typeof workspaceCommandSchema>;
 
@@ -731,6 +732,19 @@ export const backupCheckDtoSchema = z.object({
 }).strict();
 export type BackupCheckDto = z.output<typeof backupCheckDtoSchema>;
 
+export const reportExportDtoSchema = z.object({
+  schemaVersion: z.literal("report-export.v1"),
+  mode: z.enum(["preview", "artifact"]),
+  publishable: z.boolean(),
+  packetHash: z.string().regex(/^sha256:[a-f0-9]{64}$/),
+  reasons: descriptorSafeWorkspaceArraySchema(secretSafeWorkspaceTextSchema),
+  checklistEventId: z.string().regex(/^evt_[a-zA-Z0-9_-]+$/).optional(),
+  reportEventId: z.string().regex(/^evt_[a-zA-Z0-9_-]+$/).optional(),
+  markdownPath: secretSafeWorkspaceTextSchema.optional(),
+  htmlPath: secretSafeWorkspaceTextSchema.optional()
+}).strict();
+export type ReportExportDto = z.output<typeof reportExportDtoSchema>;
+
 export const workspaceOpsCommandPayloadSchemas = {
   "verify workspace": workspaceVerifyDtoSchema,
   "disk usage": diskUsageDtoSchema,
@@ -739,7 +753,8 @@ export const workspaceOpsCommandPayloadSchemas = {
   "projection rebuild": projectionRebuildDtoSchema,
   "diagnostics inspect": diagnosticsInspectDtoSchema,
   "manifest export": manifestExportDtoSchema,
-  "backup check": backupCheckDtoSchema
+  "backup check": backupCheckDtoSchema,
+  "report export": reportExportDtoSchema
 } as const;
 
 const workspaceOpsEnvelopeObjectSchema = z.object({
