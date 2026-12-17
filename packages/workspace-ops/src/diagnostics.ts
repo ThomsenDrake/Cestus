@@ -44,7 +44,8 @@ const workspaceCommands = new Set<WorkspaceOpsCommand>([
   "projection rebuild",
   "diagnostics inspect",
   "manifest export",
-  "backup check"
+  "backup check",
+  "report export"
 ]);
 const privateDiagnosticTextPattern =
   /(?:private|interview|protected\s+source|source|body|correspondence|case\s+note|memo|notes?)/i;

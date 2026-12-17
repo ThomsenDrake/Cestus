@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { EvidenceReader } from "./EvidenceReader.js";
 import { ExportPreview } from "../governance/ExportPreview.js";
+import { ReportExportPreview } from "../governance/ReportExportPreview.js";
 import { GovernanceReview } from "../governance/GovernanceReview.js";
 import type { AppendGovernanceReviewInput } from "../governance/governance-types.js";
 import type {
@@ -338,6 +339,7 @@ export function EvidenceWorkspace({
         />
       )}
       <ExportPreview preview={workspace.governance.exportPreview} />
+      <ReportExportPreview />
     </section>
   );
 }
