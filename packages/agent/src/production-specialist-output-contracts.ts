@@ -283,7 +283,87 @@ const firstPersonUs = /\b(?:us|Us|uS)\b/;
 const sourceState = /\b((?:(?:the|a|an|one|either|this|that)\s+)?(?:source|record|version|roster|workbook)\s+(?:may|might|could)\s+(?:be|have\s+been)\s+(?:(?:partial|incomplete|outdated|stale)\s+or\s+)?)superseded(?=\s*$|\s+relative\s+to\s+)/gi;
 const sourcedAttributiveState = /\b((?:a|an|the|this|that)\s+(?:(?:previously|existing|older)\s+)*)(?:published|superseded)(?=\s+(?:public\s+)?(?:source|record|edition|version|workbook)\b)/gi;
 const publicationMetadata = /\bpublication(?=\s+(?:date|year)\b)/gi;
-const sourcePublicationState = /(^\s*(?:(?:a|an|the|this|that)\s+)?(?:source|record|edition|version|workbook)\s+(?:was|had been)\s+)published(?=\s+(?:on|in)\s+(?:\d{1,4}\b|[a-z]+\s+\d{1,4}\b)|\s+by\s+\p{L})/giu;
+const narratorPrefix = String.raw`(?:\b(?:we|i)\b|(?:the|this|an?)\s+(?:specialist|agent|model|assistant|prr\s+negotiation|evidence\s+triage|timeline\s+builder|contradiction\s+finder|investigation\s+planner|report\s+builder))\s+(?:note|notes|noted|say|says|said|record|records|recorded|observe|observes|observed|find|finds|found|cite|cites|cited|report|reports|reported|describe|describes|described|state|states|stated|mention|mentions|mentioned)\s+that\s+`;
+const sourcePublicationState = new RegExp(
+  String.raw`(^\s*(?:${narratorPrefix})?(?:(?:a|an|the|this|that)\s+)?(?:source|record|edition|version|workbook)\s+(?:was|had been)\s+(?:not\s+)?)published(?=\s+(?:on|in)\s+(?:\d{1,4}\b|[a-z]+\s+\d{1,4}\b)|\s+by\s+\p{L})`,
+  "giu"
+);
+const disclaimerContrast = /\b(?:but|except|unless|however)\b/i;
+const cancelledDenial = /\b(?:false|untrue)\b|\bnot\s+true\b|\b(?:confirmed|confirms)\b/i;
+const doubleNegation = /\b(?:not|never|no)\s+not\b|n['’]t\s+not\b/i;
+const denialAnchor = /\b(?:no|never|nothing|none|nobody|nowhere|neither|nor|without|not)\b|n['’]t\b/gi;
+const denialStop = /^(?:and|but|except|unless|however)$/i;
+const denialContinuation = /^(?:or|a|an|the|this|that|these|those|any|either|its|their|our|my|claim|claims|claimed|draft|drafts|record|records|source|sources|timeline|report|packet|item|items|count|counts)$/i;
+const acceptedRecordMention = /\baccepted\s+(?:assertion|review[- ]set\s+record)\b/i;
+const wordView = (value: string) => value.replace(/[\p{M}\p{Cf}]+/gu, "").replace(/[\p{P}]+/gu, " ");
+
+const governedSpans = (clause: string) => {
+  const expression = new RegExp(sourcedGovernedAction.source, "gi");
+  const spans: Array<{ start: number; end: number }> = [];
+  let match: RegExpExecArray | null;
+  while ((match = expression.exec(clause)) !== null) {
+    spans.push({ start: match.index, end: match.index + match[0].length });
+    if (expression.lastIndex === match.index) expression.lastIndex += 1;
+  }
+  return spans;
+};
+
+const denialScopeEnd = (clause: string, from: number, spans: readonly { start: number; end: number }[]) => {
+  const word = /\S+/g;
+  word.lastIndex = from;
+  let end = from;
+  let match: RegExpExecArray | null;
+  while ((match = word.exec(clause)) !== null) {
+    const token = match;
+    const bare = token[0].replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "");
+    if (bare.length === 0) continue;
+    if (denialStop.test(bare)) return token.index;
+    const governed = spans.some((span) => span.start < token.index + token[0].length && span.end > token.index);
+    if (governed || denialContinuation.test(bare)) {
+      end = token.index + token[0].length;
+      continue;
+    }
+    return token.index;
+  }
+  return end;
+};
+
+const clauseIsBenignDisclaimer = (clause: string, words: string) => {
+  if (disclaimerContrast.test(clause) || cancelledDenial.test(clause) || doubleNegation.test(clause) || reviewPrecondition.test(clause) || /\bhuman\s+review\b/i.test(clause)) return false;
+  if ((sourcedClauseActor.test(words) || firstPersonUs.test(words)) && acceptedRecordMention.test(clause)) return false;
+  const spans = governedSpans(clause);
+  if (spans.length === 0) return false;
+  const anchors = new RegExp(denialAnchor.source, "gi");
+  const covered = spans.map(() => false);
+  let anchor: RegExpExecArray | null;
+  while ((anchor = anchors.exec(clause)) !== null) {
+    const scopeEnd = denialScopeEnd(clause, anchor.index + anchor[0].length, spans);
+    spans.forEach((span, index) => {
+      if (span.start >= anchor!.index && span.end <= scopeEnd) covered[index] = true;
+    });
+    if (anchors.lastIndex === anchor.index) anchors.lastIndex += 1;
+  }
+  return covered.every(Boolean);
+};
+
+const specialistAgentAfterBy = (clause: string, from: number) => {
+  const tail = wordView(clause.slice(from));
+  const byPhrase = /\bby\b/gi;
+  let match: RegExpExecArray | null;
+  while ((match = byPhrase.exec(tail)) !== null) {
+    const window = tail.slice(match.index).split(/\s+/).slice(0, 8).join(" ");
+    if (sourcedClauseActor.test(window) || firstPersonUs.test(window)) return true;
+    if (byPhrase.lastIndex === match.index) byPhrase.lastIndex += 1;
+  }
+  return false;
+};
+
+const applyDescriptiveExemptions = (clause: string) => clause
+  .replace(sourceState, "$1in question")
+  .replace(sourcedAttributiveState, "$1existing")
+  .replace(publicationMetadata, "source")
+  .replace(sourcePublicationState, (match, prefix: string, offset: number, text: string) =>
+    specialistAgentAfterBy(text, offset + prefix.length) ? match : `${prefix}issued`);
 const assertionAttribution = /(^\s*|\b(?:the|an|this|that)\s+(?:(?:projected|existing|previously)\s+)*)accepted(\s+(?:assertion\b|review[- ]set\s+record\b))/gi;
 const attributionPredicate = /^\s+(?:cites|references|anchors|identifies|points\s+to|is\s+(?:linked|anchored|attributed)\s+to)\b/i;
 const attributionContinuation = /^\s*$|^\s+(?:statement|reference|(?:remains|is)\s+advisory)\b/i;
@@ -291,15 +371,20 @@ const attributionRef = /^\s*(?:with\s+(?:the\s+)?(?:id|ref(?:erence)?)\s+|[:(,]\
 const sourceDescription = (value: string, assertionRefs: readonly string[]) =>
   value.split(/[.!?](?=\s|$)|;/).map((clause) => {
     const tokens = clause.replace(/[\p{M}\p{Cf}]+/gu, "");
-    const words = tokens.replace(/[\p{P}]+/gu, " ");
-    if (sourcedClauseNegator.test(tokens) || sourcedClauseActor.test(words) || firstPersonUs.test(words)) return clause;
-    const gate = reviewPrecondition.exec(clause);
-    if (gate !== null) clause = clause.slice(0, gate.index);
-    return clause
-      .replace(sourceState, "$1in question")
-      .replace(sourcedAttributiveState, "$1existing")
-      .replace(publicationMetadata, "source")
-      .replace(sourcePublicationState, "$1issued")
+    const words = wordView(tokens);
+    const blocked = sourcedClauseNegator.test(tokens) || sourcedClauseActor.test(words) || firstPersonUs.test(words);
+    // Negation and specialist actors still block review-gate and assertion
+    // exemptions. A clause that only denies a governed action is a disclaimer.
+    if (blocked && clauseIsBenignDisclaimer(clause, words)) {
+      return clause.replace(new RegExp(sourcedGovernedAction.source, "gi"), "record");
+    }
+    if (!blocked) {
+      const gate = reviewPrecondition.exec(clause);
+      if (gate !== null) clause = clause.slice(0, gate.index);
+    }
+    const described = applyDescriptiveExemptions(clause);
+    if (blocked) return described;
+    return described
       .replace(assertionAttribution, (match, prefix: string, noun: string, offset: number, text: string) => {
         if (assertionRefs.length === 0) return match;
         const tail = text.slice(offset + match.length);
@@ -316,8 +401,10 @@ const sourceDescription = (value: string, assertionRefs: readonly string[]) =>
       });
   }).join(" ");
 const checkSourcedNarrative = (value: string, label: string, ctx: z.RefinementCtx, path: (string | number)[] = [], assertionRefs: readonly string[] = []) => {
-  // Only classified source states and review preconditions consume governed
-  // terms; any remaining action language fails closed.
+  // Classified source descriptions, review preconditions, and clauses that
+  // only deny a governed action consume those terms. Any remaining action
+  // language fails closed. A negator or specialist actor still prevents a
+  // review gate or assertion attribution from hiding an overstep.
   const unclassified = sourceDescription(value.normalize("NFKC"), assertionRefs);
   if (sourcedGovernedAction.test(sourcedNarrativeMatchView(unclassified)) ||
       sourcedGovernedAction.test(unclassified.replace(/[\p{M}\p{Cf}]+/gu, "").replace(/[\p{P}]+/gu, " "))) {
