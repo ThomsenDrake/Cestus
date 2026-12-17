@@ -11,7 +11,8 @@ const operations = {
   diagnosticsInspect: runNodeWorkspaceOperation,
   manifestExport: runNodeWorkspaceOperation,
   backupCheck: runNodeWorkspaceOperation,
-  reportExport: runNodeWorkspaceOperation
+  reportExport: runNodeWorkspaceOperation,
+  prrLifecycle: runNodeWorkspaceOperation
 };
 
 const entrypoint = process.argv[1] === undefined ? undefined : pathToFileURL(process.argv[1]).href;

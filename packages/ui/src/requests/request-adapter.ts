@@ -18,6 +18,18 @@ import {
   prrWorkspaceDtoSendGateCheckIds,
   type PrrWorkspaceDto
 } from "../../../prr/src/read-api.js";
+import {
+  approveElectedOfficialEscalation,
+  approveFeeChallenge,
+  draftElectedOfficialEscalation,
+  draftFeeChallenge,
+  importSubmittedRequests,
+  linkRequestEvidence,
+  recordAgencyResponse,
+  recordFeeEstimate,
+  recordStatusTransition,
+  type PrrLifecycleActionResult
+} from "../../../prr/src/recorded-lifecycle.js";
 import { prrWorkspaceSeedEvents } from "../../../prr/src/workspace-seed.js";
 
 export type RequestsAdapterNow = string | (() => string);
@@ -56,7 +68,19 @@ export interface RequestsWorkspaceAdapter {
   createDraftRequest(input: RequestsCreateDraftInput): Promise<RequestsCreateDraftResult>;
 }
 
-export interface LocalReplayRequestsAdapter extends RequestsWorkspaceAdapter {
+export interface RequestsLifecycleAdapter {
+  importSubmittedRequests(input: unknown): Promise<PrrLifecycleActionResult>;
+  recordAgencyResponse(input: unknown): Promise<PrrLifecycleActionResult>;
+  recordFeeEstimate(input: unknown): Promise<PrrLifecycleActionResult>;
+  linkRequestEvidence(input: unknown): Promise<PrrLifecycleActionResult>;
+  recordStatusTransition(input: unknown): Promise<PrrLifecycleActionResult>;
+  draftFeeChallenge(input: unknown): Promise<PrrLifecycleActionResult>;
+  draftElectedOfficialEscalation(input: unknown): Promise<PrrLifecycleActionResult>;
+  approveFeeChallenge(input: unknown): Promise<PrrLifecycleActionResult>;
+  approveElectedOfficialEscalation(input: unknown): Promise<PrrLifecycleActionResult>;
+}
+
+export interface LocalReplayRequestsAdapter extends RequestsWorkspaceAdapter, RequestsLifecycleAdapter {
   readEventsForTest(): readonly KnowledgeEvent[];
 }
 
@@ -289,11 +313,43 @@ export function createLocalReplayRequestsAdapter(
     });
   }
 
+  const ledger = replayLedger(events, () => reserveEventId(options.idFactory, usedEventIds));
+  function lifecycleDependencies() {
+    return { ledger, actor, now: currentTimestamp(now) };
+  }
+
   return Object.freeze({
     async loadRequestsWorkspace() {
       return buildWorkspace(currentTimestamp(now));
     },
     createDraftRequest,
+    importSubmittedRequests(input: unknown) {
+      return importSubmittedRequests(lifecycleDependencies(), input);
+    },
+    recordAgencyResponse(input: unknown) {
+      return recordAgencyResponse(lifecycleDependencies(), input);
+    },
+    recordFeeEstimate(input: unknown) {
+      return recordFeeEstimate(lifecycleDependencies(), input);
+    },
+    linkRequestEvidence(input: unknown) {
+      return linkRequestEvidence(lifecycleDependencies(), input);
+    },
+    recordStatusTransition(input: unknown) {
+      return recordStatusTransition(lifecycleDependencies(), input);
+    },
+    draftFeeChallenge(input: unknown) {
+      return draftFeeChallenge(lifecycleDependencies(), input);
+    },
+    draftElectedOfficialEscalation(input: unknown) {
+      return draftElectedOfficialEscalation(lifecycleDependencies(), input);
+    },
+    approveFeeChallenge(input: unknown) {
+      return approveFeeChallenge(lifecycleDependencies(), input);
+    },
+    approveElectedOfficialEscalation(input: unknown) {
+      return approveElectedOfficialEscalation(lifecycleDependencies(), input);
+    },
     readEventsForTest() {
       return Object.freeze(events.map((event) => structuredClone(event)));
     }
@@ -303,12 +359,39 @@ export function createLocalReplayRequestsAdapter(
 export function createStaticRequestsAdapter(
   workspace: PrrWorkspaceDto,
   options: StaticRequestsAdapterOptions = {}
-): RequestsWorkspaceAdapter {
+): RequestsWorkspaceAdapter & RequestsLifecycleAdapter {
   let currentWorkspace = workspace;
 
   return Object.freeze({
     async loadRequestsWorkspace() {
       return currentWorkspace;
+    },
+    async importSubmittedRequests() {
+      return unsupportedLifecycle("import", currentWorkspace);
+    },
+    async recordAgencyResponse() {
+      return unsupportedLifecycle("response", currentWorkspace);
+    },
+    async recordFeeEstimate() {
+      return unsupportedLifecycle("fee", currentWorkspace);
+    },
+    async linkRequestEvidence() {
+      return unsupportedLifecycle("link-evidence", currentWorkspace);
+    },
+    async recordStatusTransition() {
+      return unsupportedLifecycle("transition", currentWorkspace);
+    },
+    async draftFeeChallenge() {
+      return unsupportedLifecycle("draft-fee-challenge", currentWorkspace);
+    },
+    async draftElectedOfficialEscalation() {
+      return unsupportedLifecycle("draft-escalation", currentWorkspace);
+    },
+    async approveFeeChallenge() {
+      return unsupportedLifecycle("approve-fee-challenge", currentWorkspace);
+    },
+    async approveElectedOfficialEscalation() {
+      return unsupportedLifecycle("approve-escalation", currentWorkspace);
     },
     async createDraftRequest(input: RequestsCreateDraftInput) {
       const result =
@@ -334,7 +417,7 @@ export function createStaticRequestsAdapter(
 
 export function createHttpRequestsAdapter(
   options: HttpRequestsAdapterOptions = {}
-): RequestsWorkspaceAdapter {
+): RequestsWorkspaceAdapter & RequestsLifecycleAdapter {
   const baseUrl = options.baseUrl ?? "";
   const credentials = options.credentials ?? "same-origin";
   const fetcher = options.fetcher ?? ((...args: Parameters<typeof fetch>) => globalThis.fetch(...args));
@@ -398,8 +481,59 @@ export function createHttpRequestsAdapter(
       } catch (error) {
         return httpFailure("invalid JSON", await safeWorkspaceFallback());
       }
+    },
+    importSubmittedRequests(input: unknown) {
+      return postLifecycle("/api/requests/lifecycle/import", input);
+    },
+    recordAgencyResponse(input: unknown) {
+      return postLifecycle("/api/requests/lifecycle/responses", input);
+    },
+    recordFeeEstimate(input: unknown) {
+      return postLifecycle("/api/requests/lifecycle/fees", input);
+    },
+    linkRequestEvidence(input: unknown) {
+      return postLifecycle("/api/requests/lifecycle/evidence-links", input);
+    },
+    recordStatusTransition(input: unknown) {
+      return postLifecycle("/api/requests/lifecycle/transitions", input);
+    },
+    draftFeeChallenge(input: unknown) {
+      return postLifecycle("/api/requests/lifecycle/fee-challenge-drafts", input);
+    },
+    draftElectedOfficialEscalation(input: unknown) {
+      return postLifecycle("/api/requests/lifecycle/escalation-drafts", input);
+    },
+    approveFeeChallenge(input: unknown) {
+      return postLifecycle("/api/requests/lifecycle/fee-challenge-approvals", input);
+    },
+    approveElectedOfficialEscalation(input: unknown) {
+      return postLifecycle("/api/requests/lifecycle/escalation-approvals", input);
     }
   });
+
+  async function postLifecycle(path: string, input: unknown): Promise<PrrLifecycleActionResult> {
+    try {
+      const response = await fetcher(`${baseUrl}${path}`, {
+        body: JSON.stringify(input),
+        credentials,
+        headers: {
+          ...authHeaders(options.authToken),
+          "content-type": "application/json"
+        },
+        method: "POST"
+      });
+      if (!response.ok) {
+        return lifecycleFailure(`HTTP ${response.status}`, await safeWorkspaceFallback());
+      }
+      const parsed = lifecycleResultFromJson(await response.json());
+      if (parsed === undefined) {
+        return lifecycleFailure("invalid lifecycle result", await safeWorkspaceFallback());
+      }
+      return parsed;
+    } catch {
+      return lifecycleFailure("request failed", await safeWorkspaceFallback());
+    }
+  }
 }
 
 export const httpRequestsAdapter = createHttpRequestsAdapter();
@@ -416,6 +550,151 @@ function authHeaders(authToken: string | undefined): Record<string, string> {
 
 async function safeWorkspaceFallback(): Promise<PrrWorkspaceDto> {
   return buildPrrWorkspaceDto(buildPrrProjection([]), { now: new Date().toISOString() });
+}
+
+function unsupportedLifecycle(action: string, workspace: PrrWorkspaceDto): PrrLifecycleActionResult {
+  return {
+    ok: false,
+    action,
+    externalEffect: "none",
+    autonomousSend: false,
+    approvalRequired: false,
+    committedEventIds: [],
+    workspace,
+    diagnostic: {
+      message: "This Requests adapter cannot record PRR lifecycle actions.",
+      allowedRepairActions: ["use the local runtime Requests adapter"]
+    }
+  };
+}
+
+function lifecycleFailure(reason: string, workspace: PrrWorkspaceDto): PrrLifecycleActionResult {
+  return {
+    ok: false,
+    action: "import",
+    externalEffect: "none",
+    autonomousSend: false,
+    approvalRequired: false,
+    committedEventIds: [],
+    workspace,
+    diagnostic: {
+      message: `Requests runtime returned ${reason}.`,
+      allowedRepairActions: ["reload Requests", "check the local runtime"]
+    }
+  };
+}
+
+function lifecycleResultFromJson(value: unknown): PrrLifecycleActionResult | undefined {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    return undefined;
+  }
+  const body = value as Record<string, unknown>;
+  if (
+    typeof body.ok !== "boolean" ||
+    typeof body.action !== "string" ||
+    body.externalEffect !== "none" ||
+    body.autonomousSend !== false ||
+    typeof body.approvalRequired !== "boolean" ||
+    !Array.isArray(body.committedEventIds) ||
+    body.committedEventIds.some((id) => typeof id !== "string")
+  ) {
+    return undefined;
+  }
+  const workspace = workspaceDtoFromJson(body.workspace);
+  if (workspace === undefined) {
+    return undefined;
+  }
+  const packet = body.packet === undefined ? undefined : reviewPacketFromJson(body.packet);
+  if (body.packet !== undefined && packet === undefined) {
+    return undefined;
+  }
+  const diagnostic = lifecycleDiagnosticFromJson(body.diagnostic);
+  if (body.diagnostic !== undefined && diagnostic === undefined) {
+    return undefined;
+  }
+  return {
+    ok: body.ok,
+    action: body.action,
+    externalEffect: "none",
+    autonomousSend: false,
+    approvalRequired: body.approvalRequired,
+    committedEventIds: body.committedEventIds.filter((id): id is string => typeof id === "string"),
+    workspace,
+    ...(typeof body.projectedStatus === "string" ? { projectedStatus: body.projectedStatus } : {}),
+    ...(packet === undefined ? {} : { packet }),
+    ...(diagnostic === undefined ? {} : { diagnostic })
+  };
+}
+
+function reviewPacketFromJson(value: unknown) {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    return undefined;
+  }
+  const body = value as Record<string, unknown>;
+  if (
+    (body.packetKind !== "fee-challenge" && body.packetKind !== "elected-official-escalation") ||
+    typeof body.draftId !== "string" ||
+    typeof body.prrRequestId !== "string" ||
+    typeof body.title !== "string" ||
+    typeof body.addressee !== "string" ||
+    typeof body.body !== "string" ||
+    body.status !== "draft-for-human-review" ||
+    body.externalEffect !== "none" ||
+    body.approvalRequired !== true ||
+    body.sent !== false ||
+    !Array.isArray(body.evidenceIds) ||
+    !Array.isArray(body.citations)
+  ) {
+    return undefined;
+  }
+  return body as unknown as PrrLifecycleActionResult["packet"];
+}
+
+function lifecycleDiagnosticFromJson(value: unknown): PrrLifecycleActionResult["diagnostic"] | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    return undefined;
+  }
+  const body = value as Record<string, unknown>;
+  if (typeof body.message !== "string" || !Array.isArray(body.allowedRepairActions)) {
+    return undefined;
+  }
+  return {
+    message: body.message,
+    allowedRepairActions: body.allowedRepairActions.filter((item): item is string => typeof item === "string")
+  };
+}
+
+function replayLedger(events: KnowledgeEvent[], idFactory: () => string) {
+  return {
+    async readAll() {
+      return events.map((event) => structuredClone(event));
+    },
+    async readStream(streamId: string) {
+      return events.filter((event) => event.streamId === streamId).map((event) => structuredClone(event));
+    },
+    async append(event: AppendableKnowledgeEvent, options?: { readonly expectedNextSequence?: number }) {
+      const sequence = nextStreamSequence(events, event.streamId);
+      if (options?.expectedNextSequence !== undefined && options.expectedNextSequence !== sequence) {
+        throw new Error(
+          `Concurrency conflict for ${event.streamId}: expected sequence ${options.expectedNextSequence}, next sequence ${sequence}`
+        );
+      }
+      const committed = {
+        ...structuredClone(event),
+        id: idFactory(),
+        sequence
+      } as KnowledgeEvent;
+      const validation = validateKnowledgeEvent(committed);
+      if (!validation.success) {
+        throw new Error(validation.error.message);
+      }
+      events.push(structuredClone(validation.data));
+      return structuredClone(validation.data);
+    }
+  };
 }
 
 async function httpFailure(reason: string, workspace: PrrWorkspaceDto): Promise<RequestsCreateDraftResult> {
