@@ -340,3 +340,9 @@ cd "$s/repo"
 - Removed the dedicated scratch container and volume and verified both were absent. The scratch directory, ledger, and `logs/rebuild.log`, `logs/pre-stop-counts.json`, and `logs/pre-stop-elapsed-seconds.txt` remain. No model/OCR calls, upstream posts, or changes to `/srv/cestus/repo`.
 
 **Next:** Keep M6 parked unless Drake decides to resume it. Leave M4 continuations unsent. Do not prepare a specialist-findings or PRR packet or make model calls while parked.
+
+## PRR lifecycle routes
+
+- Branched from `origin/main` `bf421236`. Human-gated PRR recording now runs through the existing `prr.*` events: bulk import of submitted requests (agency, regime, submission date, recorded deadline, tracking id, and a status the projection already assigns), agency responses, statutory or line-item fee estimates, and links from ingested evidence to a request. Fee-challenge and elected-official packets are local drafts. Explicit approval records `prr.fee.challenged` or `prr.legal-escalation.confirmed`. Nothing is sent. `POST /api/requests/send` and `POST /api/requests/legal-escalation` stay 404.
+- The projection never assigns `produced` or `partiallyProduced`. A production link projects to `awaitingProduction`. Import of those two status names is refused rather than stored as a second status model.
+- Node `v22.24.0`. `NODE_OPTIONS=--max-old-space-size=8192 npm run verify` exited 0: typecheck, **319 files passed / 3 skipped**, **5,058 tests passed / 28 skipped**, two assurance tests, stale-watermark refusal, UI built in 574 ms. The existing missing TypeScript source-map warning was nonfatal. No merge. An independent reviewer should read `git diff main...HEAD`.

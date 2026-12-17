@@ -10,7 +10,8 @@ const operations = {
   projectionRebuild: runNodeWorkspaceOperation,
   diagnosticsInspect: runNodeWorkspaceOperation,
   manifestExport: runNodeWorkspaceOperation,
-  backupCheck: runNodeWorkspaceOperation
+  backupCheck: runNodeWorkspaceOperation,
+  prrLifecycle: runNodeWorkspaceOperation
 };
 
 const entrypoint = process.argv[1] === undefined ? undefined : pathToFileURL(process.argv[1]).href;

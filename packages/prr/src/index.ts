@@ -18,4 +18,5 @@ export * from "./workspace-seed.js";
 export * from "./read-api.js";
 export * from "./draft-events.js";
 export * from "./runtime.js";
+export * from "./recorded-lifecycle.js";
 export * from "./diagnostics.js";

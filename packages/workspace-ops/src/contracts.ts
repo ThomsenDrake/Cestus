@@ -433,7 +433,8 @@ export const workspaceCommandSchema = z.enum([
   "projection rebuild",
   "diagnostics inspect",
   "manifest export",
-  "backup check"
+  "backup check",
+  "prr lifecycle"
 ]);
 export type WorkspaceOpsCommand = z.infer<typeof workspaceCommandSchema>;
 
@@ -714,6 +715,27 @@ export const manifestExportDtoSchema = z.object({
 }).strict();
 export type ManifestExportDto = z.output<typeof manifestExportDtoSchema>;
 
+export const prrLifecycleDtoSchema = z.object({
+  schemaVersion: z.literal(workspaceOpsSchemaVersion),
+  action: z.enum([
+    "import",
+    "response",
+    "fee",
+    "link-evidence",
+    "transition",
+    "draft-fee-challenge",
+    "draft-escalation",
+    "approve-fee-challenge",
+    "approve-escalation"
+  ]),
+  externalEffect: z.literal("none"),
+  autonomousSend: z.literal(false),
+  approvalRequired: z.boolean(),
+  committedEventIds: z.array(z.string().regex(/^evt_[a-zA-Z0-9_-]+$/)).max(400),
+  detail: z.unknown()
+}).strict();
+export type PrrLifecycleDto = z.output<typeof prrLifecycleDtoSchema>;
+
 export const backupCheckDtoSchema = z.object({
   schemaVersion: z.literal(workspaceOpsSchemaVersion),
   backupManifestPresent: z.boolean(),
@@ -739,7 +761,8 @@ export const workspaceOpsCommandPayloadSchemas = {
   "projection rebuild": projectionRebuildDtoSchema,
   "diagnostics inspect": diagnosticsInspectDtoSchema,
   "manifest export": manifestExportDtoSchema,
-  "backup check": backupCheckDtoSchema
+  "backup check": backupCheckDtoSchema,
+  "prr lifecycle": prrLifecycleDtoSchema
 } as const;
 
 const workspaceOpsEnvelopeObjectSchema = z.object({

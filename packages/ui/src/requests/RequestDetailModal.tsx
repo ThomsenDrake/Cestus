@@ -1,13 +1,23 @@
 import { useEffect, useRef, type KeyboardEvent } from "react";
 import { RequestDetailSections } from "./RequestDetailSections.js";
+import { RequestLifecyclePanel } from "./RequestLifecyclePanel.js";
+import type { PrrLifecycleActionResult } from "../../../prr/src/recorded-lifecycle.js";
+import type { PrrWorkspaceDto } from "../../../prr/src/read-api.js";
 import type { PrrDetailModel } from "./request-types.js";
 
 interface RequestDetailModalProps {
   readonly selectedRequest: PrrDetailModel | undefined;
   readonly onClose: () => void;
+  readonly lifecycle?: {
+    readonly draftFeeChallenge: (prrRequestId: string) => Promise<PrrLifecycleActionResult>;
+    readonly draftElectedOfficialEscalation: (prrRequestId: string) => Promise<PrrLifecycleActionResult>;
+    readonly approveFeeChallenge: (prrRequestId: string, draftId: string) => Promise<PrrLifecycleActionResult>;
+    readonly approveElectedOfficialEscalation: (prrRequestId: string, draftId: string) => Promise<PrrLifecycleActionResult>;
+    readonly onWorkspace: (workspace: PrrWorkspaceDto) => void;
+  } | undefined;
 }
 
-export function RequestDetailModal({ selectedRequest, onClose }: RequestDetailModalProps) {
+export function RequestDetailModal({ selectedRequest, onClose, lifecycle }: RequestDetailModalProps) {
   const closeButtonRef = useRef<HTMLButtonElement>(null);
   const dialogRef = useRef<HTMLDivElement>(null);
   const previousActiveElementRef = useRef<HTMLElement | null>(null);
@@ -113,6 +123,16 @@ export function RequestDetailModal({ selectedRequest, onClose }: RequestDetailMo
           ) : (
             <div className="grid gap-5 xl:grid-cols-[minmax(0,0.95fr)_minmax(0,1.05fr)]">
               <RequestDetailSections selectedRequest={selectedRequest} />
+              {lifecycle === undefined ? null : (
+                <RequestLifecyclePanel
+                  prrRequestId={selectedRequest.prrRequestId}
+                  draftFeeChallenge={() => lifecycle.draftFeeChallenge(selectedRequest.prrRequestId)}
+                  draftElectedOfficialEscalation={() => lifecycle.draftElectedOfficialEscalation(selectedRequest.prrRequestId)}
+                  approveFeeChallenge={(draftId) => lifecycle.approveFeeChallenge(selectedRequest.prrRequestId, draftId)}
+                  approveElectedOfficialEscalation={(draftId) => lifecycle.approveElectedOfficialEscalation(selectedRequest.prrRequestId, draftId)}
+                  onWorkspace={lifecycle.onWorkspace}
+                />
+              )}
             </div>
           )}
         </div>
