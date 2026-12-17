@@ -28,6 +28,9 @@ services:
       DB_PATH: "db/"
       DO_NOT_TRACK: "1"
       HELIX_TELEMETRY_LEVEL: "off"
+      # HELIX_WAL_FLUSH_INTERVAL_MS is intentionally unset. A shorter interval
+      # is an explicit opt-in that can drop unflushed commits on a crash.
+      # See docs/ops/helix-t5600.md.
       RUST_LOG: "server=info,db=info,slatedb=info"
     volumes:
       - helix_data:/var/lib/helix
