@@ -63,6 +63,7 @@ import type { OntologyWorkspaceDto } from "./ontology/ontology-types.js";
 import {
   httpRequestsAdapter,
   type RequestsCreateDraftInput,
+  type RequestsLifecycleAdapter,
   type RequestsWorkspaceAdapter
 } from "./requests/request-adapter.js";
 import { OperatorCockpit } from "./operator-status/OperatorCockpit.js";
@@ -1313,7 +1314,11 @@ export function App({
         />
       ) : null}
       {requestDetailModalVisible ? (
-        <RequestDetailModal selectedRequest={selectedPrrModalRequest} onClose={() => setRequestDetailModalOpen(false)} />
+        <RequestDetailModal
+          selectedRequest={selectedPrrModalRequest}
+          onClose={() => setRequestDetailModalOpen(false)}
+          lifecycle={lifecycleFor(requestsAdapter, setRequestsWorkspace)}
+        />
       ) : null}
     </>
   );
@@ -1397,6 +1402,34 @@ function statusWithAgentDiagnostics(
       }))
     ]
   };
+}
+
+function lifecycleFor(
+  adapter: RequestsWorkspaceAdapter,
+  onWorkspace: (workspace: PrrWorkspaceData) => void
+) {
+  if (!isLifecycleAdapter(adapter)) {
+    return undefined;
+  }
+  return {
+    draftFeeChallenge: (prrRequestId: string) => adapter.draftFeeChallenge({ prrRequestId }),
+    draftElectedOfficialEscalation: (prrRequestId: string) => adapter.draftElectedOfficialEscalation({ prrRequestId }),
+    approveFeeChallenge: (prrRequestId: string, draftId: string) => adapter.approveFeeChallenge({
+      prrRequestId,
+      draftId,
+      confirmApproval: true
+    }),
+    approveElectedOfficialEscalation: (prrRequestId: string, draftId: string) => adapter.approveElectedOfficialEscalation({
+      prrRequestId,
+      draftId,
+      confirmApproval: true
+    }),
+    onWorkspace
+  };
+}
+
+function isLifecycleAdapter(adapter: RequestsWorkspaceAdapter): adapter is RequestsWorkspaceAdapter & RequestsLifecycleAdapter {
+  return "draftFeeChallenge" in adapter && typeof adapter.draftFeeChallenge === "function";
 }
 
 function selectVisibleMemoryId(

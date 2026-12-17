@@ -20,6 +20,18 @@ import {
 import type { JurisdictionPack } from "./jurisdiction-packs.js";
 import { buildPrrProjection } from "./projection.js";
 import { buildPrrWorkspaceDto, type PrrWorkspaceDto } from "./read-api.js";
+import {
+  approveElectedOfficialEscalation as approveElectedOfficialEscalationRecord,
+  approveFeeChallenge as approveFeeChallengeRecord,
+  draftElectedOfficialEscalation as draftElectedOfficialEscalationRecord,
+  draftFeeChallenge as draftFeeChallengeRecord,
+  importSubmittedRequests as importSubmittedRequestsRecord,
+  linkRequestEvidence as linkRequestEvidenceRecord,
+  recordAgencyResponse as recordAgencyResponseRecord,
+  recordFeeEstimate as recordFeeEstimateRecord,
+  recordStatusTransition as recordStatusTransitionRecord,
+  type PrrLifecycleActionResult
+} from "./recorded-lifecycle.js";
 
 export type PrrRuntimeNow = string | (() => string);
 
@@ -71,6 +83,15 @@ export interface PrrRuntime {
   loadWorkspace(): Promise<PrrWorkspaceDto>;
   seedIfEmpty(events: readonly KnowledgeEvent[]): Promise<SeedIfEmptyResult>;
   createDraftRequest(input: CreateDraftRequestInput): Promise<CreateDraftRequestResult>;
+  importSubmittedRequests(input: unknown): Promise<PrrLifecycleActionResult>;
+  recordAgencyResponse(input: unknown): Promise<PrrLifecycleActionResult>;
+  recordFeeEstimate(input: unknown): Promise<PrrLifecycleActionResult>;
+  linkRequestEvidence(input: unknown): Promise<PrrLifecycleActionResult>;
+  recordStatusTransition(input: unknown): Promise<PrrLifecycleActionResult>;
+  draftFeeChallenge(input: unknown): Promise<PrrLifecycleActionResult>;
+  draftElectedOfficialEscalation(input: unknown): Promise<PrrLifecycleActionResult>;
+  approveFeeChallenge(input: unknown): Promise<PrrLifecycleActionResult>;
+  approveElectedOfficialEscalation(input: unknown): Promise<PrrLifecycleActionResult>;
   readEvents(): Promise<KnowledgeEvent[]>;
 }
 
@@ -209,10 +230,45 @@ export function createPrrRuntime(dependencies: PrrRuntimeDependencies): PrrRunti
       return { appendedCount: events.length };
     },
     createDraftRequest,
+    importSubmittedRequests(input) {
+      return importSubmittedRequestsRecord(lifecycleDependencies(), input);
+    },
+    recordAgencyResponse(input) {
+      return recordAgencyResponseRecord(lifecycleDependencies(), input);
+    },
+    recordFeeEstimate(input) {
+      return recordFeeEstimateRecord(lifecycleDependencies(), input);
+    },
+    linkRequestEvidence(input) {
+      return linkRequestEvidenceRecord(lifecycleDependencies(), input);
+    },
+    recordStatusTransition(input) {
+      return recordStatusTransitionRecord(lifecycleDependencies(), input);
+    },
+    draftFeeChallenge(input) {
+      return draftFeeChallengeRecord(lifecycleDependencies(), input);
+    },
+    draftElectedOfficialEscalation(input) {
+      return draftElectedOfficialEscalationRecord(lifecycleDependencies(), input);
+    },
+    approveFeeChallenge(input) {
+      return approveFeeChallengeRecord(lifecycleDependencies(), input);
+    },
+    approveElectedOfficialEscalation(input) {
+      return approveElectedOfficialEscalationRecord(lifecycleDependencies(), input);
+    },
     readEvents() {
       return dependencies.ledger.readAll();
     }
   };
+
+  function lifecycleDependencies() {
+    return {
+      ledger: dependencies.ledger,
+      actor: dependencies.actor,
+      now: currentTimestamp(now)
+    };
+  }
 }
 
 function buildWorkspace(events: readonly KnowledgeEvent[], now: string): PrrWorkspaceDto {
