@@ -223,6 +223,7 @@ export async function recordStatusTransition(
     }
     if (body.appeal !== undefined) validateAppealFields(body.appeal);
     if (body.closed !== undefined) validateClosureFields(body.closed);
+    if (body.denial !== undefined) readDenial(body.denial);
     await requireIngested(dependencies, [
       ...(response?.evidenceIds ?? []),
       ...feeEvidenceIds(fee),
@@ -428,6 +429,7 @@ async function recordSubmittedRow(
       "prr.deadline.confirmed",
       ...importSteps.map(stepEventType)
     ]);
+    await assertImportEvents(dependencies, input, pack, importSteps);
     const created = await appendValidated(dependencies, input.prrRequestId, {
       type: "prr.request.created",
       version: 1,
@@ -496,6 +498,206 @@ async function recordSubmittedRow(
       diagnostic: failure
     };
   }
+}
+
+async function assertImportEvents(
+  dependencies: RecordedLifecycleDependencies,
+  input: SubmittedRow,
+  pack: JurisdictionPack,
+  steps: readonly HistoryStep[]
+): Promise<void> {
+  const denial = input.denial === undefined ? undefined : readDenial(input.denial);
+  const appeal = input.appeal === undefined ? undefined : record(input.appeal);
+  const closed = input.closed === undefined ? undefined : record(input.closed);
+  const context = freshContext(dependencies, input.prrRequestId, input.jurisdictionPack);
+  const subject = input.subject ?? `Public records request ${input.trackingId}`;
+  const bodyHash = await sha256Prefixed(input.requestText);
+  const events: unknown[] = [
+    {
+      type: "prr.request.created",
+      version: 1,
+      streamId: input.prrRequestId,
+      context,
+      payload: {
+        prrRequestId: input.prrRequestId,
+        jurisdictionPack: { name: input.jurisdictionPack.name, version: input.jurisdictionPack.version },
+        agency: cloneContact(input.agency),
+        requester: cloneContact(input.requester),
+        requestText: input.requestText,
+        status: "draft",
+        ...(input.agencyKind === undefined ? {} : { agencyKind: input.agencyKind })
+      }
+    },
+    {
+      type: "prr.deadline.confirmed",
+      version: 1,
+      streamId: input.prrRequestId,
+      context,
+      payload: {
+        prrRequestId: input.prrRequestId,
+        deadlineDate: input.statutoryDeadline,
+        confirmedBy: dependencies.actor.id,
+        rationale: deadlineRationale(pack),
+        citedRules: citationsFor(pack, "deadline")
+      }
+    }
+  ];
+  for (const step of steps) {
+    if (step === "sent") {
+      events.push({
+        type: "prr.request.sent",
+        version: 1,
+        streamId: input.prrRequestId,
+        context,
+        payload: {
+          prrRequestId: input.prrRequestId,
+          correspondenceId: `corr_${requestSuffix(input.prrRequestId)}_submitted`,
+          provider: input.provider,
+          providerMessageId: input.trackingId,
+          idempotencyKey: `record_${input.prrRequestId}`,
+          subject,
+          bodyHash,
+          attachmentEvidenceIds: [],
+          sentAt: input.submissionDate,
+          approvedBy: dependencies.actor.id,
+          rawMetadata: { trackingId: input.trackingId, recordKind: "historical-submission" }
+        }
+      });
+    }
+    if (step === "response" && input.response !== undefined) events.push(correspondenceDraft(input.prrRequestId, context, input.response));
+    if (step === "fee" && input.fee !== undefined) {
+      if (input.fee.correspondence !== undefined) events.push(correspondenceDraft(input.prrRequestId, context, input.fee.correspondence));
+      const evidenceIds = uniqueIds([
+        ...(input.fee.evidenceIds ?? []),
+        ...(input.fee.sourceEvidenceId === undefined ? [] : [input.fee.sourceEvidenceId])
+      ]);
+      events.push({
+        type: "prr.fee.estimated",
+        version: 1,
+        streamId: input.prrRequestId,
+        context,
+        payload: {
+          prrRequestId: input.prrRequestId,
+          amountCents: input.fee.amountCents,
+          currency: input.fee.currency,
+          ...(input.fee.sourceEvidenceId === undefined ? {} : { sourceEvidenceId: input.fee.sourceEvidenceId }),
+          ...(input.fee.searchHours === undefined ? {} : { searchHours: input.fee.searchHours }),
+          ...(input.fee.reviewHours === undefined ? {} : { reviewHours: input.fee.reviewHours }),
+          ...(input.fee.duplicationPages === undefined ? {} : { duplicationPages: input.fee.duplicationPages }),
+          ...(input.fee.twoSided === undefined ? {} : { twoSided: input.fee.twoSided }),
+          ...(input.fee.certifiedCopies === undefined ? {} : { certifiedCopies: input.fee.certifiedCopies }),
+          ...(input.fee.hourlyRateCents === undefined ? {} : { hourlyRateCents: input.fee.hourlyRateCents }),
+          ...(input.fee.rateRole === undefined ? {} : { rateRole: input.fee.rateRole }),
+          ...(input.fee.format === undefined ? {} : { format: input.fee.format }),
+          ...(input.fee.emailsReviewed === undefined ? {} : { emailsReviewed: input.fee.emailsReviewed }),
+          ...(input.fee.extensiveUseAsserted === undefined ? {} : { extensiveUseAsserted: input.fee.extensiveUseAsserted }),
+          itemized: input.fee.basis === "line-item",
+          ...(input.fee.depositCents === undefined ? {} : { depositCents: input.fee.depositCents }),
+          ...(input.fee.requesterCategory === undefined ? {} : { requesterCategory: input.fee.requesterCategory }),
+          ...(input.fee.recordSensitivity === undefined ? {} : { recordSensitivity: input.fee.recordSensitivity }),
+          ...(evidenceIds.length === 0 ? {} : { evidenceIds })
+        }
+      });
+    }
+    if (step === "production" && input.production !== undefined) {
+      events.push({
+        type: "prr.production.received",
+        version: 1,
+        streamId: input.prrRequestId,
+        context,
+        payload: {
+          prrRequestId: input.prrRequestId,
+          productionId: input.production.productionId,
+          label: input.production.label,
+          receivedAt: input.production.receivedAt,
+          evidenceIds: input.production.evidenceIds
+        }
+      });
+    }
+    if (step === "denial" && denial !== undefined) {
+      events.push({
+        type: "prr.denial.recorded",
+        version: 1,
+        streamId: input.prrRequestId,
+        context,
+        payload: {
+          prrRequestId: input.prrRequestId,
+          denialId: denial.denialId,
+          receivedAt: denial.receivedAt,
+          reason: denial.reason,
+          ...(denial.sourceEvidenceId === undefined ? {} : { sourceEvidenceId: denial.sourceEvidenceId })
+        }
+      });
+    }
+    if (step === "appeal" && appeal !== undefined) {
+      events.push({
+        type: "prr.appeal.created",
+        version: 1,
+        streamId: input.prrRequestId,
+        context,
+        payload: {
+          prrRequestId: input.prrRequestId,
+          appealId: readId(appeal.appealId, /^appeal_[a-zA-Z0-9_-]+$/, "appealId"),
+          correspondenceId: readId(appeal.correspondenceId, /^corr_[a-zA-Z0-9_-]+$/, "correspondenceId"),
+          filedAt: readTimestamp(appeal.filedAt, "filedAt"),
+          approvedBy: dependencies.actor.id,
+          citedRules: citationsFor(pack, "appeal")
+        }
+      });
+    }
+    if (step === "closed" && closed !== undefined) {
+      events.push({
+        type: "prr.request.closed",
+        version: 1,
+        streamId: input.prrRequestId,
+        context,
+        payload: {
+          prrRequestId: input.prrRequestId,
+          closedAt: readTimestamp(closed.closedAt, "closedAt"),
+          closedBy: dependencies.actor.id,
+          reason: readClosedReason(closed.reason)
+        }
+      });
+    }
+  }
+  const start = (await dependencies.ledger.readStream(input.prrRequestId)).length + 1;
+  for (const [index, event] of events.entries()) {
+    const validation = validateKnowledgeEvent({
+      ...(event as Record<string, unknown>),
+      id: "evt_prr_lifecycle_check",
+      sequence: start + index
+    });
+    if (!validation.success) {
+      throw new RecordRejected(clip(validation.error.issues.map((issue) => issue.message).join(" "), 300), [
+        "review the record fields"
+      ]);
+    }
+  }
+}
+
+function correspondenceDraft(
+  requestId: string,
+  context: ReturnType<typeof freshContext>,
+  response: ResponseInput
+): unknown {
+  return {
+    type: "prr.correspondence.received",
+    version: 1,
+    streamId: requestId,
+    context,
+    payload: {
+      prrRequestId: requestId,
+      correspondenceId: response.correspondenceId,
+      provider: response.provider,
+      providerMessageId: response.providerMessageId,
+      ...(response.providerThreadId === undefined ? {} : { providerThreadId: response.providerThreadId }),
+      subject: response.subject,
+      from: cloneContact(response.from),
+      receivedAt: response.receivedAt,
+      ...(response.bodyHash === undefined ? {} : { bodyHash: response.bodyHash }),
+      evidenceIds: response.evidenceIds
+    }
+  };
 }
 
 async function appendHistoricalSend(
@@ -650,11 +852,11 @@ async function appendDenial(
   requestId: string,
   input: unknown
 ): Promise<string[]> {
-  const body = record(input);
-  const denialId = readId(body.denialId, /^denial_[a-zA-Z0-9_-]+$/, "denialId");
-  const receivedAt = readTimestamp(body.receivedAt, "receivedAt");
-  const reason = readPlainText(body.reason, "reason");
-  const sourceEvidenceId = body.sourceEvidenceId === undefined ? undefined : readId(body.sourceEvidenceId, /^ev_[a-zA-Z0-9_-]+$/, "sourceEvidenceId");
+  const parsedDenial = readDenial(input);
+  const denialId = parsedDenial.denialId;
+  const receivedAt = parsedDenial.receivedAt;
+  const reason = parsedDenial.reason;
+  const sourceEvidenceId = parsedDenial.sourceEvidenceId;
   if (sourceEvidenceId !== undefined) {
     await requireIngested(dependencies, [sourceEvidenceId]);
   }
@@ -1326,7 +1528,7 @@ function readSubmittedRow(row: Record<string, unknown>): SubmittedRow {
     ...(row.response === undefined ? {} : { response: readResponse({ ...record(row.response), prrRequestId }, "response") }),
     ...(row.fee === undefined ? {} : { fee: readFee({ ...record(row.fee), prrRequestId }) }),
     ...(row.production === undefined ? {} : { production: readEvidenceLink({ ...record(row.production), prrRequestId }) }),
-    ...(row.denial === undefined ? {} : { denial: row.denial }),
+    ...(row.denial === undefined ? {} : { denial: readDenial(row.denial) }),
     ...(row.appeal === undefined ? {} : { appeal: row.appeal }),
     ...(row.closed === undefined ? {} : { closed: row.closed }),
     ...(row.confirmHumanRecord === true ? { confirmHumanRecord: true } : {})
@@ -1491,7 +1693,7 @@ function readContact(value: unknown, label: string): ContactRef {
   return {
     name: readPlainText(body.name, `${label}.name`),
     ...(body.email === undefined ? {} : { email: readEmail(readPlainText(body.email, `${label}.email`), `${label}.email`) }),
-    ...(body.phone === undefined ? {} : { phone: readPlainText(body.phone, `${label}.phone`) })
+    ...(body.phone === undefined ? {} : { phone: readPhone(readPlainText(body.phone, `${label}.phone`), `${label}.phone`) })
   };
 }
 
@@ -1587,6 +1789,34 @@ function readEmail(value: string, field: string): string {
     throw new RecordRejected(`${field} must be an email address.`, [`review ${field}`]);
   }
   return parsed.data;
+}
+
+function readPhone(value: string, field: string): string {
+  const parsed = z.string().min(3).safeParse(value);
+  if (!parsed.success) {
+    throw new RecordRejected(`${field} must be at least 3 characters.`, [`review ${field}`]);
+  }
+  return parsed.data;
+}
+
+interface DenialInput {
+  readonly denialId: string;
+  readonly receivedAt: string;
+  readonly reason: string;
+  readonly sourceEvidenceId?: string;
+}
+
+function readDenial(input: unknown): DenialInput {
+  const body = record(input);
+  const sourceEvidenceId = body.sourceEvidenceId === undefined
+    ? undefined
+    : readId(body.sourceEvidenceId, /^ev_[a-zA-Z0-9_-]+$/, "sourceEvidenceId");
+  return {
+    denialId: readId(body.denialId, /^denial_[a-zA-Z0-9_-]+$/, "denialId"),
+    receivedAt: readTimestamp(body.receivedAt, "receivedAt"),
+    reason: readPlainText(body.reason, "reason"),
+    ...(sourceEvidenceId === undefined ? {} : { sourceEvidenceId })
+  };
 }
 
 function validateAppealFields(input: unknown): void {
