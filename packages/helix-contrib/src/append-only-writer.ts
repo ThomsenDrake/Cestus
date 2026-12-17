@@ -23,6 +23,10 @@ import {
   type TextSpanNodeInput
 } from "./text-span.js";
 import {
+  normalizeStableKeyEqualityIndexSpecs,
+  type StableKeyEqualityIndexSpec
+} from "./equality-index.js";
+import {
   normalizeNodeTextIndexSpecs,
   type NodeTextIndexSpec
 } from "./text-index.js";
@@ -122,6 +126,7 @@ export interface AppendOnlyHelixWriterOptions {
   readonly databaseName: string;
   readonly allowlist: EndpointAllowlist | readonly EndpointAllowlistRule[];
   readonly textIndexes?: readonly NodeTextIndexSpec[];
+  readonly equalityIndexes?: readonly StableKeyEqualityIndexSpec[];
 }
 
 export class AppendOnlyHelixWriter {
@@ -130,6 +135,7 @@ export class AppendOnlyHelixWriter {
   private readonly transport: HelixGraphTransport;
   private readonly allowlist: EndpointAllowlist;
   private readonly textIndexes: readonly NodeTextIndexSpec[];
+  private readonly equalityIndexes: readonly StableKeyEqualityIndexSpec[];
 
   constructor(options: AppendOnlyHelixWriterOptions) {
     if (options.databaseName.trim().length === 0) {
@@ -143,6 +149,7 @@ export class AppendOnlyHelixWriter {
         ? options.allowlist
         : new EndpointAllowlist(options.allowlist);
     this.textIndexes = normalizeNodeTextIndexSpecs(options.textIndexes ?? []);
+    this.equalityIndexes = normalizeStableKeyEqualityIndexSpecs(options.equalityIndexes ?? []);
   }
 
   healthCheck(): Promise<HelixHealthStatus> {
@@ -436,8 +443,10 @@ export class AppendOnlyHelixWriter {
       }
     }
 
-    // A node drop leaves the text index in place. Drop and recreate it, and wait
-    // until the new build is active, before the watermark is recorded.
+    // A node drop leaves secondary indexes in place. Recreate stable-key
+    // equality indexes after replay, then drop and recreate the text index,
+    // and wait until each new build is active, before the watermark is recorded.
+    await this.recreateEqualityIndexes();
     await this.recreateTextIndexes();
 
     if (watermark !== undefined) {
@@ -572,6 +581,18 @@ export class AppendOnlyHelixWriter {
       }
     }
     return results;
+  }
+
+  async ensureEqualityIndexes(): Promise<void> {
+    if (this.equalityIndexes.length === 0) return;
+    this.transport.assertWritePreconditions();
+    for (const spec of this.equalityIndexes) await this.transport.ensureStableKeyEqualityIndex(spec);
+  }
+
+  async recreateEqualityIndexes(): Promise<void> {
+    if (this.equalityIndexes.length === 0) return;
+    this.transport.assertWritePreconditions();
+    for (const spec of this.equalityIndexes) await this.transport.recreateStableKeyEqualityIndex(spec);
   }
 
   async ensureTextIndexes(): Promise<void> {

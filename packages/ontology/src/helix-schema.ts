@@ -1,4 +1,9 @@
-import { EndpointAllowlist, type EndpointAllowlistRule } from "../../helix-contrib/src/index.js";
+import {
+  EndpointAllowlist,
+  type EndpointAllowlistRule,
+  type StableKeyEqualityIndexSpec
+} from "../../helix-contrib/src/index.js";
+import { investigativeProjectionLabel } from "./helix-bridge.js";
 import { investigationVocabulary } from "./knowledge-contracts.js";
 
 const labels: Readonly<Record<string, string>> = Object.freeze({
@@ -38,3 +43,37 @@ allow("SUPPORTS_OCCURRENCE", ["Assertion"], ["Occurrence"]);
 allow("MATTER_INCLUDES", ["Matter"], [...helixEntityLabels, "Document", "Assertion"]);
 
 export const CESTUS_HELIX_ALLOWLIST = new EndpointAllowlist(rules);
+
+/**
+ * Non-unique `stableKey` equality indexes installed by the default projection.
+ * Sixteen node labels and eight edge labels. Unique edge indexes are omitted:
+ * the first one upgrades Helix storage. Lookups on any other label still scan
+ * and return the same rows.
+ */
+const stableKeyNodeLabels = [
+  ...helixEntityLabels,
+  "EvidenceProducer",
+  "Production",
+  "Document",
+  "ExtractionRecord",
+  "Passage",
+  "Assertion",
+  "Mention",
+  investigativeProjectionLabel
+] as const;
+
+const stableKeyEdgeLabels = [
+  "PRODUCED",
+  "INCLUDES",
+  "HAS_EXTRACTION",
+  "HAS_PASSAGE",
+  "RELATES_TO",
+  "BOUND_TO",
+  "CITES",
+  "HAS_DATE"
+] as const;
+
+export const CESTUS_STABLE_KEY_EQUALITY_INDEXES: readonly StableKeyEqualityIndexSpec[] = Object.freeze([
+  ...stableKeyNodeLabels.map((label) => Object.freeze({ kind: "node" as const, label })),
+  ...stableKeyEdgeLabels.map((label) => Object.freeze({ kind: "edge" as const, label }))
+]);

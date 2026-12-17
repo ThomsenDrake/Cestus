@@ -35,7 +35,12 @@ import {
   helixPassageStableKey
 } from "./helix-knowledge-replay.js";
 import { readHelixKnowledgePrefix } from "./helix-knowledge-tail.js";
-import { CESTUS_HELIX_ALLOWLIST, helixEntityLabel, helixEntityLabels } from "./helix-schema.js";
+import {
+  CESTUS_HELIX_ALLOWLIST,
+  CESTUS_STABLE_KEY_EQUALITY_INDEXES,
+  helixEntityLabel,
+  helixEntityLabels
+} from "./helix-schema.js";
 import { acquireWorkspaceHelixWriteLock } from "./helix-workspace-lock.js";
 import { projectIngestionProducers } from "./ingestion-producer.js";
 import {
@@ -154,7 +159,8 @@ export function createCestusHelixWriter(
     transport,
     databaseName,
     allowlist: CESTUS_HELIX_ALLOWLIST,
-    textIndexes: [CESTUS_PASSAGE_TEXT_INDEX]
+    textIndexes: [CESTUS_PASSAGE_TEXT_INDEX],
+    equalityIndexes: CESTUS_STABLE_KEY_EQUALITY_INDEXES
   });
 }
 
@@ -953,6 +959,7 @@ async function writeReplayDelta(
   input: SyncHelixInput, writer: AppendOnlyHelixWriter, plan: HelixReplayPlan,
   previous: HelixReplayPlan | undefined, hasWatermark: boolean
 ): Promise<HelixSyncResult> {
+  await writer.ensureEqualityIndexes();
   const priorEntries = new Map(previous?.entries.map(entry => [replayKey(entry), JSON.stringify(entry)]));
   const delta = plan.entries.filter(entry => priorEntries.get(replayKey(entry)) !== JSON.stringify(entry));
   const needsIndex = !hasWatermark || delta.some(entry => entry.kind === "text-span");
