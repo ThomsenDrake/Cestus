@@ -48,6 +48,11 @@ const reviewDto = (): GovernanceReviewDto => ({
 });
 
 describe("GovernanceReview", () => {
+  it("can load a report packet from the governance review", () => {
+    render(<GovernanceReview review={reviewDto()} onAppendReview={async () => undefined} />);
+    expect(screen.getByLabelText("Load report packet")).toBeInTheDocument();
+  });
+
   it("shows independent proposals and prepares an append-only human supersede decision", async () => {
     const onAppendReview = vi.fn(async () => undefined);
     render(<GovernanceReview review={reviewDto()} onAppendReview={onAppendReview} />);

@@ -1,4 +1,5 @@
 import type { GovernanceExportApprovalId } from "../../../ontology/src/governance-export-preview.js";
+import { ReportExportPreview } from "./ReportExportPreview.js";
 import type { GovernanceExportPreviewDto } from "./governance-types.js";
 
 export function ExportPreview({ preview }: { readonly preview: GovernanceExportPreviewDto }) {
@@ -58,6 +59,7 @@ export function ExportPreview({ preview }: { readonly preview: GovernanceExportP
           </ul>
         </section>
       )}
+      <ReportExportPreview />
     </section>
   );
 }
