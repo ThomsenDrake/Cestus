@@ -47,6 +47,19 @@ export {
   type PropertyContainsAnyQuery
 } from "./read-query.js";
 export {
+  HelixEqualityIndexError,
+  assertStableKeyEqualityIndexSpec,
+  buildCreateStableKeyEqualityIndexBatch,
+  buildDropStableKeyEqualityIndexBatch,
+  createStableKeyEqualityIndex,
+  dropStableKeyEqualityIndex,
+  normalizeStableKeyEqualityIndexSpecs,
+  recreateStableKeyEqualityIndex,
+  stableKeyEqualityIndexKey,
+  type HelixEqualityIndexErrorCode,
+  type StableKeyEqualityIndexSpec
+} from "./equality-index.js";
+export {
   HELIX_TEXT_SEARCH_LIMIT,
   HelixTextIndexError,
   InMemoryTextIndexRegistry,

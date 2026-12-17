@@ -38,6 +38,20 @@ The first unique edge equality index upgrades storage to version 10, which
 v0.0.21 and earlier cannot read. No unique edge index was enabled in the
 benchmark. See the [v3.10.0 release notes](https://github.com/HelixDB/helix-db/releases/tag/v3.10.0).
 
+### WAL flush interval
+
+`ops/helix/docker-compose.yml` does not set `HELIX_WAL_FLUSH_INTERVAL_MS`.
+Leave the variable unset so the pinned server keeps its built-in flush
+interval (100 ms on v0.0.22). That default is the crash-durability behavior
+for this deployment.
+
+A shorter interval is an explicit opt-in for local-disk latency, for example
+`HELIX_WAL_FLUSH_INTERVAL_MS=20` on one scratch process. The server still
+acknowledges a write only after the WAL covers the commit, and it groups
+those flushes. A crash inside the interval can drop commits that were applied
+and not yet flushed. Set the variable only when that durability tradeoff is
+accepted for that process.
+
 ## Prerequisites on the T5600
 
 - Linux `x86_64` with Docker Engine + Docker Compose v2 (`docker compose version`)
