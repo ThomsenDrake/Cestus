@@ -71,7 +71,7 @@ describe("report export command", () => {
       expect(artifact.payload).toMatchObject({ mode: "artifact", publishable: true, markdownPath: "report.md", htmlPath: "report.html" });
       const markdown = readFileSync(join(outDir, "report.md"), "utf8");
       expect(markdown).toContain("document: Published council agenda");
-      expect(markdown).toContain("passage: passage_report_public_001");
+      expect(markdown).toContain("locator: utf16:0-33");
       expect(readFileSync(join(outDir, "report.html"), "utf8")).toContain("<style>");
       const finalEvents = await ledger.readAll();
       expect(finalEvents.findIndex((event) => event.type === "report.generated"))

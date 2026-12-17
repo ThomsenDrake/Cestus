@@ -38,11 +38,11 @@ describe("report export gates", () => {
     expect(markdown).toContain("The agenda date and the later roster date are not the same day.");
     expect(markdown).toContain("The meeting date is recorded, and the follow-up date is still open.");
     expect(markdown).toContain(
-      '[1] document: Published council agenda; passage: passage_report_public_001; quote: "The public agenda records the meeting date."'
+      '[1] document: Published council agenda; locator: utf16:0-33; quote: "The council met on 4 August 2026."'
     );
     expect(html).toContain("<style>");
     expect(html).toContain("document: Published council agenda");
-    expect(html).toContain("passage: passage_report_public_001");
+    expect(html).toContain("locator: utf16:0-33");
     expect(html).toContain("The public agenda records the meeting date.");
     expect(html).not.toMatch(/<script|src=|example\.gov/i);
     expect(markdown).toContain("It was not sent or published.");
@@ -148,7 +148,7 @@ describe("report export gates", () => {
     });
     expect(generated.ok).toBe(true);
     expect(generated.evaluation.publishable).toBe(true);
-    expect(generated.evaluation.markdown).toContain("passage: passage_report_public_001");
+    expect(generated.evaluation.markdown).toContain("locator: utf16:0-33");
     const finalEvents = await ledger.readAll();
     const checklistAt = finalEvents.findIndex((event) => event.type === "report.export.checklist.recorded");
     const reportAt = finalEvents.findIndex((event) => event.type === "report.generated");
@@ -205,7 +205,7 @@ describe("report export gates", () => {
       checklistId: "chk_pii_001"
     });
     expect(generated.evaluation.markdown).toContain("document: County filing excerpt");
-    expect(generated.evaluation.markdown).toContain("passage: passage_pii_optin");
+    expect(generated.evaluation.markdown).toContain("locator: utf16:0-44");
     expect(generated.evaluation.html).not.toMatch(/<script/i);
 
     expect(validateKnowledgeEvent({

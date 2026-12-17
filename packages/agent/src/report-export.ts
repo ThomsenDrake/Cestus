@@ -20,8 +20,9 @@ type ContentHash = `sha256:${string}`;
 export interface ReportCanonicalCitation {
   readonly number: number;
   readonly document: string;
-  readonly passage: string;
+  readonly locator: string;
   readonly quote: string;
+  readonly passageId: string;
   readonly evidenceId: string;
   readonly contentHash: ContentHash;
 }
@@ -73,11 +74,15 @@ export function hashReportPacket(packet: LocalReportPacket): ContentHash {
 }
 
 export function renderReportMarkdown(packet: LocalReportPacket, events: readonly KnowledgeEvent[]): string {
-  return renderReportViews(parseLocalReportPacket(packet), events).markdown;
+  const sources = resolveReportSources(parseLocalReportPacket(packet), events);
+  if (!sources.ok) throw new Error("A cited source has no ledger quote or locator.");
+  return renderReportViews(parseLocalReportPacket(packet), sources.citations).markdown;
 }
 
 export function renderReportHtml(packet: LocalReportPacket, events: readonly KnowledgeEvent[]): string {
-  return renderReportViews(parseLocalReportPacket(packet), events).html;
+  const sources = resolveReportSources(parseLocalReportPacket(packet), events);
+  if (!sources.ok) throw new Error("A cited source has no ledger quote or locator.");
+  return renderReportViews(parseLocalReportPacket(packet), sources.citations).html;
 }
 
 export function evaluateReportExport(input: {
@@ -88,15 +93,17 @@ export function evaluateReportExport(input: {
 }): ReportExportEvaluation {
   const packet = parseLocalReportPacket(input.packet);
   const packetHash = hashReportPacket(packet);
+  const sources = resolveReportSources(packet, input.events);
+  const evidenceIds = sources.ok ? sources.evidenceIds : citedEvidenceIds(packet);
   const contentReasons = [
-    ...unreviewedReasons(packet, input.events),
-    ...governanceReasons(packet, input.events, input.checklist)
+    ...(sources.ok ? [] : sources.reasons),
+    ...governanceReasons(input.events, input.checklist, evidenceIds)
   ];
-  if (contentReasons.length > 0) {
+  if (!sources.ok || contentReasons.length > 0) {
     return blocked(packetHash, contentReasons);
   }
 
-  const views = renderReportViews(packet, input.events);
+  const views = renderReportViews(packet, sources.citations);
   if (!outputIsSecretSafe(views.markdown) || !outputIsSecretSafe(views.html)) {
     return blocked(packetHash, ["The rendered report failed the safety scan."]);
   }
@@ -114,6 +121,10 @@ export function evaluateReportExport(input: {
   });
 }
 
+export function tagsForExportApproval(approvalId: GovernanceExportApprovalId): readonly GovernanceTag[] {
+  return approvalTags[approvalId];
+}
+
 export function governedOptInTags(
   checklist: ReportExportChecklist | undefined,
   evidenceId: string
@@ -127,41 +138,169 @@ export function governedOptInTags(
   return [...tags].sort();
 }
 
-function unreviewedReasons(packet: LocalReportPacket, events: readonly KnowledgeEvent[]): string[] {
+interface ResolvedCitation extends ReportCanonicalCitation {
+  readonly passageId: string;
+}
+
+function resolveReportSources(packet: LocalReportPacket, events: readonly KnowledgeEvent[]):
+  | { readonly ok: true; readonly citations: readonly ResolvedCitation[]; readonly evidenceIds: readonly string[] }
+  | { readonly ok: false; readonly reasons: readonly string[] } {
   const graph = buildGraphProjection(events);
+  const citations: ResolvedCitation[] = [];
   const reasons: string[] = [];
-  for (const citation of packet.citationMap) {
-    for (const assertionId of citation.acceptedAssertionRefs) {
-      const projected = graph.assertions.get(assertionId);
-      const acceptedEvent = projected?.acceptedByEventId === undefined
-        ? undefined
-        : events.find((event) => event.id === projected.acceptedByEventId);
-      const rich = acceptedKnowledgeSource(graph, events, assertionId);
-      const humanAccepted = acceptedEvent?.type === "assertion.accepted" && acceptedEvent.context.actor.kind === "human";
-      const evidenceMatches = projected?.evidenceId !== undefined &&
-        citation.evidenceCitations.some((item) => item.evidenceId === projected.evidenceId);
-      if ((!humanAccepted && rich === undefined) || (projected?.reviewState === "accepted" && !evidenceMatches && rich === undefined)) {
-        reasons.push("An assertion cited by the report is not an accepted human review.");
+  for (const section of packet.draftSections) {
+    for (const passage of section.passages) {
+      const entry = packet.citationMap.find((item) => item.passageId === passage.passageId);
+      if (entry === undefined) {
+        reasons.push("A citation does not match the ledger evidence for its assertion or claim.");
+        continue;
       }
-    }
-    for (const claimId of citation.reviewedClaimRefs) {
-      const claims = events.filter((event): event is KnowledgeEventOf<"claim.created"> =>
-        event.type === "claim.created" && event.payload.claimId === claimId
+      const sources: Array<Omit<ResolvedCitation, "number" | "passageId">> = [];
+      for (const assertionId of entry.acceptedAssertionRefs) {
+        const resolved = assertionSources(assertionId, events, graph);
+        if (!resolved.ok) reasons.push(resolved.reason);
+        else sources.push(...resolved.sources);
+      }
+      for (const claimId of entry.reviewedClaimRefs) {
+        const resolved = claimSources(claimId, events);
+        if (!resolved.ok) reasons.push(resolved.reason);
+        else sources.push(...resolved.sources);
+      }
+      const ledgerIds = unique(sources.map((source) => source.evidenceId)).sort();
+      const citedIds = unique(entry.evidenceCitations.map((item) => item.evidenceId)).sort();
+      const hashesMatch = entry.evidenceCitations.every((item) =>
+        sources.some((source) => source.evidenceId === item.evidenceId && source.contentHash === item.contentHash)
       );
-      const claim = claims.length === 1 ? claims[0] : undefined;
-      if (claim === undefined || claim.context.actor.kind !== "human" ||
-        !citation.sourceEventIds.includes(claim.id)) {
-        reasons.push("A reviewed claim cited by the report is missing or was not recorded by a human.");
+      if (!sameStrings(ledgerIds, citedIds) || !hashesMatch || sources.length === 0) {
+        reasons.push("A citation does not match the ledger evidence for its assertion or claim.");
+        continue;
+      }
+      if (sources.some((source) => source.quote.length === 0 || source.locator.length === 0 || source.document.length === 0)) {
+        reasons.push("A cited source has no ledger quote or locator.");
+        continue;
+      }
+      for (const source of sources) {
+        citations.push({ ...source, number: citations.length + 1, passageId: passage.passageId });
       }
     }
   }
-  return unique(reasons);
+  if (reasons.length > 0) return { ok: false, reasons: Object.freeze(unique(reasons)) };
+  return {
+    ok: true,
+    citations: Object.freeze(citations),
+    evidenceIds: Object.freeze(unique(citations.map((citation) => citation.evidenceId)).sort())
+  };
+}
+
+function assertionSources(
+  assertionId: string,
+  events: readonly KnowledgeEvent[],
+  graph: ReturnType<typeof buildGraphProjection>
+): { readonly ok: true; readonly sources: Array<Omit<ResolvedCitation, "number" | "passageId">> } | { readonly ok: false; readonly reason: string } {
+  const projected = graph.assertions.get(assertionId);
+  const acceptedEvent = projected?.acceptedByEventId === undefined
+    ? undefined
+    : events.find((event) => event.id === projected.acceptedByEventId);
+  const rich = acceptedKnowledgeSource(graph, events, assertionId);
+  const humanAccepted = acceptedEvent?.type === "assertion.accepted" && acceptedEvent.context.actor.kind === "human" &&
+    projected?.reviewState === "accepted";
+  if (!humanAccepted && rich === undefined) {
+    return { ok: false, reason: "An assertion cited by the report is not an accepted human review." };
+  }
+  if (rich !== undefined) {
+    const sources = rich.evidence.map((item) => sourceFromKnowledge(
+      events,
+      item.evidenceId,
+      item.sourceContentHash as ContentHash,
+      item.quote,
+      formatLedgerLocator(item.locator as { kind: string })
+    ));
+    if (sources.some((source) => source === undefined)) {
+      return { ok: false, reason: "A cited source has no ledger quote or locator." };
+    }
+    return { ok: true, sources: sources.filter((source): source is NonNullable<typeof source> => source !== undefined) };
+  }
+  const proposed = events.find((event): event is KnowledgeEventOf<"assertion.proposed"> =>
+    event.type === "assertion.proposed" && event.payload.assertionId === assertionId
+  );
+  const grounding = proposed?.payload.grounding;
+  const evidenceId = projected?.evidenceId;
+  const ingested = evidenceId === undefined ? undefined : ingestedEvidence(events, evidenceId);
+  if (evidenceId === undefined || ingested === undefined || grounding === undefined) {
+    return { ok: false, reason: "A cited source has no ledger quote or locator." };
+  }
+  const source = sourceFromKnowledge(
+    events,
+    evidenceId,
+    ingested.payload.contentHash as ContentHash,
+    grounding.quote,
+    `utf16:${grounding.startUtf16}-${grounding.endUtf16}`
+  );
+  return source === undefined
+    ? { ok: false, reason: "A cited source has no ledger quote or locator." }
+    : { ok: true, sources: [source] };
+}
+
+function claimSources(
+  claimId: string,
+  events: readonly KnowledgeEvent[]
+): { readonly ok: true; readonly sources: Array<Omit<ResolvedCitation, "number" | "passageId">> } | { readonly ok: false; readonly reason: string } {
+  const claims = events.filter((event): event is KnowledgeEventOf<"claim.created"> =>
+    event.type === "claim.created" && event.payload.claimId === claimId
+  );
+  const claim = claims.length === 1 ? claims[0] : undefined;
+  if (claim === undefined || claim.context.actor.kind !== "human") {
+    return { ok: false, reason: "A reviewed claim cited by the report is missing or was not recorded by a human." };
+  }
+  const ingested = events.find((event): event is KnowledgeEventOf<"evidence.ingested"> =>
+    event.type === "evidence.ingested" && event.id === claim.context.causationId
+  );
+  if (ingested === undefined) {
+    return { ok: false, reason: "A citation does not match the ledger evidence for its assertion or claim." };
+  }
+  return { ok: false, reason: "A cited source has no ledger quote or locator." };
+}
+
+function sourceFromKnowledge(
+  events: readonly KnowledgeEvent[],
+  evidenceId: string,
+  contentHash: ContentHash,
+  quote: string | undefined,
+  locator: string
+): Omit<ResolvedCitation, "number" | "passageId"> | undefined {
+  const ingested = ingestedEvidence(events, evidenceId, contentHash);
+  const document = ingested?.payload.source.label?.trim() ?? "";
+  if (ingested === undefined || document.length === 0 || quote === undefined || quote.trim().length === 0 || locator.length === 0) {
+    return undefined;
+  }
+  return { document, locator, quote, evidenceId, contentHash };
+}
+
+function ingestedEvidence(events: readonly KnowledgeEvent[], evidenceId: string, contentHash?: string) {
+  return events.find((event): event is KnowledgeEventOf<"evidence.ingested"> =>
+    event.type === "evidence.ingested" &&
+    event.payload.evidenceId === evidenceId &&
+    (contentHash === undefined || event.payload.contentHash === contentHash)
+  );
+}
+
+function formatLedgerLocator(locator: { kind: string; [key: string]: unknown }): string {
+  if (locator.kind === "text" || locator.kind === "pdf") {
+    const page = locator.kind === "pdf" ? `page=${String(locator.page)}:` : "";
+    return `${locator.kind}:${page}block=${String(locator.block)}:${String(locator.start)}-${String(locator.end)}`;
+  }
+  if ((locator.kind === "csv" || locator.kind === "xlsx") && typeof locator.row === "number" && typeof locator.column === "number") {
+    const sheet = locator.kind === "xlsx" ? `sheet=${String(locator.sheet)}:` : "";
+    return `${locator.kind}:${sheet}row=${String(locator.row)}:column=${String(locator.column)}`;
+  }
+  if (typeof locator.row === "number") return `${locator.kind}:row=${String(locator.row)}`;
+  return "";
 }
 
 function governanceReasons(
-  packet: LocalReportPacket,
   events: readonly KnowledgeEvent[],
-  checklist: ReportExportChecklist | undefined
+  checklist: ReportExportChecklist | undefined,
+  evidenceIds: readonly string[]
 ): string[] {
   let preview: ReturnType<typeof buildGovernanceExportPreview>;
   try {
@@ -170,7 +309,7 @@ function governanceReasons(
     return ["Governance for the cited evidence could not be verified."];
   }
   const reasons: string[] = [];
-  for (const evidenceId of citedEvidenceIds(packet)) {
+  for (const evidenceId of evidenceIds) {
     const included = preview.includedEvidence.some((item) => item.evidenceRef === evidenceId);
     const excluded = preview.excludedEvidence.find((item) => item.evidenceRef === evidenceId);
     if (included) continue;
@@ -220,17 +359,16 @@ function checklistReasonsFor(
   return unique(reasons);
 }
 
-function renderReportViews(packet: LocalReportPacket, events: readonly KnowledgeEvent[]): {
+function renderReportViews(packet: LocalReportPacket, citations: readonly ResolvedCitation[]): {
   readonly markdown: string;
   readonly html: string;
   readonly citations: readonly ReportCanonicalCitation[];
 } {
-  const citations = canonicalCitations(packet, events);
-  const byPassage = new Map<string, ReportCanonicalCitation[]>();
+  const byPassage = new Map<string, ResolvedCitation[]>();
   for (const citation of citations) {
-    const list = byPassage.get(citation.passage) ?? [];
+    const list = byPassage.get(citation.passageId) ?? [];
     list.push(citation);
-    byPassage.set(citation.passage, list);
+    byPassage.set(citation.passageId, list);
   }
   const markdown = [
     `# Report ${packet.runId}`,
@@ -252,50 +390,12 @@ function renderReportViews(packet: LocalReportPacket, events: readonly Knowledge
     "## Sources",
     "",
     ...citations.map((citation) =>
-      `[${citation.number}] document: ${citation.document}; passage: ${citation.passage}; quote: ${JSON.stringify(citation.quote)}`
+      `[${citation.number}] document: ${citation.document}; locator: ${citation.locator}; quote: ${JSON.stringify(citation.quote)}`
     ),
     ""
   ].join("\n");
   const html = renderHtml(packet, byPassage, citations);
   return { markdown, html, citations: Object.freeze(citations.map((citation) => Object.freeze({ ...citation }))) };
-}
-
-function canonicalCitations(packet: LocalReportPacket, events: readonly KnowledgeEvent[]): ReportCanonicalCitation[] {
-  const citations: ReportCanonicalCitation[] = [];
-  const seen = new Map<string, number>();
-  for (const section of packet.draftSections) {
-    for (const passage of section.passages) {
-      const entry = packet.citationMap.find((item) => item.passageId === passage.passageId);
-      const evidence = [...(entry?.evidenceCitations ?? [])].sort((left, right) =>
-        left.evidenceId.localeCompare(right.evidenceId) || left.contentHash.localeCompare(right.contentHash)
-      );
-      for (const item of evidence) {
-        const key = `${passage.passageId}:${item.evidenceId}:${item.contentHash}`;
-        if (seen.has(key)) continue;
-        const number = citations.length + 1;
-        seen.set(key, number);
-        citations.push({
-          number,
-          document: documentLabel(events, item.evidenceId, item.contentHash),
-          passage: passage.passageId,
-          quote: passage.text,
-          evidenceId: item.evidenceId,
-          contentHash: item.contentHash
-        });
-      }
-    }
-  }
-  return citations;
-}
-
-function documentLabel(events: readonly KnowledgeEvent[], evidenceId: string, contentHash: string): string {
-  const ingested = events.find((event): event is KnowledgeEventOf<"evidence.ingested"> =>
-    event.type === "evidence.ingested" &&
-    event.payload.evidenceId === evidenceId &&
-    event.payload.contentHash === contentHash
-  );
-  const label = ingested?.payload.source.label;
-  return label !== undefined && label.trim().length > 0 ? label : evidenceId;
 }
 
 function riskSection(
@@ -317,8 +417,8 @@ function riskSection(
 
 function renderHtml(
   packet: LocalReportPacket,
-  byPassage: ReadonlyMap<string, readonly ReportCanonicalCitation[]>,
-  citations: readonly ReportCanonicalCitation[]
+  byPassage: ReadonlyMap<string, readonly ResolvedCitation[]>,
+  citations: readonly ResolvedCitation[]
 ): string {
   const sections = packet.draftSections.map((section) => {
     const passages = section.passages.map((passage) => {
@@ -332,7 +432,7 @@ function renderHtml(
   const contradictions = htmlNotes("Timeline and contradictions", packet.riskNotes.filter((note) => note.kind === "contradiction"));
   const uncertainty = htmlNotes("Uncertainty", packet.riskNotes.filter((note) => note.kind === "uncertainty"));
   const sources = citations.map((citation) =>
-    `<li>document: ${escapeHtml(citation.document)}; passage: ${escapeHtml(citation.passage)}; quote: ${escapeHtml(JSON.stringify(citation.quote))}</li>`
+    `<li>document: ${escapeHtml(citation.document)}; locator: ${escapeHtml(citation.locator)}; quote: ${escapeHtml(JSON.stringify(citation.quote))}</li>`
   ).join("");
   return [
     "<!DOCTYPE html>",
