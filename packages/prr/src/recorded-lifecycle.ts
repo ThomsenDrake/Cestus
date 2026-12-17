@@ -1,3 +1,4 @@
+import { z } from "zod";
 import { acceptedKnowledgeSource } from "../../ontology/src/accepted-knowledge-source.js";
 import { actorRefSchema, validateKnowledgeEvent, type AppendableKnowledgeEvent, type KnowledgeEvent } from "../../ontology/src/contracts.js";
 import { buildGraphProjection } from "../../ontology/src/graph-projection.js";
@@ -220,13 +221,15 @@ export async function recordStatusTransition(
     if (status === "appealed" && body.confirmHumanRecord !== true) {
       throw new RecordRejected("Recording an appeal needs explicit human confirmation.", ["set confirmHumanRecord to true"]);
     }
+    if (body.appeal !== undefined) validateAppealFields(body.appeal);
+    if (body.closed !== undefined) validateClosureFields(body.closed);
     await requireIngested(dependencies, [
       ...(response?.evidenceIds ?? []),
       ...feeEvidenceIds(fee),
       ...(production?.evidenceIds ?? []),
       ...(denialEvidenceId(body.denial) === undefined ? [] : [denialEvidenceId(body.denial)!])
     ]);
-    for (const step of orderedSteps(status, {
+    const steps = orderedSteps(status, {
       sent: status === "sent",
       response: response !== undefined,
       fee: fee !== undefined,
@@ -234,7 +237,9 @@ export async function recordStatusTransition(
       denial: body.denial !== undefined,
       appeal: body.appeal !== undefined,
       closed: body.closed !== undefined
-    })) {
+    });
+    assertPreviewStatus(await dependencies.ledger.readAll(), requestId, status, steps.map(stepEventType));
+    for (const step of steps) {
       if (step === "sent") committed.push(...(await appendHistoricalSend(dependencies, requestId, body)));
       if (step === "response" && response !== undefined) committed.push(...(await appendResponse(dependencies, response)));
       if (step === "fee" && fee !== undefined) await appendFee(dependencies, requestId, fee, committed);
@@ -300,9 +305,9 @@ export async function approveFeeChallenge(
       ]);
     }
     const projection = await projectRequest(dependencies, requestId);
-    if (projection.status === "closed" && body.reopenRequest !== true) {
+    if (projection.status === "closed") {
       throw new RecordRejected("Approving a fee challenge does not reopen a closed request.", [
-        "reopen the request explicitly before approving the challenge"
+        "leave the closed request closed"
       ]);
     }
     if (projection.feeEstimate?.challenged === true) {
@@ -404,6 +409,25 @@ async function recordSubmittedRow(
       closed: input.closed !== undefined
     });
     await requireIngested(dependencies, evidenceIdsForSubmitted(input));
+    if (input.status === "appealed" && input.confirmHumanRecord !== true) {
+      throw new RecordRejected("Recording an appeal needs explicit human confirmation.", ["set confirmHumanRecord to true"]);
+    }
+    if (input.appeal !== undefined) validateAppealFields(input.appeal);
+    if (input.closed !== undefined) validateClosureFields(input.closed);
+    const importSteps = orderedSteps(input.status, {
+      sent: true,
+      response: input.response !== undefined,
+      fee: input.fee !== undefined,
+      production: input.production !== undefined,
+      denial: input.denial !== undefined,
+      appeal: input.appeal !== undefined,
+      closed: input.closed !== undefined
+    });
+    assertPreviewStatus(await dependencies.ledger.readAll(), input.prrRequestId, input.status, [
+      "prr.request.created",
+      "prr.deadline.confirmed",
+      ...importSteps.map(stepEventType)
+    ]);
     const created = await appendValidated(dependencies, input.prrRequestId, {
       type: "prr.request.created",
       version: 1,
@@ -434,15 +458,7 @@ async function recordSubmittedRow(
       }
     });
     committed.push(deadline.id);
-    for (const step of orderedSteps(input.status, {
-      sent: true,
-      response: input.response !== undefined,
-      fee: input.fee !== undefined,
-      production: input.production !== undefined,
-      denial: input.denial !== undefined,
-      appeal: input.appeal !== undefined,
-      closed: input.closed !== undefined
-    })) {
+    for (const step of importSteps) {
       if (step === "sent") {
         committed.push(...(await appendHistoricalSend(dependencies, input.prrRequestId, { ...input, subject: input.subject })));
       }
@@ -1474,7 +1490,7 @@ function readContact(value: unknown, label: string): ContactRef {
   const body = record(value);
   return {
     name: readPlainText(body.name, `${label}.name`),
-    ...(body.email === undefined ? {} : { email: readPlainText(body.email, `${label}.email`) }),
+    ...(body.email === undefined ? {} : { email: readEmail(readPlainText(body.email, `${label}.email`), `${label}.email`) }),
     ...(body.phone === undefined ? {} : { phone: readPlainText(body.phone, `${label}.phone`) })
   };
 }
@@ -1563,6 +1579,83 @@ function readBoolean(value: unknown, field: string): boolean {
     throw new RecordRejected(`${field} must be boolean.`, [`review ${field}`]);
   }
   return value;
+}
+
+function readEmail(value: string, field: string): string {
+  const parsed = z.string().email().safeParse(value);
+  if (!parsed.success) {
+    throw new RecordRejected(`${field} must be an email address.`, [`review ${field}`]);
+  }
+  return parsed.data;
+}
+
+function validateAppealFields(input: unknown): void {
+  const body = record(input);
+  readId(body.appealId, /^appeal_[a-zA-Z0-9_-]+$/, "appealId");
+  readId(body.correspondenceId, /^corr_[a-zA-Z0-9_-]+$/, "correspondenceId");
+  readTimestamp(body.filedAt, "filedAt");
+}
+
+function validateClosureFields(input: unknown): void {
+  const body = record(input);
+  readClosedReason(body.reason);
+  readTimestamp(body.closedAt, "closedAt");
+}
+
+const stepEventTypeMap = {
+  sent: "prr.request.sent",
+  response: "prr.correspondence.received",
+  fee: "prr.fee.estimated",
+  production: "prr.production.received",
+  denial: "prr.denial.recorded",
+  appeal: "prr.appeal.created",
+  closed: "prr.request.closed"
+} as const;
+
+function stepEventType(step: HistoryStep): KnowledgeEvent["type"] {
+  return stepEventTypeMap[step];
+}
+
+function assertPreviewStatus(
+  existing: readonly KnowledgeEvent[],
+  requestId: string,
+  status: PrrStatus,
+  types: readonly KnowledgeEvent["type"][]
+): void {
+  let projected: PrrStatus | undefined = buildPrrProjection(existing).requests.get(requestId)?.status;
+  for (const type of types) projected = statusAfter(projected, type);
+  if (projected !== status) {
+    throw new RecordRejected(`The recorded history projects to ${projected ?? "nothing"}, not ${status}.`, [
+      "remove records that change the requested status"
+    ]);
+  }
+}
+
+function statusAfter(current: PrrStatus | undefined, type: KnowledgeEvent["type"]): PrrStatus | undefined {
+  switch (type) {
+    case "prr.request.created":
+    case "prr.deadline.confirmed":
+      return current ?? "draft";
+    case "prr.request.sent":
+      return "sent";
+    case "prr.correspondence.received":
+      return "acknowledged";
+    case "prr.fee.estimated":
+    case "prr.fee.challenged":
+    case "prr.scope.narrowing.proposed":
+    case "prr.scope.narrowing.accepted":
+      return "inNegotiation";
+    case "prr.production.received":
+      return "awaitingProduction";
+    case "prr.denial.recorded":
+      return "denied";
+    case "prr.appeal.created":
+      return "appealed";
+    case "prr.request.closed":
+      return "closed";
+    default:
+      return current;
+  }
 }
 
 function readClosedReason(value: unknown): "fulfilled" | "withdrawn" | "abandoned" | "denied-final" | "merged" {

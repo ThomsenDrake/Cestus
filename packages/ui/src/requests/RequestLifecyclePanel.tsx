@@ -40,6 +40,7 @@ export function RequestLifecyclePanel({
   const [responseDate, setResponseDate] = useState("");
   const [responseEvidence, setResponseEvidence] = useState("");
   const [feeAmount, setFeeAmount] = useState("");
+  const [feeSearchHours, setFeeSearchHours] = useState("");
   const [feeBasis, setFeeBasis] = useState<"statutory" | "line-item">("statutory");
   const [feeEvidence, setFeeEvidence] = useState("");
   const [linkLabel, setLinkLabel] = useState("");
@@ -108,13 +109,15 @@ export function RequestLifecyclePanel({
           <option value="statutory">Statutory</option>
           <option value="line-item">Line item</option>
         </select>
+        <input aria-label="Fee search hours" value={feeSearchHours} onChange={(event) => setFeeSearchHours(event.target.value)} className={fieldClass} />
         <input aria-label="Fee evidence ids" value={feeEvidence} onChange={(event) => setFeeEvidence(event.target.value)} className={fieldClass} />
         <button type="button" disabled={busy} className={buttonClass} onClick={() => void run(() => recordFeeEstimate({
           prrRequestId,
           amountDollars: feeAmount,
           basis: feeBasis,
           currency: "USD",
-          evidenceIds: splitIds(feeEvidence)
+          evidenceIds: splitIds(feeEvidence),
+          ...lineItemFields(feeSearchHours)
         }), false)}>
           Record fee estimate
         </button>
@@ -168,6 +171,12 @@ export function RequestLifecyclePanel({
       {message === undefined ? null : <p className="text-base text-[var(--signal-amber)] sm:text-sm">{message}</p>}
     </section>
   );
+}
+
+function lineItemFields(searchHours: string): { searchHours?: number } {
+  if (searchHours.trim() === "") return {};
+  const parsed = Number(searchHours);
+  return Number.isFinite(parsed) ? { searchHours: parsed } : {};
 }
 
 function importPayload(text: string): unknown {
