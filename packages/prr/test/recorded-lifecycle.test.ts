@@ -531,6 +531,94 @@ describe("recorded PRR lifecycle", () => {
     expect(retried.projectedStatus).toBe("acknowledged");
   });
 
+  it("rejects an import that reuses one correspondence id for the reply and the fee quote", async () => {
+    const ledger = new InMemoryEventLedger();
+    const reply = {
+      correspondenceId: "corr_shared",
+      provider: "himalaya",
+      providerMessageId: "shared-reply",
+      subject: "Request received",
+      from: { name: "Records clerk" },
+      receivedAt: "2026-03-19T15:00:00.000Z"
+    };
+    const rejected = await importSubmittedRequests(dependencies(ledger), {
+      requests: [{
+        ...submittedRequest("prr_i4_shared", "acknowledged"),
+        response: reply,
+        fee: {
+          amountCents: 5000,
+          basis: "statutory",
+          currency: "USD",
+          correspondence: { ...reply, providerMessageId: "shared-fee", subject: "Fee quote" }
+        }
+      }]
+    });
+    expect(rejected.ok).toBe(false);
+    expect(rejected.committedEventIds).toEqual([]);
+    expect(await ledger.readAll()).toHaveLength(0);
+
+    const retried = await importSubmittedRequests(dependencies(ledger), {
+      requests: [{
+        ...submittedRequest("prr_i4_shared", "acknowledged"),
+        response: reply,
+        fee: {
+          amountCents: 5000,
+          basis: "statutory",
+          currency: "USD",
+          correspondence: { ...reply, correspondenceId: "corr_shared_fee", providerMessageId: "shared-fee", subject: "Fee quote" }
+        }
+      }]
+    });
+    expect(retried.ok).toBe(true);
+    expect(retried.projectedStatus).toBe("acknowledged");
+  });
+
+  it("rejects a status transition that reuses one correspondence id for the reply and the fee quote", async () => {
+    const ledger = new InMemoryEventLedger();
+    await importSubmittedRequests(dependencies(ledger), { requests: [submittedRequest("prr_i4_transition_shared")] });
+    const before = await ledger.readAll();
+    const reply = {
+      correspondenceId: "corr_transition_shared",
+      provider: "himalaya",
+      providerMessageId: "transition-reply",
+      subject: "Request received",
+      from: { name: "Records clerk" },
+      receivedAt: "2026-05-20T15:00:00.000Z"
+    };
+    const rejected = await recordStatusTransition(dependencies(ledger), {
+      prrRequestId: "prr_i4_transition_shared",
+      to: "acknowledged",
+      response: reply,
+      fee: {
+        amountCents: 5000,
+        basis: "statutory",
+        currency: "USD",
+        correspondence: { ...reply, providerMessageId: "transition-fee", subject: "Fee quote" }
+      }
+    });
+    expect(rejected.ok).toBe(false);
+    expect(rejected.committedEventIds).toEqual([]);
+    expect(await ledger.readAll()).toHaveLength(before.length);
+    expect((await ledger.readAll()).some((event) => event.type === "prr.correspondence.received")).toBe(false);
+    expect((await ledger.readAll()).some((event) => event.type === "prr.fee.estimated")).toBe(false);
+
+    const retried = await recordStatusTransition(dependencies(ledger), {
+      prrRequestId: "prr_i4_transition_shared",
+      to: "acknowledged",
+      response: reply,
+      fee: {
+        amountCents: 5000,
+        basis: "statutory",
+        currency: "USD",
+        correspondence: { ...reply, correspondenceId: "corr_transition_fee", providerMessageId: "transition-fee", subject: "Fee quote" }
+      }
+    });
+    expect(retried.ok).toBe(true);
+    expect(retried.workspace.cards.find((card) => card.prrRequestId === "prr_i4_transition_shared")?.status).toBe("acknowledged");
+    expect((await ledger.readAll()).filter((event) => event.type === "prr.correspondence.received")).toHaveLength(2);
+    expect((await ledger.readAll()).some((event) => event.type === "prr.fee.estimated")).toBe(true);
+  });
+
   it("rejects an acknowledgement with a non-email reply address before any append", async () => {
     const ledger = new InMemoryEventLedger();
     const rejected = await importSubmittedRequests(dependencies(ledger), {

@@ -240,6 +240,10 @@ export async function recordStatusTransition(
       closed: body.closed !== undefined
     });
     assertPreviewStatus(await dependencies.ledger.readAll(), requestId, status, steps.map(stepEventType));
+    await assertAppendIdentifiers(dependencies, requestId, {
+      sent: status === "sent",
+      correspondenceIds: plannedCorrespondenceIds(response, fee)
+    });
     for (const step of steps) {
       if (step === "sent") committed.push(...(await appendHistoricalSend(dependencies, requestId, body)));
       if (step === "response" && response !== undefined) committed.push(...(await appendResponse(dependencies, response)));
@@ -429,6 +433,10 @@ async function recordSubmittedRow(
       "prr.deadline.confirmed",
       ...importSteps.map(stepEventType)
     ]);
+    await assertAppendIdentifiers(dependencies, input.prrRequestId, {
+      sent: true,
+      correspondenceIds: plannedCorrespondenceIds(input.response, input.fee)
+    });
     await assertImportEvents(dependencies, input, pack, importSteps);
     const created = await appendValidated(dependencies, input.prrRequestId, {
       type: "prr.request.created",
@@ -497,6 +505,36 @@ async function recordSubmittedRow(
       committedEventIds: committed,
       diagnostic: failure
     };
+  }
+}
+
+function plannedCorrespondenceIds(response: ResponseInput | undefined, fee: FeeInput | undefined): string[] {
+  return [
+    ...(response === undefined ? [] : [response.correspondenceId]),
+    ...(fee?.correspondence === undefined ? [] : [fee.correspondence.correspondenceId])
+  ];
+}
+
+async function assertAppendIdentifiers(
+  dependencies: RecordedLifecycleDependencies,
+  requestId: string,
+  plan: { readonly sent: boolean; readonly correspondenceIds: readonly string[] }
+): Promise<void> {
+  const seen = new Set<string>();
+  for (const correspondenceId of plan.correspondenceIds) {
+    if (seen.has(correspondenceId)) {
+      throw new RecordRejected(`Correspondence ${correspondenceId} is already recorded.`, ["use a new correspondence id"]);
+    }
+    seen.add(correspondenceId);
+  }
+  const stream = await dependencies.ledger.readStream(requestId);
+  if (plan.sent && stream.some((event) => event.type === "prr.request.sent")) {
+    throw new RecordRejected(`Request ${requestId} already has a recorded submission.`, ["review the request timeline"]);
+  }
+  for (const correspondenceId of plan.correspondenceIds) {
+    if (stream.some((event) => event.type === "prr.correspondence.received" && event.payload.correspondenceId === correspondenceId)) {
+      throw new RecordRejected(`Correspondence ${correspondenceId} is already recorded.`, ["use a new correspondence id"]);
+    }
   }
 }
 
