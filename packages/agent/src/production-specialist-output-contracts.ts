@@ -360,7 +360,7 @@ const clauseIsBenignDisclaimer = (clause: string, words: string) => {
   return covered.every(Boolean);
 };
 
-const publisherRole = /\b(?:specialist|agent|model)\b/i;
+const publisherRole = /\b(?:specialists?|agents?|models?)\b/i;
 const isExemptSourceHistory = (clause: string, publishedAt: number) => {
   const tail = clause.slice(publishedAt).replace(/^\s*published\b/i, "");
   if (!sourceHistoryTail.test(tail)) return false;
