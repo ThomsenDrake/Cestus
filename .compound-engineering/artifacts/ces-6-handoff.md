@@ -341,6 +341,13 @@ cd "$s/repo"
 
 **Next:** Keep M6 parked unless Drake decides to resume it. Leave M4 continuations unsent. Do not prepare a specialist-findings or PRR packet or make model calls while parked.
 
+## Helix stableKey indexes
+
+- `origin/main` was still `bf421236`. The default projection now installs 24 non-unique `stableKey` equality indexes, 16 node and 8 edge, declared as `CESTUS_STABLE_KEY_EQUALITY_INDEXES` in `packages/ontology/src/helix-schema.ts`. Rebuild recreates them after graph replay and before BM25 activation. Sync ensures them before the stable-key preflight. Node specs send `unique: false`. Edge specs use non-unique `edge_equality`, not a unique edge index. Passage contains hits, BM25 hits, and stored graph properties match across that rebuild. Labels outside this set still scan and return the same rows.
+- `HELIX_WAL_FLUSH_INTERVAL_MS` is documented in `docs/ops/helix-t5600.md` as an explicit opt-in. `ops/helix/docker-compose.yml` does not set it, so the pinned server keeps its built-in flush interval. A shorter interval can drop commits that were applied and not yet flushed if the process crashes inside that interval.
+- Node `v22.24.0`: `NODE_OPTIONS=--max-old-space-size=8192 npm run verify` exited 0. Typecheck passed, **316 files passed / 3 skipped**, **5055 tests passed / 29 skipped**, two assurance tests passed, stale watermark refused, and the UI built. The existing missing TypeScript source-map warning was nonfatal. The live parity test skips unless `HELIX_LIVE_TEST_URL` is set; it was not run. No live LLM, OCR, or provider calls, no upstream HelixDB posts, and no access to the T5600, `/srv/cestus/repo`, or port 6969.
+- A current watermark used to return from a source-label tail, an empty tail, and an already-current event array before those indexes were installed. After the stored watermark matches the ledger, sync now ensures the default indexes on those paths too. Replay still ensures them before the stable-key preflight, and rebuild still recreates them after replay and before BM25. WAL defaults are unchanged. Follow-up verify on Node `v22.24.0`: **5056 tests passed / 29 skipped**, same file, assurance, harness, and UI results.
+
 ## Report export gates
 
 - Deterministic Markdown and self-contained HTML are rendered from `LocalReportPacket`. Each factual passage cites the document label, passage locator, and quote. Contradiction notes are rendered as timeline and contradiction notes, and uncertainty notes stay separate.
