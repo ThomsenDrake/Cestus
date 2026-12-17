@@ -58,6 +58,9 @@ import {
 // report-export-routes:start
 import { registerReportExportRoutes } from "./report-export-http-routes.js";
 // report-export-routes:end
+// prr-lifecycle-routes:start
+import { handlePrrLifecycleRoute } from "./prr-lifecycle-routes.js";
+// prr-lifecycle-routes:end
 
 export interface LocalRuntimeRequest {
   readonly method: string;
@@ -457,6 +460,17 @@ export function createLocalRuntimeHttpHandler(
       return reportExportResponse;
     }
     // report-export-routes:end
+    // prr-lifecycle-routes:start
+    const prrLifecycleResponse = await handlePrrLifecycleRoute({
+      request,
+      runtime: handle.runtime,
+      syncWorkspace,
+      resolveMount: humanMountResolver === undefined ? undefined : (request) => humanMountResolver.resolve(request)
+    });
+    if (prrLifecycleResponse !== undefined) {
+      return prrLifecycleResponse;
+    }
+    // prr-lifecycle-routes:end
 
     return json(
       404,

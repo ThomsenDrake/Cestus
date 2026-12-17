@@ -1,9 +1,22 @@
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative } from "node:path";
-import { HttpHelixGraphTransport } from "../../helix-contrib/src/index.js";
+import { HttpHelixGraphTransport, type HelixGraphTransport } from "../../helix-contrib/src/index.js";
 import { FileBlobStore } from "../../ontology/src/blob-store.js";
+import { SQLiteEventLedger } from "../../ontology/src/sqlite-event-ledger.js";
+import { syncLedgerToHelix } from "../../ontology/src/helix-adapter.js";
+import {
+  approveElectedOfficialEscalation,
+  approveFeeChallenge,
+  draftElectedOfficialEscalation,
+  draftFeeChallenge,
+  importSubmittedRequests,
+  linkRequestEvidence,
+  recordAgencyResponse,
+  recordFeeEstimate,
+  recordStatusTransition
+} from "../../prr/src/recorded-lifecycle.js";
 import { validateKnowledgeEvent, type KnowledgeEvent } from "../../ontology/src/contracts.js";
 import { acquireWorkspaceHelixWriteLock } from "../../ontology/src/helix-workspace-lock.js";
 import {
@@ -36,6 +49,7 @@ interface WorkspaceOpsNodeOptions {
   readonly rebuildId?: string;
   readonly helixUrl?: string;
   readonly helixDatabase?: string;
+  readonly inputPath?: string;
   readonly packetPath?: string;
   readonly outDir?: string;
   readonly checklistId?: string;
@@ -204,6 +218,8 @@ export async function runNodeWorkspaceOperation(
         ...(options.overwrite === true ? { overwrite: true } : {})
       });
     }
+    case "prr lifecycle":
+      return runPrrLifecycleCommand(options, layout.layout, layout.workspace, context.helixTransport);
     default:
       throw new Error(`Workspace ops command ${context.command} is not wired in the node runner.`);
   }
@@ -217,6 +233,7 @@ function parseWorkspaceOpsFlags(argv: readonly string[]): WorkspaceOpsNodeOption
   let rebuildId: string | undefined;
   let helixUrl: string | undefined;
   let helixDatabase: string | undefined;
+  let inputPath: string | undefined;
   let packetPath: string | undefined;
   let outDir: string | undefined;
   let checklistId: string | undefined;
@@ -261,6 +278,11 @@ function parseWorkspaceOpsFlags(argv: readonly string[]): WorkspaceOpsNodeOption
     }
     if (arg === "--helix-database") {
       helixDatabase = requiredValue(argv, index, arg);
+      index += 1;
+      continue;
+    }
+    if (arg === "--input") {
+      inputPath = requiredValue(argv, index, arg);
       index += 1;
       continue;
     }
@@ -309,6 +331,7 @@ function parseWorkspaceOpsFlags(argv: readonly string[]): WorkspaceOpsNodeOption
     }
     if (arg === "--overwrite") {
       overwrite = true;
+      continue;
     }
   }
   if (root === undefined) {
@@ -322,6 +345,7 @@ function parseWorkspaceOpsFlags(argv: readonly string[]): WorkspaceOpsNodeOption
     ...(rebuildId === undefined ? {} : { rebuildId }),
     ...(helixUrl === undefined ? {} : { helixUrl }),
     ...(helixDatabase === undefined ? {} : { helixDatabase }),
+    ...(inputPath === undefined ? {} : { inputPath }),
     ...(packetPath === undefined ? {} : { packetPath }),
     ...(outDir === undefined ? {} : { outDir }),
     ...(checklistId === undefined ? {} : { checklistId }),
@@ -333,6 +357,139 @@ function parseWorkspaceOpsFlags(argv: readonly string[]): WorkspaceOpsNodeOption
     ...(approvePublication ? { approvePublication } : {}),
     ...(overwrite ? { overwrite } : {})
   };
+}
+
+async function runPrrLifecycleCommand(
+  options: WorkspaceOpsNodeOptions,
+  layout: ResolvedWorkspaceLayout,
+  workspace: NonNullable<Awaited<ReturnType<typeof resolveWorkspaceLayout>>["workspace"]>,
+  helixTransport?: HelixGraphTransport
+): Promise<WorkspaceOpsEnvelope> {
+  if (options.inputPath === undefined || options.actorId === undefined || options.actorLabel === undefined) {
+    return prrLifecycleBlocked(workspace, "PRR lifecycle needs an input file, actor id, and actor label.");
+  }
+  let body: unknown;
+  try {
+    const text = await readFile(options.inputPath, "utf8");
+    if (text.length > 1_000_000) {
+      return prrLifecycleBlocked(workspace, "PRR lifecycle input is too large.");
+    }
+    body = JSON.parse(text) as unknown;
+  } catch {
+    return prrLifecycleBlocked(workspace, "PRR lifecycle input could not be read.");
+  }
+  const ledger = new SQLiteEventLedger(layout.ledgerPath);
+  const helixUrl = options.helixUrl ?? process.env.CESTUS_HELIX_URL?.trim();
+  const ownedTransport = helixTransport === undefined && helixUrl !== undefined && helixUrl.length > 0
+    ? new HttpHelixGraphTransport({ url: helixUrl, env: process.env })
+    : undefined;
+  const transport = helixTransport ?? ownedTransport;
+  try {
+    const result = await dispatchPrrLifecycle({
+      ledger,
+      actor: { id: options.actorId, kind: "human", label: options.actorLabel },
+      now: new Date().toISOString()
+    }, body);
+    let projectionStale = false;
+    if (transport !== undefined && result.ok && result.committedEventIds.length > 0) {
+      try {
+        await syncLedgerToHelix({
+          transport,
+          databaseName: options.helixDatabase ?? process.env.CESTUS_HELIX_DATABASE?.trim() ?? workspace.workspaceId,
+          ledger,
+          blobStore: new FileBlobStore(layout.blobRoot),
+          derivativeStore: new FileBlobStore(layout.derivativeRoot),
+          projectionRoot: layout.projectionRoot,
+          incrementalOnly: true
+        });
+      } catch {
+        projectionStale = true;
+      }
+    }
+    const detail = JSON.parse(JSON.stringify({
+      projectedStatus: result.projectedStatus ?? null,
+      packet: result.packet ?? null,
+      results: result.results ?? null,
+      diagnostic: projectionStale
+        ? { message: "The request was recorded, but the Helix projection is stale.", allowedRepairActions: ["retry the Helix sync"] }
+        : result.diagnostic ?? null
+    })) as unknown;
+    return createWorkspaceOpsEnvelope({
+      command: "prr lifecycle",
+      status: projectionStale ? "degraded" : result.ok ? "ready" : "blocked",
+      workspace,
+      payload: {
+        schemaVersion: "workspace-ops.v1",
+        action: result.action,
+        externalEffect: "none",
+        autonomousSend: false,
+        approvalRequired: result.approvalRequired,
+        committedEventIds: result.committedEventIds,
+        detail
+      }
+    });
+  } catch {
+    return prrLifecycleBlocked(workspace, "PRR lifecycle record could not be saved.");
+  } finally {
+    await ownedTransport?.close();
+    ledger.close();
+  }
+}
+
+async function dispatchPrrLifecycle(
+  dependencies: {
+    readonly ledger: SQLiteEventLedger;
+    readonly actor: { readonly id: string; readonly kind: "human"; readonly label: string };
+    readonly now: string;
+  },
+  body: unknown
+) {
+  const action = typeof body === "object" && body !== null && "action" in body ? body.action : undefined;
+  switch (action) {
+    case "import":
+      return importSubmittedRequests(dependencies, body);
+    case "response":
+      return recordAgencyResponse(dependencies, body);
+    case "fee":
+      return recordFeeEstimate(dependencies, body);
+    case "link-evidence":
+      return linkRequestEvidence(dependencies, body);
+    case "transition":
+      return recordStatusTransition(dependencies, body);
+    case "draft-fee-challenge":
+      return draftFeeChallenge(dependencies, body);
+    case "draft-escalation":
+      return draftElectedOfficialEscalation(dependencies, body);
+    case "approve-fee-challenge":
+      return approveFeeChallenge(dependencies, body);
+    case "approve-escalation":
+      return approveElectedOfficialEscalation(dependencies, body);
+    default:
+      throw new Error("Unsupported PRR lifecycle action.");
+  }
+}
+
+function prrLifecycleBlocked(
+  workspace: NonNullable<Awaited<ReturnType<typeof resolveWorkspaceLayout>>["workspace"]>,
+  message: string
+): WorkspaceOpsEnvelope {
+  return createWorkspaceOpsEnvelope({
+    command: "prr lifecycle",
+    status: "blocked",
+    workspace,
+    diagnostics: [{
+      diagnosticId: "diag_prr_lifecycle_input",
+      severity: "error",
+      category: "ledger",
+      message,
+      durable: false,
+      relatedIds: [],
+      repairHint: {
+        allowedNextCommands: ["prr lifecycle"],
+        requiresHumanApproval: true
+      }
+    }]
+  });
 }
 
 function requiredValue(argv: readonly string[], index: number, flag: string): string {

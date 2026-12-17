@@ -1,3 +1,4 @@
+import type { HelixGraphTransport } from "../../helix-contrib/src/index.js";
 import {
   formatWorkspaceOpsJson,
   isSecretSafeWorkspaceText,
@@ -16,6 +17,7 @@ export interface WorkspaceOpsCliOperations {
   readonly manifestExport?: WorkspaceOpsCliOperation;
   readonly backupCheck?: WorkspaceOpsCliOperation;
   readonly reportExport?: WorkspaceOpsCliOperation;
+  readonly prrLifecycle?: WorkspaceOpsCliOperation;
 }
 
 export interface WorkspaceOpsCliDependencies {
@@ -26,6 +28,7 @@ export interface WorkspaceOpsCliDependencies {
 export interface WorkspaceOpsCliOperationContext {
   readonly argv: readonly string[];
   readonly command: WorkspaceOpsCliCommand;
+  readonly helixTransport?: HelixGraphTransport;
 }
 
 export type WorkspaceOpsCliCommand =
@@ -37,7 +40,8 @@ export type WorkspaceOpsCliCommand =
   | "diagnostics inspect"
   | "manifest export"
   | "backup check"
-  | "report export";
+  | "report export"
+  | "prr lifecycle";
 
 export async function runWorkspaceOpsCli(
   argv: readonly string[],
@@ -86,6 +90,7 @@ export function formatWorkspaceOpsCliUsage(executableName = "cestus-workspace"):
     "  manifest export                  Export a secret-free workspace manifest summary.",
     "  backup check                     Check backup manifest coverage.",
     "  report export                    Preview or write a governed report export.",
+    "  prr lifecycle                    Record PRR lifecycle facts or local drafts.",
     "",
     "Options:",
     "  --help                           Show this help.",
@@ -122,6 +127,7 @@ function normalizeCommand(argv: readonly string[]):
   if (first === "manifest" && second === "export") return { kind: "supported", command: "manifest export" };
   if (first === "backup" && second === "check") return { kind: "supported", command: "backup check" };
   if (first === "report" && second === "export") return { kind: "supported", command: "report export" };
+  if (first === "prr" && second === "lifecycle") return { kind: "supported", command: "prr lifecycle" };
 
   return { kind: "unsupported", command: safeCommandSummary(argv) };
 }
@@ -149,6 +155,8 @@ function operationFor(
       return operations.backupCheck;
     case "report export":
       return operations.reportExport;
+    case "prr lifecycle":
+      return operations.prrLifecycle;
   }
 }
 
