@@ -484,6 +484,53 @@ describe("recorded PRR lifecycle", () => {
     expect(retried.projectedStatus).toBe("appealed");
   });
 
+  it("rejects a denied import with a malformed denial id before any append and accepts the corrected retry", async () => {
+    const ledger = new InMemoryEventLedger();
+    const denial = {
+      receivedAt: "2026-05-20T15:00:00.000Z",
+      reason: "The custodian denied the request."
+    };
+    const rejected = await importSubmittedRequests(dependencies(ledger), {
+      requests: [{ ...submittedRequest("prr_i4_bad_denial", "denied"), denial: { ...denial, denialId: "not-a-denial" } }]
+    });
+    expect(rejected.ok).toBe(false);
+    expect(rejected.committedEventIds).toEqual([]);
+    expect(await ledger.readAll()).toHaveLength(0);
+
+    const retried = await importSubmittedRequests(dependencies(ledger), {
+      requests: [{ ...submittedRequest("prr_i4_bad_denial", "denied"), denial: { ...denial, denialId: "denial_pinellas" } }]
+    });
+    expect(retried.ok).toBe(true);
+    expect(retried.projectedStatus).toBe("denied");
+  });
+
+  it("rejects an acknowledgement whose reply phone is shorter than 3 characters before any append", async () => {
+    const ledger = new InMemoryEventLedger();
+    const response = {
+      correspondenceId: "corr_short_phone",
+      provider: "himalaya",
+      providerMessageId: "short-phone",
+      subject: "Request received",
+      from: { name: "Records clerk", phone: "12" },
+      receivedAt: "2026-03-19T15:00:00.000Z"
+    };
+    const rejected = await importSubmittedRequests(dependencies(ledger), {
+      requests: [{ ...submittedRequest("prr_i4_short_phone", "acknowledged"), response }]
+    });
+    expect(rejected.ok).toBe(false);
+    expect(rejected.committedEventIds).toEqual([]);
+    expect(await ledger.readAll()).toHaveLength(0);
+
+    const retried = await importSubmittedRequests(dependencies(ledger), {
+      requests: [{
+        ...submittedRequest("prr_i4_short_phone", "acknowledged"),
+        response: { ...response, from: { name: "Records clerk", phone: "7275550100" } }
+      }]
+    });
+    expect(retried.ok).toBe(true);
+    expect(retried.projectedStatus).toBe("acknowledged");
+  });
+
   it("rejects an acknowledgement with a non-email reply address before any append", async () => {
     const ledger = new InMemoryEventLedger();
     const rejected = await importSubmittedRequests(dependencies(ledger), {
