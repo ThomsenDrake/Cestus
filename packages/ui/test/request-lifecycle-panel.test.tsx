@@ -1,5 +1,5 @@
 /** @vitest-environment jsdom */
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import type { PrrLifecycleActionResult } from "../../prr/src/recorded-lifecycle.js";
 import { buildPrrProjection } from "../../prr/src/projection.js";
@@ -40,9 +40,18 @@ describe("RequestLifecyclePanel", () => {
       }
     });
 
+    const importSubmittedRequests = vi.fn(async () => lifecycleResult({ action: "import", ok: true, approvalRequired: false }));
+    const recordAgencyResponse = vi.fn(async () => lifecycleResult({ action: "response", ok: true, approvalRequired: false }));
+    const recordFeeEstimate = vi.fn(async () => lifecycleResult({ action: "fee", ok: true, approvalRequired: false }));
+    const linkRequestEvidence = vi.fn(async () => lifecycleResult({ action: "link-evidence", ok: true, approvalRequired: false }));
+
     render(
       <RequestLifecyclePanel
         prrRequestId="prr_i4_pinellas"
+        importSubmittedRequests={importSubmittedRequests}
+        recordAgencyResponse={recordAgencyResponse}
+        recordFeeEstimate={recordFeeEstimate}
+        linkRequestEvidence={linkRequestEvidence}
         draftFeeChallenge={async () => draft}
         draftElectedOfficialEscalation={async () => draft}
         approveFeeChallenge={approveFeeChallenge}
@@ -50,6 +59,27 @@ describe("RequestLifecyclePanel", () => {
         onWorkspace={() => undefined}
       />
     );
+
+    fireEvent.change(screen.getByLabelText("Bulk import requests"), { target: { value: JSON.stringify([{ prrRequestId: "prr_i4_new" }]) } });
+    fireEvent.click(screen.getByRole("button", { name: "Import requests" }));
+    await waitFor(() => expect(importSubmittedRequests).toHaveBeenCalled());
+    fireEvent.change(screen.getByLabelText("Response subject"), { target: { value: "Received" } });
+    fireEvent.change(screen.getByLabelText("Response from"), { target: { value: "Clerk" } });
+    fireEvent.change(screen.getByLabelText("Response date"), { target: { value: "2026-03-19" } });
+    fireEvent.click(screen.getByRole("button", { name: "Record agency response" }));
+    await waitFor(() => expect(recordAgencyResponse).toHaveBeenCalled());
+    fireEvent.change(screen.getByLabelText("Fee amount"), { target: { value: "10.00" } });
+    fireEvent.click(screen.getByRole("button", { name: "Record fee estimate" }));
+    await waitFor(() => expect(recordFeeEstimate).toHaveBeenCalled());
+    fireEvent.change(screen.getByLabelText("Evidence link label"), { target: { value: "Quote" } });
+    fireEvent.change(screen.getByLabelText("Evidence link date"), { target: { value: "2026-06-01" } });
+    fireEvent.change(screen.getByLabelText("Linked evidence ids"), { target: { value: "ev_pinellas_quote" } });
+    fireEvent.click(screen.getByRole("button", { name: "Link evidence" }));
+    await waitFor(() => expect(linkRequestEvidence).toHaveBeenCalled());
+    expect(importSubmittedRequests).toHaveBeenCalledWith({ requests: [{ prrRequestId: "prr_i4_new" }] });
+    expect(recordAgencyResponse).toHaveBeenCalledWith(expect.objectContaining({ prrRequestId: "prr_i4_pinellas", subject: "Received" }));
+    expect(recordFeeEstimate).toHaveBeenCalledWith(expect.objectContaining({ prrRequestId: "prr_i4_pinellas", amountDollars: "10.00", basis: "statutory" }));
+    expect(linkRequestEvidence).toHaveBeenCalledWith(expect.objectContaining({ prrRequestId: "prr_i4_pinellas", evidenceIds: ["ev_pinellas_quote"] }));
 
     expect(screen.queryByRole("button", { name: /send/i })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Draft fee challenge" }));

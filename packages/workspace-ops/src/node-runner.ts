@@ -2,9 +2,10 @@ import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative } from "node:path";
-import { HttpHelixGraphTransport } from "../../helix-contrib/src/index.js";
+import { HttpHelixGraphTransport, type HelixGraphTransport } from "../../helix-contrib/src/index.js";
 import { FileBlobStore } from "../../ontology/src/blob-store.js";
 import { SQLiteEventLedger } from "../../ontology/src/sqlite-event-ledger.js";
+import { syncLedgerToHelix } from "../../ontology/src/helix-adapter.js";
 import {
   approveElectedOfficialEscalation,
   approveFeeChallenge,
@@ -193,7 +194,7 @@ export async function runNodeWorkspaceOperation(
       });
     }
     case "prr lifecycle":
-      return runPrrLifecycleCommand(options, layout.layout, layout.workspace);
+      return runPrrLifecycleCommand(options, layout.layout, layout.workspace, context.helixTransport);
     default:
       throw new Error(`Workspace ops command ${context.command} is not wired in the node runner.`);
   }
@@ -282,7 +283,8 @@ function parseWorkspaceOpsFlags(argv: readonly string[]): WorkspaceOpsNodeOption
 async function runPrrLifecycleCommand(
   options: WorkspaceOpsNodeOptions,
   layout: ResolvedWorkspaceLayout,
-  workspace: NonNullable<Awaited<ReturnType<typeof resolveWorkspaceLayout>>["workspace"]>
+  workspace: NonNullable<Awaited<ReturnType<typeof resolveWorkspaceLayout>>["workspace"]>,
+  helixTransport?: HelixGraphTransport
 ): Promise<WorkspaceOpsEnvelope> {
   if (options.inputPath === undefined || options.actorId === undefined || options.actorLabel === undefined) {
     return prrLifecycleBlocked(workspace, "PRR lifecycle needs an input file, actor id, and actor label.");
@@ -298,21 +300,44 @@ async function runPrrLifecycleCommand(
     return prrLifecycleBlocked(workspace, "PRR lifecycle input could not be read.");
   }
   const ledger = new SQLiteEventLedger(layout.ledgerPath);
+  const helixUrl = options.helixUrl ?? process.env.CESTUS_HELIX_URL?.trim();
+  const ownedTransport = helixTransport === undefined && helixUrl !== undefined && helixUrl.length > 0
+    ? new HttpHelixGraphTransport({ url: helixUrl, env: process.env })
+    : undefined;
+  const transport = helixTransport ?? ownedTransport;
   try {
     const result = await dispatchPrrLifecycle({
       ledger,
       actor: { id: options.actorId, kind: "human", label: options.actorLabel },
       now: new Date().toISOString()
     }, body);
+    let projectionStale = false;
+    if (transport !== undefined && result.ok && result.committedEventIds.length > 0) {
+      try {
+        await syncLedgerToHelix({
+          transport,
+          databaseName: options.helixDatabase ?? process.env.CESTUS_HELIX_DATABASE?.trim() ?? workspace.workspaceId,
+          ledger,
+          blobStore: new FileBlobStore(layout.blobRoot),
+          derivativeStore: new FileBlobStore(layout.derivativeRoot),
+          projectionRoot: layout.projectionRoot,
+          incrementalOnly: true
+        });
+      } catch {
+        projectionStale = true;
+      }
+    }
     const detail = JSON.parse(JSON.stringify({
       projectedStatus: result.projectedStatus ?? null,
       packet: result.packet ?? null,
       results: result.results ?? null,
-      diagnostic: result.diagnostic ?? null
+      diagnostic: projectionStale
+        ? { message: "The request was recorded, but the Helix projection is stale.", allowedRepairActions: ["retry the Helix sync"] }
+        : result.diagnostic ?? null
     })) as unknown;
     return createWorkspaceOpsEnvelope({
       command: "prr lifecycle",
-      status: result.ok ? "ready" : "blocked",
+      status: projectionStale ? "degraded" : result.ok ? "ready" : "blocked",
       workspace,
       payload: {
         schemaVersion: "workspace-ops.v1",
@@ -327,6 +352,7 @@ async function runPrrLifecycleCommand(
   } catch {
     return prrLifecycleBlocked(workspace, "PRR lifecycle record could not be saved.");
   } finally {
+    await ownedTransport?.close();
     ledger.close();
   }
 }

@@ -9,6 +9,10 @@ interface RequestDetailModalProps {
   readonly selectedRequest: PrrDetailModel | undefined;
   readonly onClose: () => void;
   readonly lifecycle?: {
+    readonly importSubmittedRequests: (input: unknown) => Promise<PrrLifecycleActionResult>;
+    readonly recordAgencyResponse: (input: unknown) => Promise<PrrLifecycleActionResult>;
+    readonly recordFeeEstimate: (input: unknown) => Promise<PrrLifecycleActionResult>;
+    readonly linkRequestEvidence: (input: unknown) => Promise<PrrLifecycleActionResult>;
     readonly draftFeeChallenge: (prrRequestId: string) => Promise<PrrLifecycleActionResult>;
     readonly draftElectedOfficialEscalation: (prrRequestId: string) => Promise<PrrLifecycleActionResult>;
     readonly approveFeeChallenge: (prrRequestId: string, draftId: string) => Promise<PrrLifecycleActionResult>;
@@ -126,6 +130,10 @@ export function RequestDetailModal({ selectedRequest, onClose, lifecycle }: Requ
               {lifecycle === undefined ? null : (
                 <RequestLifecyclePanel
                   prrRequestId={selectedRequest.prrRequestId}
+                  importSubmittedRequests={lifecycle.importSubmittedRequests}
+                  recordAgencyResponse={lifecycle.recordAgencyResponse}
+                  recordFeeEstimate={lifecycle.recordFeeEstimate}
+                  linkRequestEvidence={lifecycle.linkRequestEvidence}
                   draftFeeChallenge={() => lifecycle.draftFeeChallenge(selectedRequest.prrRequestId)}
                   draftElectedOfficialEscalation={() => lifecycle.draftElectedOfficialEscalation(selectedRequest.prrRequestId)}
                   approveFeeChallenge={(draftId) => lifecycle.approveFeeChallenge(selectedRequest.prrRequestId, draftId)}

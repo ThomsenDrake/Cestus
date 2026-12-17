@@ -1,4 +1,6 @@
+import { acceptedKnowledgeSource } from "../../ontology/src/accepted-knowledge-source.js";
 import { actorRefSchema, validateKnowledgeEvent, type AppendableKnowledgeEvent, type KnowledgeEvent } from "../../ontology/src/contracts.js";
+import { buildGraphProjection } from "../../ontology/src/graph-projection.js";
 import type { EventLedger } from "../../ontology/src/event-ledger.js";
 import { evaluateLegalEscalationGate, type CitedRule } from "./deadlines.js";
 import type { ActorRef } from "./draft-events.js";
@@ -161,14 +163,15 @@ export async function recordFeeEstimate(
   dependencies: RecordedLifecycleDependencies,
   input: unknown
 ): Promise<PrrLifecycleActionResult> {
+  const committed: string[] = [];
   try {
     requireHuman(dependencies);
     const fee = readFee(input);
     const requestId = readRequestId(record(input), "prrRequestId");
-    const committed = await appendFee(dependencies, requestId, fee);
+    await appendFee(dependencies, requestId, fee, committed);
     return finish(dependencies, "fee", true, committed, false);
   } catch (error) {
-    return rejected(dependencies, "fee", error);
+    return finish(dependencies, "fee", false, committed, false, failureDiagnostic(error));
   }
 }
 
@@ -190,6 +193,7 @@ export async function recordStatusTransition(
   dependencies: RecordedLifecycleDependencies,
   input: unknown
 ): Promise<PrrLifecycleActionResult> {
+  const committed: string[] = [];
   try {
     requireHuman(dependencies);
     const body = record(input);
@@ -202,55 +206,52 @@ export async function recordStatusTransition(
       ]);
     }
     await requireCreated(dependencies, requestId);
-    if (status === "sent" && (body.response !== undefined || body.fee !== undefined || body.production !== undefined)) {
-      throw new RecordRejected("A sent transition only records the submission.", ["record the response or fee as its own action"]);
+    const response = body.response === undefined ? undefined : readResponse({ ...record(body.response), prrRequestId: requestId }, "response");
+    const fee = body.fee === undefined ? undefined : readFee({ ...record(body.fee), prrRequestId: requestId });
+    const production = body.production === undefined ? undefined : readEvidenceLink({ ...record(body.production), prrRequestId: requestId });
+    assertStatusComposable(status, {
+      response: response !== undefined,
+      fee: fee !== undefined,
+      production: production !== undefined,
+      denial: body.denial !== undefined,
+      appeal: body.appeal !== undefined,
+      closed: body.closed !== undefined
+    });
+    if (status === "appealed" && body.confirmHumanRecord !== true) {
+      throw new RecordRejected("Recording an appeal needs explicit human confirmation.", ["set confirmHumanRecord to true"]);
     }
-    if (status === "acknowledged" && body.response === undefined) {
-      throw new RecordRejected("An acknowledged request needs the agency response.", ["add the response correspondence"]);
+    await requireIngested(dependencies, [
+      ...(response?.evidenceIds ?? []),
+      ...feeEvidenceIds(fee),
+      ...(production?.evidenceIds ?? []),
+      ...(denialEvidenceId(body.denial) === undefined ? [] : [denialEvidenceId(body.denial)!])
+    ]);
+    for (const step of orderedSteps(status, {
+      sent: status === "sent",
+      response: response !== undefined,
+      fee: fee !== undefined,
+      production: production !== undefined,
+      denial: body.denial !== undefined,
+      appeal: body.appeal !== undefined,
+      closed: body.closed !== undefined
+    })) {
+      if (step === "sent") committed.push(...(await appendHistoricalSend(dependencies, requestId, body)));
+      if (step === "response" && response !== undefined) committed.push(...(await appendResponse(dependencies, response)));
+      if (step === "fee" && fee !== undefined) await appendFee(dependencies, requestId, fee, committed);
+      if (step === "production" && production !== undefined) committed.push(...(await appendEvidenceLink(dependencies, production)));
+      if (step === "denial") committed.push(...(await appendDenial(dependencies, requestId, body.denial)));
+      if (step === "appeal") committed.push(...(await appendAppeal(dependencies, requestId, body)));
+      if (step === "closed") committed.push(...(await appendClosed(dependencies, requestId, body.closed)));
     }
-    if (status === "inNegotiation" && body.fee === undefined) {
-      throw new RecordRejected("A negotiation status needs a fee estimate.", ["add the fee estimate"]);
-    }
-    if (status === "awaitingProduction" && body.production === undefined) {
-      throw new RecordRejected("Awaiting production needs linked production evidence.", ["link ingested evidence"]);
-    }
-    if (status === "denied" && body.denial === undefined) {
-      throw new RecordRejected("A denied request needs the denial record.", ["add the denial"]);
-    }
-    if (status === "appealed" && (body.appeal === undefined || body.confirmHumanRecord !== true)) {
-      throw new RecordRejected("Recording an appeal needs the appeal record and explicit human confirmation.", [
-        "add the appeal",
-        "set confirmHumanRecord to true"
+    const projected = await projectRequest(dependencies, requestId);
+    if (projected.status !== status) {
+      throw new RecordRejected(`The recorded history projects to ${projected.status}, not ${status}.`, [
+        "remove records that change the requested status"
       ]);
-    }
-    if (status === "closed" && body.closed === undefined) {
-      throw new RecordRejected("A closed request needs the closure record.", ["add the closure"]);
-    }
-    const committed: string[] = [];
-    if (status === "sent") {
-      committed.push(...(await appendHistoricalSend(dependencies, requestId, body)));
-    }
-    if (body.response !== undefined) {
-      committed.push(...(await appendResponse(dependencies, readResponse({ ...record(body.response), prrRequestId: requestId }, "response"))));
-    }
-    if (body.fee !== undefined) {
-      committed.push(...(await appendFee(dependencies, requestId, readFee({ ...record(body.fee), prrRequestId: requestId }))));
-    }
-    if (body.production !== undefined) {
-      committed.push(...(await appendEvidenceLink(dependencies, readEvidenceLink({ ...record(body.production), prrRequestId: requestId }))));
-    }
-    if (status === "denied") {
-      committed.push(...(await appendDenial(dependencies, requestId, body.denial)));
-    }
-    if (status === "appealed") {
-      committed.push(...(await appendAppeal(dependencies, requestId, body)));
-    }
-    if (status === "closed") {
-      committed.push(...(await appendClosed(dependencies, requestId, body.closed)));
     }
     return finish(dependencies, "transition", true, committed, false);
   } catch (error) {
-    return rejected(dependencies, "transition", error);
+    return finish(dependencies, "transition", false, committed, false, failureDiagnostic(error));
   }
 }
 
@@ -299,6 +300,11 @@ export async function approveFeeChallenge(
       ]);
     }
     const projection = await projectRequest(dependencies, requestId);
+    if (projection.status === "closed" && body.reopenRequest !== true) {
+      throw new RecordRejected("Approving a fee challenge does not reopen a closed request.", [
+        "reopen the request explicitly before approving the challenge"
+      ]);
+    }
     if (projection.feeEstimate?.challenged === true) {
       throw new RecordRejected("This fee estimate already has a recorded challenge.", ["review the request timeline"]);
     }
@@ -389,6 +395,15 @@ async function recordSubmittedRow(
       ]);
     }
     const pack = resolveJurisdictionPack(input.jurisdictionPack);
+    assertStatusComposable(input.status, {
+      response: input.response !== undefined,
+      fee: input.fee !== undefined,
+      production: input.production !== undefined,
+      denial: input.denial !== undefined,
+      appeal: input.appeal !== undefined,
+      closed: input.closed !== undefined
+    });
+    await requireIngested(dependencies, evidenceIdsForSubmitted(input));
     const created = await appendValidated(dependencies, input.prrRequestId, {
       type: "prr.request.created",
       version: 1,
@@ -419,30 +434,37 @@ async function recordSubmittedRow(
       }
     });
     committed.push(deadline.id);
-    const sent = await appendHistoricalSend(dependencies, input.prrRequestId, {
-      ...input,
-      subject: input.subject
-    });
-    committed.push(...sent);
-    if (input.response !== undefined) {
-      committed.push(...(await appendResponse(dependencies, { ...input.response, prrRequestId: input.prrRequestId })));
-    }
-    if (input.fee !== undefined) {
-      committed.push(...(await appendFee(dependencies, input.prrRequestId, input.fee)));
-    }
-    if (input.production !== undefined) {
-      committed.push(...(await appendEvidenceLink(dependencies, { ...input.production, prrRequestId: input.prrRequestId })));
-    }
-    if (input.status === "denied") {
-      committed.push(...(await appendDenial(dependencies, input.prrRequestId, input.denial)));
-    }
-    if (input.status === "appealed") {
-      committed.push(...(await appendAppeal(dependencies, input.prrRequestId, input)));
-    }
-    if (input.status === "closed") {
-      committed.push(...(await appendClosed(dependencies, input.prrRequestId, input.closed)));
+    for (const step of orderedSteps(input.status, {
+      sent: true,
+      response: input.response !== undefined,
+      fee: input.fee !== undefined,
+      production: input.production !== undefined,
+      denial: input.denial !== undefined,
+      appeal: input.appeal !== undefined,
+      closed: input.closed !== undefined
+    })) {
+      if (step === "sent") {
+        committed.push(...(await appendHistoricalSend(dependencies, input.prrRequestId, { ...input, subject: input.subject })));
+      }
+      if (step === "response" && input.response !== undefined) {
+        committed.push(...(await appendResponse(dependencies, { ...input.response, prrRequestId: input.prrRequestId })));
+      }
+      if (step === "fee" && input.fee !== undefined) {
+        await appendFee(dependencies, input.prrRequestId, input.fee, committed);
+      }
+      if (step === "production" && input.production !== undefined) {
+        committed.push(...(await appendEvidenceLink(dependencies, { ...input.production, prrRequestId: input.prrRequestId })));
+      }
+      if (step === "denial") committed.push(...(await appendDenial(dependencies, input.prrRequestId, input.denial)));
+      if (step === "appeal") committed.push(...(await appendAppeal(dependencies, input.prrRequestId, input)));
+      if (step === "closed") committed.push(...(await appendClosed(dependencies, input.prrRequestId, input.closed)));
     }
     const projected = await projectRequest(dependencies, input.prrRequestId);
+    if (projected.status !== input.status) {
+      throw new RecordRejected(`The recorded history projects to ${projected.status}, not ${input.status}.`, [
+        "remove records that change the requested status"
+      ]);
+    }
     return {
       ok: true,
       prrRequestId: input.prrRequestId,
@@ -544,15 +566,15 @@ async function appendResponse(
 async function appendFee(
   dependencies: RecordedLifecycleDependencies,
   requestId: string,
-  fee: FeeInput
-): Promise<string[]> {
+  fee: FeeInput,
+  committed: string[]
+): Promise<void> {
   await requireCreated(dependencies, requestId);
-  const committed: string[] = [];
+  const evidenceIds = uniqueIds([...(fee.evidenceIds ?? []), ...(fee.sourceEvidenceId === undefined ? [] : [fee.sourceEvidenceId])]);
+  await requireIngested(dependencies, [...evidenceIds, ...(fee.correspondence?.evidenceIds ?? [])]);
   if (fee.correspondence !== undefined) {
     committed.push(...(await appendResponse(dependencies, { ...fee.correspondence, prrRequestId: requestId })));
   }
-  const evidenceIds = uniqueIds([...(fee.evidenceIds ?? []), ...(fee.sourceEvidenceId === undefined ? [] : [fee.sourceEvidenceId])]);
-  await requireIngested(dependencies, evidenceIds);
   const created = (await dependencies.ledger.readStream(requestId)).find((event) => event.type === "prr.request.created");
   const estimated = await appendValidated(dependencies, requestId, {
     type: "prr.fee.estimated",
@@ -582,7 +604,6 @@ async function appendFee(
     }
   });
   committed.push(estimated.id);
-  return committed;
 }
 
 async function appendEvidenceLink(
@@ -763,7 +784,7 @@ async function buildEscalationPacket(
   if (!allowed.has(request.agencyKind)) {
     throw new RecordRejected("The agency kind does not match the request regime.", ["choose an agency kind for this jurisdiction"]);
   }
-  const evidenceIds = linkedEvidenceIds(request);
+  const evidenceIds = ingestedIds(events, linkedEvidenceIds(events, requestId));
   const facts = acceptedFacts(events, new Set(evidenceIds));
   let corpus: InvestigativeCorpus;
   try {
@@ -776,22 +797,26 @@ async function buildEscalationPacket(
   }
   const posture = trackNegotiation(corpus.correspondence, corpus.asOf);
   const memo = federal ? foiaOversight(corpus, posture) : floridaOversight(corpus, posture);
-  const office = memo.offices.find((item) => /commission/i.test(item.office))
-    ?? memo.offices.find((item) => /congress|committee/i.test(item.office))
-    ?? memo.offices[0];
-  if (office === undefined) {
+  const office = federal
+    ? memo.offices.find((item) => /congressional/i.test(item.office))
+    : memo.offices.find((item) => /commission/i.test(item.office))
+      ?? memo.offices.find((item) => /congress|committee/i.test(item.office));
+  const selectedOffice = office ?? memo.offices[0];
+  if (selectedOffice === undefined) {
     throw new RecordRejected("The regime did not provide an oversight office.", ["review the jurisdiction pack"]);
   }
   const citations = citationsFor(pack, federal ? "appeal" : "enforcement");
   const chronology = projection.timelineForRequest(requestId)
-    .map((entry) => `${entry.occurredAt.slice(0, 10)} ${entry.type}`)
+    .map((entry) => ({ entry, occurredOn: occurrenceStamp(entry) }))
+    .sort((left, right) => left.occurredOn.localeCompare(right.occurredOn) || left.entry.eventId.localeCompare(right.entry.eventId))
+    .map((item) => `${item.occurredOn.slice(0, 10)} ${item.entry.type}`)
     .join("\n");
   const body = [
     "Draft elected-official escalation for human review. It has not been sent.",
-    office.draftOutreach,
-    `Office: ${office.office}`,
-    `Authority: ${office.authority}`,
-    `Limit: ${office.limit}`,
+    selectedOffice.draftOutreach,
+    `Office: ${selectedOffice.office}`,
+    `Authority: ${selectedOffice.authority}`,
+    `Limit: ${selectedOffice.limit}`,
     "Request history:",
     chronology.length === 0 ? "No PRR history is recorded." : chronology,
     factLines(facts),
@@ -802,7 +827,7 @@ async function buildEscalationPacket(
     packetKind: "elected-official-escalation",
     prrRequestId: requestId,
     title: "Elected-official escalation draft",
-    addressee: office.office,
+    addressee: selectedOffice.office,
     body,
     citations,
     evidenceIds,
@@ -951,6 +976,16 @@ function feeQuoteFromRequest(request: PrrRequestReadModel, evidenceIds: readonly
 }
 
 function acceptedFacts(events: readonly KnowledgeEvent[], evidenceIds: ReadonlySet<string>): AcceptedFact[] {
+  const facts = [...legacyAcceptedFacts(events, evidenceIds), ...knowledgeAcceptedFacts(events, evidenceIds)];
+  const seen = new Set<string>();
+  return facts.filter((fact) => {
+    if (seen.has(fact.assertionId)) return false;
+    seen.add(fact.assertionId);
+    return true;
+  }).sort((left, right) => left.assertionId.localeCompare(right.assertionId));
+}
+
+function legacyAcceptedFacts(events: readonly KnowledgeEvent[], evidenceIds: ReadonlySet<string>): AcceptedFact[] {
   const proposed = new Map<string, KnowledgeEvent & { type: "assertion.proposed" }>();
   for (const event of events) {
     if (event.type === "assertion.proposed") {
@@ -980,7 +1015,28 @@ function acceptedFacts(events: readonly KnowledgeEvent[], evidenceIds: ReadonlyS
       acceptedEventId: event.id
     });
   }
-  return facts.sort((left, right) => left.assertionId.localeCompare(right.assertionId));
+  return facts;
+}
+
+function knowledgeAcceptedFacts(events: readonly KnowledgeEvent[], evidenceIds: ReadonlySet<string>): AcceptedFact[] {
+  const graph = buildGraphProjection(events);
+  const facts: AcceptedFact[] = [];
+  for (const proposal of graph.knowledge.proposals) {
+    if (proposal.reviewState !== "accepted") continue;
+    const source = acceptedKnowledgeSource(graph, events, proposal.assertionId);
+    if (source === undefined || !source.evidence.some((item) => evidenceIds.has(item.evidenceId))) continue;
+    const objectText = safeLine(source.safeStatement);
+    if (objectText === undefined) continue;
+    facts.push({
+      assertionId: source.assertionId,
+      evidenceId: source.evidenceId,
+      predicate: proposal.predicate,
+      objectText,
+      proposedEventId: source.proposedByEventId,
+      acceptedEventId: source.acceptedByEventId
+    });
+  }
+  return facts;
 }
 
 function factLines(facts: readonly AcceptedFact[]): string {
@@ -990,13 +1046,117 @@ function factLines(facts: readonly AcceptedFact[]): string {
   return ["Accepted ledger facts:", ...facts.map((fact) => `- ${fact.predicate}: ${fact.objectText} (${fact.evidenceId}, ${fact.acceptedEventId})`)].join("\n");
 }
 
-function linkedEvidenceIds(request: PrrRequestReadModel): string[] {
+function linkedEvidenceIds(events: readonly KnowledgeEvent[], requestId: string): string[] {
+  const ids: string[] = [];
+  for (const event of events) {
+    if (!eventMentionsRequest(event, requestId)) continue;
+    const payload = event.payload as Record<string, unknown>;
+    if (event.type === "prr.request.sent") ids.push(...stringList(payload.attachmentEvidenceIds));
+    if (event.type === "prr.correspondence.received") ids.push(...stringList(payload.evidenceIds));
+    if (event.type === "prr.denial.recorded" && typeof payload.sourceEvidenceId === "string") ids.push(payload.sourceEvidenceId);
+    if (event.type === "prr.fee.estimated") {
+      ids.push(...stringList(payload.evidenceIds));
+      if (typeof payload.sourceEvidenceId === "string") ids.push(payload.sourceEvidenceId);
+    }
+    if (event.type === "prr.production.received") ids.push(...stringList(payload.evidenceIds));
+  }
+  return uniqueIds(ids.filter((id) => /^ev_[a-zA-Z0-9_-]+$/.test(id)));
+}
+
+function ingestedIds(events: readonly KnowledgeEvent[], evidenceIds: readonly string[]): string[] {
+  return evidenceIds.filter((evidenceId) => events.some((event) => event.type === "evidence.ingested" && event.payload.evidenceId === evidenceId));
+}
+
+function eventMentionsRequest(event: KnowledgeEvent, requestId: string): boolean {
+  return event.streamId === requestId || (typeof event.payload === "object" && event.payload !== null && "prrRequestId" in event.payload && event.payload.prrRequestId === requestId);
+}
+
+function stringList(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
+}
+
+function occurrenceStamp(entry: { readonly occurredAt: string; readonly payload: unknown }): string {
+  const payload = entry.payload;
+  if (typeof payload === "object" && payload !== null) {
+    const record = payload as Record<string, unknown>;
+    for (const key of ["sentAt", "receivedAt", "filedAt", "closedAt", "detectedAt"]) {
+      if (typeof record[key] === "string") return record[key];
+    }
+  }
+  return entry.occurredAt;
+}
+
+type HistoryStep = "sent" | "response" | "fee" | "production" | "denial" | "appeal" | "closed";
+
+function orderedSteps(status: PrrStatus, present: Record<HistoryStep, boolean>): HistoryStep[] {
+  const sequence: HistoryStep[] = ["sent", "response", "fee", "production", "denial", "appeal", "closed"];
+  const terminal = terminalStep(status);
+  return [...sequence.filter((step) => present[step] && step !== terminal), terminal];
+}
+
+function terminalStep(status: PrrStatus): HistoryStep {
+  switch (status) {
+    case "acknowledged": return "response";
+    case "inNegotiation": return "fee";
+    case "awaitingProduction": return "production";
+    case "denied": return "denial";
+    case "appealed": return "appeal";
+    case "closed": return "closed";
+    default: return "sent";
+  }
+}
+
+function assertStatusComposable(status: PrrStatus, present: { response: boolean; fee: boolean; production: boolean; denial: boolean; appeal: boolean; closed: boolean }): void {
+  const later = (status === "sent" && (present.response || present.fee || present.production || present.denial || present.appeal || present.closed))
+    || (status === "acknowledged" && (present.production || present.denial || present.appeal || present.closed))
+    || (status === "inNegotiation" && (present.production || present.denial || present.appeal || present.closed))
+    || (status === "awaitingProduction" && (present.denial || present.appeal || present.closed))
+    || (status === "denied" && (present.appeal || present.closed))
+    || (status === "appealed" && present.closed);
+  if (later) {
+    throw new RecordRejected(`Those records would not leave the request ${status}.`, [
+      "record the later status as its own transition",
+      "keep only history that can precede the requested status"
+    ]);
+  }
+  if (status === "acknowledged" && !present.response) {
+    throw new RecordRejected("An acknowledged request needs the agency response.", ["add the response correspondence"]);
+  }
+  if (status === "inNegotiation" && !present.fee) {
+    throw new RecordRejected("A negotiation status needs a fee estimate.", ["add the fee estimate"]);
+  }
+  if (status === "awaitingProduction" && !present.production) {
+    throw new RecordRejected("Awaiting production needs linked production evidence.", ["link ingested evidence"]);
+  }
+  if (status === "denied" && !present.denial) {
+    throw new RecordRejected("A denied request needs the denial record.", ["add the denial"]);
+  }
+  if (status === "appealed" && !present.appeal) {
+    throw new RecordRejected("An appealed request needs the appeal record.", ["add the appeal"]);
+  }
+  if (status === "closed" && !present.closed) {
+    throw new RecordRejected("A closed request needs the closure record.", ["add the closure"]);
+  }
+}
+
+function evidenceIdsForSubmitted(input: SubmittedRow): string[] {
   return uniqueIds([
-    ...(request.feeEstimate?.evidenceIds ?? []),
-    ...(request.latestInboundCorrespondence?.evidenceIds ?? []),
-    ...(request.latestOutboundCorrespondence?.evidenceIds ?? []),
-    ...request.productionEvidenceIds
+    ...(input.response?.evidenceIds ?? []),
+    ...feeEvidenceIds(input.fee),
+    ...(input.production?.evidenceIds ?? []),
+    ...(denialEvidenceId(input.denial) === undefined ? [] : [denialEvidenceId(input.denial)!])
   ]);
+}
+
+function feeEvidenceIds(fee: FeeInput | undefined): string[] {
+  if (fee === undefined) return [];
+  return uniqueIds([...(fee.evidenceIds ?? []), ...(fee.sourceEvidenceId === undefined ? [] : [fee.sourceEvidenceId]), ...(fee.correspondence?.evidenceIds ?? [])]);
+}
+
+function denialEvidenceId(input: unknown): string | undefined {
+  if (input === undefined || input === null || typeof input !== "object" || Array.isArray(input)) return undefined;
+  const source = (input as Record<string, unknown>).sourceEvidenceId;
+  return typeof source === "string" ? source : undefined;
 }
 
 async function appendValidated<Type extends KnowledgeEvent["type"]>(
