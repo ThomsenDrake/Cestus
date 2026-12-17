@@ -15,6 +15,7 @@ import {
   linkRequestEvidence,
   recordAgencyResponse,
   recordFeeEstimate,
+  recordStatusTransition,
   type RecordedLifecycleDependencies
 } from "../src/recorded-lifecycle.js";
 import { createPrrRuntime } from "../src/runtime.js";
@@ -460,6 +461,111 @@ describe("recorded PRR lifecycle", () => {
     const draft = await draftElectedOfficialEscalation(dependencies(ledger), { prrRequestId: "prr_i4_ftc" });
     expect(draft.packet?.addressee).toBe("Congressional committee of jurisdiction");
     expect(draft.packet?.addressee).not.toMatch(/FOIA officer/);
+  });
+
+  it("rejects an unconfirmed appeal import before any ledger write and accepts the corrected retry", async () => {
+    const ledger = new InMemoryEventLedger();
+    const appeal = {
+      appealId: "appeal_pinellas",
+      correspondenceId: "corr_appeal",
+      filedAt: "2026-06-01T12:00:00.000Z"
+    };
+    const rejected = await importSubmittedRequests(dependencies(ledger), {
+      requests: [{ ...submittedRequest("prr_i4_appeal"), status: "appealed", appeal }]
+    });
+    expect(rejected.ok).toBe(false);
+    expect(rejected.committedEventIds).toEqual([]);
+    expect(await ledger.readAll()).toHaveLength(0);
+
+    const retried = await importSubmittedRequests(dependencies(ledger), {
+      requests: [{ ...submittedRequest("prr_i4_appeal"), status: "appealed", appeal, confirmHumanRecord: true }]
+    });
+    expect(retried.ok).toBe(true);
+    expect(retried.projectedStatus).toBe("appealed");
+  });
+
+  it("rejects an acknowledgement with a non-email reply address before any append", async () => {
+    const ledger = new InMemoryEventLedger();
+    const rejected = await importSubmittedRequests(dependencies(ledger), {
+      requests: [{
+        ...submittedRequest("prr_i4_bad_email", "acknowledged"),
+        response: {
+          correspondenceId: "corr_bad_email",
+          provider: "himalaya",
+          providerMessageId: "bad-email",
+          subject: "Request received",
+          from: { name: "Records clerk", email: "not-an-email" },
+          receivedAt: "2026-03-19T15:00:00.000Z"
+        }
+      }]
+    });
+    expect(rejected.ok).toBe(false);
+    expect(rejected.committedEventIds).toEqual([]);
+    expect(await ledger.readAll()).toHaveLength(0);
+  });
+
+  it("rejects a closed transition with an invalid reason before recording the reply", async () => {
+    const ledger = new InMemoryEventLedger();
+    await importSubmittedRequests(dependencies(ledger), { requests: [submittedRequest("prr_i4_close")] });
+    const rejected = await recordStatusTransition(dependencies(ledger), {
+      prrRequestId: "prr_i4_close",
+      to: "closed",
+      response: {
+        correspondenceId: "corr_close_reply",
+        provider: "himalaya",
+        providerMessageId: "close-reply",
+        subject: "Final reply",
+        from: { name: "Records clerk" },
+        receivedAt: "2026-05-20T15:00:00.000Z"
+      },
+      closed: { closedAt: "2026-06-01T12:00:00.000Z", reason: "not-a-reason" }
+    });
+    expect(rejected.ok).toBe(false);
+    expect((await ledger.readAll()).some((event) => event.type === "prr.correspondence.received")).toBe(false);
+  });
+
+  it("rejects a status that the supplied records would not project before any append", async () => {
+    const ledger = new InMemoryEventLedger();
+    const rejected = await importSubmittedRequests(dependencies(ledger), {
+      requests: [{
+        ...submittedRequest("prr_i4_status_mismatch"),
+        status: "sent",
+        response: {
+          correspondenceId: "corr_mismatch",
+          provider: "himalaya",
+          providerMessageId: "mismatch",
+          subject: "Request received",
+          from: { name: "Records clerk" },
+          receivedAt: "2026-05-06T15:00:00.000Z"
+        }
+      }]
+    });
+    expect(rejected.ok).toBe(false);
+    expect(await ledger.readAll()).toHaveLength(0);
+  });
+
+  it("refuses fee-challenge approval on a closed request even when reopen is requested", async () => {
+    const ledger = new InMemoryEventLedger();
+    const evidenceId = await ingestQuote(ledger, "ev_closed_quote", "prr_i4_closed_reopen");
+    await importSubmittedRequests(dependencies(ledger), {
+      requests: [{
+        ...submittedRequest("prr_i4_closed_reopen"),
+        status: "closed",
+        fee: { amountCents: 1000, basis: "statutory", currency: "USD", evidenceIds: [evidenceId] },
+        closed: { closedAt: "2026-06-02T12:00:00.000Z", reason: "withdrawn" }
+      }]
+    });
+    const draft = await draftFeeChallenge(dependencies(ledger), { prrRequestId: "prr_i4_closed_reopen" });
+    const approved = await approveFeeChallenge(dependencies(ledger), {
+      prrRequestId: "prr_i4_closed_reopen",
+      draftId: draft.packet?.draftId,
+      confirmApproval: true,
+      reopenRequest: true
+    });
+    expect(approved.ok).toBe(false);
+    expect(approved.committedEventIds).toEqual([]);
+    expect((await ledger.readAll()).some((event) => event.type === "prr.fee.challenged")).toBe(false);
+    expect((await ledger.readAll()).filter((event) => event.streamId === "prr_i4_closed_reopen").at(-1)?.type).toBe("prr.request.closed");
   });
 });
 

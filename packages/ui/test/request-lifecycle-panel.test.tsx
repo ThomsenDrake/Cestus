@@ -69,6 +69,8 @@ describe("RequestLifecyclePanel", () => {
     fireEvent.click(screen.getByRole("button", { name: "Record agency response" }));
     await waitFor(() => expect(recordAgencyResponse).toHaveBeenCalled());
     fireEvent.change(screen.getByLabelText("Fee amount"), { target: { value: "10.00" } });
+    fireEvent.change(screen.getByLabelText("Fee basis"), { target: { value: "line-item" } });
+    fireEvent.change(screen.getByLabelText("Fee search hours"), { target: { value: "2" } });
     fireEvent.click(screen.getByRole("button", { name: "Record fee estimate" }));
     await waitFor(() => expect(recordFeeEstimate).toHaveBeenCalled());
     fireEvent.change(screen.getByLabelText("Evidence link label"), { target: { value: "Quote" } });
@@ -78,7 +80,12 @@ describe("RequestLifecyclePanel", () => {
     await waitFor(() => expect(linkRequestEvidence).toHaveBeenCalled());
     expect(importSubmittedRequests).toHaveBeenCalledWith({ requests: [{ prrRequestId: "prr_i4_new" }] });
     expect(recordAgencyResponse).toHaveBeenCalledWith(expect.objectContaining({ prrRequestId: "prr_i4_pinellas", subject: "Received" }));
-    expect(recordFeeEstimate).toHaveBeenCalledWith(expect.objectContaining({ prrRequestId: "prr_i4_pinellas", amountDollars: "10.00", basis: "statutory" }));
+    expect(recordFeeEstimate).toHaveBeenCalledWith(expect.objectContaining({
+      prrRequestId: "prr_i4_pinellas",
+      amountDollars: "10.00",
+      basis: "line-item",
+      searchHours: 2
+    }));
     expect(linkRequestEvidence).toHaveBeenCalledWith(expect.objectContaining({ prrRequestId: "prr_i4_pinellas", evidenceIds: ["ev_pinellas_quote"] }));
 
     expect(screen.queryByRole("button", { name: /send/i })).not.toBeInTheDocument();
