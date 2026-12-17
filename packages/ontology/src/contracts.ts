@@ -3151,6 +3151,44 @@ const sensitiveOptInSchema = z.object({
   rationale: secretSafeTextSchema
 }).strict();
 
+const reportExportChecklistOptInSchema = z.object({
+  evidenceId: z.string().regex(/^ev_[a-zA-Z0-9_-]+$/),
+  category: z.enum([
+    "private",
+    "source-identity",
+    "credential-risk",
+    "export-restricted",
+    "other-unsafe",
+    "quarantine",
+    "tombstoned"
+  ]),
+  approvalId: z.enum([
+    "human-approve-private-evidence-inclusion",
+    "human-approve-source-identity-inclusion",
+    "human-approve-credential-risk-inclusion",
+    "human-approve-export-restricted-inclusion",
+    "human-approve-other-unsafe-evidence-inclusion",
+    "human-affirm-public-safe-eligibility",
+    "governance-classification-required-before-preview",
+    "quarantine-release-unavailable-in-preview",
+    "tombstone-reversal-unavailable-in-preview"
+  ]),
+  rationale: secretSafeTextSchema
+}).strict();
+
+const reportExportChecklistRecordedPayloadSchema = z.object({
+  checklistId: z.string().regex(/^chk_[a-zA-Z0-9_-]+$/),
+  packetHash: z.string().regex(/^sha256:[a-f0-9]{64}$/),
+  runId: z.string().regex(/^run_[a-zA-Z0-9_-]+$/),
+  taskId: z.string().regex(/^task_[a-zA-Z0-9_-]+$/),
+  signedBy: z.string().min(3),
+  redactionAttested: z.literal(true),
+  publicationApproved: z.literal(true),
+  includedEvidenceIds: z.array(z.string().regex(/^ev_[a-zA-Z0-9_-]+$/)).min(1),
+  sensitiveOptIns: z.array(reportExportChecklistOptInSchema),
+  statement: secretSafeTextSchema
+}).strict();
+
 const exportGeneratedPayloadSchema = z.object({
   exportId: z.string().regex(/^exp_[a-zA-Z0-9_-]+$/),
   generatedBy: z.string().min(3),
@@ -3704,6 +3742,7 @@ export const payloadSchemas = {
   "network.exposure.disabled": networkExposureDisabledPayloadSchema,
   "device.session.approved": deviceSessionApprovedPayloadSchema,
   "device.session.revoked": deviceSessionRevokedPayloadSchema,
+  "report.export.checklist.recorded": reportExportChecklistRecordedPayloadSchema,
   "export.generated": exportGeneratedPayloadSchema,
   "report.generated": reportGeneratedPayloadSchema,
   "incident.recorded": incidentRecordedPayloadSchema,
@@ -4528,6 +4567,19 @@ export const eventContracts = {
     agentGuidance: "Use to remove session access in projections while preserving the prior approval history.",
     invariants: ["sessionId is required", "revokedBy is required", "reason must be secret-safe"]
   },
+  "report.export.checklist.recorded": {
+    type: "report.export.checklist.recorded",
+    version: 1,
+    description: "Records a human signature that redaction review is complete and publication of one exact report packet is approved.",
+    agentGuidance: "Append this only after a person attests redaction and publication for the exact packet hash. Recording the checklist does not send, publish, or generate the export artifact.",
+    invariants: [
+      "context actor must be human",
+      "signedBy matches the human actor",
+      "redaction attestation and publication approval are both explicit",
+      "packetHash binds the exact local report packet",
+      "the checklist is not a substitute for later governance revalidation"
+    ]
+  },
   "export.generated": {
     type: "export.generated",
     version: 1,
@@ -4748,7 +4800,8 @@ const alwaysHumanGatedEventTypes = new Set<KnowledgeEventType>([
   "prr.scope.narrowing.accepted",
   "prr.appeal.created",
   "prr.stalling.confirmed",
-  "prr.legal-escalation.confirmed"
+  "prr.legal-escalation.confirmed",
+  "report.export.checklist.recorded"
 ]);
 
 function hasSensitiveOptIns(payload: unknown): boolean {
@@ -5046,6 +5099,24 @@ const rawKnowledgeEventSchema = knowledgeEventBaseSchema
         message: "human-gated events require a human context actor",
         path: ["context", "actor", "kind"]
       });
+    }
+
+    if (event.type === "report.export.checklist.recorded") {
+      const checklist = payload.data as z.infer<typeof reportExportChecklistRecordedPayloadSchema>;
+      if (event.streamId !== `report_export_checklist_${checklist.checklistId}`) {
+        ctx.addIssue({
+          code: "custom",
+          message: "report export checklist stream must match the checklist id",
+          path: ["streamId"]
+        });
+      }
+      if (checklist.signedBy !== event.context.actor.id) {
+        ctx.addIssue({
+          code: "custom",
+          message: "report export checklist signer must match the human actor",
+          path: ["payload", "signedBy"]
+        });
+      }
     }
 
     if (event.type === "agent.provider.mounted-authorized.v1" &&
