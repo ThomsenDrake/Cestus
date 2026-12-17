@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react";
 import { governanceTags, type GovernanceTag } from "../../../ontology/src/governance-policy.js";
+import { ReportExportPreview } from "./ReportExportPreview.js";
 import type {
   AppendGovernanceReviewInput,
   GovernanceReviewDto
@@ -147,6 +148,7 @@ export function GovernanceReview({ review, onAppendReview }: GovernanceReviewPro
         )}
         {appended ? <p role="status" className="text-base text-[var(--signal-cyan)] sm:text-sm">Governance review appended without replacing the original event.</p> : null}
       </form>
+      <ReportExportPreview />
     </section>
   );
 }
