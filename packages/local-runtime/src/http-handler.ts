@@ -55,6 +55,9 @@ import {
   createSqlitePrrRuntime,
   type ResidentIdentityBootstrapExecutor
 } from "./runtime-factory.js";
+// report-export-routes:start
+import { registerReportExportRoutes } from "./report-export-http-routes.js";
+// report-export-routes:end
 // prr-lifecycle-routes:start
 import { handlePrrLifecycleRoute } from "./prr-lifecycle-routes.js";
 // prr-lifecycle-routes:end
@@ -442,6 +445,21 @@ export function createLocalRuntimeHttpHandler(
       });
     }
 
+    // report-export-routes:start
+    const reportExportResponse = await registerReportExportRoutes({
+      ledger: handle.ledger,
+      actor: input.actor,
+      syncAfterCommit: syncWorkspace === undefined || humanMountResolver === undefined
+        ? undefined
+        : async () => {
+          const mount = await humanMountResolver.resolve({});
+          return mount.ok ? syncWorkspace(mount.workspace) : undefined;
+        }
+    })(request);
+    if (reportExportResponse !== undefined) {
+      return reportExportResponse;
+    }
+    // report-export-routes:end
     // prr-lifecycle-routes:start
     const prrLifecycleResponse = await handlePrrLifecycleRoute({
       request,

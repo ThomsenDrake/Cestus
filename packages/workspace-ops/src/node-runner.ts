@@ -39,6 +39,7 @@ import {
   type WorkspaceOpsEnvelope
 } from "./index.js";
 import { NodeWorkspaceFileSystem } from "./filesystem.js";
+import { executeWorkspaceReportExport } from "./report-export-command.js";
 
 interface WorkspaceOpsNodeOptions {
   readonly root: string;
@@ -49,8 +50,16 @@ interface WorkspaceOpsNodeOptions {
   readonly helixUrl?: string;
   readonly helixDatabase?: string;
   readonly inputPath?: string;
+  readonly packetPath?: string;
+  readonly outDir?: string;
+  readonly checklistId?: string;
+  readonly statement?: string;
   readonly actorId?: string;
   readonly actorLabel?: string;
+  readonly optInsPath?: string;
+  readonly attestRedaction?: boolean;
+  readonly approvePublication?: boolean;
+  readonly overwrite?: boolean;
 }
 
 interface StoredEventRow {
@@ -193,6 +202,22 @@ export async function runNodeWorkspaceOperation(
         backupManifest: await readBackupManifestIfProvided(options, fileSystem)
       });
     }
+    case "report export": {
+      return executeWorkspaceReportExport({
+        ledgerPath: layout.layout.ledgerPath,
+        workspace: layout.workspace,
+        attestRedaction: options.attestRedaction === true,
+        approvePublication: options.approvePublication === true,
+        ...(options.packetPath === undefined ? {} : { packetPath: options.packetPath }),
+        ...(options.outDir === undefined ? {} : { outDir: options.outDir }),
+        ...(options.checklistId === undefined ? {} : { checklistId: options.checklistId }),
+        ...(options.statement === undefined ? {} : { statement: options.statement }),
+        ...(options.actorId === undefined ? {} : { actorId: options.actorId }),
+        ...(options.actorLabel === undefined ? {} : { actorLabel: options.actorLabel }),
+        ...(options.optInsPath === undefined ? {} : { optInsPath: options.optInsPath }),
+        ...(options.overwrite === true ? { overwrite: true } : {})
+      });
+    }
     case "prr lifecycle":
       return runPrrLifecycleCommand(options, layout.layout, layout.workspace, context.helixTransport);
     default:
@@ -209,8 +234,16 @@ function parseWorkspaceOpsFlags(argv: readonly string[]): WorkspaceOpsNodeOption
   let helixUrl: string | undefined;
   let helixDatabase: string | undefined;
   let inputPath: string | undefined;
+  let packetPath: string | undefined;
+  let outDir: string | undefined;
+  let checklistId: string | undefined;
+  let statement: string | undefined;
   let actorId: string | undefined;
   let actorLabel: string | undefined;
+  let optInsPath: string | undefined;
+  let attestRedaction = false;
+  let approvePublication = false;
+  let overwrite = false;
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
     if (arg === "--root") {
@@ -253,6 +286,26 @@ function parseWorkspaceOpsFlags(argv: readonly string[]): WorkspaceOpsNodeOption
       index += 1;
       continue;
     }
+    if (arg === "--packet") {
+      packetPath = requiredValue(argv, index, arg);
+      index += 1;
+      continue;
+    }
+    if (arg === "--out") {
+      outDir = requiredValue(argv, index, arg);
+      index += 1;
+      continue;
+    }
+    if (arg === "--checklist-id") {
+      checklistId = requiredValue(argv, index, arg);
+      index += 1;
+      continue;
+    }
+    if (arg === "--statement") {
+      statement = requiredValue(argv, index, arg);
+      index += 1;
+      continue;
+    }
     if (arg === "--actor-id") {
       actorId = requiredValue(argv, index, arg);
       index += 1;
@@ -261,6 +314,24 @@ function parseWorkspaceOpsFlags(argv: readonly string[]): WorkspaceOpsNodeOption
     if (arg === "--actor-label") {
       actorLabel = requiredValue(argv, index, arg);
       index += 1;
+      continue;
+    }
+    if (arg === "--opt-ins") {
+      optInsPath = requiredValue(argv, index, arg);
+      index += 1;
+      continue;
+    }
+    if (arg === "--attest-redaction") {
+      attestRedaction = true;
+      continue;
+    }
+    if (arg === "--approve-publication") {
+      approvePublication = true;
+      continue;
+    }
+    if (arg === "--overwrite") {
+      overwrite = true;
+      continue;
     }
   }
   if (root === undefined) {
@@ -275,8 +346,16 @@ function parseWorkspaceOpsFlags(argv: readonly string[]): WorkspaceOpsNodeOption
     ...(helixUrl === undefined ? {} : { helixUrl }),
     ...(helixDatabase === undefined ? {} : { helixDatabase }),
     ...(inputPath === undefined ? {} : { inputPath }),
+    ...(packetPath === undefined ? {} : { packetPath }),
+    ...(outDir === undefined ? {} : { outDir }),
+    ...(checklistId === undefined ? {} : { checklistId }),
+    ...(statement === undefined ? {} : { statement }),
     ...(actorId === undefined ? {} : { actorId }),
-    ...(actorLabel === undefined ? {} : { actorLabel })
+    ...(actorLabel === undefined ? {} : { actorLabel }),
+    ...(optInsPath === undefined ? {} : { optInsPath }),
+    ...(attestRedaction ? { attestRedaction } : {}),
+    ...(approvePublication ? { approvePublication } : {}),
+    ...(overwrite ? { overwrite } : {})
   };
 }
 

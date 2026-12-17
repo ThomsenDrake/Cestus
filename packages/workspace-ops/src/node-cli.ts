@@ -11,6 +11,7 @@ const operations = {
   diagnosticsInspect: runNodeWorkspaceOperation,
   manifestExport: runNodeWorkspaceOperation,
   backupCheck: runNodeWorkspaceOperation,
+  reportExport: runNodeWorkspaceOperation,
   prrLifecycle: runNodeWorkspaceOperation
 };
 
