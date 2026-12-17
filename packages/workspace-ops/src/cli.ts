@@ -15,6 +15,7 @@ export interface WorkspaceOpsCliOperations {
   readonly diagnosticsInspect?: WorkspaceOpsCliOperation;
   readonly manifestExport?: WorkspaceOpsCliOperation;
   readonly backupCheck?: WorkspaceOpsCliOperation;
+  readonly reportExport?: WorkspaceOpsCliOperation;
 }
 
 export interface WorkspaceOpsCliDependencies {
@@ -35,7 +36,8 @@ export type WorkspaceOpsCliCommand =
   | "projection rebuild"
   | "diagnostics inspect"
   | "manifest export"
-  | "backup check";
+  | "backup check"
+  | "report export";
 
 export async function runWorkspaceOpsCli(
   argv: readonly string[],
@@ -83,6 +85,7 @@ export function formatWorkspaceOpsCliUsage(executableName = "cestus-workspace"):
     "  diagnostics inspect              Inspect durable and derived diagnostics.",
     "  manifest export                  Export a secret-free workspace manifest summary.",
     "  backup check                     Check backup manifest coverage.",
+    "  report export                    Preview or write a governed report export.",
     "",
     "Options:",
     "  --help                           Show this help.",
@@ -118,6 +121,7 @@ function normalizeCommand(argv: readonly string[]):
   }
   if (first === "manifest" && second === "export") return { kind: "supported", command: "manifest export" };
   if (first === "backup" && second === "check") return { kind: "supported", command: "backup check" };
+  if (first === "report" && second === "export") return { kind: "supported", command: "report export" };
 
   return { kind: "unsupported", command: safeCommandSummary(argv) };
 }
@@ -143,6 +147,8 @@ function operationFor(
       return operations.manifestExport;
     case "backup check":
       return operations.backupCheck;
+    case "report export":
+      return operations.reportExport;
   }
 }
 
