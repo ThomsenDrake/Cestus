@@ -63,6 +63,11 @@ const previewDto = (): GovernanceExportPreviewDto => ({
 });
 
 describe("ExportPreview", () => {
+  it("can load a report packet from the governance preview", () => {
+    render(<ExportPreview preview={previewDto()} />);
+    expect(screen.getByLabelText("Load report packet")).toBeInTheDocument();
+  });
+
   it("shows public-safe defaults, exact approval names, and no export or publication action", () => {
     render(<ExportPreview preview={previewDto()} />);
 

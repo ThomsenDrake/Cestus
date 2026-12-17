@@ -38,7 +38,15 @@ export function publicReportEvents(): KnowledgeEvent[] {
         predicate: "records",
         object: "The public agenda records the meeting date.",
         confidence: 0.98,
-        reviewState: "proposed"
+        reviewState: "proposed",
+        grounding: {
+          claimKind: "documented-fact",
+          sourceActor: null,
+          asOfDate: null,
+          quote: "The council met on 4 August 2026.",
+          startUtf16: 0,
+          endUtf16: "The council met on 4 August 2026.".length
+        }
       }
     },
     {
@@ -248,7 +256,15 @@ export function piiReportEvents(): KnowledgeEvent[] {
         predicate: "records",
         object: "The filing names a residential address.",
         confidence: 0.9,
-        reviewState: "proposed"
+        reviewState: "proposed",
+        grounding: {
+          claimKind: "documented-fact",
+          sourceActor: null,
+          asOfDate: null,
+          quote: "A residential street is named in the filing.",
+          startUtf16: 0,
+          endUtf16: "A residential street is named in the filing.".length
+        }
       }
     },
     {

@@ -70,7 +70,7 @@ describe("report export HTTP routes", () => {
     expect(exported?.status).toBe(200);
     const exportedBody = JSON.parse(exported!.body);
     expect(exportedBody.publishable).toBe(true);
-    expect(exportedBody.markdown).toContain("passage: passage_report_public_001");
+    expect(exportedBody.markdown).toContain("locator: utf16:0-33");
     expect(exportedBody.html).toContain("<style>");
     expect(exportedBody.html).not.toMatch(/<script/i);
     const finalEvents = await ledger.readAll();

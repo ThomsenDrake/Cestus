@@ -14,6 +14,12 @@ export interface ReportExportChecklistSignInput {
   readonly statement: string;
 }
 
+const idleAssessment: ReportExportAssessment = {
+  status: "blocked",
+  publishable: false,
+  reasons: ["No report packet is loaded. Nothing is sent or published."]
+};
+
 export function ReportExportPreview({
   assessment,
   onSignChecklist,
@@ -23,30 +29,64 @@ export function ReportExportPreview({
   readonly onSignChecklist?: (input: ReportExportChecklistSignInput) => Promise<void> | void;
   readonly onDownload?: (format: "markdown" | "html", contents: string) => void;
 }) {
+  const [loaded, setLoaded] = useState<ReportExportAssessment | undefined>();
+  const [packet, setPacket] = useState<unknown>();
+  const [checklistId, setChecklistId] = useState("");
   const [redactionAttested, setRedactionAttested] = useState(false);
   const [publicationApproved, setPublicationApproved] = useState(false);
   const [statement, setStatement] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [signed, setSigned] = useState(false);
-  const view = assessment ?? {
-    status: "blocked" as const,
-    publishable: false,
-    reasons: ["No report packet is loaded. Nothing is sent or published."]
-  };
+  const [loadError, setLoadError] = useState<string | undefined>();
+  const view = loaded ?? assessment ?? idleAssessment;
   const publishable = view.status === "publishable" && view.publishable && view.markdown !== undefined && view.html !== undefined;
-  const canSign = onSignChecklist !== undefined && redactionAttested && publicationApproved && statement.trim().length > 0 && !submitting;
+  const checklistReady = /^chk_[a-zA-Z0-9_-]+$/.test(checklistId.trim());
+  const canSign = redactionAttested && publicationApproved && statement.trim().length > 0 && !submitting &&
+    ((packet !== undefined && checklistReady) || (packet === undefined && onSignChecklist !== undefined));
+
+  async function loadPacket(file: File | undefined) {
+    setLoadError(undefined);
+    setSigned(false);
+    if (file === undefined) return;
+    try {
+      const parsed = JSON.parse(await file.text()) as unknown;
+      setPacket(parsed);
+      setLoaded(await postReport("/api/reports/export/preview", { packet: parsed }));
+    } catch {
+      setPacket(undefined);
+      setLoaded({ status: "blocked", publishable: false, reasons: ["The report packet could not be read."] });
+    }
+  }
 
   async function sign(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!canSign || onSignChecklist === undefined) return;
+    if (!canSign) return;
     setSubmitting(true);
+    setLoadError(undefined);
     try {
-      await onSignChecklist({
-        redactionAttested: true,
-        publicationApproved: true,
-        statement: statement.trim()
-      });
-      setSigned(true);
+      if (onSignChecklist !== undefined) {
+        await onSignChecklist({
+          redactionAttested: true,
+          publicationApproved: true,
+          statement: statement.trim()
+        });
+      }
+      if (packet !== undefined) {
+        const recorded = await postReport("/api/reports/export/checklist", {
+          packet,
+          checklistId: checklistId.trim(),
+          statement: statement.trim(),
+          redactionAttested: true,
+          publicationApproved: true
+        });
+        const exported = await postReport("/api/reports/export", { packet, checklistId: checklistId.trim() });
+        setLoaded(exported.markdown !== undefined || exported.status === "blocked" ? exported : recorded);
+        setSigned(true);
+      } else {
+        setSigned(true);
+      }
+    } catch {
+      setLoadError("The report export could not be completed.");
     } finally {
       setSubmitting(false);
     }
@@ -55,7 +95,16 @@ export function ReportExportPreview({
   function download(format: "markdown" | "html") {
     if (!publishable || view.markdown === undefined || view.html === undefined) return;
     const contents = format === "markdown" ? view.markdown : view.html;
-    onDownload?.(format, contents);
+    if (onDownload !== undefined) {
+      onDownload(format, contents);
+      return;
+    }
+    const url = URL.createObjectURL(new Blob([contents], { type: format === "markdown" ? "text/markdown" : "text/html" }));
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = format === "markdown" ? "report.md" : "report.html";
+    anchor.click();
+    URL.revokeObjectURL(url);
   }
 
   return (
@@ -65,6 +114,11 @@ export function ReportExportPreview({
         <h2 className="mt-2 text-xl font-semibold text-[var(--paper-light)]">Local preview</h2>
         <p className="mt-2 text-base text-[var(--signal-amber)] sm:text-sm">Nothing is sent or published from this screen.</p>
       </header>
+
+      <label className="grid gap-1 text-base text-[var(--muted-amber)] sm:text-sm">
+        Load report packet
+        <input aria-label="Load report packet" type="file" accept="application/json,.json" onChange={(event) => void loadPacket(event.target.files?.[0])} className="text-base text-[var(--paper-light)] sm:text-sm" />
+      </label>
 
       {view.status === "blocked" ? (
         <section aria-label="Report export blocked" className="border border-[var(--signal-red)] p-3">
@@ -81,6 +135,10 @@ export function ReportExportPreview({
       )}
 
       <form aria-label="Redaction and publication checklist" onSubmit={(event) => void sign(event)} className="grid gap-3 border-t border-[var(--console-line)] pt-4">
+        <label className="grid gap-1 text-base text-[var(--muted-amber)] sm:text-sm">
+          Checklist id
+          <input aria-label="Checklist id" value={checklistId} onChange={(event) => setChecklistId(event.target.value)} className="min-h-10 border border-[var(--console-line)] bg-[var(--console-panel)] px-3 py-2 text-base text-[var(--paper-light)] sm:text-sm" />
+        </label>
         <label className="flex items-start gap-2 text-base text-[var(--paper-light)] sm:text-sm">
           <input aria-label="Redaction attested" type="checkbox" checked={redactionAttested} onChange={(event) => setRedactionAttested(event.target.checked)} />
           I attest the redaction review for this exact report.
@@ -97,6 +155,7 @@ export function ReportExportPreview({
           {submitting ? "Recording checklist" : "Record checklist"}
         </button>
         {signed ? <p role="status" className="text-base text-[var(--signal-cyan)] sm:text-sm">Checklist recorded. Download stays closed until the ledger export is publishable.</p> : null}
+        {loadError === undefined ? null : <p role="alert" className="text-base text-[var(--signal-red)] sm:text-sm">{loadError}</p>}
       </form>
 
       <div className="flex gap-3">
@@ -109,4 +168,24 @@ export function ReportExportPreview({
       </div>
     </section>
   );
+}
+
+async function postReport(path: string, body: unknown): Promise<ReportExportAssessment> {
+  const response = await fetch(path, {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { accept: "application/json", "content-type": "application/json" },
+    body: JSON.stringify(body)
+  });
+  const payload = await response.json() as Partial<ReportExportAssessment>;
+  if (payload.status !== "blocked" && payload.status !== "preview" && payload.status !== "publishable") {
+    return { status: "blocked", publishable: false, reasons: ["The report export could not be completed."] };
+  }
+  return {
+    status: payload.status,
+    publishable: payload.publishable === true,
+    reasons: Array.isArray(payload.reasons) ? payload.reasons.filter((reason): reason is string => typeof reason === "string") : [],
+    ...(typeof payload.markdown === "string" ? { markdown: payload.markdown } : {}),
+    ...(typeof payload.html === "string" ? { html: payload.html } : {})
+  };
 }

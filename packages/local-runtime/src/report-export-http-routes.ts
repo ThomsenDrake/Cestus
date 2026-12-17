@@ -44,6 +44,7 @@ const exportBodySchema = packetBodySchema.extend({
 export interface ReportExportRouteDependencies {
   readonly ledger: EventLedger;
   readonly actor: ActorRef;
+  readonly syncAfterCommit?: (() => Promise<unknown>) | undefined;
 }
 
 export function registerReportExportRoutes(
@@ -63,11 +64,12 @@ export function registerReportExportRoutes(
     if (path === "/api/reports/export/preview") {
       const parsed = packetBodySchema.safeParse(body.value);
       if (!parsed.success) return json(400, { ok: false, reasons: ["Report export requires a local report packet."] });
-      return json(200, responseBody(await previewReportExport({
+      const preview = await previewReportExport({
         ledger: dependencies.ledger,
         actor: dependencies.actor,
         packet: parsed.data.packet
-      })));
+      });
+      return json(preview.statusCode, responseBody(preview));
     }
 
     if (path === "/api/reports/export/checklist") {
@@ -85,7 +87,7 @@ export function registerReportExportRoutes(
         publicationApproved: parsed.data.publicationApproved,
         ...(parsed.data.sensitiveOptIns === undefined ? {} : { sensitiveOptIns: parsed.data.sensitiveOptIns })
       });
-      return json(recorded.statusCode, responseBody(recorded));
+      return json(recorded.statusCode, await committedBody(dependencies, recorded));
     }
 
     const parsed = exportBodySchema.safeParse(body.value);
@@ -96,8 +98,19 @@ export function registerReportExportRoutes(
       packet: parsed.data.packet,
       checklistId: parsed.data.checklistId
     });
-    return json(generated.statusCode, responseBody(generated));
+    return json(generated.statusCode, await committedBody(dependencies, generated));
   };
+}
+
+async function committedBody(
+  dependencies: ReportExportRouteDependencies,
+  result: ReportExportActionResult
+): Promise<Record<string, unknown>> {
+  const body = responseBody(result);
+  if (!result.ok || dependencies.syncAfterCommit === undefined) return body;
+  if (result.checklistEventId === undefined && result.reportEventId === undefined) return body;
+  const helixSync = await dependencies.syncAfterCommit();
+  return helixSync === undefined ? body : { ...body, helixSync };
 }
 
 function responseBody(result: ReportExportActionResult): Record<string, unknown> {

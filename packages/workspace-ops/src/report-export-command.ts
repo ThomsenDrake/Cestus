@@ -1,4 +1,4 @@
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import type { ActorRef } from "../../ontology/src/contracts.js";
@@ -32,6 +32,7 @@ export interface ExecuteWorkspaceReportExportInput {
   readonly optInsPath?: string;
   readonly attestRedaction: boolean;
   readonly approvePublication: boolean;
+  readonly overwrite?: boolean;
 }
 
 export async function executeWorkspaceReportExport(
@@ -56,6 +57,10 @@ export async function executeWorkspaceReportExport(
   }
   const optIns = await readOptIns(input.optInsPath);
   if (!optIns.ok) return envelope(input.workspace, blockedPayload([optIns.reason]));
+  if (recording) {
+    const outputProblem = await outputAvailability(input.outDir, input.overwrite === true);
+    if (outputProblem !== undefined) return envelope(input.workspace, blockedPayload([outputProblem]));
+  }
 
   const opened = await openLedger(input, recording);
   if (!opened.ok) return envelope(input.workspace, blockedPayload(["The workspace ledger could not be read."]));
@@ -94,13 +99,12 @@ export async function executeWorkspaceReportExport(
         reasons: safeReasons(recorded.evaluation.reasons)
       }, "blocked");
     }
-    const generated = await generatePublishableReportExport({
+    const generated = await previewReportExport({
       ledger: opened.ledger,
       actor: signed,
-      packet,
-      checklistId: input.checklistId!
+      packet
     });
-    if (!generated.ok || generated.evaluation.markdown === undefined || generated.evaluation.html === undefined) {
+    if (!generated.evaluation.publishable || generated.evaluation.markdown === undefined || generated.evaluation.html === undefined) {
       return envelope(input.workspace, {
         schemaVersion: "report-export.v1",
         mode: "preview",
@@ -110,19 +114,48 @@ export async function executeWorkspaceReportExport(
         ...(recorded.checklistEventId === undefined ? {} : { checklistEventId: recorded.checklistEventId })
       }, "blocked");
     }
-    await mkdir(input.outDir!, { recursive: true });
     const markdownPath = join(input.outDir!, "report.md");
     const htmlPath = join(input.outDir!, "report.html");
-    await writeFile(markdownPath, generated.evaluation.markdown);
-    await writeFile(htmlPath, generated.evaluation.html);
+    const flag = input.overwrite === true ? "w" : "wx";
+    try {
+      await writeFile(markdownPath, generated.evaluation.markdown, { flag });
+      await writeFile(htmlPath, generated.evaluation.html, { flag });
+    } catch {
+      await rm(markdownPath, { force: true });
+      await rm(htmlPath, { force: true });
+      return envelope(input.workspace, blockedPayload(["The report output path cannot be written."]));
+    }
+    const committed = await generatePublishableReportExport({
+      ledger: opened.ledger,
+      actor: signed,
+      packet,
+      checklistId: input.checklistId!
+    });
+    if (!committed.ok || committed.reportEventId === undefined) {
+      await rm(markdownPath, { force: true });
+      await rm(htmlPath, { force: true });
+      return envelope(input.workspace, {
+        schemaVersion: "report-export.v1",
+        mode: "preview",
+        publishable: false,
+        packetHash: committed.evaluation.packetHash,
+        reasons: safeReasons(committed.evaluation.reasons),
+        ...(recorded.checklistEventId === undefined ? {} : { checklistEventId: recorded.checklistEventId })
+      }, "blocked");
+    }
+    if (committed.evaluation.markdown !== undefined && committed.evaluation.html !== undefined &&
+      (committed.evaluation.markdown !== generated.evaluation.markdown || committed.evaluation.html !== generated.evaluation.html)) {
+      await writeFile(markdownPath, committed.evaluation.markdown);
+      await writeFile(htmlPath, committed.evaluation.html);
+    }
     return envelope(input.workspace, {
       schemaVersion: "report-export.v1",
       mode: "artifact",
       publishable: true,
-      packetHash: generated.evaluation.packetHash,
-      reasons: safeReasons(generated.evaluation.reasons),
+      packetHash: committed.evaluation.packetHash,
+      reasons: safeReasons(committed.evaluation.reasons),
       ...(recorded.checklistEventId === undefined ? {} : { checklistEventId: recorded.checklistEventId }),
-      ...(generated.reportEventId === undefined ? {} : { reportEventId: generated.reportEventId }),
+      ...(committed.reportEventId === undefined ? {} : { reportEventId: committed.reportEventId }),
       markdownPath: "report.md",
       htmlPath: "report.html"
     }, "ready");
@@ -130,6 +163,28 @@ export async function executeWorkspaceReportExport(
     return envelope(input.workspace, blockedPayload(["The report export could not be completed."]));
   } finally {
     opened.close();
+  }
+}
+
+async function outputAvailability(outDir: string | undefined, overwrite: boolean): Promise<string | undefined> {
+  if (outDir === undefined) return "A publishable export requires redaction attestation, publication approval, a checklist id, a statement, and --out.";
+  try {
+    const existing = await stat(outDir).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return undefined;
+      throw error;
+    });
+    if (existing !== undefined && !existing.isDirectory()) return "The report output path is not a directory.";
+    if (existing === undefined) await mkdir(outDir, { recursive: true });
+    for (const name of ["report.md", "report.html"]) {
+      const present = await stat(join(outDir, name)).then(() => true).catch((error: NodeJS.ErrnoException) => {
+        if (error.code === "ENOENT") return false;
+        throw error;
+      });
+      if (present && !overwrite) return "The report output already exists. Replacement requires an explicit overwrite.";
+    }
+    return undefined;
+  } catch {
+    return "The report output path cannot be written.";
   }
 }
 

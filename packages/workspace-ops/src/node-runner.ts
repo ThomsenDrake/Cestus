@@ -45,6 +45,7 @@ interface WorkspaceOpsNodeOptions {
   readonly optInsPath?: string;
   readonly attestRedaction?: boolean;
   readonly approvePublication?: boolean;
+  readonly overwrite?: boolean;
 }
 
 interface StoredEventRow {
@@ -199,7 +200,8 @@ export async function runNodeWorkspaceOperation(
         ...(options.statement === undefined ? {} : { statement: options.statement }),
         ...(options.actorId === undefined ? {} : { actorId: options.actorId }),
         ...(options.actorLabel === undefined ? {} : { actorLabel: options.actorLabel }),
-        ...(options.optInsPath === undefined ? {} : { optInsPath: options.optInsPath })
+        ...(options.optInsPath === undefined ? {} : { optInsPath: options.optInsPath }),
+        ...(options.overwrite === true ? { overwrite: true } : {})
       });
     }
     default:
@@ -224,6 +226,7 @@ function parseWorkspaceOpsFlags(argv: readonly string[]): WorkspaceOpsNodeOption
   let optInsPath: string | undefined;
   let attestRedaction = false;
   let approvePublication = false;
+  let overwrite = false;
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
     if (arg === "--root") {
@@ -302,6 +305,10 @@ function parseWorkspaceOpsFlags(argv: readonly string[]): WorkspaceOpsNodeOption
     }
     if (arg === "--approve-publication") {
       approvePublication = true;
+      continue;
+    }
+    if (arg === "--overwrite") {
+      overwrite = true;
     }
   }
   if (root === undefined) {
@@ -323,7 +330,8 @@ function parseWorkspaceOpsFlags(argv: readonly string[]): WorkspaceOpsNodeOption
     ...(actorLabel === undefined ? {} : { actorLabel }),
     ...(optInsPath === undefined ? {} : { optInsPath }),
     ...(attestRedaction ? { attestRedaction } : {}),
-    ...(approvePublication ? { approvePublication } : {})
+    ...(approvePublication ? { approvePublication } : {}),
+    ...(overwrite ? { overwrite } : {})
   };
 }
 

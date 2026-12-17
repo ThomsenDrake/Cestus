@@ -6,12 +6,13 @@ import type {
 } from "../../ontology/src/contracts.js";
 import type { EventLedger } from "../../ontology/src/event-ledger.js";
 import { GovernanceService } from "../../ontology/src/governance-service.js";
-import type { GovernanceTag } from "../../ontology/src/governance-policy.js";
+import { buildGovernanceProjection } from "../../ontology/src/governance-projection.js";
+import { restrictedExportTags, type GovernanceTag } from "../../ontology/src/governance-policy.js";
 import { assertSecretSafeText } from "../../ontology/src/governance-policy.js";
 import {
   evaluateReportExport,
-  governedOptInTags,
   hashReportPacket,
+  tagsForExportApproval,
   type ReportExportChecklist,
   type ReportExportEvaluation,
   type ReportExportOptIn
@@ -173,24 +174,40 @@ export async function generatePublishableReportExport(input: {
   if (!evaluation.publishable || evaluation.markdown === undefined || evaluation.html === undefined) {
     return result(409, sealed(evaluation, "blocked"));
   }
+  const currentEvents = await input.ledger.readAll();
+  const currentChecklistEvent = currentEvents.find((event): event is KnowledgeEventOf<"report.export.checklist.recorded"> =>
+    event.type === "report.export.checklist.recorded" && event.payload.checklistId === input.checklistId
+  );
+  const currentChecklist = currentChecklistEvent === undefined || currentChecklistEvent.context.actor.kind !== "human"
+    ? undefined
+    : checklistFromEvent(currentChecklistEvent);
+  const rechecked = evaluateReportExport({
+    packet: prepared.packet,
+    events: currentEvents,
+    actorId: input.actor.id,
+    ...(currentChecklist === undefined ? {} : { checklist: currentChecklist })
+  });
+  if (!rechecked.publishable || rechecked.markdown === undefined || rechecked.html === undefined || currentChecklist?.checklistEventId === undefined) {
+    return result(409, sealed(rechecked, "blocked"));
+  }
   const reportId = reportIdFor(prepared.packetHash);
-  const existing = prepared.events.find((event): event is KnowledgeEventOf<"report.generated"> =>
+  const existing = currentEvents.find((event): event is KnowledgeEventOf<"report.generated"> =>
     event.type === "report.generated" && event.payload.reportId === reportId
   );
   if (existing !== undefined) {
-    return result(200, evaluation, checklistEvent?.id, existing.id);
+    return result(200, rechecked, currentChecklist.checklistEventId, existing.id);
   }
-  const policy = latestPolicy(prepared.events);
-  if (policy === undefined || checklist?.checklistEventId === undefined) {
+  const policy = latestPolicy(currentEvents);
+  if (policy === undefined) {
     return result(409, blockedEvaluation(prepared.packetHash, ["No installed governance policy is available."]));
   }
   const includedEvidenceIds = citedEvidenceIds(prepared.packet);
-  const includedContentHashes = contentHashes(prepared.events, includedEvidenceIds);
+  const includedContentHashes = contentHashes(currentEvents, includedEvidenceIds);
   if (includedContentHashes.some((hash) => hash === undefined)) {
     return result(409, blockedEvaluation(prepared.packetHash, ["Cited evidence is missing from the governance preview."]));
   }
   const verifiedHashes = includedContentHashes.filter((hash): hash is ContentHash => hash !== undefined);
-  const sensitiveOptIns = sensitiveOptInsFor(checklist, includedEvidenceIds, input.actor.id);
+  const sensitiveOptIns = sensitiveOptInsFor(currentChecklist, includedEvidenceIds, input.actor.id, currentEvents);
   try {
     const governance = new GovernanceService({ ledger: input.ledger, actor: input.actor });
     const generated = await governance.recordReportGenerated({
@@ -200,9 +217,9 @@ export async function generatePublishableReportExport(input: {
       includedContentHashes: verifiedHashes,
       sensitiveOptIns,
       defaultPublicSafeOnly: sensitiveOptIns.length === 0,
-      causationId: checklist.checklistEventId
+      causationId: currentChecklist.checklistEventId
     });
-    return result(200, evaluation, checklist.checklistEventId, generated.id);
+    return result(200, rechecked, currentChecklist.checklistEventId, generated.id);
   } catch {
     return result(409, blockedEvaluation(prepared.packetHash, ["The publishable export was refused."]));
   }
@@ -267,23 +284,39 @@ function checklistPayloadMatches(
     event.payload.signedBy === checklist.signedBy &&
     event.context.actor.kind === "human" &&
     sameStrings(event.payload.includedEvidenceIds, checklist.includedEvidenceIds) &&
-    JSON.stringify(event.payload.sensitiveOptIns) === JSON.stringify(checklist.sensitiveOptIns);
+    sameOptIns(event.payload.sensitiveOptIns, checklist.sensitiveOptIns);
 }
 
 function sensitiveOptInsFor(
-  checklist: ReportExportChecklist | undefined,
+  checklist: ReportExportChecklist,
   evidenceIds: readonly string[],
-  actorId: string
+  actorId: string,
+  events: readonly KnowledgeEvent[]
 ): Array<{ tag: GovernanceTag; approvedBy: string; rationale: string }> {
+  const projection = buildGovernanceProjection(events);
   const optIns: Array<{ tag: GovernanceTag; approvedBy: string; rationale: string }> = [];
   for (const evidenceId of evidenceIds) {
-    const rationale = checklist?.sensitiveOptIns.find((optIn) => optIn.evidenceId === evidenceId)?.rationale
-      ?? "Human publication approval covers this evidence.";
-    for (const tag of governedOptInTags(checklist, evidenceId)) {
-      optIns.push({ tag, approvedBy: actorId, rationale });
+    const state = projection.evidenceGovernance.get(evidenceId);
+    const active = new Set<GovernanceTag>(restrictedExportTags.filter((tag) => state?.currentTags.get(tag)?.status === "active"));
+    for (const optIn of checklist.sensitiveOptIns.filter((item) => item.evidenceId === evidenceId)) {
+      for (const tag of tagsForExportApproval(optIn.approvalId)) {
+        if (!active.has(tag)) continue;
+        optIns.push({ tag, approvedBy: actorId, rationale: optIn.rationale });
+      }
     }
   }
   return optIns;
+}
+
+function sameOptIns(
+  left: readonly { evidenceId: string; category: string; approvalId: string; rationale: string }[],
+  right: readonly { evidenceId: string; category: string; approvalId: string; rationale: string }[]
+): boolean {
+  const key = (optIn: { evidenceId: string; category: string; approvalId: string; rationale: string }) =>
+    [optIn.evidenceId, optIn.category, optIn.approvalId, optIn.rationale].join("\u0000");
+  const a = left.map(key).sort();
+  const b = right.map(key).sort();
+  return a.length === b.length && a.every((value, index) => value === b[index]);
 }
 
 function latestPolicy(events: readonly KnowledgeEvent[]): { policyId: string; version: string } | undefined {
