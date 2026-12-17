@@ -360,11 +360,15 @@ const clauseIsBenignDisclaimer = (clause: string, words: string) => {
   return covered.every(Boolean);
 };
 
+const publisherRole = /\b(?:specialist|agent|model)\b/i;
 const isExemptSourceHistory = (clause: string, publishedAt: number) => {
   const tail = clause.slice(publishedAt).replace(/^\s*published\b/i, "");
   if (!sourceHistoryTail.test(tail)) return false;
   const words = wordView(tail);
-  return !(sourcedClauseActor.test(words) || firstPersonUs.test(words));
+  if (sourcedClauseActor.test(words) || firstPersonUs.test(words)) return false;
+  const byAt = words.search(/\bby\b/i);
+  // "that specialist" and "the lead specialist" are still specialist publishers.
+  return byAt < 0 || !publisherRole.test(words.slice(byAt));
 };
 
 const applyDescriptiveExemptions = (clause: string) => clause
