@@ -295,6 +295,7 @@ const denialAnchor = /\b(?:no|never|nothing|none|nobody|nowhere|neither|nor|with
 const denialStop = /^(?:and|but|except|unless|however)$/i;
 const denialCoordinator = /^(?:or)$/i;
 const denialDeterminer = /^(?:a|an|the|this|that|these|those|any|either|its|their|our|my)$/i;
+const denialBridge = /^(?:been|be|being|yet|still|previously|formally|officially)$/i;
 const embeddedDenialReversal = new RegExp(
   String.raw`(?:\b(?:not|never|no|nothing|none|nobody|nowhere|neither|nor|without)\b|n['’]t\b)(?:\s+\S+){0,10}\s+that\s+[\s\S]{0,160}?(?:\b(?:not|no|never|nothing|none|without)\b|n['’]t\b)`,
   "i"
@@ -323,18 +324,31 @@ const denialScopeEnd = (clause: string, anchorIndex: number, anchorLength: numbe
   const word = /\S+/g;
   word.lastIndex = from;
   let end = from;
+  let sawBridge = false;
+  let governedSinceCoordinator = false;
   let match: RegExpExecArray | null;
   while ((match = word.exec(clause)) !== null) {
     const token = match;
     const bare = token[0].replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "");
     if (bare.length === 0) continue;
     if (denialStop.test(bare)) return token.index;
+    if (denialBridge.test(bare)) {
+      sawBridge = true;
+      end = token.index + token[0].length;
+      if (token[0].includes(",")) return end;
+      continue;
+    }
     const governed = spans.some((span) => span.start < token.index + token[0].length && span.end > token.index);
     // A coordinated list is bare governed words, "or", and determiners.
-    // A content word, or a comma ending a "without" phrase, closes it.
+    // Passive, progressive, and temporal bridges stay inside that direct span.
+    // A content word, a second uncoordinated action after a bridge, or a comma
+    // ending a "without" phrase or a bridge, closes it.
     if (governed || denialCoordinator.test(bare) || denialDeterminer.test(bare)) {
+      if (sawBridge && governed && governedSinceCoordinator) return token.index;
       end = token.index + token[0].length;
-      if (withoutPhrase && token[0].includes(",")) return end;
+      if ((withoutPhrase || sawBridge) && token[0].includes(",")) return end;
+      if (denialCoordinator.test(bare)) governedSinceCoordinator = false;
+      else if (governed) governedSinceCoordinator = true;
       continue;
     }
     return token.index;
