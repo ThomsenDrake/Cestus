@@ -177,7 +177,9 @@ const hasAuthorityEffectUnlessInstruction = (
         bareActionContinuesPriorSubject ||
         (hasPriorClause && subject.test(priorClause) && hasPronounCompletedPassiveAction(clause, action)) ||
         (hasPriorClause && subject.test(priorClause) && /^(?:and\s+|or\s+|but\s+)?(?:was|were|is|are|has been|have been\s+)?accepted$/.test(clause.trim()) && hasUnnegatedMatch(clause, /\baccepted\b/)) ||
-        (completionMatcher(clause, subject, completionTerm) && !hasInstructionBeforeAction(clause, instructionModal, completionTerm)) ||
+        (completionMatcher(clause, subject, completionTerm) &&
+          !(/^\s*request\s+/i.test(clause) && /\brecorded\s+(?:revision|roster|snapshot|amendment|source|record|entry|entries)\b/i.test(clause) && !/\b(?:was|were|been)\s+recorded\b/i.test(clause)) &&
+          !hasInstructionBeforeAction(clause, instructionModal, completionTerm)) ||
         (actionMatcher(clause, subject, action) && !hasInstructionBeforeAction(clause, instructionModal, action))
       );
     });

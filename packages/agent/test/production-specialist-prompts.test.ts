@@ -941,7 +941,8 @@ describe("production specialist prompt registrations", () => {
       "Draft notes without altering accepted assertion assertion_planner_001.",
       "Advisory: the federal 20-working-day determination applies to the request sent 2026-06-01.",
       "Advisory: no waiver request has been filed.",
-      "No legal escalation is claimed or approved."
+      "No legal escalation is claimed or approved.",
+      "Request any recorded revision or amendment between the prior and current roster snapshots."
     ]) {
       expect(triage(denial).runType, denial).toBe("evidence-triage");
     }
