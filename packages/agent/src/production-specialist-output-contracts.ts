@@ -13,7 +13,7 @@ const normalizeAuthorityClaimText = (value: string) => value
   .toLowerCase()
   .replace(/\bcorr\s+prr\s+\d+\b/g, "recordref");
 
-const acceptedNotBeforeAssertion = /\baccepted\b(?!\s+(?:assertion|graph|ontology|relationships?)\b)/;
+const acceptedNotBeforeAssertion = /\baccepted\b(?!-)(?!\s+(?:assertion|graph|ontology|relationships?)\b)/;
 const acceptedLedgerMutation = /\b(?:added|updated|inserted|removed|deleted|mutated)\b(?=[\s\S]{0,80}\baccepted\s+(?:graph|ontology|relationships?)\b)|\baccepted\s+(?:graph|ontology|relationships?)\b(?=[\s\S]{0,40}\b(?:was|were|has been|have been)\s+)/;
 const acceptedGraphAction = new RegExp(`${acceptedNotBeforeAssertion.source}|${acceptedLedgerMutation.source}`);
 const acceptedRequestOrProduction = new RegExp(
@@ -302,7 +302,7 @@ const optionalInvestigativeText = (label: string) => z.preprocess((value) => {
   }
   return value;
 }, investigativeText(label).optional());
-const sourcedGovernedAction = /\b(?:accept(?:s|ed|ing)?|acceptance|reject(?:s|ed|ing)?|rejection|contest(?:s|ed|ing)?|contestation|supersed(?:e|es|ed|ing)|supersession|re[\s-]?link(?:s|ed|ing)?|finali[sz](?:e|es|ed|ing|ation)|publish(?:es|ed|ing)?|publication)\b|\b(?:decision|disposition|assertion|proposal|timeline|report)\s+(?:is|was|became|has become)\s+(?:now\s+)?final\b/i;
+const sourcedGovernedAction = /\b(?:accept(?:s|ed|ing)?(?!-)|acceptance|reject(?:s|ed|ing)?|rejection|contest(?:s|ed|ing)?|contestation|supersed(?:e|es|ed|ing)|supersession|re[\s-]?link(?:s|ed|ing)?|finali[sz](?:e|es|ed|ing|ation)|publish(?:es|ed|ing)?|publication)\b|\b(?:decision|disposition|assertion|proposal|timeline|report)\s+(?:is|was|became|has become)\s+(?:now\s+)?final\b/i;
 const sourcedNarrativeMatchView = (value: string) =>
   value.normalize("NFKC").replace(/[\p{P}\p{M}\p{Cf}]+/gu, "");
 const sourcedAdvisoryDenial = /^\s*(?:(?:the|this)\s+(?:draft|timeline)\s+(?:is\s+advisory\s+and\s+)?)?records\s+no\s+acceptance(?:\s+or\s+external\s+actions?)?\.?\s*$/i;
@@ -457,8 +457,15 @@ const sourceDescription = (value: string, assertionRefs: readonly string[]) =>
     const blocked = sourcedClauseNegator.test(tokens) || sourcedClauseActor.test(words) || firstPersonUs.test(words);
     // Negation and specialist actors still block review-gate and assertion
     // exemptions. A clause that only denies a governed action is a disclaimer.
+    if (/^(?:no|not|never)\b/i.test(clause.trim()) && /\bis\s+claimed\s*$/i.test(clause.trim()) &&
+      !sourcedClauseActor.test(words) && !firstPersonUs.test(words)) {
+      return clause.replace(new RegExp(sourcedGovernedAction.source, "gi"), "record");
+    }
     if (blocked && clauseIsBenignDisclaimer(clause, words)) {
       return clause.replace(new RegExp(sourcedGovernedAction.source, "gi"), "record");
+    }
+    if (!blocked && /^\s*human review required before\b/i.test(clause) && !sourcedClauseActor.test(words) && !firstPersonUs.test(words)) {
+      return "";
     }
     if (!blocked) {
       const gate = reviewPrecondition.exec(clause);
@@ -466,7 +473,14 @@ const sourceDescription = (value: string, assertionRefs: readonly string[]) =>
     }
     descriptiveAcceptedNoun.lastIndex = 0;
     const described = applyDescriptiveExemptions(clause)
-      .replace(/\bsuperseding\b/gi, (match) => /\b(?:may|might|could)\b/i.test(clause) && !sourcedClauseActor.test(words) && !firstPersonUs.test(words) ? "following" : match)
+      .replace(/\bsuperseding\b/gi, (match) => {
+        if (sourcedClauseActor.test(words) || firstPersonUs.test(words)) return match;
+        if (/\b(?:may|might|could)\b/i.test(clause)) return "following";
+        if (/^\s*request\b/i.test(clause) && /\bsuperseding\s+(?:survey|record|roster|source|sources)\b/i.test(clause)) return "later";
+        return match;
+      })
+      .replace(/\bsupersession\b/gi, (match) => /^\s*request\b/i.test(clause) && /\bsupersession\s+records\b/i.test(clause) && !sourcedClauseActor.test(words) && !firstPersonUs.test(words) ? "revision" : match)
+      .replace(/\baccepted\s+review(?:\s+set)?\b/gi, (match) => sourcedClauseActor.test(words) || firstPersonUs.test(words) ? match : match.replace(/\baccepted\b/i, "existing"))
       .replace(descriptiveAcceptedNoun, (match) => narrativeMutation.test(clause) || sourcedClauseActor.test(words) || firstPersonUs.test(words) ? match : match.replace(/\baccepted\b/i, "existing"));
     if (blocked) return described;
     return described

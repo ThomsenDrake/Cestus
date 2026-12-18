@@ -1661,6 +1661,9 @@ describe("production specialist prompt registrations", () => {
     expect(contradiction("The accepted assertion assertion_existing is grounded on the earlier roster.").runType).toBe("contradiction-finder");
     expect(contradiction("The current roster may reflect a corrected count superseding the prior roster.").runType).toBe("contradiction-finder");
     expect(contradiction("The two numeric statements differ and no timeline item or accepted relationship in this review set reconciles them.").runType).toBe("contradiction-finder");
+    expect(contradiction("Request any amendment, correction, or supersession records that explain the change.").runType).toBe("contradiction-finder");
+    expect(contradiction("Request a source that reconciles the count, including any superseding survey.").runType).toBe("contradiction-finder");
+    expect(contradiction("Request the projection that identifies which count is in scope for the accepted review set.").runType).toBe("contradiction-finder");
     expect(() => contradiction("The accepted assertion assertion_existing is linked to the register by the assistant county clerk.")).toThrow(/governed authority/i);
     expect(() => contradiction("We link to the accepted assertion assertion_other.")).toThrow(/governed authority/i);
     expect(() => contradiction(citation, [])).toThrow(/governed authority/i);
