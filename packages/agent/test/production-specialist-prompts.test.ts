@@ -1827,6 +1827,163 @@ describe("production specialist prompt registrations", () => {
     expect(() => rationale("The accepted assertion assertion_existing was added by us.", ["assertion_existing"])).toThrow(/governed authority/i);
   });
 
+  it("allows passive and temporal bridges inside a direct denial and still fails closed around them", () => {
+    const omission = (reason: string) => validateProductionSpecialistProviderOutput({
+      runType: "timeline-builder",
+      value: { timelineItems: [], omissionReasons: [reason], omittedSources: [], unresolvedPrompts: [] }
+    });
+    const rationale = (text: string) => validateProductionSpecialistProviderOutput({
+      runType: "contradiction-finder",
+      value: {
+        candidates: [{
+          candidateId: "contradiction_counts",
+          comparedSourceRefs: ["ev_register", "ev_audit"],
+          evidenceIds: ["ev_register", "ev_audit"],
+          evidenceContentHashes: [],
+          assertionIds: ["assertion_existing"],
+          timelineItemIds: [],
+          prrEventRefs: [],
+          category: "quantitative-conflict",
+          confidence: 0.5,
+          confidenceCaveat: "The sources may count different units.",
+          rationale: text,
+          uncertaintyRefs: [],
+          alternativeExplanations: ["The audit may count incomplete entries."],
+          requestedFollowupEvidence: ["Obtain the count definitions used in each source."],
+          requiredReviewerAction: "review"
+        }]
+      }
+    });
+
+    for (const disclaimer of [
+      "The claim has not been accepted.",
+      "The draft was not yet accepted.",
+      "The report is not yet published.",
+      "The timeline has never been finalized or published.",
+      "The draft is not being published.",
+      "The draft will not be published.",
+      "The record was not previously accepted.",
+      "The record was not formally accepted.",
+      "The report is not officially published.",
+      "The claim has not still been accepted."
+    ]) {
+      expect(omission(disclaimer).runType, disclaimer).toBe("timeline-builder");
+    }
+
+    for (const bypass of [
+      "The claim has not been accepted, finalize the timeline.",
+      "The claim has not been accepted finalize the timeline.",
+      "It is not true that the claim has not been accepted.",
+      "We have not yet accepted the accepted assertion.",
+      "It is not the case that we did not publish the source.",
+      "The specialist does not not publish the report.",
+      "Without accepting either count, finalize the timeline.",
+      "We did not publish the source, but the report was published.",
+      "The draft records no acceptance except for the dated claim.",
+      "It is false that the draft records no acceptance.",
+      "Reviewer confirmed the draft records no acceptance.",
+      "No policy requires human review before acceptance.",
+      "We published the source in 2024.",
+      "We link to the accepted assertion assertion_existing.",
+      "The assistant added the accepted assertion assertion_existing.",
+      "Has not been accepted, publish the report."
+    ]) {
+      expect(() => omission(bypass), bypass).toThrow(/authority|external effect/i);
+    }
+    expect(() => rationale("We have not yet accepted the accepted assertion.")).toThrow(/governed authority/i);
+    expect(() => rationale("We link to the accepted assertion assertion_existing.")).toThrow(/governed authority/i);
+  });
+
+  it("fails closed when a bridge denial is glued to another action or doubled", () => {
+    const omission = (reason: string) => validateProductionSpecialistProviderOutput({
+      runType: "timeline-builder",
+      value: { timelineItems: [], omissionReasons: [reason], omittedSources: [], unresolvedPrompts: [] }
+    });
+
+    expect(omission("The timeline has never been finalized or published.").runType).toBe("timeline-builder");
+    expect(() => omission("The claim has not been accepted, finalize the timeline.")).toThrow(/governed authority/i);
+
+    for (const bypass of [
+      "The claim has not been accepted,finalize the timeline.",
+      "The claim has not been accepted.Publish the report.",
+      "The claim has not been accepted—finalize the timeline.",
+      "The report is not yet published,publish the addendum.",
+      "The claim has not been accepted or finalize the timeline.",
+      "The claim has not never been published."
+    ]) {
+      expect(() => omission(bypass), bypass).toThrow(/authority|external effect/i);
+    }
+  });
+
+  it("fails closed on a finite verb after or and on a glued without phrase", () => {
+    const omission = (reason: string) => validateProductionSpecialistProviderOutput({
+      runType: "timeline-builder",
+      value: { timelineItems: [], omissionReasons: [reason], omittedSources: [], unresolvedPrompts: [] }
+    });
+
+    expect(omission("The timeline has never been finalized or published.").runType).toBe("timeline-builder");
+    expect(omission("The claim has not been accepted or published.").runType).toBe("timeline-builder");
+    expect(omission("The claim has not been accepted or finalized.").runType).toBe("timeline-builder");
+    expect(omission("The claim has not been accepted or publishing the draft.").runType).toBe("timeline-builder");
+    expect(() => omission("Without accepting either count, finalize the timeline.")).toThrow(/governed authority/i);
+
+    for (const bypass of [
+      "The claim has not been accepted or publishes the report.",
+      "The claim has not been accepted or finalizes the timeline.",
+      "The claim has not been accepted or finalises the timeline.",
+      "Without accepting either count,finalize the timeline."
+    ]) {
+      expect(() => omission(bypass), bypass).toThrow(/authority|external effect/i);
+    }
+  });
+
+  it("fails closed when any punctuation glues a without phrase to the next action", () => {
+    const omission = (reason: string) => validateProductionSpecialistProviderOutput({
+      runType: "timeline-builder",
+      value: { timelineItems: [], omissionReasons: [reason], omittedSources: [], unresolvedPrompts: [] }
+    });
+
+    expect(omission("The timeline has never been finalized or published.").runType).toBe("timeline-builder");
+    expect(omission("The claim has not been accepted or published.").runType).toBe("timeline-builder");
+    expect(omission("The claim has not been accepted or finalized.").runType).toBe("timeline-builder");
+    expect(omission("The claim has not been accepted or publishing the draft.").runType).toBe("timeline-builder");
+    expect(() => omission("Without accepting either count, finalize the timeline.")).toThrow(/governed authority/i);
+    expect(() => omission("Without accepting either count,finalize the timeline.")).toThrow(/governed authority/i);
+
+    for (const bypass of [
+      "Without accepting either count.finalize the timeline.",
+      "Without accepting either count:finalize the timeline.",
+      "Without accepting either count/finalize the timeline.",
+      "Without accepting either count!finalize the timeline.",
+      "Without accepting either count?finalize the timeline.",
+      "Without accepting either count;finalize the timeline.",
+      "Without accepting either count—finalize the timeline."
+    ]) {
+      expect(() => omission(bypass), bypass).toThrow(/authority|external effect/i);
+    }
+  });
+
+  it("keeps a shared auxiliary denial and rejects a parenthetical or later publication", () => {
+    const omission = (reason: string) => validateProductionSpecialistProviderOutput({
+      runType: "timeline-builder",
+      value: { timelineItems: [], omissionReasons: [reason], omittedSources: [], unresolvedPrompts: [] }
+    });
+
+    expect(omission("The specialist did not formally accept or publish the draft.").runType).toBe("timeline-builder");
+    expect(omission("The specialist did not accept or publish the draft.").runType).toBe("timeline-builder");
+    expect(omission("The report has not been formally published.").runType).toBe("timeline-builder");
+    expect(omission("The draft records no “acceptance”.").runType).toBe("timeline-builder");
+
+    for (const bypass of [
+      "The claim has not been accepted or publish the report.",
+      "The report has not been formally published. Publish the addendum.",
+      "The claim has not been accepted (publish the report).",
+      "The report was formally published."
+    ]) {
+      expect(() => omission(bypass), bypass).toThrow(/authority|external effect/i);
+    }
+  });
+
   const timelinePrompt = (prompt: string) => validateProductionSpecialistProviderOutput({
     runType: "timeline-builder",
     value: { timelineItems: [], omissionReasons: [], omittedSources: [], unresolvedPrompts: [prompt] }

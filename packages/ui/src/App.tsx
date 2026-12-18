@@ -78,6 +78,7 @@ import { RequestDetailModal } from "./requests/RequestDetailModal.js";
 import { buildPrrBuilderModel, getSelectedPrrRequest } from "./requests/request-model.js";
 import { RequestWorkspace } from "./requests/RequestWorkspace.js";
 import { RequestWorkspaceIntelligenceRail } from "./requests/RequestWorkspaceIntelligenceRail.js";
+import type { PrrLifecycleActionResult } from "../../prr/src/recorded-lifecycle.js";
 import type { PrrWorkspaceData, PrrWorkspaceViewContext } from "./requests/request-types.js";
 import { LocalWorkspaceStatus } from "./workspace/LocalWorkspaceStatus.js";
 import { CommandDashboard } from "./workspace/CommandDashboard.js";
@@ -680,6 +681,7 @@ export function App({
       </section>
     </div>
   );
+  const requestsLifecycle = lifecycleFor(requestsAdapter, setRequestsWorkspace);
   const requestsMain = renderRequestsMain({
     requestsWorkspace,
     requestsLoadState,
@@ -689,6 +691,12 @@ export function App({
     onOpenRequestDetail: () => setRequestDetailModalOpen(true),
     onSelectRequest: setSelectedPrrRequestId,
     onActiveViewChange: setRequestsViewContext,
+    ...(requestsLifecycle === undefined
+      ? {}
+      : {
+          importSubmittedRequests: requestsLifecycle.importSubmittedRequests,
+          onImportedWorkspace: requestsLifecycle.onWorkspace
+        }),
     onRetry: () => {
       setRequestsWorkspace(undefined);
       setLoadedRequestsAdapter(undefined);
@@ -1317,7 +1325,7 @@ export function App({
         <RequestDetailModal
           selectedRequest={selectedPrrModalRequest}
           onClose={() => setRequestDetailModalOpen(false)}
-          lifecycle={lifecycleFor(requestsAdapter, setRequestsWorkspace)}
+          lifecycle={requestsLifecycle}
         />
       ) : null}
     </>
@@ -1416,6 +1424,7 @@ function lifecycleFor(
     recordAgencyResponse: (input: unknown) => adapter.recordAgencyResponse(input),
     recordFeeEstimate: (input: unknown) => adapter.recordFeeEstimate(input),
     linkRequestEvidence: (input: unknown) => adapter.linkRequestEvidence(input),
+    recordStatusTransition: (input: unknown) => adapter.recordStatusTransition(input),
     draftFeeChallenge: (prrRequestId: string) => adapter.draftFeeChallenge({ prrRequestId }),
     draftElectedOfficialEscalation: (prrRequestId: string) => adapter.draftElectedOfficialEscalation({ prrRequestId }),
     approveFeeChallenge: (prrRequestId: string, draftId: string) => adapter.approveFeeChallenge({
@@ -1456,7 +1465,9 @@ function renderRequestsMain({
   onOpenRequestDetail,
   onSelectRequest,
   onActiveViewChange,
-  onRetry
+  onRetry,
+  importSubmittedRequests,
+  onImportedWorkspace
 }: {
   readonly requestsWorkspace: PrrWorkspaceData | undefined;
   readonly requestsLoadState: "idle" | "loading" | "loaded" | "error";
@@ -1467,6 +1478,8 @@ function renderRequestsMain({
   readonly onSelectRequest: (prrRequestId: string) => void;
   readonly onActiveViewChange: (context: PrrWorkspaceViewContext) => void;
   readonly onRetry: () => void;
+  readonly importSubmittedRequests?: (input: unknown) => Promise<PrrLifecycleActionResult>;
+  readonly onImportedWorkspace?: (workspace: PrrWorkspaceData) => void;
 }) {
   if (requestsWorkspace !== undefined) {
     return (
@@ -1477,6 +1490,9 @@ function renderRequestsMain({
         onOpenRequestDetail={onOpenRequestDetail}
         onSelectRequest={onSelectRequest}
         onActiveViewChange={onActiveViewChange}
+        {...(importSubmittedRequests === undefined || onImportedWorkspace === undefined
+          ? {}
+          : { importSubmittedRequests, onImportedWorkspace })}
       />
     );
   }
