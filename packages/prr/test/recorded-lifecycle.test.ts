@@ -702,6 +702,128 @@ describe("recorded PRR lifecycle", () => {
     expect((await ledger.readAll()).some((event) => event.type === "prr.fee.challenged")).toBe(false);
     expect((await ledger.readAll()).filter((event) => event.streamId === "prr_i4_closed_reopen").at(-1)?.type).toBe("prr.request.closed");
   });
+
+  it("records two agency responses and two evidence productions on one request", async () => {
+    const ledger = new InMemoryEventLedger();
+    const evidenceId = await ingestQuote(ledger, "ev_pinellas_roll", "prr_i4_roll");
+    await importSubmittedRequests(dependencies(ledger), { requests: [submittedRequest("prr_i4_roll")] });
+
+    const first = await recordAgencyResponse(dependencies(ledger), {
+      prrRequestId: "prr_i4_roll",
+      correspondenceId: "corr_roll_first",
+      provider: "himalaya",
+      providerMessageId: "roll-msg-first",
+      subject: "First agency email",
+      from: { name: "Records clerk" },
+      receivedAt: "2026-05-20T15:00:00.000Z",
+      evidenceIds: []
+    });
+    const second = await recordAgencyResponse(dependencies(ledger), {
+      prrRequestId: "prr_i4_roll",
+      correspondenceId: "corr_roll_second",
+      provider: "himalaya",
+      providerMessageId: "roll-msg-second",
+      subject: "Second agency email",
+      from: { name: "Records clerk" },
+      receivedAt: "2026-05-21T15:00:00.000Z",
+      evidenceIds: []
+    });
+    expect(first.ok).toBe(true);
+    expect(second.ok).toBe(true);
+
+    const firstLink = await linkRequestEvidence(dependencies(ledger), {
+      prrRequestId: "prr_i4_roll",
+      productionId: "prod_roll_first",
+      label: "First rolling production",
+      receivedAt: "2026-06-01T15:00:00.000Z",
+      evidenceIds: [evidenceId]
+    });
+    const secondLink = await linkRequestEvidence(dependencies(ledger), {
+      prrRequestId: "prr_i4_roll",
+      productionId: "prod_roll_second",
+      label: "Second rolling production",
+      receivedAt: "2026-06-02T15:00:00.000Z",
+      evidenceIds: [evidenceId]
+    });
+    expect(firstLink.ok).toBe(true);
+    expect(secondLink.ok).toBe(true);
+
+    const events = await ledger.readAll();
+    const responses = events.filter((event) => event.type === "prr.correspondence.received");
+    const productions = events.filter((event) => event.type === "prr.production.received");
+    expect(responses).toHaveLength(2);
+    expect(new Set(responses.map((event) => event.type === "prr.correspondence.received" ? event.payload.correspondenceId : ""))).toEqual(new Set(["corr_roll_first", "corr_roll_second"]));
+    expect(new Set(responses.map((event) => event.type === "prr.correspondence.received" ? event.payload.providerMessageId : ""))).toEqual(new Set(["roll-msg-first", "roll-msg-second"]));
+    expect(productions).toHaveLength(2);
+    expect(new Set(productions.map((event) => event.type === "prr.production.received" ? event.payload.productionId : ""))).toEqual(new Set(["prod_roll_first", "prod_roll_second"]));
+    expect(secondLink.workspace.requestDetails.find((detail) => detail.prrRequestId === "prr_i4_roll")?.productionBatches).toHaveLength(2);
+  });
+
+  it("closes a request as fulfilled and requires explicit confirmation before an appeal", async () => {
+    const ledger = new InMemoryEventLedger();
+    await importSubmittedRequests(dependencies(ledger), { requests: [submittedRequest("prr_i4_close_fulfilled")] });
+    const closed = await recordStatusTransition(dependencies(ledger), {
+      prrRequestId: "prr_i4_close_fulfilled",
+      to: "closed",
+      closed: { closedAt: "2026-06-02T12:00:00.000Z", reason: "fulfilled" }
+    });
+    expect(closed.ok).toBe(true);
+    expect(closed.autonomousSend).toBe(false);
+    expect(closed.externalEffect).toBe("none");
+    expect(closed.workspace.cards.find((card) => card.prrRequestId === "prr_i4_close_fulfilled")?.status).toBe("closed");
+    const closedEvent = (await ledger.readAll()).find((event) => event.type === "prr.request.closed");
+    expect(closedEvent?.type === "prr.request.closed" ? closedEvent.payload.reason : undefined).toBe("fulfilled");
+
+    await importSubmittedRequests(dependencies(ledger), { requests: [submittedRequest("prr_i4_appeal_gate")] });
+    const before = (await ledger.readAll()).length;
+    const unconfirmed = await recordStatusTransition(dependencies(ledger), {
+      prrRequestId: "prr_i4_appeal_gate",
+      to: "appealed",
+      appeal: {
+        appealId: "appeal_gate",
+        correspondenceId: "corr_appeal_gate",
+        filedAt: "2026-06-03T12:00:00.000Z"
+      }
+    });
+    expect(unconfirmed.ok).toBe(false);
+    expect(unconfirmed.diagnostic?.message).toMatch(/explicit human confirmation/i);
+    expect(await ledger.readAll()).toHaveLength(before);
+    expect((await ledger.readAll()).some((event) => event.type === "prr.appeal.created")).toBe(false);
+
+    const confirmed = await recordStatusTransition(dependencies(ledger), {
+      prrRequestId: "prr_i4_appeal_gate",
+      to: "appealed",
+      confirmHumanRecord: true,
+      appeal: {
+        appealId: "appeal_gate",
+        correspondenceId: "corr_appeal_gate",
+        filedAt: "2026-06-03T12:00:00.000Z"
+      }
+    });
+    expect(confirmed.ok).toBe(true);
+    expect(confirmed.autonomousSend).toBe(false);
+    expect(confirmed.workspace.cards.find((card) => card.prrRequestId === "prr_i4_appeal_gate")?.status).toBe("appealed");
+  });
+
+  it("refuses a mixed import before any request is appended", async () => {
+    const ledger = new InMemoryEventLedger();
+    const rejected = await importSubmittedRequests(dependencies(ledger), {
+      requests: [
+        submittedRequest("prr_i4_partial_ok"),
+        submittedRequest("prr_i4_partial_bad", "produced")
+      ]
+    });
+    expect(rejected.ok).toBe(false);
+    expect(rejected.diagnostic?.message).toContain("awaitingProduction");
+    expect(rejected.committedEventIds).toEqual([]);
+    expect(await ledger.readAll()).toHaveLength(0);
+
+    const retried = await importSubmittedRequests(dependencies(ledger), {
+      requests: [submittedRequest("prr_i4_partial_ok")]
+    });
+    expect(retried.ok).toBe(true);
+    expect(retried.workspace.cards.map((card) => card.prrRequestId)).toEqual(["prr_i4_partial_ok"]);
+  });
 });
 
 function context() {
