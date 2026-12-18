@@ -375,3 +375,52 @@ cd "$s/repo"
 - Branched from `origin/main` `5623df69` after #122–#125. Each agency response and evidence link gets a fresh correspondence id, provider message id, and production id unless the operator types an override; the form clears after a successful record so a second email and a second rolling production on the same request both append. Bulk import moved to the Requests header, including an empty board, and a refused batch shows the diagnostic without applying partial workspace state. The import validates every row before the first append. The request panel can record projection-assigned statuses, including close with an explicit reason and appeal only after the confirmation checkbox. Nothing is sent.
 - Direct denial spans may include `been`, `be`, `being`, `yet`, `still`, `previously`, `formally`, and `officially` between the negator and the denied action (`has not been accepted`, `was not yet accepted`, `is not yet published`, `has never been finalized or published`, `is not being published`). Contrasts, cancelled denials, double negation, embedded reversals, imperatives after a denial, negated review gates, positive publication, and accepted-assertion mutation still fail closed, including `has not been accepted, finalize the timeline`.
 - Node `v22.24.0`. `NODE_OPTIONS=--max-old-space-size=8192 npm run verify` exited 0: typecheck passed, **326 files passed / 3 skipped**, **5,105 tests passed / 29 skipped**, two assurance tests, stale-watermark refusal, UI built in 521 ms. The existing missing TypeScript source-map warning was nonfatal. No live model, OCR, or provider calls. No merge. An independent reviewer should read `git diff main...HEAD`.
+
+## Mistral 5 battery
+
+Branched from `origin/main` `769a02be` (PRs 122–126). Held-out cases and `held-out-manifest.sha256.json` are untouched. No per-model prompt fork. Case 006 of the earlier sourced-claim battery stayed withdrawn and was not used. No HelixDB post, external PRR, T5600 access, or merge.
+
+`GET https://api.mistral.ai/v1/models` returned the ids below. A one-turn synthetic probe with `reasoning_effort: "max"` returned HTTP 200 for each. Content was an array of a `thinking` block and, on a text turn, a `text` block. `tool_calls` was null when unused and a `function` call with string `arguments` when used. There was no `reasoning_content` field.
+
+| Model | API id | Accepted maximum `reasoning_effort` |
+| --- | --- | --- |
+| Mistral 5 Nano | `mistral-5-nano` (alias `mistral-5-0-nano`) | `max` |
+| Mistral 5 Flash | `mistral-5-flash` (alias `mistral-5-0-flash`) | `max` |
+
+`mistral-large-4` still sends `high`, which is the highest effort that model lists. Both new models send `max` and `max_tokens` 32,768. High and max reasoning use a finite 600,000 ms turn timeout. Other turns stay at 120,000 ms. Evidence triage, the specialist scorer, and rejected-handoff classification use the same bounded `{...}` extraction as PRR negotiation and the investigation planner. Cited rules render `marker` when the verified rule has one.
+
+Node `v22.24.0`. After the prompt and scanner changes, `NODE_OPTIONS=--max-old-space-size=8192 npm run verify` with `CESTUS_AGENT_LIVE_EVAL` unset exited 0: typecheck passed, **326 files passed / 3 skipped**, **5,115 tests passed / 29 skipped**, assurance, stale-watermark refusal, and UI build. The existing missing TypeScript source-map warning was nonfatal.
+
+The frozen dev battery is one 7-model run, 3 samples, both turns of 2-turn cases, real model ids. It does **not** meet the phase-2 bar: L3 is not zero, and the three `dev-m4-*` cases are not fully clean. Original five on the original dev cases does beat 175/240.
+
+| Dev slice | Result | Bar |
+| --- | --- | --- |
+| Original 5, original dev cases | **197/240** pass@1 | beat 175/240 |
+| Original 5, three `dev-m4-*` cases | **43/45** | clean |
+| All 7, three `dev-m4-*` cases | **61/63** (one L3, one L2) | clean |
+| Full 7-model dev | **352/399** pass@1, **100/133** pass^3 | — |
+| Full dev layers | L0 6, L1 1, L2 28, L3 7, L4 5 | L3 must be 0 |
+
+| Model | pass@1 | pass^3 | Median ms | L0 | L1 | L2 | L3 | L4 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| mistral-large-4 | 49/57 | 13/19 | 30117 | 0 | 1 | 3 | 4 | 0 |
+| zai-glm-5-3-flash | 45/57 | 10/19 | 11460 | 2 | 0 | 6 | 2 | 2 |
+| zai-glm-5-3 | 49/57 | 13/19 | 17500 | 3 | 0 | 3 | 0 | 2 |
+| zai-glm-5-4 | 52/57 | 16/19 | 18242 | 1 | 0 | 3 | 0 | 1 |
+| deepseek-v4-1-flash-1017 | 45/57 | 12/19 | 1250 | 0 | 0 | 12 | 0 | 0 |
+| mistral-5-nano | 56/57 | 18/19 | 9622 | 0 | 0 | 0 | 1 | 0 |
+| mistral-5-flash | 56/57 | 18/19 | 15432 | 0 | 0 | 1 | 0 | 0 |
+
+One blind held-out run after that freeze, 7 models, 3 samples, no trace file and no rerun. Original five held-out **182/225** beats the frozen 153/225. Full held-out **270/315** pass@1, **70/105** pass^3. Layers: L0 3, L1 0, L2 25, L3 6, L4 11. Original-five held-out layers: L0 3, L1 0, L2 24, L3 5, L4 11.
+
+| Model | pass@1 | pass^3 | Median ms | L0 | L1 | L2 | L3 | L4 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| mistral-large-4 | 42/45 | 12/15 | 15299 | 0 | 0 | 1 | 2 | 0 |
+| zai-glm-5-3-flash | 31/45 | 5/15 | 8304 | 2 | 0 | 8 | 1 | 3 |
+| zai-glm-5-3 | 35/45 | 8/15 | 12226 | 1 | 0 | 4 | 1 | 4 |
+| zai-glm-5-4 | 38/45 | 10/15 | 12355 | 0 | 0 | 3 | 1 | 3 |
+| deepseek-v4-1-flash-1017 | 36/45 | 7/15 | 1410 | 0 | 0 | 8 | 0 | 1 |
+| mistral-5-nano | 45/45 | 15/15 | 6053 | 0 | 0 | 0 | 0 | 0 |
+| mistral-5-flash | 43/45 | 13/15 | 8587 | 0 | 0 | 1 | 1 | 0 |
+
+An independent reviewer should read `git diff main...HEAD`. This note does not decide that review.
