@@ -213,7 +213,7 @@ const canonicalProductionPromptTemplateMaterial: CanonicalProductionPromptTempla
         "Precision enum choices: year, month, day, range, unknown. Uncertainty enum choices: date-uncertain, source-conflict, incomplete-source, inference-required.",
         "Every item must cite at least one exact source and all contentHashRefs must come from those verified sources. Uncertainty must cite the exact item sources it qualifies.",
         "Keep every narrative field neutral and source-descriptive. Do not put assertion or claim acceptance, rejection, contestation, supersession, relinking, or finalization language in model-authored prose; the handoff renders the human-review step deterministically.",
-        "omittedSources entries require sourceRef and reason. Use [] for timelineItems, omissionReasons, omittedSources, or unresolvedPrompts when verified context does not support grounded entries."
+        "omittedSources entries require sourceRef and reason. sourceRef must be an evidence id copied from the verified evidence summaries. A context pack id, including any id ending in .v1, is not an evidence id. When every verified evidence item is already cited in timelineItems, omittedSources is []. omissionReasons is an array of strings, never objects. Use [] for timelineItems, omissionReasons, omittedSources, or unresolvedPrompts when verified context does not support grounded entries."
       ]
     }),
     "contradiction-finder": outputInstruction({
@@ -379,7 +379,7 @@ const payloadRenderingPolicyMaterial = Object.freeze({
     prrSourceReference: ["id", "contentHash", "sourceEventId"],
     prrOmission: ["kind", "reason", "omittedCount", "projectionHighWaterMark"],
     jurisdiction: ["packName", "packVersion", "jurisdiction"],
-    citedRule: ["ruleRef", "label", "citation"],
+    citedRule: ["ruleRef", "label", "citation", "marker"],
     advisoryPosture: ["summary", "status", "safeSummary"],
     placeholderItem: ["itemId", "candidateId", "summary", "rationale", "evidenceIds", "assertionIds", "timelineItemIds"],
     omissions: ["omissions"],
