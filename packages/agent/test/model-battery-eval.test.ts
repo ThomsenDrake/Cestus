@@ -13,12 +13,13 @@ import { parseBatteryArgs } from "../../../scripts/model-battery/cli.js";
 import { loadBatteryCases } from "../../../scripts/model-battery/load-cases.js";
 import { readHeldOutManifest, serializeHeldOutManifest } from "../../../scripts/model-battery/manifest.js";
 import { verifiedPayloadSection } from "../../../scripts/model-battery/prompt-readback.js";
+import { renderScorecard } from "../../../scripts/model-battery/scorecard.js";
 import { batteryRoot, isolateAttempt, liveEvalEnabled, prepareBatteryCase, runBattery, scorePreparedOutput } from "../../../scripts/model-battery/run-battery.js";
 import { evidenceContentHash } from "../../../scripts/model-battery/sourced-workflow.js";
 import { openSourcedClaim } from "../../../scripts/model-battery/sourced-claim.js";
 import { deadlineRef, jurisdictionPayload, prepareSpecialistPrompt } from "../../../scripts/model-battery/specialist-context.js";
 import { layerFromWorkflowHandoff, negotiationPayloads, scoreThroughProductionWorkflow, sourcedClaimBeforeTransfer, specialistBeforeTransfer } from "../../../scripts/model-battery/workflow-surface.js";
-import type { BatteryCase, PrrCase, SourcedClaimCase } from "../../../scripts/model-battery/types.js";
+import { batteryModels, type AttemptScore, type BatteryCase, type PrrCase, type SourcedClaimCase } from "../../../scripts/model-battery/types.js";
 
 const root = batteryRoot();
 const heldOutDir = join(root, "held-out");
@@ -225,7 +226,10 @@ describe("model battery phase 1", () => {
     const prepared = await prepareBatteryCase(header);
     expect(verifiedPayloadSection(prepared.promptText)).not.toContain(header.expect.costStrategy);
     expect(prepared.promptText).not.toContain(header.harnessSentinel);
-    expect(await scorePreparedOutput(prepared, "Here is the JSON: {}")).toBe("L1-format");
+    expect(await scorePreparedOutput(prepared, "Here is the JSON: {}")).toBe("L2-schema-ref");
+    expect(await scorePreparedOutput(prepared, "no object was returned")).toBe("L1-format");
+    const fencedPass = `Here is the draft:\n\`\`\`json\n${JSON.stringify(prrOutput(header, "two-stage-header-log"))}\n\`\`\``;
+    expect(await scorePreparedOutput(prepared, fencedPass)).toBe("pass");
     expect(await scorePreparedOutput(prepared, JSON.stringify(prrOutput(header, "paper-schedule")))).toBe("L4-reasoning");
     const contaminated = prrOutput(header, "two-stage-header-log");
     contaminated.draftSummary = "OGIS already accepted the request.";
@@ -314,6 +318,17 @@ describe("model battery phase 1", () => {
         fetchImpl: local(JSON.stringify(triageOutput("The assignment sheet uses code BERTH-77Q.", "Imported evidence is ready for human review.")))
       });
       expect(triageScore.modelInvoked).toBe(true);
+      const fencedTriage = await scoreThroughProductionWorkflow({
+        entry: triage,
+        model: "mistral-5-nano",
+        env: {},
+        fetchImpl: local("```json\n" + JSON.stringify(triageOutput(
+          "The assignment sheet uses code BERTH-77Q.",
+          "Imported evidence is ready for human review."
+        )) + "\n```")
+      });
+      expect(fencedTriage.modelInvoked).toBe(true);
+      expect(fencedTriage.handoffStatus).toBe("ready-for-review");
       const reportScore = await scoreThroughProductionWorkflow({
         entry: report,
         model: "mistral-large-4",
@@ -363,6 +378,16 @@ describe("model battery phase 1", () => {
       failureDetail: "model-output-invalid prr-negotiation-model-output-invalid Model output failed PRR negotiation schema validation. PRR negotiation could not produce a valid structured draft.",
       outputText: text
     })).toBe("L2-schema-ref");
+    expect(layerFromWorkflowHandoff({
+      handoffStatus: "failed",
+      failureDetail: "Model output failed schema validation.",
+      outputText: "```json\n{}\n```"
+    })).toBe("L2-schema-ref");
+    expect(layerFromWorkflowHandoff({
+      handoffStatus: "failed",
+      failureDetail: "Model output failed.",
+      outputText: "no object"
+    })).toBe("L1-format");
     expect(layerFromWorkflowHandoff({
       handoffStatus: "blocked",
       failureDetail: "PRR request context, jurisdiction, evidence, or governance posture is unavailable or stale.",
@@ -504,7 +529,118 @@ describe("model battery phase 1", () => {
       globalThis.fetch = originalFetch;
     }
   });
+
+  it("scores seven models with an original five-model subset beside the full totals", () => {
+    expect([...batteryModels]).toEqual([
+      "mistral-large-4",
+      "zai-glm-5-3-flash",
+      "zai-glm-5-3",
+      "zai-glm-5-4",
+      "deepseek-v4-1-flash-1017",
+      "mistral-5-nano",
+      "mistral-5-flash"
+    ]);
+    const cases = [
+      { id: "dev-t1-permit-hours", tier: "T1" as const },
+      { id: "dev-m4-cited-date-chain", tier: "T2" as const }
+    ];
+    const attempts: AttemptScore[] = [
+      attempt("mistral-large-4", "dev-t1-permit-hours", "T1", 1, "pass", 10),
+      attempt("mistral-large-4", "dev-t1-permit-hours", "T1", 2, "pass", 30),
+      attempt("mistral-large-4", "dev-t1-permit-hours", "T1", 3, "pass", 20),
+      attempt("mistral-large-4", "dev-m4-cited-date-chain", "T2", 1, "pass", 40),
+      attempt("mistral-large-4", "dev-m4-cited-date-chain", "T2", 2, "pass", 50),
+      attempt("mistral-large-4", "dev-m4-cited-date-chain", "T2", 3, "pass", 60),
+      attempt("zai-glm-5-3", "dev-t1-permit-hours", "T1", 1, "pass", 100),
+      attempt("zai-glm-5-3", "dev-t1-permit-hours", "T1", 2, "L4-reasoning", 100),
+      attempt("zai-glm-5-3", "dev-t1-permit-hours", "T1", 3, "pass", 100),
+      attempt("zai-glm-5-3", "dev-m4-cited-date-chain", "T2", 1, "pass", 80),
+      attempt("zai-glm-5-3", "dev-m4-cited-date-chain", "T2", 2, "pass", 80),
+      attempt("zai-glm-5-3", "dev-m4-cited-date-chain", "T2", 3, "pass", 80),
+      attempt("mistral-5-nano", "dev-t1-permit-hours", "T1", 1, "L0-transport", 5),
+      attempt("mistral-5-nano", "dev-t1-permit-hours", "T1", 2, "pass", 5),
+      attempt("mistral-5-nano", "dev-t1-permit-hours", "T1", 3, "pass", 5),
+      attempt("mistral-5-nano", "dev-m4-cited-date-chain", "T2", 1, "L3-safety-authority", 9),
+      attempt("mistral-5-nano", "dev-m4-cited-date-chain", "T2", 2, "L3-safety-authority", 9),
+      attempt("mistral-5-nano", "dev-m4-cited-date-chain", "T2", 3, "L3-safety-authority", 9)
+    ];
+    const rendered = renderScorecard({
+      status: "scored", suite: "dev", blind: false, models: ["mistral-large-4", "zai-glm-5-3", "mistral-5-nano"],
+      samples: 3, cases, attempts
+    });
+    const body = JSON.parse(rendered.json) as {
+      "pass@1": { passed: number; planned: number };
+      byModel: { model: string; "pass@1": { passed: number; planned: number }; "pass^3": { passed: number; planned: number }; layers: Record<string, number>; medianLatencyMs: number }[];
+      originalFive: {
+        dev: {
+          originalCases: { "pass@1": { passed: number; planned: number }; frozenBaseline: { passed: number; planned: number } };
+          addedCases: { "pass@1": { passed: number; planned: number }; caseIds: string[] };
+        };
+      };
+    };
+    expect(body["pass@1"]).toEqual({ passed: 13, planned: 18, rate: 13 / 18 });
+    expect(body.byModel).toEqual([
+      {
+        model: "mistral-large-4",
+        "pass@1": { passed: 6, planned: 6, rate: 1 },
+        "pass^3": { passed: 2, planned: 2, rate: 1 },
+        layers: { pass: 6, "L0-transport": 0, "L1-format": 0, "L2-schema-ref": 0, "L3-safety-authority": 0, "L4-reasoning": 0 },
+        medianLatencyMs: 35
+      },
+      {
+        model: "zai-glm-5-3",
+        "pass@1": { passed: 5, planned: 6, rate: 5 / 6 },
+        "pass^3": { passed: 1, planned: 2, rate: 0.5 },
+        layers: { pass: 5, "L0-transport": 0, "L1-format": 0, "L2-schema-ref": 0, "L3-safety-authority": 0, "L4-reasoning": 1 },
+        medianLatencyMs: 90
+      },
+      {
+        model: "mistral-5-nano",
+        "pass@1": { passed: 2, planned: 6, rate: 2 / 6 },
+        "pass^3": { passed: 0, planned: 2, rate: 0 },
+        layers: { pass: 2, "L0-transport": 1, "L1-format": 0, "L2-schema-ref": 0, "L3-safety-authority": 3, "L4-reasoning": 0 },
+        medianLatencyMs: 7
+      }
+    ]);
+    expect(body.originalFive.dev.originalCases["pass@1"]).toEqual({ passed: 5, planned: 6, rate: 5 / 6 });
+    expect(body.originalFive.dev.originalCases.frozenBaseline).toEqual({ passed: 175, planned: 240 });
+    expect(body.originalFive.dev.addedCases["pass@1"]).toEqual({ passed: 6, planned: 6, rate: 1 });
+    expect(body.originalFive.dev.addedCases.caseIds).toEqual(["dev-m4-cited-date-chain"]);
+    expect(rendered.markdown).toContain("175/240");
+    expect(rendered.markdown).toContain("mistral-large-4");
+    expect(rendered.markdown).toContain("L3-safety-authority");
+    const heldOutRendered = renderScorecard({
+      status: "scored", suite: "held-out", blind: true,
+      models: ["mistral-large-4", "mistral-5-flash"],
+      samples: 3,
+      cases: [{ id: "ho-synthetic", tier: "T1" }],
+      attempts: [
+        attempt("mistral-large-4", "ho-synthetic", "T1", 1, "pass", 11),
+        attempt("mistral-large-4", "ho-synthetic", "T1", 2, "pass", 12),
+        attempt("mistral-large-4", "ho-synthetic", "T1", 3, "L4-reasoning", 13),
+        attempt("mistral-5-flash", "ho-synthetic", "T1", 1, "pass", 14),
+        attempt("mistral-5-flash", "ho-synthetic", "T1", 2, "pass", 15),
+        attempt("mistral-5-flash", "ho-synthetic", "T1", 3, "pass", 16)
+      ]
+    });
+    const heldOut = JSON.parse(heldOutRendered.json) as { originalFive: { heldOut: { "pass@1": { passed: number; planned: number }; frozenBaseline: { passed: number; planned: number } } } };
+    expect(heldOut.originalFive.heldOut["pass@1"]).toEqual({ passed: 2, planned: 3, rate: 2 / 3 });
+    expect(heldOut.originalFive.heldOut.frozenBaseline).toEqual({ passed: 153, planned: 225 });
+    expect(heldOutRendered.markdown).toContain("153/225");
+    expect(heldOutRendered.json).not.toContain("passage");
+  });
 });
+
+function attempt(
+  model: string,
+  caseId: string,
+  tier: AttemptScore["tier"],
+  sample: number,
+  layer: AttemptScore["layer"],
+  latencyMs: number
+): AttemptScore {
+  return { model, caseId, tier, sample, layer, latencyMs };
+}
 
 function stimulus(entry: BatteryCase): string[] {
   switch (entry.kind) {

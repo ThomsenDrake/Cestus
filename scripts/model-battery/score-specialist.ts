@@ -1,3 +1,4 @@
+import { boundedJsonObject } from "../../packages/agent/src/bounded-json.js";
 import { specialistOutputCrossContaminated } from "../../packages/agent/src/investigative-specialist-tools.js";
 import { validateProductionSpecialistProviderOutput } from "../../packages/agent/src/production-specialist-output-contracts.js";
 import { providerByteTransferDescriptor } from "../../packages/agent/src/adapters/provider-byte-transfer.js";
@@ -13,11 +14,11 @@ export async function scoreSpecialistText(
   outputText: string,
   sourced?: PreparedSourcedWorkflow
 ): Promise<FailureLayer> {
-  const trimmed = outputText.trim();
-  if (!trimmed.startsWith("{")) return classifyFailure({ format: true });
+  const extracted = boundedJsonObject(outputText.trim());
+  if (!extracted.startsWith("{")) return classifyFailure({ format: true });
   let parsed: unknown;
   try {
-    parsed = JSON.parse(trimmed);
+    parsed = JSON.parse(extracted);
   } catch {
     return classifyFailure({ format: true });
   }

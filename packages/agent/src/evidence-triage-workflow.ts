@@ -1,6 +1,7 @@
 import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
 import { z } from "zod";
+import { boundedJsonObject } from "./bounded-json.js";
 import { providerParseExecuteDescriptor } from "./adapters/provider-byte-transfer.js";
 import { serializeContextPackPayload } from "./context-packs.js";
 import { buildSpecialistHandoffMaterial } from "./specialist-handoff-manifest.js";
@@ -285,7 +286,7 @@ function parseModelOutput(outputText: string) {
   try {
     const output = validateProductionSpecialistProviderOutput({
       runType: "evidence-triage",
-      value: JSON.parse(outputText)
+      value: JSON.parse(boundedJsonObject(outputText))
     });
     return output.runType === "evidence-triage" ? output.value : undefined;
   } catch {

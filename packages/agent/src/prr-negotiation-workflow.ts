@@ -9,6 +9,7 @@ import {
 import { assertAgentSecretSafeText } from "./secret-safety.js";
 import { serializeContextPackPayload } from "./context-packs.js";
 import { buildSpecialistHandoffMaterial } from "./specialist-handoff-manifest.js";
+import { boundedJsonObject } from "./bounded-json.js";
 import { validateProductionSpecialistProviderOutput } from "./production-specialist-output-contracts.js";
 import type { HelixReadClient } from "../../helix-contrib/src/index.js";
 import {
@@ -705,17 +706,11 @@ function hashBytes(bytes: Buffer): `sha256:${string}` {
   return `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
 }
 
-function jsonObject(text: string): string {
-  const start = text.indexOf("{");
-  const end = text.lastIndexOf("}");
-  return start >= 0 && end > start ? text.slice(start, end + 1) : text;
-}
-
 function parseModelOutput(outputText: string) {
   try {
     const output = validateProductionSpecialistProviderOutput({
       runType: "prr-negotiation",
-      value: JSON.parse(jsonObject(outputText))
+      value: JSON.parse(boundedJsonObject(outputText))
     });
     return output.runType === "prr-negotiation" ? output.value : undefined;
   } catch {

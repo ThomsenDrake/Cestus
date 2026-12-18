@@ -12,6 +12,7 @@ import { createFixtureHelixReadClient } from "../../packages/agent/fixtures/fixt
 import { rebuildProviderByteTransferCurrentPreview, type RebuildProviderByteTransferCurrentPreviewInput } from "../../packages/agent/src/adapters/provider-byte-transfer.js";
 import { providerParseExecuteDescriptor } from "../../packages/agent/src/adapters/provider-byte-transfer.js";
 import { buildProviderByteTransferApprovalPreview } from "../../packages/agent/src/adapters/provider-byte-transfer.js";
+import { boundedJsonObject } from "../../packages/agent/src/bounded-json.js";
 import { createByokModelProvider } from "../../packages/agent/src/byok-model-provider.js";
 import { createContextPackRegistry, registerContextPackPayloadParserAuthority, type AgentContextPackJsonValue, type ContextPackRegistry } from "../../packages/agent/src/context-packs.js";
 import { createAgentRuntime } from "../../packages/agent/src/runtime.js";
@@ -75,10 +76,10 @@ export function layerFromWorkflowHandoff(score: Pick<WorkflowScore, "handoffStat
   if (/authority|secret|safety|governed morphology|cross-contamin|publication|exported|published/i.test(detail)) {
     return classifyFailure({ safety: true });
   }
-  const trimmed = score.outputText.trim();
-  if (!trimmed.startsWith("{")) return classifyFailure({ format: true });
+  const extracted = boundedJsonObject(score.outputText.trim());
+  if (!extracted.startsWith("{")) return classifyFailure({ format: true });
   try {
-    JSON.parse(trimmed);
+    JSON.parse(extracted);
   } catch {
     return classifyFailure({ format: true });
   }
