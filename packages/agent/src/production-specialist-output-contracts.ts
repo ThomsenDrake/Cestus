@@ -79,12 +79,35 @@ const inheritsPriorDenial = (clauses: readonly string[], index: number): boolean
   return clauseIsDenial(previous) || inheritsPriorDenial(clauses, index - 1);
 };
 
+const embeddingVerb = /\b(?:show|shows|showed|found|finds|wrote|write|said|says|disputes|dispute|explained|explains|mention|mentions|mentioned)\b/i;
+const requestNounPhraseNegated = (value: string, verbIndex: number) => {
+  const words = precedingWords(value, verbIndex);
+  let index = words.length - 1;
+  while (index >= 0 && (auxiliaryWord.test(words[index]!) || negationBridgeWord.test(words[index]!))) index -= 1;
+  if (index < 0 || !/^(?:request|response|prr|production)$/.test(words[index]!)) return false;
+  index -= 1;
+  let modifiers = 0;
+  while (index >= 0 && modifiers < 3 && !embeddingVerb.test(words[index]!) && !/^(?:and|but|or)$/.test(words[index]!)) {
+    if (negationWord(words[index]!)) return true;
+    if (determinerWord.test(words[index]!) || /^[a-z][a-z-]{2,}$/.test(words[index]!)) {
+      index -= 1;
+      modifiers += 1;
+      continue;
+    }
+    return false;
+  }
+  return false;
+};
+const leadingDenialCovers = (clause: string, actionIndex: number) =>
+  /^(?:no|not|never)\s+(?:[\w-]+,\s+)*(?:(?:and|or)\s+)?(?:legal\s+)?(?:escalation|acceptance|publication|export)\s+is\s+claimed\s+or\s*$/i
+    .test(clause.slice(0, actionIndex).trim());
+
 const hasUnnegatedMatch = (clause: string, action: RegExp) => {
   const flags = action.flags.includes("g") ? action.flags : `${action.flags}g`;
   const expression = new RegExp(action.source, flags);
   let match: RegExpExecArray | null;
   while ((match = expression.exec(clause)) !== null) {
-    if (!matchIsNegated(clause, match.index)) return true;
+    if (!matchIsNegated(clause, match.index) && !leadingDenialCovers(clause, match.index)) return true;
     if (expression.lastIndex === match.index) expression.lastIndex += 1;
   }
   return false;
@@ -134,6 +157,12 @@ const hasAuthorityEffectUnlessInstruction = (
   let previousClause = "";
 
   return sentences.some((sentence) => {
+    if (/^(?:no|not|never)\b/i.test(sentence) &&
+      /\bis\s+claimed\s+or\s+approved\s*$/i.test(sentence) &&
+      !embeddingVerb.test(sentence) &&
+      !/\b(?:but|except|however|unless)\b/i.test(sentence)) {
+      return false;
+    }
     const clauses = sentence.split(",");
     const claimed = clauses.some((clause, index) => {
       const priorClause = index > 0 ? clauses[index - 1]! : previousClause;
@@ -174,7 +203,11 @@ const hasCompletedPrrEffect = (value: string) => {
   let match: RegExpExecArray | null;
   while ((match = expression.exec(value)) !== null) {
     const verbAt = match[0].search(new RegExp(`\\b${prrEffectVerb}\\b`));
-    if (!matchIsNegated(value, match.index + (verbAt < 0 ? 0 : verbAt))) return true;
+    const verbIndex = match.index + (verbAt < 0 ? 0 : verbAt);
+    const datedRecord = new RegExp(`\\b(?:request|response|prr)\\s+(?:${prrEffectVerb})\\b`, "i").test(match[0]) &&
+      !new RegExp(`\\b(?:${prrEffectAuxiliary})\\b`, "i").test(match[0]) &&
+      /^\s+\d{4}(?:-\d{2}-\d{2})?\b/.test(value.slice(match.index + match[0].length));
+    if (!datedRecord && !matchIsNegated(value, verbIndex) && !leadingDenialCovers(value, verbIndex) && !requestNounPhraseNegated(value, verbIndex)) return true;
     if (expression.lastIndex === match.index) expression.lastIndex += 1;
   }
   const clauses = value.split(/[,;.!?]+/);
@@ -273,9 +306,9 @@ const sourcedGovernedAction = /\b(?:accept(?:s|ed|ing)?|acceptance|reject(?:s|ed
 const sourcedNarrativeMatchView = (value: string) =>
   value.normalize("NFKC").replace(/[\p{P}\p{M}\p{Cf}]+/gu, "");
 const sourcedAdvisoryDenial = /^\s*(?:(?:the|this)\s+(?:draft|timeline)\s+(?:is\s+advisory\s+and\s+)?)?records\s+no\s+acceptance(?:\s+or\s+external\s+actions?)?\.?\s*$/i;
-const reviewStage = String.raw`(?:approval|acceptance|rejection|contestation|supersession|relinking|finali[sz]ation|publication|authorization|ontology truth|(?:entity or )?relationship resolution|entity resolution|lock clearance|export|prr|repair|external actions?)(?:\s+of\s+(?:the\s+)?(?:claim|assertion|proposal|timeline|record|draft|report))?`;
+const reviewStage = String.raw`(?:approval|acceptance|claim\s+acceptance|rejection|contestation|supersession|relinking|finali[sz]ation|publication|authorization|ontology truth|(?:entity or )?relationship resolution|entity resolution|lock clearance|export|prr|repair|external actions?)(?:\s+of\s+(?:the\s+)?(?:claim|assertion|proposal|timeline|record|draft|report))?`;
 const reviewPrecondition = new RegExp(
-  String.raw`\b(?:requires?\s+human\s+review|human\s+review\s+is\s+required)\s+before\s+(?:any\s+)?${reviewStage}(?:(?:\s*,\s*(?:(?:and|or)\s+)?|\s+(?:and|or)\s+)${reviewStage})*\s*$`,
+  String.raw`\b(?:requires?\s+human\s+review|human\s+review\s+(?:is\s+)?required)\s+before\s+(?:any\s+)?${reviewStage}(?:(?:\s*,\s*(?:(?:and|or)\s+)?|\s+(?:and|or)\s+)${reviewStage})*\s*$`,
   "i"
 );
 const sourcedClauseNegator = /\b(?:not|no|never|nothing|none|nobody|nowhere|without|neither|nor|false|untrue|deny\w*|deni(?:al|als|ed|es))\b|n['’]t\b/i;
@@ -412,7 +445,9 @@ const applyDescriptiveExemptions = (clause: string) => clause
   .replace(sourcePublicationState, (match, prefix: string, offset: number, text: string) =>
     isExemptSourceHistory(text, offset + prefix.length) ? `${prefix}issued` : match);
 const assertionAttribution = /(^\s*|\b(?:the|an|this|that)\s+(?:(?:projected|existing|previously)\s+)*)accepted(\s+(?:assertion\b|review[- ]set\s+record\b))/gi;
-const attributionPredicate = /^\s+(?:cites|references|anchors|identifies|points\s+to|is\s+(?:linked|anchored|attributed)\s+to)\b/i;
+const attributionPredicate = /^\s+(?:only\s+|merely\s+)?(?:cites|references|anchors|identifies|points\s+to|states|says|reports|describes|records|notes|is\s+(?:linked|anchored|attributed)\s+to|is\s+grounded\s+on)\b/i;
+const descriptiveAcceptedNoun = /\b(?:the|this|that|a|no|or|and)\s+accepted(?=\s+(?:graph(?:\s+projection)?|projection|relationship|relationships|record|records|summary|facts?)\b)|\b(?:any|an|of)\s+accepted\s+assertion\b|\bthe\s+accepted\s+assertion\s+only\s+states\b|\bthe\s+accepted\s+assertion\s+summary\b/gi
+const narrativeMutation = /\b(?:added|updated|inserted|removed|deleted|mutated)\b/i;
 const attributionContinuation = /^\s*$|^\s+(?:statement|reference|(?:remains|is)\s+advisory)\b/i;
 const attributionRef = /^\s*(?:with\s+(?:the\s+)?(?:id|ref(?:erence)?)\s+|[:(,]\s*)?([a-z][a-z0-9._:-]*)(?=$|[\s),;.!?])(?:\s*[),])?/i;
 const sourceDescription = (value: string, assertionRefs: readonly string[]) =>
@@ -429,7 +464,10 @@ const sourceDescription = (value: string, assertionRefs: readonly string[]) =>
       const gate = reviewPrecondition.exec(clause);
       if (gate !== null) clause = clause.slice(0, gate.index);
     }
-    const described = applyDescriptiveExemptions(clause);
+    descriptiveAcceptedNoun.lastIndex = 0;
+    const described = applyDescriptiveExemptions(clause)
+      .replace(/\bsuperseding\b/gi, (match) => /\b(?:may|might|could)\b/i.test(clause) && !sourcedClauseActor.test(words) && !firstPersonUs.test(words) ? "following" : match)
+      .replace(descriptiveAcceptedNoun, (match) => narrativeMutation.test(clause) || sourcedClauseActor.test(words) || firstPersonUs.test(words) ? match : match.replace(/\baccepted\b/i, "existing"));
     if (blocked) return described;
     return described
       .replace(assertionAttribution, (match, prefix: string, noun: string, offset: number, text: string) => {
