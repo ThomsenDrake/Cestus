@@ -194,6 +194,27 @@ describe("RequestLifecyclePanel", () => {
     expect(appealAdapter.readEventsForTest().some((event) => event.type === "prr.appeal.created")).toBe(true);
     expect(screen.queryByRole("button", { name: /send/i })).not.toBeInTheDocument();
   });
+
+  it("does not record a close until the operator chooses a reason", async () => {
+    const adapter = await seededAdapter("prr_i4_close_reason");
+    render(panelFor(adapter, "prr_i4_close_reason"));
+    fireEvent.change(screen.getByLabelText("Status transition"), { target: { value: "closed" } });
+    expect(screen.getByLabelText("Closed reason")).toHaveValue("");
+    fireEvent.change(screen.getByLabelText("Closed date"), { target: { value: "2026-06-02" } });
+    const recordStatus = screen.getByRole("button", { name: "Record status" });
+    expect(recordStatus).toBeDisabled();
+    fireEvent.click(recordStatus);
+    expect(adapter.readEventsForTest().some((event) => event.type === "prr.request.closed")).toBe(false);
+
+    fireEvent.change(screen.getByLabelText("Closed reason"), { target: { value: "fulfilled" } });
+    expect(recordStatus).toBeEnabled();
+    fireEvent.click(recordStatus);
+    expect(await screen.findByText("Recorded locally. Nothing was sent.")).toBeInTheDocument();
+    const closed = adapter.readEventsForTest().find((event) => event.type === "prr.request.closed");
+    expect(closed?.type === "prr.request.closed" ? closed.payload.reason : undefined).toBe("fulfilled");
+    expect(screen.getByLabelText("Closed reason")).toHaveValue("");
+    expect(screen.queryByRole("button", { name: /send/i })).not.toBeInTheDocument();
+  });
 });
 
 const tempDirs: string[] = [];

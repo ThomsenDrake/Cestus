@@ -1963,6 +1963,27 @@ describe("production specialist prompt registrations", () => {
     }
   });
 
+  it("keeps a shared auxiliary denial and rejects a parenthetical or later publication", () => {
+    const omission = (reason: string) => validateProductionSpecialistProviderOutput({
+      runType: "timeline-builder",
+      value: { timelineItems: [], omissionReasons: [reason], omittedSources: [], unresolvedPrompts: [] }
+    });
+
+    expect(omission("The specialist did not formally accept or publish the draft.").runType).toBe("timeline-builder");
+    expect(omission("The specialist did not accept or publish the draft.").runType).toBe("timeline-builder");
+    expect(omission("The report has not been formally published.").runType).toBe("timeline-builder");
+    expect(omission("The draft records no “acceptance”.").runType).toBe("timeline-builder");
+
+    for (const bypass of [
+      "The claim has not been accepted or publish the report.",
+      "The report has not been formally published. Publish the addendum.",
+      "The claim has not been accepted (publish the report).",
+      "The report was formally published."
+    ]) {
+      expect(() => omission(bypass), bypass).toThrow(/authority|external effect/i);
+    }
+  });
+
   const timelinePrompt = (prompt: string) => validateProductionSpecialistProviderOutput({
     runType: "timeline-builder",
     value: { timelineItems: [], omissionReasons: [], omittedSources: [], unresolvedPrompts: [prompt] }
