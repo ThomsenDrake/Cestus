@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { FileBlobStore } from "../../ontology/src/blob-store.js";
 import { InMemoryEventLedger } from "../../ontology/src/event-ledger.js";
+import type { AppendableKnowledgeEvent } from "../../ontology/src/contracts.js";
 import { investigationVocabulary } from "../../ontology/src/knowledge-contracts.js";
 import { PrrEvidenceBridge } from "../src/evidence-bridge.js";
 import {
@@ -824,7 +825,68 @@ describe("recorded PRR lifecycle", () => {
     expect(retried.ok).toBe(true);
     expect(retried.workspace.cards.map((card) => card.prrRequestId)).toEqual(["prr_i4_partial_ok"]);
   });
+
+  it("rejects a creation that lost the preflight sequence before any further event is stored", async () => {
+    const ledger = new RacedCreationLedger("prr_i4_race");
+    const rejected = await importSubmittedRequests(dependencies(ledger), {
+      requests: [submittedRequest("prr_i4_race")]
+    });
+    expect(rejected.ok).toBe(false);
+    expect(rejected.committedEventIds).toEqual([]);
+    const events = await ledger.readAll();
+    expect(events.filter((event) => event.type === "prr.request.created")).toHaveLength(1);
+    expect(events.some((event) => event.type === "prr.deadline.confirmed")).toBe(false);
+    expect(events.some((event) => event.type === "prr.request.sent")).toBe(false);
+  });
 });
+
+class RacedCreationLedger extends InMemoryEventLedger {
+  private armed = false;
+  private inserted = false;
+
+  constructor(private readonly requestId: string) {
+    super();
+  }
+
+  override async readStream(streamId: string) {
+    const events = await super.readStream(streamId);
+    if (streamId === this.requestId && events.length === 0) this.armed = true;
+    return events;
+  }
+
+  override async readAll() {
+    if (this.armed && !this.inserted) {
+      this.inserted = true;
+      this.armed = false;
+      await super.append(racingCreation(this.requestId), {});
+    }
+    return super.readAll();
+  }
+}
+
+function racingCreation(prrRequestId: string): AppendableKnowledgeEvent<"prr.request.created"> {
+  return {
+    type: "prr.request.created",
+    version: 1,
+    streamId: prrRequestId,
+    context: {
+      actor,
+      occurredAt: now,
+      correlationId: "corr_race_creation",
+      coreVersion: "0.1.0",
+      packVersions: { core: "0.1.0", "florida-public-records": "0.1.0" }
+    },
+    payload: {
+      prrRequestId,
+      jurisdictionPack: florida,
+      agency: { name: "Pinellas County Sheriff", email: "records@example.gov" },
+      requester: { name: "Avery Investigator", email: "avery@example.org" },
+      requestText: "Detention transportation invoices for February through May 2026.",
+      status: "draft",
+      agencyKind: "florida-sheriff"
+    }
+  };
+}
 
 function context() {
   return {

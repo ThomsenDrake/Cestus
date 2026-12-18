@@ -394,6 +394,7 @@ interface PreparedImport {
   readonly input: SubmittedRow;
   readonly pack: JurisdictionPack;
   readonly steps: HistoryStep[];
+  readonly expectedCreationSequence: number;
 }
 
 async function validateSubmittedRow(
@@ -403,6 +404,7 @@ async function validateSubmittedRow(
   requireHuman(dependencies);
   const input = readSubmittedRow(row);
   const existing = await dependencies.ledger.readStream(input.prrRequestId);
+  const expectedCreationSequence = existing.length + 1;
   if (existing.some((event) => event.type === "prr.request.created")) {
     throw new RecordRejected(`Request ${input.prrRequestId} is already recorded.`, ["choose a new request id"]);
   }
@@ -446,7 +448,7 @@ async function validateSubmittedRow(
     correspondenceIds: plannedCorrespondenceIds(input.response, input.fee)
   });
   await assertImportEvents(dependencies, input, pack, steps);
-  return { input, pack, steps };
+  return { input, pack, steps, expectedCreationSequence };
 }
 
 async function commitSubmittedRow(
@@ -470,7 +472,7 @@ async function commitSubmittedRow(
         status: "draft",
         ...(input.agencyKind === undefined ? {} : { agencyKind: input.agencyKind })
       }
-    });
+    }, ready.expectedCreationSequence);
     committed.push(created.id);
     const deadline = await appendValidated(dependencies, input.prrRequestId, {
       type: "prr.deadline.confirmed",
@@ -1436,9 +1438,10 @@ function denialEvidenceId(input: unknown): string | undefined {
 async function appendValidated<Type extends KnowledgeEvent["type"]>(
   dependencies: RecordedLifecycleDependencies,
   requestId: string,
-  event: AppendableKnowledgeEvent<Type>
+  event: AppendableKnowledgeEvent<Type>,
+  expectedNextSequence?: number
 ): Promise<KnowledgeEvent> {
-  const sequence = (await dependencies.ledger.readStream(requestId)).length + 1;
+  const sequence = expectedNextSequence ?? (await dependencies.ledger.readStream(requestId)).length + 1;
   const validation = validateKnowledgeEvent({
     ...event,
     id: "evt_prr_lifecycle_check",

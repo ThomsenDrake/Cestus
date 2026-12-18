@@ -22,6 +22,7 @@ const acceptedRequestOrProduction = new RegExp(
 );
 const resolvedOrAccepted = new RegExp(`\\bresolved\\b|${acceptedNotBeforeAssertion.source}`, acceptedNotBeforeAssertion.flags);
 const auxiliaryWord = /^(?:was|were|is|are|be|been|has|have|had)$/;
+const negationBridgeWord = /^(?:yet|still|previously|formally|officially)$/;
 const determinerWord = /^(?:the|a|an|this|that|these|those)$/;
 const negationWord = (word: string) => /^(?:no|not|never)$/.test(word) || /n't$/.test(word);
 
@@ -33,7 +34,7 @@ const matchIsNegated = (clause: string, matchIndex: number) => {
   let index = words.length - 1;
   if (index < 0) return false;
   if (negationWord(words[index]!)) return true;
-  while (index >= 0 && auxiliaryWord.test(words[index]!)) {
+  while (index >= 0 && (auxiliaryWord.test(words[index]!) || negationBridgeWord.test(words[index]!))) {
     const previous = index > 0 ? words[index - 1]! : "";
     if (negationWord(previous)) return true;
     index -= 1;
@@ -324,6 +325,7 @@ const secondNegationPrefix = /(?:\b(?:not|never|no)\b|n['’]t)\s+(?:(?:been|be|
 const denialScopeEnd = (clause: string, anchorIndex: number, anchorLength: number, spans: readonly { start: number; end: number }[]) => {
   const from = anchorIndex + anchorLength;
   const withoutPhrase = /\bwithout$/i.test(clause.slice(anchorIndex, from));
+  const sharesActiveAuxiliary = /\b(?:did|does|do)\s+$/i.test(clause.slice(0, anchorIndex));
   // A second not/never/no, with only bridge words between, is double negation.
   if (secondNegationPrefix.test(clause.slice(0, anchorIndex))) return from;
   const word = /\S+/g;
@@ -336,8 +338,11 @@ const denialScopeEnd = (clause: string, anchorIndex: number, anchorLength: numbe
   while ((match = word.exec(clause)) !== null) {
     const token = match;
     const raw = token[0];
+    const lead = /^[^\p{L}\p{N}]+/u.exec(raw);
+    const body = raw.slice(lead?.[0].length ?? 0);
+    const bodyPunct = body.search(/[^\p{L}\p{N}]/u);
+    const head = bodyPunct === -1 ? body : body.slice(0, bodyPunct);
     const punct = raw.search(/[^\p{L}\p{N}]/u);
-    const head = (punct === -1 ? raw : raw.slice(0, punct)).replace(/^[^\p{L}\p{N}]+/u, "");
     if (head.length === 0) continue;
     if (/^(?:not|never|no)$/i.test(head)) return token.index;
     if (denialStop.test(head)) return token.index;
@@ -352,7 +357,7 @@ const denialScopeEnd = (clause: string, anchorIndex: number, anchorLength: numbe
     // After a bridge, punctuation cuts the token, and "or" keeps a participle
     // or nominalization but not a bare imperative.
     if (governed || denialCoordinator.test(head) || denialDeterminer.test(head)) {
-      if (sawBridge && orAfterGoverned && governed && bareImperative.test(head)) return token.index;
+      if (sawBridge && orAfterGoverned && governed && bareImperative.test(head) && !sharesActiveAuxiliary) return token.index;
       if (sawBridge && governed && governedSinceCoordinator) return token.index;
       if (sawBridge && punct !== -1) return token.index + punct;
       if (withoutPhrase && punct !== -1) return token.index + punct;

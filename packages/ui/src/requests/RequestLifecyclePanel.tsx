@@ -53,7 +53,7 @@ export function RequestLifecyclePanel({
   const [linkEvidence, setLinkEvidence] = useState("");
   const [productionId, setProductionId] = useState("");
   const [status, setStatus] = useState<RecordedStatus>("closed");
-  const [closedReason, setClosedReason] = useState<ClosedReason>("fulfilled");
+  const [closedReason, setClosedReason] = useState<ClosedReason | "">("");
   const [closedDate, setClosedDate] = useState("");
   const [appealConfirmed, setAppealConfirmed] = useState(false);
   const [appealId, setAppealId] = useState("");
@@ -105,6 +105,7 @@ export function RequestLifecyclePanel({
 
   function resetStatus() {
     setClosedDate("");
+    setClosedReason("");
     setAppealConfirmed(false);
     setAppealId("");
     setAppealCorrespondenceId("");
@@ -180,6 +181,7 @@ export function RequestLifecyclePanel({
         }
       };
     }
+    if (closedReason === "") return { prrRequestId, to: status };
     return { prrRequestId, to: status, closed: { closedAt: closedDate, reason: closedReason } };
   }
 
@@ -271,6 +273,7 @@ export function RequestLifecyclePanel({
         {status === "closed" ? (
           <>
             <select aria-label="Closed reason" value={closedReason} onChange={(event) => setClosedReason(readClosedReason(event.target.value))} className={fieldClass}>
+              <option value="">Choose a closed reason</option>
               <option value="fulfilled">Fulfilled</option>
               <option value="withdrawn">Withdrawn</option>
               <option value="abandoned">Abandoned</option>
@@ -282,10 +285,11 @@ export function RequestLifecyclePanel({
         ) : null}
         <button
           type="button"
-          disabled={busy || (status === "appealed" && !appealConfirmed)}
+          disabled={busy || (status === "appealed" && !appealConfirmed) || (status === "closed" && closedReason === "")}
           className={buttonClass}
           onClick={() => {
             if (status === "appealed" && !appealConfirmed) return;
+            if (status === "closed" && closedReason === "") return;
             void run(() => recordStatusTransition(statusPayload()), false, resetStatus);
           }}
         >
@@ -378,11 +382,11 @@ function readRecordedStatus(value: string): RecordedStatus {
   return "closed";
 }
 
-function readClosedReason(value: string): ClosedReason {
+function readClosedReason(value: string): ClosedReason | "" {
   if (value === "fulfilled" || value === "withdrawn" || value === "abandoned" || value === "denied-final" || value === "merged") {
     return value;
   }
-  return "fulfilled";
+  return "";
 }
 
 function readProvider(value: string): CorrespondenceProvider {
