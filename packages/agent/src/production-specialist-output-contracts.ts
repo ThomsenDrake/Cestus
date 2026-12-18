@@ -459,9 +459,13 @@ const sourceDescription = (value: string, assertionRefs: readonly string[]) =>
     const blocked = sourcedClauseNegator.test(tokens) || sourcedClauseActor.test(words) || firstPersonUs.test(words);
     // Negation and specialist actors still block review-gate and assertion
     // exemptions. A clause that only denies a governed action is a disclaimer.
-    if (/^(?:no|not|never)\b/i.test(clause.trim()) && /\bis\s+claimed\s*$/i.test(clause.trim()) &&
+    if (/^(?:no|not|never)\b/i.test(clause.trim()) && /\bis\s+(?:claimed|implied)\s*$/i.test(clause.trim()) &&
       !sourcedClauseActor.test(words) && !firstPersonUs.test(words)) {
       return clause.replace(new RegExp(sourcedGovernedAction.source, "gi"), "record");
+    }
+    if (/\bhuman review is required\b/i.test(clause) && /\bwhether\b/i.test(clause) && /\btreated as finalized\b/i.test(clause) &&
+      !sourcedClauseActor.test(words) && !firstPersonUs.test(words)) {
+      return clause.replace(/\bfinalized\b/gi, "dated");
     }
     if (blocked && clauseIsBenignDisclaimer(clause, words)) {
       return clause.replace(new RegExp(sourcedGovernedAction.source, "gi"), "record");
@@ -475,6 +479,8 @@ const sourceDescription = (value: string, assertionRefs: readonly string[]) =>
     }
     descriptiveAcceptedNoun.lastIndex = 0;
     const described = applyDescriptiveExemptions(clause)
+      .replace(/\bsupersede\b/gi, (match) => /\b(?:may|might|could)\b/i.test(clause) && !sourcedClauseActor.test(words) && !firstPersonUs.test(words) ? "differ from" : match)
+      .replace(/\bsuperseded\b/gi, (match) => /\bor\s+superseded\s+(?:count|roster|record|source)\b/i.test(clause) && !sourcedClauseActor.test(words) && !firstPersonUs.test(words) ? "earlier" : match)
       .replace(/\bsuperseding\b/gi, (match) => {
         if (sourcedClauseActor.test(words) || firstPersonUs.test(words)) return match;
         if (/\b(?:may|might|could)\b/i.test(clause)) return "following";
