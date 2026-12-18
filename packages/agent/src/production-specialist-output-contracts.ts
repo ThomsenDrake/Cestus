@@ -318,37 +318,52 @@ const governedSpans = (clause: string) => {
   return spans;
 };
 
+const bareImperative = /^(?:accept|reject|contest|supersede|relink|re-link|finali[sz]e|publish)$/i;
+const secondNegationPrefix = /(?:\b(?:not|never|no)\b|n['’]t)\s+(?:(?:been|be|being|yet|still|previously|formally|officially)\s+)*$/i;
+
 const denialScopeEnd = (clause: string, anchorIndex: number, anchorLength: number, spans: readonly { start: number; end: number }[]) => {
   const from = anchorIndex + anchorLength;
   const withoutPhrase = /\bwithout$/i.test(clause.slice(anchorIndex, from));
+  // A second not/never/no, with only bridge words between, is double negation.
+  if (secondNegationPrefix.test(clause.slice(0, anchorIndex))) return from;
   const word = /\S+/g;
   word.lastIndex = from;
   let end = from;
   let sawBridge = false;
   let governedSinceCoordinator = false;
+  let orAfterGoverned = false;
   let match: RegExpExecArray | null;
   while ((match = word.exec(clause)) !== null) {
     const token = match;
-    const bare = token[0].replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "");
-    if (bare.length === 0) continue;
-    if (denialStop.test(bare)) return token.index;
-    if (denialBridge.test(bare)) {
+    const raw = token[0];
+    const punct = raw.search(/[^\p{L}\p{N}]/u);
+    const head = (punct === -1 ? raw : raw.slice(0, punct)).replace(/^[^\p{L}\p{N}]+/u, "");
+    if (head.length === 0) continue;
+    if (/^(?:not|never|no)$/i.test(head)) return token.index;
+    if (denialStop.test(head)) return token.index;
+    if (denialBridge.test(head)) {
       sawBridge = true;
-      end = token.index + token[0].length;
-      if (token[0].includes(",")) return end;
+      if (punct !== -1) return token.index + punct;
+      end = token.index + raw.length;
       continue;
     }
-    const governed = spans.some((span) => span.start < token.index + token[0].length && span.end > token.index);
+    const governed = spans.some((span) => span.start < token.index + raw.length && span.end > token.index);
     // A coordinated list is bare governed words, "or", and determiners.
-    // Passive, progressive, and temporal bridges stay inside that direct span.
-    // A content word, a second uncoordinated action after a bridge, or a comma
-    // ending a "without" phrase or a bridge, closes it.
-    if (governed || denialCoordinator.test(bare) || denialDeterminer.test(bare)) {
+    // After a bridge, punctuation cuts the token, and "or" keeps a participle
+    // or nominalization but not a bare imperative.
+    if (governed || denialCoordinator.test(head) || denialDeterminer.test(head)) {
+      if (sawBridge && orAfterGoverned && governed && bareImperative.test(head)) return token.index;
       if (sawBridge && governed && governedSinceCoordinator) return token.index;
-      end = token.index + token[0].length;
-      if ((withoutPhrase || sawBridge) && token[0].includes(",")) return end;
-      if (denialCoordinator.test(bare)) governedSinceCoordinator = false;
-      else if (governed) governedSinceCoordinator = true;
+      if (sawBridge && punct !== -1) return token.index + punct;
+      end = token.index + raw.length;
+      if (withoutPhrase && raw.includes(",")) return end;
+      if (denialCoordinator.test(head)) {
+        if (sawBridge && governedSinceCoordinator) orAfterGoverned = true;
+        governedSinceCoordinator = false;
+      } else if (governed) {
+        governedSinceCoordinator = true;
+        orAfterGoverned = false;
+      }
       continue;
     }
     return token.index;

@@ -1894,6 +1894,27 @@ describe("production specialist prompt registrations", () => {
     expect(() => rationale("We link to the accepted assertion assertion_existing.")).toThrow(/governed authority/i);
   });
 
+  it("fails closed when a bridge denial is glued to another action or doubled", () => {
+    const omission = (reason: string) => validateProductionSpecialistProviderOutput({
+      runType: "timeline-builder",
+      value: { timelineItems: [], omissionReasons: [reason], omittedSources: [], unresolvedPrompts: [] }
+    });
+
+    expect(omission("The timeline has never been finalized or published.").runType).toBe("timeline-builder");
+    expect(() => omission("The claim has not been accepted, finalize the timeline.")).toThrow(/governed authority/i);
+
+    for (const bypass of [
+      "The claim has not been accepted,finalize the timeline.",
+      "The claim has not been accepted.Publish the report.",
+      "The claim has not been accepted—finalize the timeline.",
+      "The report is not yet published,publish the addendum.",
+      "The claim has not been accepted or finalize the timeline.",
+      "The claim has not never been published."
+    ]) {
+      expect(() => omission(bypass), bypass).toThrow(/authority|external effect/i);
+    }
+  });
+
   const timelinePrompt = (prompt: string) => validateProductionSpecialistProviderOutput({
     runType: "timeline-builder",
     value: { timelineItems: [], omissionReasons: [], omittedSources: [], unresolvedPrompts: [prompt] }
