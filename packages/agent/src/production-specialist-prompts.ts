@@ -240,7 +240,7 @@ const canonicalProductionPromptTemplateMaterial: CanonicalProductionPromptTempla
         "candidates object shape requires candidateId, comparedSourceRefs, evidenceIds, evidenceContentHashes, assertionIds, prrEventRefs, timelineItemIds, category, confidence, confidenceCaveat, rationale, uncertaintyRefs, alternativeExplanations, requestedFollowupEvidence, and requiredReviewerAction.",
         "Identifier patterns: candidateId contradiction_..., evidenceIds ev_..., timelineItemIds timeline_..., hashes sha256:<64 lowercase hex>.",
         "Category enum choices: direct-conflict, timeline-conflict, attribution-conflict, quantitative-conflict, scope-conflict.",
-        "Compare at least two distinct exact verified refs. assertionIds, prrEventRefs, and timelineItemIds stay [] unless each value is one of comparedSourceRefs and is copied character-for-character. evidenceContentHashes must exactly match the contentHash of the cited evidence ids. Preserve uncertainty refs, confidence caveats, alternative explanations, and requested follow-up evidence.",
+        "Compare at least two distinct exact verified refs. comparedSourceRefs lists the evidence ids that disagree. Do not add assertion ids to that list. assertionIds, prrEventRefs, and timelineItemIds stay [] unless each value is one of comparedSourceRefs and is copied character-for-character. evidenceContentHashes must exactly match the contentHash of the cited evidence ids. Preserve uncertainty refs, confidence caveats, alternative explanations, and requested follow-up evidence.",
         "Keep rationale, caveat, alternatives, and follow-up prose neutral and source-descriptive. Do not put authority decisions, questions, or advice in narrative fields; encode the human step only with requiredReviewerAction.",
         "requiredReviewerAction enum choices: review, request-evidence, request-claim-link-review. Candidates are advisory only and may be [] when no grounded conflict is present."
       ]
@@ -292,7 +292,7 @@ const canonicalProductionPromptTemplateMaterial: CanonicalProductionPromptTempla
         packetSummary: "Draft report packet is ready for human review."
       },
       guidance: [
-        "reportPacketId pattern: packet_.... Evidence arrays use ev_... identifiers; all other refs must be canonical identifiers or sha256 hashes.",
+        "reportPacketId pattern: packet_.... Evidence arrays use ev_... identifiers. outlineRefs, draftSectionRefs, citationMapRefs, governancePolicyRefs, and exportPublicationApprovalRefs are canonical identifiers or sha256 hashes, or []. A context pack id and the word quarantine are not those refs.",
         "packetSummary must describe a draft for review only and must not claim export, publication, acceptance, or legal escalation.",
         "Use [] for arrays when verified context does not support grounded entries."
       ]
