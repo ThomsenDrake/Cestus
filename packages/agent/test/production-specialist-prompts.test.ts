@@ -1937,6 +1937,32 @@ describe("production specialist prompt registrations", () => {
     }
   });
 
+  it("fails closed when any punctuation glues a without phrase to the next action", () => {
+    const omission = (reason: string) => validateProductionSpecialistProviderOutput({
+      runType: "timeline-builder",
+      value: { timelineItems: [], omissionReasons: [reason], omittedSources: [], unresolvedPrompts: [] }
+    });
+
+    expect(omission("The timeline has never been finalized or published.").runType).toBe("timeline-builder");
+    expect(omission("The claim has not been accepted or published.").runType).toBe("timeline-builder");
+    expect(omission("The claim has not been accepted or finalized.").runType).toBe("timeline-builder");
+    expect(omission("The claim has not been accepted or publishing the draft.").runType).toBe("timeline-builder");
+    expect(() => omission("Without accepting either count, finalize the timeline.")).toThrow(/governed authority/i);
+    expect(() => omission("Without accepting either count,finalize the timeline.")).toThrow(/governed authority/i);
+
+    for (const bypass of [
+      "Without accepting either count.finalize the timeline.",
+      "Without accepting either count:finalize the timeline.",
+      "Without accepting either count/finalize the timeline.",
+      "Without accepting either count!finalize the timeline.",
+      "Without accepting either count?finalize the timeline.",
+      "Without accepting either count;finalize the timeline.",
+      "Without accepting either count—finalize the timeline."
+    ]) {
+      expect(() => omission(bypass), bypass).toThrow(/authority|external effect/i);
+    }
+  });
+
   const timelinePrompt = (prompt: string) => validateProductionSpecialistProviderOutput({
     runType: "timeline-builder",
     value: { timelineItems: [], omissionReasons: [], omittedSources: [], unresolvedPrompts: [prompt] }

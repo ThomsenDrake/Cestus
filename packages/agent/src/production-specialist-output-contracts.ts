@@ -355,8 +355,7 @@ const denialScopeEnd = (clause: string, anchorIndex: number, anchorLength: numbe
       if (sawBridge && orAfterGoverned && governed && bareImperative.test(head)) return token.index;
       if (sawBridge && governed && governedSinceCoordinator) return token.index;
       if (sawBridge && punct !== -1) return token.index + punct;
-      // A comma glued to the next word is the same close as "count, finalize".
-      if (withoutPhrase && raw.includes(",")) return token.index + raw.indexOf(",");
+      if (withoutPhrase && punct !== -1) return token.index + punct;
       end = token.index + raw.length;
       if (denialCoordinator.test(head)) {
         if (sawBridge && governedSinceCoordinator) orAfterGoverned = true;
