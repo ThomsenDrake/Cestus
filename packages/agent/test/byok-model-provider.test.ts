@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { byokModelProviders, createByokModelProvider, sharedChatOutputTokenBudget, type ByokModelProviderName } from "../src/byok-model-provider.js";
+import { byokModelProviders, createByokModelProvider, highReasoningChatTurnTimeoutMs, sharedChatOutputTokenBudget, standardChatTurnTimeoutMs, type ByokModelProviderName } from "../src/byok-model-provider.js";
 import type { ModelTurnRequest } from "../src/model-turn.js";
 import { SecretMaterial, StaticSecretStore } from "../src/secret-store.js";
 
@@ -190,6 +190,8 @@ describe("BYOK model providers", () => {
       ["mistral", "zai-glm-5-4"],
       ["mistral", "deepseek-v4-1-flash-1017"],
       ["mistral", "mistral-large-4"],
+      ["mistral", "mistral-5-nano"],
+      ["mistral", "mistral-5-flash"],
       ["mistral", "example"],
       ["openai", "example"],
       ["fireworks", "example"]
@@ -205,7 +207,10 @@ describe("BYOK model providers", () => {
           expect(body.max_tokens).toBe(sharedChatOutputTokenBudget);
           expect(body.max_completion_tokens).toBeUndefined();
         }
-        expect(body.reasoning_effort).toBe(model === "mistral-large-4" ? "high" : undefined);
+        const reasoning = model === "mistral-large-4" ? "high"
+          : model === "mistral-5-nano" || model === "mistral-5-flash" ? "max"
+            : undefined;
+        expect(body.reasoning_effort).toBe(reasoning);
         return Response.json({ choices: [{ finish_reason: "stop", message: { content: summary } }], usage: chatUsage });
       });
       const provider = createByokModelProvider({
@@ -216,6 +221,95 @@ describe("BYOK model providers", () => {
         message: { content: summary, toolCalls: [] }
       });
     }
+  });
+
+  it("reads the Mistral 5 max-reasoning envelope and keeps a longer finite timeout", async () => {
+    const timeout = vi.spyOn(AbortSignal, "timeout");
+    try {
+      for (const model of ["mistral-5-nano", "mistral-5-flash"] as const) {
+        timeout.mockClear();
+        const request = { ...requestFor("mistral"), modelFamily: model, tools: [] as ModelTurnRequest["tools"] };
+        const provider = createByokModelProvider({
+          provider: "mistral", model,
+          secretStore: new StaticSecretStore({ agent_credref_mistral: SecretMaterial.fromTestValue("fixture-value") }),
+          fetch: async (_url, init) => {
+            const body = JSON.parse(String(init.body)) as { max_tokens?: number; reasoning_effort?: string };
+            expect(body.max_tokens).toBe(sharedChatOutputTokenBudget);
+            expect(body.reasoning_effort).toBe("max");
+            expect(init.signal).toBeInstanceOf(AbortSignal);
+            return Response.json({
+              choices: [{
+                finish_reason: "stop",
+                message: {
+                  content: [
+                    { type: "thinking", thinking: [{ type: "text", text: "Private fixture reasoning." }] },
+                    { type: "text", text: summary }
+                  ],
+                  tool_calls: null
+                }
+              }],
+              usage: chatUsage
+            });
+          }
+        });
+        await expect(provider.invokeTurn(request)).resolves.toMatchObject({
+          message: { role: "assistant", content: summary, toolCalls: [] }
+        });
+        expect(timeout).toHaveBeenCalledWith(highReasoningChatTurnTimeoutMs);
+      }
+      expect(highReasoningChatTurnTimeoutMs).toBeGreaterThan(standardChatTurnTimeoutMs);
+      expect(Number.isFinite(highReasoningChatTurnTimeoutMs)).toBe(true);
+      timeout.mockClear();
+      const high = createByokModelProvider({
+        provider: "mistral", model: "mistral-large-4",
+        secretStore: new StaticSecretStore({ agent_credref_mistral: SecretMaterial.fromTestValue("fixture-value") }),
+        fetch: async () => Response.json({ choices: [{ finish_reason: "stop", message: { content: summary } }], usage: chatUsage })
+      });
+      await high.invokeTurn({ ...requestFor("mistral"), modelFamily: "mistral-large-4", tools: [] });
+      expect(timeout).toHaveBeenCalledWith(highReasoningChatTurnTimeoutMs);
+      timeout.mockClear();
+      const plain = createByokModelProvider({
+        provider: "mistral", model: "zai-glm-5-3",
+        secretStore: new StaticSecretStore({ agent_credref_mistral: SecretMaterial.fromTestValue("fixture-value") }),
+        fetch: async () => Response.json({ choices: [{ finish_reason: "stop", message: { content: summary } }], usage: chatUsage })
+      });
+      await plain.invokeTurn({ ...requestFor("mistral"), modelFamily: "zai-glm-5-3", tools: [] });
+      expect(timeout).toHaveBeenCalledWith(standardChatTurnTimeoutMs);
+      expect(standardChatTurnTimeoutMs).toBe(120_000);
+    } finally {
+      timeout.mockRestore();
+    }
+  });
+
+  it("accepts a Mistral 5 tool call that arrives beside a thinking block", async () => {
+    const request = requestFor("mistral");
+    const provider = createByokModelProvider({
+      provider: "mistral", model: "mistral-5-flash",
+      secretStore: new StaticSecretStore({ agent_credref_mistral: SecretMaterial.fromTestValue("fixture-value") }),
+      fetch: async () => Response.json({
+        choices: [{
+          finish_reason: "tool_calls",
+          message: {
+            content: [{ type: "thinking", thinking: [{ type: "text", text: "Private fixture reasoning." }] }],
+            tool_calls: [{
+              index: 0,
+              type: "function",
+              id: callId,
+              function: { name: "evidence_lookup", arguments: "{\"term\":\"contract\"}" }
+            }]
+          }
+        }],
+        usage: chatUsage
+      })
+    });
+    await expect(provider.invokeTurn({ ...request, modelFamily: "mistral-5-flash" })).resolves.toEqual({
+      message: {
+        role: "assistant",
+        content: "",
+        toolCalls: [{ id: callId, name: "evidence_lookup", argumentsJson: "{\"term\":\"contract\"}" }]
+      },
+      usage: { inputUnits: 20, outputUnits: 10 }
+    });
   });
 
   it("does not accept a length-truncated specialist envelope as a completion", async () => {

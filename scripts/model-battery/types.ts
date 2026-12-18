@@ -1,9 +1,15 @@
-export const batteryModels = [
+export const originalBatteryModels = [
   "mistral-large-4",
   "zai-glm-5-3-flash",
   "zai-glm-5-3",
   "zai-glm-5-4",
   "deepseek-v4-1-flash-1017"
+] as const;
+
+export const batteryModels = [
+  ...originalBatteryModels,
+  "mistral-5-nano",
+  "mistral-5-flash"
 ] as const;
 
 export type BatteryModel = (typeof batteryModels)[number];
