@@ -14,7 +14,7 @@ import { loadBatteryCases } from "../../../scripts/model-battery/load-cases.js";
 import { readHeldOutManifest, serializeHeldOutManifest } from "../../../scripts/model-battery/manifest.js";
 import { verifiedPayloadSection } from "../../../scripts/model-battery/prompt-readback.js";
 import { renderScorecard } from "../../../scripts/model-battery/scorecard.js";
-import { batteryRoot, isolateAttempt, liveEvalEnabled, prepareBatteryCase, runBattery, scorePreparedOutput } from "../../../scripts/model-battery/run-battery.js";
+import { batteryRoot, isolateAttempt, liveEvalEnabled, prepareBatteryCase, runBattery, scorePreparedOutput, traceFailure } from "../../../scripts/model-battery/run-battery.js";
 import { evidenceContentHash } from "../../../scripts/model-battery/sourced-workflow.js";
 import { openSourcedClaim } from "../../../scripts/model-battery/sourced-claim.js";
 import { deadlineRef, jurisdictionPayload, prepareSpecialistPrompt } from "../../../scripts/model-battery/specialist-context.js";
@@ -528,6 +528,29 @@ describe("model battery phase 1", () => {
     } finally {
       globalThis.fetch = originalFetch;
     }
+  });
+
+  it("keeps failure traces off unless a path is set, and redacts bearer tokens", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "model-battery-trace-"));
+    directories.push(directory);
+    const file = join(directory, "trace.jsonl");
+    traceFailure({}, { layer: "L1-format", detail: "Bearer secret-value should stay off disk" });
+    traceFailure({ CESTUS_BATTERY_TRACE: file }, { layer: "pass", detail: "Bearer secret-value" });
+    traceFailure({ CESTUS_BATTERY_TRACE: file }, {
+      caseId: "dev-t1-permit-hours",
+      model: "mistral-5-nano",
+      sample: 1,
+      layer: "L0-transport",
+      detail: "Bearer secret-value timed out",
+      excerpt: `${"x".repeat(4500)} Bearer secret-value`
+    });
+    const lines = (await readFile(file, "utf8")).trim().split("\n");
+    expect(lines).toHaveLength(1);
+    const row = JSON.parse(lines[0] ?? "{}") as { detail: string; excerpt: string; layer: string };
+    expect(row.layer).toBe("L0-transport");
+    expect(row.detail).toBe("Bearer [redacted] timed out");
+    expect(row.excerpt).toHaveLength(4000);
+    expect(row.detail + row.excerpt).not.toContain("secret-value");
   });
 
   it("scores seven models with an original five-model subset beside the full totals", () => {
