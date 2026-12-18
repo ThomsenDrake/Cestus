@@ -77,7 +77,92 @@ describe("PRR lifecycle routes", () => {
       expect((await handler({ method: "POST", url })).status).toBe(404);
     }
   });
+
+  it("records two responses, a fulfilled close, and a confirmed appeal through the adapter", async () => {
+    const handler = openHandler();
+    const adapter = createHttpRequestsAdapter({ fetcher: fetcherFor(handler) });
+    const imported = await adapter.importSubmittedRequests({
+      requests: [routeRequest("prr_i4_sequence"), routeRequest("prr_i4_appeal_route")]
+    });
+    expect(imported.ok).toBe(true);
+
+    const first = await adapter.recordAgencyResponse({
+      prrRequestId: "prr_i4_sequence",
+      correspondenceId: "corr_sequence_first",
+      provider: "himalaya",
+      providerMessageId: "sequence-msg-first",
+      subject: "First agency email",
+      from: { name: "Records clerk" },
+      receivedAt: "2026-05-20",
+      evidenceIds: []
+    });
+    const second = await adapter.recordAgencyResponse({
+      prrRequestId: "prr_i4_sequence",
+      correspondenceId: "corr_sequence_second",
+      provider: "himalaya",
+      providerMessageId: "sequence-msg-second",
+      subject: "Second agency email",
+      from: { name: "Records clerk" },
+      receivedAt: "2026-05-21",
+      evidenceIds: []
+    });
+    expect(first.ok).toBe(true);
+    expect(second.ok).toBe(true);
+    expect(second.autonomousSend).toBe(false);
+
+    const closed = await adapter.recordStatusTransition({
+      prrRequestId: "prr_i4_sequence",
+      to: "closed",
+      closed: { closedAt: "2026-06-02", reason: "fulfilled" }
+    });
+    expect(closed.ok).toBe(true);
+    expect(closed.externalEffect).toBe("none");
+    expect(closed.workspace.cards.find((card) => card.prrRequestId === "prr_i4_sequence")?.status).toBe("closed");
+
+    const unconfirmed = await adapter.recordStatusTransition({
+      prrRequestId: "prr_i4_appeal_route",
+      to: "appealed",
+      appeal: {
+        appealId: "appeal_route",
+        correspondenceId: "corr_appeal_route",
+        filedAt: "2026-06-03"
+      }
+    });
+    expect(unconfirmed.ok).toBe(false);
+    expect(unconfirmed.diagnostic?.message).toMatch(/explicit human confirmation/i);
+    expect(unconfirmed.workspace.cards.find((card) => card.prrRequestId === "prr_i4_appeal_route")?.status).not.toBe("appealed");
+
+    const confirmed = await adapter.recordStatusTransition({
+      prrRequestId: "prr_i4_appeal_route",
+      to: "appealed",
+      confirmHumanRecord: true,
+      appeal: {
+        appealId: "appeal_route",
+        correspondenceId: "corr_appeal_route",
+        filedAt: "2026-06-03"
+      }
+    });
+    expect(confirmed.ok).toBe(true);
+    expect(confirmed.autonomousSend).toBe(false);
+    expect(confirmed.workspace.cards.find((card) => card.prrRequestId === "prr_i4_appeal_route")?.status).toBe("appealed");
+  });
 });
+
+function routeRequest(prrRequestId: string) {
+  return {
+    prrRequestId,
+    jurisdictionPack: { name: "florida-public-records", version: "0.1.0" },
+    agency: { name: "Pinellas County Sheriff", email: "records@example.gov" },
+    agencyKind: "florida-sheriff",
+    requester: { name: "Avery Investigator", email: "avery@example.org" },
+    requestText: "Detention transportation invoices.",
+    submissionDate: "2026-05-04",
+    statutoryDeadline: "2026-05-14",
+    trackingId: `track-${prrRequestId}`,
+    provider: "himalaya",
+    status: "sent"
+  };
+}
 
 function openHandler() {
   const cwd = mkdtempSync(join(tmpdir(), "cestus-prr-lifecycle-"));

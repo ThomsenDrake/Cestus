@@ -124,23 +124,28 @@ export async function importSubmittedRequests(
       return finish(dependencies, "import", false, [], false, diagnostic(rows, ["review the import rows"]));
     }
 
+    const prepared: PreparedImport[] = [];
+    const seenRequestIds = new Set<string>();
+    for (const row of rows) {
+      const ready = await validateSubmittedRow(dependencies, row);
+      if (seenRequestIds.has(ready.input.prrRequestId)) {
+        throw new RecordRejected(`Request ${ready.input.prrRequestId} is already recorded.`, ["choose a new request id"]);
+      }
+      seenRequestIds.add(ready.input.prrRequestId);
+      prepared.push(ready);
+    }
+
     const results: PrrLifecycleRowResult[] = [];
     const committed: string[] = [];
-    for (const row of rows) {
-      const result = await recordSubmittedRow(dependencies, row);
+    for (const ready of prepared) {
+      const result = await commitSubmittedRow(dependencies, ready);
       results.push(result);
       committed.push(...result.committedEventIds);
+      if (!result.ok) {
+        return finish(dependencies, "import", false, committed, false, result.diagnostic, results);
+      }
     }
-    const failed = results.find((row) => !row.ok);
-    return finish(
-      dependencies,
-      "import",
-      failed === undefined,
-      committed,
-      false,
-      failed?.diagnostic,
-      results
-    );
+    return finish(dependencies, "import", true, committed, false, undefined, results);
   } catch (error) {
     return rejected(dependencies, "import", error);
   }
@@ -385,59 +390,74 @@ export async function approveElectedOfficialEscalation(
   }
 }
 
-async function recordSubmittedRow(
+interface PreparedImport {
+  readonly input: SubmittedRow;
+  readonly pack: JurisdictionPack;
+  readonly steps: HistoryStep[];
+  readonly expectedCreationSequence: number;
+}
+
+async function validateSubmittedRow(
   dependencies: RecordedLifecycleDependencies,
   row: Record<string, unknown>
+): Promise<PreparedImport> {
+  requireHuman(dependencies);
+  const input = readSubmittedRow(row);
+  const existing = await dependencies.ledger.readStream(input.prrRequestId);
+  const expectedCreationSequence = existing.length + 1;
+  if (existing.some((event) => event.type === "prr.request.created")) {
+    throw new RecordRejected(`Request ${input.prrRequestId} is already recorded.`, ["choose a new request id"]);
+  }
+  if (input.status === "produced" || input.status === "partiallyProduced" || input.status === "draft") {
+    throw new RecordRejected(unprojectedStatusMessage(input.status), [
+      "import the request as sent",
+      "link ingested evidence when production should show as awaitingProduction"
+    ]);
+  }
+  const pack = resolveJurisdictionPack(input.jurisdictionPack);
+  assertStatusComposable(input.status, {
+    response: input.response !== undefined,
+    fee: input.fee !== undefined,
+    production: input.production !== undefined,
+    denial: input.denial !== undefined,
+    appeal: input.appeal !== undefined,
+    closed: input.closed !== undefined
+  });
+  await requireIngested(dependencies, evidenceIdsForSubmitted(input));
+  if (input.status === "appealed" && input.confirmHumanRecord !== true) {
+    throw new RecordRejected("Recording an appeal needs explicit human confirmation.", ["set confirmHumanRecord to true"]);
+  }
+  if (input.appeal !== undefined) validateAppealFields(input.appeal);
+  if (input.closed !== undefined) validateClosureFields(input.closed);
+  const steps = orderedSteps(input.status, {
+    sent: true,
+    response: input.response !== undefined,
+    fee: input.fee !== undefined,
+    production: input.production !== undefined,
+    denial: input.denial !== undefined,
+    appeal: input.appeal !== undefined,
+    closed: input.closed !== undefined
+  });
+  assertPreviewStatus(await dependencies.ledger.readAll(), input.prrRequestId, input.status, [
+    "prr.request.created",
+    "prr.deadline.confirmed",
+    ...steps.map(stepEventType)
+  ]);
+  await assertAppendIdentifiers(dependencies, input.prrRequestId, {
+    sent: true,
+    correspondenceIds: plannedCorrespondenceIds(input.response, input.fee)
+  });
+  await assertImportEvents(dependencies, input, pack, steps);
+  return { input, pack, steps, expectedCreationSequence };
+}
+
+async function commitSubmittedRow(
+  dependencies: RecordedLifecycleDependencies,
+  ready: PreparedImport
 ): Promise<PrrLifecycleRowResult> {
-  const requestId = typeof row.prrRequestId === "string" ? row.prrRequestId : "prr_unknown";
+  const { input, pack, steps } = ready;
   const committed: string[] = [];
   try {
-    requireHuman(dependencies);
-    const input = readSubmittedRow(row);
-    const existing = await dependencies.ledger.readStream(input.prrRequestId);
-    if (existing.some((event) => event.type === "prr.request.created")) {
-      throw new RecordRejected(`Request ${input.prrRequestId} is already recorded.`, ["choose a new request id"]);
-    }
-    if (input.status === "produced" || input.status === "partiallyProduced" || input.status === "draft") {
-      throw new RecordRejected(unprojectedStatusMessage(input.status), [
-        "import the request as sent",
-        "link ingested evidence when production should show as awaitingProduction"
-      ]);
-    }
-    const pack = resolveJurisdictionPack(input.jurisdictionPack);
-    assertStatusComposable(input.status, {
-      response: input.response !== undefined,
-      fee: input.fee !== undefined,
-      production: input.production !== undefined,
-      denial: input.denial !== undefined,
-      appeal: input.appeal !== undefined,
-      closed: input.closed !== undefined
-    });
-    await requireIngested(dependencies, evidenceIdsForSubmitted(input));
-    if (input.status === "appealed" && input.confirmHumanRecord !== true) {
-      throw new RecordRejected("Recording an appeal needs explicit human confirmation.", ["set confirmHumanRecord to true"]);
-    }
-    if (input.appeal !== undefined) validateAppealFields(input.appeal);
-    if (input.closed !== undefined) validateClosureFields(input.closed);
-    const importSteps = orderedSteps(input.status, {
-      sent: true,
-      response: input.response !== undefined,
-      fee: input.fee !== undefined,
-      production: input.production !== undefined,
-      denial: input.denial !== undefined,
-      appeal: input.appeal !== undefined,
-      closed: input.closed !== undefined
-    });
-    assertPreviewStatus(await dependencies.ledger.readAll(), input.prrRequestId, input.status, [
-      "prr.request.created",
-      "prr.deadline.confirmed",
-      ...importSteps.map(stepEventType)
-    ]);
-    await assertAppendIdentifiers(dependencies, input.prrRequestId, {
-      sent: true,
-      correspondenceIds: plannedCorrespondenceIds(input.response, input.fee)
-    });
-    await assertImportEvents(dependencies, input, pack, importSteps);
     const created = await appendValidated(dependencies, input.prrRequestId, {
       type: "prr.request.created",
       version: 1,
@@ -452,7 +472,7 @@ async function recordSubmittedRow(
         status: "draft",
         ...(input.agencyKind === undefined ? {} : { agencyKind: input.agencyKind })
       }
-    });
+    }, ready.expectedCreationSequence);
     committed.push(created.id);
     const deadline = await appendValidated(dependencies, input.prrRequestId, {
       type: "prr.deadline.confirmed",
@@ -468,7 +488,7 @@ async function recordSubmittedRow(
       }
     });
     committed.push(deadline.id);
-    for (const step of importSteps) {
+    for (const step of steps) {
       if (step === "sent") {
         committed.push(...(await appendHistoricalSend(dependencies, input.prrRequestId, { ...input, subject: input.subject })));
       }
@@ -501,7 +521,7 @@ async function recordSubmittedRow(
     const failure = failureDiagnostic(error);
     return {
       ok: false,
-      prrRequestId: requestId,
+      prrRequestId: input.prrRequestId,
       committedEventIds: committed,
       diagnostic: failure
     };
@@ -1418,9 +1438,10 @@ function denialEvidenceId(input: unknown): string | undefined {
 async function appendValidated<Type extends KnowledgeEvent["type"]>(
   dependencies: RecordedLifecycleDependencies,
   requestId: string,
-  event: AppendableKnowledgeEvent<Type>
+  event: AppendableKnowledgeEvent<Type>,
+  expectedNextSequence?: number
 ): Promise<KnowledgeEvent> {
-  const sequence = (await dependencies.ledger.readStream(requestId)).length + 1;
+  const sequence = expectedNextSequence ?? (await dependencies.ledger.readStream(requestId)).length + 1;
   const validation = validateKnowledgeEvent({
     ...event,
     id: "evt_prr_lifecycle_check",

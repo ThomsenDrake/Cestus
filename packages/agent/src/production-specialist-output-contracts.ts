@@ -22,6 +22,7 @@ const acceptedRequestOrProduction = new RegExp(
 );
 const resolvedOrAccepted = new RegExp(`\\bresolved\\b|${acceptedNotBeforeAssertion.source}`, acceptedNotBeforeAssertion.flags);
 const auxiliaryWord = /^(?:was|were|is|are|be|been|has|have|had)$/;
+const negationBridgeWord = /^(?:yet|still|previously|formally|officially)$/;
 const determinerWord = /^(?:the|a|an|this|that|these|those)$/;
 const negationWord = (word: string) => /^(?:no|not|never)$/.test(word) || /n't$/.test(word);
 
@@ -33,7 +34,7 @@ const matchIsNegated = (clause: string, matchIndex: number) => {
   let index = words.length - 1;
   if (index < 0) return false;
   if (negationWord(words[index]!)) return true;
-  while (index >= 0 && auxiliaryWord.test(words[index]!)) {
+  while (index >= 0 && (auxiliaryWord.test(words[index]!) || negationBridgeWord.test(words[index]!))) {
     const previous = index > 0 ? words[index - 1]! : "";
     if (negationWord(previous)) return true;
     index -= 1;
@@ -295,6 +296,7 @@ const denialAnchor = /\b(?:no|never|nothing|none|nobody|nowhere|neither|nor|with
 const denialStop = /^(?:and|but|except|unless|however)$/i;
 const denialCoordinator = /^(?:or)$/i;
 const denialDeterminer = /^(?:a|an|the|this|that|these|those|any|either|its|their|our|my)$/i;
+const denialBridge = /^(?:been|be|being|yet|still|previously|formally|officially)$/i;
 const embeddedDenialReversal = new RegExp(
   String.raw`(?:\b(?:not|never|no|nothing|none|nobody|nowhere|neither|nor|without)\b|n['’]t\b)(?:\s+\S+){0,10}\s+that\s+[\s\S]{0,160}?(?:\b(?:not|no|never|nothing|none|without)\b|n['’]t\b)`,
   "i"
@@ -317,24 +319,56 @@ const governedSpans = (clause: string) => {
   return spans;
 };
 
+const bareImperative = /^(?:accepts?|rejects?|contests?|supersedes?|relinks?|re-links?|finali[sz]es?|publish(?:es)?)$/i;
+const secondNegationPrefix = /(?:\b(?:not|never|no)\b|n['’]t)\s+(?:(?:been|be|being|yet|still|previously|formally|officially)\s+)*$/i;
+
 const denialScopeEnd = (clause: string, anchorIndex: number, anchorLength: number, spans: readonly { start: number; end: number }[]) => {
   const from = anchorIndex + anchorLength;
   const withoutPhrase = /\bwithout$/i.test(clause.slice(anchorIndex, from));
+  const sharesActiveAuxiliary = /\b(?:did|does|do)\s+$/i.test(clause.slice(0, anchorIndex));
+  // A second not/never/no, with only bridge words between, is double negation.
+  if (secondNegationPrefix.test(clause.slice(0, anchorIndex))) return from;
   const word = /\S+/g;
   word.lastIndex = from;
   let end = from;
+  let sawBridge = false;
+  let governedSinceCoordinator = false;
+  let orAfterGoverned = false;
   let match: RegExpExecArray | null;
   while ((match = word.exec(clause)) !== null) {
     const token = match;
-    const bare = token[0].replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "");
-    if (bare.length === 0) continue;
-    if (denialStop.test(bare)) return token.index;
-    const governed = spans.some((span) => span.start < token.index + token[0].length && span.end > token.index);
+    const raw = token[0];
+    const lead = /^[^\p{L}\p{N}]+/u.exec(raw);
+    const body = raw.slice(lead?.[0].length ?? 0);
+    const bodyPunct = body.search(/[^\p{L}\p{N}]/u);
+    const head = bodyPunct === -1 ? body : body.slice(0, bodyPunct);
+    const punct = raw.search(/[^\p{L}\p{N}]/u);
+    if (head.length === 0) continue;
+    if (/^(?:not|never|no)$/i.test(head)) return token.index;
+    if (denialStop.test(head)) return token.index;
+    if (denialBridge.test(head)) {
+      sawBridge = true;
+      if (punct !== -1) return token.index + punct;
+      end = token.index + raw.length;
+      continue;
+    }
+    const governed = spans.some((span) => span.start < token.index + raw.length && span.end > token.index);
     // A coordinated list is bare governed words, "or", and determiners.
-    // A content word, or a comma ending a "without" phrase, closes it.
-    if (governed || denialCoordinator.test(bare) || denialDeterminer.test(bare)) {
-      end = token.index + token[0].length;
-      if (withoutPhrase && token[0].includes(",")) return end;
+    // After a bridge, punctuation cuts the token, and "or" keeps a participle
+    // or nominalization but not a bare imperative.
+    if (governed || denialCoordinator.test(head) || denialDeterminer.test(head)) {
+      if (sawBridge && orAfterGoverned && governed && bareImperative.test(head) && !sharesActiveAuxiliary) return token.index;
+      if (sawBridge && governed && governedSinceCoordinator) return token.index;
+      if (sawBridge && punct !== -1) return token.index + punct;
+      if (withoutPhrase && punct !== -1) return token.index + punct;
+      end = token.index + raw.length;
+      if (denialCoordinator.test(head)) {
+        if (sawBridge && governedSinceCoordinator) orAfterGoverned = true;
+        governedSinceCoordinator = false;
+      } else if (governed) {
+        governedSinceCoordinator = true;
+        orAfterGoverned = false;
+      }
       continue;
     }
     return token.index;
