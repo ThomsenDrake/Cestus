@@ -4,6 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
 import { CodexDocumentProvider } from "./codex-document-provider.js";
 import { mistralDocumentConfiguration, mistralDocumentReasoningEfforts } from "./mistral-document-provider.js";
+import { highReasoningChatTurnTimeoutMs } from "../../agent/src/byok-model-provider.js";
 import { ChatResponseError, OpenAICompatibleChatProvider } from "../../agent/src/openai-compatible-provider.js";
 import { ProviderInvocationError } from "../../agent/src/provider.js";
 import { SecretMaterial, StaticSecretStore } from "../../agent/src/secret-store.js";
@@ -327,7 +328,11 @@ export class DocumentProcessingService {
       inputText, systemPrompt, inputBytes, maxResponseBytes: expanded ? 1048576 : 65536,
       ...(resolvedWindows.length > 1 ? { windows: resolvedWindows } : {}),
       ...(acceptedEntities.length ? { acceptedEntities } : {}),
-      timeoutMs: this.options.timeoutMs ?? ("transport" in destination ? 120000 : expanded ? 300000 : 30000),
+      timeoutMs: this.options.timeoutMs ?? (
+        !("transport" in destination) && (destination.mistral?.reasoningEffort === "high" || destination.mistral?.reasoningEffort === "max")
+          ? highReasoningChatTurnTimeoutMs
+          : "transport" in destination ? 120000 : expanded ? 300000 : 30000
+      ),
       ...(parsed.retryOf === undefined ? {} : { retryOf: parsed.retryOf })
     };
     let manifest: DocumentProcessingManifest;
