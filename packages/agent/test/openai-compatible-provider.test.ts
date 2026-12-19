@@ -278,6 +278,83 @@ describe("OpenAI-compatible chat provider", () => {
   });
 });
 
+describe("Mistral 5 document extraction transport", () => {
+  const request = {
+    invocationId: "inv_mistral5_001", runId: "run_mistral5_001", modelFamily: "mistral-5-nano",
+    inputArtifactHash, inputText: providerInputText,
+    credentialRef: { credentialRefId: "agent_credref_document_processing", providerId: "provider_document_processing", kind: "api-key-bearer" as const }
+  };
+  const store = new StaticSecretStore({
+    agent_credref_document_processing: SecretMaterial.fromRuntimeValue(fixtureProviderMaterial)
+  });
+
+  it.each([
+    ["mistral-5-nano", "mistral-5-0-nano"],
+    ["mistral-5-flash", "mistral-5-0-flash"]
+  ] as const)("sends reasoning_effort max for %s and keeps only visible text from thinking arrays", async (model, alias) => {
+    const calls: CapturedFetchCall[] = [];
+    const visible = '{"proposals":[]}';
+    const provider = new OpenAICompatibleChatProvider({
+      providerId: "provider_document_processing",
+      label: "Document processing",
+      endpointUrl: "https://api.mistral.ai/v1/chat/completions",
+      modelId: model,
+      credentialRefId: "agent_credref_document_processing",
+      secretStore: store,
+      requireUsage: true,
+      jsonSchema: { name: "knowledge_extraction", schema: { type: "object", additionalProperties: false, properties: {}, required: [] } },
+      mistral: { responseModelIds: [model, alias], reasoningEffort: "max" },
+      fetch: captureFetch(calls, {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          model: alias,
+          choices: [{
+            finish_reason: "stop",
+            message: { content: [
+              { type: "thinking", thinking: [{ type: "text", text: "PRIVATE_THINKING_SHOULD_NOT_LEAK" }] },
+              { type: "text", text: visible }
+            ] }
+          }],
+          usage: { prompt_tokens: 11, completion_tokens: 7 }
+        })
+      })
+    });
+
+    const result = await provider.invoke({ ...request, modelFamily: model });
+    expect(JSON.parse(calls[0]?.body ?? "{}")).toMatchObject({ model, reasoning_effort: "max" });
+    expect(result.outputText).toBe(visible);
+    expect(result.outputText).not.toContain("PRIVATE_THINKING_SHOULD_NOT_LEAK");
+    expect(JSON.stringify(result)).not.toContain("PRIVATE_THINKING_SHOULD_NOT_LEAK");
+  });
+
+  it("rejects a Mistral 5 thinking-only content array as empty visible output", async () => {
+    const provider = new OpenAICompatibleChatProvider({
+      providerId: "provider_document_processing",
+      label: "Document processing",
+      endpointUrl: "https://api.mistral.ai/v1/chat/completions",
+      modelId: "mistral-5-nano",
+      credentialRefId: "agent_credref_document_processing",
+      secretStore: store,
+      requireUsage: true,
+      mistral: { responseModelIds: ["mistral-5-nano", "mistral-5-0-nano"], reasoningEffort: "max" },
+      fetch: captureFetch([], {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          model: "mistral-5-nano",
+          choices: [{
+            finish_reason: "stop",
+            message: { content: [{ type: "thinking", thinking: [{ type: "text", text: "PRIVATE_THINKING_SHOULD_NOT_LEAK" }] }] }
+          }],
+          usage: { prompt_tokens: 11, completion_tokens: 7 }
+        })
+      })
+    });
+    await expect(provider.invoke(request)).rejects.toMatchObject({ code: "provider-empty-content" });
+  });
+});
+
 interface CapturedFetchCall {
   readonly url: string;
   readonly headers: Record<string, string>;
