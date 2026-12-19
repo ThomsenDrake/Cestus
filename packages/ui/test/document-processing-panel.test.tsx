@@ -192,7 +192,7 @@ describe("DocumentProcessingPanel", () => {
   });
 
   it("offers max reasoning for Mistral 5 and sends that effort in the preview only", async () => {
-    localStorage.removeItem("cestus.extraction.reasoning");
+    try { window.localStorage?.removeItem("cestus.extraction.reasoning"); } catch { /* The selector still starts at the model default when storage is unavailable. */ }
     const api = backend({ mistralReasoningEfforts: ["low", "high", "max"] });
     mount();
     const effort = await screen.findByRole("combobox", { name: "Mistral reasoning effort" });
