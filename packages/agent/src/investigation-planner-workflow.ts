@@ -7,6 +7,7 @@ import {
   type SpecialistHandoffMaterial
 } from "./specialist-handoff-manifest.js";
 import type { KnowledgeEvent, KnowledgeEventOf } from "../../ontology/src/contracts.js";
+import { boundedJsonObject } from "./bounded-json.js";
 import { validateProductionSpecialistProviderOutput } from "./production-specialist-output-contracts.js";
 import type { HelixReadClient } from "../../helix-contrib/src/index.js";
 import {
@@ -795,17 +796,11 @@ function outputPersistedResult(input: {
   );
 }
 
-function jsonObject(text: string): string {
-  const start = text.indexOf("{");
-  const end = text.lastIndexOf("}");
-  return start >= 0 && end > start ? text.slice(start, end + 1) : text;
-}
-
 function parseModelOutput(outputText: string) {
   try {
     const output = validateProductionSpecialistProviderOutput({
       runType: "investigation-planner",
-      value: JSON.parse(jsonObject(outputText))
+      value: JSON.parse(boundedJsonObject(outputText))
     });
     return output.runType === "investigation-planner" ? output.value : undefined;
   } catch {

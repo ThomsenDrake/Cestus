@@ -31,6 +31,13 @@ const rejectedStatuses = new Set([400, 401, 403, 404, 405, 406, 410, 413, 415, 4
 
 /** Chat-completions output cap. Reasoning tokens count against this shared budget. */
 export const sharedChatOutputTokenBudget = 32_768;
+/** Turn cap when the request does not ask for high or max reasoning. */
+export const standardChatTurnTimeoutMs = 120_000;
+/**
+ * Finite turn cap for high and max reasoning.
+ * A 120s cap scored legitimate mistral-large-4 high-reasoning turns as transport failures.
+ */
+export const highReasoningChatTurnTimeoutMs = 600_000;
 const chatResponse = z.object({
   choices: z.array(z.object({
     finish_reason: z.enum(["stop", "tool_calls", "function_call"]).optional(),
@@ -88,7 +95,9 @@ export function createByokModelProvider(options: ByokModelProviderOptions): Mode
     }
     const body = JSON.stringify(provider === "anthropic" ? anthropicBody(request) : chatBody(provider, request));
     if (Buffer.byteLength(body) > maxModelTurnBytes) throw new Error("Model turn request is too large.");
-    const timeout = AbortSignal.timeout(120_000);
+    const timeout = AbortSignal.timeout(provider === "anthropic"
+      ? standardChatTurnTimeoutMs
+      : chatTurnTimeoutMs(chatOutputWire(provider, request.modelFamily)));
     const signal = request.signal ? AbortSignal.any([request.signal, timeout]) : timeout;
     signal.throwIfAborted();
     const secret = await secretStore.resolve(credentialRefId);
@@ -215,14 +224,23 @@ function anthropicBody(request: ModelTurnRequest): unknown {
 function chatOutputWire(provider: ByokModelProviderName, modelFamily: string): {
   readonly max_tokens?: number;
   readonly max_completion_tokens?: number;
-  readonly reasoning_effort?: "high";
+  readonly reasoning_effort?: "high" | "max";
 } {
   if (modelFamily === "mistral-large-4") {
     return { max_tokens: sharedChatOutputTokenBudget, reasoning_effort: "high" };
   }
+  if (modelFamily === "mistral-5-nano" || modelFamily === "mistral-5-flash") {
+    return { max_tokens: sharedChatOutputTokenBudget, reasoning_effort: "max" };
+  }
   return provider === "openai"
     ? { max_completion_tokens: sharedChatOutputTokenBudget }
     : { max_tokens: sharedChatOutputTokenBudget };
+}
+
+export function chatTurnTimeoutMs(wire: { readonly reasoning_effort?: "high" | "max" }): number {
+  return wire.reasoning_effort === "high" || wire.reasoning_effort === "max"
+    ? highReasoningChatTurnTimeoutMs
+    : standardChatTurnTimeoutMs;
 }
 
 function lengthTruncatedChat(payload: unknown): boolean {
