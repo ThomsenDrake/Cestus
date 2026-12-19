@@ -30,7 +30,7 @@ tsx scripts/model-battery/cli.ts --suite dev|held-out --out scorecard.json --sam
 
 - Every chat-completions model sends `sharedChatOutputTokenBudget` (32,768). `mistral-large-4` also sends `reasoning_effort: "high"`. `mistral-5-nano` and `mistral-5-flash` send `reasoning_effort: "max"`. A `finish_reason` of `length` is still `ProviderInvocationError` (`invalid-response`) and scores as L0-transport. No hidden retry.
 - High and max reasoning use a finite 600,000 ms turn timeout. Other turns stay at 120,000 ms. The shorter cap was scoring completed high-reasoning turns as L0-transport.
-- Evidence triage, the specialist text scorer, and rejected-handoff classification use the same bounded `{...}` extraction as PRR negotiation and the investigation planner. Markdown-fenced JSON is not an L1-format failure. A fence that parses and fails the schema is L2.
+- Evidence triage, the specialist text scorer, and rejected-handoff classification use the same fence-only JSON unwrapping as PRR negotiation and the investigation planner. Markdown-fenced JSON is not an L1-format failure. A fence that parses and fails the schema is L2.
 - Cited rules render `ruleRef`, `label`, `citation`, and `marker` when the verified rule has a marker. Jurisdiction refs still copy that marker character for character.
 
 Verified payload sections do not contain the winning cost code, the harness sentinel, or an ISO date that the timeline narrative only states in prose. Expected judgments stay in the case `expect` object and the scorer.

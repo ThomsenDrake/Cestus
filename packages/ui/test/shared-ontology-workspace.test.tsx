@@ -33,6 +33,7 @@ describe("shared ontology browser curation", () => {
       await screen.findByRole("button", { name: "Show all knowledge" });
       expect(screen.getByLabelText("Extraction prompt")).toHaveValue("knowledge-extraction-prompt.v4");
       expect(screen.getByLabelText("Reasoning effort")).toHaveValue("");
+      expect(within(screen.getByLabelText("Reasoning effort")).getAllByRole("option").map(option => option.textContent)).toEqual(["Model default", "none", "low", "medium", "high", "max"]);
       expect(screen.getByLabelText("Numeric date order")).toHaveValue("unambiguous-only");
     } finally {
       if (descriptor) Object.defineProperty(window, "localStorage", descriptor);

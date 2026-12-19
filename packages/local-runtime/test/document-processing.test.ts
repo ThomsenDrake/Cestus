@@ -50,7 +50,7 @@ function untypedDiscriminators(value: unknown, path = "$"): string[] {
     ...Object.entries(record).flatMap(([key, child]) => untypedDiscriminators(child, `${path}.${key}`))];
 }
 
-async function fixture(options: { delay?: number; timeout?: number; content?: string; contents?: string[]; passage?: string; additionalPassages?: ResolvedDocumentSelection["passages"]; coverage?: ResolvedDocumentSelection["pdfCoverage"]; usage?: { prompt_tokens: number; completion_tokens: number }; respond?: (response: ServerResponse, requestIndex: number) => void } = {}) {
+async function fixture(options: { delay?: number; timeout?: number; providerTimeout?: true; content?: string; contents?: string[]; passage?: string; additionalPassages?: ResolvedDocumentSelection["passages"]; coverage?: ResolvedDocumentSelection["pdfCoverage"]; usage?: { prompt_tokens: number; completion_tokens: number }; respond?: (response: ServerResponse, requestIndex: number) => void } = {}) {
   let requests = 0;
   let lastBody = "";
   const server: Server = createServer((request, response) => {
@@ -93,7 +93,7 @@ async function fixture(options: { delay?: number; timeout?: number; content?: st
     CESTUS_DOCUMENT_PROVIDER_INPUT_USD_PER_MILLION: "1",
     CESTUS_DOCUMENT_PROVIDER_OUTPUT_USD_PER_MILLION: "2"
   };
-  const dependencies = { ledger, derivativeStore, env, workspaceId: "workspace_synthetic", timeoutMs: options.timeout ?? 2000,
+  const dependencies = { ledger, derivativeStore, env, workspaceId: "workspace_synthetic", ...(options.providerTimeout ? {} : { timeoutMs: options.timeout ?? 2000 }),
     resolveSelection: async (requested?: { passageIndexes: number[] }) => {
       if (!allowed) throw new Error("Denied");
       const indexes = requested?.passageIndexes ?? resolved.passages.map((passage) => passage.index);
@@ -974,6 +974,76 @@ describe("pinned Mistral extraction with synthetic responses", () => {
     f.revoke();
     await expect(f.service.run(preview.invocationId, actor)).rejects.toThrow("Denied");
     expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["mistral-5-nano", "mistral-5-0-nano", 0.105, 0.30],
+    ["mistral-5-flash", "mistral-5-0-flash", 0.21, 0.60]
+  ] as const)("pins %s pricing, alias response ids, and max reasoning without falling back", async (model, alias, inputUsdPerMillion, outputUsdPerMillion) => {
+    const f = await fixture();
+    Object.assign(f.env, { CESTUS_DOCUMENT_PROVIDER_TRANSPORT: "mistral", CESTUS_DOCUMENT_PROVIDER_MODEL: model });
+    const visible = '{"proposals":[{"kind":"entity","predicate":"name","mentionId":"bridge","entityType":"agency","value":{"type":"string","value":"violet bridge"},"citations":[{"passageIndex":0,"quote":"violet bridge"}]}]}';
+    const fetch = vi.fn(async () => Response.json({
+      model: alias,
+      choices: [{ finish_reason: "stop", message: { content: [
+        { type: "thinking", thinking: [{ type: "text", text: "PRIVATE_THINKING_SHOULD_NOT_LEAK" }] },
+        { type: "text", text: visible }
+      ] } }],
+      usage: { prompt_tokens: 100, completion_tokens: 40 }
+    }));
+    vi.stubGlobal("fetch", fetch);
+    cleanup.push(async () => vi.unstubAllGlobals());
+    const input = { operation: "knowledge-extraction.v1", selection, budgetUsd: 1 } as const;
+    await expect(f.service.preview({ ...input, reasoningEffort: "none" }, actor)).rejects.toThrow("does not support this reasoning effort");
+    await expect(f.service.preview({ ...input, reasoningEffort: "medium" }, actor)).rejects.toThrow("does not support this reasoning effort");
+    const preview = await f.service.preview({ ...input, reasoningEffort: "max", maxOutputTokens: 32768 }, actor);
+    expect(preview.manifest).toMatchObject({
+      reasoningEffort: "max",
+      destination: {
+        endpoint: "https://api.mistral.ai/v1/chat/completions", model, inputUsdPerMillion, outputUsdPerMillion,
+        mistral: { reasoningEffort: "max", responseModelIds: [model, alias], pricingUrl: "https://docs.mistral.ai/inference/pricing" }
+      }
+    });
+    expect(await f.service.readiness()).toMatchObject({ ready: true, mistralReasoningEfforts: ["low", "high", "max"] });
+    await f.service.approve({ manifestHash: preview.manifestHash }, actor);
+    expect(await f.service.run(preview.invocationId, actor)).toMatchObject({ state: "completed", usage: { inputTokens: 100, outputTokens: 40 } });
+    const [, request] = fetch.mock.calls[0] as unknown as [string, RequestInit];
+    expect(JSON.parse(String(request.body))).toMatchObject({ model, reasoning_effort: "max", max_tokens: 32768 });
+    const stored = JSON.stringify(await f.service.output(preview.invocationId, actor));
+    expect(stored).toContain("violet bridge");
+    expect(stored).not.toContain("PRIVATE_THINKING_SHOULD_NOT_LEAK");
+    expect(JSON.stringify(await f.ledger.readAll())).not.toContain("PRIVATE_THINKING_SHOULD_NOT_LEAK");
+  });
+
+  it.each(["mistral-5-nano", "mistral-5-flash"] as const)("refuses %s aliases as the selected extraction model", async (alias) => {
+    const f = await fixture();
+    Object.assign(f.env, {
+      CESTUS_DOCUMENT_PROVIDER_TRANSPORT: "mistral",
+      CESTUS_DOCUMENT_PROVIDER_MODEL: alias === "mistral-5-nano" ? "mistral-5-0-nano" : "mistral-5-0-flash"
+    });
+    await expect(f.service.preview({ operation: "knowledge-extraction.v1", selection, budgetUsd: 1 }, actor))
+      .rejects.toThrow("supported extraction model");
+    await expect(f.service.preview({ operation: "knowledge-extraction.v1", selection, budgetUsd: 1 }, actor))
+      .rejects.toThrow("No fallback is permitted");
+  });
+
+  it.each([
+    ["mistral-5-nano", "low", 300000],
+    ["mistral-5-nano", "high", 600000],
+    ["mistral-5-nano", "max", 600000],
+    ["mistral-5-flash", "low", 300000],
+    ["mistral-5-flash", "high", 600000],
+    ["mistral-5-flash", "max", 600000],
+    ["mistral-small-2603", "none", 300000],
+    ["mistral-small-2603", "high", 600000],
+    ["mistral-large-4-0", "low", 300000],
+    ["mistral-large-4-0", "high", 600000]
+  ] as const)("uses a finite timeout of %s reasoning %s as %s ms", async (model, reasoningEffort, timeoutMs) => {
+    const f = await fixture({ providerTimeout: true });
+    Object.assign(f.env, { CESTUS_DOCUMENT_PROVIDER_TRANSPORT: "mistral", CESTUS_DOCUMENT_PROVIDER_MODEL: model });
+    const preview = await f.service.preview({ operation: "knowledge-extraction.v1", selection, budgetUsd: 1, reasoningEffort, maxOutputTokens: 32768 }, actor);
+    expect(preview.manifest.timeoutMs).toBe(timeoutMs);
+    expect(Number.isFinite(preview.manifest.timeoutMs)).toBe(true);
   });
 });
 
