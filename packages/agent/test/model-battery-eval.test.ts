@@ -573,18 +573,19 @@ describe("model battery phase 1", () => {
       throw new Error("network");
     };
     try {
-      for (const [name, options] of [
-        ["blind-dev", { suite: "dev" as const, blind: true }],
-        ["held-out", { suite: "held-out" as const, blind: false }]
-      ]) {
-        const file = join(directory, `${name}.jsonl`);
+      const runs: readonly { readonly name: string; readonly suite: "dev" | "held-out"; readonly blind: boolean }[] = [
+        { name: "blind-dev", suite: "dev", blind: true },
+        { name: "held-out", suite: "held-out", blind: false }
+      ];
+      for (const options of runs) {
+        const file = join(directory, `${options.name}.jsonl`);
         await runBattery({
           suite: options.suite,
           models: ["mistral-5-nano"],
           samples: 1,
           concurrency: 1,
           blind: options.blind,
-          out: join(directory, `${name}-score.json`),
+          out: join(directory, `${options.name}-score.json`),
           env: {
             CESTUS_AGENT_LIVE_EVAL: "1",
             CESTUS_BATTERY_TRACE: file,
