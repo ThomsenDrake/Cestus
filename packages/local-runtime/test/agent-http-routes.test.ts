@@ -251,6 +251,68 @@ describe("agent HTTP routes", () => {
     }));
   });
 
+  it("binds unique mounted evidence when POST /api/agent/tasks includes evidenceIds", async () => {
+    const config = portableConfig("ws_task_evidence_bind");
+    const sourceEventIds = await seedMountedEvidenceTriageSource(config);
+    const handler = testHandler({ config });
+    const created = await handler({
+      method: "POST",
+      url: "/api/agent/tasks",
+      body: JSON.stringify({
+        taskId: "task_route_evidence_bind",
+        title: "Plan from mounted evidence",
+        priority: "normal",
+        evidenceIds: ["ev_route_mounted_triage"]
+      })
+    });
+    expect(created.status, created.body).toBe(200);
+    const events = await allEvents(config);
+    const task = events.find((event) =>
+      event.type === "agent.task.created" && event.payload.taskId === "task_route_evidence_bind"
+    );
+    expect(task?.type).toBe("agent.task.created");
+    if (task?.type !== "agent.task.created") throw new Error("Bound task was not recorded.");
+    expect(task.payload.sourceEventIds).toEqual([...sourceEventIds]);
+    expect(task.payload.inputArtifactHashes).toEqual([
+      events.find((event) => event.type === "evidence.ingested" && event.payload.evidenceId === "ev_route_mounted_triage")
+        ?.payload.contentHash
+    ]);
+    await closeHandler(handler);
+  });
+
+  it("refuses task evidence binding for unknown or duplicate evidenceIds without appending a task", async () => {
+    const config = portableConfig("ws_task_evidence_refuse");
+    await seedMountedEvidenceTriageSource(config);
+    const handler = testHandler({ config });
+    const unknown = await handler({
+      method: "POST",
+      url: "/api/agent/tasks",
+      body: JSON.stringify({
+        taskId: "task_route_evidence_unknown",
+        title: "Plan from missing evidence",
+        evidenceIds: ["ev_route_mounted_missing"]
+      })
+    });
+    expect(unknown.status).toBe(409);
+    expect(unknown.body).toContain("Mounted evidence provenance is missing or ambiguous.");
+    const duplicate = await handler({
+      method: "POST",
+      url: "/api/agent/tasks",
+      body: JSON.stringify({
+        taskId: "task_route_evidence_duplicate",
+        title: "Plan from duplicate evidence",
+        evidenceIds: ["ev_route_mounted_triage", "ev_route_mounted_triage"]
+      })
+    });
+    expect(duplicate.status).toBe(400);
+    const events = await allEvents(config);
+    expect(events.some((event) =>
+      event.type === "agent.task.created" &&
+      (event.payload.taskId === "task_route_evidence_unknown" || event.payload.taskId === "task_route_evidence_duplicate")
+    )).toBe(false);
+    await closeHandler(handler);
+  });
+
   it("serializes ordinary mounted admission-manifest storage before durable task cancellation", async () => {
     const config = portableConfig("ws_admission_manifest_cancel_fence");
     await seedMountedEvidenceTriageSource(config);

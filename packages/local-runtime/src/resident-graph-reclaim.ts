@@ -214,7 +214,7 @@ export async function readExactResidentGraphReclaim(
     if (bootstrap?.claim !== original) return undefined;
     const invocationEvents = events.slice(authorizationOrdinal, events.indexOf(reclaim));
     const [invoked, finished, ...afterTurn] = invocationEvents.filter(event =>
-      event.type !== "agent.wake.supervisor.lease.claimed.v1");
+      !event.type.startsWith("agent.wake.supervisor."));
     if (invoked?.type !== "agent.model-invocation.requested" ||
       finished?.type !== "agent.model-invocation.completed") return undefined;
     const turnEvents = await exactMountedSourcedTurnAppendIds({
@@ -246,7 +246,7 @@ export async function readExactResidentGraphReclaim(
     envelopeStart = events.indexOf(nextPlan);
   } else if (original !== orchestration[0]) return undefined;
   const envelope = events.slice(envelopeStart, events.indexOf(reclaim))
-    .filter(event => event.type !== "agent.wake.supervisor.lease.claimed.v1");
+    .filter(event => !event.type.startsWith("agent.wake.supervisor."));
   if (dispatch !== undefined) {
     const [dispatchEvent, started, running] = envelope.splice(0, 3);
     if (dispatchEvent !== dispatch || dispatch.type !== "agent.task.orchestration.checkpointed" ||

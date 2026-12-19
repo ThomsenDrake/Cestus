@@ -213,6 +213,38 @@ describe("runLocalRuntimeCli", () => {
     expect(stderr.join("\n")).not.toContain(flag);
   });
 
+  it("forwards repeated --evidence flags when creating a resident task", async () => {
+    const stdout: string[] = [];
+    const stderr: string[] = [];
+    const bodies: unknown[] = [];
+    const exitCode = await runLocalRuntimeCli(
+      [
+        "agent-create-task",
+        "--task-id", "task_cli_evidence",
+        "--title", "Plan from selected evidence",
+        "--evidence", "ev_cli_one",
+        "--evidence", "ev_cli_two"
+      ],
+      {
+        cwd: "/tmp/cestus-cli-test",
+        env: {},
+        stdout: (line) => stdout.push(line),
+        stderr: (line) => stderr.push(line),
+        agentCreateTask: async (input) => {
+          bodies.push(input);
+          return { ok: true, taskId: input.taskId };
+        }
+      }
+    );
+    expect(exitCode).toBe(0);
+    expect(stderr).toEqual([]);
+    expect(bodies).toEqual([{
+      taskId: "task_cli_evidence",
+      title: "Plan from selected evidence",
+      evidenceIds: ["ev_cli_one", "ev_cli_two"]
+    }]);
+  });
+
   it("prints resolved config without secrets", async () => {
     const stdout: string[] = [];
 

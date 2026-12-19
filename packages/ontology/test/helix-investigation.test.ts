@@ -289,6 +289,48 @@ it("returns only byte-verified selected BM25 passages and refuses stale reads", 
   await expect(searchInvestigativePassages(scope, query)).rejects.toThrow("watermark provenance");
 });
 
+it("keeps investigative reads current across a sourced assertion proposal tail", async () => {
+  const { ledger, blobStore, derivativeStore, citations } = await fixture();
+  const before = await ledger.readAll();
+  const { revision, lastEventId, logDigest } = ledgerWatermarkFromEvents(before);
+  await ledger.append({
+    type: "assertion.proposed", version: 1, streamId: "assertion_as_sourced_tail", context,
+    payload: { assertionId: "as_sourced_tail", evidenceId: citations[0]!.evidenceId, predicate: "stated",
+      object: true, confidence: 0.5, reviewState: "proposed" }
+  });
+  const watermark = { nodes: [{ $label: WATERMARK_NODE_LABEL, _db: workspaceId, stableKey: "watermark:fixture",
+    revision, lastAuthorityId: lastEventId, logDigest, sourceId: workspaceId, sourceEventId: lastEventId, authorityId: lastEventId }] };
+  const marker = { marker: [{ $label: investigativeProjectionLabel, _db: workspaceId,
+    stableKey: investigativeProjectionKey, sourceId: workspaceId, sourceEventId: before[0]!.id, authorityId: before[0]!.id }] };
+  const cite = citations[0]!;
+  const row = { $label: "Passage", $score: 2, _db: workspaceId, stableKey: "passage:ev_alpha:parse_alpha:0",
+    evidenceId: cite.evidenceId, sourceId: cite.evidenceId, contentHash: cite.sourceContentHash,
+    extractionId: cite.extractionId, extractionContentHash: cite.extractionContentHash,
+    authorityId: cite.provenanceEventIds[1], passageIndex: 0, locator: JSON.stringify(cite.locator), text: cite.quote };
+  const executeRead = vi.fn();
+  const scope = {
+    client: { async executeRead<R>(batch: Parameters<HelixClient["executeRead"]>[0]): Promise<R> {
+      return executeRead(batch) as R;
+    } },
+    databaseName: workspaceId, workspaceId, blobStore, derivativeStore,
+    readEvents: () => ledger.readAll(), authorizeLocalRead: () => {}, evidenceIds: [cite.evidenceId],
+    allowAgentLedgerTail: true
+  };
+  const query = { text: "Roster", limit: 2 };
+  executeRead.mockResolvedValueOnce(watermark).mockResolvedValueOnce(marker)
+    .mockResolvedValueOnce({ passages: [row] }).mockResolvedValueOnce(watermark);
+  await expect(searchInvestigativePassages(scope, query)).resolves.toMatchObject({
+    hits: [{ evidenceId: cite.evidenceId, quote: cite.quote }]
+  });
+  await ledger.append({
+    type: "evidence.ingested", version: 1, streamId: "ev_tail_block", context,
+    payload: { evidenceId: "ev_tail_block", source: { kind: "file", label: "later.txt" },
+      contentHash: cite.sourceContentHash, mediaType: "text/plain", sizeBytes: 4 }
+  });
+  executeRead.mockResolvedValueOnce(watermark);
+  await expect(searchInvestigativePassages(scope, query)).rejects.toThrow("HELIX_PROJECTION_LAG");
+});
+
 it("compares two selected tabular snapshots without changing the ledger", async () => {
   const ledger = new InMemoryEventLedger();
   const blobStore = memoryStore();

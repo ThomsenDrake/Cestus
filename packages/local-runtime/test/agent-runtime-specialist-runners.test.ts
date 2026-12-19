@@ -1223,6 +1223,19 @@ describe("untrusted specialist runner", () => {
       const extra = { ...graph, id: "evt_unexpected_graph_request" };
       await expect(readExactResidentGraphReclaim([...trace.slice(0, -1), extra, reclaim], binding, reclaim.id, scope))
         .resolves.toBeUndefined();
+      const lease = approvedEvents.find((event) => event.type === "agent.wake.supervisor.lease.claimed.v1");
+      if (lease === undefined) throw new Error("Expected a durable supervisor lease.");
+      const recovery = {
+        ...lease,
+        id: "evt_supervisor_recovery_between_approval_and_reclaim",
+        type: "agent.wake.supervisor.recovery.verified.v1" as const
+      };
+      await expect(readExactResidentGraphReclaim(
+        [...trace.slice(0, -1), lease, recovery, reclaim], binding, reclaim.id, scope
+      )).resolves.toMatchObject({ authorityAnchor: authorization.id });
+      await expect(readExactResidentGraphReclaim(
+        [...trace.slice(0, -1), recovery, extra, reclaim], binding, reclaim.id, scope
+      )).resolves.toBeUndefined();
       const secondRequests = approvedEvents.filter(event => event.type === "agent.tool.requested" &&
         event.payload.runId === runId && event.context.causationId === approvedEvents.find(event =>
           event.type === "agent.resident-domain.completed.v1")?.id);
