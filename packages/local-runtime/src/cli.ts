@@ -673,6 +673,7 @@ function parseAgentCreateTaskArgs(argv: readonly string[]): {
   readonly taskId: string;
   readonly title: string;
   readonly priority?: string;
+  readonly evidenceIds?: readonly string[];
 } {
   const options: {
     taskId?: string;
