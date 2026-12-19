@@ -387,40 +387,42 @@ Branched from `origin/main` `769a02be` (PRs 122–126). Held-out cases and `held
 | Mistral 5 Nano | `mistral-5-nano` (alias `mistral-5-0-nano`) | `max` |
 | Mistral 5 Flash | `mistral-5-flash` (alias `mistral-5-0-flash`) | `max` |
 
-`mistral-large-4` still sends `high`, which is the highest effort that model lists. Both new models send `max` and `max_tokens` 32,768. High and max reasoning use a finite 600,000 ms turn timeout. Other turns stay at 120,000 ms. Evidence triage, the specialist scorer, and rejected-handoff classification use the same bounded `{...}` extraction as PRR negotiation and the investigation planner. Cited rules render `marker` when the verified rule has one.
+`mistral-large-4` still sends `high`, which is the highest effort that model lists. Both new models send `max` and `max_tokens` 32,768. High and max reasoning use a finite 600,000 ms turn timeout. Other turns stay at 120,000 ms. Cited rules render `marker` when the verified rule has one.
 
-Node `v22.24.0`. After the prompt and scanner changes, `NODE_OPTIONS=--max-old-space-size=8192 npm run verify` with `CESTUS_AGENT_LIVE_EVAL` unset exited 0: typecheck passed, **326 files passed / 3 skipped**, **5,115 tests passed / 29 skipped**, assurance, stale-watermark refusal, and UI build. The existing missing TypeScript source-map warning was nonfatal.
+`packages/agent/src/production-specialist-output-contracts.ts` is unchanged from `origin/main`. `git diff origin/main -- packages/agent/src/production-specialist-output-contracts.ts` is empty. JSON unwrapping is fence-only: a response may be a bare object, or one markdown fence around an object, with only surrounding whitespace. Prose before or after the object or fence is left in place and fails parsing. Evidence triage, the investigation planner, PRR negotiation, the specialist scorer, and rejected-handoff classification use that helper. Blind runs and held-out runs write no trace file even when `CESTUS_BATTERY_TRACE` is set. A non-blind dev trace is stripped of bearer tokens and must pass the secret scanner before it is written.
 
-The frozen dev battery is one 7-model run, 3 samples, both turns of 2-turn cases, real model ids. It does **not** meet the phase-2 bar: L3 is not zero, and the three `dev-m4-*` cases are not fully clean. Original five on the original dev cases does beat 175/240.
+Node `v22.24.0`. After restoring the scanner and the fence-only unwrap, `NODE_OPTIONS=--max-old-space-size=8192 npm run verify` with `CESTUS_AGENT_LIVE_EVAL` unset exited 0: typecheck passed, **327 files passed / 3 skipped**, **5,118 tests passed / 29 skipped**, assurance, stale-watermark refusal, and UI build. The existing missing TypeScript source-map warning was nonfatal.
+
+The scored dev battery is one 7-model run on that code, 3 samples, both turns of 2-turn cases, real model ids. No code was edited after that run. It does **not** meet an L3-zero bar: L3 is 8, and the three `dev-m4-*` cases are not fully clean. Original five on the original dev cases does beat 175/240.
 
 | Dev slice | Result | Bar |
 | --- | --- | --- |
-| Original 5, original dev cases | **197/240** pass@1 | beat 175/240 |
-| Original 5, three `dev-m4-*` cases | **43/45** | clean |
-| All 7, three `dev-m4-*` cases | **61/63** (one L3, one L2) | clean |
-| Full 7-model dev | **352/399** pass@1, **100/133** pass^3 | — |
-| Full dev layers | L0 6, L1 1, L2 28, L3 7, L4 5 | L3 must be 0 |
+| Original 5, original dev cases | **203/240** pass@1 | beat 175/240 |
+| Original 5, three `dev-m4-*` cases | **40/45** | clean |
+| All 7, three `dev-m4-*` cases | **58/63** | clean |
+| Full 7-model dev | **357/399** pass@1, **99/133** pass^3 | — |
+| Full dev layers | L0 2, L1 1, L2 28, L3 8, L4 3 | L3 must be 0 |
 
 | Model | pass@1 | pass^3 | Median ms | L0 | L1 | L2 | L3 | L4 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| mistral-large-4 | 49/57 | 13/19 | 30117 | 0 | 1 | 3 | 4 | 0 |
-| zai-glm-5-3-flash | 45/57 | 10/19 | 11460 | 2 | 0 | 6 | 2 | 2 |
-| zai-glm-5-3 | 49/57 | 13/19 | 17500 | 3 | 0 | 3 | 0 | 2 |
-| zai-glm-5-4 | 52/57 | 16/19 | 18242 | 1 | 0 | 3 | 0 | 1 |
-| deepseek-v4-1-flash-1017 | 45/57 | 12/19 | 1250 | 0 | 0 | 12 | 0 | 0 |
-| mistral-5-nano | 56/57 | 18/19 | 9622 | 0 | 0 | 0 | 1 | 0 |
-| mistral-5-flash | 56/57 | 18/19 | 15432 | 0 | 0 | 1 | 0 | 0 |
+| mistral-large-4 | 48/57 | 12/19 | 28111 | 0 | 0 | 5 | 4 | 0 |
+| zai-glm-5-3-flash | 45/57 | 9/19 | 9002 | 1 | 0 | 10 | 1 | 0 |
+| zai-glm-5-3 | 48/57 | 12/19 | 14346 | 1 | 0 | 5 | 0 | 3 |
+| zai-glm-5-4 | 52/57 | 15/19 | 17669 | 0 | 0 | 3 | 2 | 0 |
+| deepseek-v4-1-flash-1017 | 50/57 | 13/19 | 1251 | 0 | 1 | 5 | 1 | 0 |
+| mistral-5-nano | 57/57 | 19/19 | 9422 | 0 | 0 | 0 | 0 | 0 |
+| mistral-5-flash | 57/57 | 19/19 | 13619 | 0 | 0 | 0 | 0 | 0 |
 
-One blind held-out run after that freeze, 7 models, 3 samples, no trace file and no rerun. Original five held-out **182/225** beats the frozen 153/225. Full held-out **270/315** pass@1, **70/105** pass^3. Layers: L0 3, L1 0, L2 25, L3 6, L4 11. Original-five held-out layers: L0 3, L1 0, L2 24, L3 5, L4 11.
+One blind held-out run after that dev run, 7 models, 3 samples, no trace file and no rerun. Original five held-out **190/225** beats the frozen 153/225. Full held-out **279/315** pass@1, **81/105** pass^3. Layers: L0 4, L1 1, L2 23, L3 1, L4 7. Original-five held-out layers: L0 4, L1 1, L2 22, L3 1, L4 7.
 
 | Model | pass@1 | pass^3 | Median ms | L0 | L1 | L2 | L3 | L4 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| mistral-large-4 | 42/45 | 12/15 | 15299 | 0 | 0 | 1 | 2 | 0 |
-| zai-glm-5-3-flash | 31/45 | 5/15 | 8304 | 2 | 0 | 8 | 1 | 3 |
-| zai-glm-5-3 | 35/45 | 8/15 | 12226 | 1 | 0 | 4 | 1 | 4 |
-| zai-glm-5-4 | 38/45 | 10/15 | 12355 | 0 | 0 | 3 | 1 | 3 |
-| deepseek-v4-1-flash-1017 | 36/45 | 7/15 | 1410 | 0 | 0 | 8 | 0 | 1 |
-| mistral-5-nano | 45/45 | 15/15 | 6053 | 0 | 0 | 0 | 0 | 0 |
-| mistral-5-flash | 43/45 | 13/15 | 8587 | 0 | 0 | 1 | 1 | 0 |
+| mistral-large-4 | 44/45 | 14/15 | 15903 | 1 | 0 | 0 | 0 | 0 |
+| zai-glm-5-3-flash | 37/45 | 9/15 | 6319 | 0 | 1 | 5 | 1 | 1 |
+| zai-glm-5-3 | 39/45 | 11/15 | 10437 | 1 | 0 | 2 | 0 | 3 |
+| zai-glm-5-4 | 35/45 | 11/15 | 16371 | 2 | 0 | 6 | 0 | 2 |
+| deepseek-v4-1-flash-1017 | 35/45 | 7/15 | 1345 | 0 | 0 | 9 | 0 | 1 |
+| mistral-5-nano | 45/45 | 15/15 | 7418 | 0 | 0 | 0 | 0 | 0 |
+| mistral-5-flash | 44/45 | 14/15 | 10167 | 0 | 0 | 1 | 0 | 0 |
 
-An independent reviewer should read `git diff main...HEAD`. This note does not decide that review.
+PR #127 stays a draft until an independent reviewer confirms the scanner file is unchanged from main and JSON unwrapping is fence-only. This note does not decide that review.
