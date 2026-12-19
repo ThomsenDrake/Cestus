@@ -36,6 +36,7 @@ export interface LocalRuntimeCliDependencies {
     readonly taskId: string;
     readonly title: string;
     readonly priority?: string;
+    readonly evidenceIds?: readonly string[];
   }) => Promise<unknown>;
   readonly ontologyKnowledge?: () => Promise<unknown>;
   readonly ontologyCommand?: (body: unknown) => Promise<unknown>;
@@ -677,7 +678,8 @@ function parseAgentCreateTaskArgs(argv: readonly string[]): {
     taskId?: string;
     title?: string;
     priority?: string;
-  } = {};
+    evidenceIds: string[];
+  } = { evidenceIds: [] };
 
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
@@ -702,6 +704,12 @@ function parseAgentCreateTaskArgs(argv: readonly string[]): {
       index = nextIndex;
       continue;
     }
+    if (arg === "--evidence") {
+      const { value, nextIndex } = readFlagValue(argv, index, arg);
+      options.evidenceIds.push(value);
+      index = nextIndex;
+      continue;
+    }
 
     throw new Error(
       arg.startsWith("--") ? "Unknown agent-create-task flag." : "Unexpected agent-create-task argument."
@@ -715,10 +723,15 @@ function parseAgentCreateTaskArgs(argv: readonly string[]): {
     throw new Error("agent-create-task requires --title <title>");
   }
 
+  if (options.evidenceIds.length > 0 && new Set(options.evidenceIds).size !== options.evidenceIds.length) {
+    throw new Error("agent-create-task --evidence values must be unique");
+  }
+
   return {
     taskId: options.taskId,
     title: options.title,
-    ...(options.priority === undefined ? {} : { priority: options.priority })
+    ...(options.priority === undefined ? {} : { priority: options.priority }),
+    ...(options.evidenceIds.length === 0 ? {} : { evidenceIds: options.evidenceIds })
   };
 }
 

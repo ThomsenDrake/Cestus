@@ -59,6 +59,8 @@ const limitFor = (limit = 20) => {
   return limit;
 };
 const ordered = (nodes: Nodes, limit: number) => nodes.dedup().orderBy("stableKey", Order.Asc).limit(limit);
+const isSpecialistGraphTailEvent = (event: KnowledgeEvent) =>
+  event.type.startsWith("agent.") || event.type === "assertion.proposed" || event.type === "assertion.accepted";
 
 async function currentRead<T>(scope: InvestigativeReadScope, run: (events: readonly KnowledgeEvent[], graph: ReturnType<typeof scopedGraph>) => Promise<T>): Promise<T> {
   const events = await scope.readEvents();
@@ -67,7 +69,7 @@ async function currentRead<T>(scope: InvestigativeReadScope, run: (events: reado
   const readWatermark = () => readHelixWatermark(scope.client, scope.databaseName, { requireProvenance: true });
   const watermark = await readWatermark();
   const projectionEvents = scope.allowAgentLedgerTail && watermark && watermark.revision > 0 &&
-    watermark.revision < events.length && events.slice(watermark.revision).every(event => event.type.startsWith("agent."))
+    watermark.revision < events.length && events.slice(watermark.revision).every(isSpecialistGraphTailEvent)
     ? events.slice(0, watermark.revision) : events;
   const projectionHead = ledgerWatermarkFromEvents(projectionEvents);
   assertHelixWatermarkCurrent(scope.databaseName, projectionHead, watermark);
