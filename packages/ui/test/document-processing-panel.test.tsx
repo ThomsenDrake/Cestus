@@ -191,6 +191,20 @@ describe("DocumentProcessingPanel", () => {
     expect(JSON.parse(api.mutations()[0]![1]!.body as string)).toMatchObject({ reasoningEffort: "high", maxOutputTokens: 32768 });
   });
 
+  it("offers max reasoning for Mistral 5 and sends that effort in the preview only", async () => {
+    try { window.localStorage?.removeItem("cestus.extraction.reasoning"); } catch { /* The selector still starts at the model default when storage is unavailable. */ }
+    const api = backend({ mistralReasoningEfforts: ["low", "high", "max"] });
+    mount();
+    const effort = await screen.findByRole("combobox", { name: "Mistral reasoning effort" });
+    expect(effort).toHaveValue("");
+    expect(within(effort).getAllByRole("option").map(option => option.textContent)).toEqual(["Use model default", "low", "high", "max"]);
+    fireEvent.change(effort, { target: { value: "max" } });
+    fireEvent.change(screen.getByRole("spinbutton", { name: "Maximum output tokens" }), { target: { value: "32768" } });
+    await selectAndPreview();
+    expect(api.mutations().map(([path]) => path)).toEqual(["/api/document-processing/preview"]);
+    expect(JSON.parse(api.mutations()[0]![1]!.body as string)).toMatchObject({ reasoningEffort: "max", maxOutputTokens: 32768 });
+  });
+
   it("reopens a queued transfer without automatically submitting and invalidates the visible approval after changing selection", async () => {
     const api = backend({ initialState: "queued" }); mount();
     fireEvent.click(await screen.findByRole("button", { name: /Review saved transfer/ }));

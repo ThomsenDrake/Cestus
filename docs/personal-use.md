@@ -130,6 +130,8 @@ Set `CESTUS_DOCUMENT_PROVIDER_TRANSPORT=mistral` and set `CESTUS_DOCUMENT_PROVID
 | Small 4 | `mistral-small-2603` | $0.15 / $0.60 |
 | Medium 3.5 | `mistral-medium-3-5` | $1.50 / $7.50 |
 | Large 4 | `mistral-large-4-0` | $0.70 / $2.10 |
+| Mistral 5 Nano | `mistral-5-nano` | $0.105 / $0.30 |
+| Mistral 5 Flash | `mistral-5-flash` | $0.21 / $0.60 |
 
 Sources: [Mistral pricing](https://docs.mistral.ai/inference/pricing), [Medium 3.5's published API rate](https://mistral.ai/news/vibe-remote-agents-mistral-medium-3-5/), and [model lifecycle](https://docs.mistral.ai/models). Medium 3.5 was deprecated on October 31, 2026, and is blocked by this profile starting on its published retirement date, April 30, 2027 (UTC). Confirm effective rates with the provider before sending.
 
