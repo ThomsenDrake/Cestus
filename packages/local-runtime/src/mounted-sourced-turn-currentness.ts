@@ -76,6 +76,10 @@ export function hasOnlyForeignSourcedTurnInterleavings(
   }
   for (const event of events.slice(claimIndex + 1, end)) {
     if (event === request || event === decision) continue;
+    if (event.type.startsWith("agent.wake.supervisor.")) {
+      if (touches(event.streamId) || touches(event.context) || touches(event.payload)) return false;
+      continue;
+    }
     if (touches(event.streamId) || touches(event.context) || touches(event.payload)) return false;
     const payload = event.payload as Record<string, unknown>;
     if (typeof payload.taskId === "string" || typeof payload.runId === "string") {

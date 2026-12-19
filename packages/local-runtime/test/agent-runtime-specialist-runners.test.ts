@@ -63,7 +63,7 @@ import type { EventLedger } from "../../ontology/src/event-ledger.js";
 import { hasPrecommitGuardedAppend, SQLiteEventLedger } from "../../ontology/src/sqlite-event-ledger.js";
 import { createPortableWorkspace } from "../../workspace/src/index.js";
 import { readOrRecordMountedSourcedProviderAuthorization } from "../src/mounted-sourced-provider-authorization.js";
-import { exactMountedSourcedTurnAppendIds, mountedSourcedTurnAuthorization, verifyMountedSourcedTurnBootstrap } from "../src/mounted-sourced-turn-currentness.js";
+import { exactMountedSourcedTurnAppendIds, hasOnlyForeignSourcedTurnInterleavings, mountedSourcedTurnAuthorization, verifyMountedSourcedTurnBootstrap } from "../src/mounted-sourced-turn-currentness.js";
 import { readExactResidentGraphReclaim } from "../src/resident-graph-reclaim.js";
 import { decideResidentGraphApproval } from "../src/resident-graph-approval.js";
 import {
@@ -877,6 +877,26 @@ describe("untrusted specialist runner", () => {
         author: "Parker Reed", date: "2026-04-02"
       });
       expect(preview.headers["cache-control"]).toBe("no-store");
+      const pendingEvents = await fixture.handle.ledger.readAll();
+      const pendingClaim = pendingEvents.findLast((event) =>
+        event.type === "agent.task.orchestration.claimed" && event.payload.taskId === taskId);
+      const pendingRequest = pendingEvents.find((event) =>
+        event.type === "agent.tool.requested" && event.payload.toolRequestId === awaiting.toolRequestId);
+      if (pendingClaim?.type !== "agent.task.orchestration.claimed" || pendingRequest?.type !== "agent.tool.requested") {
+        throw new Error("Expected a pending sourced transfer.");
+      }
+      expect(hasOnlyForeignSourcedTurnInterleavings(pendingEvents, pendingClaim, pendingRequest)).toBe(true);
+      const supervisorResume = {
+        ...pendingClaim,
+        id: "evt_supervisor_resume_before_transfer_approval",
+        type: "agent.wake.supervisor.resume.requested.v1" as const,
+        streamId: "agent_wake_supervisor_fixture",
+        context: { ...pendingClaim.context, correlationId: "corr_supervisor_resume", causationId: "evt_supervisor_resume_command" },
+        payload: { workspaceId: "ws_supervisor_fixture" }
+      };
+      expect(hasOnlyForeignSourcedTurnInterleavings(
+        [...pendingEvents, supervisorResume], pendingClaim, pendingRequest
+      )).toBe(true);
       const detailUrl = `/api/agent/approvals/${awaiting.toolRequestId}`;
       const detail = await firstHandler({ method: "GET", url: detailUrl, headers });
       expect(detail.status, detail.body).toBe(200);
