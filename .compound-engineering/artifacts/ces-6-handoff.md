@@ -399,7 +399,7 @@ The scored dev battery is one 7-model run on that code, 3 samples, both turns of
 | --- | --- | --- |
 | Original 5, original dev cases | **203/240** pass@1 | beat 175/240 |
 | Original 5, three `dev-m4-*` cases | **40/45** | clean |
-| All 7, three `dev-m4-*` cases | **58/63** | clean |
+| All 7, three `dev-m4-*` cases | **58/63** (three L3, two L2) | clean |
 | Full 7-model dev | **357/399** pass@1, **99/133** pass^3 | — |
 | Full dev layers | L0 2, L1 1, L2 28, L3 8, L4 3 | L3 must be 0 |
 
