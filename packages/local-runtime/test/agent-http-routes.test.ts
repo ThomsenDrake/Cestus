@@ -273,10 +273,11 @@ describe("agent HTTP routes", () => {
     expect(task?.type).toBe("agent.task.created");
     if (task?.type !== "agent.task.created") throw new Error("Bound task was not recorded.");
     expect(task.payload.sourceEventIds).toEqual([...sourceEventIds]);
-    expect(task.payload.inputArtifactHashes).toEqual([
-      events.find((event) => event.type === "evidence.ingested" && event.payload.evidenceId === "ev_route_mounted_triage")
-        ?.payload.contentHash
-    ]);
+    const ingested = events.find((event) =>
+      event.type === "evidence.ingested" && event.payload.evidenceId === "ev_route_mounted_triage"
+    );
+    if (ingested?.type !== "evidence.ingested") throw new Error("Mounted evidence was not ingested.");
+    expect(task.payload.inputArtifactHashes).toEqual([ingested.payload.contentHash]);
     await closeHandler(handler);
   });
 

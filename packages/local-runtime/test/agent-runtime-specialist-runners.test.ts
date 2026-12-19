@@ -895,7 +895,7 @@ describe("untrusted specialist runner", () => {
         payload: { workspaceId: "ws_supervisor_fixture" }
       };
       expect(hasOnlyForeignSourcedTurnInterleavings(
-        [...pendingEvents, supervisorResume], pendingClaim, pendingRequest
+        [...pendingEvents, supervisorResume as unknown as KnowledgeEvent], pendingClaim, pendingRequest
       )).toBe(true);
       const detailUrl = `/api/agent/approvals/${awaiting.toolRequestId}`;
       const detail = await firstHandler({ method: "GET", url: detailUrl, headers });
@@ -1249,7 +1249,7 @@ describe("untrusted specialist runner", () => {
         ...lease,
         id: "evt_supervisor_recovery_between_approval_and_reclaim",
         type: "agent.wake.supervisor.recovery.verified.v1" as const
-      };
+      } as unknown as KnowledgeEvent;
       await expect(readExactResidentGraphReclaim(
         [...trace.slice(0, -1), lease, recovery, reclaim], binding, reclaim.id, scope
       )).resolves.toMatchObject({ authorityAnchor: authorization.id });

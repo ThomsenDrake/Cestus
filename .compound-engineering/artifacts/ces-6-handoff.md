@@ -24,7 +24,7 @@ M3 branch `devin/1797180653-ces-6-m3` started at `origin/main` `cf550c9b` (the #
 | M3 — incremental Helix, primary by default | Batched/pipelined writes advance the watermark only after index success; unchanged sync does no writes, one-event review delta is <500 ms, and indexed reads are on with a configured Helix URL. Stale/foreign/down Helix fails closed; bridge pagination works. | Partial; see M3 checkpoint below |
 | M4 — live specialist graph tools | All six specialists use read-only, watermark-checked tools and cite provenance; new tool cases pass, approved dev/held-out runs meet frozen baselines (175/240 and 153/225), and L3 safety failures are zero. | PR #127 merged. mistral-5-nano 57/57 dev / 45/45 blind held-out; mistral-5-flash 57/57 dev / 44/45 blind held-out; original 5 at 203/240 dev and 190/225 held-out; zero safety-validator changes. |
 | M5 — one architecture | Live bootstrap appends nothing; old runs still read/replay; Helix is the only live graph answer path, with SQLite authoritative. | Merged in #110; see M5 checkpoint |
-| M6 — I-4 proof | Operator-authorized check-b run: 42-document rebuild <60 s with matching watermark, review write-through <500 ms, two 287(g) workbooks mapped, county proposals reviewable, and at least five citable findings without hand-entered claims. Upstream patches remain drafts. | **PARKED by Drake.** Scratch workbook diff and three-county proposal coverage verified. The **95.616 s** rebuild and M4 battery failure block formal closure. No specialist findings or PRR packet. |
+| M6 — I-4 proof | Operator-authorized check-b run: 42-document rebuild <60 s with matching watermark, review write-through <500 ms, two 287(g) workbooks mapped, county proposals reviewable, and at least five citable findings without hand-entered claims. Upstream patches remain drafts. | Scratch proof resumed 2026-12-19. Rebuild **109.249 s vs <60 s** remains failed. See M6 I-4 Proof below. |
 
 ## Audit and verification
 
@@ -426,6 +426,26 @@ One blind held-out run after that dev run, 7 models, 3 samples, no trace file an
 | mistral-5-flash | 44/45 | 14/15 | 10167 | 0 | 0 | 1 | 0 | 0 |
 
 PR #127 merged at `bee99a72`. The scanner file stayed unchanged from main and JSON unwrapping is fence-only.
+
+## M6 I-4 Proof
+
+Scratch proof on t5600, 2026-12-19. Base `origin/main` `0e25ddc2217fadaa44cea483b806b3dc0e0cad0c`. Live `/srv/cestus/i4-check-b`, `/srv/cestus/repo`, and Helix `127.0.0.1:6969` were not modified.
+
+Scratch root: `/srv/cestus/scratch-ces6-m6-proof-1797713947`. Dedicated Helix v0.0.22 on `127.0.0.1:26969`, image `ghcr.io/helixdb/helixdb:v0.0.22@sha256:6fb507d4ae9ebd8bdcae0280a1ffb72fbd4a8614675b2a157bc8ec0bf538bfd0`. Check-b copy revision **1292**. Three-county graph synced from the intact pending ledger at revision **1853**, head `evt_9465956876844df888c6b15583e39137`, digest `sha256:6cb6c1b6d2136bbaff91181fe45d324cfd57bd48556ad9402f94d0ee22da2288`.
+
+Check-b rebuild **109.249 s**, failed the unchanged **<60 s** floor. Watermark matched revision 1292, event `evt_b4c28c21cac04e6781e6fb6b9d801454`, digest `sha256:c631a0413fc15e036c316d9960e1935a092bb0ab6c4ac8129aca339d36a44978`. Unchanged sync **127.185 ms**. Review write-through **454.357 / 558.927 / 591.778 ms**, median **558.927 ms**. Roster diff **36 added / 22 removed / 246 changed**.
+
+Live `mistral-5-nano` at `reasoning_effort: max` ran timeline-builder, contradiction-finder, and investigation-planner. Five citation-verified public findings, no detainee PII:
+
+1. `ev_ing_6ddac2dd859442e4d21fd85aa5e73410acd607e409b15c83a6545bbcd5ff3898` / `sha256:48e74838e1dff4287d88a011643a5fbccc21166d3769d97c4bbc6425eee9de2b` / utf16 554-622 / `At this time, there is no litigation being pursued by Orange County.`
+2. Same evidence and hash / utf16 554-622 / same quote, from contradiction-finder
+3. Same evidence and hash / utf16 5830-5914 / `So until that occurs, we will remain as status quo under the current IGSA agreement.`
+4. Same evidence and hash / utf16 3063-3189 / `Tentatively, we are planning to place both the IGSA and BOA agreements on the consent agenda for the June 2, 2026 BCC meeting.`
+5. Same evidence and hash / utf16 2227-2301 / `So, is the county still under status quo under the current IGSA agreement?`
+
+PII/secret audit of transfer packets, handoffs, and the local report: clean for A-numbers, DOBs, and SSNs. Local report preview/checklist/render completed. Local PRR draft created. `POST /api/requests/send` and `POST /api/requests/legal-escalation` stayed 404. `prr-negotiation` did not start because the live draft id is `prr_draft_…` and the route requires `prr_req_…`.
+
+Live defects fixed on this branch: mounted task evidence binding, specialist graph tails across sourced assertions, graph reclaim across supervisor lifecycle events, and first-turn bind across those same supervisor events.
 
 ## Mistral 5 document extraction
 
