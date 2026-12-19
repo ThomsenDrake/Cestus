@@ -213,7 +213,7 @@ const canonicalProductionPromptTemplateMaterial: CanonicalProductionPromptTempla
         "Precision enum choices: year, month, day, range, unknown. Uncertainty enum choices: date-uncertain, source-conflict, incomplete-source, inference-required.",
         "Every item must cite at least one exact source and all contentHashRefs must come from those verified sources. Uncertainty must cite the exact item sources it qualifies.",
         "Keep every narrative field neutral and source-descriptive. Do not put assertion or claim acceptance, rejection, contestation, supersession, relinking, or finalization language in model-authored prose; the handoff renders the human-review step deterministically.",
-        "omittedSources entries require sourceRef and reason. Use [] for timelineItems, omissionReasons, omittedSources, or unresolvedPrompts when verified context does not support grounded entries."
+        "omittedSources entries require sourceRef and reason. sourceRef must be an evidence id copied from the verified evidence summaries. A context pack id, including any id ending in .v1, is not an evidence id. When every verified evidence item is already cited in timelineItems, omittedSources is []. omissionReasons is an array of strings, never objects. Use [] for timelineItems, omissionReasons, omittedSources, or unresolvedPrompts when verified context does not support grounded entries."
       ]
     }),
     "contradiction-finder": outputInstruction({
@@ -240,7 +240,7 @@ const canonicalProductionPromptTemplateMaterial: CanonicalProductionPromptTempla
         "candidates object shape requires candidateId, comparedSourceRefs, evidenceIds, evidenceContentHashes, assertionIds, prrEventRefs, timelineItemIds, category, confidence, confidenceCaveat, rationale, uncertaintyRefs, alternativeExplanations, requestedFollowupEvidence, and requiredReviewerAction.",
         "Identifier patterns: candidateId contradiction_..., evidenceIds ev_..., timelineItemIds timeline_..., hashes sha256:<64 lowercase hex>.",
         "Category enum choices: direct-conflict, timeline-conflict, attribution-conflict, quantitative-conflict, scope-conflict.",
-        "Compare at least two distinct exact verified refs. assertionIds, prrEventRefs, and timelineItemIds stay [] unless each value is one of comparedSourceRefs and is copied character-for-character. evidenceContentHashes must exactly match the contentHash of the cited evidence ids. Preserve uncertainty refs, confidence caveats, alternative explanations, and requested follow-up evidence.",
+        "Compare at least two distinct exact verified refs. comparedSourceRefs lists the evidence ids that disagree. Do not add assertion ids to that list. assertionIds, prrEventRefs, and timelineItemIds stay [] unless each value is one of comparedSourceRefs and is copied character-for-character. evidenceContentHashes must exactly match the contentHash of the cited evidence ids. Preserve uncertainty refs, confidence caveats, alternative explanations, and requested follow-up evidence.",
         "Keep rationale, caveat, alternatives, and follow-up prose neutral and source-descriptive. Do not put authority decisions, questions, or advice in narrative fields; encode the human step only with requiredReviewerAction.",
         "requiredReviewerAction enum choices: review, request-evidence, request-claim-link-review. Candidates are advisory only and may be [] when no grounded conflict is present."
       ]
@@ -292,7 +292,7 @@ const canonicalProductionPromptTemplateMaterial: CanonicalProductionPromptTempla
         packetSummary: "Draft report packet is ready for human review."
       },
       guidance: [
-        "reportPacketId pattern: packet_.... Evidence arrays use ev_... identifiers; all other refs must be canonical identifiers or sha256 hashes.",
+        "reportPacketId pattern: packet_.... Evidence arrays use ev_... identifiers. outlineRefs, draftSectionRefs, citationMapRefs, governancePolicyRefs, and exportPublicationApprovalRefs are canonical identifiers or sha256 hashes, or []. A context pack id and the word quarantine are not those refs.",
         "packetSummary must describe a draft for review only and must not claim export, publication, acceptance, or legal escalation.",
         "Use [] for arrays when verified context does not support grounded entries."
       ]
@@ -379,7 +379,7 @@ const payloadRenderingPolicyMaterial = Object.freeze({
     prrSourceReference: ["id", "contentHash", "sourceEventId"],
     prrOmission: ["kind", "reason", "omittedCount", "projectionHighWaterMark"],
     jurisdiction: ["packName", "packVersion", "jurisdiction"],
-    citedRule: ["ruleRef", "label", "citation"],
+    citedRule: ["ruleRef", "label", "citation", "marker"],
     advisoryPosture: ["summary", "status", "safeSummary"],
     placeholderItem: ["itemId", "candidateId", "summary", "rationale", "evidenceIds", "assertionIds", "timelineItemIds"],
     omissions: ["omissions"],
