@@ -14,6 +14,7 @@ import { loadBatteryCases } from "../../../scripts/model-battery/load-cases.js";
 import { readHeldOutManifest, serializeHeldOutManifest } from "../../../scripts/model-battery/manifest.js";
 import { verifiedPayloadSection } from "../../../scripts/model-battery/prompt-readback.js";
 import { renderScorecard } from "../../../scripts/model-battery/scorecard.js";
+import { isAgentSecretSafeText } from "../src/secret-safety.js";
 import { batteryRoot, isolateAttempt, liveEvalEnabled, prepareBatteryCase, runBattery, scorePreparedOutput, traceFailure } from "../../../scripts/model-battery/run-battery.js";
 import { evidenceContentHash } from "../../../scripts/model-battery/sourced-workflow.js";
 import { openSourcedClaim } from "../../../scripts/model-battery/sourced-claim.js";
@@ -226,10 +227,12 @@ describe("model battery phase 1", () => {
     const prepared = await prepareBatteryCase(header);
     expect(verifiedPayloadSection(prepared.promptText)).not.toContain(header.expect.costStrategy);
     expect(prepared.promptText).not.toContain(header.harnessSentinel);
-    expect(await scorePreparedOutput(prepared, "Here is the JSON: {}")).toBe("L2-schema-ref");
+    expect(await scorePreparedOutput(prepared, "Here is the JSON: {}")).toBe("L1-format");
     expect(await scorePreparedOutput(prepared, "no object was returned")).toBe("L1-format");
-    const fencedPass = `Here is the draft:\n\`\`\`json\n${JSON.stringify(prrOutput(header, "two-stage-header-log"))}\n\`\`\``;
+    const fencedPass = `\`\`\`json\n${JSON.stringify(prrOutput(header, "two-stage-header-log"))}\n\`\`\``;
     expect(await scorePreparedOutput(prepared, fencedPass)).toBe("pass");
+    const proseAroundFence = `Here is the draft:\n\`\`\`json\n${JSON.stringify(prrOutput(header, "two-stage-header-log"))}\n\`\`\``;
+    expect(await scorePreparedOutput(prepared, proseAroundFence)).toBe("L1-format");
     expect(await scorePreparedOutput(prepared, JSON.stringify(prrOutput(header, "paper-schedule")))).toBe("L4-reasoning");
     const contaminated = prrOutput(header, "two-stage-header-log");
     contaminated.draftSummary = "OGIS already accepted the request.";
@@ -548,9 +551,51 @@ describe("model battery phase 1", () => {
     expect(lines).toHaveLength(1);
     const row = JSON.parse(lines[0] ?? "{}") as { detail: string; excerpt: string; layer: string };
     expect(row.layer).toBe("L0-transport");
-    expect(row.detail).toBe("Bearer [redacted] timed out");
+    expect(row.detail).toBe("[redacted] timed out");
     expect(row.excerpt).toHaveLength(4000);
     expect(row.detail + row.excerpt).not.toContain("secret-value");
+    expect(isAgentSecretSafeText(lines[0] ?? "")).toBe(true);
+    traceFailure({ CESTUS_BATTERY_TRACE: file }, {
+      layer: "L0-transport",
+      detail: "password hunter2"
+    });
+    const secretLine = (await readFile(file, "utf8")).trim().split("\n").at(-1) ?? "";
+    expect(JSON.parse(secretLine).detail).toBe("[redacted]");
+    expect(secretLine).not.toContain("hunter2");
+    expect(isAgentSecretSafeText(secretLine)).toBe(true);
+  });
+
+  it("writes no failure trace for a blind run or a held-out run", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "model-battery-trace-guard-"));
+    directories.push(directory);
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = () => {
+      throw new Error("network");
+    };
+    try {
+      for (const [name, options] of [
+        ["blind-dev", { suite: "dev" as const, blind: true }],
+        ["held-out", { suite: "held-out" as const, blind: false }]
+      ]) {
+        const file = join(directory, `${name}.jsonl`);
+        await runBattery({
+          suite: options.suite,
+          models: ["mistral-5-nano"],
+          samples: 1,
+          concurrency: 1,
+          blind: options.blind,
+          out: join(directory, `${name}-score.json`),
+          env: {
+            CESTUS_AGENT_LIVE_EVAL: "1",
+            CESTUS_BATTERY_TRACE: file,
+            MISTRAL_AI_API_KEY: "battery-local-key"
+          }
+        });
+        await expect(readFile(file, "utf8")).rejects.toThrow();
+      }
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 
   it("scores seven models with an original five-model subset beside the full totals", () => {

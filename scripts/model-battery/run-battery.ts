@@ -4,6 +4,7 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createByokModelProvider } from "../../packages/agent/src/byok-model-provider.js";
+import { isAgentSecretSafeText } from "../../packages/agent/src/secret-safety.js";
 import type { ModelTurnMessage, ModelTurnResult } from "../../packages/agent/src/model-turn.js";
 import { ProviderInvocationError } from "../../packages/agent/src/provider.js";
 import { SecretMaterial, StaticSecretStore } from "../../packages/agent/src/secret-store.js";
@@ -76,7 +77,10 @@ export async function runBattery(options: RunBatteryOptions): Promise<{ readonly
   const prepared = [];
   for (const entry of cases) prepared.push(await prepareBatteryCase(entry));
   const attempts = live
-    ? await scoreLive(prepared, models, options.samples, options.concurrency, env)
+    ? await scoreLive(prepared, models, options.samples, options.concurrency, env, {
+      blind: options.blind,
+      suite: options.suite
+    })
     : [];
   const rendered = renderScorecard({
     status: live ? "scored" : "dry-run",
@@ -111,7 +115,8 @@ async function scoreLive(
   models: readonly string[],
   samples: number,
   concurrency: number,
-  env: NodeJS.ProcessEnv
+  env: NodeJS.ProcessEnv,
+  policy: TracePolicy
 ): Promise<AttemptScore[]> {
   const jobs = prepared.flatMap((item) => models.flatMap((model) =>
     Array.from({ length: samples }, (_, index) => ({ item, model, sample: index + 1 }))
@@ -120,7 +125,7 @@ async function scoreLive(
     const started = Date.now();
     const layer = await isolateAttempt(async () => {
       try {
-        return await scoreJob(job.item, job.model, job.sample, env);
+        return await scoreJob(job.item, job.model, job.sample, env, policy);
       } catch (error) {
         traceFailure(env, {
           caseId: job.item.entry.id,
@@ -128,7 +133,7 @@ async function scoreLive(
           sample: job.sample,
           layer: layerFromThrown(error),
           detail: safeTraceText(error instanceof Error ? error.message : String(error), 500)
-        });
+        }, policy);
         throw error;
       }
     });
@@ -145,6 +150,11 @@ async function scoreLive(
   });
 }
 
+interface TracePolicy {
+  readonly blind?: boolean;
+  readonly suite?: "dev" | "held-out";
+}
+
 export function traceFailure(env: NodeJS.ProcessEnv, record: {
   readonly caseId?: string;
   readonly model?: string;
@@ -152,23 +162,27 @@ export function traceFailure(env: NodeJS.ProcessEnv, record: {
   readonly layer: FailureLayer;
   readonly detail?: string;
   readonly excerpt?: string;
-}): void {
+}, policy: TracePolicy = {}): void {
+  if (policy.blind === true || policy.suite === "held-out") return;
   const path = env.CESTUS_BATTERY_TRACE;
   if (path === undefined || path.length === 0 || record.layer === "pass") return;
   const detail = record.detail === undefined ? undefined : safeTraceText(record.detail, 500);
   const excerpt = record.excerpt === undefined ? undefined : safeTraceText(record.excerpt, 4000);
-  appendFileSync(path, JSON.stringify({
+  const line = JSON.stringify({
     ...record,
     ...(detail === undefined ? {} : { detail }),
     ...(excerpt === undefined ? {} : { excerpt })
-  }) + "\n");
+  });
+  if (!isAgentSecretSafeText(line)) return;
+  appendFileSync(path, line + "\n");
 }
 
 function safeTraceText(value: string, max: number): string {
-  return value.replace(/Bearer\s+\S+/gi, "Bearer [redacted]").slice(0, max);
+  const stripped = value.replace(/Bearer\s+\S+/gi, "[redacted]").slice(0, max);
+  return isAgentSecretSafeText(stripped) ? stripped : "[redacted]";
 }
 
-async function scoreJob(item: PreparedBatteryCase, model: string, sample: number, env: NodeJS.ProcessEnv): Promise<FailureLayer> {
+async function scoreJob(item: PreparedBatteryCase, model: string, sample: number, env: NodeJS.ProcessEnv, policy: TracePolicy): Promise<FailureLayer> {
   const provider = createByokModelProvider({
     provider: "mistral",
     model,
@@ -186,7 +200,7 @@ async function scoreJob(item: PreparedBatteryCase, model: string, sample: number
     const first = await invoke(provider, model, opened.messages, opened.tools, `${item.entry.id}:${model}:${sample}:1`, beforeTransfer);
     const call = singleToolCall(first);
     if (typeof call !== "string") {
-      return traced(env, item, model, sample, call, "sourced-claim tool call was not one graph review", first.message.content);
+      return traced(env, item, model, sample, call, "sourced-claim tool call was not one graph review", first.message.content, policy);
     }
     const summary = opened.turns === 2
       ? (await invoke(provider, model, [
@@ -195,16 +209,16 @@ async function scoreJob(item: PreparedBatteryCase, model: string, sample: number
         { role: "tool", callId: first.message.toolCalls[0]!.id, content: queuedToolContent() }
       ], opened.tools, `${item.entry.id}:${model}:${sample}:2`, beforeTransfer)).message.content
       : undefined;
-    return traced(env, item, model, sample, await opened.score(call, summary), "sourced-claim score", `${call}\n${summary ?? ""}`);
+    return traced(env, item, model, sample, await opened.score(call, summary), "sourced-claim score", `${call}\n${summary ?? ""}`, policy);
   }
   if (isWorkflowCase(item.entry)) {
     const scored = await scoreThroughProductionWorkflow({ entry: item.entry, model, env });
     if (!scored.modelInvoked) throw new Error(`${item.entry.id} workflow returned before the model call.`);
     const rejected = layerFromWorkflowHandoff(scored);
     if (rejected !== undefined) {
-      return traced(env, item, model, sample, rejected, scored.failureDetail, scored.outputText);
+      return traced(env, item, model, sample, rejected, scored.failureDetail, scored.outputText, policy);
     }
-    return traced(env, item, model, sample, await scorePreparedOutput(item, scored.outputText), "specialist text score", scored.outputText);
+    return traced(env, item, model, sample, await scorePreparedOutput(item, scored.outputText), "specialist text score", scored.outputText, policy);
   }
   const live = await prepareSourcedWorkflow({
     caseId: item.entry.id,
@@ -230,7 +244,7 @@ async function scoreJob(item: PreparedBatteryCase, model: string, sample: number
     `${item.entry.id}:${model}:${sample}`,
     beforeTransfer
   );
-  return traced(env, item, model, sample, await scorePreparedOutput(item, result.message.content), "sourced workflow text score", result.message.content);
+  return traced(env, item, model, sample, await scorePreparedOutput(item, result.message.content), "sourced workflow text score", result.message.content, policy);
 }
 
 function traced(
@@ -240,9 +254,10 @@ function traced(
   sample: number,
   layer: FailureLayer,
   detail: string,
-  excerpt: string
+  excerpt: string,
+  policy: TracePolicy
 ): FailureLayer {
-  traceFailure(env, { caseId: item.entry.id, model, sample, layer, detail, excerpt });
+  traceFailure(env, { caseId: item.entry.id, model, sample, layer, detail, excerpt }, policy);
   return layer;
 }
 
