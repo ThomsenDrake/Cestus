@@ -5,7 +5,9 @@ const mistralDocumentModels = {
   "mistral-small-2603": { input: 0.15, output: 0.60, pricingUrl, efforts: ["none", "high"], ids: ["mistral-small-2603"] },
   "mistral-medium-3-5": { input: 1.50, output: 7.50, pricingUrl: "https://mistral.ai/news/vibe-remote-agents-mistral-medium-3-5/", efforts: ["none", "high"],
     ids: ["mistral-medium-3-5", "mistral-medium-2604"], retirement: "2027-04-30" },
-  "mistral-large-4-0": { input: 0.70, output: 2.10, pricingUrl, efforts: ["low", "medium", "high"], ids: ["mistral-large-4-0", "mistral-large-4"] }
+  "mistral-large-4-0": { input: 0.70, output: 2.10, pricingUrl, efforts: ["low", "medium", "high"], ids: ["mistral-large-4-0", "mistral-large-4"] },
+  "mistral-5-nano": { input: 0.105, output: 0.30, pricingUrl, efforts: ["low", "high", "max"], ids: ["mistral-5-nano", "mistral-5-0-nano"] },
+  "mistral-5-flash": { input: 0.21, output: 0.60, pricingUrl, efforts: ["low", "high", "max"], ids: ["mistral-5-flash", "mistral-5-0-flash"] }
 } as const;
 
 function modelPolicy(model: string | undefined) {
