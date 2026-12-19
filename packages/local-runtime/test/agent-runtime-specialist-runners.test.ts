@@ -1325,7 +1325,7 @@ describe("untrusted specialist runner", () => {
             runId: fixture.plannerRunId, runType: "investigation-planner", investigationId: "inv_sourced_factory_001"
           })
         });
-        expect(planner.status, planner.body).toBe(200);
+        expect(planner.status, planner.body).toBe(409);
       }
     } finally {
       await firstHandler.close();
@@ -1767,6 +1767,38 @@ describe("untrusted specialist runner", () => {
     expect(JSON.parse(prr.body)).toMatchObject({
       cockpit: { selectedRun: { runType: "prr-negotiation", state: "completed" } }
     });
+    const draftFixture = await mountedSourcedResidentFactoryFixture();
+    const draftRejected = await runMountedAdvisoryResidentRequest(draftFixture, draftFixture.prrTaskId, {
+      runId: draftFixture.prrRunId,
+      runType: "prr-negotiation",
+      prrRequestId: "prr-draft-not-an-id",
+      correspondenceId: "corr_prr_sourced_factory_001",
+      jurisdictionRuleRefs: [
+        "jurisdiction-rule:us-federal-foia@0.1.0:federal-determination-20-working-days"
+      ]
+    });
+    expect(draftRejected.status).toBe(400);
+    const created = (await draftFixture.handle.ledger.readAll()).find((event) =>
+      event.type === "prr.request.created" && event.payload.prrRequestId === "prr_req_sourced_factory_001"
+    );
+    if (created?.type !== "prr.request.created") throw new Error("Expected the factory PRR request.");
+    await draftFixture.handle.ledger.append({
+      type: "prr.request.created",
+      version: 1,
+      streamId: "prr_draft_sourced_factory_001",
+      context: created.context,
+      payload: { ...created.payload, prrRequestId: "prr_draft_sourced_factory_001" }
+    });
+    const liveDraft = await runMountedAdvisoryResidentRequest(draftFixture, draftFixture.prrTaskId, {
+      runId: draftFixture.prrRunId,
+      runType: "prr-negotiation",
+      prrRequestId: "prr_draft_sourced_factory_001",
+      correspondenceId: created.context.correlationId,
+      jurisdictionRuleRefs: [
+        "jurisdiction-rule:us-federal-foia@0.1.0:federal-determination-20-working-days"
+      ]
+    });
+    expect(liveDraft.status, liveDraft.body).toBe(200);
     for (const fixture of [plannerFixture, prrFixture]) {
       const types = (await fixture.handle.ledger.readAll()).map((event) => event.type);
       expect(types.filter((type) => type === "agent.specialist-handoff.recorded")).toHaveLength(1);

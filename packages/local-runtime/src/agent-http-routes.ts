@@ -1222,7 +1222,7 @@ function mountedSourcedInvestigationInputFromBody(value: Record<string, unknown>
       "correspondenceId",
       "jurisdictionRuleRefs"
     ]) || typeof value.prrRequestId !== "string" ||
-      !/^prr_req_[a-zA-Z0-9_-]+$/.test(value.prrRequestId) ||
+      !/^prr_[a-zA-Z0-9_-]+$/.test(value.prrRequestId) ||
       typeof value.correspondenceId !== "string" ||
       !/^corr_[a-zA-Z0-9_-]+$/.test(value.correspondenceId) ||
       !Array.isArray(value.jurisdictionRuleRefs) || value.jurisdictionRuleRefs.length === 0 ||
