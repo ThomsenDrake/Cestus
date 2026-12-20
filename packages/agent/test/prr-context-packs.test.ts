@@ -540,6 +540,12 @@ describe("selected request jurisdiction pack summary context pack", () => {
     expect(verifyResolvedContextPack(resolved, jurisdictionPackSummaryPayloadParser).ref).toEqual(ref);
     expect(JSON.stringify(resolved.payload)).toContain("federal-determination-20-working-days");
     expect(ref.safeSummary).not.toContain("federal-determination-20-working-days");
+    const citedRules = (resolved.payload as { citedRules: readonly { id: string; ruleRef?: string; marker?: string }[] }).citedRules;
+    expect(citedRules.length).toBeGreaterThan(0);
+    expect(citedRules.every((rule) =>
+      rule.ruleRef === `jurisdiction-rule:us-federal-foia@0.1.0:${rule.id}` &&
+      rule.marker === "jurisdiction_us_federal_foia"
+    )).toBe(true);
   });
 
   it("fails without artifact hash, mismatched selected request pack, or uncited legal category", () => {
