@@ -130,4 +130,6 @@ Read next: [`SECURITY.md`](SECURITY.md) · [`docs/helix-primary-plan.md`](docs/h
 
 ## License
 
-Cestus is licensed under the [Apache License 2.0](LICENSE).
+Cestus is licensed under the [Apache 2.0 + NO CLAUDE License (Apache-2.0-NC)](LICENSE), from [ThomsenDrake/Apache-2.0-NC](https://github.com/ThomsenDrake/Apache-2.0-NC). It is source-available, not OSI open source.
+
+[`packages/helix-contrib/`](packages/helix-contrib/) stays under its own [Apache License 2.0](packages/helix-contrib/LICENSE).
