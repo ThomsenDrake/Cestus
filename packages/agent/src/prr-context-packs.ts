@@ -246,6 +246,8 @@ const jurisdictionCitationSchema = z.object({
 }).strict();
 const jurisdictionSummaryRuleSchema = z.object({
   id: z.string().min(1),
+  ruleRef: z.string().regex(/^jurisdiction-rule:[a-zA-Z0-9._-]+@[a-zA-Z0-9._-]+:[a-zA-Z0-9._-]+$/).optional(),
+  marker: z.string().regex(/^[A-Za-z][A-Za-z0-9._:-]{2,199}$/).optional(),
   label: z.string().min(1),
   kind: jurisdictionRuleKindSchema,
   description: z.string().min(1),
@@ -294,6 +296,13 @@ export const jurisdictionPackSummaryPayloadParser = withContextPackParserIdentit
 
   if (new Set(ruleIds).size !== ruleIds.length || !isJurisdictionRuleOrder(parsed.citedRules)) {
     throw new Error("invalid jurisdiction-pack-summary rule ordering or IDs");
+  }
+  const expectedMarker = jurisdictionMarkerForPack(parsed.packName);
+  if (parsed.citedRules.some((rule) =>
+    (rule.ruleRef !== undefined && rule.ruleRef !== `jurisdiction-rule:${expectedPackRef}:${rule.id}`) ||
+    (rule.marker !== undefined && rule.marker !== expectedMarker)
+  )) {
+    throw new Error("invalid jurisdiction-pack-summary rule reference or marker");
   }
   if (!sameStringSet(parsed.advisoryPosture.ruleIds, ruleIds) ||
     parsed.advisoryPosture.jurisdictionArtifactHash !== parsed.jurisdictionArtifactHash) {
@@ -506,6 +515,8 @@ function buildJurisdictionPackSummaryPayload(
     if (rule.citations.length === 0) throw new Error("jurisdiction rule citation is required");
     return {
       id: rule.id,
+      ruleRef: `jurisdiction-rule:${jurisdictionPack.name}@${jurisdictionPack.version}:${rule.id}`,
+      marker: jurisdictionMarkerForPack(jurisdictionPack.name),
       label: rule.label,
       kind: rule.kind,
       description: rule.description,
@@ -536,6 +547,10 @@ function buildJurisdictionPackSummaryPayload(
       category
     }))
   };
+}
+
+function jurisdictionMarkerForPack(packName: string): string {
+  return `jurisdiction_${packName.replaceAll("-", "_")}`;
 }
 
 function compareJurisdictionRules(
