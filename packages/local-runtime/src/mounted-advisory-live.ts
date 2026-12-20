@@ -1,3 +1,6 @@
+import { createHash } from "node:crypto";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import {
   createAgentToolGateway,
   hashAgentToolPreview,
@@ -14,6 +17,7 @@ import {
 import type { SpecialistRunnerProviderTransferApprovalProof } from "../../agent/src/specialist-runner-kernel.js";
 import type { ActorRef, KnowledgeEvent, KnowledgeEventOf } from "../../ontology/src/contracts.js";
 import type { EventLedger } from "../../ontology/src/event-ledger.js";
+import { FileBlobStore } from "../../ontology/src/blob-store.js";
 import { buildLocalAgentProviderReadiness } from "./agent-provider-readiness.js";
 import type { LocalRuntimeHandle } from "./runtime-factory.js";
 
@@ -175,6 +179,113 @@ export async function buildMountedAdvisoryTransferPreviewInput(input: {
   });
 }
 
+export interface MountedPrrAdvisoryResumeFields {
+  readonly schemaVersion: "mounted-prr-advisory-resume.v1";
+  readonly runId: string;
+  readonly taskId: string;
+  readonly prrRequestId: string;
+  readonly correspondenceId: string;
+  readonly jurisdictionRuleRefs: readonly string[];
+  readonly artifactHash: `sha256:${string}`;
+}
+
+function mountedPrrAdvisoryResumeRoot(handle: LocalRuntimeHandle): string {
+  const mounted = handle.mountedWorkspace;
+  if (mounted === undefined) {
+    throw new Error("Live PRR advisory resume requires a mounted portable workspace.");
+  }
+  return join(mounted.paths.derivativeRoot, "mounted-prr-advisory-resume");
+}
+
+function mountedPrrAdvisoryResumeBytes(fields: Omit<MountedPrrAdvisoryResumeFields, "artifactHash">): Buffer {
+  return Buffer.from(JSON.stringify({
+    schemaVersion: "mounted-prr-advisory-resume.v1",
+    runId: fields.runId,
+    taskId: fields.taskId,
+    prrRequestId: fields.prrRequestId,
+    correspondenceId: fields.correspondenceId,
+    jurisdictionRuleRefs: [...fields.jurisdictionRuleRefs]
+  }));
+}
+
+function sameOrderedHashes(left: readonly string[] | undefined, right: readonly string[]): boolean {
+  return left !== undefined && left.length === right.length && left.every((value, index) => value === right[index]);
+}
+
+export async function writeMountedPrrAdvisoryResumeFields(input: {
+  readonly handle: LocalRuntimeHandle;
+  readonly taskId: string;
+  readonly runId: string;
+  readonly prrRequestId: string;
+  readonly correspondenceId: string;
+  readonly jurisdictionRuleRefs: readonly string[];
+}): Promise<MountedPrrAdvisoryResumeFields> {
+  if (!/^run_[a-zA-Z0-9_-]+$/.test(input.runId) || !/^task_[a-zA-Z0-9_-]+$/.test(input.taskId) ||
+    !/^prr_[a-zA-Z0-9_-]+$/.test(input.prrRequestId) || !/^corr_[a-zA-Z0-9_-]+$/.test(input.correspondenceId) ||
+    input.jurisdictionRuleRefs.length === 0 ||
+    input.jurisdictionRuleRefs.some((ruleRef) =>
+      !/^jurisdiction-rule:[a-zA-Z0-9._-]+@[a-zA-Z0-9._-]+:[a-zA-Z0-9._-]+$/.test(ruleRef)
+    ) || new Set(input.jurisdictionRuleRefs).size !== input.jurisdictionRuleRefs.length) {
+    throw new Error("Live PRR advisory resume identity is invalid.");
+  }
+  const fields = Object.freeze({
+    schemaVersion: "mounted-prr-advisory-resume.v1" as const,
+    runId: input.runId,
+    taskId: input.taskId,
+    prrRequestId: input.prrRequestId,
+    correspondenceId: input.correspondenceId,
+    jurisdictionRuleRefs: Object.freeze([...input.jurisdictionRuleRefs])
+  });
+  const bytes = mountedPrrAdvisoryResumeBytes(fields);
+  const root = mountedPrrAdvisoryResumeRoot(input.handle);
+  const stored = await new FileBlobStore(root).put(bytes);
+  const pointerDir = join(root, "runs");
+  await mkdir(pointerDir, { recursive: true });
+  const pointerPath = join(pointerDir, input.runId);
+  try {
+    await writeFile(pointerPath, stored.contentHash, { flag: "wx" });
+  } catch (error) {
+    const existing = await readFile(pointerPath, "utf8").catch(() => undefined);
+    if (existing !== stored.contentHash) {
+      throw error;
+    }
+  }
+  return Object.freeze({ ...fields, artifactHash: stored.contentHash });
+}
+
+export async function readMountedPrrAdvisoryResumeFields(input: {
+  readonly handle: LocalRuntimeHandle;
+  readonly taskId: string;
+  readonly runId: string;
+}): Promise<MountedPrrAdvisoryResumeFields> {
+  const root = mountedPrrAdvisoryResumeRoot(input.handle);
+  const pointer = (await readFile(join(root, "runs", input.runId), "utf8")).trim();
+  if (!/^sha256:[a-f0-9]{64}$/.test(pointer)) {
+    throw new Error("Live PRR advisory resume identity is missing or stale.");
+  }
+  const bytes = await new FileBlobStore(root).get(pointer as `sha256:${string}`);
+  const parsed = JSON.parse(bytes.toString("utf8")) as Partial<MountedPrrAdvisoryResumeFields>;
+  if (parsed.schemaVersion !== "mounted-prr-advisory-resume.v1" ||
+    parsed.runId !== input.runId || parsed.taskId !== input.taskId ||
+    typeof parsed.prrRequestId !== "string" || typeof parsed.correspondenceId !== "string" ||
+    !Array.isArray(parsed.jurisdictionRuleRefs)) {
+    throw new Error("Live PRR advisory resume identity is missing or stale.");
+  }
+  const fields = await writeMountedPrrAdvisoryResumeFields({
+    handle: input.handle,
+    taskId: parsed.taskId,
+    runId: parsed.runId,
+    prrRequestId: parsed.prrRequestId,
+    correspondenceId: parsed.correspondenceId,
+    jurisdictionRuleRefs: parsed.jurisdictionRuleRefs
+  });
+  if (fields.artifactHash !== pointer ||
+    createHash("sha256").update(bytes).digest("hex") !== pointer.slice("sha256:".length)) {
+    throw new Error("Live PRR advisory resume identity is missing or stale.");
+  }
+  return fields;
+}
+
 export async function suspendMountedAdvisoryForLiveTransfer(input: {
   readonly handle: LocalRuntimeHandle;
   readonly now: () => string;
@@ -248,7 +359,8 @@ export async function readMountedAdvisoryTransferApprovalProof(input: {
   );
   if (requested === undefined || approved === undefined || stream.at(-1)?.id !== approved.id ||
     requested.payload.previewHash !== approvedPreviewHash ||
-    approved.payload.approvedPreviewHash !== approvedPreviewHash) {
+    approved.payload.approvedPreviewHash !== approvedPreviewHash ||
+    !sameOrderedHashes(requested.payload.inputArtifactHashes, current.inputArtifactHashes)) {
     throw new Error("Live advisory transfer approval is missing or stale.");
   }
   return Object.freeze({
