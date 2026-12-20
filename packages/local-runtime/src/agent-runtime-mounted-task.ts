@@ -2090,7 +2090,7 @@ async function runMountedAdvisoryTaskInternal(
     approvedRunId: input.runId
   });
   const prepareCommonResolution = async (
-    issued: FactoryPortableMountedAgentHandoffProducerResultV1,
+    issued?: FactoryPortableMountedAgentHandoffProducerResultV1,
     liveApproval?: Awaited<ReturnType<typeof readMountedAdvisoryTransferApprovalProof>>
   ) => {
     await authority.revalidate();
@@ -2125,8 +2125,15 @@ async function runMountedAdvisoryTaskInternal(
       });
     }
 
-  const contextEvents = Object.freeze(await input.handle.ledger.readAll());
-  graphContext?.assertCurrent(contextEvents);
+  const currentEvents = Object.freeze(await input.handle.ledger.readAll());
+  graphContext?.assertCurrent(currentEvents);
+  const transferRequestIndex = currentEvents.findIndex((event) =>
+    event.type === "agent.tool.requested" &&
+    event.payload.toolRequestId === mountedAdvisoryTransferToolRequestId(input.runId)
+  );
+  const contextEvents = resumingLive && transferRequestIndex >= 0
+    ? Object.freeze(currentEvents.slice(0, transferRequestIndex))
+    : currentEvents;
   const prrRequestEvent = input.runType === "prr-negotiation"
     ? exactMountedPrrRequestEvent(contextEvents, input.prrRequestId!)
     : undefined;
@@ -2245,23 +2252,25 @@ async function runMountedAdvisoryTaskInternal(
     allowedTaskStatuses: ["running"],
     allowedRunStates: ["running", "completed"]
   });
-  const materialStore = taskFencedManifestStore(issued.binding.materialStore, input.handle, input.taskId, input.runId);
-  const manifestStore = taskFencedManifestStore(issued.binding.manifestStore, input.handle, input.taskId, input.runId);
-  for (const binding of evidence) {
-    const bytes = await authority.readSourceArtifact(binding.contentHash);
-    await putMountedSourcedDependencyExact(materialStore, binding.contentHash, bytes, "advisory evidence source");
-    await putMountedSourcedDependencyExact(manifestStore, binding.contentHash, bytes, "advisory evidence source");
+  if (issued !== undefined) {
+    const materialStore = taskFencedManifestStore(issued.binding.materialStore, input.handle, input.taskId, input.runId);
+    const manifestStore = taskFencedManifestStore(issued.binding.manifestStore, input.handle, input.taskId, input.runId);
+    for (const binding of evidence) {
+      const bytes = await authority.readSourceArtifact(binding.contentHash);
+      await putMountedSourcedDependencyExact(materialStore, binding.contentHash, bytes, "advisory evidence source");
+      await putMountedSourcedDependencyExact(manifestStore, binding.contentHash, bytes, "advisory evidence source");
+    }
+    if (prrRequestEvent !== undefined) {
+      await seedMountedJurisdictionArtifact({
+        event: prrRequestEvent,
+        contextPacks,
+        materialStore,
+        manifestStore
+      });
+    }
+    await seedContextProvenanceArtifacts(materialStore, contextPacks, contextEvents);
+    await seedContextProvenanceArtifacts(manifestStore, contextPacks, contextEvents);
   }
-  if (prrRequestEvent !== undefined) {
-    await seedMountedJurisdictionArtifact({
-      event: prrRequestEvent,
-      contextPacks,
-      materialStore,
-      manifestStore
-    });
-  }
-  await seedContextProvenanceArtifacts(materialStore, contextPacks, contextEvents);
-  await seedContextProvenanceArtifacts(manifestStore, contextPacks, contextEvents);
 
   const localOutput = input.runType === "investigation-planner"
     ? mountedInvestigationPlannerOutput(input, evidence, contextPacks, graphFindings)
@@ -2334,7 +2343,7 @@ async function runMountedAdvisoryTaskInternal(
   if (liveModel !== undefined && !resumingLive) {
     let waiting: Awaited<ReturnType<typeof suspendMountedAdvisoryForLiveTransfer>>;
     try {
-      const prepared = await prepareCommonResolution(await factoryIssued.acquireHandoff());
+      const prepared = await prepareCommonResolution();
       const previewInput = await buildMountedAdvisoryTransferPreviewInput({
         handle: input.handle,
         now: operationNow,
