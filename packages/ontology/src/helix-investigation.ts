@@ -59,15 +59,23 @@ const limitFor = (limit = 20) => {
   return limit;
 };
 const ordered = (nodes: Nodes, limit: number) => nodes.dedup().orderBy("stableKey", Order.Asc).limit(limit);
+const isAgentLedgerTailEvent = (event: KnowledgeEvent) => event.type.startsWith("agent.");
+const isSpecialistGraphTailEvent = (event: KnowledgeEvent) =>
+  isAgentLedgerTailEvent(event) || event.type === "assertion.proposed" || event.type === "assertion.accepted";
 
-async function currentRead<T>(scope: InvestigativeReadScope, run: (events: readonly KnowledgeEvent[], graph: ReturnType<typeof scopedGraph>) => Promise<T>): Promise<T> {
+async function currentRead<T>(
+  scope: InvestigativeReadScope,
+  run: (events: readonly KnowledgeEvent[], graph: ReturnType<typeof scopedGraph>) => Promise<T>,
+  options: { readonly readsAssertionNodes?: boolean } = {}
+): Promise<T> {
   const events = await scope.readEvents();
   await scope.authorizeLocalRead(events);
   const head = ledgerWatermarkFromEvents(events);
   const readWatermark = () => readHelixWatermark(scope.client, scope.databaseName, { requireProvenance: true });
   const watermark = await readWatermark();
+  const tailAllowed = options.readsAssertionNodes === true ? isAgentLedgerTailEvent : isSpecialistGraphTailEvent;
   const projectionEvents = scope.allowAgentLedgerTail && watermark && watermark.revision > 0 &&
-    watermark.revision < events.length && events.slice(watermark.revision).every(event => event.type.startsWith("agent."))
+    watermark.revision < events.length && events.slice(watermark.revision).every(tailAllowed)
     ? events.slice(0, watermark.revision) : events;
   const projectionHead = ledgerWatermarkFromEvents(projectionEvents);
   assertHelixWatermarkCurrent(scope.databaseName, projectionHead, watermark);
@@ -559,6 +567,7 @@ export async function readInvestigativeNeighborhood(scope: InvestigativeReadScop
     ))) throw new Error("Neighborhood hop is not in the accepted graph schema.");
     from = hop.toLabel;
   }
+  const readsAssertionNodes = query.start.label === "Assertion" || query.hops.some(hop => hop.toLabel === "Assertion");
   return currentRead(scope, async (events, graph) => {
     const evidenceIds = scope.evidenceIds === undefined ? undefined : new Set(scope.evidenceIds);
     if (evidenceIds?.size === 0) return { layers: query.hops.map(() => []), truncated: false };
@@ -587,7 +596,7 @@ export async function readInvestigativeNeighborhood(scope: InvestigativeReadScop
       return Promise.all(rows.slice(0, limit).map(row => citeNeighborhoodNode(scope, events, row, graph.hidden)));
     }));
     return { layers, truncated };
-  });
+  }, { readsAssertionNodes });
 }
 
 export type InvestigativeGap = "missing-employment" | "missing-grounded-date" | "missing-place" |

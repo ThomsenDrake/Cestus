@@ -86,6 +86,7 @@ export interface HandleAgentHttpRouteInput {
   readonly sourcedTurnApproval?: (
     request: Extract<KnowledgeEvent, { type: "agent.tool.requested" }>, actor: ActorRef, decision: "approve" | "deny" | "preview"
   ) => Promise<(() => Promise<unknown>) | undefined>;
+  readonly resumeApprovedSourcedTurns?: (actor: ActorRef) => Promise<void>;
   readonly sourcedGraphApproval?: (
     approval: Extract<KnowledgeEvent, { type: "agent.resident-domain.human-approved.v1" }>
   ) => Promise<void>;
@@ -346,6 +347,13 @@ export async function handleAgentHttpRoute(
       const snapshot = path.endsWith("/pause")
         ? await input.supervision.pause()
         : await input.supervision.resume();
+      if (path.endsWith("/resume")) {
+        try {
+          await input.resumeApprovedSourcedTurns?.(input.actor);
+        } catch {
+          // Resume stays available; an approved sourced transfer can be continued by retrying approval.
+        }
+      }
       const status = await statusWithProviderReadiness(runtime, input);
       const retryableTaskIds = retryableTaskIdsFromEvents(await input.handle.ledger.readAll());
       return json(200, {
@@ -474,7 +482,20 @@ export async function handleAgentHttpRoute(
           const committed = input.sourcedGraphApproval === undefined ? undefined : readResumableSourcedGraphApproval(
             snapshotEvents, approvalRoute.toolRequestId, input.actor, decision.approvedPreviewHash, input.now()
           );
-          if (committed === undefined && !approvalItemIsCurrentlyApprovable(cockpit, approvalItem)) {
+          const requestedTransfer = snapshotEvents.find(event => event.type === "agent.tool.requested" &&
+            event.payload.toolRequestId === approvalRoute.toolRequestId);
+          const approvedTransfer = snapshotEvents.find((event): event is Extract<KnowledgeEvent, { type: "agent.tool.approved" }> =>
+            event.type === "agent.tool.approved" && event.payload.toolRequestId === approvalRoute.toolRequestId &&
+            event.payload.approvedPreviewHash === decision.approvedPreviewHash &&
+            event.context.actor.kind === "human" && event.context.actor.id === input.actor.id);
+          const resumableSourcedTransfer = requestedTransfer?.type === "agent.tool.requested" &&
+            requestedTransfer.payload.toolId === sourcedTurnTransferToolId &&
+            approvedTransfer !== undefined &&
+            !snapshotEvents.some(event => event.type === "agent.provider.mounted-authorized.v1" &&
+              event.payload.toolRequestId === approvalRoute.toolRequestId)
+            ? approvedTransfer : undefined;
+          if (committed === undefined && resumableSourcedTransfer === undefined &&
+            !approvalItemIsCurrentlyApprovable(cockpit, approvalItem)) {
             return json(409, blockedApprovalDiagnostic());
           }
 
@@ -489,7 +510,7 @@ export async function handleAgentHttpRoute(
               actor: localApprovalGatewayActor,
               now: input.now
             });
-            const event = committed ?? await decideResidentGraphApproval({
+            const event = committed ?? resumableSourcedTransfer ?? await decideResidentGraphApproval({
               ledger: input.handle.ledger,
               events: snapshotEvents,
               toolRequestId: approvalRoute.toolRequestId,
@@ -634,6 +655,13 @@ export async function handleAgentHttpRoute(
         return json(409, residentIdentityNotReadyDiagnostic());
       }
 
+      const evidenceBinding = taskInput.evidenceIds === undefined
+        ? undefined
+        : resolveTaskEvidenceBindings(await input.handle.ledger.readAll(), taskInput.evidenceIds);
+      if (evidenceBinding !== undefined && !evidenceBinding.ok) {
+        return json(evidenceBinding.status, diagnostic(evidenceBinding.message, evidenceBinding.allowedRepairActions));
+      }
+
       const taskRuntime = runtimeFactory({
         handle: input.handle,
         actor: localMountedResidentActor,
@@ -646,7 +674,14 @@ export async function handleAgentHttpRoute(
 
       try {
         const result = await taskRuntime.createTask({
-          ...taskInput,
+          taskId: taskInput.taskId,
+          title: taskInput.title,
+          priority: taskInput.priority,
+          ...(taskInput.description === undefined ? {} : { description: taskInput.description }),
+          ...(evidenceBinding === undefined ? {} : {
+            sourceEventIds: evidenceBinding.sourceEventIds,
+            inputArtifactHashes: evidenceBinding.inputArtifactHashes
+          }),
           requestedBy: input.actor.id
         });
         const helixSync = result.ok ? await input.syncAfterTaskCommit?.() : undefined;
@@ -1039,8 +1074,12 @@ function taskInputFromBody(value: Record<string, unknown>): {
   readonly title: string;
   readonly priority: AgentTaskPriority;
   readonly description?: string;
+  readonly evidenceIds?: readonly string[];
 } | undefined {
-  if (!hasOnlyKeys(value, ["taskId", "title", "priority", "description"])) {
+  const hasEvidenceIds = Object.hasOwn(value, "evidenceIds");
+  if (!hasOnlyKeys(value, hasEvidenceIds
+    ? ["taskId", "title", "priority", "description", "evidenceIds"]
+    : ["taskId", "title", "priority", "description"])) {
     return undefined;
   }
 
@@ -1054,11 +1093,73 @@ function taskInputFromBody(value: Record<string, unknown>): {
     return undefined;
   }
 
+  let evidenceIds: readonly string[] | undefined;
+  if (hasEvidenceIds) {
+    if (!Array.isArray(value.evidenceIds) || value.evidenceIds.length === 0 ||
+      value.evidenceIds.some((evidenceId) => typeof evidenceId !== "string" || !/^ev_[a-zA-Z0-9_-]+$/.test(evidenceId)) ||
+      new Set(value.evidenceIds).size !== value.evidenceIds.length) {
+      return undefined;
+    }
+    evidenceIds = Object.freeze([...value.evidenceIds] as string[]);
+  }
+
   return {
     taskId: value.taskId,
     title: value.title,
     priority,
-    ...(value.description === undefined ? {} : { description: value.description })
+    ...(value.description === undefined ? {} : { description: value.description }),
+    ...(evidenceIds === undefined ? {} : { evidenceIds })
+  };
+}
+
+function resolveTaskEvidenceBindings(
+  events: readonly KnowledgeEvent[],
+  evidenceIds: readonly string[]
+): {
+  readonly ok: true;
+  readonly sourceEventIds: readonly string[];
+  readonly inputArtifactHashes: readonly string[];
+} | {
+  readonly ok: false;
+  readonly status: 409;
+  readonly message: string;
+  readonly allowedRepairActions: readonly string[];
+} {
+  const sourceEventIds: string[] = [];
+  const inputArtifactHashes: string[] = [];
+  for (const evidenceId of evidenceIds) {
+    const ingested = events.filter((event): event is Extract<KnowledgeEvent, { type: "evidence.ingested" }> =>
+      event.type === "evidence.ingested" && event.payload.evidenceId === evidenceId
+    );
+    if (ingested.length !== 1) {
+      return {
+        ok: false,
+        status: 409,
+        message: "Mounted evidence provenance is missing or ambiguous.",
+        allowedRepairActions: ["select evidence with one ingestion event and one source link"]
+      };
+    }
+    const evidence = ingested[0]!;
+    const linked = events.filter((event): event is Extract<KnowledgeEvent, { type: "ingestion.evidence.linked" }> =>
+      event.type === "ingestion.evidence.linked" &&
+      event.payload.evidenceId === evidenceId &&
+      event.payload.contentHash === evidence.payload.contentHash
+    );
+    if (linked.length !== 1) {
+      return {
+        ok: false,
+        status: 409,
+        message: "Mounted evidence source linkage is missing or ambiguous.",
+        allowedRepairActions: ["select evidence with one ingestion event and one source link"]
+      };
+    }
+    sourceEventIds.push(evidence.id, linked[0]!.id);
+    inputArtifactHashes.push(evidence.payload.contentHash);
+  }
+  return {
+    ok: true,
+    sourceEventIds: Object.freeze(sourceEventIds),
+    inputArtifactHashes: Object.freeze(inputArtifactHashes)
   };
 }
 
@@ -1142,7 +1243,7 @@ function mountedSourcedInvestigationInputFromBody(value: Record<string, unknown>
       "correspondenceId",
       "jurisdictionRuleRefs"
     ]) || typeof value.prrRequestId !== "string" ||
-      !/^prr_req_[a-zA-Z0-9_-]+$/.test(value.prrRequestId) ||
+      !/^prr_[a-zA-Z0-9_-]+$/.test(value.prrRequestId) ||
       typeof value.correspondenceId !== "string" ||
       !/^corr_[a-zA-Z0-9_-]+$/.test(value.correspondenceId) ||
       !Array.isArray(value.jurisdictionRuleRefs) || value.jurisdictionRuleRefs.length === 0 ||

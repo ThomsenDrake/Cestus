@@ -183,7 +183,7 @@ export async function prepareSourcedInvestigationOntologyActions(input: {
     }> {
       const [call] = input.turn.message.toolCalls;
       if (input.turn.message.toolCalls.length !== 1 || call?.name !== sourcedGraphReviewTool.name) {
-        throw new Error("The sourced model turn must select exactly one ontology action.");
+        throw new InvalidSourcedClaimError("The sourced model turn must select exactly one ontology action.");
       }
       const args = readActionArguments(call.argumentsJson);
       await assertCurrent();
@@ -202,7 +202,7 @@ export async function prepareSourcedInvestigationOntologyActions(input: {
       }
       const target = current.get(args.choiceId);
       if (target === undefined || (target.proposal === undefined) !== (args.assertion !== undefined)) {
-        throw new Error("The model selected an unavailable sourced ontology action.");
+        throw new InvalidSourcedClaimError("The model selected an unavailable sourced ontology action.");
       }
       if (target.proposal !== undefined) {
         return Object.freeze({ evidence: target.evidence, proposal: target.proposal });

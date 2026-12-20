@@ -141,6 +141,7 @@ interface RunBinding {
 
 interface ModelInvocationCursor {
   readonly startedEventId: string;
+  readonly transferRequestEventId?: string;
   readonly requestedEventId?: string;
   readonly invocationId?: string;
   readonly providerId?: string;
@@ -625,15 +626,22 @@ async function revalidateIssuedPortableWitness(cursor: CursorState): Promise<voi
   try {
     const preExecutionTaskPhase = cursor.phase === "initial" ||
       cursor.phase === "task-created" || cursor.phase === "task-queued";
+    const liveAdvisoryResume = (cursor.binding.runType === "investigation-planner" ||
+      cursor.binding.runType === "prr-negotiation") &&
+      cursor.phase === "started-running" &&
+      cursor.modelInvocation?.startedEventId !== undefined &&
+      cursor.modelInvocation.requestedEventId === undefined &&
+      cursor.prelude.claimEventId !== undefined &&
+      cursor.prelude.checkpointEventId !== undefined;
     const phaseHasExpectedPredecessor = cursor.phase === "initial"
       ? cursor.lastRelevantEventId === undefined
       : cursor.lastRelevantEventId !== undefined;
     if (
-      !preExecutionTaskPhase
+      (!preExecutionTaskPhase && !liveAdvisoryResume)
       || !phaseHasExpectedPredecessor
       || cursor.canonical !== undefined
-      || cursor.modelInvocation !== undefined
-      || (Object.keys(cursor.prelude).length !== 0 && (
+      || (cursor.modelInvocation !== undefined && !liveAdvisoryResume)
+      || (Object.keys(cursor.prelude).length !== 0 && !liveAdvisoryResume && (
         (cursor.binding.runType !== "timeline-builder" && cursor.binding.runType !== "contradiction-finder" &&
           cursor.binding.runType !== "report-builder") ||
         cursor.prelude.claimEventId === undefined ||
@@ -889,7 +897,8 @@ function deriveInitialState(
       prelude = nextPrelude;
       continue;
     }
-    if (!isBoundEvent(event, binding) && !isModelInvocationTranscriptEvent(event, modelInvocation)) continue;
+    if (!isBoundEvent(event, binding) && !isModelInvocationTranscriptEvent(event, modelInvocation) &&
+      !isMountedAdvisoryLiveTransferEvent(event, binding)) continue;
     const advanced = advancePhase(phase, event, binding, lastRelevantEventId, canonical, prelude, modelInvocation);
     phase = advanced.phase;
     canonical = advanced.canonical;
@@ -927,6 +936,9 @@ function advancePhase(
   const payload = normalizedOwnDataRecord(record.payload);
   const context = normalizedOwnDataRecord(record.context);
   const actor = normalizedOwnDataRecord(context.actor);
+  if (isMountedAdvisoryLiveTransferEvent(event, binding)) {
+    return advanceMountedAdvisoryLiveTransfer(phase, record, payload, actor, binding, canonical, modelInvocation);
+  }
   if (
     record.version !== 1
     || typeof record.id !== "string"
@@ -1002,7 +1014,8 @@ function advancePhase(
       || payload.runId !== binding.approvedRunId
       || payload.runType !== binding.runType
       || context.correlationId !== `corr_${payload.invocationId}`
-      || context.causationId !== modelInvocation.startedEventId
+      || (context.causationId !== modelInvocation.startedEventId &&
+        context.causationId !== modelInvocation.transferRequestEventId)
       || !isHash(payload.inputArtifactHash)
     ) {
       throw authorityError();
@@ -1282,6 +1295,97 @@ function isBoundEvent(event: NormalizedJson, binding: RunBinding): boolean {
   return payload.runId === binding.approvedRunId || payload.taskId === binding.taskId ||
     (record.type === "agent.specialist-run.step.recorded" &&
       record.streamId === `agent_run_${binding.approvedRunId}`);
+}
+
+function mountedAdvisoryTransferToolRequestId(runId: string): string {
+  return `toolreq_provider_transfer_${runId}`;
+}
+
+function isMountedAdvisoryLiveTransferEvent(event: NormalizedJson, binding: RunBinding): boolean {
+  if (binding.runType !== "investigation-planner" && binding.runType !== "prr-negotiation") return false;
+  const record = normalizedOwnDataRecord(event);
+  const payload = normalizedOwnDataRecord(record.payload);
+  const toolRequestId = mountedAdvisoryTransferToolRequestId(binding.approvedRunId);
+  if (record.type === "agent.tool.requested" || record.type === "agent.tool.approved") {
+    return payload.toolRequestId === toolRequestId || payload.runId === binding.approvedRunId &&
+      payload.toolId === "provider.bytes.transfer";
+  }
+  return record.type === "agent.task.status.changed" && payload.taskId === binding.taskId &&
+    (payload.status === "waiting-for-approval" ||
+      payload.status === "running" && payload.reason === "Provider byte transfer was approved.");
+}
+
+function advanceMountedAdvisoryLiveTransfer(
+  phase: CursorPhase,
+  record: Record<string, unknown>,
+  payload: Record<string, unknown>,
+  actor: Record<string, unknown>,
+  binding: RunBinding,
+  canonical: CanonicalHandoffBinding | undefined,
+  modelInvocation: ModelInvocationCursor | undefined
+): {
+  readonly phase: CursorPhase;
+  readonly eventId: string;
+  readonly canonical: CanonicalHandoffBinding | undefined;
+  readonly modelInvocation: ModelInvocationCursor | undefined;
+} {
+  const toolRequestId = mountedAdvisoryTransferToolRequestId(binding.approvedRunId);
+  if (
+    (phase !== "started-running" && phase !== "started")
+    || record.version !== 1
+    || typeof record.id !== "string"
+    || !/^evt_[a-zA-Z0-9_-]+$/.test(record.id)
+    || typeof record.streamId !== "string"
+  ) {
+    throw authorityError();
+  }
+  if (record.type === "agent.tool.requested") {
+    if (
+      actor.kind !== "agent" || actor.id !== "agent_default"
+      || record.streamId !== `agent_tool_request_${toolRequestId}`
+      || payload.toolRequestId !== toolRequestId
+      || payload.runId !== binding.approvedRunId
+      || payload.toolId !== "provider.bytes.transfer"
+      || payload.requiredApprovalClass !== "provider-byte-transfer"
+    ) {
+      throw authorityError();
+    }
+    return {
+      phase: "started-running",
+      eventId: record.id,
+      canonical,
+      modelInvocation: modelInvocation === undefined
+        ? undefined
+        : Object.freeze({ ...modelInvocation, transferRequestEventId: record.id })
+    };
+  } else if (record.type === "agent.tool.approved") {
+    if (
+      actor.kind !== "human"
+      || record.streamId !== `agent_tool_request_${toolRequestId}`
+      || payload.toolRequestId !== toolRequestId
+      || payload.approvalClass !== "provider-byte-transfer"
+    ) {
+      throw authorityError();
+    }
+  } else if (record.type === "agent.task.status.changed") {
+    if (
+      actor.kind !== "agent" || actor.id !== "agent_default"
+      || record.streamId !== `agent_task_${binding.taskId}`
+      || payload.taskId !== binding.taskId
+      || payload.runId !== binding.approvedRunId
+      || (payload.status !== "waiting-for-approval" && payload.status !== "running")
+    ) {
+      throw authorityError();
+    }
+  } else {
+    throw authorityError();
+  }
+  return {
+    phase: "started-running",
+    eventId: record.id,
+    canonical,
+    modelInvocation
+  };
 }
 
 function advanceDispatchPrelude(

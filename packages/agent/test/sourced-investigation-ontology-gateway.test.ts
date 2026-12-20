@@ -5,7 +5,7 @@ import { InMemoryEventLedger } from "../../ontology/src/event-ledger.js";
 import { selectModelDrivenSourcedInvestigationGraphTarget } from "../src/model-driven-resident-plan.js";
 import type { ModelTurnRequest, ModelTurnResult } from "../src/model-turn.js";
 import { FakeModelProvider } from "../src/provider.js";
-import { prepareSourcedInvestigationOntologyActions, sourcedClaimPassage } from "../src/sourced-investigation-ontology-gateway.js";
+import { InvalidSourcedClaimError, prepareSourcedInvestigationOntologyActions, sourcedClaimPassage } from "../src/sourced-investigation-ontology-gateway.js";
 
 const actor = { id: "agent_default", kind: "agent", label: "Resident Agent" } as const;
 const context = {
@@ -153,6 +153,13 @@ describe("sourced investigation ontology gateway", () => {
     const result = await f.run(gateway, { choiceId: gateway.choices[0]!.id });
     expect(result).toMatchObject({ status: "review-target", target: { evidence: f.evidence, proposal } });
     expect(await f.ledger.readStream(proposal.streamId)).toEqual([proposal]);
+  });
+
+  it("classifies a foreign sourced choice as invalid model output", async () => {
+    const f = await fixture();
+    const gateway = await f.gateway();
+    await expect(f.run(gateway, { choiceId: "choice_foreign", assertion })).rejects.toBeInstanceOf(InvalidSourcedClaimError);
+    expect((await f.ledger.readAll()).filter((event) => event.type.startsWith("assertion."))).toEqual([]);
   });
 
   it.each([

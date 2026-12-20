@@ -11,6 +11,9 @@ import { ledgerWatermarkFromEvents } from "../../ontology/src/helix-watermark.js
 import { knowledgeTimeSchema } from "../../ontology/src/knowledge-dates.js";
 import type { LocalRuntimeHandle } from "./runtime-factory.js";
 
+const isSpecialistGraphTailEvent = (event: KnowledgeEvent) =>
+  event.type.startsWith("agent.") || event.type === "assertion.proposed" || event.type === "assertion.accepted";
+
 export interface MountedSpecialistGraph {
   readonly client: HelixReadClient;
   readonly databaseName?: string | undefined;
@@ -72,7 +75,7 @@ export async function readMountedSpecialistGraph(input: {
   const assertCurrent = (current: readonly KnowledgeEvent[]) => {
     const prefix = ledgerWatermarkFromEvents(current.slice(0, source.revision));
     if (prefix.revision !== source.revision || prefix.logDigest !== source.logDigest ||
-        current.slice(source.revision).some(event => !event.type.startsWith("agent."))) {
+        current.slice(source.revision).some(event => !isSpecialistGraphTailEvent(event))) {
       throw new Error("Specialist graph source revision changed.");
     }
   };

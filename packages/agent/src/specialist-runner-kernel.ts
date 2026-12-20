@@ -2685,7 +2685,13 @@ function assertNoConflictingAuthorityBoundTaskStatus(
     event.id !== exactEventId &&
     terminalStatuses.has(event.payload.status) &&
     (event.payload.taskId === taskId && (event.payload.status === "canceled" || event.payload.runId === runId)) &&
-    event.context.causationId !== terminalEventId
+    event.context.causationId !== terminalEventId &&
+    !(event.payload.status === "waiting-for-approval" && statuses.some((later) =>
+      later.sequence > event.sequence &&
+      later.payload.taskId === taskId &&
+      later.payload.runId === runId &&
+      later.payload.status === "running"
+    ))
   )) {
     throw new Error("Conflicting authority-bound task status terminal exists for the durable handoff.");
   }

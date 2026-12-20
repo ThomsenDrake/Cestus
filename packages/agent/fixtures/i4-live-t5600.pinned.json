@@ -513,9 +513,9 @@
       "page": 1,
       "passageIndex": 1,
       "locator": "{\"kind\":\"pdf\",\"page\":1,\"block\":2,\"start\":92,\"end\":876}",
-      "text": "   Name of Requestor:                             Drake Thomsen\n   Records Custodian(s):                          Information Systems & Services\n   Date Request Received:                         05/13/2026\n   Date of Invoice:                               05/14/2026\n   Phone Number or E-mail Address:               drake.t98@proton.me\n   Records Request Reference Number:              PRR- 163721\n   Document(s) Requested:                        ISS ran a County wide email search from 4/21/26 to 5/13/26\n    for the following keywords: ((\"48-hour ICE hold\" OR \"48 hour ICE hold\") OR (\"72-hour ICE hold\" OR\n   \"72 hour ICE hold\") OR (\"IGSA to BOA transition\" OR \"48 vs 72 hour hold\" OR \"ICE release\" OR\n   \"Transfer authority\")), which resulted in an approximate total of 115 emails.",
-      "spanHash": "sha256:0a2089d31f519e201144eb6e1e2038f36d659da29ba1537cab9f286e67ca6231",
-      "quoteHash": "sha256:0a2089d31f519e201144eb6e1e2038f36d659da29ba1537cab9f286e67ca6231"
+      "text": "   Name of Requestor:                             Drake Thomsen\n   Records Custodian(s):                          Information Systems & Services\n   Date Request Received:                         05/13/2026\n   Date of Invoice:                               05/14/2026\n   Phone Number or E-mail Address:               [contact withheld]\n   Records Request Reference Number:              PRR- 163721\n   Document(s) Requested:                        ISS ran a County wide email search from 4/21/26 to 5/13/26\n    for the following keywords: ((\"48-hour ICE hold\" OR \"48 hour ICE hold\") OR (\"72-hour ICE hold\" OR\n   \"72 hour ICE hold\") OR (\"IGSA to BOA transition\" OR \"48 vs 72 hour hold\" OR \"ICE release\" OR\n   \"Transfer authority\")), which resulted in an approximate total of 115 emails.",
+      "spanHash": "sha256:f10b842071d8f28c94a8ebe9b9e241857d096ff6159f5a508512d67c13d12487",
+      "quoteHash": "sha256:f10b842071d8f28c94a8ebe9b9e241857d096ff6159f5a508512d67c13d12487"
     },
     {
       "passageId": "passage:ev_ing_9c94cc648fc90cffb2c458e7fcf8f6abbbed6cbf566c7784ec1ede31c6b25cb4:parse_imp_orange_002_extraction_v2_1a2661e376c880da1c2b8a788527d10dd5a3dfbd4d17daf31f5834124d8e721c:5",
@@ -625,9 +625,9 @@
       "page": 1,
       "passageIndex": 1,
       "locator": "{\"kind\":\"pdf\",\"page\":1,\"block\":2,\"start\":92,\"end\":1012}",
-      "text": "   Name of Requestor:                                   Drake Thomsen\n   Records Custodian(s):                                Information Systems and Services\n   Date Request Received:                               04/16/2026\n   Date of Invoice:                                     05/11/2026\n   Phone Number or E-mail Address:                      drake.t98@proton.me\n   Records Request Reference Number:                    PRR-162016\n   Document(s) Requested:                               3rd Amended County Wide email search from\n     01/20/2025 – 05/01/2026 for the following keywords: “IGSA Contract Dispute AND ICE AND Mayor”, “IGSA\n      reimbursement rates”, “ICE\" AND (\"8660 Transport Drive\" OR \"8660 Transport Dr\"), which resulted in a\n    combined total of approximately 1,970 emails. ISS processing time of 2.0 hours- $16.00 per hour. 9.75 hours\n                                                     of labor",
-      "spanHash": "sha256:91132c76d0bd785f0fa823de07427f47b9bb36a6b0211fc0968fee049ecdba9e",
-      "quoteHash": "sha256:91132c76d0bd785f0fa823de07427f47b9bb36a6b0211fc0968fee049ecdba9e"
+      "text": "   Name of Requestor:                                   Drake Thomsen\n   Records Custodian(s):                                Information Systems and Services\n   Date Request Received:                               04/16/2026\n   Date of Invoice:                                     05/11/2026\n   Phone Number or E-mail Address:                      [contact withheld]\n   Records Request Reference Number:                    PRR-162016\n   Document(s) Requested:                               3rd Amended County Wide email search from\n     01/20/2025 – 05/01/2026 for the following keywords: “IGSA Contract Dispute AND ICE AND Mayor”, “IGSA\n      reimbursement rates”, “ICE\" AND (\"8660 Transport Drive\" OR \"8660 Transport Dr\"), which resulted in a\n    combined total of approximately 1,970 emails. ISS processing time of 2.0 hours- $16.00 per hour. 9.75 hours\n                                                     of labor",
+      "spanHash": "sha256:b714f585398335888578e2b976c8f83648ac08015fe8216b3e46c04d6d2748fa",
+      "quoteHash": "sha256:b714f585398335888578e2b976c8f83648ac08015fe8216b3e46c04d6d2748fa"
     },
     {
       "passageId": "passage:ev_ing_d7afbc4c605563d8ea6ccf6a51e2ce7cc8962de04ec6435388a47cbcd91e91a8:parse_imp_orange_002_extraction_v2_5b7b5dcb3f16fb5672a1c7f8ffbaaffbcd25cfd56e266d945dd0c71b2d91c81c:3",
@@ -1018,7 +1018,7 @@
         "evidenceId": "ev_ing_9c94cc648fc90cffb2c458e7fcf8f6abbbed6cbf566c7784ec1ede31c6b25cb4",
         "extractionId": "parse_imp_orange_002_extraction_v2_1a2661e376c880da1c2b8a788527d10dd5a3dfbd4d17daf31f5834124d8e721c",
         "locator": "{\"kind\":\"pdf\",\"page\":1,\"block\":2,\"start\":92,\"end\":876}",
-        "quoteHash": "sha256:0a2089d31f519e201144eb6e1e2038f36d659da29ba1537cab9f286e67ca6231"
+        "quoteHash": "sha256:f10b842071d8f28c94a8ebe9b9e241857d096ff6159f5a508512d67c13d12487"
       }
     },
     {
@@ -1062,7 +1062,7 @@
         "evidenceId": "ev_ing_d7afbc4c605563d8ea6ccf6a51e2ce7cc8962de04ec6435388a47cbcd91e91a8",
         "extractionId": "parse_imp_orange_002_extraction_v2_5b7b5dcb3f16fb5672a1c7f8ffbaaffbcd25cfd56e266d945dd0c71b2d91c81c",
         "locator": "{\"kind\":\"pdf\",\"page\":1,\"block\":2,\"start\":92,\"end\":1012}",
-        "quoteHash": "sha256:91132c76d0bd785f0fa823de07427f47b9bb36a6b0211fc0968fee049ecdba9e"
+        "quoteHash": "sha256:b714f585398335888578e2b976c8f83648ac08015fe8216b3e46c04d6d2748fa"
       }
     },
     {
