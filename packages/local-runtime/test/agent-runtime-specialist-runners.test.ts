@@ -897,6 +897,17 @@ describe("untrusted specialist runner", () => {
       expect(hasOnlyForeignSourcedTurnInterleavings(
         [...pendingEvents, supervisorResume as unknown as KnowledgeEvent], pendingClaim, pendingRequest
       )).toBe(true);
+      const supervisorLease = {
+        ...pendingClaim,
+        id: "evt_supervisor_lease_after_transfer_request",
+        type: "agent.wake.supervisor.lease.claimed.v1" as const,
+        streamId: "agent_wake_supervisor_fixture",
+        context: { ...pendingClaim.context, correlationId: "corr_supervisor_lease", causationId: pendingRequest.id },
+        payload: { workspaceId: "ws_supervisor_fixture", highWaterMark: pendingRequest.id }
+      };
+      expect(hasOnlyForeignSourcedTurnInterleavings(
+        [...pendingEvents, supervisorLease as unknown as KnowledgeEvent], pendingClaim, pendingRequest
+      )).toBe(true);
       const detailUrl = `/api/agent/approvals/${awaiting.toolRequestId}`;
       const detail = await firstHandler({ method: "GET", url: detailUrl, headers });
       expect(detail.status, detail.body).toBe(200);

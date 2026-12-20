@@ -77,7 +77,8 @@ export function hasOnlyForeignSourcedTurnInterleavings(
   for (const event of events.slice(claimIndex + 1, end)) {
     if (event === request || event === decision) continue;
     if (event.type.startsWith("agent.wake.supervisor.")) {
-      if (touches(event.streamId) || touches(event.context) || touches(event.payload)) return false;
+      // Lease highWaterMark is the latest ledger event id, which can be the pending
+      // sourced-turn request. That lifecycle pointer is not investigation provenance.
       continue;
     }
     if (touches(event.streamId) || touches(event.context) || touches(event.payload)) return false;
