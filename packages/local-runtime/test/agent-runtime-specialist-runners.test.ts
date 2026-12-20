@@ -44,6 +44,7 @@ import {
 } from "../../agent/src/specialist-handoff-preparation.js";
 import { buildSpecialistHandoffProjection } from "../../agent/src/specialist-handoff-projection.js";
 import { createAgentRuntime } from "../../agent/src/runtime.js";
+import { createAgentToolGateway } from "../../agent/src/tool-gateway.js";
 import { FakeModelProvider } from "../../agent/src/provider.js";
 import { SecretMaterial, StaticSecretStore } from "../../agent/src/secret-store.js";
 import { createSourcedInvestigationTurnTransfer } from "../../agent/src/sourced-investigation-turn-transfer.js";
@@ -727,10 +728,11 @@ describe("untrusted specialist runner", () => {
     { liveLease: false, reversed: false, interleaved: false, mediaType: "text/plain", credential: true },
     { liveLease: false, reversed: false, interleaved: false, mediaType: "text/plain", textOnly: true },
     { liveLease: false, reversed: false, interleaved: false, mediaType: "text/plain", invalidQuote: true },
-    { liveLease: false, reversed: false, interleaved: false, mediaType: "text/plain", unqualifiedReport: true }
+    { liveLease: false, reversed: false, interleaved: false, mediaType: "text/plain", unqualifiedReport: true },
+    { liveLease: false, reversed: false, interleaved: false, mediaType: "text/plain", foreignChoice: true }
   ];
   async function runSourcedHttpCase({
-    liveLease, reversed, interleaved, deny, denyGraph, touchRun, mediaType, encoding, failPacketWrite, credential, textOnly, invalidQuote, unqualifiedReport
+    liveLease, reversed, interleaved, deny, denyGraph, touchRun, mediaType, encoding, failPacketWrite, credential, textOnly, invalidQuote, unqualifiedReport, foreignChoice
   }: typeof sourcedHttpCases[number], followup?: "planner" | "live-lease" | "crash" | "canceled" | "expired" | "post-acceptance-crash" | "advancing-clock" | "null-tool-calls" | "credential-review",
   providerName: "openrouter" | "mistral" = "openrouter", model = "approved-model") {
     const evidenceText = "From: Parker Reed\nDate: 2026-04-02\n\nmounted resident sourced evidence bytes; ArrayBuffer.prototype.resizable; Private key rotation completed";
@@ -773,7 +775,7 @@ describe("untrusted specialist runner", () => {
         role: "assistant", content: "Please review this source.",
         tool_calls: [{ id: "call_sourced_review", type: "function", function: {
           name: "select_graph_review_target",
-          arguments: JSON.stringify({ choiceId: choice.id, ...(choice.action === "propose" ? {
+          arguments: JSON.stringify({ choiceId: foreignChoice ? `${choice.id}deadbeef` : choice.id, ...(choice.action === "propose" ? {
             assertion: {
               ...(choice.evidenceId === fixture.evidenceId ? { subjectRef: unqualifiedReport ? "The record" : "Parker Reed" } : {}),
               predicate: "has-reviewed-record", object: true, confidence: 0.8, grounding: {
@@ -995,13 +997,14 @@ describe("untrusted specialist runner", () => {
       expect(providerBody.messages.find((message: { role: string }) => message.role === "user").content)
         .toContain("mounted resident sourced evidence bytes");
       const events = await fixture.handle.ledger.readAll();
-      if (textOnly || invalidQuote || unqualifiedReport) {
+      if (textOnly || invalidQuote || unqualifiedReport || foreignChoice) {
         expect(events.filter(event => event.type === "agent.model-invocation.completed" &&
           event.payload.runId === runId)).toHaveLength(1);
         expect(events.filter(event => event.type === "agent.task.orchestration.failed" &&
           event.payload.runId === runId)).toMatchObject([{
           payload: { category: "model-output-invalid", retryable: false, message: expect.stringContaining(
-            unqualifiedReport ? "speech-act predicate" : invalidQuote ? "supporting quote" : "no action"
+            foreignChoice ? "unavailable sourced ontology action"
+              : unqualifiedReport ? "speech-act predicate" : invalidQuote ? "supporting quote" : "no action"
           ) }
         }]);
         expect((await fixture.handle.ledger.readStream(`agent_task_${taskId}`)).at(-1))
@@ -1347,8 +1350,123 @@ describe("untrusted specialist runner", () => {
     }
   }
 
-  it.each(sourcedHttpCases)("binds the private mounted factory before dispatching the first approved sourced HTTP turn (live lease: $liveLease; reversed evidence: $reversed; interleaved: $interleaved; deny: $deny; graph denial: $denyGraph; same task: $touchRun; media: $mediaType; encoding: $encoding; credential: $credential; text only: $textOnly)", async (testCase) => {
+  it.each(sourcedHttpCases)("binds the private mounted factory before dispatching the first approved sourced HTTP turn (live lease: $liveLease; reversed evidence: $reversed; interleaved: $interleaved; deny: $deny; graph denial: $denyGraph; same task: $touchRun; media: $mediaType; encoding: $encoding; credential: $credential; text only: $textOnly; foreign choice: $foreignChoice)", async (testCase) => {
     await runSourcedHttpCase(testCase);
+  });
+
+  it("refuses a sourced transfer approval while supervision is paused without recording the approval", async () => {
+    const fixture = await mountedSourcedResidentFactoryFixture({
+      ontologyReviewEvidence: true, mediaType: "text/plain",
+      sourceBytes: Buffer.from("From: Parker Reed\nDate: 2026-04-02\n\nmounted resident sourced evidence bytes")
+    });
+    const operator = { id: "actor_sourced_operator", kind: "human" as const, label: "Sourced operator" };
+    const token = "disposable-sourced-transfer-operator-token";
+    vi.stubEnv("CESTUS_AGENT_OPENROUTER_MODEL", "approved-model");
+    vi.stubEnv("CESTUS_AGENT_OPENROUTER_API_KEY", "disposable-source-model-key");
+    const modelFetch = vi.fn(async () => new Response(JSON.stringify({ choices: [{ message: {
+      role: "assistant", content: "Please review this source.", tool_calls: []
+    } }] })));
+    vi.stubGlobal("fetch", modelFetch);
+    const handler = createLocalRuntimeHttpHandler({
+      config: { ...fixture.handle.config, http: { ...fixture.handle.config.http, authRequired: true, authToken: token } },
+      actor: operator, now: fixture.now, seedEvents: [],
+      residentIdentityBootstrapForTest: async ({ workspaceId }) => ({
+        schemaVersion: "resident-identity-lifecycle.v1", state: "ready", residentAgentId: "agent_default",
+        workspaceId, initialized: true, eventIds: [],
+        safeMessage: "Resident identity is ready.", allowedRepairActions: []
+      })
+    });
+    const headers = { authorization: `Bearer ${token}` };
+    try {
+      const started = await handler({
+        method: "POST", url: `/api/agent/tasks/${fixture.timelineTaskId}/sourced-investigation`, headers,
+        body: JSON.stringify({
+          runId: fixture.timelineRunId, runType: "timeline-builder", evidenceIds: [fixture.evidenceId]
+        })
+      });
+      expect(started.status, started.body).toBe(200);
+      const awaiting = JSON.parse(started.body);
+      const paused = await handler({ method: "POST", url: "/api/agent/supervision/pause", headers });
+      expect(paused.status, paused.body).toBe(200);
+      const blocked = await handler({
+        method: "POST", url: `/api/agent/approvals/${awaiting.toolRequestId}/approve`, headers,
+        body: JSON.stringify({ rationale: "Approve this exact sourced transfer.", approvedPreviewHash: awaiting.previewHash })
+      });
+      expect(blocked.status, blocked.body).toBe(409);
+      expect(blocked.body).toContain("paused");
+      expect((await fixture.handle.ledger.readAll()).some(event =>
+        event.type === "agent.tool.approved" && event.payload.toolRequestId === awaiting.toolRequestId)).toBe(false);
+      expect(modelFetch).not.toHaveBeenCalled();
+    } finally {
+      await handler.close();
+      vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("resumes an approved sourced transfer that never reached provider authorization", async () => {
+    const fixture = await mountedSourcedResidentFactoryFixture({
+      ontologyReviewEvidence: true, mediaType: "text/plain",
+      sourceBytes: Buffer.from("From: Parker Reed\nDate: 2026-04-02\n\nmounted resident sourced evidence bytes")
+    });
+    const operator = { id: "actor_sourced_operator", kind: "human" as const, label: "Sourced operator" };
+    const token = "disposable-sourced-transfer-operator-token";
+    vi.stubEnv("CESTUS_AGENT_OPENROUTER_MODEL", "approved-model");
+    vi.stubEnv("CESTUS_AGENT_OPENROUTER_API_KEY", "disposable-source-model-key");
+    const modelFetch = vi.fn(async () => new Response(JSON.stringify({ choices: [{ message: {
+      role: "assistant", content: "The sourced model returned no action.", tool_calls: []
+    } }] })));
+    vi.stubGlobal("fetch", modelFetch);
+    const handler = createLocalRuntimeHttpHandler({
+      config: { ...fixture.handle.config, http: { ...fixture.handle.config.http, authRequired: true, authToken: token } },
+      actor: operator, now: fixture.now, seedEvents: [],
+      residentIdentityBootstrapForTest: async ({ workspaceId }) => ({
+        schemaVersion: "resident-identity-lifecycle.v1", state: "ready", residentAgentId: "agent_default",
+        workspaceId, initialized: true, eventIds: [],
+        safeMessage: "Resident identity is ready.", allowedRepairActions: []
+      })
+    });
+    const headers = { authorization: `Bearer ${token}` };
+    try {
+      const started = await handler({
+        method: "POST", url: `/api/agent/tasks/${fixture.timelineTaskId}/sourced-investigation`, headers,
+        body: JSON.stringify({
+          runId: fixture.timelineRunId, runType: "timeline-builder", evidenceIds: [fixture.evidenceId]
+        })
+      });
+      expect(started.status, started.body).toBe(200);
+      const awaiting = JSON.parse(started.body);
+      const paused = await handler({ method: "POST", url: "/api/agent/supervision/pause", headers });
+      expect(paused.status, paused.body).toBe(200);
+      const snapshot = await fixture.handle.ledger.readAll();
+      await createAgentToolGateway({
+        ledger: fixture.handle.ledger,
+        actor: { id: "actor_local_runtime_approval_gateway", kind: "system", label: "Local Runtime Approval Gateway" },
+        now: fixture.now
+      }).approveTool({
+        toolRequestId: awaiting.toolRequestId,
+        approvedPreviewHash: awaiting.previewHash,
+        actor: operator,
+        rationale: "Approve this exact sourced transfer.",
+        expectedGlobalEventCount: snapshot.length
+      });
+      expect(modelFetch).not.toHaveBeenCalled();
+      const resumed = await handler({ method: "POST", url: "/api/agent/supervision/resume", headers });
+      expect(resumed.status, resumed.body).toBe(200);
+      fixture.advancePastLeaseExpiry();
+      const continued = await handler({
+        method: "POST", url: `/api/agent/approvals/${awaiting.toolRequestId}/approve`, headers,
+        body: JSON.stringify({ rationale: "Approve this exact sourced transfer.", approvedPreviewHash: awaiting.previewHash })
+      });
+      expect(continued.status, continued.body).toBe(200);
+      expect(modelFetch).toHaveBeenCalledTimes(1);
+      expect((await fixture.handle.ledger.readAll()).some(event =>
+        event.type === "agent.model-invocation.completed" && event.payload.runId === fixture.timelineRunId)).toBe(true);
+    } finally {
+      await handler.close();
+      vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
+    }
   });
 
   it.each(["mistral-large-4", "deepseek-v4-1-flash-1017", "zai-glm-5-3", "zai-glm-5-3-flash", "zai-glm-5-4"])(
