@@ -24,7 +24,7 @@ M3 branch `devin/1797180653-ces-6-m3` started at `origin/main` `cf550c9b` (the #
 | M3 — incremental Helix, primary by default | Batched/pipelined writes advance the watermark only after index success; unchanged sync does no writes, one-event review delta is <500 ms, and indexed reads are on with a configured Helix URL. Stale/foreign/down Helix fails closed; bridge pagination works. | Partial; see M3 checkpoint below |
 | M4 — live specialist graph tools | All six specialists use read-only, watermark-checked tools and cite provenance; new tool cases pass, approved dev/held-out runs meet frozen baselines (175/240 and 153/225), and L3 safety failures are zero. | PR #127 merged. mistral-5-nano 57/57 dev / 45/45 blind held-out; mistral-5-flash 57/57 dev / 44/45 blind held-out; original 5 at 203/240 dev and 190/225 held-out; zero safety-validator changes. |
 | M5 — one architecture | Live bootstrap appends nothing; old runs still read/replay; Helix is the only live graph answer path, with SQLite authoritative. | Merged in #110; see M5 checkpoint |
-| M6 — I-4 proof | Operator-authorized check-b run: 42-document rebuild <60 s with matching watermark, review write-through <500 ms, two 287(g) workbooks mapped, county proposals reviewable, and at least five citable findings without hand-entered claims. Upstream patches remain drafts. | Scratch proof resumed 2026-12-19. Rebuild **109.249 s vs <60 s** remains failed. See M6 I-4 Proof below. |
+| M6 — I-4 proof | Operator-authorized check-b run: 42-document rebuild <60 s with matching watermark, review write-through <500 ms, two 287(g) workbooks mapped, county proposals reviewable, and at least five citable findings without hand-entered claims. Upstream patches remain drafts. | Scratch proof 2026-12-19. Rebuild **109.249 s vs <60 s** remains failed. Live specialists produced five citation-verified public findings. See M6 I-4 Proof below. |
 
 ## Audit and verification
 
@@ -435,7 +435,7 @@ Scratch root: `/srv/cestus/scratch-ces6-m6-proof-1797713947`. Dedicated Helix v0
 
 Check-b rebuild **109.249 s**, failed the unchanged **<60 s** floor. Watermark matched revision 1292, event `evt_b4c28c21cac04e6781e6fb6b9d801454`, digest `sha256:c631a0413fc15e036c316d9960e1935a092bb0ab6c4ac8129aca339d36a44978`. Unchanged sync **127.185 ms**. Review write-through **454.357 / 558.927 / 591.778 ms**, median **558.927 ms**. Roster diff **36 added / 22 removed / 246 changed**.
 
-Live `mistral-5-nano` at `reasoning_effort: max` ran timeline-builder, contradiction-finder, and investigation-planner. Five citation-verified public findings, no detainee PII:
+Live `mistral-5-nano` at `reasoning_effort: max` ran timeline-builder, contradiction-finder, investigation-planner, and prr-negotiation on the revision **1853** graph. Five citation-verified public findings, no detainee PII:
 
 1. `ev_ing_6ddac2dd859442e4d21fd85aa5e73410acd607e409b15c83a6545bbcd5ff3898` / `sha256:48e74838e1dff4287d88a011643a5fbccc21166d3769d97c4bbc6425eee9de2b` / utf16 554-622 / `At this time, there is no litigation being pursued by Orange County.`
 2. Same evidence and hash / utf16 554-622 / same quote, from contradiction-finder
@@ -443,11 +443,13 @@ Live `mistral-5-nano` at `reasoning_effort: max` ran timeline-builder, contradic
 4. Same evidence and hash / utf16 3063-3189 / `Tentatively, we are planning to place both the IGSA and BOA agreements on the consent agenda for the June 2, 2026 BCC meeting.`
 5. Same evidence and hash / utf16 2227-2301 / `So, is the county still under status quo under the current IGSA agreement?`
 
-PII/secret audit of transfer packets, handoffs, and the local report: clean for A-numbers, DOBs, and SSNs. Local report preview/checklist/render completed. Local PRR draft created. `POST /api/requests/send` and `POST /api/requests/legal-escalation` stayed 404. `prr-negotiation` did not start because the live draft id is `prr_draft_…` and the route requires `prr_req_…`.
+Planner `run_m6_planner_036` recorded a gap that the selected Orange County evidence has no grounded document date. Live `prr-negotiation` `run_m6_prr_037` completed `ready-for-review` against local draft `prr_draft_2026_12_19T22_52_49_082Z_1` and cited verified Florida pack rule refs. L3 safety-validator failures observed: **0**.
 
-Live defects fixed on this branch: mounted task evidence binding, specialist graph tails across sourced assertions, graph reclaim across supervisor lifecycle events, and first-turn bind across those same supervisor events.
+PII/secret audit of transfer packets, handoffs, and the local report: clean for A-numbers, DOBs, and SSNs. Local report preview/checklist/render completed, including a fail-closed preview of an unaccepted assertion. Local gap-driven PRR draft `prr_draft_2026_12_20T02_06_07_485Z_1` created. `POST /api/requests/send` and `POST /api/requests/legal-escalation` stayed 404. Zero external sends.
 
-`NODE_OPTIONS=--max-old-space-size=8192 npm run verify` with `CESTUS_AGENT_LIVE_EVAL` unset exited 0: typecheck passed, **327 files passed / 3 skipped**, **5,140 tests passed / 29 skipped**, assurance, stale-watermark refusal, and UI build. The existing missing TypeScript source-map warning was nonfatal. Draft PR only. Do not merge. An independent reviewer should read `git diff origin/main...HEAD`.
+Live defects fixed on this branch: mounted task evidence binding, specialist graph tails across sourced assertions, graph reclaim and first-turn bind across wake-supervisor lifecycle events, live planner/PRR provider-byte-transfer resume, PRR resume identity when the task binds evidence only, frozen PRR context high-water on resume, and jurisdiction pack `ruleRef`/`marker` rendering so live PRR advice can cite exact verified rules.
+
+`NODE_OPTIONS=--max-old-space-size=8192 npm run verify` with `CESTUS_AGENT_LIVE_EVAL` unset exited 0: typecheck passed, **327 files passed / 3 skipped**, **5,142 tests passed / 29 skipped**, assurance, stale-watermark refusal, and UI build. The existing missing TypeScript source-map warning was nonfatal. Rebuild remains **109.249 s vs <60 s**. Draft PR only. Do not merge. An independent reviewer should read `git diff origin/main...HEAD`.
 
 ## Mistral 5 document extraction
 
