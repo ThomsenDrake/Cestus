@@ -71,7 +71,9 @@ import {
   mountedAdvisoryLiveReadiness,
   mountedAdvisoryTransferToolRequestId,
   readMountedAdvisoryTransferApprovalProof,
-  suspendMountedAdvisoryForLiveTransfer
+  readMountedPrrAdvisoryResumeFields,
+  suspendMountedAdvisoryForLiveTransfer,
+  writeMountedPrrAdvisoryResumeFields
 } from "./mounted-advisory-live.js";
 import { taskOrchestrationStreamId } from "../../agent/src/task-orchestrator-events.js";
 import type { TaskOrchestratorRunnerDispatchInput } from "../../agent/src/task-orchestrator.js";
@@ -1196,31 +1198,71 @@ async function advisoryPrrResumeFields(
   readonly correspondenceId: string;
   readonly jurisdictionRuleRefs: readonly string[];
 }> {
-  const created = events.find((event): event is KnowledgeEventOf<"agent.task.created"> =>
-    event.type === "agent.task.created" && event.payload.taskId === startedTaskId(events, request.payload.runId)
-  );
-  const sourceEventIds = created?.payload.sourceEventIds ?? [];
-  const prr = events.find((event): event is KnowledgeEventOf<"prr.request.created"> =>
-    event.type === "prr.request.created" && sourceEventIds.includes(event.id)
-  );
-  const promptHash = request.payload.inputArtifactHashes?.[0];
-  if (prr === undefined || promptHash === undefined) {
+  const taskId = startedTaskId(events, request.payload.runId);
+  if (taskId === undefined) {
     throw mountedConflict("Mounted PRR advisory resume is missing its exact request provenance.");
   }
-  const prompt = await (await createMountedPromptArtifactStore({ handle })).read({
-    inputArtifactHash: promptHash as ContentHash
-  });
-  const jurisdictionRuleRefs = Object.freeze([
-    ...new Set(prompt.envelope.text.match(/jurisdiction-rule:[a-zA-Z0-9._-]+@[a-zA-Z0-9._-]+:[a-zA-Z0-9._-]+/g) ?? [])
-  ]);
-  if (jurisdictionRuleRefs.length === 0) {
-    throw mountedConflict("Mounted PRR advisory resume is missing its exact jurisdiction rules.");
+  let resume;
+  try {
+    resume = await readMountedPrrAdvisoryResumeFields({
+      handle,
+      taskId,
+      runId: request.payload.runId
+    });
+  } catch {
+    throw mountedConflict("Mounted PRR advisory resume is missing its exact request provenance.");
+  }
+  const promptScopes = await mountedPrrAdvisoryPromptRequestIds(handle, request.payload.inputArtifactHashes ?? []);
+  const prr = events.filter((event): event is KnowledgeEventOf<"prr.request.created"> =>
+    event.type === "prr.request.created" && event.payload.prrRequestId === resume.prrRequestId
+  );
+  if (promptScopes.length !== 1 || promptScopes[0] !== resume.prrRequestId || prr.length !== 1) {
+    throw mountedConflict("Mounted PRR advisory resume is missing its exact request provenance.");
   }
   return {
-    prrRequestId: prr.payload.prrRequestId,
-    correspondenceId: prr.context.correlationId,
-    jurisdictionRuleRefs
+    prrRequestId: resume.prrRequestId,
+    correspondenceId: resume.correspondenceId,
+    jurisdictionRuleRefs: resume.jurisdictionRuleRefs
   };
+}
+
+async function mountedPrrAdvisoryPromptRequestIds(
+  handle: LocalRuntimeHandle,
+  hashes: readonly string[]
+): Promise<readonly string[]> {
+  const mounted = handle.mountedWorkspace;
+  if (mounted === undefined) return [];
+  const requestIds: string[] = [];
+  for (const hash of hashes) {
+    if (!/^sha256:[a-f0-9]{64}$/.test(hash)) continue;
+    const digest = hash.slice("sha256:".length);
+    try {
+      const parsed = JSON.parse(await readFile(join(
+        mounted.paths.blobRoot,
+        "agent-prompt-artifacts",
+        "sha256",
+        digest.slice(0, 2),
+        `${digest}.json`
+      ), "utf8")) as {
+        readonly manifest?: {
+          readonly runType?: string;
+          readonly contextPackRefs?: readonly {
+            readonly contextPackId?: string;
+            readonly scope?: { readonly kind?: string; readonly id?: string };
+          }[];
+        };
+      };
+      if (parsed.manifest?.runType !== "prr-negotiation") continue;
+      const pack = parsed.manifest.contextPackRefs?.find((candidate) =>
+        candidate.contextPackId === "prr-read-model.v1" && candidate.scope?.kind === "prr-request" &&
+        typeof candidate.scope.id === "string"
+      );
+      if (pack?.scope?.id !== undefined) requestIds.push(pack.scope.id);
+    } catch {
+      continue;
+    }
+  }
+  return Object.freeze(requestIds);
 }
 
 function decodeSourcedEvidenceText(bytes: Uint8Array): string {
@@ -2206,7 +2248,8 @@ async function runMountedAdvisoryTaskInternal(
       handle: input.handle,
       prrRequestId: input.prrRequestId!,
       now: operationNow,
-      policyVersion: authority.policyVersion
+      policyVersion: authority.policyVersion,
+      events: contextEvents
     });
   }
   const contextPacks = await resolveMountedAdvisoryContextPacks(contextRegistry, input.runType);
@@ -2353,6 +2396,16 @@ async function runMountedAdvisoryTaskInternal(
         evidence: prepared.evidence,
         promptArtifact: prepared.promptArtifact
       });
+      if (input.runType === "prr-negotiation") {
+        await writeMountedPrrAdvisoryResumeFields({
+          handle: input.handle,
+          taskId: input.taskId,
+          runId: input.runId,
+          prrRequestId: input.prrRequestId!,
+          correspondenceId: input.correspondenceId!,
+          jurisdictionRuleRefs: input.jurisdictionRuleRefs ?? []
+        });
+      }
       waiting = await suspendMountedAdvisoryForLiveTransfer({
         handle: input.handle,
         now: operationNow,
@@ -4776,7 +4829,8 @@ function createMountedSourcedInvestigationContextRegistry(input: {
       registry,
       handle: input.handle,
       prrRequestId: input.associatedPrrRequestId,
-      now: input.now
+      now: input.now,
+      events: input.events
     });
   }
   if (input.runType === "contradiction-finder") {

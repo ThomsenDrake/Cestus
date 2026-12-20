@@ -1941,6 +1941,128 @@ describe("untrusted specialist runner", () => {
     }
   }, mountedSourcedMultiWorkflowTimeoutMs);
 
+  it("resumes live PRR advice after human provider-byte-transfer approval when the task binds evidence only", async () => {
+    const operator = { id: "actor_sourced_operator", kind: "human" as const, label: "Sourced operator" };
+    const token = "disposable-live-prr-advisory-operator-token";
+    vi.stubEnv("CESTUS_AGENT_MISTRAL_MODEL", "approved-model");
+    vi.stubEnv("CESTUS_AGENT_MISTRAL_API_KEY", "disposable-source-model-key");
+    const modelFetch = vi.fn(async () => new Response(JSON.stringify({
+      choices: [{ message: { role: "assistant", content: "{}" } }]
+    }), { status: 200 }));
+    vi.stubGlobal("fetch", modelFetch);
+    const fixture = await mountedSourcedResidentFactoryFixture({ evidenceOnlyPrrTask: true });
+    const handler = createLocalRuntimeHttpHandler({
+      config: { ...fixture.handle.config, http: { ...fixture.handle.config.http, authRequired: true, authToken: token } },
+      actor: operator, now: fixture.now, seedEvents: [],
+      residentIdentityBootstrapForTest: async ({ workspaceId }) => ({
+        schemaVersion: "resident-identity-lifecycle.v1", state: "ready", residentAgentId: "agent_default",
+        workspaceId, initialized: true, eventIds: [],
+        safeMessage: "Resident identity is ready.", allowedRepairActions: []
+      })
+    });
+    const headers = { authorization: `Bearer ${token}` };
+    try {
+      const created = (await fixture.handle.ledger.readAll()).find((event) =>
+        event.type === "agent.task.created" && event.payload.taskId === fixture.prrTaskId
+      );
+      const prrCreated = (await fixture.handle.ledger.readAll()).find((event) =>
+        event.type === "prr.request.created" && event.payload.prrRequestId === "prr_req_sourced_factory_001"
+      );
+      if (created?.type !== "agent.task.created" || prrCreated?.type !== "prr.request.created") {
+        throw new Error("Expected the evidence-only PRR task and request.");
+      }
+      expect(created.payload.sourceEventIds).not.toContain(prrCreated.id);
+
+      const prrOutput = {
+        draftSummary: "Review a narrow records follow-up before any external send.",
+        requestFollowUpApproval: false,
+        citedRuleRefs: ["jurisdiction-rule:us-federal-foia@0.1.0:federal-determination-20-working-days"],
+        jurisdictionRefs: ["jurisdiction-rule:us-federal-foia@0.1.0:federal-determination-20-working-days"],
+        deadlineRefs: ["jurisdiction-rule:us-federal-foia@0.1.0:federal-determination-20-working-days"],
+        deadlineNotes: ["The cited response period should be checked against the current request stream."],
+        narrowingOptions: ["Limit the follow-up to the named contract and date range."],
+        feeOptions: [{ optionId: "feeopt_itemized_003", recommendation: "paper-schedule", tradeoff: "Ask for an itemized estimate before accepting any fee.", citedRuleRefs: [] }],
+        feeOrStallingSignals: ["Check for production records and agency timing before characterizing delay."],
+        unresolvedQuestions: ["Has the agency acknowledged the request?"],
+        costStrategy: {
+          recommendation: "paper-schedule",
+          rejected: [],
+          tradeoff: "State the production-format tradeoff from the verified fee and correspondence.",
+          citedRuleRefs: []
+        },
+        legalPressureNotes: ["Any legal escalation remains a separate human-confirmed action."]
+      };
+      modelFetch.mockImplementation(async () => new Response(JSON.stringify({
+        choices: [{ message: { role: "assistant", content: JSON.stringify(prrOutput) } }],
+        usage: { prompt_tokens: 12, completion_tokens: 34 }
+      }), { status: 200 }));
+      await fixture.handle.ledger.append({
+        type: "ingestion.provider.approved",
+        version: 1,
+        streamId: `ingestion_provider_src_sourced_factory_imp_sourced_factory_provider_advisory_${fixture.prrRunId}`,
+        context: {
+          actor: operator,
+          occurredAt: fixture.now(),
+          correlationId: `corr_provider_advisory_${fixture.prrRunId}`,
+          coreVersion: "0.1.0",
+          packVersions: { core: "0.1.0", ingestion: "0.1.0" }
+        },
+        payload: {
+          providerJobId: `provider_advisory_${fixture.prrRunId}`,
+          sourceCollectionId: "src_sourced_factory",
+          importBatchId: "imp_sourced_factory",
+          provider: { name: "provider_mistral", version: "byok-model-turn.v1" },
+          approvedBy: operator.id,
+          approvedAt: fixture.now(),
+          eligibleMediaTypes: ["text/plain"],
+          maxBytesPerFile: 200_000,
+          policy: "send-all-technically-eligible"
+        }
+      });
+
+      const started = await handler({
+        method: "POST", url: `/api/agent/tasks/${fixture.prrTaskId}/sourced-investigation`,
+        headers,
+        body: JSON.stringify({
+          runId: fixture.prrRunId,
+          runType: "prr-negotiation",
+          prrRequestId: "prr_req_sourced_factory_001",
+          correspondenceId: "corr_prr_sourced_factory_001",
+          jurisdictionRuleRefs: [
+            "jurisdiction-rule:us-federal-foia@0.1.0:federal-determination-20-working-days"
+          ]
+        })
+      });
+      expect(started.status, started.body).toBe(200);
+      expect(JSON.parse(started.body)).toMatchObject({ state: "waiting-for-approval" });
+      expect(modelFetch).not.toHaveBeenCalled();
+
+      const pending = JSON.parse((await handler({
+        method: "GET", url: "/api/agent/approvals", headers
+      })).body) as { queue: { pending: readonly { toolRequestId: string; previewHash: string }[] } };
+      const transfer = pending.queue.pending.find((item) =>
+        item.toolRequestId === `toolreq_provider_transfer_${fixture.prrRunId}`
+      );
+      if (transfer === undefined) throw new Error("Expected the live PRR transfer approval.");
+      const approved = await handler({
+        method: "POST", url: `/api/agent/approvals/${transfer.toolRequestId}/approve`, headers,
+        body: JSON.stringify({
+          rationale: "Approve this exact live PRR transfer.",
+          approvedPreviewHash: transfer.previewHash
+        })
+      });
+      expect(approved.status, approved.body).toBe(200);
+      expect(modelFetch).toHaveBeenCalledTimes(1);
+      expect((await fixture.handle.ledger.readAll()).some((event) =>
+        event.type === "agent.specialist-handoff.recorded" && event.payload.runId === fixture.prrRunId
+      )).toBe(true);
+    } finally {
+      await handler.close();
+      vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
+    }
+  }, mountedSourcedMultiWorkflowTimeoutMs);
+
   it("fails cockpit replay when canonical manifest material is absent even if material storage remains intact", async () => {
     const fixture = await mountedSourcedResidentFactoryFixture();
     const response = await fixture.supervision.executeSourcedInvestigation({
@@ -3684,6 +3806,7 @@ async function mountedSourcedResidentFactoryFixture(options: {
   readonly unrelatedTimelineIncludesFirstEvidence?: boolean;
   readonly backgroundExecution?: ResidentBackgroundExecutionPort;
   readonly beforePromptArtifactWriteForTest?: (() => void | Promise<void>) | undefined;
+  readonly evidenceOnlyPrrTask?: boolean;
 } = {}): Promise<{
   readonly handle: LocalRuntimeHandle;
   readonly workspaceRoot: string;
@@ -4133,7 +4256,7 @@ async function mountedSourcedResidentFactoryFixture(options: {
       priority: "normal",
       sourceEventIds: [
         ...(secondOnly ? [] : [ingested.id, linked.id, ...firstTaskSourceEventIds]),
-        ...(taskId === prrTaskId ? [advisoryPrrCreated.id] : []),
+        ...(taskId === prrTaskId && options.evidenceOnlyPrrTask !== true ? [advisoryPrrCreated.id] : []),
         ...(includeSecond ? secondTaskSourceEventIds : []),
         ...(thirdEvidence && !options.excludeThirdFromTask ? thirdEvidence.eventIds : [])
       ],

@@ -22,6 +22,7 @@ export interface RegisterLocalRuntimeSelectedPrrContextPacksInput {
   readonly prrRequestId: string;
   readonly now: () => string;
   readonly policyVersion?: string;
+  readonly events?: readonly KnowledgeEvent[];
 }
 
 const prrReadModelDescriptor = Object.freeze({
@@ -113,7 +114,7 @@ function jurisdictionPackSummaryRegistration(
 }
 
 async function selectedPrrSnapshot(input: RegisterLocalRuntimeSelectedPrrContextPacksInput) {
-  const events = await input.handle.runtime.readEvents();
+  const events = input.events ?? await input.handle.runtime.readEvents();
   const projection = buildPrrProjection(events);
   const request = projection.requests.get(input.prrRequestId);
   if (request === undefined) {
