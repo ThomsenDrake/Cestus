@@ -319,6 +319,7 @@ export function createLocalRuntimeHttpHandler(
         supervision: residentSupervision,
         specialistGraph,
         sourcedTurnApproval: sourcedInvestigationExecution.sourcedTurnApproval,
+        resumeApprovedSourcedTurns: sourcedInvestigationExecution.resumeApprovedSourcedTurns,
         sourcedGraphApproval: sourcedInvestigationExecution.sourcedGraphApproval,
         agentRuntimeFactory: input.agentRuntimeFactory ?? contextFreeLocalAgentRuntimeFactory,
         ...(syncWorkspace && humanMountResolver ? { syncAfterTaskCommit: async () => {

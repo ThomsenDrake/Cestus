@@ -86,6 +86,7 @@ export interface HandleAgentHttpRouteInput {
   readonly sourcedTurnApproval?: (
     request: Extract<KnowledgeEvent, { type: "agent.tool.requested" }>, actor: ActorRef, decision: "approve" | "deny" | "preview"
   ) => Promise<(() => Promise<unknown>) | undefined>;
+  readonly resumeApprovedSourcedTurns?: (actor: ActorRef) => Promise<void>;
   readonly sourcedGraphApproval?: (
     approval: Extract<KnowledgeEvent, { type: "agent.resident-domain.human-approved.v1" }>
   ) => Promise<void>;
@@ -346,6 +347,13 @@ export async function handleAgentHttpRoute(
       const snapshot = path.endsWith("/pause")
         ? await input.supervision.pause()
         : await input.supervision.resume();
+      if (path.endsWith("/resume")) {
+        try {
+          await input.resumeApprovedSourcedTurns?.(input.actor);
+        } catch {
+          // Resume stays available; an approved sourced transfer can be continued by retrying approval.
+        }
+      }
       const status = await statusWithProviderReadiness(runtime, input);
       const retryableTaskIds = retryableTaskIdsFromEvents(await input.handle.ledger.readAll());
       return json(200, {
@@ -474,7 +482,20 @@ export async function handleAgentHttpRoute(
           const committed = input.sourcedGraphApproval === undefined ? undefined : readResumableSourcedGraphApproval(
             snapshotEvents, approvalRoute.toolRequestId, input.actor, decision.approvedPreviewHash, input.now()
           );
-          if (committed === undefined && !approvalItemIsCurrentlyApprovable(cockpit, approvalItem)) {
+          const requestedTransfer = snapshotEvents.find(event => event.type === "agent.tool.requested" &&
+            event.payload.toolRequestId === approvalRoute.toolRequestId);
+          const approvedTransfer = snapshotEvents.find((event): event is Extract<KnowledgeEvent, { type: "agent.tool.approved" }> =>
+            event.type === "agent.tool.approved" && event.payload.toolRequestId === approvalRoute.toolRequestId &&
+            event.payload.approvedPreviewHash === decision.approvedPreviewHash &&
+            event.context.actor.kind === "human" && event.context.actor.id === input.actor.id);
+          const resumableSourcedTransfer = requestedTransfer?.type === "agent.tool.requested" &&
+            requestedTransfer.payload.toolId === sourcedTurnTransferToolId &&
+            approvedTransfer !== undefined &&
+            !snapshotEvents.some(event => event.type === "agent.provider.mounted-authorized.v1" &&
+              event.payload.toolRequestId === approvalRoute.toolRequestId)
+            ? approvedTransfer : undefined;
+          if (committed === undefined && resumableSourcedTransfer === undefined &&
+            !approvalItemIsCurrentlyApprovable(cockpit, approvalItem)) {
             return json(409, blockedApprovalDiagnostic());
           }
 
@@ -489,7 +510,7 @@ export async function handleAgentHttpRoute(
               actor: localApprovalGatewayActor,
               now: input.now
             });
-            const event = committed ?? await decideResidentGraphApproval({
+            const event = committed ?? resumableSourcedTransfer ?? await decideResidentGraphApproval({
               ledger: input.handle.ledger,
               events: snapshotEvents,
               toolRequestId: approvalRoute.toolRequestId,

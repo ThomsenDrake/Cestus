@@ -882,6 +882,7 @@ export function createMountedSourcedInvestigationExecutionPort(input: {
   readonly operator?: ActorRef;
 }): ResidentSourcedInvestigationExecutionPort & {
   sourcedTurnApproval(request: KnowledgeEventOf<"agent.tool.requested">, actor: ActorRef, decision: "approve" | "deny" | "preview"): Promise<(() => Promise<unknown>) | undefined>;
+  resumeApprovedSourcedTurns(actor: ActorRef): Promise<void>;
   sourcedGraphApproval(approval: KnowledgeEventOf<"agent.resident-domain.human-approved.v1">): Promise<void>;
 } {
   return Object.freeze({
@@ -998,10 +999,20 @@ export function createMountedSourcedInvestigationExecutionPort(input: {
       if (workspace === undefined) throw mountedConflict("Sourced turn approval requires mounted evidence.");
       const transfer = mountedSourcedTurnTransfer(command, model, exactEvidenceBindings(events, evidenceIds), workspace);
       if (decision === "preview") return () => transfer.readPendingPreview(request.payload.toolRequestId);
+      let pending = true;
       try {
         await transfer.assertPending(request.payload.toolRequestId);
       } catch {
+        pending = false;
+      }
+      const alreadyApproved = events.some(event => event.type === "agent.tool.approved" &&
+        event.payload.toolRequestId === request.payload.toolRequestId &&
+        event.context.actor.kind === "human" && event.context.actor.id === actor.id);
+      if (!pending && (decision !== "approve" || !alreadyApproved)) {
         throw mountedConflict("The sourced transfer packet does not match its configured operator and provider.");
+      }
+      if (decision === "approve" && mountedResidentSupervisionIsPaused(await input.handle.ledger.readAll())) {
+        throw mountedConflict("Resident supervision is paused for mounted task execution.");
       }
       if (decision === "deny") {
         return async () => {
@@ -1051,10 +1062,20 @@ export function createMountedSourcedInvestigationExecutionPort(input: {
           });
         };
       }
-      if (graphTurn === undefined && !hasOnlyForeignSourcedTurnInterleavings(events, claim, durableRequest)) {
+      const currentEvents = await input.handle.ledger.readAll();
+      const currentClaim = currentEvents.find(event => event.id === claim.id);
+      const currentRequest = currentEvents.find(event => event.id === durableRequest.id);
+      const existingApproval = currentEvents.find((event): event is KnowledgeEventOf<"agent.tool.approved"> =>
+        event.type === "agent.tool.approved" && event.payload.toolRequestId === durableRequest.payload.toolRequestId);
+      if (currentClaim?.type !== "agent.task.orchestration.claimed" || currentRequest?.type !== "agent.tool.requested") {
+        throw mountedConflict("The sourced turn claim is not current.");
+      }
+      if (graphTurn === undefined && !hasOnlyForeignSourcedTurnInterleavings(
+        currentEvents, currentClaim, currentRequest, existingApproval
+      )) {
         throw mountedConflict("The first sourced turn cannot bind across an event touching this investigation or without foreign provenance.");
       }
-      if (graphTurn === undefined && liveMountedSupervisorLeases(events, workspace.workspaceId, input.now()).length > 0) {
+      if (pending && graphTurn === undefined && liveMountedSupervisorLeases(currentEvents, workspace.workspaceId, input.now()).length > 0) {
         throw mountedConflict("A resident wake lease still holds the workspace. Retry after it expires without starting another wake.");
       }
       if (graphTurn !== undefined) {
@@ -1063,6 +1084,28 @@ export function createMountedSourcedInvestigationExecutionPort(input: {
         });
       }
       return async () => await runMountedSourcedInvestigationTaskInternal(command, { model, request });
+    },
+
+    async resumeApprovedSourcedTurns(actor: ActorRef) {
+      if (input.operator === undefined || actor.kind !== "human" || actor.id !== input.operator.id) return;
+      const events = await input.handle.ledger.readAll();
+      const workspace = input.handle.mountedWorkspace;
+      if (workspace === undefined || mountedResidentSupervisionIsPaused(events) ||
+        liveMountedSupervisorLeases(events, workspace.workspaceId, input.now()).length > 0) return;
+      const authorizedRuns = new Set(events.flatMap(event =>
+        event.type === "agent.provider.mounted-authorized.v1" ? [event.payload.runId] : []));
+      const invokedRuns = new Set(events.flatMap(event =>
+        event.type === "agent.model-invocation.requested" || event.type === "agent.model-invocation.completed"
+          ? [event.payload.runId] : []));
+      for (const request of events) {
+        if (request.type !== "agent.tool.requested" || request.payload.toolId !== sourcedTurnTransferToolId) continue;
+        const approved = events.find(event => event.type === "agent.tool.approved" &&
+          event.payload.toolRequestId === request.payload.toolRequestId);
+        if (approved?.type !== "agent.tool.approved" || approved.context.actor.id !== actor.id) continue;
+        if (authorizedRuns.has(request.payload.runId) || invokedRuns.has(request.payload.runId)) continue;
+        const continuation = await this.sourcedTurnApproval(request, actor, "approve");
+        if (continuation !== undefined) await continuation();
+      }
     }
   });
 }
