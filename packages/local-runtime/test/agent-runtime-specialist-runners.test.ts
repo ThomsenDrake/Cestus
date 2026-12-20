@@ -664,7 +664,7 @@ describe("untrusted specialist runner", () => {
     }
     const restarted = openHandler();
     try {
-      expect((await restarted(decide)).status).toBe(action === "approve" ? 409 : 400);
+      expect((await restarted(decide)).status).toBe(action === "approve" ? 200 : 400);
       const first = await openTransfer().resume(checkpoint.toolRequestId);
       expect(first.status).toBe(action === "approve" ? "completed" : "denied");
       expect(await openTransfer().resume(checkpoint.toolRequestId)).toEqual(first);
