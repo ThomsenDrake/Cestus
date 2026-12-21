@@ -1462,6 +1462,7 @@ describe("investigation planner evidence engine", () => {
     const sends = events.filter((event): event is KnowledgeEventOf<"agent.model-invocation.requested"> =>
       event.type === "agent.model-invocation.requested");
     expect(sends).toHaveLength(2);
+    expect(sends.map((send) => send.payload.safetyClass)).toEqual(["policy-authorized", "policy-authorized"]);
     expect(sends[1]!.payload.contextPackRefs).toEqual(sends[0]!.payload.contextPackRefs);
     expect(sends[1]!.payload.inputArtifactHash).not.toBe(sends[0]!.payload.inputArtifactHash);
     for (const send of sends) {

@@ -2901,6 +2901,11 @@ describe("untrusted specialist runner", () => {
         JSON.parse(String((call as unknown as [unknown, { body: string }])[1].body)) as { messages: readonly { content: string }[] });
       for (const [index, audit] of sends.entries()) {
         expect(audit.payload).toMatchObject({ providerId: "provider_mistral", modelFamily: "approved-model", transferApprovalClass: "provider-byte-transfer" });
+        const rawBody = String((modelFetch.mock.calls[index] as unknown as [unknown, { body: string }])[1].body);
+        expect(audit.payload).toMatchObject({
+          safetyClass: "policy-authorized",
+          requestBodyHash: `sha256:${createHash("sha256").update(rawBody, "utf8").digest("hex")}`
+        });
         expect(audit.payload.contextPackRefs).toEqual(sends[0]!.payload.contextPackRefs);
         const promptBytes = await material.get(audit.payload.inputArtifactHash as `sha256:${string}`);
         expect(`sha256:${createHash("sha256").update(promptBytes).digest("hex")}`).toBe(audit.payload.inputArtifactHash);
