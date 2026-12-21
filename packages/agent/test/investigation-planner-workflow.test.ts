@@ -1322,7 +1322,11 @@ describe("investigation planner evidence engine", () => {
   for (const [name, mutate] of [
     ["a quote that is not in the cited passage", (claim: Record<string, unknown>) => ({ ...claim, quote: "guaranteed minimum of 500 beds per day" })],
     ["a passage that was never offered", (claim: Record<string, unknown>) => ({ ...claim, passageId: "passage:ev_planner_001:parse_001:7" })],
-    ["a start offset outside the quoted span", (claim: Record<string, unknown>) => ({ ...claim, startUtf16: 0 })]
+    ["a start offset outside the quoted span", (claim: Record<string, unknown>) => ({ ...claim, startUtf16: 0 })],
+    ["a start offset inside the quoted span", (claim: Record<string, unknown>) => ({ ...claim, startUtf16: agreementPassage.indexOf(agreementQuote) + 3 })],
+    ["changed spacing in the quote", (claim: Record<string, unknown>) => ({ ...claim, quote: "guaranteed  minimum of 450 beds per day" })],
+    ["changed case in the quote", (claim: Record<string, unknown>) => ({ ...claim, quote: "Guaranteed minimum of 450 beds per day" })],
+    ["changed punctuation in the quote", (claim: Record<string, unknown>) => ({ ...claim, quote: "IGSA–24–0117 sets a guaranteed minimum" })]
   ] as const) {
     it(`fails the whole planner output closed on a claim with ${name}`, async () => {
       const { ledger, runtime } = await preparedRuntime("investigation-planner", true, undefined, (prompt) => {

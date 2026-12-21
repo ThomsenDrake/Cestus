@@ -712,8 +712,9 @@ export function verifyCorpusClaims(
   for (const claim of claims) {
     const passage = corpus.passages.find((candidate) => candidate.passageId === claim.passageId);
     if (passage === undefined || sha256Text(passage.text) !== passage.textSha256) return undefined;
-    const matched = matchSourceQuote(passage.text, claim.quote, claim.startUtf16 === undefined ? undefined : { startUtf16: claim.startUtf16 });
-    if (matched === undefined || passage.text.slice(matched.startUtf16, matched.endUtf16) !== matched.quote) return undefined;
+    const matched = matchSourceQuote(passage.text, claim.quote, claim.startUtf16 === undefined ? undefined : { startUtf16: claim.startUtf16, exactStart: true });
+    if (matched === undefined || matched.quote !== claim.quote ||
+      passage.text.slice(matched.startUtf16, matched.endUtf16) !== claim.quote) return undefined;
     verified.push(Object.freeze({
       claimId: claim.claimId,
       statement: claim.statement,
