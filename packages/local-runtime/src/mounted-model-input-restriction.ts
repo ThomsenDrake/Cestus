@@ -20,7 +20,7 @@ export async function mountedModelInputWithheldEvidence(input: {
   }
   const store = new FileBlobStore(input.derivativeRoot);
   const textHashes = new Map<string, string>();
-  const extractionTextHashes = async (evidenceId: string) => {
+  const extractionTextHashes = async (evidenceId: string, requireReadable: boolean) => {
     const hashes = new Set<string>();
     for (const event of input.events) {
       if (event.type !== "ingestion.parse.completed" || event.payload.evidenceId !== evidenceId ||
@@ -28,18 +28,14 @@ export async function mountedModelInputWithheldEvidence(input: {
       let hash = textHashes.get(event.payload.outputHash);
       if (hash === undefined) {
         await input.revalidate?.();
-        const bytes = await store.get(event.payload.outputHash as ContentHash).catch(() => undefined);
+        const text = await readExtractionText(store, event.payload.outputHash as ContentHash);
         await input.revalidate?.();
-        if (bytes === undefined) continue;
-        let json: unknown;
-        try {
-          json = JSON.parse(bytes.toString("utf8"));
-        } catch {
+        if (text === undefined) {
+          if (requireReadable) throw new Error("A restricted evidence extraction is unreadable, so model input is withheld until it is repaired.");
           continue;
         }
-        const parsed = extractionArtifactSchema.safeParse(json);
-        if (!parsed.success || parsed.data.text.trim().length === 0) continue;
-        hash = textContentHash(parsed.data.text);
+        if (text.trim().length === 0) continue;
+        hash = textContentHash(text);
         textHashes.set(event.payload.outputHash, hash);
       }
       hashes.add(hash);
@@ -48,9 +44,22 @@ export async function mountedModelInputWithheldEvidence(input: {
   };
   const restrictedTextHashes = new Set<string>();
   for (const evidenceId of restricted) {
-    for (const hash of await extractionTextHashes(evidenceId)) restrictedTextHashes.add(hash);
+    for (const hash of await extractionTextHashes(evidenceId, true)) restrictedTextHashes.add(hash);
   }
   const evidenceTextHashes = new Map<string, Set<string>>();
-  for (const evidenceId of input.evidenceIds) evidenceTextHashes.set(evidenceId, await extractionTextHashes(evidenceId));
+  for (const evidenceId of input.evidenceIds) evidenceTextHashes.set(evidenceId, await extractionTextHashes(evidenceId, false));
   return modelInputWithheldEvidenceIds(input.events, input.evidenceIds, { restrictedTextHashes, evidenceTextHashes });
+}
+
+async function readExtractionText(store: FileBlobStore, outputHash: ContentHash): Promise<string | undefined> {
+  const bytes = await store.get(outputHash).catch(() => undefined);
+  if (bytes === undefined) return undefined;
+  let json: unknown;
+  try {
+    json = JSON.parse(bytes.toString("utf8"));
+  } catch {
+    return undefined;
+  }
+  const parsed = extractionArtifactSchema.safeParse(json);
+  return parsed.success ? parsed.data.text : undefined;
 }

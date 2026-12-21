@@ -14,6 +14,7 @@ import { knowledgeTimeSchema } from "../../ontology/src/knowledge-dates.js";
 import type { LocalRuntimeHandle } from "./runtime-factory.js";
 import type { CorpusPassageSearch } from "../../agent/src/investigative-specialist-tools.js";
 import { mountedModelInputWithheldEvidence } from "./mounted-model-input-restriction.js";
+import { modelInputRestrictedEvidenceIds } from "../../ontology/src/model-input-restriction.js";
 
 const isSpecialistGraphTailEvent = (event: KnowledgeEvent) =>
   event.type.startsWith("agent.") || event.type === "assertion.proposed" || event.type === "assertion.accepted";
@@ -78,10 +79,12 @@ async function eligibleSpecialistEvidence(
   revalidate: () => Promise<void>
 ): Promise<string[]> {
   const governance = buildGovernanceProjection(snapshot);
-  const withheld = await mountedModelInputWithheldEvidence({
-    events: snapshot, evidenceIds: evidence.map(({ evidenceId }) => evidenceId),
-    derivativeRoot: handle.mountedWorkspace?.paths.derivativeRoot, revalidate
-  });
+  const withheld = policy === modelInputPolicy
+    ? await mountedModelInputWithheldEvidence({
+      events: snapshot, evidenceIds: evidence.map(({ evidenceId }) => evidenceId),
+      derivativeRoot: handle.mountedWorkspace?.paths.derivativeRoot, revalidate
+    })
+    : modelInputRestrictedEvidenceIds(snapshot);
   const evidenceIds = evidence.filter(({ evidenceId }) => {
     const state = governance.evidenceGovernance.get(evidenceId);
     if (withheld.has(evidenceId) ||

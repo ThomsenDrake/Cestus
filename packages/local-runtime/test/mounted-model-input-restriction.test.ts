@@ -87,4 +87,30 @@ describe("mounted model-input restriction", () => {
         .toEqual(new Set(["ev_same_bytes"]));
     }
   );
+
+  it("fails closed when a restricted evidence extraction cannot be read", async () => {
+    const ledger = new InMemoryEventLedger();
+    const derivativeRoot = mkdtempSync(join(tmpdir(), "cestus-model-input-restriction-"));
+    const store = new FileBlobStore(derivativeRoot);
+    const restrictedHash = hashOf("restricted scan bytes");
+    await ingest(ledger, "ev_restricted", restrictedHash);
+    await ledger.append({
+      type: "ingestion.parse.completed", version: 1, streamId: "parse_ev_restricted",
+      context: { actor: { id: "actor_ingestion", kind: "system", label: "Ingestion" }, occurredAt,
+        correlationId: "corr_parse_ev_restricted", coreVersion: "0.1.0", packVersions: { core: "0.1.0" } },
+      payload: { sourceCollectionId: "src_synthetic", importBatchId: "imp_synthetic", evidenceId: "ev_restricted",
+        parseJobId: "parse_ev_restricted", lane: "local", parser: localExtractorIdentity,
+        outputHash: hashOf("missing extraction artifact"), outputMediaType: extractionMediaType, completedAt: occurredAt }
+    });
+    const selectedHash = hashOf("selected bytes");
+    await ingest(ledger, "ev_selected", selectedHash);
+    await extract(ledger, store, "ev_selected", selectedHash, restrictedText);
+    await new GovernanceService({ ledger, actor: reviewer }).quarantineEvidence({
+      evidenceId: "ev_restricted", quarantineId: "quarantine_unreadable", quarantinedBy: reviewer.id,
+      reason: "Synthetic quarantine.", lockLevel: "workflow"
+    });
+
+    await expect(mountedModelInputWithheldEvidence({ events: await ledger.readAll(), evidenceIds: ["ev_selected"], derivativeRoot }))
+      .rejects.toThrow("restricted evidence extraction is unreadable");
+  });
 });

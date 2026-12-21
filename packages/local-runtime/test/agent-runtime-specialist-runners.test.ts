@@ -127,7 +127,7 @@ afterEach(async () => {
 });
 
 describe("untrusted specialist runner", () => {
-  it.each(["one date", "two dates", "renamed snapshot", "large renamed snapshot", "uncertain range", "split range", "partial split range", "date beyond traversal", "withdrawn date", "withdrawn split range", "superseded split range", "third occurrence source", "two split ranges", "primary reused as endpoint", "unselected occurrence source", "skipped comparison without accepted workbook assertion"] as const)("consumes Helix dates and a mapped workbook comparison: %s", async (scenario) => {
+  it.each(["one date", "two dates", "renamed snapshot", "large renamed snapshot", "uncertain range", "split range", "partial split range", "date beyond traversal", "withdrawn date", "withdrawn split range", "superseded split range", "third occurrence source", "two split ranges", "primary reused as endpoint", "unselected occurrence source", "skipped comparison without accepted workbook assertion", "quarantined byte copy outside the selection"] as const)("consumes Helix dates and a mapped workbook comparison: %s", async (scenario) => {
     const twoDates = scenario === "two dates" || scenario === "withdrawn date";
     const unassertedWorkbook = scenario === "skipped comparison without accepted workbook assertion";
     const oversizedSnapshot = scenario === "large renamed snapshot" || unassertedWorkbook;
@@ -247,6 +247,16 @@ describe("untrusted specialist runner", () => {
     await ledger.append({ type: "knowledge.table.source_changed", version: 2, streamId: "knowledge", context,
       payload: { workspaceId: mount.workspaceId, decisionId: "map_workbook", kind: "cell-cleared", prior: refs[0]!,
         current: refs[1]!, priorRow: 2, currentRow: renamedSnapshot ? 4 : 2, column: 3, keyColumns: [1] } });
+    if (scenario === "quarantined byte copy outside the selection") {
+      const primary = originals[0]!;
+      if (primary.type !== "evidence.ingested") throw new Error("Expected source ingestion.");
+      await ledger.append({ ...primary, streamId: "evidence_ev_workbook_restricted_copy",
+        payload: { ...primary.payload, evidenceId: "ev_workbook_restricted_copy" } });
+      await new GovernanceService({ ledger, actor: context.actor }).quarantineEvidence({
+        evidenceId: "ev_workbook_restricted_copy", quarantineId: "quarantine_workbook_copy", quarantinedBy: context.actor.id,
+        reason: "Synthetic quarantined duplicate.", lockLevel: "workflow"
+      });
+    }
     await rebuildHelixFromLedger({ databaseName, transport, events: await ledger.readAll(), blobStore, derivativeStore });
     const selectedEvidenceIds = unselectedOccurrenceSource ? evidenceIds.slice(0, 2) : evidenceIds;
     if (scenario === "date beyond traversal") {
