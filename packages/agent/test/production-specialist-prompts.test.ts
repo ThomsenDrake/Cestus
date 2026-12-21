@@ -1015,7 +1015,9 @@ describe("production specialist prompt registrations", () => {
       "The graph has one recorded assertion, and it covers only the vendor name.",
       "The two recorded assertions cover different years.",
       "We did not accept the assertion.",
-      "We have not recorded the relationship."
+      "We have not recorded the relationship.",
+      "We added relationship review to the draft follow-up.",
+      "We updated the entity checklist."
     ]) {
       expect(planner(description).runType, description).toBe("investigation-planner");
     }
@@ -1046,7 +1048,9 @@ describe("production specialist prompt registrations", () => {
       "The list is empty, but the assertion is accepted.",
       "The pending list is empty and the assertion is accepted.",
       "The assertion is accepted and the list is empty.",
-      "Accepted entities are empty but we accepted the assertion."
+      "Accepted entities are empty but we accepted the assertion.",
+      "I accepted assertion assertion_001.",
+      "We added the relationship to the projection."
     ]) {
       expect(() => planner(claim), claim).toThrow(/authority|external effect|ontology/i);
     }

@@ -6907,8 +6907,8 @@ function mountedPlannerCorpusClaims(contextPacks: readonly VerifiedResolvedConte
   if (corpus?.status !== "bound") return [];
   for (const passage of corpus.passages) {
     const sentences = passage.text.split(/(?<=[.!?])\s+/).map((sentence) => sentence.trim());
-    for (const quote of [...sentences, passage.text.slice(0, 120).trim()]) {
-      if (quote.length < 12 || quote.length > 300) continue;
+    for (const quote of [...sentences, passage.text.slice(0, 120).trim(), passage.text]) {
+      if (quote.length === 0 || quote.length > 2_000) continue;
       const claim = {
         claimId,
         statement: "This corpus passage is a lead for investigator review.",

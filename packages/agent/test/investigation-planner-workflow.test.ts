@@ -1322,6 +1322,7 @@ describe("investigation planner evidence engine", () => {
   for (const [name, mutate] of [
     ["a quote that is not in the cited passage", (claim: Record<string, unknown>) => ({ ...claim, quote: "guaranteed minimum of 500 beds per day" })],
     ["a passage that was never offered", (claim: Record<string, unknown>) => ({ ...claim, passageId: "passage:ev_planner_001:parse_001:7" })],
+    ["a passage ordinal instead of a passage id", (claim: Record<string, unknown>) => ({ ...claim, passageId: "1" })],
     ["a start offset outside the quoted span", (claim: Record<string, unknown>) => ({ ...claim, startUtf16: 0 })],
     ["a start offset inside the quoted span", (claim: Record<string, unknown>) => ({ ...claim, startUtf16: agreementPassage.indexOf(agreementQuote) + 3 })],
     ["changed spacing in the quote", (claim: Record<string, unknown>) => ({ ...claim, quote: "guaranteed  minimum of 450 beds per day" })],
@@ -1470,6 +1471,37 @@ describe("investigation planner evidence engine", () => {
         event.payload.invocationId === send.payload.invocationId);
       expect(events.indexOf(send)).toBeLessThan(completed);
     }
+  });
+
+  it("repairs a flagged optional gap field that the model returned as a list of strings", async () => {
+    const prompts: string[] = [];
+    const { ledger, runtime } = await preparedRuntime("investigation-planner", true, undefined, (prompt) => {
+      prompts.push(prompt);
+      if (prompt.includes("Repair turn:")) {
+        return JSON.stringify({ repairs: [{ path: "prioritizedGaps.0.confirmingChanges", text: "An invoice above the minimum would support the gap." }] });
+      }
+      const output = oraclePlannerOutput(prompt);
+      return JSON.stringify({
+        ...output,
+        prioritizedGaps: output.prioritizedGaps.map((gap) => ({ ...gap, confirmingChanges: ["We recorded the relationship in the graph."] }))
+      });
+    });
+    await appendPlannerEvidence(ledger, "ev_planner_001");
+    const handoffStore = createDerivativeStore();
+    const result = await runInvestigationPlannerWorkflow({
+      ...plannerWorkflowInput({ ledger, runtime, handoffStore }),
+      contextPacks: createPlannerContextPacks(false, false, (await ledger.readAll()).map((event) => event.id), {
+        client: createFixtureHelixReadClient([passageRow("passage:ev_planner_001:parse_001:0", "ev_planner_001", agreementPassage)]),
+        databaseName: "ws_local_corpus",
+        readEvents: async () => await ledger.readAll()
+      })
+    });
+
+    expect(prompts).toHaveLength(2);
+    expect(prompts[1]).toContain("Field prioritizedGaps.0.confirmingChanges failed the rule");
+    expect(result.handoff).toMatchObject({ status: "ready-for-review" });
+    const plan = await readPlanArtifact(result.handoff, handoffStore) as { prioritizedGaps: readonly { confirmingChanges: string }[] };
+    expect(plan.prioritizedGaps[0]!.confirmingChanges).toBe("An invoice above the minimum would support the gap.");
   });
 
   it("does not repair a field that also fails a provider-error or path rule and fails as before", async () => {

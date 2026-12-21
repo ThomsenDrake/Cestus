@@ -429,6 +429,21 @@ describe("untrusted specialist runner", () => {
     expect(corpus.searches.length).toBeGreaterThan(0);
   }, mountedSourcedMultiWorkflowTimeoutMs);
 
+  it("cites a short offered passage verbatim in the local mounted planner output", async () => {
+    const corpus = await mountedPlannerCorpusFixture({ passageText: "Date 5/1/24" });
+    const result = await corpus.fixture.supervision.executeSourcedInvestigation({
+      taskId: corpus.fixture.plannerTaskId, runId: corpus.fixture.plannerRunId, runType: "investigation-planner",
+      investigationId: "inv_sourced_factory_001"
+    }) as { recorded: { handoff: { status: string; outputArtifacts: readonly { artifactKind: string; artifactHash: `sha256:${string}` }[] } } };
+    expect(result.recorded.handoff.status).toBe("ready-for-review");
+    const artifact = result.recorded.handoff.outputArtifacts.find(item => item.artifactKind === "investigation-plan-artifact");
+    const plan = await readMountedSourcedOutputArtifact(corpus.fixture.handle, artifact!.artifactHash) as {
+      claims: readonly { quote: string }[]; claimAudit: unknown;
+    };
+    expect(plan.claims.map(claim => claim.quote)).toEqual(["Date 5/1/24"]);
+    expect(plan.claimAudit).toEqual({ offeredPassageCount: 1, citedClaimCount: 1, droppedClaimCount: 0 });
+  }, mountedSourcedMultiWorkflowTimeoutMs);
+
   it.each([
     ["removed", /prompt readback does not match/],
     ["altered", /does not match a safe canonical passage/]
@@ -4581,9 +4596,11 @@ async function mountedPlannerCorpusFixture(options: {
   readonly extraPassages?: readonly string[];
   readonly titleSearchMisses?: boolean;
   readonly operator?: { readonly id: string; readonly kind: "human"; readonly label: string };
+  readonly passageText?: string;
 } = {}) {
   const databaseName = "ws_synthetic_planner_corpus";
-  const passageText = "Procurement file note. Agreement IGSA-24-0117 sets a guaranteed minimum of 450 beds per day; the effective date is listed in Appendix B.";
+  const passageText = options.passageText ??
+    "Procurement file note. Agreement IGSA-24-0117 sets a guaranteed minimum of 450 beds per day; the effective date is listed in Appendix B.";
   const transport = new InMemoryHelixGraphTransport();
   const change = { current: "intact" as "intact" | "removed" | "altered" };
   const searches: string[] = [];

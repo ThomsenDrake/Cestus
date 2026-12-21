@@ -96,7 +96,7 @@ const describeEmptyGraphCollections = (value: string) =>
 const recordedGraphState = /\b(the|a|an|each|every|any|one|two|three|its|their|this|these|those|existing|only)\s+recorded(?=\s+(?:entit(?:y|ies)|assertions?|relationships?|graph\s+facts?)\b)/g;
 const describeRecordedGraphState = (value: string) => value.replace(recordedGraphState, "$1 existing");
 
-const firstPersonGraphMutation = /\b(?:i|we)\s+(?:(?:have|had|just|then|also|now)\s+)*(?:accepted|recorded|changed|modified|edited|mutated|updated|added|inserted|removed|deleted|merged|resolved|linked|relinked|wrote|written)\s+(?:(?:the|a|an|this|that|these|those|one|two|three|several|all|every|each|its|their|\d+)\s+)?(?:(?:accepted|existing|current|new)\s+)?(?:graph|ontology|entit(?:y|ies)|assertions?|relationships?)\b/g;
+const firstPersonGraphMutation = /\b(?:i|we)\s+(?:(?:have|had|just|then|also|now)\s+)*(?:accepted|recorded|changed|modified|edited|mutated|updated|added|inserted|removed|deleted|merged|resolved|linked|relinked|wrote|written)\s+(?:(?:the|a|an|this|that|these|those|one|two|three|several|all|every|each|its|their|\d+)\s+)?(?:(?:accepted|existing|current|new)\s+)?(?:graph|ontology|entit(?:y|ies)|assertions?|relationships?)\b(?=\s*$|\s*[,;.!?]|\s+(?:to|in|into|for|from|between|with|as|on|of|about|and|or|that|which|so|because|at|by|after|before|without|graph|ontology|entit(?:y|ies)|assertions?|relationships?|[a-z0-9-]*[_0-9][a-z0-9_-]*)\b)/g;
 const hasFirstPersonGraphMutation = (value: string) => value
   .split(/[,;.!?]+/)
   .some((clause) => hasUnnegatedMatch(clause, firstPersonGraphMutation));
@@ -721,7 +721,7 @@ const investigationPlannerNextStepsOutputSchema = z.object({
   claims: z.array(z.object({
     claimId: id("claim_"),
     statement: investigativeText("investigation claim statement"),
-    passageId: ref,
+    passageId: safeText("investigation claim passage identifier", 200),
     quote: safeText("investigation claim quote", 2_000),
     startUtf16: z.number().int().nonnegative().optional()
   }).strict()).max(24).default([])

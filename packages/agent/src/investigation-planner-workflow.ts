@@ -865,9 +865,9 @@ function authorityClaimRepairIssues(
       return undefined;
     }
     const segments = issue.path as readonly (string | number)[];
-    const previousText = valueAtPath(json, segments);
+    const previousText = repairableText(valueAtPath(json, segments));
     const path = segments.join(".");
-    if (typeof previousText !== "string" || path === "claims") return undefined;
+    if (previousText === undefined || path === "claims") return undefined;
     issues.set(path, { path, rule: "authority-claim", previousText });
   }
   return [...issues.values()];
@@ -909,6 +909,14 @@ function applyPlannerRepair(
   return checked.kind === "valid" ? checked : { kind: "invalid" };
 }
 
+function repairableText(value: unknown): string | undefined {
+  if (typeof value === "string") return value;
+  if (Array.isArray(value) && value.length > 0 && value.every((item) => typeof item === "string")) {
+    return value.filter((item) => item.length > 0).join(" ");
+  }
+  return undefined;
+}
+
 function valueAtPath(value: unknown, path: readonly (string | number)[]): unknown {
   let current = value;
   for (const segment of path) {
@@ -927,7 +935,7 @@ function setValueAtPath(target: Record<string, unknown>, path: readonly string[]
     if (current === null || typeof current !== "object" || !Object.prototype.hasOwnProperty.call(current, segment)) return false;
     const container = current as Record<string | number, unknown>;
     if (index === path.length - 1) {
-      if (typeof container[segment] !== "string") return false;
+      if (repairableText(container[segment]) === undefined) return false;
       container[segment] = text;
       return true;
     }
