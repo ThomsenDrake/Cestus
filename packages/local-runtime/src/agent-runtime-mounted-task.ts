@@ -2300,7 +2300,8 @@ async function runMountedAdvisoryTaskInternal(
     .filter((attempt) => attempt.taskId === input.taskId);
   const liveModel = configuredSourcedTurn(input.handle, input.now, input.operator);
   const resumingLive = factoryIssued.resumeApproval !== undefined;
-  if (liveModel !== undefined && !resumingLive) {
+  const auditedCloudPlanner = liveModel !== undefined && !resumingLive && input.runType === "investigation-planner";
+  if (liveModel !== undefined && !resumingLive && !auditedCloudPlanner) {
     try {
       exactMountedAdvisoryProviderApproval({
         events: eventsBeforeRun,
@@ -2408,7 +2409,6 @@ async function runMountedAdvisoryTaskInternal(
     graphFindings
   });
   if (input.runType === "investigation-planner") {
-    const exportableOnly = liveModel !== undefined;
     registerCorpusPassagesContextPack(contextRegistry, {
       generatedAt: operationTimestamp,
       source: input.specialistGraph === undefined ? undefined : {
@@ -2417,11 +2417,9 @@ async function runMountedAdvisoryTaskInternal(
           handle: input.handle,
           evidence,
           revalidate: authority.revalidate,
-          readSourceArtifact: authority.readSourceArtifact,
-          exportableOnly
+          readSourceArtifact: authority.readSourceArtifact
         }),
-        readEvents: async () => await input.handle.ledger.readAll(),
-        exportableOnly
+        readEvents: async () => await input.handle.ledger.readAll()
       }
     });
     if (priorTimelineDraft === undefined) {
@@ -2614,11 +2612,12 @@ async function runMountedAdvisoryTaskInternal(
           kind: liveModel.credentialRef.kind
         },
     ...(resumedApproval === undefined ? {} : { providerTransferApproval: resumedApproval }),
+    ...(auditedCloudPlanner ? { cloudModelTransfer: "audited" as const } : {}),
     mountedPromptReadbackWitness: promptReadback.witness
   });
     return Object.freeze({ commonResolution, prrRequestEvent, contextEvents, promptArtifact, evidence });
   };
-  if (liveModel !== undefined && !resumingLive) {
+  if (liveModel !== undefined && !resumingLive && !auditedCloudPlanner) {
     let waiting: Awaited<ReturnType<typeof suspendMountedAdvisoryForLiveTransfer>>;
     try {
       const prepared = await prepareCommonResolution();

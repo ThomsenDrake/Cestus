@@ -22,6 +22,27 @@ development methodology, tool, model, or execution environment.
 - Canonical or portable storage never falls back to an unintended write path.
 - No development workflow may weaken or bypass product trust-boundary checks.
 
+## Model Inputs
+
+Decided by Drake on 2026-12-21. Cloud models are treated as zero-data-retention
+and as secure as local models for model inputs.
+
+- The investigation planner sends all selected evidence to its configured model,
+  cloud or local, including evidence not yet human-reviewed and evidence marked
+  redaction-required.
+- Planner model inputs never include tombstoned or quarantined evidence,
+  evidence tagged `credential_risk`, or credential-shaped text. The secret scan
+  stays on every rendered production prompt.
+- Cloud planner sends need no per-send human approval. This standing decision
+  is the authorization for those sends. Each send is first recorded in the
+  append-only ledger (`agent.model-invocation.requested`: provider, model, run,
+  exact-byte hash of the prompt artifact and of each context pack, time). If the
+  record cannot be written, nothing is sent.
+- Other specialist runs keep their existing provider-transfer approvals until
+  changed explicitly.
+- This covers model inputs only. Every output, export, and publication gate
+  below and in the product code is unchanged.
+
 ## Human And Destructive Gates
 
 - Sending a public-records request remains an explicit human action.

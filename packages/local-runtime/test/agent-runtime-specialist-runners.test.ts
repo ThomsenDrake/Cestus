@@ -83,7 +83,7 @@ import {
   bindMountedSourcedInvestigationHandoffForLocalAgentRuntimeFactory,
   mountedResidentTaskLocalAgentRuntimeFactory
 } from "../src/agent-runtime-factory.js";
-import { createMountedSourcedInvestigationExecutionPort } from "../src/agent-runtime-mounted-task.js";
+import { createMountedSourcedInvestigationExecutionPort, MountedResidentTaskError } from "../src/agent-runtime-mounted-task.js";
 import { resolveLocalRuntimeConfig } from "../src/config.js";
 import { createMountedPromptArtifactStore } from "../src/mounted-prompt-artifact-store.js";
 import {
@@ -407,7 +407,6 @@ describe("untrusted specialist runner", () => {
     const pack = await readMountedSourcedOutputArtifact(corpus.fixture.handle, corpusRef!.contentHash);
     expect(pack).toMatchObject({
       status: "bound",
-      exportableOnly: false,
       passages: [{
         passageId: `passage:${corpus.fixture.evidenceId}:parse_planner_corpus:0`,
         evidenceId: corpus.fixture.evidenceId,
@@ -475,9 +474,10 @@ describe("untrusted specialist runner", () => {
   }, mountedSourcedMultiWorkflowTimeoutMs);
 
   it.each([
-    ["binds the exportable corpus pack bytes into the live planner transfer preview", true],
-    ["keeps passages of evidence not reviewed as public-safe out of the live planner corpus pack", false]
-  ] as const)("%s", async (_name, publicSafe) => {
+    ["sends an unreviewed passage to a cloud planner run without a per-send approval", "unreviewed"],
+    ["sends a redaction-required passage to a cloud planner run without a per-send approval", "redaction-required"],
+    ["refuses a cloud planner run over credential-risk evidence before any send", "credential-risk"]
+  ] as const)("%s", async (_name, governanceState) => {
     const operator = { id: "actor_sourced_operator", kind: "human" as const, label: "Sourced operator" };
     vi.stubEnv("CESTUS_AGENT_MISTRAL_MODEL", "approved-model");
     vi.stubEnv("CESTUS_AGENT_MISTRAL_API_KEY", "disposable-source-model-key");
@@ -487,78 +487,69 @@ describe("untrusted specialist runner", () => {
       const corpus = await mountedPlannerCorpusFixture({ operator });
       const ledger = corpus.fixture.handle.ledger;
       const governance = new GovernanceService({ ledger, actor: operator });
-      const policy = activeGovernancePolicyRef(await ledger.readAll());
-      const classified = await governance.classifyEvidence({
-        evidenceId: corpus.fixture.evidenceId,
-        policy,
-        classifier: { actorId: operator.id, kind: "human", label: operator.label },
-        tags: [{ tag: "public_record", confidence: 1, rationale: "Synthetic agency production." }]
-      });
-      if (publicSafe) {
-        await governance.reviewEvidenceGovernance({
+      if (governanceState === "redaction-required") {
+        await governance.applyEvidenceRedaction({
+          evidenceId: corpus.fixture.evidenceId, redactionId: "redaction_synthetic_001", appliedBy: operator.id,
+          rationale: "Synthetic redaction-required marker."
+        });
+      }
+      if (governanceState === "credential-risk") {
+        await governance.classifyEvidence({
           evidenceId: corpus.fixture.evidenceId,
-          policy,
-          reviewedBy: operator.id,
-          decisions: [{ tag: "public_safe", action: "add", rationale: "Synthetic export review.", supersedesEventId: classified.id }]
+          policy: activeGovernancePolicyRef(await ledger.readAll()),
+          classifier: { actorId: operator.id, kind: "human", label: operator.label },
+          tags: [{ tag: "credential_risk", confidence: 1, rationale: "Synthetic credential-risk marker." }]
         });
       }
       await corpus.rebuild();
-      await ledger.append({
-        type: "ingestion.provider.approved",
-        version: 1,
-        streamId: `ingestion_provider_src_sourced_factory_imp_sourced_factory_provider_advisory_${corpus.fixture.plannerRunId}`,
-        context: {
-          actor: operator,
-          occurredAt: corpus.fixture.now(),
-          correlationId: `corr_provider_advisory_${corpus.fixture.plannerRunId}`,
-          coreVersion: "0.1.0",
-          packVersions: { core: "0.1.0", ingestion: "0.1.0" }
-        },
-        payload: {
-          providerJobId: `provider_advisory_${corpus.fixture.plannerRunId}`,
-          sourceCollectionId: "src_sourced_factory",
-          importBatchId: "imp_sourced_factory",
-          provider: { name: "provider_mistral", version: "byok-model-turn.v1" },
-          approvedBy: operator.id,
-          approvedAt: corpus.fixture.now(),
-          eligibleMediaTypes: ["text/plain"],
-          maxBytesPerFile: 200_000,
-          policy: "send-all-technically-eligible"
-        }
-      });
-      await corpus.rebuild();
+      modelFetch.mockImplementation(async () => new Response(JSON.stringify({
+        choices: [{ message: { role: "assistant", content: JSON.stringify({
+          planSummary: "Review the evidence-bound investigation gap and decide the next local task.",
+          objectiveRefs: ["inv_sourced_factory_001"],
+          gapIds: ["gap_sourced_factory_planner"],
+          prioritizedGaps: [{
+            gapId: "gap_sourced_factory_planner", priority: "high", linkedEvidenceRefs: [corpus.fixture.evidenceId],
+            timelineRefs: [], contradictionRefs: [],
+            rationale: "The selected evidence leaves a bounded question for investigator review.",
+            dependencyRefs: ["inv_sourced_factory_001"]
+          }],
+          taskCandidates: [{
+            taskId: "task_candidate_sourced_factory_planner",
+            summary: "Review the selected evidence and document the remaining investigation gap.",
+            priorityRationale: "This local review preserves provenance before any later action.",
+            linkedRefs: ["inv_sourced_factory_001", "gap_sourced_factory_planner"],
+            approvalRequirements: ["human-review"]
+          }],
+          prrDrafts: [],
+          safeNextSteps: ["Review the local plan and decide whether to create a separate task."]
+        }) } }],
+        usage: { prompt_tokens: 12, completion_tokens: 34 }
+      }), { status: 200 }));
 
-      const started = await corpus.fixture.supervision.executeSourcedInvestigation({
+      const execution = corpus.fixture.supervision.executeSourcedInvestigation({
         taskId: corpus.fixture.plannerTaskId, runId: corpus.fixture.plannerRunId, runType: "investigation-planner",
         investigationId: "inv_sourced_factory_001"
       });
+      if (governanceState === "credential-risk") {
+        await expect(execution).rejects.toBeInstanceOf(MountedResidentTaskError);
+        expect(modelFetch).not.toHaveBeenCalled();
+        expect((await ledger.readAll()).map(event => event.type)).not.toContain("agent.model-invocation.requested");
+        return;
+      }
+      const result = await execution as { recorded: { handoff: { status: string } } };
 
-      expect(started).toMatchObject({ state: "waiting-for-approval" });
-      expect(modelFetch).not.toHaveBeenCalled();
-      const request = (await ledger.readAll()).find((event): event is KnowledgeEventOf<"agent.tool.requested"> =>
-        event.type === "agent.tool.requested" && event.payload.toolRequestId === `toolreq_provider_transfer_${corpus.fixture.plannerRunId}`);
-      expect(request?.payload.requiredApprovalClass).toBe("provider-byte-transfer");
-      const blobRoot = corpus.fixture.handle.mountedWorkspace!.paths.blobRoot;
-      const prompts = request!.payload.inputArtifactHashes!.flatMap(hash => {
-        const digest = hash.slice("sha256:".length);
-        try {
-          return [JSON.parse(readFileSync(join(blobRoot, "agent-prompt-artifacts", "sha256", digest.slice(0, 2), `${digest}.json`), "utf8")) as {
-            manifest: { inputArtifactHash: string; contextPackRefs: readonly { contextPackId: string; contentHash: string }[] };
-            text: string;
-          }];
-        } catch {
-          return [];
-        }
-      });
-      expect(prompts).toHaveLength(1);
-      const prompt = prompts[0]!;
-      expect(request!.payload.inputArtifactHashes).toContain(prompt.manifest.inputArtifactHash);
-      const corpusRef = prompt.manifest.contextPackRefs.find(ref => ref.contextPackId === "corpus-passages.v1")!;
-      expect(prompt.text).toContain(`Context pack ID: corpus-passages.v1\nContent hash: ${corpusRef.contentHash}`);
-      expect(prompt.text).toContain(`Corpus passages status: bound; bm25: "ranked"; exportable-only: true; passages: ${publicSafe ? 1 : 0}`);
-      if (publicSafe) expect(prompt.text).toContain(`Corpus passage 1 text: ${JSON.stringify(corpus.passageText)}`);
-      else expect(prompt.text).not.toContain("Corpus passage 1 begins");
-      expect(request!.payload.previewHash).toMatch(/^sha256:[a-f0-9]{64}$/);
+      expect(result.recorded.handoff.status).toBe("ready-for-review");
+      expect(modelFetch).toHaveBeenCalledTimes(1);
+      const events = await ledger.readAll();
+      expect(events.map(event => event.type)).not.toEqual(expect.arrayContaining(["agent.tool.requested", "agent.tool.approved"]));
+      const audit = events.find((event): event is KnowledgeEventOf<"agent.model-invocation.requested"> =>
+        event.type === "agent.model-invocation.requested" && event.payload.runId === corpus.fixture.plannerRunId);
+      const corpusRef = audit?.payload.contextPackRefs?.find(ref => ref.contextPackId === "corpus-passages.v1");
+      expect(corpusRef).toBeDefined();
+      const sent = JSON.parse(String((modelFetch.mock.calls[0] as unknown as [unknown, { body: string }])[1].body)) as { messages: readonly { content: string }[] };
+      const sentText = sent.messages.map(message => message.content).join("\n");
+      expect(sentText).toContain(`Content hash: ${corpusRef!.contentHash}`);
+      expect(sentText).toContain(`Corpus passage 1 text: ${JSON.stringify(corpus.passageText)}`);
     } finally {
       vi.unstubAllGlobals();
       vi.unstubAllEnvs();
@@ -2116,7 +2107,7 @@ describe("untrusted specialist runner", () => {
     }
   }, mountedSourcedMultiWorkflowTimeoutMs);
 
-  it("resumes live planner advice after human provider-byte-transfer approval", async () => {
+  it("sends live planner advice to the cloud model without a per-send approval and audits the exact bytes", async () => {
     const operator = { id: "actor_sourced_operator", kind: "human" as const, label: "Sourced operator" };
     const token = "disposable-live-advisory-operator-token";
     vi.stubEnv("CESTUS_AGENT_MISTRAL_MODEL", "approved-model");
@@ -2139,21 +2130,6 @@ describe("untrusted specialist runner", () => {
       return { fixture, handler, headers: { authorization: `Bearer ${token}` } };
     };
     try {
-      const blocked = await open();
-      try {
-        const missingApproval = await blocked.handler({
-          method: "POST", url: `/api/agent/tasks/${blocked.fixture.plannerTaskId}/sourced-investigation`,
-          headers: blocked.headers,
-          body: JSON.stringify({
-            runId: blocked.fixture.plannerRunId, runType: "investigation-planner", investigationId: "inv_sourced_factory_001"
-          })
-        });
-        expect(missingApproval.status, missingApproval.body).toBe(409);
-        expect(modelFetch).not.toHaveBeenCalled();
-      } finally {
-        await blocked.handler.close();
-      }
-
       const live = await open();
       try {
         const plannerOutput = {
@@ -2183,29 +2159,6 @@ describe("untrusted specialist runner", () => {
           choices: [{ message: { role: "assistant", content: JSON.stringify(plannerOutput) } }],
           usage: { prompt_tokens: 12, completion_tokens: 34 }
         }), { status: 200 }));
-        await live.fixture.handle.ledger.append({
-          type: "ingestion.provider.approved",
-          version: 1,
-          streamId: `ingestion_provider_src_sourced_factory_imp_sourced_factory_provider_advisory_${live.fixture.plannerRunId}`,
-          context: {
-            actor: operator,
-            occurredAt: live.fixture.now(),
-            correlationId: `corr_provider_advisory_${live.fixture.plannerRunId}`,
-            coreVersion: "0.1.0",
-            packVersions: { core: "0.1.0", ingestion: "0.1.0" }
-          },
-          payload: {
-            providerJobId: `provider_advisory_${live.fixture.plannerRunId}`,
-            sourceCollectionId: "src_sourced_factory",
-            importBatchId: "imp_sourced_factory",
-            provider: { name: "provider_mistral", version: "byok-model-turn.v1" },
-            approvedBy: operator.id,
-            approvedAt: live.fixture.now(),
-            eligibleMediaTypes: ["text/plain"],
-            maxBytesPerFile: 200_000,
-            policy: "send-all-technically-eligible"
-          }
-        });
 
         const started = await live.handler({
           method: "POST", url: `/api/agent/tasks/${live.fixture.plannerTaskId}/sourced-investigation`,
@@ -2215,28 +2168,34 @@ describe("untrusted specialist runner", () => {
           })
         });
         expect(started.status, started.body).toBe(200);
-        expect(JSON.parse(started.body)).toMatchObject({ state: "waiting-for-approval" });
-        expect(modelFetch).not.toHaveBeenCalled();
-
+        expect(JSON.parse(started.body)).not.toMatchObject({ state: "waiting-for-approval" });
+        expect(modelFetch).toHaveBeenCalledTimes(1);
+        const events = await live.fixture.handle.ledger.readAll();
+        expect(events.some((event) => event.type === "agent.specialist-handoff.recorded" && event.payload.runId === live.fixture.plannerRunId)).toBe(true);
+        expect(events.map((event) => event.type)).not.toEqual(expect.arrayContaining([
+          "agent.tool.requested", "agent.tool.approved", "ingestion.provider.approved"
+        ]));
         const pending = JSON.parse((await live.handler({
           method: "GET", url: "/api/agent/approvals", headers: live.headers
-        })).body) as { queue: { pending: readonly { toolRequestId: string; previewHash: string }[] } };
-        const transfer = pending.queue.pending.find((item) =>
-          item.toolRequestId === `toolreq_provider_transfer_${live.fixture.plannerRunId}`
-        );
-        if (transfer === undefined) throw new Error("Expected the live planner transfer approval.");
-        const approved = await live.handler({
-          method: "POST", url: `/api/agent/approvals/${transfer.toolRequestId}/approve`, headers: live.headers,
-          body: JSON.stringify({
-            rationale: "Approve this exact live planner transfer.",
-            approvedPreviewHash: transfer.previewHash
-          })
-        });
-        expect(approved.status, approved.body).toBe(200);
-        expect(modelFetch).toHaveBeenCalledTimes(1);
-        expect((await live.fixture.handle.ledger.readAll()).some((event) =>
-          event.type === "agent.specialist-handoff.recorded" && event.payload.runId === live.fixture.plannerRunId
-        )).toBe(true);
+        })).body) as { queue: { pending: readonly unknown[] } };
+        expect(pending.queue.pending).toEqual([]);
+        const sends = events.filter((event): event is KnowledgeEventOf<"agent.model-invocation.requested"> =>
+          event.type === "agent.model-invocation.requested" && event.payload.runId === live.fixture.plannerRunId);
+        expect(sends).toHaveLength(1);
+        const audit = sends[0]!;
+        expect(audit.payload).toMatchObject({ providerId: "provider_mistral", modelFamily: "approved-model", transferApprovalClass: "provider-byte-transfer" });
+        expect(audit.payload.contextPackRefs?.map((ref) => ref.contextPackId)).toContain("corpus-passages.v1");
+        const material = new FileBlobStore(join(live.fixture.handle.mountedWorkspace!.paths.derivativeRoot, "specialist-handoff-material"));
+        const promptBytes = await material.get(audit.payload.inputArtifactHash as `sha256:${string}`);
+        expect(`sha256:${createHash("sha256").update(promptBytes).digest("hex")}`).toBe(audit.payload.inputArtifactHash);
+        const prompt = JSON.parse(promptBytes.toString("utf8")) as { text: string; manifest: { contextPackRefs: readonly { contentHash: string }[] } };
+        expect(prompt.manifest.contextPackRefs.map((ref) => ref.contentHash)).toEqual(audit.payload.contextPackRefs?.map((ref) => ref.contentHash));
+        for (const ref of audit.payload.contextPackRefs ?? []) {
+          const packBytes = await material.get(ref.contentHash as `sha256:${string}`);
+          expect(`sha256:${createHash("sha256").update(packBytes).digest("hex")}`).toBe(ref.contentHash);
+        }
+        const sent = JSON.parse(String((modelFetch.mock.calls[0] as unknown as [unknown, { body: string }])[1].body)) as { messages: readonly { content: string }[] };
+        expect(sent.messages.map((message) => message.content).join("\n")).toContain(prompt.text);
       } finally {
         await live.handler.close();
       }
@@ -2246,7 +2205,7 @@ describe("untrusted specialist runner", () => {
     }
   }, mountedSourcedMultiWorkflowTimeoutMs);
 
-  it("keeps a live planner queued when the import approval is missing", async () => {
+  it("keeps live PRR advice queued when the import approval is missing", async () => {
     const operator = { id: "actor_sourced_operator", kind: "human" as const, label: "Sourced operator" };
     const token = "disposable-live-advisory-review-token";
     vi.stubEnv("CESTUS_AGENT_MISTRAL_MODEL", "approved-model");
@@ -2256,7 +2215,7 @@ describe("untrusted specialist runner", () => {
     }), { status: 200 }));
     vi.stubGlobal("fetch", modelFetch);
     const open = async () => {
-      const fixture = await mountedSourcedResidentFactoryFixture();
+      const fixture = await mountedSourcedResidentFactoryFixture({ evidenceOnlyPrrTask: true });
       const handler = createLocalRuntimeHttpHandler({
         config: { ...fixture.handle.config, http: { ...fixture.handle.config.http, authRequired: true, authToken: token } },
         actor: operator, now: fixture.now, seedEvents: [],
@@ -2268,24 +2227,28 @@ describe("untrusted specialist runner", () => {
       });
       return { fixture, handler, headers: { authorization: `Bearer ${token}` } };
     };
-    const startPlanner = async (live: Awaited<ReturnType<typeof open>>) =>
+    const startAdvice = async (live: Awaited<ReturnType<typeof open>>) =>
       await live.handler({
-        method: "POST", url: `/api/agent/tasks/${live.fixture.plannerTaskId}/sourced-investigation`,
+        method: "POST", url: `/api/agent/tasks/${live.fixture.prrTaskId}/sourced-investigation`,
         headers: live.headers,
         body: JSON.stringify({
-          runId: live.fixture.plannerRunId, runType: "investigation-planner", investigationId: "inv_sourced_factory_001"
+          runId: live.fixture.prrRunId,
+          runType: "prr-negotiation",
+          prrRequestId: "prr_req_sourced_factory_001",
+          correspondenceId: "corr_prr_sourced_factory_001",
+          jurisdictionRuleRefs: ["jurisdiction-rule:us-federal-foia@0.1.0:federal-determination-20-working-days"]
         })
       });
     const taskStatus = async (live: Awaited<ReturnType<typeof open>>) => {
       const status = JSON.parse((await live.handler({
         method: "GET", url: "/api/agent/status", headers: live.headers
       })).body) as { tasks: readonly { taskId: string; status: string; runId?: string }[] };
-      return status.tasks.find((task) => task.taskId === live.fixture.plannerTaskId);
+      return status.tasks.find((task) => task.taskId === live.fixture.prrTaskId);
     };
     try {
       const missing = await open();
       try {
-        const started = await startPlanner(missing);
+        const started = await startAdvice(missing);
         expect(started.status, started.body).toBe(409);
         const afterMissing = await taskStatus(missing);
         expect({ status: afterMissing?.status, runId: afterMissing?.runId }).toEqual({
@@ -2294,16 +2257,16 @@ describe("untrusted specialist runner", () => {
         await missing.fixture.handle.ledger.append({
           type: "ingestion.provider.approved",
           version: 1,
-          streamId: `ingestion_provider_src_sourced_factory_imp_sourced_factory_provider_advisory_${missing.fixture.plannerRunId}`,
+          streamId: `ingestion_provider_src_sourced_factory_imp_sourced_factory_provider_advisory_${missing.fixture.prrRunId}`,
           context: {
             actor: operator,
             occurredAt: missing.fixture.now(),
-            correlationId: `corr_provider_advisory_${missing.fixture.plannerRunId}`,
+            correlationId: `corr_provider_advisory_${missing.fixture.prrRunId}`,
             coreVersion: "0.1.0",
             packVersions: { core: "0.1.0", ingestion: "0.1.0" }
           },
           payload: {
-            providerJobId: `provider_advisory_${missing.fixture.plannerRunId}`,
+            providerJobId: `provider_advisory_${missing.fixture.prrRunId}`,
             sourceCollectionId: "src_sourced_factory",
             importBatchId: "imp_sourced_factory",
             provider: { name: "provider_mistral", version: "byok-model-turn.v1" },
@@ -2314,7 +2277,7 @@ describe("untrusted specialist runner", () => {
             policy: "send-all-technically-eligible"
           }
         });
-        const retry = await startPlanner(missing);
+        const retry = await startAdvice(missing);
         expect(retry.status, retry.body).toBe(200);
         expect(JSON.parse(retry.body)).toMatchObject({ state: "waiting-for-approval" });
       } finally {
@@ -2326,7 +2289,7 @@ describe("untrusted specialist runner", () => {
     }
   }, mountedSourcedMultiWorkflowTimeoutMs);
 
-  it("fails a live planner when the operator denies the transfer", async () => {
+  it("fails live PRR advice when the operator denies the transfer", async () => {
     const operator = { id: "actor_sourced_operator", kind: "human" as const, label: "Sourced operator" };
     const token = "disposable-live-advisory-deny-token";
     vi.stubEnv("CESTUS_AGENT_MISTRAL_MODEL", "approved-model");
@@ -2336,7 +2299,7 @@ describe("untrusted specialist runner", () => {
     }), { status: 200 }));
     vi.stubGlobal("fetch", modelFetch);
     const open = async () => {
-      const fixture = await mountedSourcedResidentFactoryFixture();
+      const fixture = await mountedSourcedResidentFactoryFixture({ evidenceOnlyPrrTask: true });
       const handler = createLocalRuntimeHttpHandler({
         config: { ...fixture.handle.config, http: { ...fixture.handle.config.http, authRequired: true, authToken: token } },
         actor: operator, now: fixture.now, seedEvents: [],
@@ -2352,16 +2315,16 @@ describe("untrusted specialist runner", () => {
       await live.fixture.handle.ledger.append({
         type: "ingestion.provider.approved",
         version: 1,
-        streamId: `ingestion_provider_src_sourced_factory_imp_sourced_factory_provider_advisory_${live.fixture.plannerRunId}`,
+        streamId: `ingestion_provider_src_sourced_factory_imp_sourced_factory_provider_advisory_${live.fixture.prrRunId}`,
         context: {
           actor: operator,
           occurredAt: live.fixture.now(),
-          correlationId: `corr_provider_advisory_${live.fixture.plannerRunId}`,
+          correlationId: `corr_provider_advisory_${live.fixture.prrRunId}`,
           coreVersion: "0.1.0",
           packVersions: { core: "0.1.0", ingestion: "0.1.0" }
         },
         payload: {
-          providerJobId: `provider_advisory_${live.fixture.plannerRunId}`,
+          providerJobId: `provider_advisory_${live.fixture.prrRunId}`,
           sourceCollectionId: "src_sourced_factory",
           importBatchId: "imp_sourced_factory",
           provider: { name: "provider_mistral", version: "byok-model-turn.v1" },
@@ -2373,31 +2336,35 @@ describe("untrusted specialist runner", () => {
         }
       });
     };
-    const startPlanner = async (live: Awaited<ReturnType<typeof open>>) =>
+    const startAdvice = async (live: Awaited<ReturnType<typeof open>>) =>
       await live.handler({
-        method: "POST", url: `/api/agent/tasks/${live.fixture.plannerTaskId}/sourced-investigation`,
+        method: "POST", url: `/api/agent/tasks/${live.fixture.prrTaskId}/sourced-investigation`,
         headers: live.headers,
         body: JSON.stringify({
-          runId: live.fixture.plannerRunId, runType: "investigation-planner", investigationId: "inv_sourced_factory_001"
+          runId: live.fixture.prrRunId,
+          runType: "prr-negotiation",
+          prrRequestId: "prr_req_sourced_factory_001",
+          correspondenceId: "corr_prr_sourced_factory_001",
+          jurisdictionRuleRefs: ["jurisdiction-rule:us-federal-foia@0.1.0:federal-determination-20-working-days"]
         })
       });
     const taskStatus = async (live: Awaited<ReturnType<typeof open>>) => {
       const status = JSON.parse((await live.handler({
         method: "GET", url: "/api/agent/status", headers: live.headers
       })).body) as { tasks: readonly { taskId: string; status: string; runId?: string }[] };
-      return status.tasks.find((task) => task.taskId === live.fixture.plannerTaskId);
+      return status.tasks.find((task) => task.taskId === live.fixture.prrTaskId);
     };
     try {
       const denied = await open();
       try {
         await approveImport(denied);
-        const started = await startPlanner(denied);
+        const started = await startAdvice(denied);
         expect(started.status, started.body).toBe(200);
         const transfer = JSON.parse(started.body) as { approval: { toolRequestId: string } };
         const deny = await denied.handler({
           method: "POST", url: `/api/agent/approvals/${transfer.approval.toolRequestId}/deny`,
           headers: denied.headers,
-          body: JSON.stringify({ rationale: "Deny this live planner transfer." })
+          body: JSON.stringify({ rationale: "Deny this live PRR transfer." })
         });
         expect(deny.status, deny.body).toBe(200);
         expect((await taskStatus(denied))?.status).toBe("failed");
@@ -2410,7 +2377,7 @@ describe("untrusted specialist runner", () => {
     }
   }, mountedSourcedMultiWorkflowTimeoutMs);
 
-  it("refuses a stale live planner transfer approval without consuming it", async () => {
+  it("refuses a stale live PRR advice transfer approval without consuming it", async () => {
     const operator = { id: "actor_sourced_operator", kind: "human" as const, label: "Sourced operator" };
     const token = "disposable-live-advisory-stale-token";
     vi.stubEnv("CESTUS_AGENT_MISTRAL_MODEL", "approved-model");
@@ -2420,7 +2387,7 @@ describe("untrusted specialist runner", () => {
     }), { status: 200 }));
     vi.stubGlobal("fetch", modelFetch);
     const open = async () => {
-      const fixture = await mountedSourcedResidentFactoryFixture();
+      const fixture = await mountedSourcedResidentFactoryFixture({ evidenceOnlyPrrTask: true });
       const handler = createLocalRuntimeHttpHandler({
         config: { ...fixture.handle.config, http: { ...fixture.handle.config.http, authRequired: true, authToken: token } },
         actor: operator, now: fixture.now, seedEvents: [],
@@ -2436,16 +2403,16 @@ describe("untrusted specialist runner", () => {
       await live.fixture.handle.ledger.append({
         type: "ingestion.provider.approved",
         version: 1,
-        streamId: `ingestion_provider_src_sourced_factory_imp_sourced_factory_provider_advisory_${live.fixture.plannerRunId}`,
+        streamId: `ingestion_provider_src_sourced_factory_imp_sourced_factory_provider_advisory_${live.fixture.prrRunId}`,
         context: {
           actor: operator,
           occurredAt: live.fixture.now(),
-          correlationId: `corr_provider_advisory_${live.fixture.plannerRunId}`,
+          correlationId: `corr_provider_advisory_${live.fixture.prrRunId}`,
           coreVersion: "0.1.0",
           packVersions: { core: "0.1.0", ingestion: "0.1.0" }
         },
         payload: {
-          providerJobId: `provider_advisory_${live.fixture.plannerRunId}`,
+          providerJobId: `provider_advisory_${live.fixture.prrRunId}`,
           sourceCollectionId: "src_sourced_factory",
           importBatchId: "imp_sourced_factory",
           provider: { name: "provider_mistral", version: "byok-model-turn.v1" },
@@ -2457,25 +2424,29 @@ describe("untrusted specialist runner", () => {
         }
       });
     };
-    const startPlanner = async (live: Awaited<ReturnType<typeof open>>) =>
+    const startAdvice = async (live: Awaited<ReturnType<typeof open>>) =>
       await live.handler({
-        method: "POST", url: `/api/agent/tasks/${live.fixture.plannerTaskId}/sourced-investigation`,
+        method: "POST", url: `/api/agent/tasks/${live.fixture.prrTaskId}/sourced-investigation`,
         headers: live.headers,
         body: JSON.stringify({
-          runId: live.fixture.plannerRunId, runType: "investigation-planner", investigationId: "inv_sourced_factory_001"
+          runId: live.fixture.prrRunId,
+          runType: "prr-negotiation",
+          prrRequestId: "prr_req_sourced_factory_001",
+          correspondenceId: "corr_prr_sourced_factory_001",
+          jurisdictionRuleRefs: ["jurisdiction-rule:us-federal-foia@0.1.0:federal-determination-20-working-days"]
         })
       });
     const taskStatus = async (live: Awaited<ReturnType<typeof open>>) => {
       const status = JSON.parse((await live.handler({
         method: "GET", url: "/api/agent/status", headers: live.headers
       })).body) as { tasks: readonly { taskId: string; status: string; runId?: string }[] };
-      return status.tasks.find((task) => task.taskId === live.fixture.plannerTaskId);
+      return status.tasks.find((task) => task.taskId === live.fixture.prrTaskId);
     };
     try {
       const stale = await open();
       try {
         await approveImport(stale);
-        const started = await startPlanner(stale);
+        const started = await startAdvice(stale);
         expect(started.status, started.body).toBe(200);
         const transfer = JSON.parse(started.body) as { approval: { toolRequestId: string; previewHash: string } };
         const governance = new GovernanceService({ ledger: stale.fixture.handle.ledger, actor: operator });
@@ -2496,7 +2467,7 @@ describe("untrusted specialist runner", () => {
           method: "POST", url: `/api/agent/approvals/${transfer.approval.toolRequestId}/approve`,
           headers: stale.headers,
           body: JSON.stringify({
-            rationale: "Approve this exact live planner transfer.",
+            rationale: "Approve this exact live PRR transfer.",
             approvedPreviewHash: transfer.approval.previewHash
           })
         });

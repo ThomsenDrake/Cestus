@@ -10,7 +10,6 @@ import {
 import type { KnowledgeEvent } from "../../ontology/src/contracts.js";
 import { containsCredentialShapedEvidenceText } from "../../ontology/src/credential-text.js";
 import { buildGovernanceProjection } from "../../ontology/src/governance-projection.js";
-import { restrictedExportTags } from "../../ontology/src/governance-policy.js";
 import { matchSourceQuote } from "../../ontology/src/knowledge-grounding.js";
 import { registerContextPackPayloadParserAuthority, type AgentContextPackJsonValue, type ContextPackRef, type ContextPackRegistry } from "./context-packs.js";
 import { assertAgentSecretSafeText, isAgentSecretSafeText } from "./secret-safety.js";
@@ -542,7 +541,6 @@ export type CorpusPassageSearch = (queryText: string, limit: number) => Promise<
 
 export type CorpusPassagesSource = {
   readonly readEvents: () => Promise<readonly KnowledgeEvent[]>;
-  readonly exportableOnly: boolean;
 } & (
   | { readonly client: HelixReadClient; readonly databaseName: string }
   | { readonly searchPassages: CorpusPassageSearch }
@@ -577,7 +575,6 @@ const corpusPassagesPayloadSchema = z.object({
   schemaVersion: z.literal("corpus-passages.v1"),
   status: z.enum(["bound", "unbound"]),
   trust: z.literal("untrusted-source-text"),
-  exportableOnly: z.boolean(),
   queryPlan: z.object({
     exact: z.array(z.string().min(1).max(120)).max(corpusQueryLimit),
     bm25: z.array(z.string().min(1).max(240)).max(corpusQueryLimit)
@@ -746,7 +743,6 @@ function unboundCorpusPayload(): CorpusPassagesPayload {
     schemaVersion: "corpus-passages.v1",
     status: "unbound",
     trust: "untrusted-source-text",
-    exportableOnly: true,
     queryPlan: { exact: [], bm25: [] },
     bm25: "not-run",
     passages: [],
@@ -783,7 +779,7 @@ async function readCorpusPassages(
     if (evidenceId.length > 0 && contentHash.length > 0) scope.set(evidenceId, contentHash);
   }
   const events = await source.readEvents();
-  const eligible = eligibleCorpusEvidence(events, scope, source.exportableOnly);
+  const eligible = eligibleCorpusEvidence(events, scope);
   const { candidates, bm25 } = "searchPassages" in source
     ? await verifiedCorpusCandidates(source.searchPassages, queryPlan)
     : await helixCorpusCandidates(source.client, source.databaseName, queryPlan);
@@ -843,7 +839,6 @@ async function readCorpusPassages(
     schemaVersion: "corpus-passages.v1",
     status: "bound",
     trust: "untrusted-source-text",
-    exportableOnly: source.exportableOnly,
     queryPlan,
     bm25,
     passages,
@@ -956,8 +951,7 @@ function addCorpusCandidate(
 
 function eligibleCorpusEvidence(
   events: readonly KnowledgeEvent[],
-  scope: ReadonlyMap<string, string>,
-  exportableOnly: boolean
+  scope: ReadonlyMap<string, string>
 ): ReadonlyMap<string, string> {
   const governance = buildGovernanceProjection(events);
   const eligible = new Map<string, string>();
@@ -966,15 +960,7 @@ function eligibleCorpusEvidence(
     const original = ingested[0];
     if (ingested.length !== 1 || original?.type !== "evidence.ingested" || original.payload.contentHash !== contentHash) continue;
     const state = governance.evidenceGovernance.get(evidenceId);
-    if (state?.tombstoned || state?.quarantined ||
-      events.some((event) => event.type === "evidence.redaction.applied" && event.payload.evidenceId === evidenceId) ||
-      state?.currentTags.get("credential_risk")?.status === "active") continue;
-    if (exportableOnly) {
-      const tag = state?.currentTags.get("public_safe");
-      if (tag?.status !== "active" || tag.source !== "human" ||
-        !events.some((event) => event.id === tag.eventId && event.type === "evidence.governance.reviewed") ||
-        restrictedExportTags.some((restricted) => state?.currentTags.get(restricted)?.status === "active")) continue;
-    }
+    if (state?.tombstoned || state?.quarantined || state?.currentTags.get("credential_risk")?.status === "active") continue;
     eligible.set(evidenceId, original.id);
   }
   return eligible;
