@@ -450,10 +450,10 @@ describe("untrusted specialist runner", () => {
     });
   }, mountedSourcedMultiWorkflowTimeoutMs);
 
-  it("skips evidence whose canonical extraction has credential-shaped text instead of aborting mounted planning", async () => {
+  it.each([true, false])("skips evidence whose canonical extraction has credential-shaped text instead of aborting mounted planning (title search misses: %s)", async (titleSearchMisses) => {
     const corpus = await mountedPlannerCorpusFixture({
       extraPassages: ["Procurement setup note. GITHUB_TOKEN=fixture-sensitive-value"],
-      titleSearchMisses: true
+      titleSearchMisses
     });
     const result = await corpus.fixture.supervision.executeSourcedInvestigation({
       taskId: corpus.fixture.plannerTaskId, runId: corpus.fixture.plannerRunId, runType: "investigation-planner",
@@ -466,11 +466,49 @@ describe("untrusted specialist runner", () => {
       promptArtifactHash: `sha256:${string}`;
     };
     const corpusRef = plan.contextPackRefs.find(ref => ref.contextPackId === "corpus-passages.v1");
-    const pack = await readMountedSourcedOutputArtifact(corpus.fixture.handle, corpusRef!.contentHash) as { queryPlan: { bm25: readonly string[] } };
+    const pack = await readMountedSourcedOutputArtifact(corpus.fixture.handle, corpusRef!.contentHash);
     expect(pack).toMatchObject({ status: "bound", passages: [] });
-    expect(pack.queryPlan.bm25.length).toBeGreaterThan(0);
     const prompt = await readMountedSourcedOutputArtifact(corpus.fixture.handle, plan.promptArtifactHash) as { text: string };
     expect(prompt.text).not.toContain("fixture-sensitive-value");
+  }, mountedSourcedMultiWorkflowTimeoutMs);
+
+  it("stops a cloud planner send when evidence is marked credential-risk after the prompt is prepared", async () => {
+    const operator = { id: "actor_sourced_operator", kind: "human" as const, label: "Sourced operator" };
+    vi.stubEnv("CESTUS_AGENT_MISTRAL_MODEL", "approved-model");
+    vi.stubEnv("CESTUS_AGENT_MISTRAL_API_KEY", "disposable-source-model-key");
+    const fixture = await mountedSourcedResidentFactoryFixture({
+      operator,
+      sourceBytes: Buffer.from("Synthetic vendor ledger note marker KILO for the planner."),
+      beforePromptArtifactWriteForTest: async () => {
+        await new GovernanceService({ ledger: fixture.handle.ledger, actor: operator }).classifyEvidence({
+          evidenceId: fixture.evidenceId,
+          policy: activeGovernancePolicyRef(await fixture.handle.ledger.readAll()),
+          classifier: { actorId: operator.id, kind: "human", label: operator.label },
+          tags: [{ tag: "credential_risk", confidence: 1, rationale: "Synthetic late credential-risk marker." }]
+        });
+      }
+    });
+    const modelFetch = vi.fn(async () => new Response(JSON.stringify({
+      choices: [{ message: { role: "assistant", content: JSON.stringify(cloudPlannerOutput(fixture.evidenceId)) } }],
+      usage: { prompt_tokens: 12, completion_tokens: 34 }
+    }), { status: 200 }));
+    vi.stubGlobal("fetch", modelFetch);
+    try {
+      await expect(fixture.supervision.executeSourcedInvestigation({
+        taskId: fixture.plannerTaskId, runId: fixture.plannerRunId, runType: "investigation-planner",
+        investigationId: "inv_sourced_factory_001"
+      })).rejects.toThrow();
+      expect(modelFetch).not.toHaveBeenCalled();
+      const events = await fixture.handle.ledger.readAll();
+      expect(events.map(event => event.type)).not.toEqual(expect.arrayContaining(["agent.model-invocation.requested"]));
+      expect(events.map(event => event.type)).not.toEqual(expect.arrayContaining(["agent.model-invocation.failed"]));
+      expect(events.find(event => event.type === "agent.specialist-run.failed")?.payload).toMatchObject({
+        runId: fixture.plannerRunId, category: "stale-source", retryable: true
+      });
+    } finally {
+      vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
+    }
   }, mountedSourcedMultiWorkflowTimeoutMs);
 
   it.each([
@@ -530,7 +568,7 @@ describe("untrusted specialist runner", () => {
   it.each([
     ["sends an unreviewed passage to a cloud planner run without a per-send approval", "unreviewed"],
     ["sends a redaction-required passage to a cloud planner run without a per-send approval", "redaction-required"],
-    ["refuses a cloud planner run over credential-risk evidence before any send", "credential-risk"]
+    ["drops credential-risk evidence from a cloud planner run with a graph and carries on", "credential-risk"]
   ] as const)("%s", async (_name, governanceState) => {
     const operator = { id: "actor_sourced_operator", kind: "human" as const, label: "Sourced operator" };
     vi.stubEnv("CESTUS_AGENT_MISTRAL_MODEL", "approved-model");
@@ -584,12 +622,6 @@ describe("untrusted specialist runner", () => {
         taskId: corpus.fixture.plannerTaskId, runId: corpus.fixture.plannerRunId, runType: "investigation-planner",
         investigationId: "inv_sourced_factory_001"
       });
-      if (governanceState === "credential-risk") {
-        await expect(execution).rejects.toBeInstanceOf(MountedResidentTaskError);
-        expect(modelFetch).not.toHaveBeenCalled();
-        expect((await ledger.readAll()).map(event => event.type)).not.toContain("agent.model-invocation.requested");
-        return;
-      }
       const result = await execution as { recorded: { handoff: { status: string } } };
 
       expect(result.recorded.handoff.status).toBe("ready-for-review");
@@ -603,7 +635,12 @@ describe("untrusted specialist runner", () => {
       const sent = JSON.parse(String((modelFetch.mock.calls[0] as unknown as [unknown, { body: string }])[1].body)) as { messages: readonly { content: string }[] };
       const sentText = sent.messages.map(message => message.content).join("\n");
       expect(sentText).toContain(`Content hash: ${corpusRef!.contentHash}`);
-      expect(sentText).toContain(`Corpus passage 1 text: ${JSON.stringify(corpus.passageText)}`);
+      if (governanceState === "credential-risk") {
+        expect(sentText).toContain("passages: 0");
+        expect(sentText).not.toContain("guaranteed minimum of 450 beds");
+      } else {
+        expect(sentText).toContain(`Corpus passage 1 text: ${JSON.stringify(corpus.passageText)}`);
+      }
     } finally {
       vi.unstubAllGlobals();
       vi.unstubAllEnvs();
@@ -2267,294 +2304,41 @@ describe("untrusted specialist runner", () => {
     }
   }, mountedSourcedMultiWorkflowTimeoutMs);
 
-  it("keeps live PRR advice queued when the import approval is missing", async () => {
-    const operator = { id: "actor_sourced_operator", kind: "human" as const, label: "Sourced operator" };
-    const token = "disposable-live-advisory-review-token";
-    vi.stubEnv("CESTUS_AGENT_MISTRAL_MODEL", "approved-model");
-    vi.stubEnv("CESTUS_AGENT_MISTRAL_API_KEY", "disposable-source-model-key");
-    const modelFetch = vi.fn(async () => new Response(JSON.stringify({
-      choices: [{ message: { role: "assistant", content: "{}" } }]
-    }), { status: 200 }));
-    vi.stubGlobal("fetch", modelFetch);
-    const open = async () => {
-      const fixture = await mountedSourcedResidentFactoryFixture({ evidenceOnlyPrrTask: true });
-      const handler = createLocalRuntimeHttpHandler({
-        config: { ...fixture.handle.config, http: { ...fixture.handle.config.http, authRequired: true, authToken: token } },
-        actor: operator, now: fixture.now, seedEvents: [],
-        residentIdentityBootstrapForTest: async ({ workspaceId }) => ({
-          schemaVersion: "resident-identity-lifecycle.v1", state: "ready", residentAgentId: "agent_default",
-          workspaceId, initialized: true, eventIds: [],
-          safeMessage: "Resident identity is ready.", allowedRepairActions: []
-        })
-      });
-      return { fixture, handler, headers: { authorization: `Bearer ${token}` } };
-    };
-    const startAdvice = async (live: Awaited<ReturnType<typeof open>>) =>
-      await live.handler({
-        method: "POST", url: `/api/agent/tasks/${live.fixture.prrTaskId}/sourced-investigation`,
-        headers: live.headers,
-        body: JSON.stringify({
-          runId: live.fixture.prrRunId,
-          runType: "prr-negotiation",
-          prrRequestId: "prr_req_sourced_factory_001",
-          correspondenceId: "corr_prr_sourced_factory_001",
-          jurisdictionRuleRefs: ["jurisdiction-rule:us-federal-foia@0.1.0:federal-determination-20-working-days"]
-        })
-      });
-    const taskStatus = async (live: Awaited<ReturnType<typeof open>>) => {
-      const status = JSON.parse((await live.handler({
-        method: "GET", url: "/api/agent/status", headers: live.headers
-      })).body) as { tasks: readonly { taskId: string; status: string; runId?: string }[] };
-      return status.tasks.find((task) => task.taskId === live.fixture.prrTaskId);
-    };
-    try {
-      const missing = await open();
-      try {
-        const started = await startAdvice(missing);
-        expect(started.status, started.body).toBe(409);
-        const afterMissing = await taskStatus(missing);
-        expect({ status: afterMissing?.status, runId: afterMissing?.runId }).toEqual({
-          status: "queued", runId: undefined
-        });
-        await missing.fixture.handle.ledger.append({
-          type: "ingestion.provider.approved",
-          version: 1,
-          streamId: `ingestion_provider_src_sourced_factory_imp_sourced_factory_provider_advisory_${missing.fixture.prrRunId}`,
-          context: {
-            actor: operator,
-            occurredAt: missing.fixture.now(),
-            correlationId: `corr_provider_advisory_${missing.fixture.prrRunId}`,
-            coreVersion: "0.1.0",
-            packVersions: { core: "0.1.0", ingestion: "0.1.0" }
-          },
-          payload: {
-            providerJobId: `provider_advisory_${missing.fixture.prrRunId}`,
-            sourceCollectionId: "src_sourced_factory",
-            importBatchId: "imp_sourced_factory",
-            provider: { name: "provider_mistral", version: "byok-model-turn.v1" },
-            approvedBy: operator.id,
-            approvedAt: missing.fixture.now(),
-            eligibleMediaTypes: ["text/plain"],
-            maxBytesPerFile: 200_000,
-            policy: "send-all-technically-eligible"
-          }
-        });
-        const retry = await startAdvice(missing);
-        expect(retry.status, retry.body).toBe(200);
-        expect(JSON.parse(retry.body)).toMatchObject({ state: "waiting-for-approval" });
-      } finally {
-        await missing.handler.close();
-      }
-    } finally {
-      vi.unstubAllGlobals();
-      vi.unstubAllEnvs();
-    }
-  }, mountedSourcedMultiWorkflowTimeoutMs);
-
-  it("fails live PRR advice when the operator denies the transfer", async () => {
-    const operator = { id: "actor_sourced_operator", kind: "human" as const, label: "Sourced operator" };
-    const token = "disposable-live-advisory-deny-token";
-    vi.stubEnv("CESTUS_AGENT_MISTRAL_MODEL", "approved-model");
-    vi.stubEnv("CESTUS_AGENT_MISTRAL_API_KEY", "disposable-source-model-key");
-    const modelFetch = vi.fn(async () => new Response(JSON.stringify({
-      choices: [{ message: { role: "assistant", content: "{}" } }]
-    }), { status: 200 }));
-    vi.stubGlobal("fetch", modelFetch);
-    const open = async () => {
-      const fixture = await mountedSourcedResidentFactoryFixture({ evidenceOnlyPrrTask: true });
-      const handler = createLocalRuntimeHttpHandler({
-        config: { ...fixture.handle.config, http: { ...fixture.handle.config.http, authRequired: true, authToken: token } },
-        actor: operator, now: fixture.now, seedEvents: [],
-        residentIdentityBootstrapForTest: async ({ workspaceId }) => ({
-          schemaVersion: "resident-identity-lifecycle.v1", state: "ready", residentAgentId: "agent_default",
-          workspaceId, initialized: true, eventIds: [],
-          safeMessage: "Resident identity is ready.", allowedRepairActions: []
-        })
-      });
-      return { fixture, handler, headers: { authorization: `Bearer ${token}` } };
-    };
-    const approveImport = async (live: Awaited<ReturnType<typeof open>>) => {
-      await live.fixture.handle.ledger.append({
-        type: "ingestion.provider.approved",
-        version: 1,
-        streamId: `ingestion_provider_src_sourced_factory_imp_sourced_factory_provider_advisory_${live.fixture.prrRunId}`,
-        context: {
-          actor: operator,
-          occurredAt: live.fixture.now(),
-          correlationId: `corr_provider_advisory_${live.fixture.prrRunId}`,
-          coreVersion: "0.1.0",
-          packVersions: { core: "0.1.0", ingestion: "0.1.0" }
-        },
-        payload: {
-          providerJobId: `provider_advisory_${live.fixture.prrRunId}`,
-          sourceCollectionId: "src_sourced_factory",
-          importBatchId: "imp_sourced_factory",
-          provider: { name: "provider_mistral", version: "byok-model-turn.v1" },
-          approvedBy: operator.id,
-          approvedAt: live.fixture.now(),
-          eligibleMediaTypes: ["text/plain"],
-          maxBytesPerFile: 200_000,
-          policy: "send-all-technically-eligible"
-        }
-      });
-    };
-    const startAdvice = async (live: Awaited<ReturnType<typeof open>>) =>
-      await live.handler({
-        method: "POST", url: `/api/agent/tasks/${live.fixture.prrTaskId}/sourced-investigation`,
-        headers: live.headers,
-        body: JSON.stringify({
-          runId: live.fixture.prrRunId,
-          runType: "prr-negotiation",
-          prrRequestId: "prr_req_sourced_factory_001",
-          correspondenceId: "corr_prr_sourced_factory_001",
-          jurisdictionRuleRefs: ["jurisdiction-rule:us-federal-foia@0.1.0:federal-determination-20-working-days"]
-        })
-      });
-    const taskStatus = async (live: Awaited<ReturnType<typeof open>>) => {
-      const status = JSON.parse((await live.handler({
-        method: "GET", url: "/api/agent/status", headers: live.headers
-      })).body) as { tasks: readonly { taskId: string; status: string; runId?: string }[] };
-      return status.tasks.find((task) => task.taskId === live.fixture.prrTaskId);
-    };
-    try {
-      const denied = await open();
-      try {
-        await approveImport(denied);
-        const started = await startAdvice(denied);
-        expect(started.status, started.body).toBe(200);
-        const transfer = JSON.parse(started.body) as { approval: { toolRequestId: string } };
-        const deny = await denied.handler({
-          method: "POST", url: `/api/agent/approvals/${transfer.approval.toolRequestId}/deny`,
-          headers: denied.headers,
-          body: JSON.stringify({ rationale: "Deny this live PRR transfer." })
-        });
-        expect(deny.status, deny.body).toBe(200);
-        expect((await taskStatus(denied))?.status).toBe("failed");
-      } finally {
-        await denied.handler.close();
-      }
-    } finally {
-      vi.unstubAllGlobals();
-      vi.unstubAllEnvs();
-    }
-  }, mountedSourcedMultiWorkflowTimeoutMs);
-
-  it("refuses a stale live PRR advice transfer approval without consuming it", async () => {
-    const operator = { id: "actor_sourced_operator", kind: "human" as const, label: "Sourced operator" };
-    const token = "disposable-live-advisory-stale-token";
-    vi.stubEnv("CESTUS_AGENT_MISTRAL_MODEL", "approved-model");
-    vi.stubEnv("CESTUS_AGENT_MISTRAL_API_KEY", "disposable-source-model-key");
-    const modelFetch = vi.fn(async () => new Response(JSON.stringify({
-      choices: [{ message: { role: "assistant", content: "{}" } }]
-    }), { status: 200 }));
-    vi.stubGlobal("fetch", modelFetch);
-    const open = async () => {
-      const fixture = await mountedSourcedResidentFactoryFixture({ evidenceOnlyPrrTask: true });
-      const handler = createLocalRuntimeHttpHandler({
-        config: { ...fixture.handle.config, http: { ...fixture.handle.config.http, authRequired: true, authToken: token } },
-        actor: operator, now: fixture.now, seedEvents: [],
-        residentIdentityBootstrapForTest: async ({ workspaceId }) => ({
-          schemaVersion: "resident-identity-lifecycle.v1", state: "ready", residentAgentId: "agent_default",
-          workspaceId, initialized: true, eventIds: [],
-          safeMessage: "Resident identity is ready.", allowedRepairActions: []
-        })
-      });
-      return { fixture, handler, headers: { authorization: `Bearer ${token}` } };
-    };
-    const approveImport = async (live: Awaited<ReturnType<typeof open>>) => {
-      await live.fixture.handle.ledger.append({
-        type: "ingestion.provider.approved",
-        version: 1,
-        streamId: `ingestion_provider_src_sourced_factory_imp_sourced_factory_provider_advisory_${live.fixture.prrRunId}`,
-        context: {
-          actor: operator,
-          occurredAt: live.fixture.now(),
-          correlationId: `corr_provider_advisory_${live.fixture.prrRunId}`,
-          coreVersion: "0.1.0",
-          packVersions: { core: "0.1.0", ingestion: "0.1.0" }
-        },
-        payload: {
-          providerJobId: `provider_advisory_${live.fixture.prrRunId}`,
-          sourceCollectionId: "src_sourced_factory",
-          importBatchId: "imp_sourced_factory",
-          provider: { name: "provider_mistral", version: "byok-model-turn.v1" },
-          approvedBy: operator.id,
-          approvedAt: live.fixture.now(),
-          eligibleMediaTypes: ["text/plain"],
-          maxBytesPerFile: 200_000,
-          policy: "send-all-technically-eligible"
-        }
-      });
-    };
-    const startAdvice = async (live: Awaited<ReturnType<typeof open>>) =>
-      await live.handler({
-        method: "POST", url: `/api/agent/tasks/${live.fixture.prrTaskId}/sourced-investigation`,
-        headers: live.headers,
-        body: JSON.stringify({
-          runId: live.fixture.prrRunId,
-          runType: "prr-negotiation",
-          prrRequestId: "prr_req_sourced_factory_001",
-          correspondenceId: "corr_prr_sourced_factory_001",
-          jurisdictionRuleRefs: ["jurisdiction-rule:us-federal-foia@0.1.0:federal-determination-20-working-days"]
-        })
-      });
-    const taskStatus = async (live: Awaited<ReturnType<typeof open>>) => {
-      const status = JSON.parse((await live.handler({
-        method: "GET", url: "/api/agent/status", headers: live.headers
-      })).body) as { tasks: readonly { taskId: string; status: string; runId?: string }[] };
-      return status.tasks.find((task) => task.taskId === live.fixture.prrTaskId);
-    };
-    try {
-      const stale = await open();
-      try {
-        await approveImport(stale);
-        const started = await startAdvice(stale);
-        expect(started.status, started.body).toBe(200);
-        const transfer = JSON.parse(started.body) as { approval: { toolRequestId: string; previewHash: string } };
-        const governance = new GovernanceService({ ledger: stale.fixture.handle.ledger, actor: operator });
-        const policy = activeGovernancePolicyRef(await stale.fixture.handle.ledger.readAll());
-        await governance.classifyEvidence({
-          evidenceId: stale.fixture.evidenceId,
-          policy,
-          classifier: { actorId: operator.id, kind: "human", label: operator.label },
-          tags: [{ tag: "public_safe", confidence: 1, rationale: "Synthetic classification before the stale preview check." }]
-        });
-        await governance.reviewEvidenceGovernance({
-          evidenceId: stale.fixture.evidenceId,
-          policy,
-          reviewedBy: operator.id,
-          decisions: [{ tag: "credential_risk", action: "add", rationale: "Synthetic source restriction after the transfer preview." }]
-        });
-        const approved = await stale.handler({
-          method: "POST", url: `/api/agent/approvals/${transfer.approval.toolRequestId}/approve`,
-          headers: stale.headers,
-          body: JSON.stringify({
-            rationale: "Approve this exact live PRR transfer.",
-            approvedPreviewHash: transfer.approval.previewHash
-          })
-        });
-        expect(approved.status, approved.body).toBe(409);
-        expect((await stale.fixture.handle.ledger.readAll()).some((event) =>
-          event.type === "agent.tool.approved" && event.payload.toolRequestId === transfer.approval.toolRequestId
-        )).toBe(false);
-        expect((await taskStatus(stale))?.status).toBe("waiting-for-approval");
-      } finally {
-        await stale.handler.close();
-      }
-    } finally {
-      vi.unstubAllGlobals();
-      vi.unstubAllEnvs();
-    }
-  }, mountedSourcedMultiWorkflowTimeoutMs);
-
-  it("resumes live PRR advice after human provider-byte-transfer approval when the task binds evidence only", async () => {
+  it.each([
+    ["sends live PRR advice to the cloud model without a per-send approval and audits the exact bytes", "unreviewed"],
+    ["withholds credential-risk source text from cloud PRR advice", "credential-risk"],
+    ["returns a conflict and records a retryable failure when the cloud PRR advice call fails", "provider-failure"],
+    ["fails the task instead of leaving it running when cloud PRR advice returns invalid output", "invalid-output"]
+  ] as const)("%s", async (_name, scenario) => {
     const operator = { id: "actor_sourced_operator", kind: "human" as const, label: "Sourced operator" };
     const token = "disposable-live-prr-advisory-operator-token";
     vi.stubEnv("CESTUS_AGENT_MISTRAL_MODEL", "approved-model");
     vi.stubEnv("CESTUS_AGENT_MISTRAL_API_KEY", "disposable-source-model-key");
-    const modelFetch = vi.fn(async () => new Response(JSON.stringify({
-      choices: [{ message: { role: "assistant", content: "{}" } }]
-    }), { status: 200 }));
+    const prrOutput = {
+      draftSummary: "Review a narrow records follow-up before any external send.",
+      requestFollowUpApproval: false,
+      citedRuleRefs: ["jurisdiction-rule:us-federal-foia@0.1.0:federal-determination-20-working-days"],
+      jurisdictionRefs: ["jurisdiction-rule:us-federal-foia@0.1.0:federal-determination-20-working-days"],
+      deadlineRefs: ["jurisdiction-rule:us-federal-foia@0.1.0:federal-determination-20-working-days"],
+      deadlineNotes: ["The cited response period should be checked against the current request stream."],
+      narrowingOptions: ["Limit the follow-up to the named contract and date range."],
+      feeOptions: [{ optionId: "feeopt_itemized_003", recommendation: "paper-schedule", tradeoff: "Ask for an itemized estimate before accepting any fee.", citedRuleRefs: [] }],
+      feeOrStallingSignals: ["Check for production records and agency timing before characterizing delay."],
+      unresolvedQuestions: ["Has the agency acknowledged the request?"],
+      costStrategy: {
+        recommendation: "paper-schedule",
+        rejected: [],
+        tradeoff: "State the production-format tradeoff from the verified fee and correspondence.",
+        citedRuleRefs: []
+      },
+      legalPressureNotes: ["Any legal escalation remains a separate human-confirmed action."]
+    };
+    const modelFetch = vi.fn(async () => scenario === "provider-failure"
+      ? new Response("{}", { status: 500 })
+      : new Response(JSON.stringify({
+        choices: [{ message: { role: "assistant", content: scenario === "invalid-output" ? "{}" : JSON.stringify(prrOutput) } }],
+        usage: { prompt_tokens: 12, completion_tokens: 34 }
+      }), { status: 200 }));
     vi.stubGlobal("fetch", modelFetch);
     const fixture = await mountedSourcedResidentFactoryFixture({ evidenceOnlyPrrTask: true });
     const handler = createLocalRuntimeHttpHandler({
@@ -2568,64 +2352,14 @@ describe("untrusted specialist runner", () => {
     });
     const headers = { authorization: `Bearer ${token}` };
     try {
-      const created = (await fixture.handle.ledger.readAll()).find((event) =>
-        event.type === "agent.task.created" && event.payload.taskId === fixture.prrTaskId
-      );
-      const prrCreated = (await fixture.handle.ledger.readAll()).find((event) =>
-        event.type === "prr.request.created" && event.payload.prrRequestId === "prr_req_sourced_factory_001"
-      );
-      if (created?.type !== "agent.task.created" || prrCreated?.type !== "prr.request.created") {
-        throw new Error("Expected the evidence-only PRR task and request.");
+      if (scenario === "credential-risk") {
+        await new GovernanceService({ ledger: fixture.handle.ledger, actor: operator }).classifyEvidence({
+          evidenceId: fixture.evidenceId,
+          policy: activeGovernancePolicyRef(await fixture.handle.ledger.readAll()),
+          classifier: { actorId: operator.id, kind: "human", label: operator.label },
+          tags: [{ tag: "credential_risk", confidence: 1, rationale: "Synthetic credential-risk marker." }]
+        });
       }
-      expect(created.payload.sourceEventIds).not.toContain(prrCreated.id);
-
-      const prrOutput = {
-        draftSummary: "Review a narrow records follow-up before any external send.",
-        requestFollowUpApproval: false,
-        citedRuleRefs: ["jurisdiction-rule:us-federal-foia@0.1.0:federal-determination-20-working-days"],
-        jurisdictionRefs: ["jurisdiction-rule:us-federal-foia@0.1.0:federal-determination-20-working-days"],
-        deadlineRefs: ["jurisdiction-rule:us-federal-foia@0.1.0:federal-determination-20-working-days"],
-        deadlineNotes: ["The cited response period should be checked against the current request stream."],
-        narrowingOptions: ["Limit the follow-up to the named contract and date range."],
-        feeOptions: [{ optionId: "feeopt_itemized_003", recommendation: "paper-schedule", tradeoff: "Ask for an itemized estimate before accepting any fee.", citedRuleRefs: [] }],
-        feeOrStallingSignals: ["Check for production records and agency timing before characterizing delay."],
-        unresolvedQuestions: ["Has the agency acknowledged the request?"],
-        costStrategy: {
-          recommendation: "paper-schedule",
-          rejected: [],
-          tradeoff: "State the production-format tradeoff from the verified fee and correspondence.",
-          citedRuleRefs: []
-        },
-        legalPressureNotes: ["Any legal escalation remains a separate human-confirmed action."]
-      };
-      modelFetch.mockImplementation(async () => new Response(JSON.stringify({
-        choices: [{ message: { role: "assistant", content: JSON.stringify(prrOutput) } }],
-        usage: { prompt_tokens: 12, completion_tokens: 34 }
-      }), { status: 200 }));
-      await fixture.handle.ledger.append({
-        type: "ingestion.provider.approved",
-        version: 1,
-        streamId: `ingestion_provider_src_sourced_factory_imp_sourced_factory_provider_advisory_${fixture.prrRunId}`,
-        context: {
-          actor: operator,
-          occurredAt: fixture.now(),
-          correlationId: `corr_provider_advisory_${fixture.prrRunId}`,
-          coreVersion: "0.1.0",
-          packVersions: { core: "0.1.0", ingestion: "0.1.0" }
-        },
-        payload: {
-          providerJobId: `provider_advisory_${fixture.prrRunId}`,
-          sourceCollectionId: "src_sourced_factory",
-          importBatchId: "imp_sourced_factory",
-          provider: { name: "provider_mistral", version: "byok-model-turn.v1" },
-          approvedBy: operator.id,
-          approvedAt: fixture.now(),
-          eligibleMediaTypes: ["text/plain"],
-          maxBytesPerFile: 200_000,
-          policy: "send-all-technically-eligible"
-        }
-      });
-
       const started = await handler({
         method: "POST", url: `/api/agent/tasks/${fixture.prrTaskId}/sourced-investigation`,
         headers,
@@ -2634,34 +2368,52 @@ describe("untrusted specialist runner", () => {
           runType: "prr-negotiation",
           prrRequestId: "prr_req_sourced_factory_001",
           correspondenceId: "corr_prr_sourced_factory_001",
-          jurisdictionRuleRefs: [
-            "jurisdiction-rule:us-federal-foia@0.1.0:federal-determination-20-working-days"
-          ]
+          jurisdictionRuleRefs: ["jurisdiction-rule:us-federal-foia@0.1.0:federal-determination-20-working-days"]
         })
       });
-      expect(started.status, started.body).toBe(200);
-      expect(JSON.parse(started.body)).toMatchObject({ state: "waiting-for-approval" });
-      expect(modelFetch).not.toHaveBeenCalled();
-
-      const pending = JSON.parse((await handler({
-        method: "GET", url: "/api/agent/approvals", headers
-      })).body) as { queue: { pending: readonly { toolRequestId: string; previewHash: string }[] } };
-      const transfer = pending.queue.pending.find((item) =>
-        item.toolRequestId === `toolreq_provider_transfer_${fixture.prrRunId}`
-      );
-      if (transfer === undefined) throw new Error("Expected the live PRR transfer approval.");
-      const approved = await handler({
-        method: "POST", url: `/api/agent/approvals/${transfer.toolRequestId}/approve`, headers,
-        body: JSON.stringify({
-          rationale: "Approve this exact live PRR transfer.",
-          approvedPreviewHash: transfer.previewHash
-        })
-      });
-      expect(approved.status, approved.body).toBe(200);
       expect(modelFetch).toHaveBeenCalledTimes(1);
-      expect((await fixture.handle.ledger.readAll()).some((event) =>
-        event.type === "agent.specialist-handoff.recorded" && event.payload.runId === fixture.prrRunId
-      )).toBe(true);
+      const events = await fixture.handle.ledger.readAll();
+      const runEvents = events.filter(event => "runId" in event.payload && event.payload.runId === fixture.prrRunId);
+      expect(events.map(event => event.type)).not.toEqual(expect.arrayContaining([
+        "agent.tool.requested", "agent.tool.approved", "ingestion.provider.approved"
+      ]));
+      const audit = runEvents.find((event): event is KnowledgeEventOf<"agent.model-invocation.requested"> =>
+        event.type === "agent.model-invocation.requested");
+      expect(audit?.payload).toMatchObject({ providerId: "provider_mistral", modelFamily: "approved-model" });
+      if (scenario === "provider-failure") {
+        expect(started.status, started.body).toBe(409);
+        expect(runEvents.find(event => event.type === "agent.specialist-run.failed")?.payload)
+          .toMatchObject({ category: "provider-unavailable", retryable: true });
+        return;
+      }
+      if (scenario === "invalid-output") {
+        expect(started.status, started.body).not.toBe(200);
+        expect(runEvents.filter(event => event.type === "agent.specialist-run.failed").map(event => event.payload))
+          .toEqual([expect.objectContaining({ category: "model-output-invalid" })]);
+        expect(events.find(event => event.type === "agent.task.orchestration.failed" &&
+          event.payload.taskId === fixture.prrTaskId)?.payload).toMatchObject({ retryable: true });
+        expect(events.filter(event => event.type === "agent.task.status.changed" &&
+          event.payload.taskId === fixture.prrTaskId).at(-1)?.payload).toMatchObject({ status: "failed" });
+        return;
+      }
+      expect(started.status, started.body).toBe(200);
+      expect(runEvents.some(event => event.type === "agent.specialist-handoff.recorded")).toBe(true);
+      const material = new FileBlobStore(join(fixture.handle.mountedWorkspace!.paths.derivativeRoot, "specialist-handoff-material"));
+      const promptBytes = await material.get(audit!.payload.inputArtifactHash as `sha256:${string}`);
+      expect(`sha256:${createHash("sha256").update(promptBytes).digest("hex")}`).toBe(audit!.payload.inputArtifactHash);
+      for (const ref of audit!.payload.contextPackRefs ?? []) {
+        const packBytes = await material.get(ref.contentHash as `sha256:${string}`);
+        expect(`sha256:${createHash("sha256").update(packBytes).digest("hex")}`).toBe(ref.contentHash);
+      }
+      const prompt = JSON.parse(promptBytes.toString("utf8")) as { text: string };
+      const sent = String((modelFetch.mock.calls[0] as unknown as [unknown, { body: string }])[1].body);
+      expect(JSON.parse(sent).messages.map((message: { content: string }) => message.content).join("\n")).toContain(prompt.text);
+      if (scenario === "credential-risk") {
+        expect(sent).toContain(`Evidence ${fixture.evidenceId} source text is withheld from model input.`);
+        expect(sent).not.toContain("mounted resident sourced evidence bytes");
+      } else {
+        expect(sent).toContain("mounted resident sourced evidence bytes");
+      }
     } finally {
       await handler.close();
       vi.unstubAllGlobals();

@@ -2,7 +2,6 @@ import { createHash } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
-  createAgentToolGateway,
   hashAgentToolPreview,
   promptArtifactAuditMetadata,
   providerDescriptorToCapabilityDescriptor,
@@ -19,9 +18,7 @@ import type { ActorRef, KnowledgeEvent, KnowledgeEventOf } from "../../ontology/
 import type { EventLedger } from "../../ontology/src/event-ledger.js";
 import { FileBlobStore } from "../../ontology/src/blob-store.js";
 import { buildLocalAgentProviderReadiness } from "./agent-provider-readiness.js";
-import { serializeMountedTaskArtifactEffect } from "./mounted-task-effect-coordination.js";
 import type { LocalRuntimeHandle } from "./runtime-factory.js";
-import { buildAgentProjection } from "../../agent/src/projection.js";
 
 const residentAgentId = "agent_default";
 const transferToolId = "provider.bytes.transfer";
@@ -286,81 +283,6 @@ export async function readMountedPrrAdvisoryResumeFields(input: {
     throw new Error("Live PRR advisory resume identity is missing or stale.");
   }
   return fields;
-}
-
-export async function suspendMountedAdvisoryForLiveTransfer(input: {
-  readonly handle: LocalRuntimeHandle;
-  readonly now: () => string;
-  readonly taskId: string;
-  readonly runId: string;
-  readonly previewInput: RebuildProviderByteTransferCurrentPreviewInput;
-}): Promise<{
-  readonly toolRequestId: string;
-  readonly previewHash: `sha256:${string}`;
-}> {
-  const current = await rebuildProviderByteTransferCurrentPreview(input.previewInput);
-  if (current.activeLocks.length > 0) {
-    throw new Error("Live advisory transfer is blocked by an active lock.");
-  }
-  return await serializeMountedTaskArtifactEffect({
-    handle: input.handle,
-    taskId: input.taskId,
-    effect: async () => {
-      const events = await input.handle.ledger.readAll();
-      const projection = buildAgentProjection(events);
-      const task = projection.tasks.get(input.taskId);
-      const run = projection.runs.get(input.runId);
-      if (task?.status !== "running" || task.runId !== input.runId ||
-        run?.state !== "running" || run.taskId !== input.taskId) {
-        throw new Error("Live advisory transfer can wait only while the exact task is running.");
-      }
-      const gateway = createAgentToolGateway({
-        ledger: input.handle.ledger,
-        actor: { id: residentAgentId, kind: "agent", label: "Cestus Agent" },
-        now: input.now
-      });
-      const requested = await gateway.requestTool({
-        toolRequestId: input.previewInput.toolRequestId,
-        residentAgentId,
-        taskId: input.taskId,
-        runId: input.runId,
-        toolId: transferToolId,
-        toolVersion: transferToolVersion,
-        sideEffectClass: "external-byte-transfer",
-        requiredApprovalClass: "provider-byte-transfer",
-        preview: current.preview,
-        inputArtifactHashes: current.inputArtifactHashes
-      });
-      const taskStream = events.filter((event) => event.streamId === `agent_task_${input.taskId}`);
-      await input.handle.ledger.append({
-        type: "agent.task.status.changed",
-        version: 1,
-        streamId: `agent_task_${input.taskId}`,
-        context: {
-          actor: { id: residentAgentId, kind: "agent", label: "Cestus Agent" },
-          occurredAt: input.now(),
-          causationId: requested.id,
-          correlationId: `corr_${input.taskId}`,
-          coreVersion: "0.1.0",
-          packVersions: { core: "0.1.0", agent: "0.1.0" }
-        },
-        payload: {
-          taskId: input.taskId,
-          status: "waiting-for-approval",
-          changedBy: residentAgentId,
-          reason: "Provider byte transfer requires explicit human approval.",
-          runId: input.runId
-        }
-      }, {
-        expectedGlobalEventCount: (await input.handle.ledger.readAll()).length,
-        expectedNextSequence: taskStream.length + 1
-      });
-      return Object.freeze({
-        toolRequestId: input.previewInput.toolRequestId,
-        previewHash: hashAgentToolPreview(current.preview)
-      });
-    }
-  });
 }
 
 export async function assertMountedAdvisoryTransferPreviewCurrent(input: {
