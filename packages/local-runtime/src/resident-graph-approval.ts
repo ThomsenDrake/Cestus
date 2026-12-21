@@ -250,9 +250,14 @@ export async function decideResidentGraphApproval(input: {
   const authority = input.events.find(event => event.id === request.payload.authority.ledgerHighWaterEventId);
   if (authority?.type === "agent.provider.mounted-authorized.v1") {
     const transferApproval = input.events.find(event => event.id === authority.payload.approvalEventId);
+    const transferOperatorId = transferApproval?.type === "agent.tool.approved" &&
+      transferApproval.context.actor.kind === "human" && transferApproval.payload.approvedBy === transferApproval.context.actor.id
+      ? transferApproval.context.actor.id
+      : transferApproval?.type === "agent.tool.policy-authorized.v1" && transferApproval.context.actor.kind === "agent" &&
+        transferApproval.context.actor.id === locator.residentAgentId
+        ? transferApproval.payload.operatorId : undefined;
     if (authority.payload.taskId !== locator.taskId || authority.payload.runId !== locator.runId ||
-      transferApproval?.type !== "agent.tool.approved" || transferApproval.context.actor.kind !== "human" ||
-      transferApproval.context.actor.id !== input.actor.id || transferApproval.payload.approvedBy !== input.actor.id) {
+      transferOperatorId === undefined || transferOperatorId !== input.actor.id) {
       throw new Error("Concurrency conflict: sourced graph decision does not match the authorized operator.");
     }
   }

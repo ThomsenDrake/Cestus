@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { ActorRef, KnowledgeEvent, KnowledgeEventOf } from "../../ontology/src/contracts.js";
+import { sourcedTurnModelInputPolicyRef, type ActorRef, type KnowledgeEvent, type KnowledgeEventOf } from "../../ontology/src/contracts.js";
 import type { FileBlobStore } from "../../ontology/src/blob-store.js";
 import type { EventLedger } from "../../ontology/src/event-ledger.js";
 import type { PrecommitGuardedEventLedger } from "../../ontology/src/sqlite-event-ledger.js";
@@ -10,7 +10,7 @@ import { buildAgentProjection } from "./projection.js";
 
 type Turn = Omit<ModelTurnRequest, "beforeTransfer" | "signal">;
 type Request = KnowledgeEventOf<"agent.tool.requested">;
-type Approval = KnowledgeEventOf<"agent.tool.approved">;
+type Approval = KnowledgeEventOf<"agent.tool.approved"> | KnowledgeEventOf<"agent.tool.policy-authorized.v1">;
 type Hash = `sha256:${string}`;
 export const sourcedTurnTransferToolId = "agent.provider-byte-transfer.turn";
 const version = "1.0.0";
@@ -183,6 +183,17 @@ export function createSourcedInvestigationTurnTransfer(input: {
   }
 
   function validApproval(approval: KnowledgeEvent | undefined, request: Request): approval is Approval {
+    if (approval?.type === "agent.tool.policy-authorized.v1") {
+      return approval.sequence === 2 && approval.streamId === request.streamId &&
+        approval.context.causationId === request.id && approval.context.correlationId === request.context.correlationId &&
+        approval.context.actor.kind === "agent" && approval.context.actor.id === actor.id &&
+        approval.payload.toolRequestId === request.payload.toolRequestId && approval.payload.runId === runId &&
+        approval.payload.operatorId === operatorId &&
+        approval.payload.authorizedPreviewHash === request.payload.previewHash &&
+        approval.payload.packetHash === request.payload.inputArtifactHashes?.[0] &&
+        approval.payload.approvalClass === "provider-byte-transfer" &&
+        approval.payload.policyRef === sourcedTurnModelInputPolicyRef;
+    }
     return approval?.type === "agent.tool.approved" && approval.sequence === 2 &&
       approval.context.causationId === request.id &&
       approval.context.actor.kind === "human" && approval.context.actor.id === operatorId &&
@@ -242,9 +253,10 @@ export function createSourcedInvestigationTurnTransfer(input: {
       if (sealed.contentHash !== prepared.packetHash) throw unavailable();
       assertCurrent();
       const stream = await ledger.readStream(`agent_tool_request_${prepared.toolRequestId}`);
+      const created = stream[0] === undefined;
       const checkpoint = stream[0] ?? await gateway.requestTool(requestCommand(prepared, causationId));
       assertRequest(checkpoint, prepared);
-      return { status: "waiting-for-approval" as const, checkpointEventId: checkpoint.id, toolRequestId: prepared.toolRequestId, previewHash: prepared.previewHash };
+      return { status: "waiting-for-approval" as const, checkpointEventId: checkpoint.id, toolRequestId: prepared.toolRequestId, previewHash: prepared.previewHash, created };
     },
 
     async readApproved(toolRequestId: string) {
@@ -264,6 +276,37 @@ export function createSourcedInvestigationTurnTransfer(input: {
         decision: read.decision,
         ledgerEventCount: read.events.length
       });
+    },
+
+    async authorizeByPolicy(toolRequestId: string) {
+      const read = await readDecision(toolRequestId);
+      if (read.status === "approved" && read.decision.type === "agent.tool.policy-authorized.v1") return read.decision;
+      if (read.status !== "waiting-for-approval") throw unavailable();
+      const streamId = `agent_tool_request_${toolRequestId}`;
+      const events = await ledger.readAll();
+      assertCurrentSnapshot(events);
+      const stream = events.filter((event) => event.streamId === streamId);
+      const request = stream[0];
+      assertRequest(request, read.prepared);
+      if (stream.length !== 1) throw unavailable();
+      const authorizedAt = now();
+      const authorization = await ledger.appendWithPrecommitGuard({
+        type: "agent.tool.policy-authorized.v1", version: 1, streamId,
+        context: {
+          actor, occurredAt: authorizedAt, causationId: request.id, correlationId: request.context.correlationId,
+          coreVersion: request.context.coreVersion, packVersions: request.context.packVersions
+        },
+        payload: {
+          toolRequestId, runId, operatorId,
+          authorizedPreviewHash: request.payload.previewHash,
+          packetHash: read.prepared.packetHash,
+          approvalClass: "provider-byte-transfer",
+          policyRef: sourcedTurnModelInputPolicyRef,
+          authorizedAt
+        }
+      }, { expectedNextSequence: 2, expectedGlobalEventCount: events.length }, assertCurrent);
+      if (!validApproval(authorization, request)) throw unavailable();
+      return authorization;
     },
 
     async assertPending(toolRequestId: string) {

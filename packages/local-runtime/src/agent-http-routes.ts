@@ -484,10 +484,17 @@ export async function handleAgentHttpRoute(
           );
           const requestedTransfer = snapshotEvents.find(event => event.type === "agent.tool.requested" &&
             event.payload.toolRequestId === approvalRoute.toolRequestId);
-          const approvedTransfer = snapshotEvents.find((event): event is Extract<KnowledgeEvent, { type: "agent.tool.approved" }> =>
-            event.type === "agent.tool.approved" && event.payload.toolRequestId === approvalRoute.toolRequestId &&
-            event.payload.approvedPreviewHash === decision.approvedPreviewHash &&
-            event.context.actor.kind === "human" && event.context.actor.id === input.actor.id);
+          const approvedTransfer = snapshotEvents.find((event): event is Extract<KnowledgeEvent, {
+            type: "agent.tool.approved" | "agent.tool.policy-authorized.v1";
+          }> =>
+            (event.type === "agent.tool.approved" && event.payload.toolRequestId === approvalRoute.toolRequestId &&
+              event.payload.approvedPreviewHash === decision.approvedPreviewHash &&
+              event.context.actor.kind === "human" && event.context.actor.id === input.actor.id) ||
+            (event.type === "agent.tool.policy-authorized.v1" && event.payload.toolRequestId === approvalRoute.toolRequestId &&
+              event.payload.authorizedPreviewHash === decision.approvedPreviewHash && input.actor.kind === "human" &&
+              event.payload.operatorId === input.actor.id &&
+              !snapshotEvents.some(invocation => invocation.type === "agent.model-invocation.requested" &&
+                invocation.context.causationId === event.id)));
           const resumableSourcedTransfer = requestedTransfer?.type === "agent.tool.requested" &&
             requestedTransfer.payload.toolId === sourcedTurnTransferToolId &&
             approvedTransfer !== undefined &&

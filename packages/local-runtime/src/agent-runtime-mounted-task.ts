@@ -780,6 +780,7 @@ export interface RunMountedSourcedInvestigationTaskInput {
   readonly investigationId?: string;
   readonly evidenceIds: readonly string[];
   readonly beforePromptArtifactWriteForTest?: (() => void | Promise<void>) | undefined;
+  readonly legacySourcedTurnApprovalForTest?: boolean | undefined;
 }
 
 interface RunMountedAdvisoryTaskInput {
@@ -883,6 +884,7 @@ export function createMountedSourcedInvestigationExecutionPort(input: {
   readonly now: () => string;
   readonly beforePromptArtifactWriteForTest?: (() => void | Promise<void>) | undefined;
   readonly operator?: ActorRef;
+  readonly legacySourcedTurnApprovalForTest?: boolean | undefined;
 }): ResidentSourcedInvestigationExecutionPort & {
   sourcedTurnApproval(request: KnowledgeEventOf<"agent.tool.requested">, actor: ActorRef, decision: "approve" | "deny" | "preview"): Promise<(() => Promise<unknown>) | undefined>;
   resumeApprovedSourcedTurns(actor: ActorRef): Promise<void>;
@@ -926,7 +928,7 @@ export function createMountedSourcedInvestigationExecutionPort(input: {
         }, { acquireHandoff });
       }
       const model = configuredSourcedTurn(input.handle, input.now, input.operator);
-      return await runMountedSourcedInvestigationTaskInternal({
+      return await runMountedSourcedInvestigation({
         handle: input.handle,
         specialistGraph: input.specialistGraph,
         now: input.now,
@@ -935,6 +937,7 @@ export function createMountedSourcedInvestigationExecutionPort(input: {
         runType: task.runType,
         ...(task.investigationId === undefined ? {} : { investigationId: task.investigationId }),
         evidenceIds: task.evidenceIds,
+        ...(input.legacySourcedTurnApprovalForTest === true ? { legacySourcedTurnApprovalForTest: true } : {}),
         ...(input.beforePromptArtifactWriteForTest === undefined ? {} : {
           beforePromptArtifactWriteForTest: input.beforePromptArtifactWriteForTest
         })
@@ -961,8 +964,9 @@ export function createMountedSourcedInvestigationExecutionPort(input: {
         const event = sources.get(id);
         return event?.type === "evidence.ingested" ? [event.payload.evidenceId] : [];
       });
-      await runMountedSourcedInvestigationTaskInternal({
-        handle: input.handle, now: input.now, taskId, runId, runType: claim.payload.runType, evidenceIds
+      await runMountedSourcedInvestigation({
+        handle: input.handle, now: input.now, taskId, runId, runType: claim.payload.runType, evidenceIds,
+        ...(input.legacySourcedTurnApprovalForTest === true ? { legacySourcedTurnApprovalForTest: true } : {}),
       }, { model, request, graphApproval: approval });
     },
 
@@ -996,7 +1000,8 @@ export function createMountedSourcedInvestigationExecutionPort(input: {
       });
       const command = {
         handle: input.handle, now: input.now, taskId: claim.payload.taskId, runType: claim.payload.runType,
-        runId: request.payload.runId, evidenceIds
+        runId: request.payload.runId, evidenceIds,
+        ...(input.legacySourcedTurnApprovalForTest === true ? { legacySourcedTurnApprovalForTest: true } : {}),
       };
       const workspace = input.handle.mountedWorkspace;
       if (workspace === undefined) throw mountedConflict("Sourced turn approval requires mounted evidence.");
@@ -1008,9 +1013,11 @@ export function createMountedSourcedInvestigationExecutionPort(input: {
       } catch {
         pending = false;
       }
-      const alreadyApproved = events.some(event => event.type === "agent.tool.approved" &&
+      const alreadyApproved = events.some(event => (event.type === "agent.tool.approved" &&
         event.payload.toolRequestId === request.payload.toolRequestId &&
-        event.context.actor.kind === "human" && event.context.actor.id === actor.id);
+        event.context.actor.kind === "human" && event.context.actor.id === actor.id) ||
+        (event.type === "agent.tool.policy-authorized.v1" && event.payload.toolRequestId === request.payload.toolRequestId &&
+          event.payload.operatorId === actor.id));
       if (!pending && (decision !== "approve" || !alreadyApproved)) {
         throw mountedConflict("The sourced transfer packet does not match its configured operator and provider.");
       }
@@ -1068,8 +1075,9 @@ export function createMountedSourcedInvestigationExecutionPort(input: {
       const currentEvents = await input.handle.ledger.readAll();
       const currentClaim = currentEvents.find(event => event.id === claim.id);
       const currentRequest = currentEvents.find(event => event.id === durableRequest.id);
-      const existingApproval = currentEvents.find((event): event is KnowledgeEventOf<"agent.tool.approved"> =>
-        event.type === "agent.tool.approved" && event.payload.toolRequestId === durableRequest.payload.toolRequestId);
+      const existingApproval = currentEvents.find((event): event is KnowledgeEventOf<"agent.tool.approved" | "agent.tool.policy-authorized.v1"> =>
+        (event.type === "agent.tool.approved" || event.type === "agent.tool.policy-authorized.v1") &&
+        event.payload.toolRequestId === durableRequest.payload.toolRequestId);
       if (currentClaim?.type !== "agent.task.orchestration.claimed" || currentRequest?.type !== "agent.tool.requested") {
         throw mountedConflict("The sourced turn claim is not current.");
       }
@@ -1082,11 +1090,11 @@ export function createMountedSourcedInvestigationExecutionPort(input: {
         throw mountedConflict("A resident wake lease still holds the workspace. Retry after it expires without starting another wake.");
       }
       if (graphTurn !== undefined) {
-        return async () => await runMountedSourcedInvestigationTaskInternal(command, {
+        return async () => await runMountedSourcedInvestigation(command, {
           model, request, completedGraph: graphTurn.completed
         });
       }
-      return async () => await runMountedSourcedInvestigationTaskInternal(command, { model, request });
+      return async () => await runMountedSourcedInvestigation(command, { model, request });
     },
 
     async resumeApprovedSourcedTurns(actor: ActorRef) {
@@ -1102,10 +1110,16 @@ export function createMountedSourcedInvestigationExecutionPort(input: {
           ? [event.payload.runId] : []));
       for (const request of events) {
         if (request.type !== "agent.tool.requested" || request.payload.toolId !== sourcedTurnTransferToolId) continue;
-        const approved = events.find(event => event.type === "agent.tool.approved" &&
-          event.payload.toolRequestId === request.payload.toolRequestId);
-        if (approved?.type !== "agent.tool.approved" || approved.context.actor.id !== actor.id) continue;
-        if (authorizedRuns.has(request.payload.runId) || invokedRuns.has(request.payload.runId)) continue;
+        const approved = events.find(event => (event.type === "agent.tool.approved" ||
+          event.type === "agent.tool.policy-authorized.v1") && event.payload.toolRequestId === request.payload.toolRequestId);
+        if (approved === undefined || (approved.type === "agent.tool.approved" ? approved.context.actor.id
+          : approved.type === "agent.tool.policy-authorized.v1" ? approved.payload.operatorId : undefined) !== actor.id) continue;
+        const graphTurn = approved.type === "agent.tool.policy-authorized.v1" &&
+          events.find(event => event.id === request.context.causationId)?.type === "agent.resident-domain.completed.v1";
+        if (graphTurn) {
+          if (events.some(event => event.type === "agent.model-invocation.requested" &&
+            event.context.causationId === approved.id)) continue;
+        } else if (authorizedRuns.has(request.payload.runId) || invokedRuns.has(request.payload.runId)) continue;
         const continuation = await this.sourcedTurnApproval(request, actor, "approve");
         if (continuation !== undefined) await continuation();
       }
@@ -1584,14 +1598,34 @@ function readSourcedGraphTurn(
   return { completed, request, receipt, approval, acceptance, proposal, authorization, reclaim };
 }
 
+type MountedSourcedExecution = { readonly acquireHandoff: () => Promise<FactoryPortableMountedAgentHandoffProducerResultV1>;
+  readonly model: ConfiguredSourcedTurn | undefined } |
+  { readonly model: ConfiguredSourcedTurn; readonly request: KnowledgeEventOf<"agent.tool.requested">;
+    readonly graphApproval?: KnowledgeEventOf<"agent.resident-domain.human-approved.v1">;
+    readonly completedGraph?: KnowledgeEventOf<"agent.resident-domain.completed.v1"> };
+
+async function runMountedSourcedInvestigation(
+  input: RunMountedSourcedInvestigationTaskInput,
+  execution: MountedSourcedExecution
+): Promise<unknown> {
+  const result = await runMountedSourcedInvestigationTaskInternal(input, execution);
+  if (result === null || typeof result !== "object" || !policyAuthorizedSecondTurns.has(result)) return result;
+  const events = await input.handle.ledger.readAll();
+  const request = events.find(event => event.id === (result as { readonly checkpointEventId: string }).checkpointEventId);
+  const completedGraph = events.find(event => event.id === request?.context.causationId);
+  if (request?.type !== "agent.tool.requested" || completedGraph?.type !== "agent.resident-domain.completed.v1" ||
+    execution.model === undefined) {
+    throw mountedConflict("The second sourced turn request is not current.");
+  }
+  return await runMountedSourcedInvestigation(input, { model: execution.model, request, completedGraph });
+}
+
+const policyAuthorizedSecondTurns = new WeakSet<object>();
+
 async function runMountedSourcedInvestigationTaskInternal(
   input: RunMountedSourcedInvestigationTaskInput,
-  execution: { readonly acquireHandoff: () => Promise<FactoryPortableMountedAgentHandoffProducerResultV1>;
-    readonly model: ConfiguredSourcedTurn | undefined } |
-    { readonly model: ConfiguredSourcedTurn; readonly request: KnowledgeEventOf<"agent.tool.requested">;
-      readonly graphApproval?: KnowledgeEventOf<"agent.resident-domain.human-approved.v1">;
-      readonly completedGraph?: KnowledgeEventOf<"agent.resident-domain.completed.v1"> }
-) {
+  execution: MountedSourcedExecution
+): Promise<unknown> {
   if ((input.runType !== "timeline-builder" && input.runType !== "contradiction-finder" &&
       input.runType !== "report-builder") ||
     !/^task_[a-zA-Z0-9_-]+$/.test(input.taskId) || !/^run_[a-zA-Z0-9_-]+$/.test(input.runId) ||
@@ -1621,11 +1655,19 @@ async function runMountedSourcedInvestigationTaskInternal(
       "create the task under the mounted resident agent before running it"
     ]);
   }
-  const evidence = exactEvidenceBindings(eventsBeforeRun, input.evidenceIds);
+  const sourcedModelInput = execution.model !== undefined && input.runType !== "report-builder";
+  const selectedEvidence = exactEvidenceBindings(eventsBeforeRun, input.evidenceIds);
+  const withheldEvidence = sourcedModelInput
+    ? mountedModelInputWithheldEvidence(eventsBeforeRun, selectedEvidence.map(binding => binding.evidenceId))
+    : new Set<string>();
+  const evidence = selectedEvidence.filter(binding => !withheldEvidence.has(binding.evidenceId));
   const priorTaskRuns = [...projectionBeforeRun.runs.values()].filter((run) => run.taskId === input.taskId);
   if (task.status !== "queued" || task.runId !== undefined || priorTaskRuns.length !== 0 ||
     projectionBeforeRun.runs.has(input.runId)) {
     throw mountedConflict("Mounted resident task is not an untouched queued sourced-investigation task.");
+  }
+  if (evidence.length === 0) {
+    throw mountedConflict("The selected evidence is withheld from model input by governance.");
   }
   await verifyMountedEvidenceSourceBytes(authority, evidence);
 
@@ -1642,7 +1684,7 @@ async function runMountedSourcedInvestigationTaskInternal(
     approvedRunId: input.runId
   });
   const graphContext = "request" in execution ? undefined : await mountedSpecialistFindings(
-    input, authority, evidence, task.title, execution.model !== undefined
+    input, authority, evidence, task.title, execution.model !== undefined && !sourcedModelInput, sourcedModelInput
   );
   const graphFindings = graphContext?.findings;
   if (execution.model !== undefined) {
@@ -1699,17 +1741,36 @@ async function runMountedSourcedInvestigationTaskInternal(
         if (!(error instanceof Error)) throw error;
         throw mountedConflict(error.message);
       }
+      if (sourcedModelInput && input.legacySourcedTurnApprovalForTest !== true &&
+        liveMountedSupervisorLeases(await ledger.readAll(), workspace.workspaceId, input.now()).length > 0) {
+        throw mountedConflict("A resident wake lease still holds the workspace. Retry after it expires without starting another wake.");
+      }
       const claim = await appendMountedSourcedInvestigationClaim({ handle: input.handle, authority, now: operationNow, dispatch, graphContext });
+      let suspended: Awaited<ReturnType<typeof transfer.suspend>>;
       try {
-        return await transfer.suspend(turn, claim.id);
+        suspended = await transfer.suspend(turn, claim.id);
       } catch (error) {
         await appendMountedSourcedInvestigationAdmissionFailureRelease(
           revalidatingMountedLedger(input.handle, authority), claim, operationNow(), "transfer-suspension-failed"
         );
         throw error;
       }
+      const { created, ...waiting } = suspended;
+      if (!sourcedModelInput || input.legacySourcedTurnApprovalForTest === true || !created) return waiting;
+      await transfer.authorizeByPolicy(waiting.toolRequestId);
+      const request = (await ledger.readAll()).find(event => event.id === waiting.checkpointEventId);
+      if (request?.type !== "agent.tool.requested") throw mountedConflict("The sourced turn request is not current.");
+      return await runMountedSourcedInvestigation(input, { model, request });
     }
     const toolRequestId = execution.request.payload.toolRequestId;
+    const assertModelInputStillAllowed = async (boundLedgerEventCount: number) => {
+      if (!sourcedModelInput) return;
+      const events = await ledger.readAll();
+      if (events.length !== boundLedgerEventCount ||
+        mountedModelInputWithheldEvidence(events, evidence.map(binding => binding.evidenceId)).size > 0) {
+        throw mountedConflict("Evidence governance changed before the sourced model turn was sent; refresh the investigation.");
+      }
+    };
     if (execution.completedGraph !== undefined) {
       if (!(ledger instanceof SQLiteEventLedger)) throw mountedConflict("The sourced completion boundary is unavailable.");
       const graph = readSourcedGraphTurn(await ledger.readAll(), execution.completedGraph);
@@ -1724,6 +1785,7 @@ async function runMountedSourcedInvestigationTaskInternal(
       if (authorized.authorizationEventId !== graph.authorization.id) {
         throw mountedConflict("The second sourced turn does not match its graph review's provider authority.");
       }
+      await assertModelInputStillAllowed(authorized.approved.ledgerEventCount);
       const result = await transfer.resume(toolRequestId, authorized.approved.ledgerEventCount);
       if (result.status !== "completed") return result;
       const events = await ledger.readAll();
@@ -1771,12 +1833,17 @@ async function runMountedSourcedInvestigationTaskInternal(
         ],
         tools: []
       };
-      return await transfer.suspend({
+      const { created, ...waiting } = await transfer.suspend({
         ...packet, runId: input.runId,
         invocationId: `inv_sourced_${createHash("sha256").update(input.runId).update("\n").update(graph.completed.id).digest("hex")}`,
         modelFamily: model.modelFamily, credentialRef: model.credentialRef,
         inputArtifactHash: hashBytes(Buffer.from(JSON.stringify(packet)))
       }, graph.completed.id);
+      if (!sourcedModelInput || !created || input.legacySourcedTurnApprovalForTest === true) return waiting;
+      await transfer.authorizeByPolicy(waiting.toolRequestId);
+      const authorized = { ...waiting, status: "policy-authorized" as const };
+      policyAuthorizedSecondTurns.add(authorized);
+      return authorized;
     };
     const leaseIdentity = execution.graphApproval?.id ?? authorized.authorizationEventId;
     const supervisorEpoch = `epoch_sourced_${leaseIdentity}`;
@@ -1851,6 +1918,7 @@ async function runMountedSourcedInvestigationTaskInternal(
         actor: residentActor, runId: input.runId, evidence, now: input.now, assertCurrent: authority.revalidate,
         passages: readSourcedClaimPassages(authorized.approved.messages)
       });
+      await assertModelInputStillAllowed(authorityReadback.provider.durableLedgerEventCount);
       const result = await transfer.resume(toolRequestId, authorityReadback.provider.durableLedgerEventCount);
       if (result.status !== "completed") return result;
       const selection = result.turn.message.toolCalls.length === 0
@@ -1900,7 +1968,7 @@ async function runMountedSourcedInvestigationTaskInternal(
             [taskStreamId]: (events.findLast(event => event.streamId === taskStreamId)?.sequence ?? 0) + 1
           }
         }, assertCurrent);
-        return result;
+        return Object.freeze({ status: "failed" as const, category: "model-output-invalid" as const, message: reason });
       }
       const { target } = selection;
       const { toolId, toolVersion, sideEffectClass, requiredApprovalClass } = acceptedGraphAssertionReviewDescriptor;

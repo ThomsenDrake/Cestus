@@ -26,7 +26,8 @@ development methodology, tool, model, or execution environment.
 
 Decided by Drake on 2026-12-21. Cloud models are treated as zero-data-retention
 and as secure as local models for model inputs. This covers the investigation
-planner, PRR advice, and evidence triage.
+planner, PRR advice, evidence triage, and the sourced model turns of timeline
+and contradiction runs.
 
 - Specialist model inputs include all selected evidence, cloud or local,
   including evidence not yet human-reviewed and evidence marked
@@ -42,10 +43,23 @@ planner, PRR advice, and evidence triage.
   context pack, time). If the record cannot be written, nothing is sent.
 - Evidence triage has no cloud send path; its remote mode only records a
   pending request.
-- Sourced turns of timeline and contradiction runs keep their existing input
-  filters and exact-byte provider-transfer approval until a follow-up change
-  moves them to this policy. Pending approvals that no longer match the exact
-  prompt bytes still fail closed.
+- Sourced turns of timeline and contradiction runs need no per-send human
+  approval. Each turn is sealed as an exact packet, then authorized by an
+  `agent.tool.policy-authorized.v1` event recorded by the resident agent, never
+  a human. It binds the request, its preview hash, the sha256 of the sealed
+  packet bytes, the operator who started the run, and this decision. Before the
+  provider call, `agent.model-invocation.requested` records provider, model,
+  run, time, and the sha256 of the turn's messages and tools as sealed. The
+  provider HTTP request body itself is not hashed. If either record cannot be
+  written, nothing is sent. Selected evidence that is tombstoned, quarantined,
+  or tagged `credential_risk` is dropped from the turn; if none is left, the run
+  is refused before anything is recorded. Credential-shaped text in a turn
+  still refuses the run.
+- Sourced-turn approval requests that were already pending before this change
+  are not authorized by policy. They still need the operator's approval of the
+  exact preview, and a stale or mismatched approval fails closed.
+- Graph review of a sourced turn's proposed assertion still needs the
+  operator's human approval before anything is accepted into the ontology.
 - This covers model inputs only. Every output, export, and publication gate
   below and in the product code is unchanged.
 

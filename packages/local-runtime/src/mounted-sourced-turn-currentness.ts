@@ -1,14 +1,23 @@
 import { byokModelProviders, type ByokModelProviderName } from "../../agent/src/byok-model-provider.js";
 import { supportsMountedByokBackend } from "./agent-provider-configuration.js";
 import { sourcedTurnTransferToolId, verifySourcedTurnTransferPacket } from "../../agent/src/sourced-investigation-turn-transfer.js";
-import type { KnowledgeEvent, KnowledgeEventOf } from "../../ontology/src/contracts.js";
+import { sourcedTurnModelInputPolicyRef, type KnowledgeEvent, type KnowledgeEventOf } from "../../ontology/src/contracts.js";
 
 type Request = KnowledgeEventOf<"agent.tool.requested">;
 type Authorization = KnowledgeEventOf<"agent.provider.mounted-authorized.v1">;
+type TransferDecision = KnowledgeEventOf<"agent.tool.approved" | "agent.tool.policy-authorized.v1">;
 type Append = KnowledgeEventOf<
-  "agent.tool.requested" | "agent.tool.approved" | "agent.tool.denied" |
+  "agent.tool.requested" | "agent.tool.approved" | "agent.tool.policy-authorized.v1" | "agent.tool.denied" |
   "agent.model-invocation.requested" | "agent.model-invocation.completed"
 >;
+
+function isTransferDecision(event: KnowledgeEvent | undefined): event is TransferDecision {
+  return event?.type === "agent.tool.approved" || event?.type === "agent.tool.policy-authorized.v1";
+}
+
+function transferDecisionOperatorId(decision: TransferDecision): string {
+  return decision.type === "agent.tool.policy-authorized.v1" ? decision.payload.operatorId : decision.context.actor.id;
+}
 
 interface MountedTurnScope {
   readonly events: readonly KnowledgeEvent[];
@@ -49,7 +58,7 @@ export function hasOnlyForeignSourcedTurnInterleavings(
   events: readonly KnowledgeEvent[],
   claim: KnowledgeEventOf<"agent.task.orchestration.claimed">,
   request: Request,
-  decision?: KnowledgeEventOf<"agent.tool.approved">,
+  decision?: TransferDecision,
   authorization?: Authorization
 ): boolean {
   const claimIndex = events.indexOf(claim);
@@ -87,8 +96,8 @@ export function hasOnlyForeignSourcedTurnInterleavings(
       if (event.type === "agent.tool.requested") foreignRequests.set(event.id, event);
       continue;
     }
-    if ((event.type === "agent.tool.approved" || event.type === "agent.tool.denied") &&
-      event.context.causationId !== undefined) {
+    if ((event.type === "agent.tool.approved" || event.type === "agent.tool.policy-authorized.v1" ||
+      event.type === "agent.tool.denied") && event.context.causationId !== undefined) {
       const foreign = foreignRequests.get(event.context.causationId);
       if (foreign !== undefined && event.streamId === foreign.streamId &&
         event.payload.toolRequestId === foreign.payload.toolRequestId) continue;
@@ -104,7 +113,7 @@ function readMountedSourcedTurnBootstrap(input: MountedTurnScope) {
   const tail = events.slice(claimOrdinal);
   const request = tail.find(event => event.type === "agent.tool.requested" &&
     event.payload.runId === input.runId && event.context.causationId === claim?.id);
-  const decision = tail.find(event => event.type === "agent.tool.approved" && event.context.causationId === request?.id);
+  const decision = tail.find(event => isTransferDecision(event) && event.context.causationId === request?.id);
   const authorization = tail.find(event => event.type === "agent.provider.mounted-authorized.v1" &&
     event.context.causationId === decision?.id);
   if (claim?.type !== "agent.task.orchestration.claimed" ||
@@ -112,7 +121,7 @@ function readMountedSourcedTurnBootstrap(input: MountedTurnScope) {
     claim.payload.taskId !== input.taskId || !isResident(claim) || claim.payload.workerId !== "agent_default" ||
     request?.type !== "agent.tool.requested" ||
     request.payload.runId !== input.runId || request.context.causationId !== claim.id || !isTurnAppend(request) ||
-    decision?.type !== "agent.tool.approved" || !isExactDecision(decision, request, decision.context.actor.id) ||
+    !isTransferDecision(decision) || !isExactDecision(decision, request, transferDecisionOperatorId(decision)) ||
     authorization?.type !== "agent.provider.mounted-authorized.v1" || !isResident(authorization) ||
     authorization.sequence !== 1 || authorization.context.causationId !== decision.id ||
     authorization.context.correlationId !== request.context.correlationId) return undefined;
@@ -148,7 +157,7 @@ export async function verifyMountedSourcedTurnBootstrap(input: Omit<MountedTurnS
   try {
     const packet = verifySourcedTurnTransferPacket({
       request, bytes: await input.readPacket(scope.turnPacketHash as `sha256:${string}`), claimEventId: bootstrap.claim.id,
-      scope: { ...scope, operatorId: decision.context.actor.id, destination }
+      scope: { ...scope, operatorId: transferDecisionOperatorId(decision), destination }
     });
     return packet.inputArtifactHash === scope.turnInputHash ? bootstrap : undefined;
   } catch {
@@ -182,13 +191,12 @@ export async function exactMountedSourcedTurnAppendIds(input: MountedTurnScope &
   const firstDecisionIndex = baseline.findIndex((event) => event.id === scope.approvalEventId);
   const firstRequest = baseline.slice(0, firstDecisionIndex).find((event) => event.id === scope.requestEventId);
   const firstDecision = baseline[firstDecisionIndex];
-  if (firstRequest?.type !== "agent.tool.requested" || firstDecision?.type !== "agent.tool.approved" ||
+  if (firstRequest?.type !== "agent.tool.requested" || !isTransferDecision(firstDecision) ||
     firstRequest.payload.toolRequestId !== scope.toolRequestId ||
     firstRequest.payload.previewHash !== scope.approvalPreviewHash ||
     firstRequest.payload.inputArtifactHashes?.[0] !== scope.turnPacketHash ||
-    firstDecision.context.actor.kind !== "human" ||
     firstDecisionIndex >= baseline.indexOf(authorization)) return undefined;
-  const operatorId = firstDecision.context.actor.id;
+  const operatorId = transferDecisionOperatorId(firstDecision);
   if (!isExactDecision(firstDecision, firstRequest, operatorId)) return undefined;
   const sourceEventIds = JSON.stringify(firstRequest.payload.sourceEventIds);
 
@@ -234,12 +242,13 @@ export async function exactMountedSourcedTurnAppendIds(input: MountedTurnScope &
           pending = { request: event };
           break;
         case "agent.tool.approved":
+        case "agent.tool.policy-authorized.v1":
         case "agent.tool.denied": {
           const request = stream[0];
           if (stream.length !== 1 || request?.type !== "agent.tool.requested" || pending?.request !== request ||
             !isExactDecision(event, request, operatorId)) return undefined;
           await readPacket(request);
-          pending = event.type === "agent.tool.approved" ? { request, decision: event.id } : undefined;
+          pending = event.type === "agent.tool.denied" ? undefined : { request, decision: event.id };
           break;
         }
         case "agent.model-invocation.requested":
@@ -262,7 +271,7 @@ export async function exactMountedSourcedTurnAppendIds(input: MountedTurnScope &
             return undefined;
           }
           const decision = prefix.find((prior) => prior.id === started.context.causationId);
-          if (decision?.type !== "agent.tool.approved" ||
+          if (!isTransferDecision(decision) ||
             (decision.id !== scope.approvalEventId && baseline.some((prior) => prior.id === decision.id))) return undefined;
           const request = prefix.find((prior) => prior.id === decision.context.causationId);
           if (request?.type !== "agent.tool.requested" ||
@@ -297,16 +306,27 @@ function isResident(event: KnowledgeEvent): boolean {
 
 function isTurnAppend(event: KnowledgeEvent): event is Append {
   return (event.type === "agent.tool.requested" && event.payload.toolId === sourcedTurnTransferToolId) ||
-    ((event.type === "agent.tool.approved" || event.type === "agent.tool.denied") &&
-      event.payload.toolRequestId.startsWith("toolreq_turn_")) ||
+    ((event.type === "agent.tool.approved" || event.type === "agent.tool.policy-authorized.v1" ||
+      event.type === "agent.tool.denied") && event.payload.toolRequestId.startsWith("toolreq_turn_")) ||
     event.type === "agent.model-invocation.requested" || event.type === "agent.model-invocation.completed";
 }
 
 function isExactDecision(
-  decision: KnowledgeEventOf<"agent.tool.approved" | "agent.tool.denied">,
+  decision: KnowledgeEventOf<"agent.tool.approved" | "agent.tool.policy-authorized.v1" | "agent.tool.denied">,
   request: Request,
   operatorId: string
 ): boolean {
+  if (decision.type === "agent.tool.policy-authorized.v1") {
+    return decision.sequence === 2 && decision.streamId === request.streamId &&
+      decision.context.correlationId === request.context.correlationId &&
+      decision.context.causationId === request.id && isResident(decision) &&
+      decision.payload.toolRequestId === request.payload.toolRequestId &&
+      decision.payload.runId === request.payload.runId && decision.payload.operatorId === operatorId &&
+      decision.payload.approvalClass === "provider-byte-transfer" &&
+      decision.payload.authorizedPreviewHash === request.payload.previewHash &&
+      decision.payload.packetHash === request.payload.inputArtifactHashes?.[0] &&
+      decision.payload.policyRef === sourcedTurnModelInputPolicyRef;
+  }
   return decision.sequence === 2 && decision.streamId === request.streamId &&
     decision.context.correlationId === request.context.correlationId &&
     decision.context.causationId === request.id && decision.context.actor.kind === "human" &&
