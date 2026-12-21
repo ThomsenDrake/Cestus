@@ -555,6 +555,12 @@ export interface CorpusPassageSearchHit {
   readonly text: string;
   readonly locator?: string | undefined;
   readonly score: number;
+  readonly governanceWithheld?: boolean | undefined;
+}
+
+export interface CorpusModelInputRestriction {
+  readonly withheldEvidenceIds: ReadonlySet<string>;
+  readonly isWithheldPassage?: (text: string) => boolean;
 }
 
 export interface CorpusPassageBatchQuery {
@@ -569,6 +575,7 @@ export type CorpusPassageBatchSearch = (queries: readonly CorpusPassageBatchQuer
 export type CorpusPassagesSource = {
   readonly readEvents: () => Promise<readonly KnowledgeEvent[]>;
   readonly readWithheldEvidenceIds?: (events: readonly KnowledgeEvent[], evidenceIds: readonly string[]) => Promise<ReadonlySet<string>>;
+  readonly readModelInputRestriction?: (events: readonly KnowledgeEvent[], evidenceIds: readonly string[]) => Promise<CorpusModelInputRestriction>;
 } & (
   | { readonly client: HelixReadClient; readonly databaseName: string }
   | { readonly searchPassages: CorpusPassageSearch }
@@ -806,6 +813,7 @@ interface CorpusCandidate {
   readonly contentHash: string;
   readonly text: string;
   readonly locator: string;
+  readonly governanceWithheld?: boolean;
   readonly matchedBy: Set<"exact" | "bm25">;
   score: number;
 }
@@ -830,8 +838,14 @@ async function readCorpusPassages(
     if (evidenceId.length > 0 && contentHash.length > 0) scope.set(evidenceId, contentHash);
   }
   const events = await source.readEvents();
-  const withheld = await source.readWithheldEvidenceIds?.(events, [...scope.keys()]);
-  const { eligible, governanceWithheld, eligibleLabels } = eligibleCorpusEvidence(events, scope, withheld, querySeeds?.evidenceLabels);
+  const restriction = source.readModelInputRestriction !== undefined
+    ? await source.readModelInputRestriction(events, [...scope.keys()])
+    : source.readWithheldEvidenceIds !== undefined
+      ? { withheldEvidenceIds: await source.readWithheldEvidenceIds(events, [...scope.keys()]) }
+      : undefined;
+  const { eligible, governanceWithheld, eligibleLabels } = eligibleCorpusEvidence(
+    events, scope, restriction?.withheldEvidenceIds, querySeeds?.evidenceLabels
+  );
   const queryPlan = planCorpusQueries(packs, {
     ...(querySeeds?.taskTitle === undefined ? {} : { taskTitle: querySeeds.taskTitle }),
     ...(querySeeds?.objective === undefined ? {} : { objective: querySeeds.objective }),
@@ -864,14 +878,22 @@ async function readCorpusPassages(
   const buckets = new Map<string, ValidCorpusEntry[]>();
   for (const [passageId, candidate] of ordered) {
     const { evidenceId, contentHash, text, locator } = candidate;
-    if (evidenceId === undefined || !scope.has(evidenceId) || scope.get(evidenceId) !== contentHash || text.length === 0) {
+    if (evidenceId === undefined || !scope.has(evidenceId) || scope.get(evidenceId) !== contentHash) {
       omitted.outOfScope += 1;
       continue;
     }
     const ingestedEventId = eligible.get(evidenceId);
-    if (ingestedEventId === undefined) {
+    if (ingestedEventId === undefined || candidate.governanceWithheld === true) {
       omitted.governance += 1;
       governancePassageEvidence.add(evidenceId);
+      continue;
+    }
+    if (text.length === 0) {
+      omitted.outOfScope += 1;
+      continue;
+    }
+    if (restriction?.isWithheldPassage?.(text) === true) {
+      omitted.governance += 1;
       continue;
     }
     if (!isAgentSecretSafeText(text) || containsCredentialShapedEvidenceText(text) || !isAgentSecretSafeText(passageId) ||
@@ -1086,13 +1108,15 @@ async function batchedCorpusCandidates(
   }
   for (const hits of results) {
     for (const hit of hits) {
+      const withheld = hit.governanceWithheld === true;
       addCorpusCandidate(candidates, hit.passageId, {
         evidenceId: /^ev_[A-Za-z0-9_-]+$/.test(hit.evidenceId) ? hit.evidenceId : undefined,
         contentHash: hit.contentHash,
-        text: hit.text,
-        locator: hit.locator ?? ""
+        text: withheld ? "" : hit.text,
+        locator: withheld ? "" : (hit.locator ?? ""),
+        governanceWithheld: withheld
       }, "bm25", hit.score);
-      if (queryPlan.exact.some((term) => hit.text.includes(term))) candidates.get(hit.passageId)?.matchedBy.add("exact");
+      if (!withheld && queryPlan.exact.some((term) => hit.text.includes(term))) candidates.get(hit.passageId)?.matchedBy.add("exact");
     }
   }
   return { candidates, bm25: "ranked" };
@@ -1106,13 +1130,15 @@ async function verifiedCorpusCandidates(
   const queries = [...new Set([...queryPlan.exact, ...queryPlan.bm25])];
   for (const queryText of queries) {
     for (const hit of await searchPassages(queryText, corpusPassageLimit)) {
+      const withheld = hit.governanceWithheld === true;
       addCorpusCandidate(candidates, hit.passageId, {
         evidenceId: /^ev_[A-Za-z0-9_-]+$/.test(hit.evidenceId) ? hit.evidenceId : undefined,
         contentHash: hit.contentHash,
-        text: hit.text,
-        locator: hit.locator ?? ""
+        text: withheld ? "" : hit.text,
+        locator: withheld ? "" : (hit.locator ?? ""),
+        governanceWithheld: withheld
       }, "bm25", hit.score);
-      if (queryPlan.exact.some((term) => hit.text.includes(term))) candidates.get(hit.passageId)?.matchedBy.add("exact");
+      if (!withheld && queryPlan.exact.some((term) => hit.text.includes(term))) candidates.get(hit.passageId)?.matchedBy.add("exact");
     }
   }
   return { candidates, bm25: queries.length === 0 ? "not-run" : "ranked" };
@@ -1121,7 +1147,7 @@ async function verifiedCorpusCandidates(
 function addCorpusCandidate(
   candidates: Map<string, CorpusCandidate>,
   passageId: string,
-  passage: Pick<CorpusCandidate, "evidenceId" | "contentHash" | "text" | "locator">,
+  passage: Pick<CorpusCandidate, "evidenceId" | "contentHash" | "text" | "locator" | "governanceWithheld">,
   matchedBy: "exact" | "bm25",
   score: number
 ): void {
@@ -1132,7 +1158,8 @@ function addCorpusCandidate(
     return;
   }
   if (existing.evidenceId !== passage.evidenceId || existing.contentHash !== passage.contentHash ||
-    existing.text !== passage.text || existing.locator !== passage.locator) {
+    existing.text !== passage.text || existing.locator !== passage.locator ||
+    Boolean(existing.governanceWithheld) !== Boolean(passage.governanceWithheld)) {
     throw new Error("corpus passage changed between queries in one read");
   }
   existing.matchedBy.add(matchedBy);

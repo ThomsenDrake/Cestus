@@ -127,7 +127,7 @@ afterEach(async () => {
 });
 
 describe("untrusted specialist runner", () => {
-  it.each(["one date", "two dates", "renamed snapshot", "large renamed snapshot", "uncertain range", "split range", "partial split range", "date beyond traversal", "withdrawn date", "withdrawn split range", "superseded split range", "third occurrence source", "two split ranges", "primary reused as endpoint", "unselected occurrence source", "skipped comparison without accepted workbook assertion", "quarantined byte copy outside the selection"] as const)("consumes Helix dates and a mapped workbook comparison: %s", async (scenario) => {
+  it.each(["one date", "two dates", "renamed snapshot", "large renamed snapshot", "uncertain range", "split range", "partial split range", "date beyond traversal", "withdrawn date", "withdrawn split range", "superseded split range", "third occurrence source", "two split ranges", "primary reused as endpoint", "unselected occurrence source", "skipped comparison without accepted workbook assertion", "quarantined byte copy outside the selection", "quarantined segment copy outside the selection"] as const)("consumes Helix dates and a mapped workbook comparison: %s", async (scenario) => {
     const twoDates = scenario === "two dates" || scenario === "withdrawn date";
     const unassertedWorkbook = scenario === "skipped comparison without accepted workbook assertion";
     const oversizedSnapshot = scenario === "large renamed snapshot" || unassertedWorkbook;
@@ -255,6 +255,45 @@ describe("untrusted specialist runner", () => {
       await new GovernanceService({ ledger, actor: context.actor }).quarantineEvidence({
         evidenceId: "ev_workbook_restricted_copy", quarantineId: "quarantine_workbook_copy", quarantinedBy: context.actor.id,
         reason: "Synthetic quarantined duplicate.", lockLevel: "workflow"
+      });
+    }
+    if (scenario === "quarantined segment copy outside the selection") {
+      const primary = originals[0]!;
+      if (primary.type !== "evidence.ingested") throw new Error("Expected source ingestion.");
+      const copyBytes = Buffer.from("Synthetic workbook copy with distinct source bytes.\n", "utf8");
+      const copyStored = await blobStore.put(copyBytes);
+      await ledger.append({
+        ...primary, streamId: "evidence_ev_workbook_segment_copy",
+        payload: {
+          ...primary.payload, evidenceId: "ev_workbook_segment_copy",
+          source: { kind: "file", label: "workbook-segment-copy.csv" },
+          contentHash: copyStored.contentHash, sizeBytes: copyBytes.byteLength
+        }
+      });
+      const sharedSegment = citations[0]!.quote;
+      const copyExtraction = await derivativeStore.put(Buffer.from(JSON.stringify({
+        schemaVersion: "evidence-extraction.v1", extractionId: "parse_ev_workbook_segment_copy",
+        evidenceId: "ev_workbook_segment_copy", sourceContentHash: copyStored.contentHash,
+        extractor: localExtractorIdentity, format: "text",
+        text: `${sharedSegment}\n\nSynthetic trailing note with distinct header text for local timeline control check.`,
+        passages: [
+          { locator: { kind: "text", block: 1, start: 0, end: sharedSegment.length }, text: sharedSegment },
+          { locator: { kind: "text", block: 2, start: sharedSegment.length + 2, end: sharedSegment.length + 86 },
+            text: "Synthetic trailing note with distinct header text for local timeline control check." }
+        ]
+      })));
+      await ledger.append({
+        type: "ingestion.parse.completed", version: 1, streamId: "parse_ev_workbook_segment_copy", context,
+        payload: {
+          sourceCollectionId: "src_workbook", importBatchId: "imp_workbook",
+          evidenceId: "ev_workbook_segment_copy", parseJobId: "parse_ev_workbook_segment_copy",
+          lane: "local", parser: localExtractorIdentity, outputHash: copyExtraction.contentHash,
+          outputMediaType: extractionMediaType, completedAt: context.occurredAt
+        }
+      });
+      await new GovernanceService({ ledger, actor: context.actor }).quarantineEvidence({
+        evidenceId: "ev_workbook_segment_copy", quarantineId: "quarantine_workbook_segment_copy", quarantinedBy: context.actor.id,
+        reason: "Synthetic quarantined segment twin.", lockLevel: "workflow"
       });
     }
     await rebuildHelixFromLedger({ databaseName, transport, events: await ledger.readAll(), blobStore, derivativeStore });
@@ -998,6 +1037,655 @@ describe("untrusted specialist runner", () => {
       } else {
         expect(sentText).toContain(`Corpus passage 1 text: ${JSON.stringify(corpus.passageText)}`);
       }
+    } finally {
+      vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
+    }
+  }, mountedSourcedMultiWorkflowTimeoutMs);
+
+  it("withholds a near-duplicate 20KB document sharing byte-identical and whitespace-altered segments from cloud planner corpus-passages, prompt, and HTTP body", async () => {
+    const operator = { id: "actor_sourced_operator", kind: "human" as const, label: "Sourced operator" };
+    vi.stubEnv("CESTUS_AGENT_MISTRAL_MODEL", "approved-model");
+    vi.stubEnv("CESTUS_AGENT_MISTRAL_API_KEY", "disposable-source-model-key");
+    const makeSegment = (index: number) => {
+      const core = `Mounted investigation audit ledger segment NEAR-DUP-${String(index).padStart(2, "0")} recording quarterly regional procurement verification, equipment custody logs, and compliance sign-off records.`;
+      return `${core} ${core} ${core} ${core} ${core} ${core}`;
+    };
+    const sharedSegments = Array.from({ length: 19 }, (_, index) => makeSegment(index + 1));
+    const restrictedHeader = "Synthetic Regional Filing Copy Alpha — Internal Audit Draft Version 1.0 — Custody Docket Reference 2026-ALPHA-001.";
+    const selectedHeader = "Synthetic Regional Filing Copy Bravo — External Archive Release Version 2.0 — Custody Docket Reference 2026-BRAVO-999.";
+    const restrictedPassages = [restrictedHeader, ...sharedSegments];
+    const selectedPassages = [
+      selectedHeader,
+      ...sharedSegments.slice(0, 15),
+      ...sharedSegments.slice(15).map((segment) => `  ${segment.replace(/ /g, "   \n  ")}  `)
+    ];
+    expect(Buffer.byteLength(restrictedPassages.join("\n\n"), "utf8")).toBeGreaterThan(18_000);
+    const modelFetch = vi.fn(async (_url?: unknown, init?: { body?: unknown }) => new Response(JSON.stringify({
+      choices: [{ message: { role: "assistant", content: JSON.stringify({
+        claims: offeredPassageClaims(String(init?.body ?? "")),
+        planSummary: "Review the evidence-bound investigation gap and decide the next local task.",
+        objectiveRefs: ["inv_sourced_factory_001"],
+        gapIds: ["gap_sourced_factory_planner"],
+        prioritizedGaps: [{
+          gapId: "gap_sourced_factory_planner", priority: "high", linkedEvidenceRefs: [corpus.fixture.evidenceId],
+          timelineRefs: [], contradictionRefs: [],
+          rationale: "The selected evidence leaves a bounded question for investigator review.",
+          dependencyRefs: ["inv_sourced_factory_001"]
+        }],
+        taskCandidates: [{
+          taskId: "task_candidate_sourced_factory_planner",
+          summary: "Review the selected evidence and document the remaining investigation gap.",
+          priorityRationale: "This local review preserves provenance before any later action.",
+          linkedRefs: ["inv_sourced_factory_001", "gap_sourced_factory_planner"],
+          approvalRequirements: ["human-review"]
+        }],
+        prrDrafts: [],
+        safeNextSteps: ["Review the local plan and decide whether to create a separate task."]
+      }) } }],
+      usage: { prompt_tokens: 12, completion_tokens: 34 }
+    }), { status: 200 }));
+    vi.stubGlobal("fetch", modelFetch);
+    const corpus = await mountedPlannerCorpusFixture({
+      operator,
+      passageText: selectedPassages[0]!,
+      extraPassages: selectedPassages.slice(1)
+    });
+    try {
+      const mount = corpus.fixture.handle.mountedWorkspace!;
+      const ledger = corpus.fixture.handle.ledger;
+      const blobStore = new FileBlobStore(mount.paths.blobRoot);
+      const derivativeStore = new FileBlobStore(mount.paths.derivativeRoot);
+      const restrictedBytes = Buffer.from(restrictedPassages.join("\n\n"), "utf8");
+      const storedBytes = await blobStore.put(restrictedBytes);
+      const ingested = await ledger.append({
+        type: "evidence.ingested", version: 1, streamId: "evidence_ev_restricted_near_dup",
+        context: {
+          actor: operator, occurredAt: "2026-12-22T10:05:00.000Z",
+          correlationId: "corr_ev_restricted_near_dup", coreVersion: "0.1.0", packVersions: { core: "0.1.0" }
+        },
+        payload: {
+          evidenceId: "ev_restricted_near_dup", source: { kind: "file", label: "restricted-near-dup.txt" },
+          contentHash: storedBytes.contentHash, mediaType: "text/plain", sizeBytes: restrictedBytes.byteLength
+        }
+      });
+      const restrictedArtifact = await derivativeStore.put(Buffer.from(JSON.stringify({
+        schemaVersion: "evidence-extraction.v1", extractionId: "parse_ev_restricted_near_dup",
+        evidenceId: "ev_restricted_near_dup", sourceContentHash: storedBytes.contentHash,
+        extractor: localExtractorIdentity, format: "text", text: restrictedPassages.join("\n\n"),
+        passages: restrictedPassages.map((text, index) => ({ locator: { kind: "text", block: index + 1, start: 0, end: text.length }, text }))
+      })));
+      await ledger.append({
+        type: "ingestion.parse.completed", version: 1, streamId: "parse_ev_restricted_near_dup",
+        context: ingested.context,
+        payload: {
+          sourceCollectionId: "src_sourced_factory", importBatchId: "imp_sourced_factory",
+          evidenceId: "ev_restricted_near_dup", parseJobId: "parse_ev_restricted_near_dup",
+          lane: "local", parser: localExtractorIdentity, outputHash: restrictedArtifact.contentHash,
+          outputMediaType: extractionMediaType, completedAt: ingested.context.occurredAt
+        }
+      });
+      await new GovernanceService({ ledger, actor: operator }).quarantineEvidence({
+        evidenceId: "ev_restricted_near_dup", quarantineId: "quarantine_near_dup_e2e",
+        quarantinedBy: operator.id, reason: "Synthetic quarantine of near-duplicate original.", lockLevel: "workflow"
+      });
+      await corpus.rebuild();
+
+      const result = await corpus.fixture.supervision.executeSourcedInvestigation({
+        taskId: corpus.fixture.plannerTaskId, runId: corpus.fixture.plannerRunId,
+        runType: "investigation-planner", investigationId: "inv_sourced_factory_001"
+      }) as { recorded: { handoff: { status: string; outputArtifacts: readonly { artifactKind: string; artifactHash: `sha256:${string}` }[] } } };
+
+      expect(result.recorded.handoff.status).toBe("ready-for-review");
+      expect(modelFetch).toHaveBeenCalledTimes(1);
+      const planArtifact = result.recorded.handoff.outputArtifacts.find(item => item.artifactKind === "investigation-plan-artifact");
+      const plan = await readMountedSourcedOutputArtifact(corpus.fixture.handle, planArtifact!.artifactHash) as {
+        contextPackRefs: readonly { contextPackId: string; contentHash: `sha256:${string}` }[];
+        promptArtifactHash: `sha256:${string}`;
+      };
+      const corpusRef = plan.contextPackRefs.find(ref => ref.contextPackId === "corpus-passages.v1");
+      const pack = await readMountedSourcedOutputArtifact(corpus.fixture.handle, corpusRef!.contentHash) as {
+        passages: readonly unknown[]; omitted: { governance: number };
+      };
+      expect(pack.passages).toEqual([]);
+      expect(pack.omitted.governance).toBeGreaterThanOrEqual(1);
+      const prompt = await readMountedSourcedOutputArtifact(corpus.fixture.handle, plan.promptArtifactHash) as { text: string };
+      expect(prompt.text).not.toContain("NEAR-DUP-");
+      expect(prompt.text).not.toContain("2026-BRAVO-999");
+      const rawHttpBody = String((modelFetch.mock.calls[0] as unknown as [unknown, { body: string }])[1].body);
+      expect(rawHttpBody).not.toContain("NEAR-DUP-");
+      expect(rawHttpBody).not.toContain("2026-BRAVO-999");
+    } finally {
+      vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
+    }
+  }, mountedSourcedMultiWorkflowTimeoutMs);
+
+  it("withholds embedded restricted passages inside a 20-segment unrestricted packet in corpus-passages.v1 while keeping unrelated passages usable", async () => {
+    const operator = { id: "actor_sourced_operator", kind: "human" as const, label: "Sourced operator" };
+    vi.stubEnv("CESTUS_AGENT_MISTRAL_MODEL", "approved-model");
+    vi.stubEnv("CESTUS_AGENT_MISTRAL_API_KEY", "disposable-source-model-key");
+    const restrictedSeg1 = "Plan the mounted investigation Agreement IGSA-24-0117 note EMBED-LOCK-01 documenting restricted site security protocol alpha.";
+    const restrictedSeg2 = "Plan the mounted investigation Agreement IGSA-24-0117 note EMBED-LOCK-02 documenting restricted site security protocol bravo.";
+    const restrictedSeg2Whitespace = "  Plan  the  mounted  investigation\nAgreement  IGSA-24-0117  note  EMBED-LOCK-02\tdocumenting restricted site security protocol bravo. ";
+    const usablePassage = "Plan the mounted investigation Agreement IGSA-24-0117 public docket CLEAN-PACKET-03 listing municipal road maintenance hours.";
+    const fillerPassages = Array.from({ length: 17 }, (_, index) =>
+      `Archived municipal zoning appendix entry FILLER-SECTION-${String(index + 1).padStart(2, "0")} covering routine sidewalk permits and drainage inspections.`
+    );
+    const packetPassages = [restrictedSeg1, restrictedSeg2Whitespace, usablePassage, ...fillerPassages];
+    const modelFetch = vi.fn(async (_url?: unknown, init?: { body?: unknown }) => new Response(JSON.stringify({
+      choices: [{ message: { role: "assistant", content: JSON.stringify({
+        claims: offeredPassageClaims(String(init?.body ?? "")),
+        planSummary: "Review the evidence-bound investigation gap and decide the next local task.",
+        objectiveRefs: ["inv_sourced_factory_001"],
+        gapIds: ["gap_sourced_factory_planner"],
+        prioritizedGaps: [{
+          gapId: "gap_sourced_factory_planner", priority: "high", linkedEvidenceRefs: [corpus.fixture.evidenceId],
+          timelineRefs: [], contradictionRefs: [],
+          rationale: "The selected evidence leaves a bounded question for investigator review.",
+          dependencyRefs: ["inv_sourced_factory_001"]
+        }],
+        taskCandidates: [{
+          taskId: "task_candidate_sourced_factory_planner",
+          summary: "Review the selected evidence and document the remaining investigation gap.",
+          priorityRationale: "This local review preserves provenance before any later action.",
+          linkedRefs: ["inv_sourced_factory_001", "gap_sourced_factory_planner"],
+          approvalRequirements: ["human-review"]
+        }],
+        prrDrafts: [],
+        safeNextSteps: ["Review the local plan and decide whether to create a separate task."]
+      }) } }],
+      usage: { prompt_tokens: 12, completion_tokens: 34 }
+    }), { status: 200 }));
+    vi.stubGlobal("fetch", modelFetch);
+    const corpus = await mountedPlannerCorpusFixture({
+      operator,
+      passageText: packetPassages[0]!,
+      extraPassages: packetPassages.slice(1)
+    });
+    try {
+      const mount = corpus.fixture.handle.mountedWorkspace!;
+      const ledger = corpus.fixture.handle.ledger;
+      const blobStore = new FileBlobStore(mount.paths.blobRoot);
+      const derivativeStore = new FileBlobStore(mount.paths.derivativeRoot);
+      const smallBytes = Buffer.from(`${restrictedSeg1}\n\n${restrictedSeg2}`, "utf8");
+      const storedSmall = await blobStore.put(smallBytes);
+      const ingested = await ledger.append({
+        type: "evidence.ingested", version: 1, streamId: "evidence_ev_small_embedded",
+        context: {
+          actor: operator, occurredAt: "2026-12-22T10:05:00.000Z",
+          correlationId: "corr_ev_small_embedded", coreVersion: "0.1.0", packVersions: { core: "0.1.0" }
+        },
+        payload: {
+          evidenceId: "ev_small_embedded", source: { kind: "file", label: "small-embedded.txt" },
+          contentHash: storedSmall.contentHash, mediaType: "text/plain", sizeBytes: smallBytes.byteLength
+        }
+      });
+      const smallArtifact = await derivativeStore.put(Buffer.from(JSON.stringify({
+        schemaVersion: "evidence-extraction.v1", extractionId: "parse_ev_small_embedded",
+        evidenceId: "ev_small_embedded", sourceContentHash: storedSmall.contentHash,
+        extractor: localExtractorIdentity, format: "text", text: `${restrictedSeg1}\n\n${restrictedSeg2}`,
+        passages: [
+          { locator: { kind: "text", block: 1, start: 0, end: restrictedSeg1.length }, text: restrictedSeg1 },
+          { locator: { kind: "text", block: 2, start: restrictedSeg1.length + 2, end: restrictedSeg1.length + 2 + restrictedSeg2.length }, text: restrictedSeg2 }
+        ]
+      })));
+      await ledger.append({
+        type: "ingestion.parse.completed", version: 1, streamId: "parse_ev_small_embedded",
+        context: ingested.context,
+        payload: {
+          sourceCollectionId: "src_sourced_factory", importBatchId: "imp_sourced_factory",
+          evidenceId: "ev_small_embedded", parseJobId: "parse_ev_small_embedded",
+          lane: "local", parser: localExtractorIdentity, outputHash: smallArtifact.contentHash,
+          outputMediaType: extractionMediaType, completedAt: ingested.context.occurredAt
+        }
+      });
+      await new GovernanceService({ ledger, actor: operator }).quarantineEvidence({
+        evidenceId: "ev_small_embedded", quarantineId: "quarantine_small_embedded",
+        quarantinedBy: operator.id, reason: "Synthetic quarantine of embedded 2-segment doc.", lockLevel: "workflow"
+      });
+      await corpus.rebuild();
+
+      const result = await corpus.fixture.supervision.executeSourcedInvestigation({
+        taskId: corpus.fixture.plannerTaskId, runId: corpus.fixture.plannerRunId,
+        runType: "investigation-planner", investigationId: "inv_sourced_factory_001"
+      }) as { recorded: { handoff: { status: string; outputArtifacts: readonly { artifactKind: string; artifactHash: `sha256:${string}` }[] } } };
+
+      expect(result.recorded.handoff.status).toBe("ready-for-review");
+      expect(modelFetch).toHaveBeenCalledTimes(1);
+      const planArtifact = result.recorded.handoff.outputArtifacts.find(item => item.artifactKind === "investigation-plan-artifact");
+      const plan = await readMountedSourcedOutputArtifact(corpus.fixture.handle, planArtifact!.artifactHash) as {
+        contextPackRefs: readonly { contextPackId: string; contentHash: `sha256:${string}` }[];
+        promptArtifactHash: `sha256:${string}`;
+      };
+      const corpusRef = plan.contextPackRefs.find(ref => ref.contextPackId === "corpus-passages.v1");
+      const pack = await readMountedSourcedOutputArtifact(corpus.fixture.handle, corpusRef!.contentHash) as {
+        passages: readonly { text: string }[]; omitted: { governance: number };
+      };
+      expect(pack.passages.map((passage) => passage.text)).toContain(usablePassage);
+      expect(pack.passages.every((passage) => !passage.text.includes("EMBED-LOCK-"))).toBe(true);
+      expect(pack.omitted.governance).toBe(2);
+      const prompt = await readMountedSourcedOutputArtifact(corpus.fixture.handle, plan.promptArtifactHash) as { text: string };
+      expect(prompt.text).toContain("CLEAN-PACKET-03");
+      expect(prompt.text).not.toContain("EMBED-LOCK-01");
+      expect(prompt.text).not.toContain("EMBED-LOCK-02");
+      const rawHttpBody = String((modelFetch.mock.calls[0] as unknown as [unknown, { body: string }])[1].body);
+      expect(rawHttpBody).toContain("CLEAN-PACKET-03");
+      expect(rawHttpBody).not.toContain("EMBED-LOCK-01");
+      expect(rawHttpBody).not.toContain("EMBED-LOCK-02");
+    } finally {
+      vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
+    }
+  }, mountedSourcedMultiWorkflowTimeoutMs);
+
+  it("does not falsely withhold unrelated evidence sharing short boilerplate headers like Page 1 of 5", async () => {
+    const operator = { id: "actor_sourced_operator", kind: "human" as const, label: "Sourced operator" };
+    vi.stubEnv("CESTUS_AGENT_MISTRAL_MODEL", "approved-model");
+    vi.stubEnv("CESTUS_AGENT_MISTRAL_API_KEY", "disposable-source-model-key");
+    const boilerplate = "Page 1 of 5";
+    const restrictedBody = "Confidential quarterly facility security audit note RESTRICTED-BOILER-01 not for external disclosure.";
+    const cleanBody = "Plan the mounted investigation public procurement summary CLEAN-BOILER-02 for district fleet repairs.";
+    const modelFetch = vi.fn(async (_url?: unknown, init?: { body?: unknown }) => new Response(JSON.stringify({
+      choices: [{ message: { role: "assistant", content: JSON.stringify({
+        claims: offeredPassageClaims(String(init?.body ?? "")),
+        planSummary: "Review the evidence-bound investigation gap and decide the next local task.",
+        objectiveRefs: ["inv_sourced_factory_001"],
+        gapIds: ["gap_sourced_factory_planner"],
+        prioritizedGaps: [{
+          gapId: "gap_sourced_factory_planner", priority: "high", linkedEvidenceRefs: [corpus.fixture.evidenceId],
+          timelineRefs: [], contradictionRefs: [],
+          rationale: "The selected evidence leaves a bounded question for investigator review.",
+          dependencyRefs: ["inv_sourced_factory_001"]
+        }],
+        taskCandidates: [{
+          taskId: "task_candidate_sourced_factory_planner",
+          summary: "Review the selected evidence and document the remaining investigation gap.",
+          priorityRationale: "This local review preserves provenance before any later action.",
+          linkedRefs: ["inv_sourced_factory_001", "gap_sourced_factory_planner"],
+          approvalRequirements: ["human-review"]
+        }],
+        prrDrafts: [],
+        safeNextSteps: ["Review the local plan and decide whether to create a separate task."]
+      }) } }],
+      usage: { prompt_tokens: 12, completion_tokens: 34 }
+    }), { status: 200 }));
+    vi.stubGlobal("fetch", modelFetch);
+    const corpus = await mountedPlannerCorpusFixture({
+      operator,
+      passageText: boilerplate,
+      extraPassages: [cleanBody]
+    });
+    try {
+      const mount = corpus.fixture.handle.mountedWorkspace!;
+      const ledger = corpus.fixture.handle.ledger;
+      const blobStore = new FileBlobStore(mount.paths.blobRoot);
+      const derivativeStore = new FileBlobStore(mount.paths.derivativeRoot);
+      const restrictedBytes = Buffer.from(`${boilerplate}\n\n${restrictedBody}`, "utf8");
+      const storedBytes = await blobStore.put(restrictedBytes);
+      const ingested = await ledger.append({
+        type: "evidence.ingested", version: 1, streamId: "evidence_ev_boiler_restricted",
+        context: {
+          actor: operator, occurredAt: "2026-12-22T10:05:00.000Z",
+          correlationId: "corr_ev_boiler_restricted", coreVersion: "0.1.0", packVersions: { core: "0.1.0" }
+        },
+        payload: {
+          evidenceId: "ev_boiler_restricted", source: { kind: "file", label: "boiler-restricted.txt" },
+          contentHash: storedBytes.contentHash, mediaType: "text/plain", sizeBytes: restrictedBytes.byteLength
+        }
+      });
+      const restrictedArtifact = await derivativeStore.put(Buffer.from(JSON.stringify({
+        schemaVersion: "evidence-extraction.v1", extractionId: "parse_ev_boiler_restricted",
+        evidenceId: "ev_boiler_restricted", sourceContentHash: storedBytes.contentHash,
+        extractor: localExtractorIdentity, format: "text", text: `${boilerplate}\n\n${restrictedBody}`,
+        passages: [
+          { locator: { kind: "text", block: 1, start: 0, end: boilerplate.length }, text: boilerplate },
+          { locator: { kind: "text", block: 2, start: boilerplate.length + 2, end: boilerplate.length + 2 + restrictedBody.length }, text: restrictedBody }
+        ]
+      })));
+      await ledger.append({
+        type: "ingestion.parse.completed", version: 1, streamId: "parse_ev_boiler_restricted",
+        context: ingested.context,
+        payload: {
+          sourceCollectionId: "src_sourced_factory", importBatchId: "imp_sourced_factory",
+          evidenceId: "ev_boiler_restricted", parseJobId: "parse_ev_boiler_restricted",
+          lane: "local", parser: localExtractorIdentity, outputHash: restrictedArtifact.contentHash,
+          outputMediaType: extractionMediaType, completedAt: ingested.context.occurredAt
+        }
+      });
+      await new GovernanceService({ ledger, actor: operator }).quarantineEvidence({
+        evidenceId: "ev_boiler_restricted", quarantineId: "quarantine_boiler",
+        quarantinedBy: operator.id, reason: "Synthetic quarantine with shared short boilerplate.", lockLevel: "workflow"
+      });
+      await corpus.rebuild();
+
+      const result = await corpus.fixture.supervision.executeSourcedInvestigation({
+        taskId: corpus.fixture.plannerTaskId, runId: corpus.fixture.plannerRunId,
+        runType: "investigation-planner", investigationId: "inv_sourced_factory_001"
+      }) as { recorded: { handoff: { status: string; outputArtifacts: readonly { artifactKind: string; artifactHash: `sha256:${string}` }[] } } };
+
+      expect(result.recorded.handoff.status).toBe("ready-for-review");
+      expect(modelFetch).toHaveBeenCalledTimes(1);
+      const planArtifact = result.recorded.handoff.outputArtifacts.find(item => item.artifactKind === "investigation-plan-artifact");
+      const plan = await readMountedSourcedOutputArtifact(corpus.fixture.handle, planArtifact!.artifactHash) as {
+        contextPackRefs: readonly { contextPackId: string; contentHash: `sha256:${string}` }[];
+      };
+      const corpusRef = plan.contextPackRefs.find(ref => ref.contextPackId === "corpus-passages.v1");
+      const pack = await readMountedSourcedOutputArtifact(corpus.fixture.handle, corpusRef!.contentHash) as {
+        passages: readonly { text: string }[]; omitted: { governance: number };
+      };
+      expect(pack.passages.map((passage) => passage.text)).toContain(cleanBody);
+      expect(pack.omitted.governance).toBe(0);
+      const rawHttpBody = String((modelFetch.mock.calls[0] as unknown as [unknown, { body: string }])[1].body);
+      expect(rawHttpBody).toContain("CLEAN-BOILER-02");
+      expect(rawHttpBody).not.toContain("RESTRICTED-BOILER-01");
+    } finally {
+      vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
+    }
+  }, mountedSourcedMultiWorkflowTimeoutMs);
+
+  it("trips the pre-send model-input fence when an embedded restricted segment is quarantined after prompt preparation", async () => {
+    const operator = { id: "actor_sourced_operator", kind: "human" as const, label: "Sourced operator" };
+    vi.stubEnv("CESTUS_AGENT_MISTRAL_MODEL", "approved-model");
+    vi.stubEnv("CESTUS_AGENT_MISTRAL_API_KEY", "disposable-source-model-key");
+    const embeddedSeg1 = "Plan the mounted investigation late-fence note LATE-EMBED-01 describing restricted site procedures.";
+    const embeddedSeg2 = "Plan the mounted investigation late-fence note LATE-EMBED-02 describing restricted vendor keys.";
+    const fillerPassages = Array.from({ length: 18 }, (_, index) =>
+      `Archived public facilities calendar entry LATE-FILLER-${String(index + 1).padStart(2, "0")} covering routine building inspections and utility logs.`
+    );
+    const packetPassages = [embeddedSeg1, embeddedSeg2, ...fillerPassages];
+    let quarantineLateEmbedded: (() => Promise<void>) | undefined;
+    let quarantineCalled = false;
+    const fixture = await mountedSourcedResidentFactoryFixture({
+      operator,
+      sourceBytes: Buffer.from(packetPassages.join("\n\n"), "utf8"),
+      beforePromptArtifactWriteForTest: async () => {
+        quarantineCalled = true;
+        await quarantineLateEmbedded?.();
+      }
+    });
+    const modelFetch = vi.fn(async () => new Response(JSON.stringify({
+      choices: [{ message: { role: "assistant", content: JSON.stringify(cloudPlannerOutput(fixture.evidenceId)) } }],
+      usage: { prompt_tokens: 12, completion_tokens: 34 }
+    }), { status: 200 }));
+    vi.stubGlobal("fetch", modelFetch);
+    try {
+      const mount = fixture.handle.mountedWorkspace!;
+      const ledger = fixture.handle.ledger;
+      const blobStore = new FileBlobStore(mount.paths.blobRoot);
+      const derivativeStore = new FileBlobStore(mount.paths.derivativeRoot);
+      const original = (await ledger.readAll()).find((event): event is KnowledgeEventOf<"evidence.ingested"> =>
+        event.type === "evidence.ingested" && event.payload.evidenceId === fixture.evidenceId);
+      if (original === undefined) throw new Error("Selected evidence missing.");
+      const packetArtifact = await derivativeStore.put(Buffer.from(JSON.stringify({
+        schemaVersion: "evidence-extraction.v1", extractionId: "parse_ev_packet_late_fence",
+        evidenceId: fixture.evidenceId, sourceContentHash: original.payload.contentHash,
+        extractor: localExtractorIdentity, format: "text", text: packetPassages.join("\n\n"),
+        passages: packetPassages.map((text, index) => ({ locator: { kind: "text", block: index + 1, start: 0, end: text.length }, text }))
+      })));
+      await ledger.append({
+        type: "ingestion.parse.completed", version: 1, streamId: "parse_ev_packet_late_fence",
+        context: original.context,
+        payload: {
+          sourceCollectionId: "src_sourced_factory", importBatchId: "imp_sourced_factory",
+          evidenceId: fixture.evidenceId, parseJobId: "parse_ev_packet_late_fence",
+          lane: "local", parser: localExtractorIdentity, outputHash: packetArtifact.contentHash,
+          outputMediaType: extractionMediaType, completedAt: original.context.occurredAt
+        }
+      });
+      const smallBytes = Buffer.from(`${embeddedSeg1}\n\n${embeddedSeg2}`, "utf8");
+      const storedSmall = await blobStore.put(smallBytes);
+      const ingested = await ledger.append({
+        type: "evidence.ingested", version: 1, streamId: "evidence_ev_late_embedded",
+        context: {
+          actor: operator, occurredAt: "2026-12-22T10:05:00.000Z",
+          correlationId: "corr_ev_late_embedded", coreVersion: "0.1.0", packVersions: { core: "0.1.0" }
+        },
+        payload: {
+          evidenceId: "ev_late_embedded", source: { kind: "file", label: "late-embedded.txt" },
+          contentHash: storedSmall.contentHash, mediaType: "text/plain", sizeBytes: smallBytes.byteLength
+        }
+      });
+      const smallArtifact = await derivativeStore.put(Buffer.from(JSON.stringify({
+        schemaVersion: "evidence-extraction.v1", extractionId: "parse_ev_late_embedded",
+        evidenceId: "ev_late_embedded", sourceContentHash: storedSmall.contentHash,
+        extractor: localExtractorIdentity, format: "text", text: `${embeddedSeg1}\n\n${embeddedSeg2}`,
+        passages: [
+          { locator: { kind: "text", block: 1, start: 0, end: embeddedSeg1.length }, text: embeddedSeg1 },
+          { locator: { kind: "text", block: 2, start: embeddedSeg1.length + 2, end: embeddedSeg1.length + 2 + embeddedSeg2.length }, text: embeddedSeg2 }
+        ]
+      })));
+      await ledger.append({
+        type: "ingestion.parse.completed", version: 1, streamId: "parse_ev_late_embedded",
+        context: ingested.context,
+        payload: {
+          sourceCollectionId: "src_sourced_factory", importBatchId: "imp_sourced_factory",
+          evidenceId: "ev_late_embedded", parseJobId: "parse_ev_late_embedded",
+          lane: "local", parser: localExtractorIdentity, outputHash: smallArtifact.contentHash,
+          outputMediaType: extractionMediaType, completedAt: ingested.context.occurredAt
+        }
+      });
+      quarantineLateEmbedded = async () => {
+        await new GovernanceService({ ledger, actor: operator }).quarantineEvidence({
+          evidenceId: "ev_late_embedded", quarantineId: "quarantine_late_embedded",
+          quarantinedBy: operator.id, reason: "Synthetic late quarantine of embedded segments.", lockLevel: "workflow"
+        });
+      };
+
+      await expect(fixture.supervision.executeSourcedInvestigation({
+        taskId: fixture.plannerTaskId, runId: fixture.plannerRunId,
+        runType: "investigation-planner", investigationId: "inv_sourced_factory_001"
+      })).rejects.toThrow();
+      expect(quarantineCalled).toBe(true);
+      expect(modelFetch).not.toHaveBeenCalled();
+      const events = await ledger.readAll();
+      expect(events.map(event => event.type)).not.toEqual(expect.arrayContaining(["agent.model-invocation.requested"]));
+      expect(events.find(event => event.type === "agent.specialist-run.failed")?.payload).toMatchObject({
+        runId: fixture.plannerRunId, category: "stale-source", retryable: false
+      });
+    } finally {
+      vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
+    }
+  }, mountedSourcedMultiWorkflowTimeoutMs);
+
+  it("withholds embedded restricted segments in no-graph evidence-summary safeNarrative and fails closed on unreadable restricted extraction", async () => {
+    const operator = { id: "actor_sourced_operator", kind: "human" as const, label: "Sourced operator" };
+    vi.stubEnv("CESTUS_AGENT_MISTRAL_MODEL", "approved-model");
+    vi.stubEnv("CESTUS_AGENT_MISTRAL_API_KEY", "disposable-source-model-key");
+    const restrictedSeg = "Synthetic restricted narrative clause NARRATIVE-LOCK-01 covering sealed internal audit records.";
+    const selectedText = `${restrictedSeg}\n\n${Array.from({ length: 19 }, (_, index) =>
+      `Synthetic public attachment paragraph NARRATIVE-PUBLIC-${String(index + 1).padStart(2, "0")} covering routine fleet scheduling.`
+    ).join("\n\n")}`;
+    const fixture = await mountedSourcedResidentFactoryFixture({
+      operator,
+      sourceBytes: Buffer.from(selectedText, "utf8")
+    });
+    const modelFetch = vi.fn(async () => new Response(JSON.stringify({
+      choices: [{ message: { role: "assistant", content: JSON.stringify(cloudPlannerOutput(fixture.evidenceId)) } }],
+      usage: { prompt_tokens: 12, completion_tokens: 34 }
+    }), { status: 200 }));
+    vi.stubGlobal("fetch", modelFetch);
+    try {
+      const mount = fixture.handle.mountedWorkspace!;
+      const ledger = fixture.handle.ledger;
+      const blobStore = new FileBlobStore(mount.paths.blobRoot);
+      const derivativeStore = new FileBlobStore(mount.paths.derivativeRoot);
+      const restrictedBytes = Buffer.from(restrictedSeg, "utf8");
+      const storedBytes = await blobStore.put(restrictedBytes);
+      const ingested = await ledger.append({
+        type: "evidence.ingested", version: 1, streamId: "evidence_ev_restricted_narrative",
+        context: {
+          actor: operator, occurredAt: "2026-12-22T10:05:00.000Z",
+          correlationId: "corr_ev_restricted_narrative", coreVersion: "0.1.0", packVersions: { core: "0.1.0" }
+        },
+        payload: {
+          evidenceId: "ev_restricted_narrative", source: { kind: "file", label: "restricted-narrative.txt" },
+          contentHash: storedBytes.contentHash, mediaType: "text/plain", sizeBytes: restrictedBytes.byteLength
+        }
+      });
+      const restrictedArtifact = await derivativeStore.put(Buffer.from(JSON.stringify({
+        schemaVersion: "evidence-extraction.v1", extractionId: "parse_ev_restricted_narrative",
+        evidenceId: "ev_restricted_narrative", sourceContentHash: storedBytes.contentHash,
+        extractor: localExtractorIdentity, format: "text", text: restrictedSeg,
+        passages: [{ locator: { kind: "text", block: 1, start: 0, end: restrictedSeg.length }, text: restrictedSeg }]
+      })));
+      await ledger.append({
+        type: "ingestion.parse.completed", version: 1, streamId: "parse_ev_restricted_narrative",
+        context: ingested.context,
+        payload: {
+          sourceCollectionId: "src_sourced_factory", importBatchId: "imp_sourced_factory",
+          evidenceId: "ev_restricted_narrative", parseJobId: "parse_ev_restricted_narrative",
+          lane: "local", parser: localExtractorIdentity, outputHash: restrictedArtifact.contentHash,
+          outputMediaType: extractionMediaType, completedAt: ingested.context.occurredAt
+        }
+      });
+      await new GovernanceService({ ledger, actor: operator }).quarantineEvidence({
+        evidenceId: "ev_restricted_narrative", quarantineId: "quarantine_narrative_seg",
+        quarantinedBy: operator.id, reason: "Synthetic quarantine for narrative passage check.", lockLevel: "workflow"
+      });
+
+      await fixture.supervision.executeSourcedInvestigation({
+        taskId: fixture.plannerTaskId, runId: fixture.plannerRunId,
+        runType: "investigation-planner", investigationId: "inv_sourced_factory_001"
+      });
+      expect(modelFetch).toHaveBeenCalledTimes(1);
+      const sent = String((modelFetch.mock.calls[0] as unknown as [unknown, { body: string }])[1].body);
+      expect(sent).toContain(`Evidence ${fixture.evidenceId} source text is withheld from model input.`);
+      expect(sent).not.toContain("NARRATIVE-LOCK-01");
+    } finally {
+      vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
+    }
+  }, mountedSourcedMultiWorkflowTimeoutMs);
+
+  it("refuses a cloud sourced turn when selected evidence embeds a restricted segment in its sourced passage window", async () => {
+    const operator = { id: "actor_sourced_operator", kind: "human" as const, label: "Sourced operator" };
+    const token = "disposable-sourced-segment-operator-token";
+    vi.stubEnv("CESTUS_AGENT_OPENROUTER_MODEL", "approved-model");
+    vi.stubEnv("CESTUS_AGENT_OPENROUTER_API_KEY", "disposable-source-model-key");
+    const restrictedSeg = "From: Morgan Vale\nDate: 2026-03-14\nRestricted sourced passage SOURCED-LOCK-01 covering sealed internal audit records.";
+    const selectedText = `${restrictedSeg}\n\n${Array.from({ length: 19 }, (_, index) =>
+      `Archived public attachment paragraph SOURCED-PUBLIC-${String(index + 1).padStart(2, "0")} covering routine fleet scheduling.`
+    ).join("\n\n")}`;
+    const fixture = await mountedSourcedResidentFactoryFixture({
+      ontologyReviewEvidence: true,
+      mediaType: "text/plain",
+      sourceBytes: Buffer.from(selectedText, "utf8")
+    });
+    const modelFetch = vi.fn(async () => new Response("{}", { status: 200 }));
+    vi.stubGlobal("fetch", modelFetch);
+    const handler = createLocalRuntimeHttpHandler({
+      config: { ...fixture.handle.config, http: { ...fixture.handle.config.http, authRequired: true, authToken: token } },
+      actor: operator, now: fixture.now, seedEvents: [],
+      residentIdentityBootstrapForTest: async ({ workspaceId }) => ({
+        schemaVersion: "resident-identity-lifecycle.v1", state: "ready", residentAgentId: "agent_default",
+        workspaceId, initialized: true, eventIds: [],
+        safeMessage: "Resident identity is ready.", allowedRepairActions: []
+      })
+    });
+    try {
+      const mount = fixture.handle.mountedWorkspace!;
+      const ledger = fixture.handle.ledger;
+      const blobStore = new FileBlobStore(mount.paths.blobRoot);
+      const derivativeStore = new FileBlobStore(mount.paths.derivativeRoot);
+      const restrictedBytes = Buffer.from(restrictedSeg, "utf8");
+      const storedBytes = await blobStore.put(restrictedBytes);
+      const ingested = await ledger.append({
+        type: "evidence.ingested", version: 1, streamId: "evidence_ev_restricted_sourced",
+        context: {
+          actor: operator, occurredAt: "2026-12-22T10:05:00.000Z",
+          correlationId: "corr_ev_restricted_sourced", coreVersion: "0.1.0", packVersions: { core: "0.1.0" }
+        },
+        payload: {
+          evidenceId: "ev_restricted_sourced", source: { kind: "file", label: "restricted-sourced.txt" },
+          contentHash: storedBytes.contentHash, mediaType: "text/plain", sizeBytes: restrictedBytes.byteLength
+        }
+      });
+      const restrictedArtifact = await derivativeStore.put(Buffer.from(JSON.stringify({
+        schemaVersion: "evidence-extraction.v1", extractionId: "parse_ev_restricted_sourced",
+        evidenceId: "ev_restricted_sourced", sourceContentHash: storedBytes.contentHash,
+        extractor: localExtractorIdentity, format: "text", text: restrictedSeg,
+        passages: [{ locator: { kind: "text", block: 1, start: 0, end: restrictedSeg.length }, text: restrictedSeg }]
+      })));
+      await ledger.append({
+        type: "ingestion.parse.completed", version: 1, streamId: "parse_ev_restricted_sourced",
+        context: ingested.context,
+        payload: {
+          sourceCollectionId: "src_sourced_factory", importBatchId: "imp_sourced_factory",
+          evidenceId: "ev_restricted_sourced", parseJobId: "parse_ev_restricted_sourced",
+          lane: "local", parser: localExtractorIdentity, outputHash: restrictedArtifact.contentHash,
+          outputMediaType: extractionMediaType, completedAt: ingested.context.occurredAt
+        }
+      });
+      await new GovernanceService({ ledger, actor: operator }).quarantineEvidence({
+        evidenceId: "ev_restricted_sourced", quarantineId: "quarantine_sourced_seg",
+        quarantinedBy: operator.id, reason: "Synthetic quarantine for sourced turn passage check.", lockLevel: "workflow"
+      });
+
+      const started = await handler({
+        method: "POST",
+        url: `/api/agent/tasks/${fixture.timelineTaskId}/sourced-investigation`,
+        headers: { authorization: `Bearer ${token}` },
+        body: JSON.stringify({ runType: "timeline-builder", runId: fixture.timelineRunId, evidenceIds: [fixture.evidenceId] })
+      });
+      expect(started.status, started.body).toBe(409);
+      expect(started.body).not.toContain("SOURCED-LOCK-01");
+      expect(modelFetch).not.toHaveBeenCalled();
+      expect((await ledger.readAll()).some(event =>
+        event.type === "agent.task.orchestration.claimed" && event.payload.taskId === fixture.timelineTaskId)).toBe(false);
+    } finally {
+      await handler.close();
+      vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
+    }
+  }, mountedSourcedMultiWorkflowTimeoutMs);
+
+  it("fails a cloud planner run closed without calling the provider when a restricted extraction is unreadable", async () => {
+    const operator = { id: "actor_sourced_operator", kind: "human" as const, label: "Sourced operator" };
+    vi.stubEnv("CESTUS_AGENT_MISTRAL_MODEL", "approved-model");
+    vi.stubEnv("CESTUS_AGENT_MISTRAL_API_KEY", "disposable-source-model-key");
+    const corpus = await mountedPlannerCorpusFixture({ operator });
+    const modelFetch = vi.fn(async () => new Response("{}", { status: 200 }));
+    vi.stubGlobal("fetch", modelFetch);
+    try {
+      const ledger = corpus.fixture.handle.ledger;
+      const missingHash = `sha256:${createHash("sha256").update("missing-restricted-blob").digest("hex")}` as const;
+      const ingested = await ledger.append({
+        type: "evidence.ingested", version: 1, streamId: "evidence_ev_unreadable_restricted",
+        context: {
+          actor: operator, occurredAt: "2026-12-22T10:05:00.000Z",
+          correlationId: "corr_ev_unreadable_restricted", coreVersion: "0.1.0", packVersions: { core: "0.1.0" }
+        },
+        payload: {
+          evidenceId: "ev_unreadable_restricted", source: { kind: "file", label: "unreadable-restricted.txt" },
+          contentHash: `sha256:${createHash("sha256").update("unreadable-source-bytes").digest("hex")}`,
+          mediaType: "text/plain", sizeBytes: 64
+        }
+      });
+      await ledger.append({
+        type: "ingestion.parse.completed", version: 1, streamId: "parse_ev_unreadable_restricted",
+        context: ingested.context,
+        payload: {
+          sourceCollectionId: "src_sourced_factory", importBatchId: "imp_sourced_factory",
+          evidenceId: "ev_unreadable_restricted", parseJobId: "parse_ev_unreadable_restricted",
+          lane: "local", parser: localExtractorIdentity, outputHash: missingHash,
+          outputMediaType: extractionMediaType, completedAt: ingested.context.occurredAt
+        }
+      });
+      await new GovernanceService({ ledger, actor: operator }).quarantineEvidence({
+        evidenceId: "ev_unreadable_restricted", quarantineId: "quarantine_unreadable_e2e",
+        quarantinedBy: operator.id, reason: "Synthetic unreadable extraction quarantine.", lockLevel: "workflow"
+      });
+
+      await expect(corpus.fixture.supervision.executeSourcedInvestigation({
+        taskId: corpus.fixture.plannerTaskId, runId: corpus.fixture.plannerRunId,
+        runType: "investigation-planner", investigationId: "inv_sourced_factory_001"
+      })).rejects.toThrow();
+      expect(modelFetch).not.toHaveBeenCalled();
+      const events = await ledger.readAll();
+      expect(events.map(event => event.type)).not.toEqual(expect.arrayContaining(["agent.model-invocation.requested"]));
     } finally {
       vi.unstubAllGlobals();
       vi.unstubAllEnvs();
@@ -4958,7 +5646,7 @@ function cloudPlannerOutput(evidenceId: string) {
 }
 
 async function mountedPlannerCorpusFixture(options: {
-  readonly beforePromptArtifactWriteForTest?: () => void;
+  readonly beforePromptArtifactWriteForTest?: () => void | Promise<void>;
   readonly extraPassages?: readonly string[];
   readonly titleSearchMisses?: boolean;
   readonly operator?: { readonly id: string; readonly kind: "human"; readonly label: string };

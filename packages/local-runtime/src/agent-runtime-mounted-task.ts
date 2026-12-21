@@ -73,7 +73,14 @@ import dispatcherDefault from "../../agent/src/domain-execution-dispatcher.js";
 import { acceptedGraphAssertionReviewDescriptor } from "../../agent/src/adapters/accepted-graph-review.js";
 import { createResidentPlanCandidateProvider } from "../../agent/src/resident-plan-candidate-provider.js";
 import { InvalidSourcedClaimError, prepareSourcedInvestigationOntologyActions, readSourcedClaimPassages, sourcedClaimPassage, sourcedClaimTurnPacket } from "../../agent/src/sourced-investigation-ontology-gateway.js";
-import { mountedModelInputWithheldEvidence as readMountedModelInputWithheldEvidence } from "./mounted-model-input-restriction.js";
+import {
+  createMountedModelInputRestrictionCache,
+  hasNewModelInputRestrictionConflict,
+  mountedModelInputRestriction as readMountedModelInputRestriction,
+  type MountedModelInputRestriction,
+  type MountedModelInputRestrictionCache
+} from "./mounted-model-input-restriction.js";
+import { hasWithheldModelInputPrefixSegment } from "../../ontology/src/model-input-restriction.js";
 import { assertSourcedTurnCredentialSafe, createSourcedInvestigationTurnTransfer, sourcedTurnTransferToolId } from "../../agent/src/sourced-investigation-turn-transfer.js";
 import {
   assertMountedAdvisoryTransferPreviewCurrent,
@@ -1671,11 +1678,12 @@ async function runMountedSourcedInvestigationTaskInternal(
     ]);
   }
   const sourcedModelInput = execution.model !== undefined && input.runType !== "report-builder";
+  const restrictionCache = createMountedModelInputRestrictionCache();
   const selectedEvidence = exactEvidenceBindings(eventsBeforeRun, input.evidenceIds);
-  const withheldEvidence = sourcedModelInput
-    ? await mountedModelInputWithheldEvidence(input.handle, eventsBeforeRun, selectedEvidence.map(binding => binding.evidenceId))
-    : new Set<string>();
-  const evidence = selectedEvidence.filter(binding => !withheldEvidence.has(binding.evidenceId));
+  const modelInputRestriction = sourcedModelInput
+    ? await mountedModelInputRestriction(input.handle, eventsBeforeRun, selectedEvidence.map(binding => binding.evidenceId), restrictionCache)
+    : undefined;
+  let evidence = selectedEvidence.filter(binding => !(modelInputRestriction?.isWithheldEvidence(binding.evidenceId) ?? false));
   const priorTaskRuns = [...projectionBeforeRun.runs.values()].filter((run) => run.taskId === input.taskId);
   if (task.status !== "queued" || task.runId !== undefined || priorTaskRuns.length !== 0 ||
     projectionBeforeRun.runs.has(input.runId)) {
@@ -1685,6 +1693,30 @@ async function runMountedSourcedInvestigationTaskInternal(
     throw mountedConflict("The selected evidence is withheld from model input by governance.");
   }
   await verifyMountedEvidenceSourceBytes(authority, evidence);
+  const sourcedPassagesByEvidenceId = new Map<string, string>();
+  if (sourcedModelInput && !("request" in execution) && modelInputRestriction !== undefined) {
+    const allowedEvidence: EvidenceBinding[] = [];
+    for (const binding of evidence) {
+      if (!isReadableIngestionTextMediaType(binding.mediaType)) {
+        allowedEvidence.push(binding);
+        continue;
+      }
+      const bytes = await authority.readSourceArtifact(binding.contentHash);
+      const rawText = decodeSourcedEvidenceText(bytes);
+      const passage = rawText.slice(0, 2048);
+      if (modelInputRestriction.isWithheldDocumentText(rawText) ||
+        modelInputRestriction.isWithheldPassage(passage) ||
+        hasWithheldModelInputPrefixSegment(rawText, 2048, "raw", modelInputRestriction.isWithheldPassage)) {
+        continue;
+      }
+      sourcedPassagesByEvidenceId.set(binding.evidenceId, passage);
+      allowedEvidence.push(binding);
+    }
+    evidence = allowedEvidence;
+    if (evidence.length === 0) {
+      throw mountedConflict("The selected evidence is withheld from model input by governance.");
+    }
+  }
 
   const retryGeneration = 0;
   const attemptId = buildTaskAttemptId({
@@ -1699,7 +1731,7 @@ async function runMountedSourcedInvestigationTaskInternal(
     approvedRunId: input.runId
   });
   const graphContext = "request" in execution ? undefined : await mountedSpecialistFindings(
-    input, authority, evidence, task.title, execution.model !== undefined && !sourcedModelInput, sourcedModelInput
+    input, authority, evidence, task.title, execution.model !== undefined && !sourcedModelInput, sourcedModelInput, restrictionCache
   );
   const graphFindings = graphContext?.findings;
   if (execution.model !== undefined) {
@@ -1725,8 +1757,8 @@ async function runMountedSourcedInvestigationTaskInternal(
         if (binding === undefined || !isReadableIngestionTextMediaType(binding.mediaType)) {
           throw mountedConflict("Sourced model review requires selected evidence in a readable text format.");
         }
-        const bytes = await authority.readSourceArtifact(binding.contentHash);
-        const passage = decodeSourcedEvidenceText(bytes).slice(0, 2048);
+        const cached = sourcedPassagesByEvidenceId.get(evidenceId);
+        const passage = cached ?? decodeSourcedEvidenceText(await authority.readSourceArtifact(binding.contentHash)).slice(0, 2048);
         return sourcedClaimPassage(evidenceId, passage);
       }));
       try {
@@ -1734,7 +1766,16 @@ async function runMountedSourcedInvestigationTaskInternal(
         for (const choice of actions.choices) {
           if (choice.action !== "review") continue;
           for (const value of Object.values(choice.assertion)) {
-            if (typeof value === "string") assertSourcedTurnCredentialSafe(value);
+            if (typeof value === "string") {
+              assertSourcedTurnCredentialSafe(value);
+              if (modelInputRestriction?.isWithheldPassage(value) === true) {
+                throw mountedConflict("The selected evidence is withheld from model input by governance.");
+              }
+            }
+          }
+          const quote = choice.assertion.grounding?.quote;
+          if (typeof quote === "string" && modelInputRestriction?.isWithheldPassage(quote) === true) {
+            throw mountedConflict("The selected evidence is withheld from model input by governance.");
           }
         }
       } catch (error) {
@@ -1778,11 +1819,20 @@ async function runMountedSourcedInvestigationTaskInternal(
       return await runMountedSourcedInvestigation(input, { model, request });
     }
     const toolRequestId = execution.request.payload.toolRequestId;
-    const assertModelInputStillAllowed = async (boundLedgerEventCount: number) => {
+    const assertModelInputStillAllowed = async (
+      boundLedgerEventCount: number,
+      messages: readonly { readonly role: string; readonly content: string }[]
+    ) => {
       if (!sourcedModelInput) return;
       const events = await ledger.readAll();
-      if (events.length !== boundLedgerEventCount ||
-        (await mountedModelInputWithheldEvidence(input.handle, events, evidence.map(binding => binding.evidenceId))).size > 0) {
+      if (events.length !== boundLedgerEventCount) {
+        throw mountedConflict("Evidence governance changed before the sourced model turn was sent; refresh the investigation.");
+      }
+      const currentRestriction = await mountedModelInputRestriction(
+        input.handle, events, evidence.map(binding => binding.evidenceId), restrictionCache
+      );
+      if (currentRestriction.withheldEvidenceIds.size > 0 ||
+        sourcedTurnMessagesContainWithheldPassage(messages, currentRestriction)) {
         throw mountedConflict("Evidence governance changed before the sourced model turn was sent; refresh the investigation.");
       }
     };
@@ -1800,7 +1850,7 @@ async function runMountedSourcedInvestigationTaskInternal(
       if (authorized.authorizationEventId !== graph.authorization.id) {
         throw mountedConflict("The second sourced turn does not match its graph review's provider authority.");
       }
-      await assertModelInputStillAllowed(authorized.approved.ledgerEventCount);
+      await assertModelInputStillAllowed(authorized.approved.ledgerEventCount, authorized.approved.messages);
       const result = await transfer.resume(toolRequestId, authorized.approved.ledgerEventCount);
       if (result.status !== "completed") return result;
       const events = await ledger.readAll();
@@ -1933,7 +1983,7 @@ async function runMountedSourcedInvestigationTaskInternal(
         actor: residentActor, runId: input.runId, evidence, now: input.now, assertCurrent: authority.revalidate,
         passages: readSourcedClaimPassages(authorized.approved.messages)
       });
-      await assertModelInputStillAllowed(authorityReadback.provider.durableLedgerEventCount);
+      await assertModelInputStillAllowed(authorityReadback.provider.durableLedgerEventCount, authorized.approved.messages);
       const result = await transfer.resume(toolRequestId, authorityReadback.provider.durableLedgerEventCount);
       if (result.status !== "completed") return result;
       const selection = result.turn.message.toolCalls.length === 0
@@ -2411,7 +2461,8 @@ async function runMountedAdvisoryTaskInternal(
     throw mountedConflict("Mounted resident task is not an untouched queued advisory task.");
   }
   await verifyMountedEvidenceSourceBytes(authority, evidence);
-  const graphContext = await mountedSpecialistFindings(input, authority, evidence, task.title, false, true);
+  const restrictionCache = createMountedModelInputRestrictionCache();
+  const graphContext = await mountedSpecialistFindings(input, authority, evidence, task.title, false, true, restrictionCache);
   const graphFindings = graphContext?.findings;
   const [priorTimelineDraft, priorContradictionDraft] = input.runType === "investigation-planner"
     ? await Promise.all([
@@ -2485,7 +2536,8 @@ async function runMountedAdvisoryTaskInternal(
     graphConfigured: graphContext !== undefined,
     graphFindings,
     modelInput: true,
-    handle: input.handle
+    handle: input.handle,
+    restrictionCache
   });
   if (input.runType === "investigation-planner") {
     const selectedEvidenceIds = new Set(evidence.map((binding) => binding.evidenceId));
@@ -2527,7 +2579,8 @@ async function runMountedAdvisoryTaskInternal(
         handle: input.handle,
         evidence,
         revalidate: authority.revalidate,
-        readSourceArtifact: authority.readSourceArtifact
+        readSourceArtifact: authority.readSourceArtifact,
+        restrictionCache
       })
     });
     if (priorTimelineDraft === undefined) {
@@ -2637,7 +2690,9 @@ async function runMountedAdvisoryTaskInternal(
     allowedRunStates: ["running", "completed"]
   }, {
     evidenceIds: evidence.map((binding) => binding.evidenceId),
-    preparedEvents: contextEvents
+    preparedEvents: contextEvents,
+    preparedPassages: preparedModelInputPassages(contextPacks),
+    restrictionCache
   });
   if (issued !== undefined) {
     const materialStore = taskFencedManifestStore(issued.binding.materialStore, input.handle, input.taskId, input.runId);
@@ -2952,7 +3007,8 @@ export async function runMountedEvidenceTriageTask(
     throw mountedConflict("Mounted resident task is not an untouched queued evidence-triage task.");
   }
   await verifyMountedEvidenceSourceBytes(authority, evidence);
-  const graphContext = await mountedSpecialistFindings(input, authority, evidence, task.title, false, true);
+  const restrictionCache = createMountedModelInputRestrictionCache();
+  const graphContext = await mountedSpecialistFindings(input, authority, evidence, task.title, false, true, restrictionCache);
   const handoffAuthority = input.providerMode === "local-fake"
     ? await acquireMountedTaskHandoffAuthority({
         handle: input.handle,
@@ -3007,7 +3063,8 @@ export async function runMountedEvidenceTriageTask(
       graphConfigured: graphContext !== undefined,
       now: operationNow,
       modelInput: true,
-      handle: input.handle
+      handle: input.handle,
+      restrictionCache
     });
     const scope = Object.freeze({ kind: "task", refs: Object.freeze([input.taskId]) });
     await authority.revalidate();
@@ -3277,7 +3334,8 @@ async function mountedSpecialistFindings(
   evidence: readonly EvidenceBinding[],
   searchText: string,
   exportableOnly = false,
-  modelInput = false
+  modelInput = false,
+  restrictionCache?: MountedModelInputRestrictionCache
 ) {
   if (!input.specialistGraph) return undefined;
   try {
@@ -3285,7 +3343,8 @@ async function mountedSpecialistFindings(
       graph: input.specialistGraph, handle: input.handle, evidence, revalidate: authority.revalidate,
       readSourceArtifact: authority.readSourceArtifact,
       planner: input.runType === "investigation-planner", runType: input.runType, exportableOnly, modelInput,
-      searchText: searchText.slice(0, 500)
+      searchText: searchText.slice(0, 500),
+      ...(restrictionCache === undefined ? {} : { restrictionCache })
     });
   } catch {
     throw mountedConflict("Mounted specialist graph is unavailable for the current evidence scope.");
@@ -5924,14 +5983,26 @@ async function mountedEvidencePassageText(
   authority: { readSourceArtifact(contentHash: ContentHash): Promise<Buffer> },
   contentHash: ContentHash,
   evidenceId: string,
-  withholdCredentialShapedText = false
+  withholdCredentialShapedText = false,
+  restriction?: MountedModelInputRestriction
 ): Promise<string> {
   let text = `Evidence ${evidenceId} is mounted for local triage.`;
   try {
     const bytes = await authority.readSourceArtifact(contentHash);
     if (isUtf8(bytes)) {
-      const decoded = bytes.toString("utf8").replace(/\u0000/g, "").replace(/\s+/g, " ").trim();
-      if (decoded.length >= 8 && !decoded.includes("\uFFFD")) text = decoded.slice(0, 2_000);
+      const raw = bytes.toString("utf8").replace(/\u0000/g, "");
+      const decoded = raw.replace(/\s+/g, " ").trim();
+      if (decoded.length >= 8 && !decoded.includes("\uFFFD")) {
+        const candidate = decoded.slice(0, 2_000);
+        if (restriction !== undefined && (
+          restriction.isWithheldDocumentText(raw) ||
+          restriction.isWithheldPassage(candidate) ||
+          hasWithheldModelInputPrefixSegment(raw, 2_000, "normalized", restriction.isWithheldPassage)
+        )) {
+          return withheldModelInputText(evidenceId);
+        }
+        text = candidate;
+      }
     }
     if (withholdCredentialShapedText && containsCredentialShapedEvidenceText(text)) text = withheldModelInputText(evidenceId);
   } catch {
@@ -5944,14 +6015,123 @@ function withheldModelInputText(evidenceId: string): string {
   return `Evidence ${evidenceId} source text is withheld from model input.`;
 }
 
-async function mountedModelInputWithheldEvidence(
+async function mountedModelInputRestriction(
   handle: Pick<LocalRuntimeHandle, "mountedWorkspace">,
   events: readonly KnowledgeEvent[],
-  evidenceIds: readonly string[]
-): Promise<Set<string>> {
-  return await readMountedModelInputWithheldEvidence({
-    events, evidenceIds, derivativeRoot: handle.mountedWorkspace?.paths.derivativeRoot
+  evidenceIds: readonly string[],
+  cache?: MountedModelInputRestrictionCache
+): Promise<MountedModelInputRestriction> {
+  return await readMountedModelInputRestriction({
+    events,
+    evidenceIds,
+    derivativeRoot: handle.mountedWorkspace?.paths.derivativeRoot,
+    ...(cache === undefined ? {} : { cache })
   });
+}
+
+function embeddedJsonQuotes(text: string): string[] {
+  const quotes: string[] = [];
+  for (const match of text.matchAll(/"quote":("(?:\\.|[^"\\])*")/g)) {
+    try {
+      const parsed = JSON.parse(match[1]!);
+      if (typeof parsed === "string") quotes.push(parsed);
+    } catch {
+      continue;
+    }
+  }
+  return quotes;
+}
+
+function textOrEmbeddedQuotesWithheld(text: string, restriction: MountedModelInputRestriction): boolean {
+  if (restriction.isWithheldPassage(text)) return true;
+  return embeddedJsonQuotes(text).some((quote) => restriction.isWithheldPassage(quote));
+}
+
+function preparedModelInputPassages(contextPacks: readonly VerifiedResolvedContextPack[]): readonly string[] {
+  const passages: string[] = [];
+  for (const pack of contextPacks) {
+    if (pack.ref.contextPackId === "evidence-summary.v1" && pack.payload !== null && typeof pack.payload === "object") {
+      const items = Reflect.get(pack.payload, "items");
+      if (Array.isArray(items)) {
+        for (const item of items) {
+          if (item === null || typeof item !== "object") continue;
+          const narrative = Reflect.get(item, "safeNarrative");
+          const evidenceId = Reflect.get(item, "evidenceId");
+          if (typeof narrative === "string" && (typeof evidenceId !== "string" || narrative !== withheldModelInputText(evidenceId))) {
+            passages.push(narrative, ...embeddedJsonQuotes(narrative));
+          }
+        }
+      }
+    }
+    if (pack.ref.contextPackId === "corpus-passages.v1" && pack.payload !== null && typeof pack.payload === "object") {
+      const items = Reflect.get(pack.payload, "passages");
+      if (Array.isArray(items)) {
+        for (const item of items) {
+          if (item === null || typeof item !== "object") continue;
+          const text = Reflect.get(item, "text");
+          if (typeof text === "string") passages.push(text);
+        }
+      }
+    }
+  }
+  return passages;
+}
+
+function sourcedTurnMessagesContainWithheldPassage(
+  messages: readonly { readonly role: string; readonly content: string }[],
+  restriction: MountedModelInputRestriction
+): boolean {
+  const userMessage = messages.find((message) => message.role === "user")?.content;
+  if (userMessage === undefined) return false;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(userMessage);
+  } catch {
+    return restriction.isWithheldPassage(userMessage);
+  }
+  if (parsed === null || typeof parsed !== "object") return false;
+  const passages = Reflect.get(parsed, "passages");
+  if (Array.isArray(passages)) {
+    for (const entry of passages) {
+      if (entry === null || typeof entry !== "object") continue;
+      const passage = Reflect.get(entry, "passage");
+      if (typeof passage === "string" && restriction.isWithheldPassage(passage)) return true;
+    }
+  }
+  const graphFindings = Reflect.get(parsed, "graphFindings");
+  if (graphFindings !== null && typeof graphFindings === "object") {
+    for (const value of Object.values(graphFindings as Record<string, unknown>)) {
+      if (typeof value === "string" && textOrEmbeddedQuotesWithheld(value, restriction)) return true;
+    }
+  }
+  const choices = Reflect.get(parsed, "choices");
+  if (Array.isArray(choices)) {
+    for (const choice of choices) {
+      if (choice === null || typeof choice !== "object") continue;
+      const assertion = Reflect.get(choice, "assertion");
+      if (assertion === null || typeof assertion !== "object") continue;
+      for (const value of Object.values(assertion as Record<string, unknown>)) {
+        if (typeof value === "string" && restriction.isWithheldPassage(value)) return true;
+      }
+      const grounding = Reflect.get(assertion, "grounding");
+      const quote = grounding !== null && typeof grounding === "object" ? Reflect.get(grounding, "quote") : undefined;
+      if (typeof quote === "string" && restriction.isWithheldPassage(quote)) return true;
+    }
+  }
+  const graphReview = Reflect.get(parsed, "graphReview");
+  if (graphReview !== null && typeof graphReview === "object") {
+    const grounding = Reflect.get(graphReview, "grounding");
+    const quote = grounding !== null && typeof grounding === "object" ? Reflect.get(grounding, "quote") : undefined;
+    for (const value of [
+      Reflect.get(graphReview, "subjectRef"),
+      Reflect.get(graphReview, "predicate"),
+      Reflect.get(graphReview, "object"),
+      quote
+    ]) {
+      if (typeof value === "string" && restriction.isWithheldPassage(value)) return true;
+    }
+  }
+  return false;
 }
 
 function createMountedEvidenceTriageContextRegistry(input: {
@@ -5964,12 +6144,13 @@ function createMountedEvidenceTriageContextRegistry(input: {
   readonly graphFindings?: ReadonlyMap<string, SpecialistGraphFindingSummary> | undefined;
   readonly modelInput?: boolean;
   readonly handle?: Pick<LocalRuntimeHandle, "mountedWorkspace">;
+  readonly restrictionCache?: MountedModelInputRestrictionCache;
 }) {
   const registry = createContextPackRegistry();
-  let withheldEvidence: Promise<Set<string>> | undefined;
-  const withheld = () => withheldEvidence ??= input.modelInput === true
-    ? mountedModelInputWithheldEvidence(input.handle ?? {}, input.events, input.evidence.map((binding) => binding.evidenceId))
-    : Promise.resolve(new Set<string>());
+  let modelInputRestrictionPromise: Promise<MountedModelInputRestriction | undefined> | undefined;
+  const restriction = () => modelInputRestrictionPromise ??= input.modelInput === true
+    ? mountedModelInputRestriction(input.handle ?? {}, input.events, input.evidence.map((binding) => binding.evidenceId), input.restrictionCache)
+    : Promise.resolve(undefined);
   const governance = buildGovernanceProjection(input.events);
   const investigativeScope = Object.freeze({ kind: "task" as const, id: input.taskId });
   const acceptedAssertions = acceptedGraphAssertionRows(input.events, input.evidence);
@@ -6061,11 +6242,24 @@ function createMountedEvidenceTriageContextRegistry(input: {
               .map((tag) => Object.freeze({
                 tag: tag.tag, source: tag.source, state: tag.status, confidence: tag.confidence, eventId: tag.eventId
               }))),
-            ...(input.graphConfigured
-              ? (input.graphFindings?.get(evidenceId) === undefined ? {} : { safeNarrative: input.graphFindings.get(evidenceId)!.narrative })
-              : { safeNarrative: (await withheld()).has(evidenceId)
+            ...(await (async () => {
+              const activeRestriction = await restriction();
+              if (input.graphConfigured) {
+                const graphFinding = input.graphFindings?.get(evidenceId);
+                if (graphFinding === undefined) return {};
+                if (activeRestriction !== undefined &&
+                  (activeRestriction.isWithheldEvidence(evidenceId) ||
+                    textOrEmbeddedQuotesWithheld(graphFinding.narrative, activeRestriction))) {
+                  return { safeNarrative: withheldModelInputText(evidenceId) };
+                }
+                return { safeNarrative: graphFinding.narrative };
+              }
+              return {
+                safeNarrative: activeRestriction?.isWithheldEvidence(evidenceId)
                   ? withheldModelInputText(evidenceId)
-                  : await mountedEvidencePassageText(input.authority, binding.contentHash, binding.evidenceId, input.modelInput === true) })
+                  : await mountedEvidencePassageText(input.authority, binding.contentHash, binding.evidenceId, input.modelInput === true, activeRestriction)
+              };
+            })())
           });
         }));
       }
@@ -6427,12 +6621,16 @@ function revalidatingMountedLedger(
   modelInputFence?: {
     readonly evidenceIds: readonly string[];
     readonly preparedEvents: readonly KnowledgeEvent[];
+    readonly preparedPassages?: readonly string[];
+    readonly restrictionCache?: MountedModelInputRestrictionCache;
   }
 ): EventLedger {
   const ledger = handle.ledger;
-  const preparedWithheld = modelInputFence === undefined
+  const preparedRestriction = modelInputFence === undefined
     ? undefined
-    : mountedModelInputWithheldEvidence(handle, modelInputFence.preparedEvents, modelInputFence.evidenceIds);
+    : mountedModelInputRestriction(
+      handle, modelInputFence.preparedEvents, modelInputFence.evidenceIds, modelInputFence.restrictionCache
+    );
   return Object.freeze({
     async append(event: AppendableKnowledgeEvent, options?: AppendOptions) {
       await authority.revalidate();
@@ -6445,11 +6643,13 @@ function revalidatingMountedLedger(
             taskFence.allowedTaskStatuses,
             taskFence.allowedRunStates
           );
-      if (modelInputFence !== undefined && preparedWithheld !== undefined &&
+      if (modelInputFence !== undefined && preparedRestriction !== undefined &&
         event.type === "agent.model-invocation.requested") {
-        const prepared = await preparedWithheld;
-        const current = await mountedModelInputWithheldEvidence(handle, fenceEvents ?? await ledger.readAll(), modelInputFence.evidenceIds);
-        if ([...current].some((evidenceId) => !prepared.has(evidenceId))) {
+        const prepared = await preparedRestriction;
+        const current = await mountedModelInputRestriction(
+          handle, fenceEvents ?? await ledger.readAll(), modelInputFence.evidenceIds, modelInputFence.restrictionCache
+        );
+        if (hasNewModelInputRestrictionConflict(prepared, current, modelInputFence.evidenceIds, modelInputFence.preparedPassages)) {
           throw mountedConflict("Evidence governance changed after the model prompt was prepared; refresh the context and retry.");
         }
       }
