@@ -7,12 +7,17 @@ import { buildGovernanceProjection } from "../../ontology/src/governance-project
 import { restrictedExportTags } from "../../ontology/src/governance-policy.js";
 import {
   compareInvestigativeTabularSnapshots, findCrossAgencyBridges, findInvestigativeGaps,
-  readInvestigativeNeighborhood, searchInvestigativePassages, type InvestigativeReadScope
+  readInvestigativeNeighborhood, searchInvestigativePassages, searchInvestigativePassagesBatch, type InvestigativeReadScope
 } from "../../ontology/src/helix-investigation.js";
 import { ledgerWatermarkFromEvents } from "../../ontology/src/helix-watermark.js";
 import { knowledgeTimeSchema } from "../../ontology/src/knowledge-dates.js";
 import type { LocalRuntimeHandle } from "./runtime-factory.js";
-import type { CorpusPassageSearch } from "../../agent/src/investigative-specialist-tools.js";
+import type {
+  CorpusPassageBatchSearch,
+  CorpusPassageSearch,
+  CorpusPassageSearchHit,
+  CorpusPassagesSource
+} from "../../agent/src/investigative-specialist-tools.js";
 import { mountedModelInputWithheldEvidence } from "./mounted-model-input-restriction.js";
 import { modelInputRestrictedEvidenceIds } from "../../ontology/src/model-input-restriction.js";
 
@@ -50,6 +55,7 @@ export function bindSpecialistReads(scope: InvestigativeReadScope) {
     (query: Query) => read(scope, query);
   return {
     helix_search_passages: bind(searchInvestigativePassages),
+    helix_search_passages_batch: bind(searchInvestigativePassagesBatch),
     helix_cross_agency_bridges: bind(findCrossAgencyBridges),
     helix_traverse_neighborhood: bind(readInvestigativeNeighborhood),
     helix_find_structural_gaps: bind(findInvestigativeGaps),
@@ -76,15 +82,18 @@ async function eligibleSpecialistEvidence(
   evidence: readonly { evidenceId: string }[],
   policy: SpecialistEvidencePolicy,
   handle: { readonly mountedWorkspace?: { readonly paths: { readonly derivativeRoot: string } } },
-  revalidate: () => Promise<void>
+  revalidate: () => Promise<void>,
+  precomputedWithheld?: ReadonlySet<string>
 ): Promise<string[]> {
   const governance = buildGovernanceProjection(snapshot);
-  const withheld = policy === modelInputPolicy
-    ? await mountedModelInputWithheldEvidence({
-      events: snapshot, evidenceIds: evidence.map(({ evidenceId }) => evidenceId),
-      derivativeRoot: handle.mountedWorkspace?.paths.derivativeRoot, revalidate
-    })
-    : modelInputRestrictedEvidenceIds(snapshot);
+  const withheld = precomputedWithheld !== undefined
+    ? precomputedWithheld
+    : policy === modelInputPolicy
+      ? await mountedModelInputWithheldEvidence({
+        events: snapshot, evidenceIds: evidence.map(({ evidenceId }) => evidenceId),
+        derivativeRoot: handle.mountedWorkspace?.paths.derivativeRoot, revalidate
+      })
+      : modelInputRestrictedEvidenceIds(snapshot);
   const evidenceIds = evidence.filter(({ evidenceId }) => {
     const state = governance.evidenceGovernance.get(evidenceId);
     if (withheld.has(evidenceId) ||
@@ -158,7 +167,7 @@ function credentialFreeExtractionCheck(
   };
 }
 
-export function createMountedCorpusPassageSearch(input: MountedSpecialistReadInput & {
+type MountedCorpusPassageInput = MountedSpecialistReadInput & {
   readonly handle: MountedSpecialistReadInput["handle"] & {
     readonly mountedWorkspace?: {
       readonly workspaceId: string;
@@ -166,37 +175,98 @@ export function createMountedCorpusPassageSearch(input: MountedSpecialistReadInp
     };
   };
   readonly evidence: readonly { evidenceId: string; contentHash: ContentHash }[];
-}): CorpusPassageSearch {
+};
+
+export function createMountedCorpusPassageBatchSearch(input: MountedCorpusPassageInput & {
+  readonly readSnapshot?: () => Promise<{ readonly events: readonly KnowledgeEvent[]; readonly withheld?: ReadonlySet<string> }>;
+}): CorpusPassageBatchSearch {
   const extractionsAreCredentialFree = credentialFreeExtractionCheck(input.handle, input.revalidate);
-  return async (queryText, limit) => {
+  return async (queries) => {
+    if (queries.length === 0) return [];
     const workspace = input.handle.mountedWorkspace;
     if (!workspace) throw new Error("Specialist graph requires a mounted workspace.");
     await input.revalidate();
-    const events = await input.handle.ledger.readAll();
-    const eligible = await eligibleSpecialistEvidence(events, input.evidence, modelInputPolicy, input.handle, input.revalidate);
+    const snapshot = input.readSnapshot === undefined
+      ? { events: await input.handle.ledger.readAll() }
+      : await input.readSnapshot();
+    const events = snapshot.events;
+    const eligible = await eligibleSpecialistEvidence(
+      events, input.evidence, modelInputPolicy, input.handle, input.revalidate, snapshot.withheld
+    );
     const evidenceIds: string[] = [];
     for (const evidenceId of eligible) {
       if (await extractionsAreCredentialFree(events, evidenceId)) evidenceIds.push(evidenceId);
     }
-    if (evidenceIds.length === 0) return [];
+    if (evidenceIds.length === 0) return queries.map(() => []);
+    const evidenceIdSet = new Set(evidenceIds);
     const selected = new Map(input.evidence.map(binding => [binding.evidenceId, binding.contentHash]));
-    const { hits } = await searchInvestigativePassages(mountedSpecialistReadScope(input, workspace, events, evidenceIds, modelInputPolicy), {
-      text: queryText.slice(0, 500), limit
-    });
-    return hits.map(hit => {
-      if (!evidenceIds.includes(hit.evidenceId) || selected.get(hit.evidenceId) !== hit.contentHash)
-        throw new Error("Specialist graph result is outside its exact evidence scope.");
-      const locator = JSON.stringify(hit.locator);
-      return {
-        passageId: hit.passageId,
-        evidenceId: hit.evidenceId,
-        contentHash: hit.contentHash,
-        text: hit.quote,
-        ...(locator.length <= 500 ? { locator } : {}),
-        score: hit.score
-      };
-    });
+    const runnableIndices: number[] = [];
+    const runnableQueries: { readonly text: string; readonly evidenceId?: string; readonly limit: number }[] = [];
+    for (let index = 0; index < queries.length; index += 1) {
+      const query = queries[index]!;
+      if (query.evidenceId !== undefined && !evidenceIdSet.has(query.evidenceId)) continue;
+      runnableIndices.push(index);
+      runnableQueries.push({
+        text: query.text.slice(0, 500),
+        limit: query.limit,
+        ...(query.evidenceId === undefined ? {} : { evidenceId: query.evidenceId })
+      });
+    }
+    if (runnableQueries.length === 0) return queries.map(() => []);
+    const batchResults = await searchInvestigativePassagesBatch(
+      mountedSpecialistReadScope(input, workspace, events, evidenceIds, modelInputPolicy),
+      runnableQueries
+    );
+    const output: (readonly CorpusPassageSearchHit[])[] = queries.map(() => []);
+    for (let resultIndex = 0; resultIndex < batchResults.length; resultIndex += 1) {
+      const queryIndex = runnableIndices[resultIndex]!;
+      output[queryIndex] = batchResults[resultIndex]!.hits.map(hit => {
+        if (!evidenceIdSet.has(hit.evidenceId) || selected.get(hit.evidenceId) !== hit.contentHash)
+          throw new Error("Specialist graph result is outside its exact evidence scope.");
+        const locator = JSON.stringify(hit.locator);
+        return {
+          passageId: hit.passageId,
+          evidenceId: hit.evidenceId,
+          contentHash: hit.contentHash,
+          text: hit.quote,
+          ...(locator.length <= 500 ? { locator } : {}),
+          score: hit.score
+        };
+      });
+    }
+    return output;
   };
+}
+
+export function createMountedCorpusPassagesSource(input: MountedCorpusPassageInput): CorpusPassagesSource {
+  let activeBuild: { readonly events: readonly KnowledgeEvent[]; withheld?: ReadonlySet<string> } | undefined;
+  return {
+    readEvents: async () => {
+      await input.revalidate();
+      const events = await input.handle.ledger.readAll();
+      activeBuild = { events };
+      return events;
+    },
+    readWithheldEvidenceIds: async (events, evidenceIds) => {
+      const withheld = await mountedModelInputWithheldEvidence({
+        events,
+        evidenceIds,
+        derivativeRoot: input.handle.mountedWorkspace?.paths.derivativeRoot,
+        revalidate: input.revalidate
+      });
+      if (activeBuild?.events === events) activeBuild.withheld = withheld;
+      return withheld;
+    },
+    searchPassagesBatch: createMountedCorpusPassageBatchSearch({
+      ...input,
+      readSnapshot: async () => activeBuild ?? { events: await input.handle.ledger.readAll() }
+    })
+  };
+}
+
+export function createMountedCorpusPassageSearch(input: MountedCorpusPassageInput): CorpusPassageSearch {
+  const searchBatch = createMountedCorpusPassageBatchSearch(input);
+  return async (queryText, limit) => (await searchBatch([{ text: queryText, limit }]))[0] ?? [];
 }
 
 export async function readMountedSpecialistGraph(input: {

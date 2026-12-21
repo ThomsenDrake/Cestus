@@ -506,11 +506,14 @@ function record(value: unknown): Record<string, unknown> | undefined {
 }
 
 export const corpusPassagesContextPackId = "corpus-passages.v1";
-const corpusPassageLimit = 8;
-const corpusQueryLimit = 8;
+export const corpusPassageLimit = 32;
+export const corpusPassagesPerDocumentQuota = 4;
+const corpusPerDocumentQueryLimit = corpusPassagesPerDocumentQuota;
+const corpusQueryLimit = 12;
+const corpusMaxBatchQueries = 128;
 const corpusPassageMaxCharacters = 2_000;
-const corpusPassageTextBudgetBytes = 12_288;
-const corpusPassagesPayloadBudgetBytes = 24_576;
+export const corpusPassageTextBudgetBytes = 32_768;
+export const corpusPassagesPayloadBudgetBytes = 65_536;
 const corpusPassageProperties = ["evidenceId", "sourceId", "contentHash", "extractionId", "locator"] as const;
 
 const gapKindQueries: Readonly<Record<string, string>> = Object.freeze({
@@ -522,10 +525,26 @@ const gapKindQueries: Readonly<Record<string, string>> = Object.freeze({
 const gapKindPattern = new RegExp(`\\b(${Object.keys(gapKindQueries).join("|")})\\b`, "g");
 const agreementIdentifierPattern = /\b(?:contract|agreement|igsa|iga|mou|moa|purchase\s+order|task\s+order|po)\b[\s.:#-]*(?:no\.?|number|num\.?|#)?[\s.:#-]*([A-Za-z0-9][A-Za-z0-9./-]{2,39})/gi;
 const codedIdentifierPattern = /\b[A-Z]{2,10}-\d{2,}(?:-[A-Z0-9]+)*\b/g;
+const evidenceExtensionPattern = /\.(?:pdf|csv|xlsx|xls|docx|doc|txt|md|json|xml|html|htm|eml|msg|rtf|tsv|png|jpg|jpeg|tiff|tif)$/i;
+const opaqueEvidenceIdPattern = /^ev_[A-Za-z0-9_-]+$/i;
+const opaqueScopeIdPattern = /^(?:inv|task|run|ws|ev)_[A-Za-z0-9_-]+$/i;
+const queryStopWords = new Set([
+  "the", "and", "for", "with", "from", "that", "this", "into", "onto", "about", "over", "under",
+  "are", "was", "were", "has", "have", "had", "not", "but", "all", "any", "its", "our", "their",
+  "your", "his", "her", "she", "him", "they", "them", "will", "would", "should", "could", "can",
+  "may", "might", "shall", "must", "been", "being", "than", "then", "when", "where", "which",
+  "what", "who", "whom", "whose", "why", "how", "also", "other", "such", "each", "more", "most"
+]);
 
 export interface CorpusQueryPlan {
   readonly exact: readonly string[];
   readonly bm25: readonly string[];
+}
+
+export interface CorpusQuerySeeds {
+  readonly taskTitle?: string | undefined;
+  readonly objective?: string | undefined;
+  readonly evidenceLabels?: Readonly<Record<string, string>> | readonly string[] | undefined;
 }
 
 export interface CorpusPassageSearchHit {
@@ -537,7 +556,14 @@ export interface CorpusPassageSearchHit {
   readonly score: number;
 }
 
+export interface CorpusPassageBatchQuery {
+  readonly text: string;
+  readonly evidenceId?: string | undefined;
+  readonly limit: number;
+}
+
 export type CorpusPassageSearch = (queryText: string, limit: number) => Promise<readonly CorpusPassageSearchHit[]>;
+export type CorpusPassageBatchSearch = (queries: readonly CorpusPassageBatchQuery[]) => Promise<readonly (readonly CorpusPassageSearchHit[])[]>;
 
 export type CorpusPassagesSource = {
   readonly readEvents: () => Promise<readonly KnowledgeEvent[]>;
@@ -545,6 +571,7 @@ export type CorpusPassagesSource = {
 } & (
   | { readonly client: HelixReadClient; readonly databaseName: string }
   | { readonly searchPassages: CorpusPassageSearch }
+  | { readonly searchPassagesBatch: CorpusPassageBatchSearch }
 );
 
 const sha256Pattern = /^sha256:[a-f0-9]{64}$/;
@@ -612,7 +639,8 @@ export function corpusPassagesFromPacks(
 }
 
 export function planCorpusQueries(
-  packs: readonly { readonly ref: { readonly contextPackId: string }; readonly payload: unknown }[]
+  packs: readonly { readonly ref: { readonly contextPackId: string }; readonly payload: unknown }[],
+  seeds?: CorpusQuerySeeds
 ): CorpusQueryPlan {
   const evidence = record(packs.find((pack) => pack.ref.contextPackId === "evidence-summary.v1")?.payload);
   const graph = record(record(packs.find((pack) => pack.ref.contextPackId === "accepted-graph-projection.v1")?.payload)?.items);
@@ -631,23 +659,38 @@ export function planCorpusQueries(
     .filter((entity) => !entity.entityId.startsWith("objective_"))
     .map((entity) => entity.label.trim())
     .filter((label) => label.length >= 3 && label.length <= 120);
-  const sourceText = [...narratives, ...statements, ...entityNames];
+  const taskSeedTexts = [seeds?.taskTitle, seeds?.objective]
+    .filter((value): value is string => typeof value === "string")
+    .map((value) => value.trim())
+    .filter((value) => value.length > 0 && !opaqueScopeIdPattern.test(value) && isSafeSeedText(value));
+  const taskQueries = taskSeedTexts.map(topicQueryFromText).filter((value) => value.length > 0);
+  const labelSeeds = evidenceLabelEntries(seeds?.evidenceLabels)
+    .map(({ evidenceId, label }) => labelQueryFromFilename(label, evidenceId));
+  const labelIdentifiers = labelSeeds.flatMap((seed) => seed.identifiers);
+  const labelQueries = labelSeeds.map((seed) => seed.phrase).filter((phrase) => phrase.length > 0);
+  const sourceText = [...narratives, ...statements, ...entityNames, ...taskSeedTexts];
   const gapKinds = sourceText.flatMap((text) => [...text.matchAll(gapKindPattern)].map((match) => match[1]!));
   if (narratives.some((text) => /no grounded date/i.test(text))) gapKinds.push("missing-grounded-date");
-  const identifiers = sourceText.flatMap(identifiersIn);
+  const identifiers = [...sourceText.flatMap(identifiersIn), ...labelIdentifiers];
   const exact = boundedQueries([...identifiers, ...entityNames], 120);
   const bm25 = boundedQueries([
     objectiveTerms.join(" "),
+    ...taskQueries,
     ...[...new Set(gapKinds)].sort().map((kind) => gapKindQueries[kind] ?? ""),
     ...entityNames,
-    ...identifiers
+    ...identifiers,
+    ...labelQueries
   ], 240);
   return Object.freeze({ exact, bm25 });
 }
 
 export function registerCorpusPassagesContextPack(
   registry: ContextPackRegistry,
-  input: { readonly generatedAt: string; readonly source?: CorpusPassagesSource | undefined }
+  input: {
+    readonly generatedAt: string;
+    readonly source?: CorpusPassagesSource | undefined;
+    readonly querySeeds?: CorpusQuerySeeds | undefined;
+  }
 ): void {
   const parser = (payload: AgentContextPackJsonValue, ref?: ContextPackRef): AgentContextPackJsonValue => {
     if (ref?.contextPackId !== corpusPassagesContextPackId) {
@@ -677,7 +720,7 @@ export function registerCorpusPassagesContextPack(
     build: async () => {
       const read = input.source === undefined
         ? { payload: unboundCorpusPayload(), sourceEventIds: [] as string[] }
-        : await readCorpusPassages(registry, input.source);
+        : await readCorpusPassages(registry, input.source, input.querySeeds);
       return {
         contextPackId: corpusPassagesContextPackId,
         version: 1,
@@ -773,12 +816,12 @@ interface CorpusCandidates {
 
 async function readCorpusPassages(
   registry: ContextPackRegistry,
-  source: CorpusPassagesSource
+  source: CorpusPassagesSource,
+  querySeeds?: CorpusQuerySeeds
 ): Promise<{ readonly payload: CorpusPassagesPayload; readonly sourceEventIds: readonly string[] }> {
   const packs = await Promise.all(["evidence-summary.v1", "accepted-graph-projection.v1"].map(async (contextPackId) =>
     await registry.buildResolved(contextPackId)
   ));
-  const queryPlan = planCorpusQueries(packs);
   const scope = new Map<string, string>();
   for (const item of arrayOf(record(packs[0]?.payload)?.items)) {
     const evidenceId = stringOf(record(item)?.evidenceId);
@@ -787,25 +830,37 @@ async function readCorpusPassages(
   }
   const events = await source.readEvents();
   const withheld = await source.readWithheldEvidenceIds?.(events, [...scope.keys()]);
-  const { eligible, governanceWithheld } = eligibleCorpusEvidence(events, scope, withheld);
+  const { eligible, governanceWithheld, eligibleLabels } = eligibleCorpusEvidence(events, scope, withheld, querySeeds?.evidenceLabels);
+  const queryPlan = planCorpusQueries(packs, {
+    ...(querySeeds?.taskTitle === undefined ? {} : { taskTitle: querySeeds.taskTitle }),
+    ...(querySeeds?.objective === undefined ? {} : { objective: querySeeds.objective }),
+    evidenceLabels: Array.isArray(querySeeds?.evidenceLabels)
+      ? [...eligibleLabels.values(), ...querySeeds.evidenceLabels]
+      : Object.fromEntries(eligibleLabels)
+  });
+  const perDocumentQueries = buildPerDocumentQueries(eligible, eligibleLabels, queryPlan);
   const governancePassageEvidence = new Set<string>();
-  const { candidates, bm25 } = "searchPassages" in source
-    ? await verifiedCorpusCandidates(source.searchPassages, queryPlan)
-    : await helixCorpusCandidates(source.client, source.databaseName, queryPlan);
+  const { candidates, bm25 } = "searchPassagesBatch" in source
+    ? await batchedCorpusCandidates(source.searchPassagesBatch, queryPlan, perDocumentQueries)
+    : "searchPassages" in source
+      ? await verifiedCorpusCandidates(source.searchPassages, queryPlan)
+      : await helixCorpusCandidates(source.client, source.databaseName, queryPlan, perDocumentQueries);
   const ordered = [...candidates.entries()].sort(([leftId, left], [rightId, right]) =>
-    right.matchedBy.size - left.matchedBy.size ||
-    Number(right.matchedBy.has("exact")) - Number(left.matchedBy.has("exact")) ||
-    right.score - left.score ||
-    leftId.localeCompare(rightId)
+    compareCandidates(leftId, left, rightId, right)
   );
   const omitted = {
     outOfScope: 0, governance: 0,
     secretRisk: 0, overLength: 0, budget: 0
   };
-  const passages: CorpusPassage[] = [];
-  const sourceEventIds = new Set<string>();
-  let textBytes = 0;
-  let payloadBytes = Buffer.byteLength(JSON.stringify({ queryPlan, omitted: { ...omitted, outOfScope: corpusPassagesPayloadBudgetBytes } }), "utf8") + 1_024;
+  interface ValidCorpusEntry {
+    readonly passageId: string;
+    readonly candidate: CorpusCandidate;
+    readonly passage: CorpusPassage;
+    readonly bytes: number;
+    readonly entryBytes: number;
+    readonly ingestedEventId: string;
+  }
+  const buckets = new Map<string, ValidCorpusEntry[]>();
   for (const [passageId, candidate] of ordered) {
     const { evidenceId, contentHash, text, locator } = candidate;
     if (evidenceId === undefined || !scope.has(evidenceId) || scope.get(evidenceId) !== contentHash || text.length === 0) {
@@ -838,15 +893,46 @@ async function readCorpusPassages(
     };
     const bytes = Buffer.byteLength(text, "utf8");
     const entryBytes = Buffer.byteLength(JSON.stringify(passage), "utf8") + 1;
-    if (passages.length >= corpusPassageLimit || textBytes + bytes > corpusPassageTextBudgetBytes ||
-      payloadBytes + entryBytes > corpusPassagesPayloadBudgetBytes) {
-      omitted.budget += 1;
-      continue;
+    const list = buckets.get(evidenceId) ?? [];
+    list.push({ passageId, candidate, passage, bytes, entryBytes, ingestedEventId });
+    buckets.set(evidenceId, list);
+  }
+  const orderedBuckets = [...buckets.entries()].sort(([leftEvidenceId, leftEntries], [rightEvidenceId, rightEntries]) => {
+    const leftTop = leftEntries[0]!;
+    const rightTop = rightEntries[0]!;
+    return compareCandidates(leftTop.passageId, leftTop.candidate, rightTop.passageId, rightTop.candidate) ||
+      leftEvidenceId.localeCompare(rightEvidenceId);
+  });
+  const passages: CorpusPassage[] = [];
+  const sourceEventIds = new Set<string>();
+  let textBytes = 0;
+  let payloadBytes = Buffer.byteLength(JSON.stringify({ queryPlan, omitted: { ...omitted, outOfScope: corpusPassagesPayloadBudgetBytes } }), "utf8") + 1_024;
+  const perDocCap = orderedBuckets.length > 1 ? corpusPassagesPerDocumentQuota : corpusPassageLimit;
+  const cursors = orderedBuckets.map(() => 0);
+  for (let round = 0; round < perDocCap && passages.length < corpusPassageLimit; round += 1) {
+    let addedInRound = false;
+    for (let bucketIndex = 0; bucketIndex < orderedBuckets.length && passages.length < corpusPassageLimit; bucketIndex += 1) {
+      const entries = orderedBuckets[bucketIndex]![1];
+      while (cursors[bucketIndex]! < entries.length) {
+        const entry = entries[cursors[bucketIndex]!]!;
+        cursors[bucketIndex]! += 1;
+        if (textBytes + entry.bytes > corpusPassageTextBudgetBytes ||
+          payloadBytes + entry.entryBytes > corpusPassagesPayloadBudgetBytes) {
+          omitted.budget += 1;
+          continue;
+        }
+        textBytes += entry.bytes;
+        payloadBytes += entry.entryBytes;
+        sourceEventIds.add(entry.ingestedEventId);
+        passages.push(entry.passage);
+        addedInRound = true;
+        break;
+      }
     }
-    textBytes += bytes;
-    payloadBytes += entryBytes;
-    sourceEventIds.add(ingestedEventId);
-    passages.push(passage);
+    if (!addedInRound) break;
+  }
+  for (let bucketIndex = 0; bucketIndex < orderedBuckets.length; bucketIndex += 1) {
+    omitted.budget += orderedBuckets[bucketIndex]![1].length - cursors[bucketIndex]!;
   }
   omitted.governance += [...governanceWithheld].filter((evidenceId) => !governancePassageEvidence.has(evidenceId)).length;
   const payload = corpusPassagesPayloadSchema.parse({
@@ -861,10 +947,35 @@ async function readCorpusPassages(
   return { payload, sourceEventIds: [...sourceEventIds].sort() };
 }
 
+function compareCandidates(leftId: string, left: CorpusCandidate, rightId: string, right: CorpusCandidate): number {
+  return right.matchedBy.size - left.matchedBy.size ||
+    Number(right.matchedBy.has("exact")) - Number(left.matchedBy.has("exact")) ||
+    right.score - left.score ||
+    leftId.localeCompare(rightId);
+}
+
+function buildPerDocumentQueries(
+  eligible: ReadonlyMap<string, string>,
+  eligibleLabels: ReadonlyMap<string, string>,
+  queryPlan: CorpusQueryPlan
+): readonly CorpusPassageBatchQuery[] {
+  if (eligible.size <= 1) return [];
+  const primarySeed = queryPlan.bm25[0] ?? queryPlan.exact[0] ?? "";
+  const queries: CorpusPassageBatchQuery[] = [];
+  for (const evidenceId of [...eligible.keys()].sort()) {
+    const labelPhrase = labelQueryFromFilename(eligibleLabels.get(evidenceId) ?? "", evidenceId).phrase;
+    const text = mergeQueryTerms([labelPhrase, primarySeed], 240);
+    if (text.length === 0) continue;
+    queries.push({ text, evidenceId, limit: corpusPerDocumentQueryLimit });
+  }
+  return queries;
+}
+
 async function helixCorpusCandidates(
   client: HelixReadClient,
   databaseName: string,
-  queryPlan: CorpusQueryPlan
+  queryPlan: CorpusQueryPlan,
+  perDocumentQueries: readonly CorpusPassageBatchQuery[]
 ): Promise<CorpusCandidates> {
   const extractions = await readHelixExtractionRecords(client, databaseName);
   const latest = new Map<string, string>();
@@ -897,7 +1008,8 @@ async function helixCorpusCandidates(
     });
     for (const node of exact) add(node, "exact", 0);
   }
-  let bm25: CorpusPassagesPayload["bm25"] = queryPlan.bm25.length === 0 ? "not-run" : "ranked";
+  const hasBm25Queries = queryPlan.bm25.length > 0 || perDocumentQueries.length > 0;
+  let bm25: CorpusPassagesPayload["bm25"] = hasBm25Queries ? "ranked" : "not-run";
   for (const queryText of queryPlan.bm25) {
     try {
       const ranked = await searchNodeTextIndex(client, {
@@ -919,7 +1031,68 @@ async function helixCorpusCandidates(
       throw error;
     }
   }
+  if (bm25 === "ranked") {
+    for (const query of perDocumentQueries) {
+      const evidenceId = query.evidenceId;
+      if (evidenceId === undefined) continue;
+      let candidateFilter: { readonly property: string; readonly values: readonly string[] };
+      if (latest.size > 0) {
+        const extractionId = latest.get(evidenceId);
+        if (extractionId === undefined) continue;
+        candidateFilter = { property: "extractionId", values: [extractionId] };
+      } else {
+        candidateFilter = { property: "evidenceId", values: [evidenceId] };
+      }
+      try {
+        const ranked = await searchNodeTextIndex(client, {
+          label: "Passage",
+          property: "text",
+          tenantValue: databaseName,
+          queryText: query.text,
+          k: query.limit,
+          binding: "passages",
+          properties: corpusPassageProperties,
+          candidates: candidateFilter
+        });
+        for (const hit of ranked) add(hit.node, "bm25", hit.score);
+      } catch (error) {
+        if (error instanceof HelixTextIndexError && error.code === "index_not_found") {
+          bm25 = "index-unavailable";
+          break;
+        }
+        throw error;
+      }
+    }
+  }
   return { candidates, bm25 };
+}
+
+async function batchedCorpusCandidates(
+  searchPassagesBatch: CorpusPassageBatchSearch,
+  queryPlan: CorpusQueryPlan,
+  perDocumentQueries: readonly CorpusPassageBatchQuery[]
+): Promise<CorpusCandidates> {
+  const candidates = new Map<string, CorpusCandidate>();
+  const corpusWideQueries: CorpusPassageBatchQuery[] = [...new Set([...queryPlan.exact, ...queryPlan.bm25])]
+    .map((text) => ({ text, limit: corpusPassageLimit }));
+  const queries = [...corpusWideQueries, ...perDocumentQueries].slice(0, corpusMaxBatchQueries);
+  if (queries.length === 0) return { candidates, bm25: "not-run" };
+  const results = await searchPassagesBatch(queries);
+  if (results.length !== queries.length) {
+    throw new Error("corpus passage batch search returned an unexpected result count");
+  }
+  for (const hits of results) {
+    for (const hit of hits) {
+      addCorpusCandidate(candidates, hit.passageId, {
+        evidenceId: /^ev_[A-Za-z0-9_-]+$/.test(hit.evidenceId) ? hit.evidenceId : undefined,
+        contentHash: hit.contentHash,
+        text: hit.text,
+        locator: hit.locator ?? ""
+      }, "bm25", hit.score);
+      if (queryPlan.exact.some((term) => hit.text.includes(term))) candidates.get(hit.passageId)?.matchedBy.add("exact");
+    }
+  }
+  return { candidates, bm25: "ranked" };
 }
 
 async function verifiedCorpusCandidates(
@@ -966,11 +1139,21 @@ function addCorpusCandidate(
 function eligibleCorpusEvidence(
   events: readonly KnowledgeEvent[],
   scope: ReadonlyMap<string, string>,
-  withheldBySource: ReadonlySet<string> | undefined
-): { readonly eligible: ReadonlyMap<string, string>; readonly governanceWithheld: ReadonlySet<string> } {
+  withheldBySource: ReadonlySet<string> | undefined,
+  seedLabels?: CorpusQuerySeeds["evidenceLabels"]
+): {
+  readonly eligible: ReadonlyMap<string, string>;
+  readonly governanceWithheld: ReadonlySet<string>;
+  readonly eligibleLabels: ReadonlyMap<string, string>;
+} {
   const withheld = modelInputWithheldEvidenceIds(events, scope.keys());
   const eligible = new Map<string, string>();
   const governanceWithheld = new Set<string>();
+  const eligibleLabels = new Map<string, string>();
+  const explicitLabels: Readonly<Record<string, string>> | undefined =
+    seedLabels !== undefined && !Array.isArray(seedLabels)
+      ? seedLabels as Readonly<Record<string, string>>
+      : undefined;
   for (const [evidenceId, contentHash] of scope) {
     const ingested = events.filter((event) => event.type === "evidence.ingested" && event.payload.evidenceId === evidenceId);
     const original = ingested[0];
@@ -980,13 +1163,88 @@ function eligibleCorpusEvidence(
       continue;
     }
     eligible.set(evidenceId, original.id);
+    const label = explicitLabels?.[evidenceId] ?? original.payload.source.label;
+    if (typeof label === "string" && label.trim().length > 0) eligibleLabels.set(evidenceId, label);
   }
-  return { eligible, governanceWithheld };
+  return { eligible, governanceWithheld, eligibleLabels };
 }
 
 function passageEvidenceId(node: StoredHelixNode): string | undefined {
   const evidenceId = stringOf(node.properties.evidenceId) || stringOf(node.properties.sourceId);
   return /^ev_[A-Za-z0-9_-]+$/.test(evidenceId) ? evidenceId : undefined;
+}
+
+function isSafeSeedText(text: string): boolean {
+  return isAgentSecretSafeText(text) && !containsCredentialShapedEvidenceText(text);
+}
+
+function evidenceLabelEntries(
+  evidenceLabels: CorpusQuerySeeds["evidenceLabels"]
+): readonly { readonly evidenceId?: string; readonly label: string }[] {
+  if (evidenceLabels === undefined) return [];
+  if (Array.isArray(evidenceLabels)) {
+    return evidenceLabels.filter((value): value is string => typeof value === "string").map((label) => ({ label }));
+  }
+  return Object.entries(evidenceLabels)
+    .sort(([left], [right]) => left.localeCompare(right))
+    .map(([evidenceId, label]) => ({ evidenceId, label }));
+}
+
+function labelQueryFromFilename(rawLabel: string, evidenceId?: string): { readonly identifiers: readonly string[]; readonly phrase: string } {
+  const baseName = rawLabel.trim().split(/[/\\]/).at(-1)?.trim() ?? "";
+  if (baseName.length === 0) return { identifiers: [], phrase: "" };
+  const stem = baseName.replace(evidenceExtensionPattern, "").trim();
+  if (stem.length === 0 || (evidenceId !== undefined && stem === evidenceId) ||
+    opaqueEvidenceIdPattern.test(stem) || !isSafeSeedText(stem)) {
+    return { identifiers: [], phrase: "" };
+  }
+  const identifiers = identifiersIn(stem);
+  const tokens = dedupeWords(
+    stem.split(/[^A-Za-z0-9]+/)
+      .filter((token) => token.length >= 3 && !/^\d+$/.test(token) && !queryStopWords.has(token.toLowerCase()))
+  );
+  return { identifiers, phrase: boundedWords(tokens, 120) };
+}
+
+function topicQueryFromText(rawText: string): string {
+  const cleaned = rawText.replace(/\s+/g, " ").trim();
+  if (cleaned.length === 0 || !isSafeSeedText(cleaned)) return "";
+  const tokens = dedupeWords(
+    cleaned.split(/[^A-Za-z0-9-]+/)
+      .map((token) => token.replace(/^-+|-+$/g, ""))
+      .filter((token) => token.length >= 3 && !queryStopWords.has(token.toLowerCase()))
+  );
+  return boundedWords(tokens.length > 0 ? tokens : cleaned.split(/\s+/), 240);
+}
+
+function mergeQueryTerms(parts: readonly string[], maxLength: number): string {
+  const tokens = dedupeWords(
+    parts.flatMap((part) => part.replace(/\s+/g, " ").trim().split(/\s+/)).filter((token) => token.length > 0)
+  );
+  const merged = boundedWords(tokens, maxLength);
+  return merged.length > 0 && isSafeSeedText(merged) ? merged : "";
+}
+
+function dedupeWords(words: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const unique: string[] = [];
+  for (const word of words) {
+    const key = word.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    unique.push(word);
+  }
+  return unique;
+}
+
+function boundedWords(words: readonly string[], maxLength: number): string {
+  let result = "";
+  for (const word of words) {
+    const next = result.length === 0 ? word : `${result} ${word}`;
+    if (next.length > maxLength) break;
+    result = next;
+  }
+  return result;
 }
 
 function identifiersIn(text: string): string[] {
@@ -1004,7 +1262,7 @@ function boundedQueries(values: readonly string[], maxLength: number): readonly 
   const queries: string[] = [];
   for (const raw of values) {
     const value = raw.replace(/\s+/g, " ").trim();
-    if (value.length === 0 || value.length > maxLength || seen.has(value) || !isAgentSecretSafeText(value)) continue;
+    if (value.length === 0 || value.length > maxLength || seen.has(value) || !isSafeSeedText(value)) continue;
     seen.add(value);
     queries.push(value);
     if (queries.length === corpusQueryLimit) break;

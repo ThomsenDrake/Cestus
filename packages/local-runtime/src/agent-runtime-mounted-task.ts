@@ -136,7 +136,7 @@ import {
   createSourcedInvestigationSpecialistRunner,
   type UntrustedSpecialistRunner
 } from "./agent-runtime-specialist-runners.js";
-import { createMountedCorpusPassageSearch, readMountedSpecialistGraph, type MountedSpecialistGraph, type MountedSpecialistGraphContext, type SpecialistGraphFindingSummary } from "./specialist-graph-context.js";
+import { createMountedCorpusPassagesSource, readMountedSpecialistGraph, type MountedSpecialistGraph, type MountedSpecialistGraphContext, type SpecialistGraphFindingSummary } from "./specialist-graph-context.js";
 import { registerLocalRuntimeSelectedPrrContextPacks } from "./agent-prr-context-packs.js";
 import { serializeMountedTaskArtifactEffect } from "./mounted-task-effect-coordination.js";
 import { createLocalAgentProviderConfiguration } from "./agent-provider-readiness.js";
@@ -2488,20 +2488,27 @@ async function runMountedAdvisoryTaskInternal(
     handle: input.handle
   });
   if (input.runType === "investigation-planner") {
+    const selectedEvidenceIds = new Set(evidence.map((binding) => binding.evidenceId));
+    const evidenceLabels: Record<string, string> = {};
+    for (const event of contextEvents) {
+      if (event.type === "evidence.ingested" && selectedEvidenceIds.has(event.payload.evidenceId)) {
+        evidenceLabels[event.payload.evidenceId] = event.payload.source.label;
+      }
+    }
     registerCorpusPassagesContextPack(contextRegistry, {
       generatedAt: operationTimestamp,
-      source: input.specialistGraph === undefined ? undefined : {
-        searchPassages: createMountedCorpusPassageSearch({
-          graph: input.specialistGraph,
-          handle: input.handle,
-          evidence,
-          revalidate: authority.revalidate,
-          readSourceArtifact: authority.readSourceArtifact
-        }),
-        readEvents: async () => await input.handle.ledger.readAll(),
-        readWithheldEvidenceIds: async (events, evidenceIds) =>
-          await mountedModelInputWithheldEvidence(input.handle, events, evidenceIds)
-      }
+      querySeeds: {
+        taskTitle: task.title,
+        ...(task.description === undefined ? {} : { objective: task.description }),
+        evidenceLabels
+      },
+      source: input.specialistGraph === undefined ? undefined : createMountedCorpusPassagesSource({
+        graph: input.specialistGraph,
+        handle: input.handle,
+        evidence,
+        revalidate: authority.revalidate,
+        readSourceArtifact: authority.readSourceArtifact
+      })
     });
     if (priorTimelineDraft === undefined) {
       registerMountedAdvisoryPlaceholderContextPack({
