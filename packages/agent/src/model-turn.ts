@@ -54,6 +54,7 @@ export interface ModelTurnRequest extends Omit<ModelInvocationRequest, "inputTex
 
 export interface ModelTurnProvider extends ModelProviderAdapter {
   invokeTurn(request: ModelTurnRequest): Promise<ModelTurnResult>;
+  prepareTurnRequestBody?(request: ModelTurnRequest): string;
 }
 
 export function validateModelTurnRequest(request: ModelTurnRequest): void {

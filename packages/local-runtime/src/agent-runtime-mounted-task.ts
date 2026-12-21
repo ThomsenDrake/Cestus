@@ -68,6 +68,7 @@ import dispatcherDefault from "../../agent/src/domain-execution-dispatcher.js";
 import { acceptedGraphAssertionReviewDescriptor } from "../../agent/src/adapters/accepted-graph-review.js";
 import { createResidentPlanCandidateProvider } from "../../agent/src/resident-plan-candidate-provider.js";
 import { InvalidSourcedClaimError, prepareSourcedInvestigationOntologyActions, readSourcedClaimPassages, sourcedClaimPassage, sourcedClaimTurnPacket } from "../../agent/src/sourced-investigation-ontology-gateway.js";
+import { mountedModelInputWithheldEvidence as readMountedModelInputWithheldEvidence } from "./mounted-model-input-restriction.js";
 import { assertSourcedTurnCredentialSafe, createSourcedInvestigationTurnTransfer, sourcedTurnTransferToolId } from "../../agent/src/sourced-investigation-turn-transfer.js";
 import {
   assertMountedAdvisoryTransferPreviewCurrent,
@@ -1658,7 +1659,7 @@ async function runMountedSourcedInvestigationTaskInternal(
   const sourcedModelInput = execution.model !== undefined && input.runType !== "report-builder";
   const selectedEvidence = exactEvidenceBindings(eventsBeforeRun, input.evidenceIds);
   const withheldEvidence = sourcedModelInput
-    ? mountedModelInputWithheldEvidence(eventsBeforeRun, selectedEvidence.map(binding => binding.evidenceId))
+    ? await mountedModelInputWithheldEvidence(input.handle, eventsBeforeRun, selectedEvidence.map(binding => binding.evidenceId))
     : new Set<string>();
   const evidence = selectedEvidence.filter(binding => !withheldEvidence.has(binding.evidenceId));
   const priorTaskRuns = [...projectionBeforeRun.runs.values()].filter((run) => run.taskId === input.taskId);
@@ -1767,7 +1768,7 @@ async function runMountedSourcedInvestigationTaskInternal(
       if (!sourcedModelInput) return;
       const events = await ledger.readAll();
       if (events.length !== boundLedgerEventCount ||
-        mountedModelInputWithheldEvidence(events, evidence.map(binding => binding.evidenceId)).size > 0) {
+        (await mountedModelInputWithheldEvidence(input.handle, events, evidence.map(binding => binding.evidenceId))).size > 0) {
         throw mountedConflict("Evidence governance changed before the sourced model turn was sent; refresh the investigation.");
       }
     };
@@ -2469,7 +2470,8 @@ async function runMountedAdvisoryTaskInternal(
     now: operationNow,
     graphConfigured: graphContext !== undefined,
     graphFindings,
-    modelInput: true
+    modelInput: true,
+    handle: input.handle
   });
   if (input.runType === "investigation-planner") {
     registerCorpusPassagesContextPack(contextRegistry, {
@@ -2482,7 +2484,9 @@ async function runMountedAdvisoryTaskInternal(
           revalidate: authority.revalidate,
           readSourceArtifact: authority.readSourceArtifact
         }),
-        readEvents: async () => await input.handle.ledger.readAll()
+        readEvents: async () => await input.handle.ledger.readAll(),
+        readWithheldEvidenceIds: async (events, evidenceIds) =>
+          await mountedModelInputWithheldEvidence(input.handle, events, evidenceIds)
       }
     });
     if (priorTimelineDraft === undefined) {
@@ -2639,7 +2643,7 @@ async function runMountedAdvisoryTaskInternal(
   const advisoryRuntime = createAgentRuntime({
     ledger: executionLedger,
     actor: residentActor,
-    now: operationNow,
+    now: input.now,
     providers: liveModel === undefined
       ? [new FakeModelProvider({
           providerId: fakeProviderId,
@@ -2947,7 +2951,8 @@ export async function runMountedEvidenceTriageTask(
       graphFindings: graphContext?.findings,
       graphConfigured: graphContext !== undefined,
       now: operationNow,
-      modelInput: true
+      modelInput: true,
+      handle: input.handle
     });
     const scope = Object.freeze({ kind: "task", refs: Object.freeze([input.taskId]) });
     await authority.revalidate();
@@ -5884,16 +5889,14 @@ function withheldModelInputText(evidenceId: string): string {
   return `Evidence ${evidenceId} source text is withheld from model input.`;
 }
 
-function mountedModelInputWithheldEvidence(
+async function mountedModelInputWithheldEvidence(
+  handle: Pick<LocalRuntimeHandle, "mountedWorkspace">,
   events: readonly KnowledgeEvent[],
   evidenceIds: readonly string[]
-): Set<string> {
-  const governance = buildGovernanceProjection(events);
-  return new Set(evidenceIds.filter((evidenceId) => {
-    const state = governance.evidenceGovernance.get(evidenceId);
-    return state?.tombstoned === true || state?.quarantined === true ||
-      state?.currentTags.get("credential_risk")?.status === "active";
-  }));
+): Promise<Set<string>> {
+  return await readMountedModelInputWithheldEvidence({
+    events, evidenceIds, derivativeRoot: handle.mountedWorkspace?.paths.derivativeRoot
+  });
 }
 
 function createMountedEvidenceTriageContextRegistry(input: {
@@ -5905,12 +5908,14 @@ function createMountedEvidenceTriageContextRegistry(input: {
   readonly graphConfigured?: boolean;
   readonly graphFindings?: ReadonlyMap<string, SpecialistGraphFindingSummary> | undefined;
   readonly modelInput?: boolean;
+  readonly handle?: Pick<LocalRuntimeHandle, "mountedWorkspace">;
 }) {
   const registry = createContextPackRegistry();
-  const withheld = input.modelInput === true
-    ? mountedModelInputWithheldEvidence(input.events, input.evidence.map((binding) => binding.evidenceId))
-    : new Set<string>();
-  const sourceTextWithheld = (evidenceId: string) => withheld.has(evidenceId);
+  let withheldEvidence: Promise<Set<string>> | undefined;
+  const withheld = () => withheldEvidence ??= input.modelInput === true
+    ? mountedModelInputWithheldEvidence(input.handle ?? {}, input.events, input.evidence.map((binding) => binding.evidenceId))
+    : Promise.resolve(new Set<string>());
+  const governance = buildGovernanceProjection(input.events);
   const investigativeScope = Object.freeze({ kind: "task" as const, id: input.taskId });
   const acceptedAssertions = acceptedGraphAssertionRows(input.events, input.evidence);
   const governanceRestrictions = mountedGovernanceRestrictionRows(input.events, input.evidence);
@@ -5997,10 +6002,13 @@ function createMountedEvidenceTriageContextRegistry(input: {
             importBatchId: binding.importBatchId,
             occurrenceIds: binding.occurrenceIds,
             parseJobs: Object.freeze([]),
-            governanceTags: Object.freeze([]),
+            governanceTags: Object.freeze([...(governance.evidenceGovernance.get(evidenceId)?.currentTags.values() ?? [])]
+              .map((tag) => Object.freeze({
+                tag: tag.tag, source: tag.source, state: tag.status, confidence: tag.confidence, eventId: tag.eventId
+              }))),
             ...(input.graphConfigured
               ? (input.graphFindings?.get(evidenceId) === undefined ? {} : { safeNarrative: input.graphFindings.get(evidenceId)!.narrative })
-              : { safeNarrative: sourceTextWithheld(evidenceId)
+              : { safeNarrative: (await withheld()).has(evidenceId)
                   ? withheldModelInputText(evidenceId)
                   : await mountedEvidencePassageText(input.authority, binding.contentHash, binding.evidenceId, input.modelInput === true) })
           });
@@ -6369,7 +6377,7 @@ function revalidatingMountedLedger(
   const ledger = handle.ledger;
   const preparedWithheld = modelInputFence === undefined
     ? undefined
-    : mountedModelInputWithheldEvidence(modelInputFence.preparedEvents, modelInputFence.evidenceIds);
+    : mountedModelInputWithheldEvidence(handle, modelInputFence.preparedEvents, modelInputFence.evidenceIds);
   return Object.freeze({
     async append(event: AppendableKnowledgeEvent, options?: AppendOptions) {
       await authority.revalidate();
@@ -6384,8 +6392,9 @@ function revalidatingMountedLedger(
           );
       if (modelInputFence !== undefined && preparedWithheld !== undefined &&
         event.type === "agent.model-invocation.requested") {
-        const current = mountedModelInputWithheldEvidence(fenceEvents ?? await ledger.readAll(), modelInputFence.evidenceIds);
-        if ([...current].some((evidenceId) => !preparedWithheld.has(evidenceId))) {
+        const prepared = await preparedWithheld;
+        const current = await mountedModelInputWithheldEvidence(handle, fenceEvents ?? await ledger.readAll(), modelInputFence.evidenceIds);
+        if ([...current].some((evidenceId) => !prepared.has(evidenceId))) {
           throw mountedConflict("Evidence governance changed after the model prompt was prepared; refresh the context and retry.");
         }
       }

@@ -1359,8 +1359,8 @@ describe("investigation planner evidence engine", () => {
   it("keeps redaction-required and unreviewed passages in the planner pack but tombstoned, quarantined, credential-risk and out-of-scope passages out", async () => {
     const ledger = new InMemoryEventLedger();
     const ids = ["ev_open", "ev_tombstoned", "ev_quarantined", "ev_redacted", "ev_credential", "ev_public"] as const;
-    for (const id of ids) await appendPlannerEvidence(ledger, id);
-    await appendPlannerEvidence(ledger, "ev_unselected");
+    for (const id of ids) await appendPlannerEvidence(ledger, id, distinctEvidenceHash(id));
+    await appendPlannerEvidence(ledger, "ev_unselected", distinctEvidenceHash("ev_unselected"));
     const governance = new GovernanceService({ ledger, actor: humanReviewer });
     await governance.tombstoneEvidence({ evidenceId: "ev_tombstoned", tombstoneId: "tombstone_001", tombstonedBy: humanReviewer.id, reason: "Duplicate upload." });
     await governance.quarantineEvidence({ evidenceId: "ev_quarantined", quarantineId: "quarantine_001", quarantinedBy: humanReviewer.id, reason: "Needs review.", lockLevel: "workflow" });
@@ -1387,10 +1387,10 @@ describe("investigation planner evidence engine", () => {
       ev_open: "ALPHA", ev_tombstoned: "BRAVO", ev_quarantined: "CHARLIE", ev_redacted: "DELTA",
       ev_credential: "ECHO", ev_public: "FOXTROT", ev_unselected: "GOLF"
     };
-    const rows = [...ids, "ev_unselected"].map((id) => passageRow(`passage:${id}:parse_001:0`, id, `Northgate Annex staffing memo, file marker ${markers[id]}.`));
+    const rows = [...ids, "ev_unselected"].map((id) => passageRow(`passage:${id}:parse_001:0`, id, `Northgate Annex staffing memo, file marker ${markers[id]}.`, distinctEvidenceHash(id)));
     rows.push({ label: "Passage", row: { ...passageRow("passage:ev_open:parse_001:1", "ev_open", "Northgate Annex staffing memo, file marker HOTEL.").row, contentHash: `sha256:${"2".repeat(64)}` } });
     const overrides = {
-      "evidence-summary.v1": { items: ids.map((id) => ({ evidenceId: id, ingestionEventId: "evt_planner_context_001", contentHash: passageHash, occurrenceIds: [`occurrence_${id}`], safeNarrative: "Verified planning evidence." })) },
+      "evidence-summary.v1": { items: ids.map((id) => ({ evidenceId: id, ingestionEventId: "evt_planner_context_001", contentHash: distinctEvidenceHash(id), occurrenceIds: [`occurrence_${id}`], safeNarrative: "Verified planning evidence." })) },
       "accepted-graph-projection.v1": { items: { assertions: [], entities: [{ entityId: "objective_procurement_001" }, { entityId: "entity_facility_001", safeLabel: "Northgate Annex" }], relationships: [] } }
     };
     const registry = createPlannerContextPacks(false, false, (await ledger.readAll()).map((event) => event.id), {
@@ -1415,6 +1415,36 @@ describe("investigation planner evidence engine", () => {
       expect(prompt).not.toContain(`file marker ${hidden}`);
     }
     expect(pack.ref.sourceEventIds).toHaveLength(3);
+  });
+
+  it.each([true, false])("withholds passages of evidence that shares content with quarantined evidence and counts it (quarantined twin: %s)", async (quarantined) => {
+    const ledger = new InMemoryEventLedger();
+    await appendPlannerEvidence(ledger, "ev_open");
+    await appendPlannerEvidence(ledger, "ev_twin");
+    if (quarantined) {
+      await new GovernanceService({ ledger, actor: humanReviewer }).quarantineEvidence({
+        evidenceId: "ev_twin", quarantineId: "quarantine_twin_001", quarantinedBy: humanReviewer.id,
+        reason: "Duplicate upload under review.", lockLevel: "workflow"
+      });
+    }
+    const rows = [passageRow("passage:ev_open:parse_001:0", "ev_open", "Northgate Annex staffing memo, file marker INDIA.")];
+    const overrides = {
+      "evidence-summary.v1": { items: [{ evidenceId: "ev_open", ingestionEventId: "evt_planner_context_001", contentHash: passageHash, occurrenceIds: ["occurrence_ev_open"], safeNarrative: "Verified planning evidence." }] },
+      "accepted-graph-projection.v1": { items: { assertions: [], entities: [{ entityId: "objective_procurement_001" }, { entityId: "entity_facility_001", safeLabel: "Northgate Annex" }], relationships: [] } }
+    };
+    const registry = createPlannerContextPacks(false, false, (await ledger.readAll()).map((event) => event.id), {
+      client: createFixtureHelixReadClient(rows), databaseName: "ws_local_corpus", readEvents: async () => await ledger.readAll()
+    }, overrides);
+    const pack = await registry.buildResolved("corpus-passages.v1");
+    const payload = pack.payload as { passages: { evidenceId: string; text: string }[]; omitted: Record<string, number> };
+
+    if (quarantined) {
+      expect(payload.passages).toEqual([]);
+      expect(payload.omitted.governance).toBe(1);
+    } else {
+      expect(payload.passages.map((passage) => passage.text)).toEqual(["Northgate Annex staffing memo, file marker INDIA."]);
+      expect(payload.omitted.governance).toBe(0);
+    }
   });
 
   it("drops credential-shaped passages before the pack and escapes prompt-control text inside passages", async () => {
@@ -1582,14 +1612,18 @@ function plannerNarrativesInPrompt(prompt: string): string {
   return prompt.split("\n").filter((line) => !line.startsWith("Corpus passage ")).join("\n");
 }
 
-function passageRow(stableKey: string, evidenceId: string, text: string) {
+function passageRow(stableKey: string, evidenceId: string, text: string, contentHash = passageHash) {
   return {
     label: "Passage",
-    row: { stableKey, _db: "ws_local_corpus", text, evidenceId, contentHash: passageHash, locator: "page=1" }
+    row: { stableKey, _db: "ws_local_corpus", text, evidenceId, contentHash, locator: "page=1" }
   };
 }
 
-async function appendPlannerEvidence(ledger: EventLedger, evidenceId: string) {
+function distinctEvidenceHash(evidenceId: string) {
+  return `sha256:${createHash("sha256").update(evidenceId).digest("hex")}`;
+}
+
+async function appendPlannerEvidence(ledger: EventLedger, evidenceId: string, contentHash = passageHash) {
   return await ledger.append({
     type: "evidence.ingested",
     version: 1,
@@ -1604,7 +1638,7 @@ async function appendPlannerEvidence(ledger: EventLedger, evidenceId: string) {
     payload: {
       evidenceId,
       source: { kind: "file", label: `${evidenceId}.txt` },
-      contentHash: passageHash,
+      contentHash,
       mediaType: "text/plain",
       sizeBytes: 64
     }

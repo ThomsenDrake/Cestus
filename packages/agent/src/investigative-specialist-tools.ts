@@ -9,7 +9,7 @@ import {
 } from "../../helix-contrib/src/index.js";
 import type { KnowledgeEvent } from "../../ontology/src/contracts.js";
 import { containsCredentialShapedEvidenceText } from "../../ontology/src/credential-text.js";
-import { buildGovernanceProjection } from "../../ontology/src/governance-projection.js";
+import { modelInputWithheldEvidenceIds } from "../../ontology/src/model-input-restriction.js";
 import { matchSourceQuote } from "../../ontology/src/knowledge-grounding.js";
 import { registerContextPackPayloadParserAuthority, type AgentContextPackJsonValue, type ContextPackRef, type ContextPackRegistry } from "./context-packs.js";
 import { assertAgentSecretSafeText, isAgentSecretSafeText } from "./secret-safety.js";
@@ -541,6 +541,7 @@ export type CorpusPassageSearch = (queryText: string, limit: number) => Promise<
 
 export type CorpusPassagesSource = {
   readonly readEvents: () => Promise<readonly KnowledgeEvent[]>;
+  readonly readWithheldEvidenceIds?: (events: readonly KnowledgeEvent[], evidenceIds: readonly string[]) => Promise<ReadonlySet<string>>;
 } & (
   | { readonly client: HelixReadClient; readonly databaseName: string }
   | { readonly searchPassages: CorpusPassageSearch }
@@ -779,7 +780,9 @@ async function readCorpusPassages(
     if (evidenceId.length > 0 && contentHash.length > 0) scope.set(evidenceId, contentHash);
   }
   const events = await source.readEvents();
-  const eligible = eligibleCorpusEvidence(events, scope);
+  const withheld = await source.readWithheldEvidenceIds?.(events, [...scope.keys()]);
+  const { eligible, governanceWithheld } = eligibleCorpusEvidence(events, scope, withheld);
+  const governancePassageEvidence = new Set<string>();
   const { candidates, bm25 } = "searchPassages" in source
     ? await verifiedCorpusCandidates(source.searchPassages, queryPlan)
     : await helixCorpusCandidates(source.client, source.databaseName, queryPlan);
@@ -789,7 +792,10 @@ async function readCorpusPassages(
     right.score - left.score ||
     leftId.localeCompare(rightId)
   );
-  const omitted = { outOfScope: 0, governance: 0, secretRisk: 0, overLength: 0, budget: 0 };
+  const omitted = {
+    outOfScope: 0, governance: 0,
+    secretRisk: 0, overLength: 0, budget: 0
+  };
   const passages: CorpusPassage[] = [];
   const sourceEventIds = new Set<string>();
   let textBytes = 0;
@@ -803,6 +809,7 @@ async function readCorpusPassages(
     const ingestedEventId = eligible.get(evidenceId);
     if (ingestedEventId === undefined) {
       omitted.governance += 1;
+      governancePassageEvidence.add(evidenceId);
       continue;
     }
     if (!isAgentSecretSafeText(text) || containsCredentialShapedEvidenceText(text) || !isAgentSecretSafeText(passageId) ||
@@ -835,6 +842,7 @@ async function readCorpusPassages(
     sourceEventIds.add(ingestedEventId);
     passages.push(passage);
   }
+  omitted.governance += [...governanceWithheld].filter((evidenceId) => !governancePassageEvidence.has(evidenceId)).length;
   const payload = corpusPassagesPayloadSchema.parse({
     schemaVersion: "corpus-passages.v1",
     status: "bound",
@@ -951,19 +959,23 @@ function addCorpusCandidate(
 
 function eligibleCorpusEvidence(
   events: readonly KnowledgeEvent[],
-  scope: ReadonlyMap<string, string>
-): ReadonlyMap<string, string> {
-  const governance = buildGovernanceProjection(events);
+  scope: ReadonlyMap<string, string>,
+  withheldBySource: ReadonlySet<string> | undefined
+): { readonly eligible: ReadonlyMap<string, string>; readonly governanceWithheld: ReadonlySet<string> } {
+  const withheld = modelInputWithheldEvidenceIds(events, scope.keys());
   const eligible = new Map<string, string>();
+  const governanceWithheld = new Set<string>();
   for (const [evidenceId, contentHash] of scope) {
     const ingested = events.filter((event) => event.type === "evidence.ingested" && event.payload.evidenceId === evidenceId);
     const original = ingested[0];
     if (ingested.length !== 1 || original?.type !== "evidence.ingested" || original.payload.contentHash !== contentHash) continue;
-    const state = governance.evidenceGovernance.get(evidenceId);
-    if (state?.tombstoned || state?.quarantined || state?.currentTags.get("credential_risk")?.status === "active") continue;
+    if (withheld.has(evidenceId) || withheldBySource?.has(evidenceId) === true) {
+      governanceWithheld.add(evidenceId);
+      continue;
+    }
     eligible.set(evidenceId, original.id);
   }
-  return eligible;
+  return { eligible, governanceWithheld };
 }
 
 function passageEvidenceId(node: StoredHelixNode): string | undefined {

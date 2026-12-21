@@ -13,6 +13,8 @@ import { ledgerWatermarkFromEvents } from "../../ontology/src/helix-watermark.js
 import { knowledgeTimeSchema } from "../../ontology/src/knowledge-dates.js";
 import type { LocalRuntimeHandle } from "./runtime-factory.js";
 import type { CorpusPassageSearch } from "../../agent/src/investigative-specialist-tools.js";
+import { mountedModelInputWithheldEvidence } from "./mounted-model-input-restriction.js";
+import { modelInputRestrictedEvidenceIds } from "../../ontology/src/model-input-restriction.js";
 
 const isSpecialistGraphTailEvent = (event: KnowledgeEvent) =>
   event.type.startsWith("agent.") || event.type === "assertion.proposed" || event.type === "assertion.accepted";
@@ -69,18 +71,25 @@ interface SpecialistEvidencePolicy {
 
 const modelInputPolicy: SpecialistEvidencePolicy = Object.freeze({ exportableOnly: false, includeRedactionRequired: true });
 
-function eligibleSpecialistEvidence(
+async function eligibleSpecialistEvidence(
   snapshot: readonly KnowledgeEvent[],
   evidence: readonly { evidenceId: string }[],
-  policy: SpecialistEvidencePolicy
-): string[] {
+  policy: SpecialistEvidencePolicy,
+  handle: { readonly mountedWorkspace?: { readonly paths: { readonly derivativeRoot: string } } },
+  revalidate: () => Promise<void>
+): Promise<string[]> {
   const governance = buildGovernanceProjection(snapshot);
+  const withheld = policy === modelInputPolicy
+    ? await mountedModelInputWithheldEvidence({
+      events: snapshot, evidenceIds: evidence.map(({ evidenceId }) => evidenceId),
+      derivativeRoot: handle.mountedWorkspace?.paths.derivativeRoot, revalidate
+    })
+    : modelInputRestrictedEvidenceIds(snapshot);
   const evidenceIds = evidence.filter(({ evidenceId }) => {
     const state = governance.evidenceGovernance.get(evidenceId);
-    if (state?.tombstoned || state?.quarantined ||
+    if (withheld.has(evidenceId) ||
         (!policy.includeRedactionRequired &&
-          snapshot.some(event => event.type === "evidence.redaction.applied" && event.payload.evidenceId === evidenceId)) ||
-        state?.currentTags.get("credential_risk")?.status === "active") return false;
+          snapshot.some(event => event.type === "evidence.redaction.applied" && event.payload.evidenceId === evidenceId))) return false;
     if (!policy.exportableOnly) return true;
     const tag = state?.currentTags.get("public_safe");
     return tag?.status === "active" && tag.source === "human" &&
@@ -164,7 +173,7 @@ export function createMountedCorpusPassageSearch(input: MountedSpecialistReadInp
     if (!workspace) throw new Error("Specialist graph requires a mounted workspace.");
     await input.revalidate();
     const events = await input.handle.ledger.readAll();
-    const eligible = eligibleSpecialistEvidence(events, input.evidence, modelInputPolicy);
+    const eligible = await eligibleSpecialistEvidence(events, input.evidence, modelInputPolicy, input.handle, input.revalidate);
     const evidenceIds: string[] = [];
     for (const evidenceId of eligible) {
       if (await extractionsAreCredentialFree(events, evidenceId)) evidenceIds.push(evidenceId);
@@ -221,7 +230,7 @@ export async function readMountedSpecialistGraph(input: {
   const policy: SpecialistEvidencePolicy = input.planner || input.modelInput === true
     ? modelInputPolicy
     : Object.freeze({ exportableOnly: input.exportableOnly, includeRedactionRequired: false });
-  const eligible = eligibleSpecialistEvidence(events, input.evidence, policy);
+  const eligible = await eligibleSpecialistEvidence(events, input.evidence, policy, input.handle, input.revalidate);
   const evidenceIds: string[] = [];
   if (policy === modelInputPolicy) {
     const extractionsAreCredentialFree = credentialFreeExtractionCheck(input.handle, input.revalidate);

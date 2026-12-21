@@ -115,6 +115,24 @@ describe("BYOK model providers", () => {
     });
   });
 
+  it.each(["mistral", "anthropic"] as const)("sends exactly the %s request body it prepared and refuses a different recorded body", async (name) => {
+    const request = requestFor(name);
+    const fetch = vi.fn(async () => name === "anthropic"
+      ? Response.json({ stop_reason: "end_turn", content: [{ type: "text", text: "Done." }], usage: anthropicUsage })
+      : Response.json({ choices: [{ finish_reason: "stop", message: { content: "Done." } }], usage: chatUsage }));
+    const provider = createByokModelProvider({
+      provider: name, model: "example",
+      secretStore: new StaticSecretStore({ [`agent_credref_${name}`]: SecretMaterial.fromTestValue("fixture-value") }),
+      fetch
+    });
+    const prepared = provider.prepareTurnRequestBody!(request);
+    expect(JSON.parse(prepared)).toMatchObject({ model: "example" });
+    await provider.invokeTurn({ ...request, requestBody: prepared });
+    expect(String((fetch.mock.calls[0] as unknown as [unknown, { body: string }])[1].body)).toBe(prepared);
+    await expect(provider.invokeTurn({ ...request, requestBody: `${prepared} ` })).rejects.toThrow("request body changed");
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
   it("rechecks approval before fetching, and never exposes errors from the upstream transport", async () => {
     const fetch = vi.fn(async () => { throw new Error("upstream diagnostics"); });
     const request = requestFor("openai");

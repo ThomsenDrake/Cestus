@@ -259,7 +259,9 @@ export interface ProjectedAgentModelInvocation extends ProjectedAgentProvenance 
   readonly providerId: string;
   readonly modelFamily: string;
   readonly inputArtifactHash: string;
-  readonly safetyClass: "workspace-safe" | "public-safe" | "sensitive-local-only" | "provider-approved";
+  readonly safetyClass: "workspace-safe" | "public-safe" | "sensitive-local-only" | "provider-approved" | "policy-authorized";
+  readonly requestBodyHash?: string | undefined;
+  readonly requestBodySizeBytes?: number | undefined;
   readonly status: AgentModelInvocationStatus;
   readonly requestedAt: string;
   readonly credentialRefId?: string | undefined;

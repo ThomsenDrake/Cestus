@@ -86,6 +86,15 @@ export function createByokModelProvider(options: ByokModelProviderOptions): Mode
     safeDataNotes: "Approved conversation text is sent to this remote model."
   });
 
+  function turnRequestBody(request: ModelTurnRequest): string {
+    return JSON.stringify(provider === "anthropic" ? anthropicBody(request) : chatBody(provider, request));
+  }
+
+  function invocationTurn(request: ModelInvocationRequest): ModelTurnRequest {
+    if (request.inputText === undefined) throw new Error("Model input text is required.");
+    return { ...request, messages: [{ role: "user", content: request.inputText }], tools: [] };
+  }
+
   async function invokeTurn(request: ModelTurnRequest): Promise<ModelTurnResult> {
     validateModelTurnRequest(request);
     if (request.modelFamily !== model || request.credentialRef.providerId !== descriptor.providerId ||
@@ -93,7 +102,10 @@ export function createByokModelProvider(options: ByokModelProviderOptions): Mode
       request.beforeTransfer === undefined) {
       throw new Error("Model turn provider binding or transfer check is missing or invalid.");
     }
-    const body = JSON.stringify(provider === "anthropic" ? anthropicBody(request) : chatBody(provider, request));
+    const body = turnRequestBody(request);
+    if (request.requestBody !== undefined && request.requestBody !== body) {
+      throw new Error("Model request body changed after it was recorded.");
+    }
     if (Buffer.byteLength(body) > maxModelTurnBytes) throw new Error("Model turn request is too large.");
     const timeout = AbortSignal.timeout(provider === "anthropic"
       ? standardChatTurnTimeoutMs
@@ -148,9 +160,15 @@ export function createByokModelProvider(options: ByokModelProviderOptions): Mode
   return Object.freeze({
     describe: () => providerDescriptorSchema.parse(descriptor),
     invokeTurn,
+    prepareTurnRequestBody(request: ModelTurnRequest): string {
+      validateModelTurnRequest(request);
+      return turnRequestBody(request);
+    },
+    prepareRequestBody(request: ModelInvocationRequest): string {
+      return turnRequestBody(invocationTurn(request));
+    },
     async invoke(request: ModelInvocationRequest): Promise<ModelInvocationResult> {
-      if (request.inputText === undefined) throw new Error("Model input text is required.");
-      const result = await invokeTurn({ ...request, messages: [{ role: "user", content: request.inputText }], tools: [] });
+      const result = await invokeTurn(invocationTurn(request));
       if (!result.usage || !result.message.content) throw new ProviderInvocationError("invalid-response");
       const outputText = result.message.content;
       return {

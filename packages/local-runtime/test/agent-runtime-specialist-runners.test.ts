@@ -127,7 +127,7 @@ afterEach(async () => {
 });
 
 describe("untrusted specialist runner", () => {
-  it.each(["one date", "two dates", "renamed snapshot", "large renamed snapshot", "uncertain range", "split range", "partial split range", "date beyond traversal", "withdrawn date", "withdrawn split range", "superseded split range", "third occurrence source", "two split ranges", "primary reused as endpoint", "unselected occurrence source", "skipped comparison without accepted workbook assertion"] as const)("consumes Helix dates and a mapped workbook comparison: %s", async (scenario) => {
+  it.each(["one date", "two dates", "renamed snapshot", "large renamed snapshot", "uncertain range", "split range", "partial split range", "date beyond traversal", "withdrawn date", "withdrawn split range", "superseded split range", "third occurrence source", "two split ranges", "primary reused as endpoint", "unselected occurrence source", "skipped comparison without accepted workbook assertion", "quarantined byte copy outside the selection"] as const)("consumes Helix dates and a mapped workbook comparison: %s", async (scenario) => {
     const twoDates = scenario === "two dates" || scenario === "withdrawn date";
     const unassertedWorkbook = scenario === "skipped comparison without accepted workbook assertion";
     const oversizedSnapshot = scenario === "large renamed snapshot" || unassertedWorkbook;
@@ -247,6 +247,16 @@ describe("untrusted specialist runner", () => {
     await ledger.append({ type: "knowledge.table.source_changed", version: 2, streamId: "knowledge", context,
       payload: { workspaceId: mount.workspaceId, decisionId: "map_workbook", kind: "cell-cleared", prior: refs[0]!,
         current: refs[1]!, priorRow: 2, currentRow: renamedSnapshot ? 4 : 2, column: 3, keyColumns: [1] } });
+    if (scenario === "quarantined byte copy outside the selection") {
+      const primary = originals[0]!;
+      if (primary.type !== "evidence.ingested") throw new Error("Expected source ingestion.");
+      await ledger.append({ ...primary, streamId: "evidence_ev_workbook_restricted_copy",
+        payload: { ...primary.payload, evidenceId: "ev_workbook_restricted_copy" } });
+      await new GovernanceService({ ledger, actor: context.actor }).quarantineEvidence({
+        evidenceId: "ev_workbook_restricted_copy", quarantineId: "quarantine_workbook_copy", quarantinedBy: context.actor.id,
+        reason: "Synthetic quarantined duplicate.", lockLevel: "workflow"
+      });
+    }
     await rebuildHelixFromLedger({ databaseName, transport, events: await ledger.readAll(), blobStore, derivativeStore });
     const selectedEvidenceIds = unselectedOccurrenceSource ? evidenceIds.slice(0, 2) : evidenceIds;
     if (scenario === "date beyond traversal") {
@@ -514,16 +524,20 @@ describe("untrusted specialist runner", () => {
   it.each([
     ["withholds credential-risk source text from a cloud planner run without a graph", "credential-risk"],
     ["withholds credential-shaped source text from a cloud planner run without a graph", "credential-shaped"],
-    ["sends redaction-required source text to a cloud planner run without a graph", "redaction-required"]
+    ["sends redaction-required source text to a cloud planner run without a graph", "redaction-required"],
+    ["withholds source text that matches quarantined evidence byte for byte from a cloud planner run", "quarantined-copy"],
+    ["sends source text when a matching evidence copy is not restricted", "unrestricted-copy"]
   ] as const)("%s", async (_name, sourceState) => {
     const operator = { id: "actor_sourced_operator", kind: "human" as const, label: "Sourced operator" };
     vi.stubEnv("CESTUS_AGENT_MISTRAL_MODEL", "approved-model");
     vi.stubEnv("CESTUS_AGENT_MISTRAL_API_KEY", "disposable-source-model-key");
+    const copied = sourceState === "quarantined-copy" || sourceState === "unrestricted-copy";
     const fixture = await mountedSourcedResidentFactoryFixture({
       operator,
       sourceBytes: Buffer.from(sourceState === "credential-shaped"
         ? "Synthetic vendor setup note. GITHUB_TOKEN=fixture-sensitive-value"
-        : "Synthetic vendor ledger note marker KILO for the planner.")
+        : copied ? "mounted resident sourced evidence bytes" : "Synthetic vendor ledger note marker KILO for the planner."),
+      ...(copied ? { secondEvidence: "undated" as const, secondEvidenceSameSourceBytes: true } : {})
     });
     const modelFetch = vi.fn(async () => new Response(JSON.stringify({
       choices: [{ message: { role: "assistant", content: JSON.stringify(cloudPlannerOutput(fixture.evidenceId)) } }],
@@ -546,6 +560,12 @@ describe("untrusted specialist runner", () => {
           rationale: "Synthetic redaction-required marker."
         });
       }
+      if (sourceState === "quarantined-copy") {
+        await governance.quarantineEvidence({
+          evidenceId: fixture.secondEvidenceId!, quarantineId: "quarantine_synthetic_copy", quarantinedBy: operator.id,
+          reason: "Synthetic quarantine of a duplicate upload.", lockLevel: "workflow"
+        });
+      }
       await fixture.supervision.executeSourcedInvestigation({
         taskId: fixture.plannerTaskId, runId: fixture.plannerRunId, runType: "investigation-planner",
         investigationId: "inv_sourced_factory_001"
@@ -554,7 +574,13 @@ describe("untrusted specialist runner", () => {
       const sent = String((modelFetch.mock.calls[0] as unknown as [unknown, { body: string }])[1].body);
       if (sourceState === "redaction-required") {
         expect(sent).toContain("marker KILO");
+      } else if (sourceState === "unrestricted-copy") {
+        expect(sent).toContain("mounted resident sourced evidence bytes");
+      } else if (sourceState === "quarantined-copy") {
+        expect(sent).toContain(`Evidence ${fixture.evidenceId} source text is withheld from model input.`);
+        expect(sent).not.toContain("mounted resident sourced evidence bytes");
       } else {
+        if (sourceState === "credential-risk") expect(sent).toContain("credential_risk");
         expect(sent).toContain(`Evidence ${fixture.evidenceId} source text is withheld from model input.`);
         expect(sent).not.toContain("fixture-sensitive-value");
         expect(sent).not.toContain("marker KILO");
@@ -1250,6 +1276,12 @@ describe("untrusted specialist runner", () => {
       expect((await approvalHandler(approval)).status).toBe(409);
       expect(modelFetch).toHaveBeenCalledTimes(1);
       const providerBody = JSON.parse(String(modelFetch.mock.calls[0]?.[1].body));
+      const humanApprovedSend = (await fixture.handle.ledger.readAll()).find(event =>
+        event.type === "agent.model-invocation.requested" && event.payload.runId === runId);
+      expect(humanApprovedSend?.payload).toMatchObject({
+        safetyClass: "provider-approved",
+        requestBodyHash: `sha256:${createHash("sha256").update(String(modelFetch.mock.calls[0]?.[1].body), "utf8").digest("hex")}`
+      });
       expect(modelFetch.mock.calls[0]?.[0]).toBe(byokModelProviders[providerName].endpoint);
       expect(providerBody.model).toBe(model);
       expect(providerBody.messages.find((message: { role: string }) => message.role === "user").content)
@@ -1699,6 +1731,11 @@ describe("untrusted specialist runner", () => {
       event.context.causationId === invocation.id);
     expect(events.indexOf(invocation)).toBeLessThan(events.indexOf(completed!));
     expect(invocation.payload).toMatchObject({ providerId: "provider_openrouter", modelFamily: "approved-model", runId: request.payload.runId });
+    expect(invocation.payload).toMatchObject({
+      safetyClass: "policy-authorized",
+      requestBodyHash: `sha256:${createHash("sha256").update(sentBody, "utf8").digest("hex")}`,
+      requestBodySizeBytes: Buffer.byteLength(sentBody, "utf8")
+    });
     const packet = await new FileBlobStore(join(fixture.handle.mountedWorkspace!.paths.derivativeRoot, "mounted-sourced-turns"))
       .get(authorization.payload.packetHash as `sha256:${string}`);
     expect(`sha256:${createHash("sha256").update(packet).digest("hex")}`).toBe(authorization.payload.packetHash);
@@ -2764,14 +2801,19 @@ describe("untrusted specialist runner", () => {
       },
       legalPressureNotes: ["Any legal escalation remains a separate human-confirmed action."]
     };
-    const modelFetch = vi.fn(async () => scenario === "provider-failure"
-      ? new Response("{}", { status: 500 })
-      : new Response(JSON.stringify({
-        choices: [{ message: { role: "assistant", content: scenario === "invalid-output" ? "{}" : JSON.stringify(prrOutput) } }],
-        usage: { prompt_tokens: 12, completion_tokens: 34 }
-      }), { status: 200 }));
+    let advanceClock: ((ms: number) => void) | undefined;
+    const modelFetch = vi.fn(async () => {
+      advanceClock?.(5_000);
+      return scenario === "provider-failure"
+        ? new Response("{}", { status: 500 })
+        : new Response(JSON.stringify({
+          choices: [{ message: { role: "assistant", content: scenario === "invalid-output" ? "{}" : JSON.stringify(prrOutput) } }],
+          usage: { prompt_tokens: 12, completion_tokens: 34 }
+        }), { status: 200 });
+    });
     vi.stubGlobal("fetch", modelFetch);
     const fixture = await mountedSourcedResidentFactoryFixture({ evidenceOnlyPrrTask: true });
+    advanceClock = (ms) => fixture.advanceClock(ms);
     const handler = createLocalRuntimeHttpHandler({
       config: { ...fixture.handle.config, http: { ...fixture.handle.config.http, authRequired: true, authToken: token } },
       actor: operator, now: fixture.now, seedEvents: [],
@@ -2811,6 +2853,16 @@ describe("untrusted specialist runner", () => {
       const audit = runEvents.find((event): event is KnowledgeEventOf<"agent.model-invocation.requested"> =>
         event.type === "agent.model-invocation.requested");
       expect(audit?.payload).toMatchObject({ providerId: "provider_mistral", modelFamily: "approved-model" });
+      const requestBody = String((modelFetch.mock.calls[0] as unknown as [unknown, { body: string }])[1].body);
+      expect(audit?.payload).toMatchObject({
+        safetyClass: "policy-authorized",
+        requestBodyHash: `sha256:${createHash("sha256").update(requestBody, "utf8").digest("hex")}`,
+        requestBodySizeBytes: Buffer.byteLength(requestBody, "utf8")
+      });
+      expect(JSON.parse(requestBody)).toMatchObject({ model: "approved-model" });
+      const terminal = runEvents.find(event => event.type === "agent.model-invocation.completed" ||
+        event.type === "agent.model-invocation.failed");
+      expect(Date.parse(terminal!.context.occurredAt)).toBeGreaterThanOrEqual(Date.parse(audit!.context.occurredAt) + 5_000);
       if (scenario === "provider-failure") {
         expect(started.status, started.body).toBe(409);
         expect(runEvents.find(event => event.type === "agent.specialist-run.failed")?.payload)

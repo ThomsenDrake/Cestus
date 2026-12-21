@@ -357,9 +357,14 @@ export function createSourcedInvestigationTurnTransfer(input: {
         return { status: "completed" as const, turn: parseModelTurnResult(JSON.parse(raw.toString("utf8")), turn), completedEventId: finished.id };
       }
 
+      const requestBody = provider.prepareTurnRequestBody?.(turn);
       const claim = await ledger.appendWithPrecommitGuard({
         type: "agent.model-invocation.requested", version: 1, streamId: invocationStream, context: eventContext(decision.id),
-        payload: { ...invocation, inputArtifactHash: turn.inputArtifactHash, safetyClass: "provider-approved",
+        payload: { ...invocation, inputArtifactHash: turn.inputArtifactHash,
+          safetyClass: decision.type === "agent.tool.policy-authorized.v1" ? "policy-authorized" : "provider-approved",
+          ...(requestBody === undefined ? {} : {
+            requestBodyHash: sha256(Buffer.from(requestBody, "utf8")), requestBodySizeBytes: Buffer.byteLength(requestBody, "utf8")
+          }),
           transferApprovalClass: "provider-byte-transfer", credentialRefId: turn.credentialRef.credentialRefId, credentialKind: turn.credentialRef.kind }
       }, { expectedNextSequence: 1, expectedGlobalEventCount: events.length }, assertCurrent);
       const beforeTransfer = async () => {
@@ -374,7 +379,9 @@ export function createSourcedInvestigationTurnTransfer(input: {
         assertCurrent();
       };
       await beforeTransfer();
-      const result = parseModelTurnResult(await provider.invokeTurn({ ...turn, beforeTransfer }), turn);
+      const result = parseModelTurnResult(await provider.invokeTurn({
+        ...turn, beforeTransfer, ...(requestBody === undefined ? {} : { requestBody })
+      }), turn);
       assertCurrent();
       const output = Buffer.from(JSON.stringify(result));
       const outputHash = sha256(output);

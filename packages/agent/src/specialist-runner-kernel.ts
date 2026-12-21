@@ -489,7 +489,7 @@ export async function invokeSpecialistModel(
   await binding.revalidateMountedReadback();
   assertMountedReadbackPromptMatchesCurrent(prepared.promptArtifact, current, binding.generatedAt);
   await binding.revalidateMountedReadback();
-  await assertProviderReadinessAllowsInvocation(input, prepared.promptArtifact, binding.runType);
+  const transferAuthorization = await assertProviderReadinessAllowsInvocation(input, prepared.promptArtifact, binding.runType);
   await binding.revalidateMountedReadback();
   const productionInvocationProof = mintProductionSpecialistInvocationProof({
     runId: input.runId,
@@ -510,7 +510,8 @@ export async function invokeSpecialistModel(
     credentialRef: input.credentialRef,
     promptArtifact: prepared.promptArtifact,
     productionInvocationProof,
-    returnOutputText: true
+    returnOutputText: true,
+    ...(transferAuthorization === undefined ? {} : { transferAuthorization })
   });
   await binding.revalidateMountedReadback();
   if (!result.ok || result.outputText === undefined) {
@@ -572,13 +573,13 @@ async function assertProviderReadinessAllowsInvocation(
   input: SpecialistRunnerBaseInput,
   promptArtifact: PromptArtifactEnvelope,
   runType: Exclude<AgentSpecialistRunType, "ontology-bootstrap">
-): Promise<void> {
+): Promise<"policy-authorized" | undefined> {
   const card = providerReadinessCards(input.providerReadiness).find((candidate) => candidate.providerId === input.providerId);
   if (card === undefined) {
     throw new Error("Selected provider readiness is unavailable for specialist invocation.");
   }
   if (card.state === "ready" || card.state === "works-locally") {
-    return;
+    return undefined;
   }
   if (
     card.state !== "requires-byte-transfer-approval" ||
@@ -596,7 +597,7 @@ async function assertProviderReadinessAllowsInvocation(
       promptArtifact.manifest.production?.schemaVersion === "agent-production-prompt-binding.v1"
     ) {
       assertPromptArtifactCanTransferToRemoteProvider(promptArtifact);
-      return;
+      return "policy-authorized";
     }
     throw new Error("Provider byte-transfer approval is required before remote specialist invocation.");
   }
@@ -614,6 +615,7 @@ async function assertProviderReadinessAllowsInvocation(
   if (approval?.status === "blocked") {
     throw new Error("Production v2 provider transfer requires factory authority resolution.");
   }
+  return undefined;
 }
 
 async function assertProviderByteTransferApproved(

@@ -33,14 +33,25 @@ and contradiction runs.
   including evidence not yet human-reviewed and evidence marked
   redaction-required.
 - Specialist model inputs never include tombstoned or quarantined evidence,
-  evidence tagged `credential_risk`, or credential-shaped text. Such evidence
-  is dropped, or its source text is replaced with a withheld marker, and the
-  run carries on. The secret scan stays on every rendered production prompt.
+  evidence tagged `credential_risk`, or credential-shaped text. This is decided
+  by content as well as by evidence ID: any other evidence whose source bytes,
+  or whose extracted text, exactly match such evidence is withheld too. Such
+  evidence is dropped, or its source text is replaced with a withheld marker,
+  and the run carries on. The secret scan stays on every rendered production
+  prompt.
 - Cloud planner and PRR advice sends need no per-send human approval. This
   standing decision is the authorization for those sends. Each send is first
-  recorded in the append-only ledger (`agent.model-invocation.requested`:
-  provider, model, run, exact-byte hash of the prompt artifact and of each
-  context pack, time). If the record cannot be written, nothing is sent.
+  recorded in the append-only ledger as `agent.model-invocation.requested`, with
+  `safetyClass: "policy-authorized"`. The record holds provider, model, run,
+  the time it was written, the prompt artifact's `inputArtifactHash` (a
+  canonical hash of the artifact's manifest and text, not of a stored file),
+  the content hash of each context pack, and `requestBodyHash`: the sha256 of
+  the exact HTTP request body bytes, including model, messages, `max_tokens`
+  and `reasoning_effort`, with their size. The provider adapter refuses to send
+  any body that differs from the recorded one. If the record cannot be written,
+  nothing is sent. Records written before this change carry
+  `safetyClass: "provider-approved"` and no `requestBodyHash`; they stay
+  readable.
 - Evidence triage has no cloud send path; its remote mode only records a
   pending request.
 - Sourced turns of timeline and contradiction runs need no per-send human
@@ -49,9 +60,11 @@ and contradiction runs.
   a human. It binds the request, its preview hash, the sha256 of the sealed
   packet bytes, the operator who started the run, and this decision. Before the
   provider call, `agent.model-invocation.requested` records provider, model,
-  run, time, and the sha256 of the turn's messages and tools as sealed. The
-  provider HTTP request body itself is not hashed. If either record cannot be
-  written, nothing is sent. Selected evidence that is tombstoned, quarantined,
+  run, time, the sha256 of the turn's messages and tools as sealed, and the
+  sha256 and size of the exact HTTP request body. Policy-authorized turns are
+  recorded with `safetyClass: "policy-authorized"`; turns a person approved
+  keep `"provider-approved"`. If either record cannot be written, nothing is
+  sent. Selected evidence that is tombstoned, quarantined,
   or tagged `credential_risk` is dropped from the turn; if none is left, the run
   is refused before anything is recorded. Credential-shaped text in a turn
   still refuses the run.
