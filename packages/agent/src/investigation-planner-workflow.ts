@@ -901,9 +901,10 @@ function applyPlannerRepair(
     if (!setValueAtPath(merged, path.split("."), text)) return { kind: "invalid" };
     repaired.add(path);
   }
-  if (claims !== undefined) {
-    if (!claimsListed) return { kind: "invalid" };
+  if (claims !== undefined && claimsListed) {
     merged.claims = claims;
+  } else if (claims !== undefined && !(Array.isArray(claims) && claims.length === 0)) {
+    return { kind: "invalid" };
   }
   const checked = checkPlannerOutputValue(merged, claimsRequired);
   return checked.kind === "valid" ? checked : { kind: "invalid" };

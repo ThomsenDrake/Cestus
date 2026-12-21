@@ -571,7 +571,9 @@ export function deriveProductionSpecialistRepairPrompt(input: {
     ...input.issues.map((issue) => issue.rule === "claims-required"
       ? `Field claims failed the rule: claims ${productionSpecialistRepairRules[issue.rule]}.`
       : `Field ${issue.path} failed the rule: ${issue.path} ${productionSpecialistRepairRules[issue.rule]}. Previous text: ${JSON.stringify(issue.previousText ?? "")}`),
-    "Return exactly one JSON object and nothing else, shaped {\"repairs\":[{\"path\":\"<listed field>\",\"text\":\"<replacement text>\"}],\"claims\":[]}.",
+    claimsListed
+      ? "Return exactly one JSON object and nothing else, shaped {\"repairs\":[{\"path\":\"<listed field>\",\"text\":\"<replacement text>\"}],\"claims\":[]}."
+      : "Return exactly one JSON object and nothing else, shaped {\"repairs\":[{\"path\":\"<listed field>\",\"text\":\"<replacement text>\"}]}.",
     textPaths.length === 0
       ? "repairs is []."
       : `repairs has one item for each of these fields and no others: ${textPaths.join(", ")}. Each replacement keeps the field's meaning as an advisory lead and describes the evidence or the plan; it never says that you, the system, or anyone accepted, recorded, resolved, sent, filed, or changed anything.`,

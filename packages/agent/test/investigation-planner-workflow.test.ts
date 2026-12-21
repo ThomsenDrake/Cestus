@@ -1473,6 +1473,50 @@ describe("investigation planner evidence engine", () => {
     }
   });
 
+  for (const scenario of ["empty-claims-accepted", "claims-rejected"] as const) {
+    it(`keeps claims out of the repair shape when claims are not listed: ${scenario}`, async () => {
+      const prompts: string[] = [];
+      const { ledger, runtime } = await preparedRuntime("investigation-planner", true, undefined, (prompt) => {
+        prompts.push(prompt);
+        const output = oraclePlannerOutput(prompt);
+        if (prompt.includes("Repair turn:")) {
+          return JSON.stringify({
+            repairs: [{ path: "prioritizedGaps.0.rationale", text: "The bed minimum decides which invoices to request next." }],
+            claims: scenario === "empty-claims-accepted" ? [] : output.claims
+          });
+        }
+        return JSON.stringify({
+          ...output,
+          prioritizedGaps: output.prioritizedGaps.map((gap) => ({ ...gap, rationale: "I accepted the assertion about the bed minimum." }))
+        });
+      });
+      await appendPlannerEvidence(ledger, "ev_planner_001");
+      const handoffStore = createDerivativeStore();
+      const result = await runInvestigationPlannerWorkflow({
+        ...plannerWorkflowInput({ ledger, runtime, handoffStore }),
+        contextPacks: createPlannerContextPacks(false, false, (await ledger.readAll()).map((event) => event.id), {
+          client: createFixtureHelixReadClient([passageRow("passage:ev_planner_001:parse_001:0", "ev_planner_001", agreementPassage)]),
+          databaseName: "ws_local_corpus",
+          readEvents: async () => await ledger.readAll()
+        })
+      });
+
+      expect(prompts).toHaveLength(2);
+      const repairSection = prompts[1]!.slice(prompts[0]!.length);
+      expect(repairSection).toContain("shaped {\"repairs\":[{\"path\":\"<listed field>\",\"text\":\"<replacement text>\"}]}.");
+      expect(repairSection).not.toContain("\"claims\"");
+      expect(repairSection).toContain("Omit claims.");
+      if (scenario === "empty-claims-accepted") {
+        expect(result.handoff).toMatchObject({ status: "ready-for-review" });
+        const plan = await readPlanArtifact(result.handoff, handoffStore) as { prioritizedGaps: readonly { rationale: string }[]; claims: readonly unknown[] };
+        expect(plan.prioritizedGaps[0]!.rationale).toBe("The bed minimum decides which invoices to request next.");
+        expect(plan.claims).toHaveLength(1);
+        return;
+      }
+      expect(result.handoff).toMatchObject({ status: "failed", failure: { category: "model-output-invalid" } });
+    });
+  }
+
   it("repairs a flagged optional gap field that the model returned as a list of strings", async () => {
     const prompts: string[] = [];
     const { ledger, runtime } = await preparedRuntime("investigation-planner", true, undefined, (prompt) => {

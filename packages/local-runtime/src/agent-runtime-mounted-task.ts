@@ -2710,13 +2710,16 @@ async function runMountedAdvisoryTaskInternal(
     const outputInvalid = !providerFailed && events.some((event) =>
       event.type === "agent.specialist-run.failed" && event.payload.runId === input.runId &&
       event.payload.category === "model-output-invalid");
+    const repairAttempted = events.some((event) =>
+      event.type === "agent.model-invocation.requested" && event.payload.runId === input.runId &&
+      event.payload.invocationId.endsWith("_repair"));
     const category: MountedAdvisoryFailureCategory = providerFailed
       ? "provider-unavailable"
       : outputInvalid ? "model-output-invalid" : "stale-source";
     const reason = providerFailed
       ? `The ${advisoryLabel} model call failed before a handoff was recorded; queue a new ${advisoryLabel} task to try again.`
       : outputInvalid
-        ? `The ${advisoryLabel} model output failed validation${input.runType === "investigation-planner" ? " after one repair turn" : ""}; inspect the model output and queue a new ${advisoryLabel} task.`
+        ? `The ${advisoryLabel} model output failed validation${repairAttempted ? " after one repair turn" : ""}; inspect the model output and queue a new ${advisoryLabel} task.`
         : `Mounted ${advisoryLabel} run stopped before recording a handoff; queue a new ${advisoryLabel} task.`;
     await failMountedAdvisoryLiveAttempt({
       handle: input.handle,

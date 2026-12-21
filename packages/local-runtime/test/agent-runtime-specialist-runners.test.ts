@@ -2788,6 +2788,47 @@ describe("untrusted specialist runner", () => {
     }
   }, mountedSourcedMultiWorkflowTimeoutMs);
 
+  it("does not mention a repair turn when an unparseable planner reply fails without one", async () => {
+    const operator = { id: "actor_sourced_operator", kind: "human" as const, label: "Sourced operator" };
+    const token = "disposable-live-planner-unparseable-operator-token";
+    vi.stubEnv("CESTUS_AGENT_MISTRAL_MODEL", "approved-model");
+    vi.stubEnv("CESTUS_AGENT_MISTRAL_API_KEY", "disposable-source-model-key");
+    const fixture = await mountedSourcedResidentFactoryFixture();
+    const modelFetch = vi.fn(async () => new Response(JSON.stringify({
+      choices: [{ message: { role: "assistant", content: "not json" } }],
+      usage: { prompt_tokens: 12, completion_tokens: 34 }
+    }), { status: 200 }));
+    vi.stubGlobal("fetch", modelFetch);
+    const handler = createLocalRuntimeHttpHandler({
+      config: { ...fixture.handle.config, http: { ...fixture.handle.config.http, authRequired: true, authToken: token } },
+      actor: operator, now: fixture.now, seedEvents: [],
+      residentIdentityBootstrapForTest: async ({ workspaceId }) => ({
+        schemaVersion: "resident-identity-lifecycle.v1", state: "ready", residentAgentId: "agent_default",
+        workspaceId, initialized: true, eventIds: [],
+        safeMessage: "Resident identity is ready.", allowedRepairActions: []
+      })
+    });
+    try {
+      const started = await handler({
+        method: "POST", url: `/api/agent/tasks/${fixture.plannerTaskId}/sourced-investigation`,
+        headers: { authorization: `Bearer ${token}` },
+        body: JSON.stringify({
+          runId: fixture.plannerRunId, runType: "investigation-planner", investigationId: "inv_sourced_factory_001"
+        })
+      });
+      expect(modelFetch).toHaveBeenCalledTimes(1);
+      expect(started.status, started.body).toBe(409);
+      const body = JSON.parse(started.body) as { diagnostic: { category: string; message: string } };
+      expect(body.diagnostic.category).toBe("model-output-invalid");
+      expect(body.diagnostic.message).toContain("failed validation; inspect");
+      expect(body.diagnostic.message).not.toContain("repair turn");
+    } finally {
+      await handler.close();
+      vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
+    }
+  }, mountedSourcedMultiWorkflowTimeoutMs);
+
   it.each([
     ["repairs one flagged planner field with a second audited send and keeps the rest of the plan", "repaired"],
     ["fails with a model-output-invalid conflict when the repaired planner field still claims authority", "still-flagged"]
@@ -2879,7 +2920,11 @@ describe("untrusted specialist runner", () => {
       expect(started.status, started.body).toBe(409);
       expect(JSON.parse(started.body)).toMatchObject({
         ok: false,
-        diagnostic: { category: "model-output-invalid", allowedRepairActions: ["inspect-model-output"] }
+        diagnostic: {
+          category: "model-output-invalid",
+          allowedRepairActions: ["inspect-model-output"],
+          message: expect.stringContaining("failed validation after one repair turn")
+        }
       });
       expect(runEvents.filter((event) => event.type === "agent.specialist-run.failed").map((event) => event.payload))
         .toEqual([expect.objectContaining({ category: "model-output-invalid", retryable: false })]);
@@ -2996,6 +3041,7 @@ describe("untrusted specialist runner", () => {
       if (scenario === "invalid-output") {
         expect(started.status, started.body).toBe(409);
         expect(JSON.parse(started.body)).toMatchObject({ diagnostic: { category: "model-output-invalid" } });
+        expect(JSON.parse(started.body).diagnostic.message).not.toContain("repair turn");
         expect(runEvents.filter(event => event.type === "agent.specialist-run.failed").map(event => event.payload))
           .toEqual([expect.objectContaining({ category: "model-output-invalid" })]);
         expect(events.find(event => event.type === "agent.task.orchestration.failed" &&
