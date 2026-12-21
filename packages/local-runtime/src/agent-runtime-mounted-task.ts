@@ -2643,7 +2643,7 @@ async function runMountedAdvisoryTaskInternal(
   const advisoryRuntime = createAgentRuntime({
     ledger: executionLedger,
     actor: residentActor,
-    now: operationNow,
+    now: input.now,
     providers: liveModel === undefined
       ? [new FakeModelProvider({
           providerId: fakeProviderId,

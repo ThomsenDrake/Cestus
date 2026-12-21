@@ -144,7 +144,7 @@ export interface OperationalModelInvocationSummaryDto {
   readonly runId?: string;
   readonly providerId?: string;
   readonly modelFamily?: string;
-  readonly safetyClass?: "workspace-safe" | "public-safe" | "sensitive-local-only" | "provider-approved";
+  readonly safetyClass?: "workspace-safe" | "public-safe" | "sensitive-local-only" | "provider-approved" | "policy-authorized";
   readonly requestedAt?: string;
   readonly completedAt?: string;
   readonly inputArtifactHash?: string;
@@ -1835,7 +1835,7 @@ function projectModelInvocationHistoryItem(value: AgentContextPackJsonValue): Op
     ...optionalIdentifierProperty(item, "runId", "model invocation"),
     ...optionalIdentifierProperty(item, "providerId", "model invocation"),
     ...optionalIdentifierProperty(item, "modelFamily", "model invocation"),
-    ...optionalEnumProperty(item, "safetyClass", new Set(["workspace-safe", "public-safe", "sensitive-local-only", "provider-approved"]), "model invocation"),
+    ...optionalEnumProperty(item, "safetyClass", new Set(["workspace-safe", "public-safe", "sensitive-local-only", "provider-approved", "policy-authorized"]), "model invocation"),
     ...optionalTimestampProperty(item, "requestedAt", "model invocation"),
     ...optionalTimestampProperty(item, "completedAt", "model invocation"),
     ...optionalArtifactHashProperty(item, "inputArtifactHash", "model invocation"),

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { ActorRef, AppendableKnowledgeEvent, KnowledgeEvent, KnowledgeEventOf } from "../../ontology/src/contracts.js";
 import type { AppendOptions, EventLedger } from "../../ontology/src/event-ledger.js";
 import { buildAgentMemoryDetail, buildAgentMemoryList } from "./memory.js";
@@ -181,6 +182,7 @@ export interface InvokeAgentModelInput {
   readonly promptArtifact?: PromptArtifactEnvelope;
   readonly productionInvocationProof?: ProductionSpecialistInvocationProof;
   readonly returnOutputText?: boolean;
+  readonly transferAuthorization?: "policy-authorized";
 }
 
 export interface InitializeDefaultIdentityResult {
@@ -593,6 +595,23 @@ export function createAgentRuntime(input: CreateAgentRuntimeInput) {
           ["render a production prompt artifact with its approved audit binding"]
         ));
       }
+      const plannedProvider = providerRegistry.providers.get(command.providerId);
+      let requestBody: string | undefined;
+      if (plannedProvider?.adapter.prepareRequestBody !== undefined && command.promptArtifact !== undefined &&
+        requiresPromptArtifactForProvider(plannedProvider.descriptor)) {
+        try {
+          requestBody = plannedProvider.adapter.prepareRequestBody({
+            invocationId: command.invocationId,
+            runId: command.runId,
+            modelFamily: command.modelFamily,
+            inputArtifactHash: command.inputArtifactHash,
+            credentialRef: command.credentialRef,
+            inputText: command.promptArtifact.text
+          });
+        } catch {
+          requestBody = undefined;
+        }
+      }
       const requestedEvent: AppendableKnowledgeEvent<"agent.model-invocation.requested"> = {
         type: "agent.model-invocation.requested",
         version: 1,
@@ -609,7 +628,11 @@ export function createAgentRuntime(input: CreateAgentRuntimeInput) {
           providerId: command.providerId,
           modelFamily: command.modelFamily,
           inputArtifactHash: command.inputArtifactHash,
-          safetyClass: matchedPromptAudit?.safetyClass ?? command.safetyClass ?? "workspace-safe",
+          safetyClass: command.transferAuthorization ?? matchedPromptAudit?.safetyClass ?? command.safetyClass ?? "workspace-safe",
+          ...(requestBody === undefined ? {} : {
+            requestBodyHash: `sha256:${createHash("sha256").update(requestBody, "utf8").digest("hex")}`,
+            requestBodySizeBytes: Buffer.byteLength(requestBody, "utf8")
+          }),
           credentialRefId: command.credentialRef.credentialRefId,
           credentialKind: command.credentialRef.kind,
           ...promptAuditPayload(matchedPromptAudit)
@@ -733,6 +756,7 @@ export function createAgentRuntime(input: CreateAgentRuntimeInput) {
           inputArtifactHash: command.inputArtifactHash,
           credentialRef: command.credentialRef,
           ...optionalValue("inputText", providerInputText),
+          ...(requestBody === undefined || providerInputText !== command.promptArtifact?.text ? {} : { requestBody }),
           ...(providerInputText === undefined || command.promptArtifact === undefined ? {} : {
             beforeTransfer: async () => {
               assertPromptArtifactCanTransferToRemoteProvider(command.promptArtifact!);

@@ -66,6 +66,7 @@ export interface ModelInvocationRequest {
   /** Revalidate the approved disclosure after credentials resolve, immediately before transfer. */
   readonly beforeTransfer?: () => Promise<void>;
   readonly signal?: AbortSignal;
+  readonly requestBody?: string;
 }
 
 export interface ModelInvocationResult {
@@ -87,6 +88,7 @@ export class ProviderInvocationError extends Error {
 export interface ModelProviderAdapter {
   describe(): ProviderDescriptor;
   invoke(request: ModelInvocationRequest): Promise<ModelInvocationResult>;
+  prepareRequestBody?(request: ModelInvocationRequest): string;
 }
 
 const credentialReferenceSchema = z.object({

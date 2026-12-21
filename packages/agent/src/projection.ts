@@ -240,6 +240,8 @@ export function buildAgentProjection(events: readonly KnowledgeEvent[], options:
             modelFamily: event.payload.modelFamily,
             inputArtifactHash: event.payload.inputArtifactHash,
             safetyClass: event.payload.safetyClass,
+            requestBodyHash: event.payload.requestBodyHash,
+            requestBodySizeBytes: event.payload.requestBodySizeBytes,
             status: "requested",
             requestedAt: event.context.occurredAt,
             credentialRefId: event.payload.credentialRefId,

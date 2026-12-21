@@ -259,7 +259,8 @@ export async function exactMountedSourcedTurnAppendIds(input: MountedTurnScope &
             event.streamId !== `agent_model_invocation_${started.payload.invocationId}` ||
             started.payload.runId !== input.runId || started.payload.providerId !== scope.providerId ||
             started.payload.modelFamily !== scope.modelId || started.payload.credentialRefId !== scope.credentialRefId ||
-            started.payload.credentialKind !== scope.credentialKind || started.payload.safetyClass !== "provider-approved" ||
+            started.payload.credentialKind !== scope.credentialKind ||
+            (started.payload.safetyClass !== "provider-approved" && started.payload.safetyClass !== "policy-authorized") ||
             started.payload.transferApprovalClass !== "provider-byte-transfer" ||
             started.context.correlationId !== `corr_${started.payload.invocationId}`) return undefined;
           if (event.type === "agent.model-invocation.requested") {

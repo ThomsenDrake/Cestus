@@ -1266,6 +1266,12 @@ describe("untrusted specialist runner", () => {
       expect((await approvalHandler(approval)).status).toBe(409);
       expect(modelFetch).toHaveBeenCalledTimes(1);
       const providerBody = JSON.parse(String(modelFetch.mock.calls[0]?.[1].body));
+      const humanApprovedSend = (await fixture.handle.ledger.readAll()).find(event =>
+        event.type === "agent.model-invocation.requested" && event.payload.runId === runId);
+      expect(humanApprovedSend?.payload).toMatchObject({
+        safetyClass: "provider-approved",
+        requestBodyHash: `sha256:${createHash("sha256").update(String(modelFetch.mock.calls[0]?.[1].body), "utf8").digest("hex")}`
+      });
       expect(modelFetch.mock.calls[0]?.[0]).toBe(byokModelProviders[providerName].endpoint);
       expect(providerBody.model).toBe(model);
       expect(providerBody.messages.find((message: { role: string }) => message.role === "user").content)
@@ -1715,6 +1721,11 @@ describe("untrusted specialist runner", () => {
       event.context.causationId === invocation.id);
     expect(events.indexOf(invocation)).toBeLessThan(events.indexOf(completed!));
     expect(invocation.payload).toMatchObject({ providerId: "provider_openrouter", modelFamily: "approved-model", runId: request.payload.runId });
+    expect(invocation.payload).toMatchObject({
+      safetyClass: "policy-authorized",
+      requestBodyHash: `sha256:${createHash("sha256").update(sentBody, "utf8").digest("hex")}`,
+      requestBodySizeBytes: Buffer.byteLength(sentBody, "utf8")
+    });
     const packet = await new FileBlobStore(join(fixture.handle.mountedWorkspace!.paths.derivativeRoot, "mounted-sourced-turns"))
       .get(authorization.payload.packetHash as `sha256:${string}`);
     expect(`sha256:${createHash("sha256").update(packet).digest("hex")}`).toBe(authorization.payload.packetHash);
@@ -2780,14 +2791,19 @@ describe("untrusted specialist runner", () => {
       },
       legalPressureNotes: ["Any legal escalation remains a separate human-confirmed action."]
     };
-    const modelFetch = vi.fn(async () => scenario === "provider-failure"
-      ? new Response("{}", { status: 500 })
-      : new Response(JSON.stringify({
-        choices: [{ message: { role: "assistant", content: scenario === "invalid-output" ? "{}" : JSON.stringify(prrOutput) } }],
-        usage: { prompt_tokens: 12, completion_tokens: 34 }
-      }), { status: 200 }));
+    let advanceClock: ((ms: number) => void) | undefined;
+    const modelFetch = vi.fn(async () => {
+      advanceClock?.(5_000);
+      return scenario === "provider-failure"
+        ? new Response("{}", { status: 500 })
+        : new Response(JSON.stringify({
+          choices: [{ message: { role: "assistant", content: scenario === "invalid-output" ? "{}" : JSON.stringify(prrOutput) } }],
+          usage: { prompt_tokens: 12, completion_tokens: 34 }
+        }), { status: 200 });
+    });
     vi.stubGlobal("fetch", modelFetch);
     const fixture = await mountedSourcedResidentFactoryFixture({ evidenceOnlyPrrTask: true });
+    advanceClock = (ms) => fixture.advanceClock(ms);
     const handler = createLocalRuntimeHttpHandler({
       config: { ...fixture.handle.config, http: { ...fixture.handle.config.http, authRequired: true, authToken: token } },
       actor: operator, now: fixture.now, seedEvents: [],
@@ -2827,6 +2843,16 @@ describe("untrusted specialist runner", () => {
       const audit = runEvents.find((event): event is KnowledgeEventOf<"agent.model-invocation.requested"> =>
         event.type === "agent.model-invocation.requested");
       expect(audit?.payload).toMatchObject({ providerId: "provider_mistral", modelFamily: "approved-model" });
+      const requestBody = String((modelFetch.mock.calls[0] as unknown as [unknown, { body: string }])[1].body);
+      expect(audit?.payload).toMatchObject({
+        safetyClass: "policy-authorized",
+        requestBodyHash: `sha256:${createHash("sha256").update(requestBody, "utf8").digest("hex")}`,
+        requestBodySizeBytes: Buffer.byteLength(requestBody, "utf8")
+      });
+      expect(JSON.parse(requestBody)).toMatchObject({ model: "approved-model" });
+      const terminal = runEvents.find(event => event.type === "agent.model-invocation.completed" ||
+        event.type === "agent.model-invocation.failed");
+      expect(Date.parse(terminal!.context.occurredAt)).toBeGreaterThanOrEqual(Date.parse(audit!.context.occurredAt) + 5_000);
       if (scenario === "provider-failure") {
         expect(started.status, started.body).toBe(409);
         expect(runEvents.find(event => event.type === "agent.specialist-run.failed")?.payload)
