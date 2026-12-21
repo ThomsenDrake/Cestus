@@ -436,9 +436,42 @@ describe("untrusted specialist runner", () => {
       investigationId: "inv_sourced_factory_001"
     })).rejects.toThrow(reason);
     expect(rendered).toBe(true);
-    const types = (await corpus.fixture.handle.ledger.readAll()).map(event => event.type);
+    const events = await corpus.fixture.handle.ledger.readAll();
+    const types = events.map(event => event.type);
     expect(types).not.toContain("agent.model-invocation.requested");
     expect(types).not.toContain("agent.specialist-handoff.recorded");
+    expect(events.find(event => event.type === "agent.specialist-run.failed")?.payload).toMatchObject({
+      runId: corpus.fixture.plannerRunId, category: "stale-source", retryable: true
+    });
+    expect(events.find(event => event.type === "agent.task.orchestration.failed")?.payload).toMatchObject({
+      taskId: corpus.fixture.plannerTaskId, category: "stale-source", retryable: true
+    });
+    expect(events.filter(event => event.type === "agent.task.status.changed").at(-1)?.payload).toMatchObject({
+      taskId: corpus.fixture.plannerTaskId, status: "failed"
+    });
+  }, mountedSourcedMultiWorkflowTimeoutMs);
+
+  it("skips evidence whose canonical extraction has credential-shaped text instead of aborting mounted planning", async () => {
+    const corpus = await mountedPlannerCorpusFixture({
+      extraPassages: ["Procurement setup note. GITHUB_TOKEN=fixture-sensitive-value"],
+      titleSearchMisses: true
+    });
+    const result = await corpus.fixture.supervision.executeSourcedInvestigation({
+      taskId: corpus.fixture.plannerTaskId, runId: corpus.fixture.plannerRunId, runType: "investigation-planner",
+      investigationId: "inv_sourced_factory_001"
+    }) as { recorded: { handoff: { status: string; outputArtifacts: readonly { artifactKind: string; artifactHash: `sha256:${string}` }[] } } };
+    expect(result.recorded.handoff.status).toBe("ready-for-review");
+    const artifact = result.recorded.handoff.outputArtifacts.find(item => item.artifactKind === "investigation-plan-artifact");
+    const plan = await readMountedSourcedOutputArtifact(corpus.fixture.handle, artifact!.artifactHash) as {
+      contextPackRefs: readonly { contextPackId: string; contentHash: `sha256:${string}` }[];
+      promptArtifactHash: `sha256:${string}`;
+    };
+    const corpusRef = plan.contextPackRefs.find(ref => ref.contextPackId === "corpus-passages.v1");
+    const pack = await readMountedSourcedOutputArtifact(corpus.fixture.handle, corpusRef!.contentHash) as { queryPlan: { bm25: readonly string[] } };
+    expect(pack).toMatchObject({ status: "bound", passages: [] });
+    expect(pack.queryPlan.bm25.length).toBeGreaterThan(0);
+    const prompt = await readMountedSourcedOutputArtifact(corpus.fixture.handle, plan.promptArtifactHash) as { text: string };
+    expect(prompt.text).not.toContain("fixture-sensitive-value");
   }, mountedSourcedMultiWorkflowTimeoutMs);
 
   it.each([
@@ -4132,6 +4165,8 @@ function mountedSourcedArtifactSnapshot(handle: LocalRuntimeHandle): readonly st
 
 async function mountedPlannerCorpusFixture(options: {
   readonly beforePromptArtifactWriteForTest?: () => void;
+  readonly extraPassages?: readonly string[];
+  readonly titleSearchMisses?: boolean;
   readonly operator?: { readonly id: string; readonly kind: "human"; readonly label: string };
 } = {}) {
   const databaseName = "ws_synthetic_planner_corpus";
@@ -4147,6 +4182,7 @@ async function mountedPlannerCorpusFixture(options: {
     if (binding === "passages" && json.includes("text_search_nodes")) {
       const queryText = JSON.parse(`"${/"query_text":\{"value":\{"string":"((?:[^"\\]|\\.)*)"\}\}/.exec(json)?.[1] ?? ""}"`) as string;
       searches.push(queryText);
+      if (options.titleSearchMisses === true && queryText === "Plan the mounted investigation") return { passages: [] } as R;
       const terms = queryText.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
       const allowed = /"string_array":(\[[^\]]*\])/.exec(json);
       const candidates = allowed === null ? undefined : JSON.parse(allowed[1]!) as string[];
@@ -4178,10 +4214,11 @@ async function mountedPlannerCorpusFixture(options: {
     event.type === "evidence.ingested" && event.payload.evidenceId === fixture.evidenceId);
   if (original === undefined) throw new Error("Mounted planner evidence is missing.");
   const extractionId = "parse_planner_corpus";
+  const texts = [passageText, ...(options.extraPassages ?? [])];
   const derivative = await derivativeStore.put(Buffer.from(JSON.stringify({
     schemaVersion: "evidence-extraction.v1", extractionId, evidenceId: fixture.evidenceId,
-    sourceContentHash: original.payload.contentHash, extractor: localExtractorIdentity, format: "text", text: passageText,
-    passages: [{ locator: { kind: "text", block: 1, start: 0, end: passageText.length }, text: passageText }]
+    sourceContentHash: original.payload.contentHash, extractor: localExtractorIdentity, format: "text", text: texts.join("\n"),
+    passages: texts.map((text, index) => ({ locator: { kind: "text", block: index + 1, start: 0, end: text.length }, text }))
   })));
   await ledger.append({ type: "ingestion.parse.completed", version: 1, streamId: extractionId,
     context: { ...original.context, actor: { id: "actor_corpus_reviewer", kind: "human", label: "Corpus reviewer" } },

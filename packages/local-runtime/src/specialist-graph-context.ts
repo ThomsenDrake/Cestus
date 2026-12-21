@@ -1,6 +1,8 @@
 import type { ContentHash, HelixReadClient } from "../../helix-contrib/src/index.js";
 import { FileBlobStore } from "../../ontology/src/blob-store.js";
 import type { KnowledgeEvent } from "../../ontology/src/contracts.js";
+import { containsCredentialShapedEvidenceText } from "../../ontology/src/credential-text.js";
+import { extractionArtifactSchema, extractionMediaType } from "../../ontology/src/extraction-contracts.js";
 import { buildGovernanceProjection } from "../../ontology/src/governance-projection.js";
 import { restrictedExportTags } from "../../ontology/src/governance-policy.js";
 import {
@@ -119,12 +121,38 @@ export function createMountedCorpusPassageSearch(input: MountedSpecialistReadInp
   readonly evidence: readonly { evidenceId: string; contentHash: ContentHash }[];
   readonly exportableOnly: boolean;
 }): CorpusPassageSearch {
+  const credentialFree = new Map<string, boolean>();
+  const extractionsAreCredentialFree = async (events: readonly KnowledgeEvent[], evidenceId: string) => {
+    const derivativeRoot = input.handle.mountedWorkspace?.paths.derivativeRoot;
+    if (derivativeRoot === undefined) throw new Error("Specialist graph requires a mounted workspace.");
+    const outputHashes = new Set(events.flatMap(event =>
+      event.type === "ingestion.parse.completed" && event.payload.evidenceId === evidenceId &&
+        event.payload.outputMediaType === extractionMediaType ? [event.payload.outputHash] : []));
+    for (const outputHash of outputHashes) {
+      let safe = credentialFree.get(outputHash);
+      if (safe === undefined) {
+        await input.revalidate();
+        const bytes = await new FileBlobStore(derivativeRoot).get(outputHash as ContentHash);
+        await input.revalidate();
+        const artifact = extractionArtifactSchema.parse(JSON.parse(bytes.toString("utf8")));
+        safe = !containsCredentialShapedEvidenceText(artifact.text) &&
+          !artifact.passages.some(passage => containsCredentialShapedEvidenceText(passage.text));
+        credentialFree.set(outputHash, safe);
+      }
+      if (!safe) return false;
+    }
+    return true;
+  };
   return async (queryText, limit) => {
     const workspace = input.handle.mountedWorkspace;
     if (!workspace) throw new Error("Specialist graph requires a mounted workspace.");
     await input.revalidate();
     const events = await input.handle.ledger.readAll();
-    const evidenceIds = eligibleSpecialistEvidence(events, input.evidence, input.exportableOnly);
+    const eligible = eligibleSpecialistEvidence(events, input.evidence, input.exportableOnly);
+    const evidenceIds: string[] = [];
+    for (const evidenceId of eligible) {
+      if (await extractionsAreCredentialFree(events, evidenceId)) evidenceIds.push(evidenceId);
+    }
     if (evidenceIds.length === 0) return [];
     const selected = new Map(input.evidence.map(binding => [binding.evidenceId, binding.contentHash]));
     const { hits } = await searchInvestigativePassages(mountedSpecialistReadScope(input, workspace, events, evidenceIds), {
