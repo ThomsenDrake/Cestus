@@ -347,6 +347,82 @@ describe("portable mounted agent artifact stores", () => {
     }
   });
 
+  it("accepts exactly one planner repair invocation after a completed first invocation", async () => {
+    const fixture = authorityFixture();
+    const events = [
+      investigationStartedEvent(),
+      investigationModelInvocationRequestedEvent(),
+      investigationModelInvocationCompletedEvent(),
+      plannerRepairRequestedEvent(),
+      plannerRepairCompletedEvent()
+    ];
+    Object.defineProperty(fixture.handle.ledger, "readAll", {
+      configurable: true,
+      value: async () => events.map((event) => structuredClone(event))
+    });
+    const { result } = await issuedBinding(fixture, investigationDispatch);
+
+    await expect(beforeMountedHandoffAuthorityEffect(result.controller, "final-output")).resolves.toBeUndefined();
+  });
+
+  it("burns the cursor for a planner repair invocation that is unbound, early, pending, or repeated", async () => {
+    const first = [investigationModelInvocationRequestedEvent(), investigationModelInvocationCompletedEvent()];
+    const mutations: readonly (readonly KnowledgeEvent[])[] = [
+      [...first, plannerRepairRequestedEvent()],
+      [...first, plannerRepairRequestedEvent({
+        streamId: "agent_model_invocation_inv_portable_handoff_retry",
+        context: eventContext({ causationId: "evt_completed_portable_handoff", correlationId: "corr_inv_portable_handoff_retry" }),
+        payload: { ...plannerRepairRequestedEvent().payload, invocationId: "inv_portable_handoff_retry" }
+      })],
+      [...first, plannerRepairRequestedEvent({
+        context: eventContext({ causationId: "evt_started_portable_handoff", correlationId: "corr_inv_portable_handoff_repair" })
+      })],
+      [...first, plannerRepairRequestedEvent({
+        payload: { ...plannerRepairRequestedEvent().payload, providerId: "provider_portable_handoff_foreign" }
+      })],
+      [...first, plannerRepairRequestedEvent({
+        payload: { ...plannerRepairRequestedEvent().payload, modelFamily: "portable-foreign" }
+      })],
+      [investigationModelInvocationRequestedEvent(), investigationModelInvocationFailedEvent(), plannerRepairRequestedEvent({
+        context: eventContext({ causationId: "evt_failed_portable_handoff", correlationId: "corr_inv_portable_handoff_repair" })
+      })],
+      [investigationModelInvocationRequestedEvent(), plannerRepairRequestedEvent()],
+      [...first, plannerRepairRequestedEvent(), plannerRepairCompletedEvent(), plannerRepairRequestedEvent({
+        id: "evt_repair_requested_portable_handoff_again",
+        streamId: "agent_model_invocation_inv_portable_handoff_repair_repair",
+        context: eventContext({ causationId: "evt_repair_completed_portable_handoff", correlationId: "corr_inv_portable_handoff_repair_repair" }),
+        payload: { ...plannerRepairRequestedEvent().payload, invocationId: "inv_portable_handoff_repair_repair" }
+      })]
+    ];
+    for (const suffix of mutations) {
+      const fixture = authorityFixture();
+      const events: KnowledgeEvent[] = [investigationStartedEvent()];
+      Object.defineProperty(fixture.handle.ledger, "readAll", {
+        configurable: true,
+        value: async () => events.map((event) => structuredClone(event))
+      });
+      const { result } = await issuedBinding(fixture, investigationDispatch);
+      events.push(...suffix);
+
+      await expect(beforeMountedHandoffAuthorityEffect(result.controller, "final-output")).rejects.toThrow(/authority/i);
+    }
+  });
+
+  it("burns the cursor for a second invocation on a PRR advice run", async () => {
+    const fixture = authorityFixture();
+    const events: KnowledgeEvent[] = [startedEvent()];
+    Object.defineProperty(fixture.handle.ledger, "readAll", {
+      configurable: true,
+      value: async () => events.map((event) => structuredClone(event))
+    });
+    const { result } = await issuedBinding(fixture);
+    events.push(modelInvocationRequestedEvent(), modelInvocationCompletedEvent(), plannerRepairRequestedEvent({
+      payload: { ...plannerRepairRequestedEvent().payload, runId: dispatch.approvedRunId, runType: dispatch.runType }
+    }));
+
+    await expect(beforeMountedHandoffAuthorityEffect(result.controller, "final-output")).rejects.toThrow(/authority/i);
+  });
+
   it("rejects investigation final output when the bound start has no provider transcript", async () => {
     const fixture = authorityFixture();
     const events = [investigationStartedEvent()];
@@ -1218,6 +1294,44 @@ function investigationModelInvocationCompletedEvent(patch: Record<string, unknow
     payload: {
       ...completed.payload,
       runId: investigationDispatch.approvedRunId
+    },
+    ...patch
+  } as KnowledgeEvent;
+}
+
+function plannerRepairRequestedEvent(patch: Record<string, unknown> = {}): KnowledgeEvent {
+  const requested = investigationModelInvocationRequestedEvent();
+  return {
+    ...requested,
+    id: "evt_repair_requested_portable_handoff",
+    streamId: "agent_model_invocation_inv_portable_handoff_repair",
+    context: eventContext({
+      causationId: "evt_completed_portable_handoff",
+      correlationId: "corr_inv_portable_handoff_repair"
+    }),
+    payload: {
+      ...requested.payload,
+      invocationId: "inv_portable_handoff_repair",
+      inputArtifactHash: hash("3")
+    },
+    ...patch
+  } as KnowledgeEvent;
+}
+
+function plannerRepairCompletedEvent(patch: Record<string, unknown> = {}): KnowledgeEvent {
+  const completed = investigationModelInvocationCompletedEvent();
+  return {
+    ...completed,
+    id: "evt_repair_completed_portable_handoff",
+    streamId: "agent_model_invocation_inv_portable_handoff_repair",
+    context: eventContext({
+      causationId: "evt_repair_requested_portable_handoff",
+      correlationId: "corr_inv_portable_handoff_repair"
+    }),
+    payload: {
+      ...completed.payload,
+      invocationId: "inv_portable_handoff_repair",
+      outputArtifactHash: hash("4")
     },
     ...patch
   } as KnowledgeEvent;

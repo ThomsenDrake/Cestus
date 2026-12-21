@@ -429,6 +429,21 @@ describe("untrusted specialist runner", () => {
     expect(corpus.searches.length).toBeGreaterThan(0);
   }, mountedSourcedMultiWorkflowTimeoutMs);
 
+  it("cites a short offered passage verbatim in the local mounted planner output", async () => {
+    const corpus = await mountedPlannerCorpusFixture({ passageText: "Date 5/1/24" });
+    const result = await corpus.fixture.supervision.executeSourcedInvestigation({
+      taskId: corpus.fixture.plannerTaskId, runId: corpus.fixture.plannerRunId, runType: "investigation-planner",
+      investigationId: "inv_sourced_factory_001"
+    }) as { recorded: { handoff: { status: string; outputArtifacts: readonly { artifactKind: string; artifactHash: `sha256:${string}` }[] } } };
+    expect(result.recorded.handoff.status).toBe("ready-for-review");
+    const artifact = result.recorded.handoff.outputArtifacts.find(item => item.artifactKind === "investigation-plan-artifact");
+    const plan = await readMountedSourcedOutputArtifact(corpus.fixture.handle, artifact!.artifactHash) as {
+      claims: readonly { quote: string }[]; claimAudit: unknown;
+    };
+    expect(plan.claims.map(claim => claim.quote)).toEqual(["Date 5/1/24"]);
+    expect(plan.claimAudit).toEqual({ offeredPassageCount: 1, citedClaimCount: 1, droppedClaimCount: 0 });
+  }, mountedSourcedMultiWorkflowTimeoutMs);
+
   it.each([
     ["removed", /prompt readback does not match/],
     ["altered", /does not match a safe canonical passage/]
@@ -450,10 +465,10 @@ describe("untrusted specialist runner", () => {
     expect(types).not.toContain("agent.model-invocation.requested");
     expect(types).not.toContain("agent.specialist-handoff.recorded");
     expect(events.find(event => event.type === "agent.specialist-run.failed")?.payload).toMatchObject({
-      runId: corpus.fixture.plannerRunId, category: "stale-source", retryable: true
+      runId: corpus.fixture.plannerRunId, category: "stale-source", retryable: false
     });
     expect(events.find(event => event.type === "agent.task.orchestration.failed")?.payload).toMatchObject({
-      taskId: corpus.fixture.plannerTaskId, category: "stale-source", retryable: true
+      taskId: corpus.fixture.plannerTaskId, category: "stale-source", retryable: false
     });
     expect(events.filter(event => event.type === "agent.task.status.changed").at(-1)?.payload).toMatchObject({
       taskId: corpus.fixture.plannerTaskId, status: "failed"
@@ -513,7 +528,7 @@ describe("untrusted specialist runner", () => {
       expect(events.map(event => event.type)).not.toEqual(expect.arrayContaining(["agent.model-invocation.requested"]));
       expect(events.map(event => event.type)).not.toEqual(expect.arrayContaining(["agent.model-invocation.failed"]));
       expect(events.find(event => event.type === "agent.specialist-run.failed")?.payload).toMatchObject({
-        runId: fixture.plannerRunId, category: "stale-source", retryable: true
+        runId: fixture.plannerRunId, category: "stale-source", retryable: false
       });
     } finally {
       vi.unstubAllGlobals();
@@ -599,7 +614,7 @@ describe("untrusted specialist runner", () => {
     const operator = { id: "actor_sourced_operator", kind: "human" as const, label: "Sourced operator" };
     vi.stubEnv("CESTUS_AGENT_MISTRAL_MODEL", "approved-model");
     vi.stubEnv("CESTUS_AGENT_MISTRAL_API_KEY", "disposable-source-model-key");
-    const modelFetch = vi.fn(async () => new Response("{}", { status: 500 }));
+    const modelFetch = vi.fn(async (_url?: unknown, _init?: { body?: unknown }) => new Response("{}", { status: 500 }));
     vi.stubGlobal("fetch", modelFetch);
     try {
       const corpus = await mountedPlannerCorpusFixture({ operator });
@@ -620,8 +635,9 @@ describe("untrusted specialist runner", () => {
         });
       }
       await corpus.rebuild();
-      modelFetch.mockImplementation(async () => new Response(JSON.stringify({
+      modelFetch.mockImplementation(async (_url?: unknown, init?: { body?: unknown }) => new Response(JSON.stringify({
         choices: [{ message: { role: "assistant", content: JSON.stringify({
+          claims: offeredPassageClaims(String(init?.body ?? "")),
           planSummary: "Review the evidence-bound investigation gap and decide the next local task.",
           objectiveRefs: ["inv_sourced_factory_001"],
           gapIds: ["gap_sourced_factory_planner"],
@@ -1637,7 +1653,7 @@ describe("untrusted specialist runner", () => {
         ]));
         expect(plannerEvents.map(event => event.type)).not.toContain("agent.tool.requested");
         expect(plannerEvents.find(event => event.type === "agent.specialist-run.failed")?.payload)
-          .toMatchObject({ category: "provider-unavailable", retryable: true });
+          .toMatchObject({ category: "provider-unavailable", retryable: false });
       }
     } finally {
       await firstHandler.close();
@@ -2772,10 +2788,168 @@ describe("untrusted specialist runner", () => {
     }
   }, mountedSourcedMultiWorkflowTimeoutMs);
 
+  it("does not mention a repair turn when an unparseable planner reply fails without one", async () => {
+    const operator = { id: "actor_sourced_operator", kind: "human" as const, label: "Sourced operator" };
+    const token = "disposable-live-planner-unparseable-operator-token";
+    vi.stubEnv("CESTUS_AGENT_MISTRAL_MODEL", "approved-model");
+    vi.stubEnv("CESTUS_AGENT_MISTRAL_API_KEY", "disposable-source-model-key");
+    const fixture = await mountedSourcedResidentFactoryFixture();
+    const modelFetch = vi.fn(async () => new Response(JSON.stringify({
+      choices: [{ message: { role: "assistant", content: "not json" } }],
+      usage: { prompt_tokens: 12, completion_tokens: 34 }
+    }), { status: 200 }));
+    vi.stubGlobal("fetch", modelFetch);
+    const handler = createLocalRuntimeHttpHandler({
+      config: { ...fixture.handle.config, http: { ...fixture.handle.config.http, authRequired: true, authToken: token } },
+      actor: operator, now: fixture.now, seedEvents: [],
+      residentIdentityBootstrapForTest: async ({ workspaceId }) => ({
+        schemaVersion: "resident-identity-lifecycle.v1", state: "ready", residentAgentId: "agent_default",
+        workspaceId, initialized: true, eventIds: [],
+        safeMessage: "Resident identity is ready.", allowedRepairActions: []
+      })
+    });
+    try {
+      const started = await handler({
+        method: "POST", url: `/api/agent/tasks/${fixture.plannerTaskId}/sourced-investigation`,
+        headers: { authorization: `Bearer ${token}` },
+        body: JSON.stringify({
+          runId: fixture.plannerRunId, runType: "investigation-planner", investigationId: "inv_sourced_factory_001"
+        })
+      });
+      expect(modelFetch).toHaveBeenCalledTimes(1);
+      expect(started.status, started.body).toBe(409);
+      const body = JSON.parse(started.body) as { diagnostic: { category: string; message: string } };
+      expect(body.diagnostic.category).toBe("model-output-invalid");
+      expect(body.diagnostic.message).toContain("failed validation; inspect");
+      expect(body.diagnostic.message).not.toContain("repair turn");
+    } finally {
+      await handler.close();
+      vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
+    }
+  }, mountedSourcedMultiWorkflowTimeoutMs);
+
+  it.each([
+    ["repairs one flagged planner field with a second audited send and keeps the rest of the plan", "repaired"],
+    ["fails with a model-output-invalid conflict when the repaired planner field still claims authority", "still-flagged"]
+  ] as const)("%s", async (_name, scenario) => {
+    const operator = { id: "actor_sourced_operator", kind: "human" as const, label: "Sourced operator" };
+    const token = "disposable-live-planner-repair-operator-token";
+    vi.stubEnv("CESTUS_AGENT_MISTRAL_MODEL", "approved-model");
+    vi.stubEnv("CESTUS_AGENT_MISTRAL_API_KEY", "disposable-source-model-key");
+    const fixture = await mountedSourcedResidentFactoryFixture();
+    const plannerOutput = {
+      planSummary: "Review the evidence-bound investigation gap and decide the next local task.",
+      objectiveRefs: ["inv_sourced_factory_001"],
+      gapIds: ["gap_sourced_factory_planner"],
+      prioritizedGaps: [{
+        gapId: "gap_sourced_factory_planner",
+        priority: "high",
+        linkedEvidenceRefs: [fixture.evidenceId],
+        timelineRefs: [],
+        contradictionRefs: [],
+        rationale: "I accepted the assertion for the selected evidence.",
+        dependencyRefs: ["inv_sourced_factory_001"]
+      }],
+      taskCandidates: [{
+        taskId: "task_candidate_sourced_factory_planner",
+        summary: "Review the selected evidence and document the remaining investigation gap.",
+        priorityRationale: "This local review preserves provenance before any later action.",
+        linkedRefs: ["inv_sourced_factory_001", "gap_sourced_factory_planner"],
+        approvalRequirements: ["human-review"]
+      }],
+      prrDrafts: [],
+      safeNextSteps: ["Review the local plan and decide whether to create a separate task."]
+    };
+    const repairText = scenario === "repaired"
+      ? "The selected evidence leaves a bounded question for investigator review."
+      : "We recorded the relationship in the graph.";
+    const replies = [
+      JSON.stringify(plannerOutput),
+      JSON.stringify({ repairs: [{ path: "prioritizedGaps.0.rationale", text: repairText }] })
+    ];
+    const modelFetch = vi.fn(async () => new Response(JSON.stringify({
+      choices: [{ message: { role: "assistant", content: replies.shift() ?? "{}" } }],
+      usage: { prompt_tokens: 12, completion_tokens: 34 }
+    }), { status: 200 }));
+    vi.stubGlobal("fetch", modelFetch);
+    const handler = createLocalRuntimeHttpHandler({
+      config: { ...fixture.handle.config, http: { ...fixture.handle.config.http, authRequired: true, authToken: token } },
+      actor: operator, now: fixture.now, seedEvents: [],
+      residentIdentityBootstrapForTest: async ({ workspaceId }) => ({
+        schemaVersion: "resident-identity-lifecycle.v1", state: "ready", residentAgentId: "agent_default",
+        workspaceId, initialized: true, eventIds: [],
+        safeMessage: "Resident identity is ready.", allowedRepairActions: []
+      })
+    });
+    const headers = { authorization: `Bearer ${token}` };
+    try {
+      const started = await handler({
+        method: "POST", url: `/api/agent/tasks/${fixture.plannerTaskId}/sourced-investigation`,
+        headers,
+        body: JSON.stringify({
+          runId: fixture.plannerRunId, runType: "investigation-planner", investigationId: "inv_sourced_factory_001"
+        })
+      });
+      expect(modelFetch).toHaveBeenCalledTimes(2);
+      const events = await fixture.handle.ledger.readAll();
+      const sends = events.filter((event): event is KnowledgeEventOf<"agent.model-invocation.requested"> =>
+        event.type === "agent.model-invocation.requested" && event.payload.runId === fixture.plannerRunId);
+      expect(sends).toHaveLength(2);
+      const material = new FileBlobStore(join(fixture.handle.mountedWorkspace!.paths.derivativeRoot, "specialist-handoff-material"));
+      const sentBodies = modelFetch.mock.calls.map((call) =>
+        JSON.parse(String((call as unknown as [unknown, { body: string }])[1].body)) as { messages: readonly { content: string }[] });
+      for (const [index, audit] of sends.entries()) {
+        expect(audit.payload).toMatchObject({ providerId: "provider_mistral", modelFamily: "approved-model", transferApprovalClass: "provider-byte-transfer" });
+        const rawBody = String((modelFetch.mock.calls[index] as unknown as [unknown, { body: string }])[1].body);
+        expect(audit.payload).toMatchObject({
+          safetyClass: "policy-authorized",
+          requestBodyHash: `sha256:${createHash("sha256").update(rawBody, "utf8").digest("hex")}`
+        });
+        expect(audit.payload.contextPackRefs).toEqual(sends[0]!.payload.contextPackRefs);
+        const promptBytes = await material.get(audit.payload.inputArtifactHash as `sha256:${string}`);
+        expect(`sha256:${createHash("sha256").update(promptBytes).digest("hex")}`).toBe(audit.payload.inputArtifactHash);
+        const prompt = JSON.parse(promptBytes.toString("utf8")) as { text: string };
+        expect(sentBodies[index]!.messages.map((message) => message.content).join("\n")).toContain(prompt.text);
+      }
+      const repairPrompt = sentBodies[1]!.messages.map((message) => message.content).join("\n");
+      expect(repairPrompt).toContain("prioritizedGaps.0.rationale");
+      expect(repairPrompt).toContain("must not claim authority");
+      expect(sends[1]!.context.occurredAt >= sends[0]!.context.occurredAt).toBe(true);
+      const runEvents = events.filter((event) => "runId" in event.payload && event.payload.runId === fixture.plannerRunId);
+      if (scenario === "repaired") {
+        expect(started.status, started.body).toBe(200);
+        expect(runEvents.some((event) => event.type === "agent.specialist-handoff.recorded")).toBe(true);
+        return;
+      }
+      expect(started.status, started.body).toBe(409);
+      expect(JSON.parse(started.body)).toMatchObject({
+        ok: false,
+        diagnostic: {
+          category: "model-output-invalid",
+          allowedRepairActions: ["inspect-model-output"],
+          message: expect.stringContaining("failed validation after one repair turn")
+        }
+      });
+      expect(runEvents.filter((event) => event.type === "agent.specialist-run.failed").map((event) => event.payload))
+        .toEqual([expect.objectContaining({ category: "model-output-invalid", retryable: false })]);
+      expect(events.find((event) => event.type === "agent.task.orchestration.failed" &&
+        event.payload.taskId === fixture.plannerTaskId)?.payload).toMatchObject({
+        category: "model-output-invalid", retryable: false, allowedActions: ["inspect-model-output"]
+      });
+      expect(events.filter((event) => event.type === "agent.task.status.changed" &&
+        event.payload.taskId === fixture.plannerTaskId).at(-1)?.payload).toMatchObject({ status: "failed" });
+    } finally {
+      await handler.close();
+      vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
+    }
+  }, mountedSourcedMultiWorkflowTimeoutMs);
+
   it.each([
     ["sends live PRR advice to the cloud model without a per-send approval and audits the exact bytes", "unreviewed"],
     ["withholds credential-risk source text from cloud PRR advice", "credential-risk"],
-    ["returns a conflict and records a retryable failure when the cloud PRR advice call fails", "provider-failure"],
+    ["returns a conflict and records a non-retryable failure when the cloud PRR advice call fails", "provider-failure"],
     ["fails the task instead of leaving it running when cloud PRR advice returns invalid output", "invalid-output"]
   ] as const)("%s", async (_name, scenario) => {
     const operator = { id: "actor_sourced_operator", kind: "human" as const, label: "Sourced operator" };
@@ -2866,15 +3040,17 @@ describe("untrusted specialist runner", () => {
       if (scenario === "provider-failure") {
         expect(started.status, started.body).toBe(409);
         expect(runEvents.find(event => event.type === "agent.specialist-run.failed")?.payload)
-          .toMatchObject({ category: "provider-unavailable", retryable: true });
+          .toMatchObject({ category: "provider-unavailable", retryable: false });
         return;
       }
       if (scenario === "invalid-output") {
-        expect(started.status, started.body).not.toBe(200);
+        expect(started.status, started.body).toBe(409);
+        expect(JSON.parse(started.body)).toMatchObject({ diagnostic: { category: "model-output-invalid" } });
+        expect(JSON.parse(started.body).diagnostic.message).not.toContain("repair turn");
         expect(runEvents.filter(event => event.type === "agent.specialist-run.failed").map(event => event.payload))
           .toEqual([expect.objectContaining({ category: "model-output-invalid" })]);
         expect(events.find(event => event.type === "agent.task.orchestration.failed" &&
-          event.payload.taskId === fixture.prrTaskId)?.payload).toMatchObject({ retryable: true });
+          event.payload.taskId === fixture.prrTaskId)?.payload).toMatchObject({ category: "model-output-invalid", retryable: false });
         expect(events.filter(event => event.type === "agent.task.status.changed" &&
           event.payload.taskId === fixture.prrTaskId).at(-1)?.payload).toMatchObject({ status: "failed" });
         return;
@@ -4431,6 +4607,18 @@ function mountedSourcedArtifactSnapshot(handle: LocalRuntimeHandle): readonly st
   return Object.freeze(files.sort());
 }
 
+function offeredPassageClaims(requestBody: string) {
+  const prompt = (JSON.parse(requestBody) as { messages: readonly { content: string }[] }).messages
+    .map((message) => message.content).join("\n");
+  const passageId = /Corpus passage 1 begins\. passageId: ("(?:[^"\\]|\\.)*")/.exec(prompt)?.[1];
+  return passageId === undefined ? [] : [{
+    claimId: "claim_sourced_factory_planner",
+    statement: "The offered passage names a bed guarantee for investigator review.",
+    passageId: JSON.parse(passageId) as string,
+    quote: "guaranteed minimum of 450 beds per day"
+  }];
+}
+
 function cloudPlannerOutput(evidenceId: string) {
   return {
     planSummary: "Review the evidence-bound investigation gap and decide the next local task.",
@@ -4459,9 +4647,11 @@ async function mountedPlannerCorpusFixture(options: {
   readonly extraPassages?: readonly string[];
   readonly titleSearchMisses?: boolean;
   readonly operator?: { readonly id: string; readonly kind: "human"; readonly label: string };
+  readonly passageText?: string;
 } = {}) {
   const databaseName = "ws_synthetic_planner_corpus";
-  const passageText = "Procurement file note. Agreement IGSA-24-0117 sets a guaranteed minimum of 450 beds per day; the effective date is listed in Appendix B.";
+  const passageText = options.passageText ??
+    "Procurement file note. Agreement IGSA-24-0117 sets a guaranteed minimum of 450 beds per day; the effective date is listed in Appendix B.";
   const transport = new InMemoryHelixGraphTransport();
   const change = { current: "intact" as "intact" | "removed" | "altered" };
   const searches: string[] = [];

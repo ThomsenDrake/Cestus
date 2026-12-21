@@ -151,6 +151,7 @@ interface ModelInvocationCursor {
   readonly terminalEventId?: string;
   readonly outputArtifactHash?: string;
   readonly prrDraftDerivativeArtifactHash?: string;
+  readonly repairOfInvocationId?: string;
 }
 
 interface DispatchPreludeCursor {
@@ -1005,6 +1006,38 @@ function advancePhase(
       modelInvocation: Object.freeze({ startedEventId: record.id })
     };
   }
+  if (type === "agent.model-invocation.requested" && isPlannerRepairInvocationRequest(binding, modelInvocation)) {
+    if (
+      (phase !== "started" && phase !== "started-running")
+      || !validateKnowledgeEvent(record).success
+      || payload.invocationId !== `${modelInvocation.invocationId}_repair`
+      || record.streamId !== `agent_model_invocation_${requiredText(payload.invocationId)}`
+      || record.sequence !== 1
+      || payload.runId !== binding.approvedRunId
+      || payload.runType !== binding.runType
+      || payload.providerId !== modelInvocation.providerId
+      || payload.modelFamily !== modelInvocation.modelFamily
+      || context.correlationId !== `corr_${payload.invocationId}`
+      || context.causationId !== modelInvocation.terminalEventId
+      || !isHash(payload.inputArtifactHash)
+    ) {
+      throw authorityError();
+    }
+    return {
+      phase,
+      eventId: record.id,
+      canonical,
+      modelInvocation: Object.freeze({
+        startedEventId: modelInvocation.startedEventId,
+        requestedEventId: record.id,
+        invocationId: requiredText(payload.invocationId),
+        providerId: requiredText(payload.providerId),
+        modelFamily: requiredText(payload.modelFamily),
+        inputArtifactHash: requiredHash(payload.inputArtifactHash),
+        repairOfInvocationId: modelInvocation.invocationId
+      })
+    };
+  }
   if (type === "agent.model-invocation.requested") {
     if (
       (phase !== "started" && phase !== "started-running")
@@ -1522,6 +1555,18 @@ function isPreStartDispatchPhase(phase: CursorPhase): boolean {
 
 function hasCompleteDispatchPrelude(value: DispatchPreludeCursor): boolean {
   return value.claimEventId === undefined || value.checkpointEventId !== undefined;
+}
+
+function isPlannerRepairInvocationRequest(
+  binding: RunBinding,
+  value: ModelInvocationCursor | undefined
+): value is ModelInvocationCursor & { readonly invocationId: string; readonly terminalEventId: string } {
+  return binding.runType === "investigation-planner" &&
+    value?.requestedEventId !== undefined &&
+    value.invocationId !== undefined &&
+    value.terminalEventId !== undefined &&
+    value.outputArtifactHash !== undefined &&
+    value.repairOfInvocationId === undefined;
 }
 
 function hasRequiredModelInvocationTranscript(
