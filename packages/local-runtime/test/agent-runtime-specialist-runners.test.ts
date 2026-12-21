@@ -1617,9 +1617,10 @@ describe("untrusted specialist runner", () => {
   }
 
   async function openPolicySourcedRun(options: {
-    readonly runType: "timeline-builder" | "contradiction-finder";
+    readonly runType: "timeline-builder" | "contradiction-finder" | "report-builder";
     readonly secondEvidence?: boolean;
     readonly legacy?: boolean;
+    readonly textOnly?: boolean;
   }) {
     const evidenceText = "From: Parker Reed\nDate: 2026-04-02\n\nmounted resident sourced evidence bytes";
     const fixture = await mountedSourcedResidentFactoryFixture({
@@ -1633,7 +1634,7 @@ describe("untrusted specialist runner", () => {
     const modelFetch = vi.fn(async (_url: unknown, init: RequestInit) => {
       const body = JSON.parse(String(init.body));
       const packet = JSON.parse(body.messages.find((message: { role: string }) => message.role === "user").content);
-      if (packet.graphReview !== undefined) {
+      if (packet.graphReview !== undefined || options.textOnly === true) {
         return new Response(JSON.stringify({ choices: [{ message: {
           role: "assistant", content: "The operator accepted one sourced assertion."
         } }] }));
@@ -1663,8 +1664,10 @@ describe("untrusted specialist runner", () => {
       })
     });
     const headers = { authorization: `Bearer ${token}` };
-    const taskId = options.runType === "timeline-builder" ? fixture.timelineTaskId : fixture.contradictionTaskId;
-    const runId = options.runType === "timeline-builder" ? fixture.timelineRunId : fixture.contradictionRunId;
+    const taskId = options.runType === "timeline-builder" ? fixture.timelineTaskId
+      : options.runType === "contradiction-finder" ? fixture.contradictionTaskId : fixture.reportTaskId;
+    const runId = options.runType === "timeline-builder" ? fixture.timelineRunId
+      : options.runType === "contradiction-finder" ? fixture.contradictionRunId : fixture.reportRunId;
     const evidenceIds = options.secondEvidence === true ? [fixture.evidenceId, fixture.secondEvidenceId!] : [fixture.evidenceId];
     const start = async (handler: ReturnType<typeof open>) => await handler({
       method: "POST", url: `/api/agent/tasks/${taskId}/sourced-investigation`, headers,
@@ -1839,6 +1842,157 @@ describe("untrusted specialist runner", () => {
         .toContain("mounted resident sourced evidence bytes");
     } finally {
       await handler.close();
+      vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
+    }
+  }, mountedSourcedMultiWorkflowTimeoutMs);
+
+  it("keeps the per-send human approval for a model-backed report-builder turn", async () => {
+    const run = await openPolicySourcedRun({ runType: "report-builder" });
+    const handler = run.open();
+    try {
+      const started = await run.start(handler);
+      expect(started.status, started.body).toBe(200);
+      expect(JSON.parse(started.body)).toMatchObject({ status: "waiting-for-approval" });
+      expect((await run.fixture.handle.ledger.readAll()).some(event => event.type === "agent.tool.policy-authorized.v1")).toBe(false);
+      expect(run.modelFetch).not.toHaveBeenCalled();
+    } finally {
+      await handler.close();
+      vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
+    }
+  }, mountedSourcedMultiWorkflowTimeoutMs);
+
+  it("reports a failed sourced run when the policy-authorized model turn returns no graph-review action", async () => {
+    const run = await openPolicySourcedRun({ runType: "timeline-builder", textOnly: true });
+    const handler = run.open();
+    try {
+      const started = await run.start(handler);
+      expect(started.status, started.body).toBe(200);
+      expect(JSON.parse(started.body)).toMatchObject({ status: "failed", category: "model-output-invalid" });
+      expect((await run.fixture.handle.ledger.readStream(`agent_task_${run.taskId}`)).at(-1))
+        .toMatchObject({ type: "agent.task.status.changed", payload: { status: "failed" } });
+    } finally {
+      await handler.close();
+      vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
+    }
+  }, mountedSourcedMultiWorkflowTimeoutMs);
+
+  async function approvePolicyGraphReview(run: Awaited<ReturnType<typeof openPolicySourcedRun>>) {
+    let handler = run.open();
+    const started = await run.start(handler);
+    expect(started.status, started.body).toBe(200);
+    const graph = (await run.fixture.handle.ledger.readAll()).find(event =>
+      event.type === "agent.resident-domain.requested.v1" && event.payload.logicalLocator.runId === run.runId);
+    if (graph?.type !== "agent.resident-domain.requested.v1") throw new Error("Expected a pending graph review.");
+    await handler.close();
+    run.fixture.advancePastLeaseExpiry();
+    handler = run.open();
+    const approved = await handler({
+      method: "POST", url: `/api/agent/approvals/${graph.payload.logicalLocator.toolRequestId}/approve`, headers: run.headers,
+      body: JSON.stringify({ approvedPreviewHash: graph.payload.previewHash, rationale: "Reviewed the selected source." })
+    });
+    return { handler, approved };
+  }
+
+  it("resumes a policy-authorized follow-up turn that was interrupted before its send", async () => {
+    const run = await openPolicySourcedRun({ runType: "timeline-builder" });
+    const original = SQLiteEventLedger.prototype.appendWithPrecommitGuard;
+    let interrupted = false;
+    const spy = vi.spyOn(SQLiteEventLedger.prototype, "appendWithPrecommitGuard").mockImplementation(async function (
+      this: SQLiteEventLedger, event, options, guard
+    ) {
+      if (!interrupted && event.type === "agent.model-invocation.requested" &&
+        (await this.readAll()).some(prior => prior.type === "agent.resident-domain.completed.v1")) {
+        interrupted = true;
+        throw new Error("Interrupted before the follow-up send.");
+      }
+      return await original.call(this, event, options, guard);
+    });
+    let handler: Awaited<ReturnType<typeof approvePolicyGraphReview>>["handler"] | undefined;
+    try {
+      const review = await approvePolicyGraphReview(run);
+      handler = review.handler;
+      expect(review.approved.status).toBeGreaterThanOrEqual(400);
+      expect(interrupted).toBe(true);
+      spy.mockRestore();
+      expect(run.modelFetch).toHaveBeenCalledTimes(1);
+      const authorized = (await run.fixture.handle.ledger.readAll()).filter(event => event.type === "agent.tool.policy-authorized.v1");
+      expect(authorized).toHaveLength(2);
+      await handler.close();
+      handler = run.open();
+      const followUp = (await run.fixture.handle.ledger.readAll()).find(event => event.id === authorized[1]!.context.causationId);
+      if (followUp?.type !== "agent.tool.requested") throw new Error("Expected the follow-up request.");
+      const retry = (previewHash: string) => handler!({
+        method: "POST", url: `/api/agent/approvals/${followUp.payload.toolRequestId}/approve`, headers: run.headers,
+        body: JSON.stringify({ rationale: "Retry the authorized follow-up.", approvedPreviewHash: previewHash })
+      });
+      expect((await retry(`sha256:${"0".repeat(64)}`)).status).toBe(409);
+      expect(run.modelFetch).toHaveBeenCalledTimes(1);
+      const resumed = await retry(followUp.payload.previewHash);
+      expect(resumed.status, resumed.body).toBe(200);
+      expect(run.modelFetch).toHaveBeenCalledTimes(2);
+      expect((await retry(followUp.payload.previewHash)).status).toBe(409);
+      expect(run.modelFetch).toHaveBeenCalledTimes(2);
+      const events = await run.fixture.handle.ledger.readAll();
+      expect(events.filter(event => event.type === "agent.model-invocation.requested" &&
+        event.context.causationId === authorized[1]!.id)).toHaveLength(1);
+      expect(events.some(event => event.type === "agent.specialist-handoff.recorded" && event.payload.runId === run.runId)).toBe(true);
+    } finally {
+      spy.mockRestore();
+      await handler?.close();
+      vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
+    }
+  }, mountedSourcedMultiWorkflowTimeoutMs);
+
+  it("does not send the follow-up turn when its evidence becomes credential-risk after policy authorization", async () => {
+    const run = await openPolicySourcedRun({ runType: "timeline-builder" });
+    const original = SQLiteEventLedger.prototype.appendWithPrecommitGuard;
+    let tagged = false;
+    const spy = vi.spyOn(SQLiteEventLedger.prototype, "appendWithPrecommitGuard").mockImplementation(async function (
+      this: SQLiteEventLedger, event, options, guard
+    ) {
+      const appended = await original.call(this, event, options, guard);
+      if (!tagged && event.type === "agent.tool.policy-authorized.v1" &&
+        (await this.readAll()).some(prior => prior.type === "agent.resident-domain.completed.v1")) {
+        tagged = true;
+        await new GovernanceService({ ledger: run.fixture.handle.ledger, actor: run.operator }).classifyEvidence({
+          evidenceId: run.fixture.evidenceId,
+          policy: activeGovernancePolicyRef(await run.fixture.handle.ledger.readAll()),
+          classifier: { actorId: run.operator.id, kind: "human", label: run.operator.label },
+          tags: [{ tag: "credential_risk", confidence: 1, rationale: "Synthetic late credential-risk marker." }]
+        });
+      }
+      return appended;
+    });
+    let handler: Awaited<ReturnType<typeof approvePolicyGraphReview>>["handler"] | undefined;
+    try {
+      const review = await approvePolicyGraphReview(run);
+      handler = review.handler;
+      expect(tagged).toBe(true);
+      expect(review.approved.status).toBeGreaterThanOrEqual(400);
+      expect(run.modelFetch).toHaveBeenCalledTimes(1);
+      spy.mockRestore();
+      await handler.close();
+      handler = run.open();
+      const authorizedEvents = await run.fixture.handle.ledger.readAll();
+      const followUp = authorizedEvents.find(event => event.type === "agent.tool.requested" &&
+        authorizedEvents.find(prior => prior.id === event.context.causationId)?.type === "agent.resident-domain.completed.v1");
+      if (followUp?.type !== "agent.tool.requested") throw new Error("Expected the follow-up request.");
+      const retried = await handler({
+        method: "POST", url: `/api/agent/approvals/${followUp.payload.toolRequestId}/approve`, headers: run.headers,
+        body: JSON.stringify({ rationale: "Retry the authorized follow-up.", approvedPreviewHash: followUp.payload.previewHash })
+      });
+      expect(retried.status, retried.body).toBeGreaterThanOrEqual(400);
+      expect(run.modelFetch).toHaveBeenCalledTimes(1);
+      const events = await run.fixture.handle.ledger.readAll();
+      expect(events.filter(event => event.type === "agent.model-invocation.requested" &&
+        event.payload.runId === run.runId)).toHaveLength(1);
+    } finally {
+      spy.mockRestore();
+      await handler?.close();
       vi.unstubAllGlobals();
       vi.unstubAllEnvs();
     }
