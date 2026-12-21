@@ -144,7 +144,7 @@ export async function handleAgentHttpRoute(
         }));
       } catch (error) {
         if (error instanceof ResidentSourcedInvestigationLeaseUnavailableError) {
-          return json(error.status, diagnostic(error.safeMessage, error.allowedRepairActions));
+          return json(error.status, diagnostic(error.safeMessage, error.allowedRepairActions, error.category));
         }
         if (error instanceof MountedResidentTaskError) {
           return json(error.status, diagnostic(error.safeMessage, error.allowedRepairActions, error.category));

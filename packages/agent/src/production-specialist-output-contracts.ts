@@ -53,6 +53,13 @@ const negatedGraphSubject = (words: readonly string[], tailIndex: number) => {
   return false;
 };
 
+const lockSubjectPhrase = String.raw`(?:(?:active|existing|current)\s+)?(?:legal|export|governance)(?:\s+(?:and|or|nor)\s+(?:legal|export|governance))*\s+locks?`;
+const negatedAuthoritySubjectTail = new RegExp(
+  String.raw`\b(?:(?:no|neither)\s+(?:${lockSubjectPhrase}(?:\s+(?:and|or|nor)\s+${lockSubjectPhrase})*|legal\s+escalations?|(?:public\s+records|prr)\s+(?:requests?|responses?)|provider(?:\s+byte)?\s+transfers?|provider\s+bytes?|review\s+tasks?|report\s+packets?)|none\s+of\s+(?:the|these|those|its|their)\s+${lockSubjectPhrase})$`
+);
+const negatedAuthoritySubject = (words: readonly string[], tailIndex: number) =>
+  tailIndex >= 0 && negatedAuthoritySubjectTail.test(words.slice(0, tailIndex + 1).join(" "));
+
 const matchIsNegated = (clause: string, matchIndex: number) => {
   const words = precedingWords(clause, matchIndex);
   let index = words.length - 1;
@@ -65,6 +72,7 @@ const matchIsNegated = (clause: string, matchIndex: number) => {
     index -= 1;
   }
   if (index < tail && negatedGraphSubject(words, index)) return true;
+  if (negatedAuthoritySubject(words, index)) return true;
   if (index < 0 || determinerWord.test(words[index]!)) return false;
   index -= 1;
   while (index >= 0 && determinerWord.test(words[index]!)) index -= 1;

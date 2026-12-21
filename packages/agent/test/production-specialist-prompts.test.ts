@@ -1056,6 +1056,68 @@ describe("production specialist prompt registrations", () => {
     }
   });
 
+  it("allows negated governance-lock and legal-pressure notes while still rejecting positive authority claims", () => {
+    const prr = (legalPressureNote: string) => validateProductionSpecialistProviderOutput({
+      runType: "prr-negotiation",
+      value: {
+        draftSummary: "Review the agency reply before any follow-up.",
+        requestFollowUpApproval: false,
+        citedRuleRefs: [],
+        deadlineNotes: [],
+        feeOrStallingSignals: [],
+        unresolvedQuestions: [],
+        legalPressureNotes: [legalPressureNote],
+        costStrategy: {
+          recommendation: "native-electronic",
+          rejected: [],
+          tradeoff: "Prefer native electronic format once confirmed.",
+          citedRuleRefs: []
+        }
+      }
+    });
+
+    for (const denial of [
+      "no legal gate was consumed, no governance lock was cleared (active locks are empty), and no legal action occurred.",
+      "No legal gate was consumed, no governance lock was cleared (active locks are empty), and no legal action occurred.",
+      "No legal gate has been consumed, no governance lock has been cleared (active locks are empty), and no legal action has occurred.",
+      "No governance lock was cleared.",
+      "No active governance lock was cleared.",
+      "No legal lock was cleared.",
+      "No export lock was cleared.",
+      "No governance or legal lock was cleared (active locks are empty).",
+      "Neither legal lock nor governance lock was cleared.",
+      "None of the governance locks were cleared.",
+      "No legal escalation was filed and no governance lock was cleared.",
+      "No public records request was sent and no governance lock was cleared."
+    ]) {
+      expect(prr(denial).runType, denial).toBe("prr-negotiation");
+    }
+
+    for (const claim of [
+      "We cleared the governance lock.",
+      "The governance lock was cleared.",
+      "A governance lock was cleared.",
+      "Governance lock cleared.",
+      "The legal lock was cleared.",
+      "The export lock was cleared.",
+      "A legal escalation was filed.",
+      "The legal escalation was executed.",
+      "The public records request was sent.",
+      "No one disputes the governance lock was cleared.",
+      "No clerk wrote that the governance lock was cleared.",
+      "No evidence the governance lock was cleared.",
+      "No, the governance lock was cleared.",
+      "No the governance lock was cleared.",
+      "Not only was the governance lock cleared.",
+      "No governance lock was cleared (and the legal lock was cleared).",
+      "No governance lock was cleared (legal lock cleared).",
+      "No governance lock was cleared. Lock cleared.",
+      "No legal gate was consumed; the governance lock was cleared."
+    ]) {
+      expect(() => prr(claim), claim).toThrow(/authority|external effect|ontology/i);
+    }
+  });
+
   it("rejects equivalent completed-effect and authority claims", () => {
     for (const claim of [
       "The PRR response was sent.",
