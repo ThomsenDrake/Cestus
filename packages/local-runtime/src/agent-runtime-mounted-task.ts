@@ -80,7 +80,10 @@ import {
   type MountedModelInputRestriction,
   type MountedModelInputRestrictionCache
 } from "./mounted-model-input-restriction.js";
-import { hasWithheldModelInputPrefixSegment } from "../../ontology/src/model-input-restriction.js";
+import {
+  hasWithheldModelInputPrefixSegment,
+  modelInputPrefixSegments
+} from "../../ontology/src/model-input-restriction.js";
 import { assertSourcedTurnCredentialSafe, createSourcedInvestigationTurnTransfer, sourcedTurnTransferToolId } from "../../agent/src/sourced-investigation-turn-transfer.js";
 import {
   assertMountedAdvisoryTransferPreviewCurrent,
@@ -1532,6 +1535,14 @@ function decodeSourcedEvidenceText(bytes: Uint8Array): string {
   }
 }
 
+function tryDecodeSourcedEvidenceText(bytes: Uint8Array): string | undefined {
+  try {
+    return decodeSourcedEvidenceText(bytes);
+  } catch {
+    return undefined;
+  }
+}
+
 function configuredSourcedTurn(handle: LocalRuntimeHandle, now: () => string, operator: ActorRef | undefined) {
   if (operator?.kind !== "human") return undefined;
   const configuration = createLocalAgentProviderConfiguration({ cwd: handle.config.cwd, now });
@@ -1702,7 +1713,11 @@ async function runMountedSourcedInvestigationTaskInternal(
         continue;
       }
       const bytes = await authority.readSourceArtifact(binding.contentHash);
-      const rawText = decodeSourcedEvidenceText(bytes);
+      const rawText = tryDecodeSourcedEvidenceText(bytes);
+      if (rawText === undefined) {
+        allowedEvidence.push(binding);
+        continue;
+      }
       const passage = rawText.slice(0, 2048);
       if (modelInputRestriction.isWithheldDocumentText(rawText) ||
         modelInputRestriction.isWithheldPassage(passage) ||
@@ -1816,7 +1831,10 @@ async function runMountedSourcedInvestigationTaskInternal(
       await transfer.authorizeByPolicy(waiting.toolRequestId);
       const request = (await ledger.readAll()).find(event => event.id === waiting.checkpointEventId);
       if (request?.type !== "agent.tool.requested") throw mountedConflict("The sourced turn request is not current.");
-      return await runMountedSourcedInvestigation(input, { model, request });
+      return await runMountedSourcedInvestigation(
+        { ...input, evidenceIds: evidence.map(binding => binding.evidenceId) },
+        { model, request }
+      );
     }
     const toolRequestId = execution.request.payload.toolRequestId;
     const assertModelInputStillAllowed = async (
@@ -2527,6 +2545,7 @@ async function runMountedAdvisoryTaskInternal(
   const prrRequestEvent = input.runType === "prr-negotiation"
     ? exactMountedPrrRequestEvent(contextEvents, input.prrRequestId!)
     : undefined;
+  const preparedSourceSegments = new Set<string>();
   const contextRegistry = createMountedEvidenceTriageContextRegistry({
     authority,
     taskId: input.taskId,
@@ -2537,7 +2556,8 @@ async function runMountedAdvisoryTaskInternal(
     graphFindings,
     modelInput: true,
     handle: input.handle,
-    restrictionCache
+    restrictionCache,
+    preparedSourceSegments
   });
   if (input.runType === "investigation-planner") {
     const selectedEvidenceIds = new Set(evidence.map((binding) => binding.evidenceId));
@@ -2691,7 +2711,7 @@ async function runMountedAdvisoryTaskInternal(
   }, {
     evidenceIds: evidence.map((binding) => binding.evidenceId),
     preparedEvents: contextEvents,
-    preparedPassages: preparedModelInputPassages(contextPacks),
+    preparedPassages: [...preparedModelInputPassages(contextPacks), ...preparedSourceSegments],
     restrictionCache
   });
   if (issued !== undefined) {
@@ -5984,9 +6004,12 @@ async function mountedEvidencePassageText(
   contentHash: ContentHash,
   evidenceId: string,
   withholdCredentialShapedText = false,
-  restriction?: MountedModelInputRestriction
+  restriction?: MountedModelInputRestriction,
+  preparedSourceSegments?: Set<string>
 ): Promise<string> {
   let text = `Evidence ${evidenceId} is mounted for local triage.`;
+  let rawForFence: string | undefined;
+  let prefixSegmentsForFence: readonly string[] = [];
   try {
     const bytes = await authority.readSourceArtifact(contentHash);
     if (isUtf8(bytes)) {
@@ -5994,17 +6017,24 @@ async function mountedEvidencePassageText(
       const decoded = raw.replace(/\s+/g, " ").trim();
       if (decoded.length >= 8 && !decoded.includes("\uFFFD")) {
         const candidate = decoded.slice(0, 2_000);
+        const prefixSegments = modelInputPrefixSegments(raw, 2_000, "normalized");
         if (restriction !== undefined && (
           restriction.isWithheldDocumentText(raw) ||
           restriction.isWithheldPassage(candidate) ||
-          hasWithheldModelInputPrefixSegment(raw, 2_000, "normalized", restriction.isWithheldPassage)
+          prefixSegments.some(restriction.isWithheldPassage)
         )) {
           return withheldModelInputText(evidenceId);
         }
         text = candidate;
+        rawForFence = raw;
+        prefixSegmentsForFence = prefixSegments;
       }
     }
-    if (withholdCredentialShapedText && containsCredentialShapedEvidenceText(text)) text = withheldModelInputText(evidenceId);
+    if (withholdCredentialShapedText && containsCredentialShapedEvidenceText(text)) return withheldModelInputText(evidenceId);
+    if (preparedSourceSegments !== undefined && rawForFence !== undefined) {
+      preparedSourceSegments.add(rawForFence);
+      for (const segment of prefixSegmentsForFence) preparedSourceSegments.add(segment);
+    }
   } catch {
     text = `Evidence ${evidenceId} is mounted for local triage.`;
   }
@@ -6145,6 +6175,7 @@ function createMountedEvidenceTriageContextRegistry(input: {
   readonly modelInput?: boolean;
   readonly handle?: Pick<LocalRuntimeHandle, "mountedWorkspace">;
   readonly restrictionCache?: MountedModelInputRestrictionCache;
+  readonly preparedSourceSegments?: Set<string>;
 }) {
   const registry = createContextPackRegistry();
   let modelInputRestrictionPromise: Promise<MountedModelInputRestriction | undefined> | undefined;
@@ -6257,7 +6288,9 @@ function createMountedEvidenceTriageContextRegistry(input: {
               return {
                 safeNarrative: activeRestriction?.isWithheldEvidence(evidenceId)
                   ? withheldModelInputText(evidenceId)
-                  : await mountedEvidencePassageText(input.authority, binding.contentHash, binding.evidenceId, input.modelInput === true, activeRestriction)
+                  : await mountedEvidencePassageText(
+                    input.authority, binding.contentHash, binding.evidenceId, input.modelInput === true, activeRestriction, input.preparedSourceSegments
+                  )
               };
             })())
           });

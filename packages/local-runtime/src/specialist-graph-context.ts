@@ -223,36 +223,65 @@ export function createMountedCorpusPassageBatchSearch(input: MountedCorpusPassag
       });
     }
     if (runnableQueries.length === 0) return queries.map(() => []);
-    const batchResults = await searchInvestigativePassagesBatch(
-      mountedSpecialistReadScope(input, workspace, events, evidenceIds, modelInputPolicy),
-      runnableQueries
-    );
-    const output: (readonly CorpusPassageSearchHit[])[] = queries.map(() => []);
-    for (let resultIndex = 0; resultIndex < batchResults.length; resultIndex += 1) {
-      const queryIndex = runnableIndices[resultIndex]!;
-      output[queryIndex] = batchResults[resultIndex]!.hits.map(hit => {
+    const readScope = mountedSpecialistReadScope(input, workspace, events, evidenceIds, modelInputPolicy);
+    const batchResults = await searchInvestigativePassagesBatch(readScope, runnableQueries);
+    const mapHits = (hits: readonly Awaited<ReturnType<typeof searchInvestigativePassagesBatch>>[number]["hits"][number][], maxClean: number): readonly CorpusPassageSearchHit[] => {
+      const mapped: CorpusPassageSearchHit[] = [];
+      let cleanCount = 0;
+      for (const hit of hits) {
         if (!evidenceIdSet.has(hit.evidenceId) || selected.get(hit.evidenceId) !== hit.contentHash)
           throw new Error("Specialist graph result is outside its exact evidence scope.");
         if (restriction?.isWithheldPassage(hit.quote) === true) {
-          return {
+          mapped.push({
             passageId: hit.passageId,
             evidenceId: hit.evidenceId,
             contentHash: hit.contentHash,
             text: "",
             score: hit.score,
             governanceWithheld: true
-          };
+          });
+          continue;
         }
+        if (cleanCount >= maxClean) continue;
+        cleanCount += 1;
         const locator = JSON.stringify(hit.locator);
-        return {
+        mapped.push({
           passageId: hit.passageId,
           evidenceId: hit.evidenceId,
           contentHash: hit.contentHash,
           text: hit.quote,
           ...(locator.length <= 500 ? { locator } : {}),
           score: hit.score
-        };
-      });
+        });
+      }
+      return mapped;
+    };
+    const output: (readonly CorpusPassageSearchHit[])[] = queries.map(() => []);
+    const topUpResultIndices: number[] = [];
+    const topUpQueries: { readonly text: string; readonly evidenceId?: string; readonly limit: number }[] = [];
+    for (let resultIndex = 0; resultIndex < batchResults.length; resultIndex += 1) {
+      const queryIndex = runnableIndices[resultIndex]!;
+      const query = runnableQueries[resultIndex]!;
+      const result = batchResults[resultIndex]!;
+      const mapped = mapHits(result.hits, query.limit);
+      output[queryIndex] = mapped;
+      const withheldCount = mapped.filter(hit => hit.governanceWithheld === true).length;
+      if (withheldCount > 0 && result.truncated && query.limit < 50) {
+        topUpResultIndices.push(resultIndex);
+        topUpQueries.push({
+          ...query,
+          limit: Math.min(50, query.limit + withheldCount * 2)
+        });
+      }
+    }
+    if (topUpQueries.length > 0) {
+      const topUpResults = await searchInvestigativePassagesBatch(readScope, topUpQueries);
+      for (let index = 0; index < topUpResults.length; index += 1) {
+        const resultIndex = topUpResultIndices[index]!;
+        const queryIndex = runnableIndices[resultIndex]!;
+        const originalLimit = runnableQueries[resultIndex]!.limit;
+        output[queryIndex] = mapHits(topUpResults[index]!.hits, originalLimit);
+      }
     }
     return output;
   };
@@ -420,7 +449,15 @@ export async function readMountedSpecialistGraph(input: {
     await scope.blobStore.get(gap.contentHash);
     record(gap.evidenceId, gap.contentHash, "The graph has no grounded date for this document; review the source before drawing conclusions.", [gap.sourceEventId], true);
   }
-  const allowedPassages = passages.hits.filter(passage => !withheldPassage(passage.quote));
+  let allowedPassages = passages.hits.filter(passage => !withheldPassage(passage.quote));
+  if (restriction !== undefined && passages.truncated && allowedPassages.length < passages.hits.length) {
+    const withheldCount = passages.hits.length - allowedPassages.length;
+    const expanded = await tools.helix_search_passages({
+      text: input.searchText,
+      limit: Math.min(50, 8 + withheldCount * 2)
+    });
+    allowedPassages = expanded.hits.filter(passage => !withheldPassage(passage.quote)).slice(0, 8);
+  }
   for (const passage of allowedPassages)
     record(passage.evidenceId, passage.contentHash, JSON.stringify(passage), passage.sourceEventIds);
   const dateRows = neighborhood.flatMap(({ result }) => result.layers[1] ?? []);

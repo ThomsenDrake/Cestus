@@ -113,12 +113,12 @@ export function isWithheldModelInputDocumentText(
   return false;
 }
 
-export function hasWithheldModelInputPrefixSegment(
+export function modelInputPrefixSegments(
   text: string,
   maxChars: number,
-  mode: "raw" | "normalized",
-  isWithheldPassage: (text: string) => boolean
-): boolean {
+  mode: "raw" | "normalized"
+): string[] {
+  const segments: string[] = [];
   let normalizedOffset = 0;
   for (const match of text.matchAll(segmentPattern)) {
     const normalized = normalizeModelInputText(match[0]);
@@ -129,9 +129,18 @@ export function hasWithheldModelInputPrefixSegment(
       if (normalizedOffset >= maxChars) break;
       normalizedOffset += (normalizedOffset > 0 ? 1 : 0) + normalized.length;
     }
-    if (isWithheldPassage(match[0])) return true;
+    segments.push(match[0]);
   }
-  return false;
+  return segments;
+}
+
+export function hasWithheldModelInputPrefixSegment(
+  text: string,
+  maxChars: number,
+  mode: "raw" | "normalized",
+  isWithheldPassage: (text: string) => boolean
+): boolean {
+  return modelInputPrefixSegments(text, maxChars, mode).some(isWithheldPassage);
 }
 
 export function modelInputRestrictedEvidenceIds(events: readonly KnowledgeEvent[]): ReadonlySet<string> {
