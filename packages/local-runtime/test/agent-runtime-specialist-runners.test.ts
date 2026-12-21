@@ -83,7 +83,8 @@ import {
   bindMountedSourcedInvestigationHandoffForLocalAgentRuntimeFactory,
   mountedResidentTaskLocalAgentRuntimeFactory
 } from "../src/agent-runtime-factory.js";
-import { createMountedSourcedInvestigationExecutionPort } from "../src/agent-runtime-mounted-task.js";
+import { createMountedSourcedInvestigationExecutionPort, MountedResidentTaskError } from "../src/agent-runtime-mounted-task.js";
+import { buildAgentProjection } from "../../agent/src/projection.js";
 import { resolveLocalRuntimeConfig } from "../src/config.js";
 import { createMountedPromptArtifactStore } from "../src/mounted-prompt-artifact-store.js";
 import {
@@ -474,10 +475,26 @@ describe("untrusted specialist runner", () => {
     expect(prompt.text).not.toContain("fixture-sensitive-value");
   }, mountedSourcedMultiWorkflowTimeoutMs);
 
+  it("keeps graph findings from unreviewed evidence for a local-model planner run", async () => {
+    const corpus = await mountedPlannerCorpusFixture();
+    const result = await corpus.fixture.supervision.executeSourcedInvestigation({
+      taskId: corpus.fixture.plannerTaskId, runId: corpus.fixture.plannerRunId, runType: "investigation-planner",
+      investigationId: "inv_sourced_factory_001"
+    }) as { recorded: { handoff: { status: string; outputArtifacts: readonly { artifactKind: string; artifactHash: `sha256:${string}` }[] } } };
+    expect(result.recorded.handoff.status).toBe("ready-for-review");
+    const artifact = result.recorded.handoff.outputArtifacts.find(item => item.artifactKind === "investigation-plan-artifact");
+    const plan = await readMountedSourcedOutputArtifact(corpus.fixture.handle, artifact!.artifactHash) as { promptArtifactHash: `sha256:${string}` };
+    const prompt = await readMountedSourcedOutputArtifact(corpus.fixture.handle, plan.promptArtifactHash) as { text: string };
+    expect(prompt.text.split("\n").some(line => line.startsWith("Evidence 1 safeNarrative:") && line.includes("IGSA-24-0117"))).toBe(true);
+    expect(corpus.searches).toContain("Plan the mounted investigation");
+  }, mountedSourcedMultiWorkflowTimeoutMs);
+
   it.each([
-    ["binds the exportable corpus pack bytes into the live planner transfer preview", true],
-    ["keeps passages of evidence not reviewed as public-safe out of the live planner corpus pack", false]
-  ] as const)("%s", async (_name, publicSafe) => {
+    ["binds the exportable corpus pack bytes into the live planner transfer preview", "reviewed"],
+    ["fails a live planner closed before any transfer when graph evidence is classified but not reviewed as public-safe", "classified"],
+    ["fails a live planner closed before any transfer when graph evidence has no governance review", "unreviewed"]
+  ] as const)("%s", async (_name, review) => {
+    const publicSafe = review === "reviewed";
     const operator = { id: "actor_sourced_operator", kind: "human" as const, label: "Sourced operator" };
     vi.stubEnv("CESTUS_AGENT_MISTRAL_MODEL", "approved-model");
     vi.stubEnv("CESTUS_AGENT_MISTRAL_API_KEY", "disposable-source-model-key");
@@ -488,19 +505,21 @@ describe("untrusted specialist runner", () => {
       const ledger = corpus.fixture.handle.ledger;
       const governance = new GovernanceService({ ledger, actor: operator });
       const policy = activeGovernancePolicyRef(await ledger.readAll());
-      const classified = await governance.classifyEvidence({
-        evidenceId: corpus.fixture.evidenceId,
-        policy,
-        classifier: { actorId: operator.id, kind: "human", label: operator.label },
-        tags: [{ tag: "public_record", confidence: 1, rationale: "Synthetic agency production." }]
-      });
-      if (publicSafe) {
-        await governance.reviewEvidenceGovernance({
+      if (review !== "unreviewed") {
+        const classified = await governance.classifyEvidence({
           evidenceId: corpus.fixture.evidenceId,
           policy,
-          reviewedBy: operator.id,
-          decisions: [{ tag: "public_safe", action: "add", rationale: "Synthetic export review.", supersedesEventId: classified.id }]
+          classifier: { actorId: operator.id, kind: "human", label: operator.label },
+          tags: [{ tag: "public_record", confidence: 1, rationale: "Synthetic agency production." }]
         });
+        if (publicSafe) {
+          await governance.reviewEvidenceGovernance({
+            evidenceId: corpus.fixture.evidenceId,
+            policy,
+            reviewedBy: operator.id,
+            decisions: [{ tag: "public_safe", action: "add", rationale: "Synthetic export review.", supersedesEventId: classified.id }]
+          });
+        }
       }
       await corpus.rebuild();
       await ledger.append({
@@ -528,10 +547,34 @@ describe("untrusted specialist runner", () => {
       });
       await corpus.rebuild();
 
-      const started = await corpus.fixture.supervision.executeSourcedInvestigation({
+      const execution = corpus.fixture.supervision.executeSourcedInvestigation({
         taskId: corpus.fixture.plannerTaskId, runId: corpus.fixture.plannerRunId, runType: "investigation-planner",
         investigationId: "inv_sourced_factory_001"
       });
+      if (!publicSafe) {
+        const error = await execution.then(() => undefined, (failure: unknown) => failure);
+        expect(error).toBeInstanceOf(MountedResidentTaskError);
+        const refused = error as MountedResidentTaskError;
+        expect(refused.status).toBe(409);
+        expect(refused.safeMessage).toBe(
+          `Live planning cannot send graph findings to a remote model until a human reviews evidence ${corpus.fixture.evidenceId} as public-safe.`
+        );
+        expect(refused.allowedRepairActions).toEqual([
+          "record a human public-safe governance review for the listed evidence",
+          "run the planner with a local model"
+        ]);
+        expect(JSON.stringify({ message: refused.message, safe: refused.safeMessage, actions: refused.allowedRepairActions }))
+          .not.toMatch(/IGSA|beds|Appendix|Procurement/);
+        const events = await ledger.readAll();
+        expect(events.map(event => event.type)).not.toEqual(expect.arrayContaining(["agent.tool.requested"]));
+        expect(events.some(event => event.type === "agent.specialist-run.started" && event.payload.runId === corpus.fixture.plannerRunId)).toBe(false);
+        expect(buildAgentProjection(events).tasks.get(corpus.fixture.plannerTaskId)?.status).toBe("queued");
+        expect(readdirSync(corpus.fixture.handle.mountedWorkspace!.paths.blobRoot)).not.toContain("agent-prompt-artifacts");
+        expect(corpus.searches).toEqual([]);
+        expect(modelFetch).not.toHaveBeenCalled();
+        return;
+      }
+      const started = await execution;
 
       expect(started).toMatchObject({ state: "waiting-for-approval" });
       expect(modelFetch).not.toHaveBeenCalled();

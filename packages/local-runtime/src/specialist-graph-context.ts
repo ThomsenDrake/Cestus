@@ -83,6 +83,14 @@ function eligibleSpecialistEvidence(
   return evidenceIds;
 }
 
+export function evidenceNeedingPublicSafeReview(
+  snapshot: readonly KnowledgeEvent[],
+  evidence: readonly { evidenceId: string }[]
+): string[] {
+  const exportable = new Set(eligibleSpecialistEvidence(snapshot, evidence, true));
+  return eligibleSpecialistEvidence(snapshot, evidence, false).filter(evidenceId => !exportable.has(evidenceId));
+}
+
 function mountedSpecialistReadScope(
   input: MountedSpecialistReadInput,
   workspace: { readonly workspaceId: string; readonly paths: { readonly derivativeRoot: string } },

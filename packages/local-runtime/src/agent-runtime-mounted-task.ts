@@ -131,7 +131,7 @@ import {
   createSourcedInvestigationSpecialistRunner,
   type UntrustedSpecialistRunner
 } from "./agent-runtime-specialist-runners.js";
-import { createMountedCorpusPassageSearch, readMountedSpecialistGraph, type MountedSpecialistGraph, type MountedSpecialistGraphContext, type SpecialistGraphFindingSummary } from "./specialist-graph-context.js";
+import { createMountedCorpusPassageSearch, evidenceNeedingPublicSafeReview, readMountedSpecialistGraph, type MountedSpecialistGraph, type MountedSpecialistGraphContext, type SpecialistGraphFindingSummary } from "./specialist-graph-context.js";
 import { registerLocalRuntimeSelectedPrrContextPacks } from "./agent-prr-context-packs.js";
 import { serializeMountedTaskArtifactEffect } from "./mounted-task-effect-coordination.js";
 import { createLocalAgentProviderConfiguration } from "./agent-provider-readiness.js";
@@ -2333,7 +2333,21 @@ async function runMountedAdvisoryTaskInternal(
     throw mountedConflict("Mounted resident task is not an untouched queued advisory task.");
   }
   await verifyMountedEvidenceSourceBytes(authority, evidence);
-  const graphContext = await mountedSpecialistFindings(input, authority, evidence, task.title);
+  const remotePlannerGraph = input.runType === "investigation-planner" && liveModel !== undefined;
+  if (remotePlannerGraph && input.specialistGraph !== undefined) {
+    const pendingReview = evidenceNeedingPublicSafeReview(eventsBeforeRun, evidence);
+    if (pendingReview.length > 0) {
+      throw new MountedResidentTaskError(
+        409,
+        `Live planning cannot send graph findings to a remote model until a human reviews evidence ${pendingReview.join(", ")} as public-safe.`,
+        [
+          "record a human public-safe governance review for the listed evidence",
+          "run the planner with a local model"
+        ]
+      );
+    }
+  }
+  const graphContext = await mountedSpecialistFindings(input, authority, evidence, task.title, remotePlannerGraph);
   const graphFindings = graphContext?.findings;
   const [priorTimelineDraft, priorContradictionDraft] = input.runType === "investigation-planner"
     ? await Promise.all([
