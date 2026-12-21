@@ -12,7 +12,7 @@ import {
   type ProductionRunType
 } from "../../packages/agent/src/production-specialist-prompts.js";
 import type { ProductionRunScope } from "../../packages/agent/src/production-specialist-registration-metadata.js";
-import { bindDeterministicFeeAudit } from "../../packages/agent/src/investigative-specialist-tools.js";
+import { bindDeterministicFeeAudit, registerCorpusPassagesContextPack } from "../../packages/agent/src/investigative-specialist-tools.js";
 import type { SpecialistGraphFindingSummary } from "../../packages/local-runtime/src/specialist-graph-context.js";
 import { issueProductionPromptReadback, verifiedPayloadSection } from "./prompt-readback.js";
 import type { PlannerCase, PrrCase, ReportCase, TriageCase } from "./types.js";
@@ -76,6 +76,7 @@ export async function prepareSpecialistPrompt(
       })
     });
   }
+  if (entry.kind === "investigation-planner") registerCorpusPassagesContextPack(registry, { generatedAt });
   const requirements = productionSpecialistPromptRegistrationFor(runType).contextRequirements
     .filter((requirement) => requirement.requirementMode === "always" || associated !== undefined);
   const resolvedContextPacks = await Promise.all(requirements.map((requirement) => registry.buildResolved(requirement.contextPackId)));
