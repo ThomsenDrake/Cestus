@@ -6,7 +6,12 @@ import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import { ConcurrencyConflictError, isConcurrencyConflict } from "../src/event-ledger.js";
 import { ledgerWatermarkFromEvents } from "../src/helix-watermark.js";
-import { guardedDecisionEventId, openReadOnlyEventLedger, SQLiteEventLedger } from "../src/sqlite-event-ledger.js";
+import {
+  guardedDecisionEventId,
+  isImmutableStoredLedgerEvent,
+  openReadOnlyEventLedger,
+  SQLiteEventLedger
+} from "../src/sqlite-event-ledger.js";
 import { describeEventLedgerContract, evidenceEvent } from "./ledger-contract.test-helper.js";
 
 const dirs: string[] = [];
@@ -419,5 +424,77 @@ describe("SQLiteEventLedger", () => {
 
     otherDb.close();
     ledger.close();
+  });
+
+  it("reuses validated events across reads of a large synthetic ledger and revalidates only changed rows", async () => {
+    const path = dbPath();
+    const ledger = new SQLiteEventLedger(path);
+    const otherDb = new DatabaseSync(path);
+    try {
+      for (let index = 0; index < 500; index += 1) {
+        await ledger.append(evidenceEvent(`ev_sqlite_cache_${index}`));
+      }
+      const first = await ledger.readAll();
+      const second = await ledger.readAll();
+      expect(second).toHaveLength(500);
+      expect(second).not.toBe(first);
+      expect(second.every((event, index) => event === first[index])).toBe(true);
+      expect(second.every((event) => isImmutableStoredLedgerEvent(event) && Object.isFrozen(event) &&
+        Object.isFrozen(event.payload) && Object.isFrozen(event.context))).toBe(true);
+      expect(() => {
+        (second[0]!.payload as { sizeBytes: number }).sizeBytes = 1;
+      }).toThrow(TypeError);
+
+      const appended = await ledger.append(evidenceEvent("ev_sqlite_cache_appended"));
+      const third = await ledger.readAll();
+      expect(third).toHaveLength(501);
+      expect(third.slice(0, 500).every((event, index) => event === first[index])).toBe(true);
+      expect(third[500]?.id).toBe(appended.id);
+
+      const changed = first[7]!;
+      otherDb.prepare("UPDATE ontology_events SET payload_json = ? WHERE id = ?").run(
+        JSON.stringify({ ...changed.payload, sizeBytes: 4_096 }),
+        changed.id
+      );
+      const afterChange = await ledger.readAll();
+      expect(afterChange[7]).not.toBe(changed);
+      expect(afterChange[7]?.payload).toMatchObject({ sizeBytes: 4_096 });
+      expect(afterChange.every((event, index) => index === 7 || event === third[index])).toBe(true);
+
+      otherDb.prepare("UPDATE ontology_events SET payload_json = ? WHERE id = ?").run(
+        JSON.stringify({ evidenceId: "not-valid" }),
+        changed.id
+      );
+      await expect(ledger.readAll()).rejects.toThrow(`Stored knowledge event ${changed.id} is invalid`);
+      await expect(ledger.readStream(changed.streamId)).rejects.toThrow(`Stored knowledge event ${changed.id} is invalid`);
+
+      otherDb.prepare("UPDATE ontology_events SET payload_json = ? WHERE id = ?").run(
+        JSON.stringify(changed.payload),
+        changed.id
+      );
+      otherDb.prepare("DELETE FROM ontology_events WHERE id = ?").run(first[3]!.id);
+      const afterDelete = await ledger.readAll();
+      expect(afterDelete).toHaveLength(500);
+      expect(afterDelete.map((event) => event.id)).not.toContain(first[3]!.id);
+      expect(afterDelete[6]?.payload).toEqual(changed.payload);
+    } finally {
+      otherDb.close();
+      ledger.close();
+    }
+  }, 30_000);
+
+  it("keeps stream reads as mutable copies that cannot alter later reads", async () => {
+    const ledger = new SQLiteEventLedger(dbPath());
+    try {
+      const committed = await ledger.append(evidenceEvent("ev_sqlite_stream_copy"));
+      await ledger.readAll();
+      const [streamed] = await ledger.readStream(committed.streamId);
+      expect(isImmutableStoredLedgerEvent(streamed)).toBe(false);
+      (streamed!.payload as { sizeBytes: number }).sizeBytes = 1;
+      const [reread] = await ledger.readAll();
+      expect(reread?.payload).toMatchObject({ sizeBytes: 128 });
+    } finally {
+      ledger.close();
+    }
   });
 });

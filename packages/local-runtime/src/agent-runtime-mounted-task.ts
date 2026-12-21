@@ -1,5 +1,6 @@
 import { assertAgentSecretSafeText } from "../../agent/src/secret-safety.js";
 import { acceptedKnowledgeSource } from "../../ontology/src/accepted-knowledge-source.js";
+import { isUtf8 } from "node:buffer";
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -4103,6 +4104,8 @@ async function suspendMountedTaskForRemoteApproval(input: RunMountedEvidenceTria
   });
 }
 
+const mountedVerifiedSourceArtifactCacheBytes = 1024 * 1024 * 1024;
+
 async function captureMountedTaskAuthority(
   handle: LocalRuntimeHandle,
   runtime: LocalAgentRuntime,
@@ -4187,6 +4190,8 @@ async function captureMountedTaskAuthority(
     }
   };
   await revalidate();
+  const verifiedSourceArtifacts = new Map<ContentHash, Buffer>();
+  let verifiedSourceArtifactBytes = 0;
   return Object.freeze({
     workspaceId: capturedWorkspace.workspaceId,
     workspaceManifestHash: capturedManifestHash,
@@ -4203,18 +4208,26 @@ async function captureMountedTaskAuthority(
     },
     async readSourceArtifact(contentHash: ContentHash): Promise<Buffer> {
       await revalidate();
-      const sourceBlobStore = new FileBlobStore(capturedWorkspace.paths.blobRoot);
-      let bytes: Buffer;
-      try {
-        bytes = await sourceBlobStore.get(contentHash);
-      } catch {
-        throw mountedConflict("Mounted evidence source bytes are unavailable.");
-      }
-      if (hashBytes(bytes) !== contentHash) {
-        throw mountedConflict("Mounted evidence source bytes do not match their ledger hash.");
+      let verified = verifiedSourceArtifacts.get(contentHash);
+      if (verified === undefined) {
+        const sourceBlobStore = new FileBlobStore(capturedWorkspace.paths.blobRoot);
+        let bytes: Buffer;
+        try {
+          bytes = await sourceBlobStore.get(contentHash);
+        } catch {
+          throw mountedConflict("Mounted evidence source bytes are unavailable.");
+        }
+        if (hashBytes(bytes) !== contentHash) {
+          throw mountedConflict("Mounted evidence source bytes do not match their ledger hash.");
+        }
+        verified = bytes;
+        if (verifiedSourceArtifactBytes + verified.byteLength <= mountedVerifiedSourceArtifactCacheBytes) {
+          verifiedSourceArtifacts.set(contentHash, verified);
+          verifiedSourceArtifactBytes += verified.byteLength;
+        }
       }
       await revalidate();
-      return bytes;
+      return Buffer.from(verified);
     },
     async handoffStores(storeInput: {
       readonly materialStore?: SpecialistHandoffManifestStore;
@@ -5787,8 +5800,11 @@ async function mountedEvidencePassageText(
 ): Promise<string> {
   let text = `Evidence ${evidenceId} is mounted for local triage.`;
   try {
-    const decoded = (await authority.readSourceArtifact(contentHash)).toString("utf8").replace(/\u0000/g, "").replace(/\s+/g, " ").trim();
-    if (decoded.length >= 8 && !decoded.includes("\uFFFD")) text = decoded.slice(0, 2_000);
+    const bytes = await authority.readSourceArtifact(contentHash);
+    if (isUtf8(bytes)) {
+      const decoded = bytes.toString("utf8").replace(/\u0000/g, "").replace(/\s+/g, " ").trim();
+      if (decoded.length >= 8 && !decoded.includes("\uFFFD")) text = decoded.slice(0, 2_000);
+    }
     if (withholdCredentialShapedText && containsCredentialShapedEvidenceText(text)) text = withheldModelInputText(evidenceId);
   } catch {
     text = `Evidence ${evidenceId} is mounted for local triage.`;
