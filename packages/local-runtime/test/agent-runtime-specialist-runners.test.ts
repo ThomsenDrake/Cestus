@@ -391,6 +391,180 @@ describe("untrusted specialist runner", () => {
     expect(executeRead.mock.calls.some(([batch]) => batch.toQueryJson().includes('"gaps"'))).toBe(true);
   }, mountedSourcedMultiWorkflowTimeoutMs);
 
+  it("binds verified Helix passages into the mounted planner corpus pack and prompt", async () => {
+    const corpus = await mountedPlannerCorpusFixture();
+    const result = await corpus.fixture.supervision.executeSourcedInvestigation({
+      taskId: corpus.fixture.plannerTaskId, runId: corpus.fixture.plannerRunId, runType: "investigation-planner",
+      investigationId: "inv_sourced_factory_001"
+    }) as { recorded: { handoff: { outputArtifacts: readonly { artifactKind: string; artifactHash: `sha256:${string}` }[] } } };
+    const artifact = result.recorded.handoff.outputArtifacts.find(item => item.artifactKind === "investigation-plan-artifact");
+    const plan = await readMountedSourcedOutputArtifact(corpus.fixture.handle, artifact!.artifactHash) as {
+      contextPackRefs: readonly { contextPackId: string; contentHash: `sha256:${string}` }[];
+      corpusRead: unknown;
+      promptArtifactHash: `sha256:${string}`;
+    };
+    const corpusRef = plan.contextPackRefs.find(ref => ref.contextPackId === "corpus-passages.v1");
+    const pack = await readMountedSourcedOutputArtifact(corpus.fixture.handle, corpusRef!.contentHash);
+    expect(pack).toMatchObject({
+      status: "bound",
+      exportableOnly: false,
+      passages: [{
+        passageId: `passage:${corpus.fixture.evidenceId}:parse_planner_corpus:0`,
+        evidenceId: corpus.fixture.evidenceId,
+        text: corpus.passageText
+      }]
+    });
+    expect(plan.corpusRead).toEqual({ harnessToolId: "helix_search_passages", helixReportHitCount: 1 });
+    const prompt = await readMountedSourcedOutputArtifact(corpus.fixture.handle, plan.promptArtifactHash) as { text: string };
+    expect(prompt.text).toContain(`Corpus passage 1 text: ${JSON.stringify(corpus.passageText)}`);
+    expect(corpus.searches.length).toBeGreaterThan(0);
+  }, mountedSourcedMultiWorkflowTimeoutMs);
+
+  it.each([
+    ["removed", /prompt readback does not match/],
+    ["altered", /does not match a safe canonical passage/]
+  ] as const)("stops a mounted planner run when a corpus passage is %s after the prompt is rendered", async (change, reason) => {
+    let rendered = false;
+    const corpus = await mountedPlannerCorpusFixture({
+      beforePromptArtifactWriteForTest: () => {
+        rendered = true;
+        corpus.change.current = change;
+      }
+    });
+    await expect(corpus.fixture.supervision.executeSourcedInvestigation({
+      taskId: corpus.fixture.plannerTaskId, runId: corpus.fixture.plannerRunId, runType: "investigation-planner",
+      investigationId: "inv_sourced_factory_001"
+    })).rejects.toThrow(reason);
+    expect(rendered).toBe(true);
+    const events = await corpus.fixture.handle.ledger.readAll();
+    const types = events.map(event => event.type);
+    expect(types).not.toContain("agent.model-invocation.requested");
+    expect(types).not.toContain("agent.specialist-handoff.recorded");
+    expect(events.find(event => event.type === "agent.specialist-run.failed")?.payload).toMatchObject({
+      runId: corpus.fixture.plannerRunId, category: "stale-source", retryable: true
+    });
+    expect(events.find(event => event.type === "agent.task.orchestration.failed")?.payload).toMatchObject({
+      taskId: corpus.fixture.plannerTaskId, category: "stale-source", retryable: true
+    });
+    expect(events.filter(event => event.type === "agent.task.status.changed").at(-1)?.payload).toMatchObject({
+      taskId: corpus.fixture.plannerTaskId, status: "failed"
+    });
+  }, mountedSourcedMultiWorkflowTimeoutMs);
+
+  it("skips evidence whose canonical extraction has credential-shaped text instead of aborting mounted planning", async () => {
+    const corpus = await mountedPlannerCorpusFixture({
+      extraPassages: ["Procurement setup note. GITHUB_TOKEN=fixture-sensitive-value"],
+      titleSearchMisses: true
+    });
+    const result = await corpus.fixture.supervision.executeSourcedInvestigation({
+      taskId: corpus.fixture.plannerTaskId, runId: corpus.fixture.plannerRunId, runType: "investigation-planner",
+      investigationId: "inv_sourced_factory_001"
+    }) as { recorded: { handoff: { status: string; outputArtifacts: readonly { artifactKind: string; artifactHash: `sha256:${string}` }[] } } };
+    expect(result.recorded.handoff.status).toBe("ready-for-review");
+    const artifact = result.recorded.handoff.outputArtifacts.find(item => item.artifactKind === "investigation-plan-artifact");
+    const plan = await readMountedSourcedOutputArtifact(corpus.fixture.handle, artifact!.artifactHash) as {
+      contextPackRefs: readonly { contextPackId: string; contentHash: `sha256:${string}` }[];
+      promptArtifactHash: `sha256:${string}`;
+    };
+    const corpusRef = plan.contextPackRefs.find(ref => ref.contextPackId === "corpus-passages.v1");
+    const pack = await readMountedSourcedOutputArtifact(corpus.fixture.handle, corpusRef!.contentHash) as { queryPlan: { bm25: readonly string[] } };
+    expect(pack).toMatchObject({ status: "bound", passages: [] });
+    expect(pack.queryPlan.bm25.length).toBeGreaterThan(0);
+    const prompt = await readMountedSourcedOutputArtifact(corpus.fixture.handle, plan.promptArtifactHash) as { text: string };
+    expect(prompt.text).not.toContain("fixture-sensitive-value");
+  }, mountedSourcedMultiWorkflowTimeoutMs);
+
+  it.each([
+    ["binds the exportable corpus pack bytes into the live planner transfer preview", true],
+    ["keeps passages of evidence not reviewed as public-safe out of the live planner corpus pack", false]
+  ] as const)("%s", async (_name, publicSafe) => {
+    const operator = { id: "actor_sourced_operator", kind: "human" as const, label: "Sourced operator" };
+    vi.stubEnv("CESTUS_AGENT_MISTRAL_MODEL", "approved-model");
+    vi.stubEnv("CESTUS_AGENT_MISTRAL_API_KEY", "disposable-source-model-key");
+    const modelFetch = vi.fn(async () => new Response("{}", { status: 500 }));
+    vi.stubGlobal("fetch", modelFetch);
+    try {
+      const corpus = await mountedPlannerCorpusFixture({ operator });
+      const ledger = corpus.fixture.handle.ledger;
+      const governance = new GovernanceService({ ledger, actor: operator });
+      const policy = activeGovernancePolicyRef(await ledger.readAll());
+      const classified = await governance.classifyEvidence({
+        evidenceId: corpus.fixture.evidenceId,
+        policy,
+        classifier: { actorId: operator.id, kind: "human", label: operator.label },
+        tags: [{ tag: "public_record", confidence: 1, rationale: "Synthetic agency production." }]
+      });
+      if (publicSafe) {
+        await governance.reviewEvidenceGovernance({
+          evidenceId: corpus.fixture.evidenceId,
+          policy,
+          reviewedBy: operator.id,
+          decisions: [{ tag: "public_safe", action: "add", rationale: "Synthetic export review.", supersedesEventId: classified.id }]
+        });
+      }
+      await corpus.rebuild();
+      await ledger.append({
+        type: "ingestion.provider.approved",
+        version: 1,
+        streamId: `ingestion_provider_src_sourced_factory_imp_sourced_factory_provider_advisory_${corpus.fixture.plannerRunId}`,
+        context: {
+          actor: operator,
+          occurredAt: corpus.fixture.now(),
+          correlationId: `corr_provider_advisory_${corpus.fixture.plannerRunId}`,
+          coreVersion: "0.1.0",
+          packVersions: { core: "0.1.0", ingestion: "0.1.0" }
+        },
+        payload: {
+          providerJobId: `provider_advisory_${corpus.fixture.plannerRunId}`,
+          sourceCollectionId: "src_sourced_factory",
+          importBatchId: "imp_sourced_factory",
+          provider: { name: "provider_mistral", version: "byok-model-turn.v1" },
+          approvedBy: operator.id,
+          approvedAt: corpus.fixture.now(),
+          eligibleMediaTypes: ["text/plain"],
+          maxBytesPerFile: 200_000,
+          policy: "send-all-technically-eligible"
+        }
+      });
+      await corpus.rebuild();
+
+      const started = await corpus.fixture.supervision.executeSourcedInvestigation({
+        taskId: corpus.fixture.plannerTaskId, runId: corpus.fixture.plannerRunId, runType: "investigation-planner",
+        investigationId: "inv_sourced_factory_001"
+      });
+
+      expect(started).toMatchObject({ state: "waiting-for-approval" });
+      expect(modelFetch).not.toHaveBeenCalled();
+      const request = (await ledger.readAll()).find((event): event is KnowledgeEventOf<"agent.tool.requested"> =>
+        event.type === "agent.tool.requested" && event.payload.toolRequestId === `toolreq_provider_transfer_${corpus.fixture.plannerRunId}`);
+      expect(request?.payload.requiredApprovalClass).toBe("provider-byte-transfer");
+      const blobRoot = corpus.fixture.handle.mountedWorkspace!.paths.blobRoot;
+      const prompts = request!.payload.inputArtifactHashes!.flatMap(hash => {
+        const digest = hash.slice("sha256:".length);
+        try {
+          return [JSON.parse(readFileSync(join(blobRoot, "agent-prompt-artifacts", "sha256", digest.slice(0, 2), `${digest}.json`), "utf8")) as {
+            manifest: { inputArtifactHash: string; contextPackRefs: readonly { contextPackId: string; contentHash: string }[] };
+            text: string;
+          }];
+        } catch {
+          return [];
+        }
+      });
+      expect(prompts).toHaveLength(1);
+      const prompt = prompts[0]!;
+      expect(request!.payload.inputArtifactHashes).toContain(prompt.manifest.inputArtifactHash);
+      const corpusRef = prompt.manifest.contextPackRefs.find(ref => ref.contextPackId === "corpus-passages.v1")!;
+      expect(prompt.text).toContain(`Context pack ID: corpus-passages.v1\nContent hash: ${corpusRef.contentHash}`);
+      expect(prompt.text).toContain(`Corpus passages status: bound; bm25: "ranked"; exportable-only: true; passages: ${publicSafe ? 1 : 0}`);
+      if (publicSafe) expect(prompt.text).toContain(`Corpus passage 1 text: ${JSON.stringify(corpus.passageText)}`);
+      else expect(prompt.text).not.toContain("Corpus passage 1 begins");
+      expect(request!.payload.previewHash).toMatch(/^sha256:[a-f0-9]{64}$/);
+    } finally {
+      vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
+    }
+  }, mountedSourcedMultiWorkflowTimeoutMs);
+
   it.runIf(Boolean(process.env.HELIX_LIVE_TEST_URL))("uses a scoped graph date gap instead of the flat planner rationale", async () => {
     const client = new HelixClient({
       url: process.env.HELIX_LIVE_TEST_URL!,
@@ -3989,6 +4163,73 @@ function mountedSourcedArtifactSnapshot(handle: LocalRuntimeHandle): readonly st
   return Object.freeze(files.sort());
 }
 
+async function mountedPlannerCorpusFixture(options: {
+  readonly beforePromptArtifactWriteForTest?: () => void;
+  readonly extraPassages?: readonly string[];
+  readonly titleSearchMisses?: boolean;
+  readonly operator?: { readonly id: string; readonly kind: "human"; readonly label: string };
+} = {}) {
+  const databaseName = "ws_synthetic_planner_corpus";
+  const passageText = "Procurement file note. Agreement IGSA-24-0117 sets a guaranteed minimum of 450 beds per day; the effective date is listed in Appendix B.";
+  const transport = new InMemoryHelixGraphTransport();
+  const change = { current: "intact" as "intact" | "removed" | "altered" };
+  const searches: string[] = [];
+  const graph: MountedSpecialistGraph = { databaseName, client: { async executeRead<R>(batch: Parameters<HelixClient["executeRead"]>[0]): Promise<R> {
+    const json = batch.toQueryJson();
+    const { query } = JSON.parse(json);
+    const binding = query.read.returns[0] as string;
+    if (binding === "documentaryGaps") return { documentaryGaps: [], producers: [] } as R;
+    if (binding === "passages" && json.includes("text_search_nodes")) {
+      const queryText = JSON.parse(`"${/"query_text":\{"value":\{"string":"((?:[^"\\]|\\.)*)"\}\}/.exec(json)?.[1] ?? ""}"`) as string;
+      searches.push(queryText);
+      if (options.titleSearchMisses === true && queryText === "Plan the mounted investigation") return { passages: [] } as R;
+      const terms = queryText.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
+      const allowed = /"string_array":(\[[^\]]*\])/.exec(json);
+      const candidates = allowed === null ? undefined : JSON.parse(allowed[1]!) as string[];
+      const nodes = change.current === "removed" ? [] : await transport.findNodesByLabel(databaseName, "Passage");
+      return { passages: nodes
+        .filter(node => candidates === undefined || candidates.includes(String(node.properties.extractionId)))
+        .map(node => ({ node, score: terms.filter(term => String(node.properties.text).toLowerCase().includes(term)).length }))
+        .filter(entry => entry.score > 0)
+        .map(({ node, score }) => ({
+          $id: node.stableKey, $label: node.label, $score: score, stableKey: node.stableKey, ...node.properties,
+          ...(change.current === "altered" ? { text: `${String(node.properties.text)} Amended.` } : {})
+        })) } as R;
+    }
+    const labels: Record<string, string> = { nodes: WATERMARK_NODE_LABEL, marker: "InvestigativeProjection", gaps: "Document" };
+    if (labels[binding] === undefined) throw new Error(`Unexpected graph query ${binding}.`);
+    const nodes = await transport.findNodesByLabel(databaseName, labels[binding]!);
+    return { [binding]: nodes.map(node => ({ $label: node.label, ...node.properties })) } as R;
+  } } };
+  const fixture = await mountedSourcedResidentFactoryFixture({
+    specialistGraph: graph,
+    ...(options.operator === undefined ? {} : { operator: options.operator }),
+    ...(options.beforePromptArtifactWriteForTest === undefined ? {} : { beforePromptArtifactWriteForTest: options.beforePromptArtifactWriteForTest })
+  });
+  const mount = fixture.handle.mountedWorkspace!;
+  const ledger = fixture.handle.ledger;
+  const blobStore = new FileBlobStore(mount.paths.blobRoot);
+  const derivativeStore = new FileBlobStore(mount.paths.derivativeRoot);
+  const original = (await ledger.readAll()).find((event): event is KnowledgeEventOf<"evidence.ingested"> =>
+    event.type === "evidence.ingested" && event.payload.evidenceId === fixture.evidenceId);
+  if (original === undefined) throw new Error("Mounted planner evidence is missing.");
+  const extractionId = "parse_planner_corpus";
+  const texts = [passageText, ...(options.extraPassages ?? [])];
+  const derivative = await derivativeStore.put(Buffer.from(JSON.stringify({
+    schemaVersion: "evidence-extraction.v1", extractionId, evidenceId: fixture.evidenceId,
+    sourceContentHash: original.payload.contentHash, extractor: localExtractorIdentity, format: "text", text: texts.join("\n"),
+    passages: texts.map((text, index) => ({ locator: { kind: "text", block: index + 1, start: 0, end: text.length }, text }))
+  })));
+  await ledger.append({ type: "ingestion.parse.completed", version: 1, streamId: extractionId,
+    context: { ...original.context, actor: { id: "actor_corpus_reviewer", kind: "human", label: "Corpus reviewer" } },
+    payload: { sourceCollectionId: "src_sourced_factory", importBatchId: "imp_sourced_factory", evidenceId: fixture.evidenceId,
+      parseJobId: extractionId, lane: "local", parser: localExtractorIdentity, outputHash: derivative.contentHash,
+      outputMediaType: extractionMediaType, completedAt: original.context.occurredAt } });
+  const rebuild = async () => await rebuildHelixFromLedger({ databaseName, transport, events: await ledger.readAll(), blobStore, derivativeStore });
+  await rebuild();
+  return { fixture, passageText, change, searches, rebuild };
+}
+
 async function readMountedSourcedOutputArtifact(
   handle: LocalRuntimeHandle,
   artifactHash: `sha256:${string}`
@@ -4206,6 +4447,7 @@ async function mountedSourcedResidentFactoryFixture(options: {
   readonly backgroundExecution?: ResidentBackgroundExecutionPort;
   readonly beforePromptArtifactWriteForTest?: (() => void | Promise<void>) | undefined;
   readonly evidenceOnlyPrrTask?: boolean;
+  readonly operator?: { readonly id: string; readonly kind: "human"; readonly label: string };
 } = {}): Promise<{
   readonly handle: LocalRuntimeHandle;
   readonly workspaceRoot: string;
@@ -4706,6 +4948,7 @@ async function mountedSourcedResidentFactoryFixture(options: {
       handle,
       now,
       specialistGraph: options.specialistGraph,
+      ...(options.operator === undefined ? {} : { operator: options.operator }),
       ...(options.beforePromptArtifactWriteForTest === undefined
         ? {}
         : { beforePromptArtifactWriteForTest: options.beforePromptArtifactWriteForTest })

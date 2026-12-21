@@ -131,7 +131,7 @@ import {
   createSourcedInvestigationSpecialistRunner,
   type UntrustedSpecialistRunner
 } from "./agent-runtime-specialist-runners.js";
-import { readMountedSpecialistGraph, type MountedSpecialistGraph, type MountedSpecialistGraphContext, type SpecialistGraphFindingSummary } from "./specialist-graph-context.js";
+import { createMountedCorpusPassageSearch, readMountedSpecialistGraph, type MountedSpecialistGraph, type MountedSpecialistGraphContext, type SpecialistGraphFindingSummary } from "./specialist-graph-context.js";
 import { registerLocalRuntimeSelectedPrrContextPacks } from "./agent-prr-context-packs.js";
 import { serializeMountedTaskArtifactEffect } from "./mounted-task-effect-coordination.js";
 import { createLocalAgentProviderConfiguration } from "./agent-provider-readiness.js";
@@ -1297,12 +1297,16 @@ async function assertCurrentMountedAdvisoryTransferPreview(input: {
   throw mountedConflict("Live advisory transfer approval is missing or stale.");
 }
 
+function allowedFailureAction(category: "approval-denied" | "approval-required" | "approval-stale" | "stale-source"): string {
+  return category === "stale-source" ? "refresh-planner-corpus-and-retry" : "inspect-advisory-transfer";
+}
+
 async function failMountedAdvisoryLiveAttempt(input: {
   readonly handle: LocalRuntimeHandle;
   readonly now: () => string;
   readonly runId: string;
   readonly actor?: ActorRef;
-  readonly category: "approval-denied" | "approval-required" | "approval-stale";
+  readonly category: "approval-denied" | "approval-required" | "approval-stale" | "stale-source";
   readonly reason: string;
 }): Promise<void> {
   const ledger = input.handle.ledger;
@@ -1349,7 +1353,7 @@ async function failMountedAdvisoryLiveAttempt(input: {
       type: "agent.specialist-run.failed", version: 1, streamId: `agent_run_${input.runId}`, context,
       payload: {
         runId: input.runId, failedAt: occurredAt, category: input.category, message: input.reason,
-        retryable: input.category !== "approval-denied", allowedActions: ["inspect-advisory-transfer"]
+        retryable: input.category !== "approval-denied", allowedActions: [allowedFailureAction(input.category)]
       }
     },
     {
@@ -1358,7 +1362,7 @@ async function failMountedAdvisoryLiveAttempt(input: {
         taskId: started.payload.taskId, runType: started.payload.runType, attemptId: claim.payload.attemptId,
         retryGeneration: claim.payload.retryGeneration, runId: input.runId, failedAt: occurredAt,
         category: input.category, message: input.reason, retryable: input.category !== "approval-denied",
-        allowedActions: ["inspect-advisory-transfer"], relatedEventIds: [started.id]
+        allowedActions: [allowedFailureAction(input.category)], relatedEventIds: [started.id]
       }
     },
     {
@@ -2404,7 +2408,22 @@ async function runMountedAdvisoryTaskInternal(
     graphFindings
   });
   if (input.runType === "investigation-planner") {
-    registerCorpusPassagesContextPack(contextRegistry, { generatedAt: operationTimestamp });
+    const exportableOnly = liveModel !== undefined;
+    registerCorpusPassagesContextPack(contextRegistry, {
+      generatedAt: operationTimestamp,
+      source: input.specialistGraph === undefined ? undefined : {
+        searchPassages: createMountedCorpusPassageSearch({
+          graph: input.specialistGraph,
+          handle: input.handle,
+          evidence,
+          revalidate: authority.revalidate,
+          readSourceArtifact: authority.readSourceArtifact,
+          exportableOnly
+        }),
+        readEvents: async () => await input.handle.ledger.readAll(),
+        exportableOnly
+      }
+    });
     if (priorTimelineDraft === undefined) {
       registerMountedAdvisoryPlaceholderContextPack({
         registry: contextRegistry,
@@ -2651,6 +2670,16 @@ async function runMountedAdvisoryTaskInternal(
     });
   }
   const issued = await factoryIssued.acquireHandoff();
+  const plannerFailure = async (error: unknown): Promise<never> => {
+    await failMountedAdvisoryLiveAttempt({
+      handle: input.handle,
+      now: operationNow,
+      runId: input.runId,
+      category: "stale-source",
+      reason: "Mounted planner run stopped before recording a handoff; refresh the corpus and retry."
+    }).catch(() => undefined);
+    throw error;
+  };
   const mounted = input.runType === "investigation-planner"
     ? await createMountedInvestigationPlannerSpecialistRunner({
         resolve: async () => {
@@ -2663,7 +2692,7 @@ async function runMountedAdvisoryTaskInternal(
               : { harnessToolId: "helix_search_passages", helixReportHitCount: graphContext.passageHitCount }
           });
         }
-      }).dispatch({ dispatch, retryGeneration, handoff: issued })
+      }).dispatch({ dispatch, retryGeneration, handoff: issued }).catch(plannerFailure)
     : await createMountedPrrNegotiationSpecialistRunner({
         resolve: async () => {
           const prepared = await prepareCommonResolution(issued);

@@ -151,7 +151,7 @@ export async function runInvestigationPlannerWorkflow(
     );
   }
   const corpusRead = corpus.status === "bound"
-    ? { harnessToolId: investigationHarnessReadTool.toolId, helixReportHitCount: corpus.passages.length }
+    ? { harnessToolId: input.mountedCorpusRead?.harnessToolId ?? investigationHarnessReadTool.toolId, helixReportHitCount: corpus.passages.length }
     : input.mountedCorpusRead!;
   const invocation = await invokeSpecialistModel(input, prepared, invocationId);
   const output = parseModelOutput(invocation.outputText);
