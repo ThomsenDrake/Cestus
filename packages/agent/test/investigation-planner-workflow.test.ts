@@ -1476,6 +1476,35 @@ describe("investigation planner evidence engine", () => {
     expect((await ledger.readAll()).map((event) => event.type)).not.toContain("agent.model-invocation.requested");
   });
 
+  it("binds verified-search passages with the same scope, governance and secret filters, and fails on an inconsistent search", async () => {
+    const ledger = new InMemoryEventLedger();
+    await appendPlannerEvidence(ledger, "ev_planner_001");
+    const searched: string[] = [];
+    const hit = { passageId: "passage:ev_planner_001:parse_001:0", evidenceId: "ev_planner_001", contentHash: passageHash, text: agreementPassage, locator: "{\"kind\":\"text\"}", score: 2 };
+    const build = async (search: (queryText: string) => readonly typeof hit[]) => {
+      const registry = createPlannerContextPacks(false, false, (await ledger.readAll()).map((event) => event.id), {
+        searchPassages: async (queryText) => {
+          searched.push(queryText);
+          return search(queryText);
+        },
+        readEvents: async () => await ledger.readAll(),
+        exportableOnly: false
+      }, { "accepted-graph-projection.v1": { items: { assertions: [], entities: [{ entityId: "objective_procurement_001" }, { entityId: "entity_facility_001", safeLabel: "Northgate Annex" }], relationships: [] } } });
+      return (await registry.buildResolved("corpus-passages.v1")).payload as { passages: { passageId: string; matchedBy: string[] }[]; omitted: Record<string, number> };
+    };
+
+    const payload = await build(() => [
+      hit,
+      { ...hit, passageId: "passage:ev_other:parse_001:0", evidenceId: "ev_other" },
+      { ...hit, passageId: "passage:ev_planner_001:parse_001:1", text: "Setup note. GITHUB_TOKEN=fixture-sensitive-value" }
+    ]);
+    expect(searched).toEqual(["Northgate Annex", "procurement"]);
+    expect(payload.passages).toMatchObject([{ passageId: hit.passageId, matchedBy: ["exact", "bm25"] }]);
+    expect(payload.omitted).toMatchObject({ outOfScope: 1, secretRisk: 1 });
+    await expect(build((queryText) => [queryText === "procurement" ? { ...hit, text: `${agreementPassage} Amended.` } : hit]))
+      .rejects.toThrow(/changed between queries/);
+  });
+
   it("plans corpus queries from objectives, gap kinds, accepted entity names and agreement identifiers", () => {
     const plan = planCorpusQueries([
       { ref: { contextPackId: "evidence-summary.v1" }, payload: { items: [

@@ -10,6 +10,7 @@ import {
 import { ledgerWatermarkFromEvents } from "../../ontology/src/helix-watermark.js";
 import { knowledgeTimeSchema } from "../../ontology/src/knowledge-dates.js";
 import type { LocalRuntimeHandle } from "./runtime-factory.js";
+import type { CorpusPassageSearch } from "../../agent/src/investigative-specialist-tools.js";
 
 const isSpecialistGraphTailEvent = (event: KnowledgeEvent) =>
   event.type.startsWith("agent.") || event.type === "assertion.proposed" || event.type === "assertion.accepted";
@@ -52,6 +53,99 @@ export function bindSpecialistReads(scope: InvestigativeReadScope) {
   };
 }
 
+interface MountedSpecialistReadInput {
+  readonly graph: MountedSpecialistGraph;
+  readonly handle: Pick<LocalRuntimeHandle, "ledger">;
+  readonly revalidate: () => Promise<void>;
+  readonly readSourceArtifact: (contentHash: ContentHash) => Promise<Buffer>;
+}
+
+function eligibleSpecialistEvidence(
+  snapshot: readonly KnowledgeEvent[],
+  evidence: readonly { evidenceId: string }[],
+  exportableOnly: boolean
+): string[] {
+  const governance = buildGovernanceProjection(snapshot);
+  const evidenceIds = evidence.filter(({ evidenceId }) => {
+    const state = governance.evidenceGovernance.get(evidenceId);
+    if (state?.tombstoned || state?.quarantined ||
+        snapshot.some(event => event.type === "evidence.redaction.applied" && event.payload.evidenceId === evidenceId) ||
+        state?.currentTags.get("credential_risk")?.status === "active") return false;
+    if (!exportableOnly) return true;
+    const tag = state?.currentTags.get("public_safe");
+    return tag?.status === "active" && tag.source === "human" &&
+      snapshot.some(event => event.id === tag.eventId && event.type === "evidence.governance.reviewed") &&
+      !restrictedExportTags.some(tag => state?.currentTags.get(tag)?.status === "active");
+  }).map(({ evidenceId }) => evidenceId);
+  if (evidenceIds.length > 100) throw new Error("Specialist graph evidence scope exceeds its bound.");
+  return evidenceIds;
+}
+
+function mountedSpecialistReadScope(
+  input: MountedSpecialistReadInput,
+  workspace: { readonly workspaceId: string; readonly paths: { readonly derivativeRoot: string } },
+  events: readonly KnowledgeEvent[],
+  evidenceIds: readonly string[]
+): InvestigativeReadScope {
+  return {
+    client: input.graph.client,
+    databaseName: input.graph.databaseName ?? workspace.workspaceId,
+    workspaceId: workspace.workspaceId,
+    readEvents: () => input.handle.ledger.readAll(),
+    blobStore: { get: input.readSourceArtifact },
+    derivativeStore: { async get(contentHash) {
+      await input.revalidate();
+      const bytes = await new FileBlobStore(workspace.paths.derivativeRoot).get(contentHash);
+      await input.revalidate();
+      return bytes;
+    } },
+    evidenceIds: [...evidenceIds],
+    allowAgentLedgerTail: true,
+    authorizeLocalRead: async current => {
+      await input.revalidate();
+      if (current.length !== events.length || current.at(-1)?.id !== events.at(-1)?.id)
+        throw new Error("Specialist graph source revision changed.");
+    }
+  };
+}
+
+export function createMountedCorpusPassageSearch(input: MountedSpecialistReadInput & {
+  readonly handle: MountedSpecialistReadInput["handle"] & {
+    readonly mountedWorkspace?: {
+      readonly workspaceId: string;
+      readonly paths: { readonly derivativeRoot: string };
+    };
+  };
+  readonly evidence: readonly { evidenceId: string; contentHash: ContentHash }[];
+  readonly exportableOnly: boolean;
+}): CorpusPassageSearch {
+  return async (queryText, limit) => {
+    const workspace = input.handle.mountedWorkspace;
+    if (!workspace) throw new Error("Specialist graph requires a mounted workspace.");
+    await input.revalidate();
+    const events = await input.handle.ledger.readAll();
+    const evidenceIds = eligibleSpecialistEvidence(events, input.evidence, input.exportableOnly);
+    if (evidenceIds.length === 0) return [];
+    const selected = new Map(input.evidence.map(binding => [binding.evidenceId, binding.contentHash]));
+    const { hits } = await searchInvestigativePassages(mountedSpecialistReadScope(input, workspace, events, evidenceIds), {
+      text: queryText.slice(0, 500), limit
+    });
+    return hits.map(hit => {
+      if (!evidenceIds.includes(hit.evidenceId) || selected.get(hit.evidenceId) !== hit.contentHash)
+        throw new Error("Specialist graph result is outside its exact evidence scope.");
+      const locator = JSON.stringify(hit.locator);
+      return {
+        passageId: hit.passageId,
+        evidenceId: hit.evidenceId,
+        contentHash: hit.contentHash,
+        text: hit.quote,
+        ...(locator.length <= 500 ? { locator } : {}),
+        score: hit.score
+      };
+    });
+  };
+}
+
 export async function readMountedSpecialistGraph(input: {
   readonly graph: MountedSpecialistGraph;
   readonly handle: Pick<LocalRuntimeHandle, "ledger"> & {
@@ -79,42 +173,8 @@ export async function readMountedSpecialistGraph(input: {
       throw new Error("Specialist graph source revision changed.");
     }
   };
-  const eligible = (snapshot: readonly KnowledgeEvent[]) => {
-    const governance = buildGovernanceProjection(snapshot);
-    return input.evidence.filter(({ evidenceId }) => {
-      const state = governance.evidenceGovernance.get(evidenceId);
-      if (state?.tombstoned || state?.quarantined ||
-          snapshot.some(event => event.type === "evidence.redaction.applied" && event.payload.evidenceId === evidenceId) ||
-          state?.currentTags.get("credential_risk")?.status === "active") return false;
-      if (!input.exportableOnly) return true;
-      const tag = state?.currentTags.get("public_safe");
-      return tag?.status === "active" && tag.source === "human" &&
-        snapshot.some(event => event.id === tag.eventId && event.type === "evidence.governance.reviewed") &&
-        !restrictedExportTags.some(tag => state?.currentTags.get(tag)?.status === "active");
-    }).map(({ evidenceId }) => evidenceId);
-  };
-  const evidenceIds = eligible(events);
-  if (evidenceIds.length > 100) throw new Error("Specialist graph evidence scope exceeds its bound.");
-  const scope: InvestigativeReadScope = {
-    client: input.graph.client,
-    databaseName: input.graph.databaseName ?? workspace.workspaceId,
-    workspaceId: workspace.workspaceId,
-    readEvents: () => input.handle.ledger.readAll(),
-    blobStore: { get: input.readSourceArtifact },
-    derivativeStore: { async get(contentHash) {
-      await input.revalidate();
-      const bytes = await new FileBlobStore(workspace.paths.derivativeRoot).get(contentHash);
-      await input.revalidate();
-      return bytes;
-    } },
-    evidenceIds,
-    allowAgentLedgerTail: true,
-    authorizeLocalRead: async current => {
-      await input.revalidate();
-      if (current.length !== events.length || current.at(-1)?.id !== events.at(-1)?.id)
-        throw new Error("Specialist graph source revision changed.");
-    }
-  };
+  const evidenceIds = eligibleSpecialistEvidence(events, input.evidence, input.exportableOnly);
+  const scope = mountedSpecialistReadScope(input, workspace, events, evidenceIds);
   const tools = bindSpecialistReads(scope);
   const sourced = input.runType === "timeline-builder" || input.runType === "contradiction-finder" || input.runType === "report-builder";
   const neighborhoodEvidenceLimit = 8;

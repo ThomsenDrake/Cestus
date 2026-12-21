@@ -131,7 +131,7 @@ import {
   createSourcedInvestigationSpecialistRunner,
   type UntrustedSpecialistRunner
 } from "./agent-runtime-specialist-runners.js";
-import { readMountedSpecialistGraph, type MountedSpecialistGraph, type MountedSpecialistGraphContext, type SpecialistGraphFindingSummary } from "./specialist-graph-context.js";
+import { createMountedCorpusPassageSearch, readMountedSpecialistGraph, type MountedSpecialistGraph, type MountedSpecialistGraphContext, type SpecialistGraphFindingSummary } from "./specialist-graph-context.js";
 import { registerLocalRuntimeSelectedPrrContextPacks } from "./agent-prr-context-packs.js";
 import { serializeMountedTaskArtifactEffect } from "./mounted-task-effect-coordination.js";
 import { createLocalAgentProviderConfiguration } from "./agent-provider-readiness.js";
@@ -2404,7 +2404,22 @@ async function runMountedAdvisoryTaskInternal(
     graphFindings
   });
   if (input.runType === "investigation-planner") {
-    registerCorpusPassagesContextPack(contextRegistry, { generatedAt: operationTimestamp });
+    const exportableOnly = liveModel !== undefined;
+    registerCorpusPassagesContextPack(contextRegistry, {
+      generatedAt: operationTimestamp,
+      source: input.specialistGraph === undefined ? undefined : {
+        searchPassages: createMountedCorpusPassageSearch({
+          graph: input.specialistGraph,
+          handle: input.handle,
+          evidence,
+          revalidate: authority.revalidate,
+          readSourceArtifact: authority.readSourceArtifact,
+          exportableOnly
+        }),
+        readEvents: async () => await input.handle.ledger.readAll(),
+        exportableOnly
+      }
+    });
     if (priorTimelineDraft === undefined) {
       registerMountedAdvisoryPlaceholderContextPack({
         registry: contextRegistry,

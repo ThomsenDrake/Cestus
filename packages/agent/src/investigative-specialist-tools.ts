@@ -529,12 +529,24 @@ export interface CorpusQueryPlan {
   readonly bm25: readonly string[];
 }
 
-export interface CorpusPassagesSource {
-  readonly client: HelixReadClient;
-  readonly databaseName: string;
+export interface CorpusPassageSearchHit {
+  readonly passageId: string;
+  readonly evidenceId: string;
+  readonly contentHash: string;
+  readonly text: string;
+  readonly locator?: string | undefined;
+  readonly score: number;
+}
+
+export type CorpusPassageSearch = (queryText: string, limit: number) => Promise<readonly CorpusPassageSearchHit[]>;
+
+export type CorpusPassagesSource = {
   readonly readEvents: () => Promise<readonly KnowledgeEvent[]>;
   readonly exportableOnly: boolean;
-}
+} & (
+  | { readonly client: HelixReadClient; readonly databaseName: string }
+  | { readonly searchPassages: CorpusPassageSearch }
+);
 
 const sha256Pattern = /^sha256:[a-f0-9]{64}$/;
 const corpusPassageSchema = z.object({
@@ -743,9 +755,17 @@ function unboundCorpusPayload(): CorpusPassagesPayload {
 }
 
 interface CorpusCandidate {
-  readonly node: StoredHelixNode;
+  readonly evidenceId: string | undefined;
+  readonly contentHash: string;
+  readonly text: string;
+  readonly locator: string;
   readonly matchedBy: Set<"exact" | "bm25">;
   score: number;
+}
+
+interface CorpusCandidates {
+  readonly candidates: ReadonlyMap<string, CorpusCandidate>;
+  readonly bm25: CorpusPassagesPayload["bm25"];
 }
 
 async function readCorpusPassages(
@@ -764,62 +784,9 @@ async function readCorpusPassages(
   }
   const events = await source.readEvents();
   const eligible = eligibleCorpusEvidence(events, scope, source.exportableOnly);
-  const extractions = await readHelixExtractionRecords(source.client, source.databaseName);
-  const latest = new Map<string, string>();
-  for (const extraction of extractions) {
-    if (extraction.extractionStatus !== "parse-failed" && extraction.extractionId !== null) {
-      latest.set(extraction.evidenceId, extraction.extractionId);
-    }
-  }
-  const isCurrent = (node: StoredHelixNode) => {
-    const evidenceId = passageEvidenceId(node);
-    const current = evidenceId === undefined ? undefined : latest.get(evidenceId);
-    return current === undefined || node.properties.extractionId === current;
-  };
-  const candidates = new Map<string, CorpusCandidate>();
-  const add = (node: StoredHelixNode, matchedBy: "exact" | "bm25", score: number) => {
-    const passageId = node.stableKey.length > 0 ? node.stableKey : (node.engineId ?? "");
-    if (passageId.length === 0 || node.databaseName !== source.databaseName || !isCurrent(node)) return;
-    const existing = candidates.get(passageId);
-    if (existing === undefined) {
-      candidates.set(passageId, { node, matchedBy: new Set([matchedBy]), score });
-      return;
-    }
-    existing.matchedBy.add(matchedBy);
-    existing.score = Math.max(existing.score, score);
-  };
-  if (queryPlan.exact.length > 0) {
-    const exact = await readNodesContainingAny(source.client, {
-      label: "Passage",
-      databaseName: source.databaseName,
-      property: "text",
-      terms: queryPlan.exact,
-      binding: "passages"
-    });
-    for (const node of exact) add(node, "exact", 0);
-  }
-  let bm25: CorpusPassagesPayload["bm25"] = queryPlan.bm25.length === 0 ? "not-run" : "ranked";
-  for (const queryText of queryPlan.bm25) {
-    try {
-      const ranked = await searchNodeTextIndex(source.client, {
-        label: "Passage",
-        property: "text",
-        tenantValue: source.databaseName,
-        queryText,
-        k: corpusPassageLimit,
-        binding: "passages",
-        properties: corpusPassageProperties,
-        ...(latest.size === 0 ? {} : { candidates: { property: "extractionId", values: [...new Set(latest.values())].sort() } })
-      });
-      for (const hit of ranked) add(hit.node, "bm25", hit.score);
-    } catch (error) {
-      if (error instanceof HelixTextIndexError && error.code === "index_not_found") {
-        bm25 = "index-unavailable";
-        break;
-      }
-      throw error;
-    }
-  }
+  const { candidates, bm25 } = "searchPassages" in source
+    ? await verifiedCorpusCandidates(source.searchPassages, queryPlan)
+    : await helixCorpusCandidates(source.client, source.databaseName, queryPlan);
   const ordered = [...candidates.entries()].sort(([leftId, left], [rightId, right]) =>
     right.matchedBy.size - left.matchedBy.size ||
     Number(right.matchedBy.has("exact")) - Number(left.matchedBy.has("exact")) ||
@@ -832,10 +799,7 @@ async function readCorpusPassages(
   let textBytes = 0;
   let payloadBytes = Buffer.byteLength(JSON.stringify({ queryPlan, omitted: { ...omitted, outOfScope: corpusPassagesPayloadBudgetBytes } }), "utf8") + 1_024;
   for (const [passageId, candidate] of ordered) {
-    const evidenceId = passageEvidenceId(candidate.node);
-    const contentHash = stringOf(candidate.node.properties.contentHash);
-    const text = stringOf(candidate.node.properties.text);
-    const locator = stringOf(candidate.node.properties.locator);
+    const { evidenceId, contentHash, text, locator } = candidate;
     if (evidenceId === undefined || !scope.has(evidenceId) || scope.get(evidenceId) !== contentHash || text.length === 0) {
       omitted.outOfScope += 1;
       continue;
@@ -886,6 +850,108 @@ async function readCorpusPassages(
     omitted
   });
   return { payload, sourceEventIds: [...sourceEventIds].sort() };
+}
+
+async function helixCorpusCandidates(
+  client: HelixReadClient,
+  databaseName: string,
+  queryPlan: CorpusQueryPlan
+): Promise<CorpusCandidates> {
+  const extractions = await readHelixExtractionRecords(client, databaseName);
+  const latest = new Map<string, string>();
+  for (const extraction of extractions) {
+    if (extraction.extractionStatus !== "parse-failed" && extraction.extractionId !== null) {
+      latest.set(extraction.evidenceId, extraction.extractionId);
+    }
+  }
+  const candidates = new Map<string, CorpusCandidate>();
+  const add = (node: StoredHelixNode, matchedBy: "exact" | "bm25", score: number) => {
+    const passageId = node.stableKey.length > 0 ? node.stableKey : (node.engineId ?? "");
+    const evidenceId = passageEvidenceId(node);
+    const current = evidenceId === undefined ? undefined : latest.get(evidenceId);
+    if (passageId.length === 0 || node.databaseName !== databaseName ||
+      (current !== undefined && node.properties.extractionId !== current)) return;
+    addCorpusCandidate(candidates, passageId, {
+      evidenceId,
+      contentHash: stringOf(node.properties.contentHash),
+      text: stringOf(node.properties.text),
+      locator: stringOf(node.properties.locator)
+    }, matchedBy, score);
+  };
+  if (queryPlan.exact.length > 0) {
+    const exact = await readNodesContainingAny(client, {
+      label: "Passage",
+      databaseName,
+      property: "text",
+      terms: queryPlan.exact,
+      binding: "passages"
+    });
+    for (const node of exact) add(node, "exact", 0);
+  }
+  let bm25: CorpusPassagesPayload["bm25"] = queryPlan.bm25.length === 0 ? "not-run" : "ranked";
+  for (const queryText of queryPlan.bm25) {
+    try {
+      const ranked = await searchNodeTextIndex(client, {
+        label: "Passage",
+        property: "text",
+        tenantValue: databaseName,
+        queryText,
+        k: corpusPassageLimit,
+        binding: "passages",
+        properties: corpusPassageProperties,
+        ...(latest.size === 0 ? {} : { candidates: { property: "extractionId", values: [...new Set(latest.values())].sort() } })
+      });
+      for (const hit of ranked) add(hit.node, "bm25", hit.score);
+    } catch (error) {
+      if (error instanceof HelixTextIndexError && error.code === "index_not_found") {
+        bm25 = "index-unavailable";
+        break;
+      }
+      throw error;
+    }
+  }
+  return { candidates, bm25 };
+}
+
+async function verifiedCorpusCandidates(
+  searchPassages: CorpusPassageSearch,
+  queryPlan: CorpusQueryPlan
+): Promise<CorpusCandidates> {
+  const candidates = new Map<string, CorpusCandidate>();
+  const queries = [...new Set([...queryPlan.exact, ...queryPlan.bm25])];
+  for (const queryText of queries) {
+    for (const hit of await searchPassages(queryText, corpusPassageLimit)) {
+      addCorpusCandidate(candidates, hit.passageId, {
+        evidenceId: /^ev_[A-Za-z0-9_-]+$/.test(hit.evidenceId) ? hit.evidenceId : undefined,
+        contentHash: hit.contentHash,
+        text: hit.text,
+        locator: hit.locator ?? ""
+      }, "bm25", hit.score);
+      if (queryPlan.exact.some((term) => hit.text.includes(term))) candidates.get(hit.passageId)?.matchedBy.add("exact");
+    }
+  }
+  return { candidates, bm25: queries.length === 0 ? "not-run" : "ranked" };
+}
+
+function addCorpusCandidate(
+  candidates: Map<string, CorpusCandidate>,
+  passageId: string,
+  passage: Pick<CorpusCandidate, "evidenceId" | "contentHash" | "text" | "locator">,
+  matchedBy: "exact" | "bm25",
+  score: number
+): void {
+  if (passageId.length === 0) return;
+  const existing = candidates.get(passageId);
+  if (existing === undefined) {
+    candidates.set(passageId, { ...passage, matchedBy: new Set([matchedBy]), score });
+    return;
+  }
+  if (existing.evidenceId !== passage.evidenceId || existing.contentHash !== passage.contentHash ||
+    existing.text !== passage.text || existing.locator !== passage.locator) {
+    throw new Error("corpus passage changed between queries in one read");
+  }
+  existing.matchedBy.add(matchedBy);
+  existing.score = Math.max(existing.score, score);
 }
 
 function eligibleCorpusEvidence(
