@@ -37,6 +37,7 @@ import {
   type RebuildProviderByteTransferCurrentPreviewInput
 } from "../src/index.js";
 import { registerContextPackPayloadParserAuthority } from "../src/context-packs.js";
+import { registerCorpusPassagesContextPack } from "../src/investigative-specialist-tools.js";
 import { buildPrrReadModelContextPack } from "../src/prr-context-packs.js";
 import {
   createMountedProductionPromptReadbackAuthority,
@@ -620,11 +621,30 @@ async function runLivePlanner(provider: LiveMistral) {
   await blobStore.put(Buffer.from(plannerPassage));
   const derivative = createSpecialistDerivativeArtifactStore(blobStore);
   const handoffStore = Object.freeze({ put: derivative.put, get: blobStore.get.bind(blobStore) });
+  const contextPacks = createPlannerContextPacks((await ledger.readAll()).map((event) => event.id), transferEvidence);
+  registerCorpusPassagesContextPack(contextPacks, {
+    generatedAt: now(),
+    source: {
+      client: createFixtureHelixReadClient([{
+        label: "Passage",
+        row: {
+          stableKey: "passage:ev_planner_001",
+          _db: "ws_local_corpus",
+          text: plannerPassage,
+          evidenceId: "ev_planner_001",
+          contentHash: "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+        }
+      }]),
+      databaseName: "ws_local_corpus",
+      readEvents: async () => await ledger.readAll(),
+      exportableOnly: true
+    }
+  });
   const input: RunInvestigationPlannerWorkflowInput = {
     ledger,
     actor,
     now,
-    contextPacks: createPlannerContextPacks((await ledger.readAll()).map((event) => event.id), transferEvidence),
+    contextPacks,
     runtime,
     providerReadiness: liveReadiness(),
     runId: "run_investigation_001",
@@ -635,16 +655,6 @@ async function runLivePlanner(provider: LiveMistral) {
     derivativeStore: handoffStore,
     handoffStore,
     investigationId: "inv_scope_001",
-    corpusClient: createFixtureHelixReadClient([{
-      label: "Passage",
-      row: {
-        stableKey: "passage:ev_planner_001",
-        _db: "ws_local_corpus",
-        text: plannerPassage,
-        evidenceId: "ev_planner_001",
-        contentHash: "sha256:1111111111111111111111111111111111111111111111111111111111111111"
-      }
-    }]),
     scope: { kind: "investigation", refs: ["inv_scope_001"] }
   };
   const claim = (await ledger.readAll()).findLast((event): event is KnowledgeEventOf<"agent.task.orchestration.claimed"> =>

@@ -1,8 +1,21 @@
 import { createHash } from "node:crypto";
-import type { HelixReadClient } from "../../helix-contrib/src/index.js";
-import { assertAgentSecretSafeText } from "./secret-safety.js";
+import { z } from "zod";
+import {
+  HelixTextIndexError,
+  readNodesContainingAny,
+  searchNodeTextIndex,
+  type HelixReadClient,
+  type StoredHelixNode
+} from "../../helix-contrib/src/index.js";
+import type { KnowledgeEvent } from "../../ontology/src/contracts.js";
+import { containsCredentialShapedEvidenceText } from "../../ontology/src/credential-text.js";
+import { buildGovernanceProjection } from "../../ontology/src/governance-projection.js";
+import { restrictedExportTags } from "../../ontology/src/governance-policy.js";
+import { matchSourceQuote } from "../../ontology/src/knowledge-grounding.js";
+import { registerContextPackPayloadParserAuthority, type AgentContextPackJsonValue, type ContextPackRef, type ContextPackRegistry } from "./context-packs.js";
+import { assertAgentSecretSafeText, isAgentSecretSafeText } from "./secret-safety.js";
 import { investigationHarnessReadRequest } from "./investigation-harness.js";
-import { queryHelixPassages, readHelixPassageTexts, toHelixQueryReport, type HelixPassageHit } from "../../ontology/src/helix-text-query.js";
+import { queryHelixPassages, readHelixExtractionRecords, toHelixQueryReport, type HelixPassageHit } from "../../ontology/src/helix-text-query.js";
 import { evaluateLegalEscalationGate, type CitedRule } from "../../prr/src/deadlines.js";
 import { floridaAccess, floridaEnforcement, floridaExemptions, floridaOversight, auditFloridaFee } from "../../prr/src/regimes/florida.js";
 import { auditFoiaFee, foiaAccess, foiaEnforcement, foiaExemptions, foiaOversight } from "../../prr/src/regimes/foia.js";
@@ -57,33 +70,6 @@ export function bindDeterministicFeeAudit(
   if (quote === undefined) return undefined;
   const audit = packName === "florida-public-records" ? auditFloridaFee(quote) : auditFoiaFee(quote);
   return { regimeId: packName, feeAuditRef: hashAudit(audit), audit };
-}
-
-export async function corpusReadWithoutSearchTerms(input: {
-  readonly runId: string;
-  readonly taskId: string;
-  readonly databaseName: string;
-  readonly client: HelixReadClient;
-}): Promise<CorpusReadBinding> {
-  const request = investigationHarnessReadRequest({
-    toolRequestId: `toolreq_${input.runId}_corpus`,
-    residentAgentId: "agent_default",
-    taskId: input.taskId,
-    runId: input.runId,
-    databaseName: input.databaseName
-  });
-  const passages = await readHelixPassageTexts(input.client, input.databaseName);
-  const hits: HelixPassageHit[] = passages.map((passage) => ({
-    passageId: passage.passageId,
-    locator: passage.locator,
-    snippet: passage.text,
-    documentId: null,
-    evidenceId: passage.evidenceId,
-    contentHash: passage.contentHash,
-    sourceCollectionId: null,
-    agencyName: null
-  }));
-  return { harnessToolId: request.toolId, helixReportHitCount: hits.length, hits };
 }
 
 export async function bindCorpusRead(input: {
@@ -518,4 +504,451 @@ function correspondencePosture(value: unknown) {
 
 function record(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+}
+
+export const corpusPassagesContextPackId = "corpus-passages.v1";
+const corpusPassageLimit = 8;
+const corpusQueryLimit = 8;
+const corpusPassageMaxCharacters = 2_000;
+const corpusPassageTextBudgetBytes = 12_288;
+const corpusPassagesPayloadBudgetBytes = 24_576;
+const corpusPassageProperties = ["evidenceId", "sourceId", "contentHash", "extractionId", "locator"] as const;
+
+const gapKindQueries: Readonly<Record<string, string>> = Object.freeze({
+  "agreement-without-invoice": "agreement invoice payment",
+  "roster-agency-without-production": "roster agency production records",
+  "county-na-blindspots": "county not available records",
+  "missing-grounded-date": "effective date dated"
+});
+const gapKindPattern = new RegExp(`\\b(${Object.keys(gapKindQueries).join("|")})\\b`, "g");
+const agreementIdentifierPattern = /\b(?:contract|agreement|igsa|iga|mou|moa|purchase\s+order|task\s+order|po)\b[\s.:#-]*(?:no\.?|number|num\.?|#)?[\s.:#-]*([A-Za-z0-9][A-Za-z0-9./-]{2,39})/gi;
+const codedIdentifierPattern = /\b[A-Z]{2,10}-\d{2,}(?:-[A-Z0-9]+)*\b/g;
+
+export interface CorpusQueryPlan {
+  readonly exact: readonly string[];
+  readonly bm25: readonly string[];
+}
+
+export interface CorpusPassagesSource {
+  readonly client: HelixReadClient;
+  readonly databaseName: string;
+  readonly readEvents: () => Promise<readonly KnowledgeEvent[]>;
+  readonly exportableOnly: boolean;
+}
+
+const sha256Pattern = /^sha256:[a-f0-9]{64}$/;
+const corpusPassageSchema = z.object({
+  passageId: z.string().min(1).max(200),
+  evidenceId: z.string().regex(/^ev_[A-Za-z0-9_-]+$/),
+  contentHash: z.string().regex(sha256Pattern),
+  locator: z.string().max(500).optional(),
+  matchedBy: z.array(z.enum(["exact", "bm25"])).min(1).max(2),
+  textSha256: z.string().regex(sha256Pattern),
+  text: z.string().min(1).max(corpusPassageMaxCharacters)
+}).strict().superRefine((value, ctx) => {
+  if (!isAgentSecretSafeText(value.text) || containsCredentialShapedEvidenceText(value.text) ||
+    !isAgentSecretSafeText(value.passageId) || (value.locator !== undefined && !isAgentSecretSafeText(value.locator))) {
+    ctx.addIssue({ code: "custom", message: "corpus passage must be secret-safe" });
+  }
+  if (sha256Text(value.text) !== value.textSha256) {
+    ctx.addIssue({ code: "custom", message: "corpus passage text hash mismatch" });
+  }
+});
+const corpusOmittedSchema = z.object({
+  outOfScope: z.number().int().nonnegative(),
+  governance: z.number().int().nonnegative(),
+  secretRisk: z.number().int().nonnegative(),
+  overLength: z.number().int().nonnegative(),
+  budget: z.number().int().nonnegative()
+}).strict();
+const corpusPassagesPayloadSchema = z.object({
+  schemaVersion: z.literal("corpus-passages.v1"),
+  status: z.enum(["bound", "unbound"]),
+  trust: z.literal("untrusted-source-text"),
+  exportableOnly: z.boolean(),
+  queryPlan: z.object({
+    exact: z.array(z.string().min(1).max(120)).max(corpusQueryLimit),
+    bm25: z.array(z.string().min(1).max(240)).max(corpusQueryLimit)
+  }).strict(),
+  bm25: z.enum(["ranked", "index-unavailable", "not-run"]),
+  passages: z.array(corpusPassageSchema).max(corpusPassageLimit),
+  omitted: corpusOmittedSchema
+}).strict().superRefine((value, ctx) => {
+  if (value.status === "unbound" && value.passages.length > 0) {
+    ctx.addIssue({ code: "custom", message: "an unbound corpus pack carries no passages" });
+  }
+  if (new Set(value.passages.map((passage) => passage.passageId)).size !== value.passages.length) {
+    ctx.addIssue({ code: "custom", message: "corpus passages must be unique" });
+  }
+  if (value.passages.reduce((sum, passage) => sum + Buffer.byteLength(passage.text, "utf8"), 0) > corpusPassageTextBudgetBytes) {
+    ctx.addIssue({ code: "custom", message: "corpus passages exceed the text budget" });
+  }
+});
+
+export type CorpusPassagesPayload = z.infer<typeof corpusPassagesPayloadSchema>;
+export type CorpusPassage = CorpusPassagesPayload["passages"][number];
+
+export function parseCorpusPassagesPayload(payload: unknown): CorpusPassagesPayload {
+  return corpusPassagesPayloadSchema.parse(payload);
+}
+
+export function corpusPassagesFromPacks(
+  packs: readonly { readonly ref: { readonly contextPackId: string }; readonly payload: unknown }[]
+): CorpusPassagesPayload | undefined {
+  const matches = packs.filter((pack) => pack.ref.contextPackId === corpusPassagesContextPackId);
+  if (matches.length !== 1) return undefined;
+  const parsed = corpusPassagesPayloadSchema.safeParse(matches[0]!.payload);
+  return parsed.success ? parsed.data : undefined;
+}
+
+export function planCorpusQueries(
+  packs: readonly { readonly ref: { readonly contextPackId: string }; readonly payload: unknown }[]
+): CorpusQueryPlan {
+  const evidence = record(packs.find((pack) => pack.ref.contextPackId === "evidence-summary.v1")?.payload);
+  const graph = record(record(packs.find((pack) => pack.ref.contextPackId === "accepted-graph-projection.v1")?.payload)?.items);
+  const narratives = arrayOf(evidence?.items).map((item) => stringOf(record(item)?.safeNarrative));
+  const statements = arrayOf(graph?.assertions).map((item) => stringOf(record(item)?.safeStatement));
+  const entities = arrayOf(graph?.entities).map((item) => ({
+    entityId: stringOf(record(item)?.entityId),
+    label: stringOf(record(item)?.safeLabel)
+  }));
+  const objectiveTerms = entities
+    .filter((entity) => entity.entityId.startsWith("objective_"))
+    .flatMap((entity) => entity.label.length > 0
+      ? [entity.label]
+      : entity.entityId.replace(/^objective_/, "").split(/[^A-Za-z]+/).filter((word) => word.length >= 3));
+  const entityNames = entities
+    .filter((entity) => !entity.entityId.startsWith("objective_"))
+    .map((entity) => entity.label.trim())
+    .filter((label) => label.length >= 3 && label.length <= 120);
+  const sourceText = [...narratives, ...statements, ...entityNames];
+  const gapKinds = sourceText.flatMap((text) => [...text.matchAll(gapKindPattern)].map((match) => match[1]!));
+  if (narratives.some((text) => /no grounded date/i.test(text))) gapKinds.push("missing-grounded-date");
+  const identifiers = sourceText.flatMap(identifiersIn);
+  const exact = boundedQueries([...identifiers, ...entityNames], 120);
+  const bm25 = boundedQueries([
+    objectiveTerms.join(" "),
+    ...[...new Set(gapKinds)].sort().map((kind) => gapKindQueries[kind] ?? ""),
+    ...entityNames,
+    ...identifiers
+  ], 240);
+  return Object.freeze({ exact, bm25 });
+}
+
+export function registerCorpusPassagesContextPack(
+  registry: ContextPackRegistry,
+  input: { readonly generatedAt: string; readonly source?: CorpusPassagesSource | undefined }
+): void {
+  const parser = (payload: AgentContextPackJsonValue, ref?: ContextPackRef): AgentContextPackJsonValue => {
+    if (ref?.contextPackId !== corpusPassagesContextPackId) {
+      throw new Error("corpus passages payload is bound to another context pack");
+    }
+    corpusPassagesPayloadSchema.parse(payload);
+    return payload;
+  };
+  Object.defineProperty(parser, "cestusContextPackParserId", {
+    value: corpusPassagesContextPackId,
+    enumerable: false,
+    configurable: false,
+    writable: false
+  });
+  registerContextPackPayloadParserAuthority(parser);
+  registry.register({
+    descriptor: {
+      contextPackId: corpusPassagesContextPackId,
+      version: 1,
+      label: "Corpus passages",
+      maxBytes: corpusPassagesPayloadBudgetBytes,
+      requiredProvenanceKinds: ["corpus"],
+      redactionPolicy: "governance-filtered-untrusted-source-text",
+      sourceProjection: "helix-passages"
+    },
+    parsePayload: parser,
+    build: async () => {
+      const read = input.source === undefined
+        ? { payload: unboundCorpusPayload(), sourceEventIds: [] as string[] }
+        : await readCorpusPassages(registry, input.source);
+      return {
+        contextPackId: corpusPassagesContextPackId,
+        version: 1,
+        generatedAt: input.generatedAt,
+        payload: read.payload as unknown as AgentContextPackJsonValue,
+        safeSummary: read.payload.status === "bound"
+          ? `Corpus passages bound for planning: ${read.payload.passages.length}.`
+          : "No local corpus reader is bound to this planning pass.",
+        provenanceRefs: [`corpus:${read.payload.status}`, ...read.sourceEventIds.map((eventId) => `event:${eventId}`)],
+        sourceEventIds: read.sourceEventIds,
+        sizeBudgetBytes: corpusPassagesPayloadBudgetBytes
+      };
+    }
+  });
+}
+
+export interface VerifiedCorpusClaim {
+  readonly claimId: string;
+  readonly statement: string;
+  readonly passageId: string;
+  readonly evidenceId: string;
+  readonly contentHash: string;
+  readonly quote: string;
+  readonly startUtf16: number;
+  readonly endUtf16: number;
+}
+
+export function verifyCorpusClaims(
+  claims: readonly {
+    readonly claimId: string;
+    readonly statement: string;
+    readonly passageId: string;
+    readonly quote: string;
+    readonly startUtf16?: number | undefined;
+  }[],
+  corpus: CorpusPassagesPayload | undefined
+): readonly VerifiedCorpusClaim[] | undefined {
+  if (claims.length === 0) return Object.freeze([]);
+  if (corpus === undefined || corpus.status !== "bound") return undefined;
+  if (new Set(claims.map((claim) => claim.claimId)).size !== claims.length) return undefined;
+  const verified: VerifiedCorpusClaim[] = [];
+  for (const claim of claims) {
+    const passage = corpus.passages.find((candidate) => candidate.passageId === claim.passageId);
+    if (passage === undefined || sha256Text(passage.text) !== passage.textSha256) return undefined;
+    const matched = matchSourceQuote(passage.text, claim.quote, claim.startUtf16 === undefined ? undefined : { startUtf16: claim.startUtf16 });
+    if (matched === undefined || passage.text.slice(matched.startUtf16, matched.endUtf16) !== matched.quote) return undefined;
+    verified.push(Object.freeze({
+      claimId: claim.claimId,
+      statement: claim.statement,
+      passageId: passage.passageId,
+      evidenceId: passage.evidenceId,
+      contentHash: passage.contentHash,
+      quote: matched.quote,
+      startUtf16: matched.startUtf16,
+      endUtf16: matched.endUtf16
+    }));
+  }
+  return Object.freeze(verified);
+}
+
+function unboundCorpusPayload(): CorpusPassagesPayload {
+  return {
+    schemaVersion: "corpus-passages.v1",
+    status: "unbound",
+    trust: "untrusted-source-text",
+    exportableOnly: true,
+    queryPlan: { exact: [], bm25: [] },
+    bm25: "not-run",
+    passages: [],
+    omitted: { outOfScope: 0, governance: 0, secretRisk: 0, overLength: 0, budget: 0 }
+  };
+}
+
+interface CorpusCandidate {
+  readonly node: StoredHelixNode;
+  readonly matchedBy: Set<"exact" | "bm25">;
+  score: number;
+}
+
+async function readCorpusPassages(
+  registry: ContextPackRegistry,
+  source: CorpusPassagesSource
+): Promise<{ readonly payload: CorpusPassagesPayload; readonly sourceEventIds: readonly string[] }> {
+  const packs = await Promise.all(["evidence-summary.v1", "accepted-graph-projection.v1"].map(async (contextPackId) =>
+    await registry.buildResolved(contextPackId)
+  ));
+  const queryPlan = planCorpusQueries(packs);
+  const scope = new Map<string, string>();
+  for (const item of arrayOf(record(packs[0]?.payload)?.items)) {
+    const evidenceId = stringOf(record(item)?.evidenceId);
+    const contentHash = stringOf(record(item)?.contentHash);
+    if (evidenceId.length > 0 && contentHash.length > 0) scope.set(evidenceId, contentHash);
+  }
+  const events = await source.readEvents();
+  const eligible = eligibleCorpusEvidence(events, scope, source.exportableOnly);
+  const extractions = await readHelixExtractionRecords(source.client, source.databaseName);
+  const latest = new Map<string, string>();
+  for (const extraction of extractions) {
+    if (extraction.extractionStatus !== "parse-failed" && extraction.extractionId !== null) {
+      latest.set(extraction.evidenceId, extraction.extractionId);
+    }
+  }
+  const isCurrent = (node: StoredHelixNode) => {
+    const evidenceId = passageEvidenceId(node);
+    const current = evidenceId === undefined ? undefined : latest.get(evidenceId);
+    return current === undefined || node.properties.extractionId === current;
+  };
+  const candidates = new Map<string, CorpusCandidate>();
+  const add = (node: StoredHelixNode, matchedBy: "exact" | "bm25", score: number) => {
+    const passageId = node.stableKey.length > 0 ? node.stableKey : (node.engineId ?? "");
+    if (passageId.length === 0 || node.databaseName !== source.databaseName || !isCurrent(node)) return;
+    const existing = candidates.get(passageId);
+    if (existing === undefined) {
+      candidates.set(passageId, { node, matchedBy: new Set([matchedBy]), score });
+      return;
+    }
+    existing.matchedBy.add(matchedBy);
+    existing.score = Math.max(existing.score, score);
+  };
+  if (queryPlan.exact.length > 0) {
+    const exact = await readNodesContainingAny(source.client, {
+      label: "Passage",
+      databaseName: source.databaseName,
+      property: "text",
+      terms: queryPlan.exact,
+      binding: "passages"
+    });
+    for (const node of exact) add(node, "exact", 0);
+  }
+  let bm25: CorpusPassagesPayload["bm25"] = queryPlan.bm25.length === 0 ? "not-run" : "ranked";
+  for (const queryText of queryPlan.bm25) {
+    try {
+      const ranked = await searchNodeTextIndex(source.client, {
+        label: "Passage",
+        property: "text",
+        tenantValue: source.databaseName,
+        queryText,
+        k: corpusPassageLimit,
+        binding: "passages",
+        properties: corpusPassageProperties,
+        ...(latest.size === 0 ? {} : { candidates: { property: "extractionId", values: [...new Set(latest.values())].sort() } })
+      });
+      for (const hit of ranked) add(hit.node, "bm25", hit.score);
+    } catch (error) {
+      if (error instanceof HelixTextIndexError && error.code === "index_not_found") {
+        bm25 = "index-unavailable";
+        break;
+      }
+      throw error;
+    }
+  }
+  const ordered = [...candidates.entries()].sort(([leftId, left], [rightId, right]) =>
+    right.matchedBy.size - left.matchedBy.size ||
+    Number(right.matchedBy.has("exact")) - Number(left.matchedBy.has("exact")) ||
+    right.score - left.score ||
+    leftId.localeCompare(rightId)
+  );
+  const omitted = { outOfScope: 0, governance: 0, secretRisk: 0, overLength: 0, budget: 0 };
+  const passages: CorpusPassage[] = [];
+  const sourceEventIds = new Set<string>();
+  let textBytes = 0;
+  let payloadBytes = Buffer.byteLength(JSON.stringify({ queryPlan, omitted: { ...omitted, outOfScope: corpusPassagesPayloadBudgetBytes } }), "utf8") + 1_024;
+  for (const [passageId, candidate] of ordered) {
+    const evidenceId = passageEvidenceId(candidate.node);
+    const contentHash = stringOf(candidate.node.properties.contentHash);
+    const text = stringOf(candidate.node.properties.text);
+    const locator = stringOf(candidate.node.properties.locator);
+    if (evidenceId === undefined || !scope.has(evidenceId) || scope.get(evidenceId) !== contentHash || text.length === 0) {
+      omitted.outOfScope += 1;
+      continue;
+    }
+    const ingestedEventId = eligible.get(evidenceId);
+    if (ingestedEventId === undefined) {
+      omitted.governance += 1;
+      continue;
+    }
+    if (!isAgentSecretSafeText(text) || containsCredentialShapedEvidenceText(text) || !isAgentSecretSafeText(passageId) ||
+      (locator.length > 0 && !isAgentSecretSafeText(locator))) {
+      omitted.secretRisk += 1;
+      continue;
+    }
+    if (text.length > corpusPassageMaxCharacters || passageId.length > 200 || locator.length > 500) {
+      omitted.overLength += 1;
+      continue;
+    }
+    const passage: CorpusPassage = {
+      passageId,
+      evidenceId,
+      contentHash,
+      ...(locator.length === 0 ? {} : { locator }),
+      matchedBy: (["exact", "bm25"] as const).filter((kind) => candidate.matchedBy.has(kind)),
+      textSha256: sha256Text(text),
+      text
+    };
+    const bytes = Buffer.byteLength(text, "utf8");
+    const entryBytes = Buffer.byteLength(JSON.stringify(passage), "utf8") + 1;
+    if (passages.length >= corpusPassageLimit || textBytes + bytes > corpusPassageTextBudgetBytes ||
+      payloadBytes + entryBytes > corpusPassagesPayloadBudgetBytes) {
+      omitted.budget += 1;
+      continue;
+    }
+    textBytes += bytes;
+    payloadBytes += entryBytes;
+    sourceEventIds.add(ingestedEventId);
+    passages.push(passage);
+  }
+  const payload = corpusPassagesPayloadSchema.parse({
+    schemaVersion: "corpus-passages.v1",
+    status: "bound",
+    trust: "untrusted-source-text",
+    exportableOnly: source.exportableOnly,
+    queryPlan,
+    bm25,
+    passages,
+    omitted
+  });
+  return { payload, sourceEventIds: [...sourceEventIds].sort() };
+}
+
+function eligibleCorpusEvidence(
+  events: readonly KnowledgeEvent[],
+  scope: ReadonlyMap<string, string>,
+  exportableOnly: boolean
+): ReadonlyMap<string, string> {
+  const governance = buildGovernanceProjection(events);
+  const eligible = new Map<string, string>();
+  for (const [evidenceId, contentHash] of scope) {
+    const ingested = events.filter((event) => event.type === "evidence.ingested" && event.payload.evidenceId === evidenceId);
+    const original = ingested[0];
+    if (ingested.length !== 1 || original?.type !== "evidence.ingested" || original.payload.contentHash !== contentHash) continue;
+    const state = governance.evidenceGovernance.get(evidenceId);
+    if (state?.tombstoned || state?.quarantined ||
+      events.some((event) => event.type === "evidence.redaction.applied" && event.payload.evidenceId === evidenceId) ||
+      state?.currentTags.get("credential_risk")?.status === "active") continue;
+    if (exportableOnly) {
+      const tag = state?.currentTags.get("public_safe");
+      if (tag?.status !== "active" || tag.source !== "human" ||
+        !events.some((event) => event.id === tag.eventId && event.type === "evidence.governance.reviewed") ||
+        restrictedExportTags.some((restricted) => state?.currentTags.get(restricted)?.status === "active")) continue;
+    }
+    eligible.set(evidenceId, original.id);
+  }
+  return eligible;
+}
+
+function passageEvidenceId(node: StoredHelixNode): string | undefined {
+  const evidenceId = stringOf(node.properties.evidenceId) || stringOf(node.properties.sourceId);
+  return /^ev_[A-Za-z0-9_-]+$/.test(evidenceId) ? evidenceId : undefined;
+}
+
+function identifiersIn(text: string): string[] {
+  const found: string[] = [];
+  for (const match of text.matchAll(agreementIdentifierPattern)) {
+    const value = match[1]!.replace(/[./-]+$/, "");
+    if (/\d/.test(value) && value.length >= 3) found.push(value);
+  }
+  for (const match of text.matchAll(codedIdentifierPattern)) found.push(match[0]);
+  return found;
+}
+
+function boundedQueries(values: readonly string[], maxLength: number): readonly string[] {
+  const seen = new Set<string>();
+  const queries: string[] = [];
+  for (const raw of values) {
+    const value = raw.replace(/\s+/g, " ").trim();
+    if (value.length === 0 || value.length > maxLength || seen.has(value) || !isAgentSecretSafeText(value)) continue;
+    seen.add(value);
+    queries.push(value);
+    if (queries.length === corpusQueryLimit) break;
+  }
+  return Object.freeze(queries);
+}
+
+function sha256Text(text: string): `sha256:${string}` {
+  return `sha256:${createHash("sha256").update(text, "utf8").digest("hex")}`;
+}
+
+function arrayOf(value: unknown): readonly unknown[] {
+  return Array.isArray(value) ? value : [];
+}
+
+function stringOf(value: unknown): string {
+  return typeof value === "string" ? value : "";
 }

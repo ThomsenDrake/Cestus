@@ -75,6 +75,7 @@ for (const contextPackId of [
   "workspace-runtime-status.v1",
   "prr-read-model.v1",
   "jurisdiction-pack-summary.v1",
+  "corpus-passages.v1",
   "extra-context.v1"
 ]) {
   contextPackRegistry.register({

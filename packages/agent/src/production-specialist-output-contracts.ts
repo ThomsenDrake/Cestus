@@ -659,7 +659,14 @@ const investigationPlannerNextStepsOutputSchema = z.object({
     summary: investigativeText("research action summary"),
     evidenceRefs: z.array(ref).max(24)
   }).strict()).max(24).default([]),
-  contentHashRefs: z.array(hash).max(24).default([])
+  contentHashRefs: z.array(hash).max(24).default([]),
+  claims: z.array(z.object({
+    claimId: id("claim_"),
+    statement: investigativeText("investigation claim statement"),
+    passageId: ref,
+    quote: safeText("investigation claim quote", 2_000),
+    startUtf16: z.number().int().nonnegative().optional()
+  }).strict()).max(24).default([])
 }).strict();
 
 const reportBuilderPacketDraftOutputSchema = z.object({
