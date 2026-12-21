@@ -514,16 +514,20 @@ describe("untrusted specialist runner", () => {
   it.each([
     ["withholds credential-risk source text from a cloud planner run without a graph", "credential-risk"],
     ["withholds credential-shaped source text from a cloud planner run without a graph", "credential-shaped"],
-    ["sends redaction-required source text to a cloud planner run without a graph", "redaction-required"]
+    ["sends redaction-required source text to a cloud planner run without a graph", "redaction-required"],
+    ["withholds source text that matches quarantined evidence byte for byte from a cloud planner run", "quarantined-copy"],
+    ["sends source text when a matching evidence copy is not restricted", "unrestricted-copy"]
   ] as const)("%s", async (_name, sourceState) => {
     const operator = { id: "actor_sourced_operator", kind: "human" as const, label: "Sourced operator" };
     vi.stubEnv("CESTUS_AGENT_MISTRAL_MODEL", "approved-model");
     vi.stubEnv("CESTUS_AGENT_MISTRAL_API_KEY", "disposable-source-model-key");
+    const copied = sourceState === "quarantined-copy" || sourceState === "unrestricted-copy";
     const fixture = await mountedSourcedResidentFactoryFixture({
       operator,
       sourceBytes: Buffer.from(sourceState === "credential-shaped"
         ? "Synthetic vendor setup note. GITHUB_TOKEN=fixture-sensitive-value"
-        : "Synthetic vendor ledger note marker KILO for the planner.")
+        : copied ? "mounted resident sourced evidence bytes" : "Synthetic vendor ledger note marker KILO for the planner."),
+      ...(copied ? { secondEvidence: "undated" as const, secondEvidenceSameSourceBytes: true } : {})
     });
     const modelFetch = vi.fn(async () => new Response(JSON.stringify({
       choices: [{ message: { role: "assistant", content: JSON.stringify(cloudPlannerOutput(fixture.evidenceId)) } }],
@@ -546,6 +550,12 @@ describe("untrusted specialist runner", () => {
           rationale: "Synthetic redaction-required marker."
         });
       }
+      if (sourceState === "quarantined-copy") {
+        await governance.quarantineEvidence({
+          evidenceId: fixture.secondEvidenceId!, quarantineId: "quarantine_synthetic_copy", quarantinedBy: operator.id,
+          reason: "Synthetic quarantine of a duplicate upload.", lockLevel: "workflow"
+        });
+      }
       await fixture.supervision.executeSourcedInvestigation({
         taskId: fixture.plannerTaskId, runId: fixture.plannerRunId, runType: "investigation-planner",
         investigationId: "inv_sourced_factory_001"
@@ -554,7 +564,13 @@ describe("untrusted specialist runner", () => {
       const sent = String((modelFetch.mock.calls[0] as unknown as [unknown, { body: string }])[1].body);
       if (sourceState === "redaction-required") {
         expect(sent).toContain("marker KILO");
+      } else if (sourceState === "unrestricted-copy") {
+        expect(sent).toContain("mounted resident sourced evidence bytes");
+      } else if (sourceState === "quarantined-copy") {
+        expect(sent).toContain(`Evidence ${fixture.evidenceId} source text is withheld from model input.`);
+        expect(sent).not.toContain("mounted resident sourced evidence bytes");
       } else {
+        if (sourceState === "credential-risk") expect(sent).toContain("credential_risk");
         expect(sent).toContain(`Evidence ${fixture.evidenceId} source text is withheld from model input.`);
         expect(sent).not.toContain("fixture-sensitive-value");
         expect(sent).not.toContain("marker KILO");
