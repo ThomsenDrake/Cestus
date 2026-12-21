@@ -1,6 +1,7 @@
 import { join } from "node:path";
 import { FileBlobStore } from "../../ontology/src/blob-store.js";
 import { validateKnowledgeEvent } from "../../ontology/src/contracts.js";
+import { isImmutableStoredLedgerEvent } from "../../ontology/src/sqlite-event-ledger.js";
 import { mountPortableWorkspace } from "../../workspace/src/index.js";
 import type { SpecialistHandoffManifestStore } from "../../agent/src/specialist-runner-kernel.js";
 import {
@@ -681,9 +682,8 @@ async function inspectCursor(cursor: CursorState): Promise<void> {
   try {
     assertOriginCurrent(cursor);
     const rawEvents = await cursor.origin.ledger.readAll();
-    const events = normalizeLedgerEvents(rawEvents);
+    const { events, encoded } = normalizeAndEncodeLedgerEvents(rawEvents);
     assertOriginCurrent(cursor);
-    const encoded = encodeEvents(events);
     if (cursor.accepted === undefined) {
       const { snapshot, mounted } = cursor.origin;
       const artifacts = new FileBlobStore(join(mounted.derivativeRoot, "mounted-sourced-turns"));
@@ -725,7 +725,9 @@ async function inspectCursor(cursor: CursorState): Promise<void> {
     }
     if (encoded.length < cursor.accepted.length) throw authorityError();
     for (let index = 0; index < cursor.accepted.length; index += 1) {
-      if (!sameBytes(cursor.accepted[index]!, encoded[index]!)) throw authorityError();
+      if (cursor.accepted[index] !== encoded[index] && !sameBytes(cursor.accepted[index]!, encoded[index]!)) {
+        throw authorityError();
+      }
     }
     let phase = cursor.phase;
     let canonical = cursor.canonical;
@@ -1777,6 +1779,43 @@ function normalizeEventIds(value: readonly string[]): readonly string[] {
   return Object.freeze(eventIds);
 }
 
+interface NormalizedLedgerEvent {
+  readonly event: NormalizedJson;
+  readonly encoded: Uint8Array;
+}
+
+const immutableLedgerEventEncodings = new WeakMap<object, NormalizedLedgerEvent>();
+
+function normalizeAndEncodeLedgerEvents(value: unknown): {
+  readonly events: readonly NormalizedJson[];
+  readonly encoded: readonly Uint8Array[];
+} {
+  if (!Array.isArray(value)) throw authorityError();
+  const items = ledgerArrayItems(value);
+  const events: NormalizedJson[] = [];
+  const encoded: Uint8Array[] = [];
+  let prototypeHooksChecked = false;
+  for (const item of items) {
+    const immutable = isImmutableStoredLedgerEvent(item);
+    const reused = immutable ? immutableLedgerEventEncodings.get(item as object) : undefined;
+    if (reused !== undefined) {
+      if (!prototypeHooksChecked) {
+        if (hasSerializationHook(Object.prototype) || hasSerializationHook(Array.prototype)) throw authorityError();
+        prototypeHooksChecked = true;
+      }
+      events.push(reused.event);
+      encoded.push(reused.encoded);
+      continue;
+    }
+    const event = normalizeLedgerJson(item);
+    const entry = Object.freeze({ event, encoded: Buffer.from(encodeNormalizedJson(event), "utf8") });
+    if (immutable) immutableLedgerEventEncodings.set(item as object, entry);
+    events.push(entry.event);
+    encoded.push(entry.encoded);
+  }
+  return Object.freeze({ events: Object.freeze(events), encoded: Object.freeze(encoded) });
+}
+
 function normalizeLedgerEvents(value: unknown): readonly NormalizedJson[] {
   const normalized = normalizeLedgerJson(value);
   if (!Array.isArray(normalized)) throw authorityError();
@@ -1795,6 +1834,10 @@ function normalizeLedgerJson(value: unknown): NormalizedJson {
 }
 
 function normalizeLedgerArray(value: unknown[]): readonly NormalizedJson[] {
+  return Object.freeze(ledgerArrayItems(value).map((item) => normalizeLedgerJson(item)));
+}
+
+function ledgerArrayItems(value: unknown[]): readonly unknown[] {
   if (Object.getPrototypeOf(value) !== Array.prototype || Object.getOwnPropertySymbols(value).length !== 0 || hasSerializationHook(Array.prototype)) {
     throw authorityError();
   }
@@ -1805,13 +1848,13 @@ function normalizeLedgerArray(value: unknown[]): readonly NormalizedJson[] {
   const length = lengthDescriptor.value;
   const names = Object.getOwnPropertyNames(value);
   if (names.length !== length + 1 || !names.includes("length")) throw authorityError();
-  const copy: NormalizedJson[] = [];
+  const items: unknown[] = [];
   for (let index = 0; index < length; index += 1) {
     const descriptor = Object.getOwnPropertyDescriptor(value, String(index));
     if (descriptor === undefined || !("value" in descriptor)) throw authorityError();
-    copy.push(normalizeLedgerJson(descriptor.value));
+    items.push(descriptor.value);
   }
-  return Object.freeze(copy);
+  return items;
 }
 
 function normalizeLedgerRecord(value: object): Readonly<Record<string, NormalizedJson>> {
@@ -1833,14 +1876,6 @@ function hasSerializationHook(prototype: object | null): boolean {
     if (Object.getOwnPropertyDescriptor(current, "toJSON") !== undefined) return true;
   }
   return false;
-}
-
-function encodeEvents(value: readonly NormalizedJson[]): readonly Uint8Array[] {
-  const encoded: Uint8Array[] = [];
-  for (let index = 0; index < value.length; index += 1) {
-    encoded.push(Buffer.from(encodeNormalizedJson(value[index]!), "utf8"));
-  }
-  return Object.freeze(encoded);
 }
 
 function encodeNormalizedJson(value: NormalizedJson): string {
@@ -1958,7 +1993,7 @@ function sameMountedTuple(left: MountedTuple, right: MountedTuple): boolean {
 }
 
 function sameBytes(left: Uint8Array, right: Uint8Array): boolean {
-  return left.byteLength === right.byteLength && left.every((value, index) => value === right[index]);
+  return left.byteLength === right.byteLength && Buffer.compare(left, right) === 0;
 }
 
 function normalizedOwnDataRecord(value: NormalizedJson | undefined): NormalizedJsonRecord {

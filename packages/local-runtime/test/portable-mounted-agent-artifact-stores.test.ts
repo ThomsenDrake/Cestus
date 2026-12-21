@@ -1,6 +1,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import type {
   ActiveClaimReconciliationPort,
@@ -10,6 +11,7 @@ import type {
 } from "../../agent/src/wake-supervisor.js";
 import { FileBlobStore } from "../../ontology/src/blob-store.js";
 import type { KnowledgeEvent } from "../../ontology/src/contracts.js";
+import { SQLiteEventLedger } from "../../ontology/src/sqlite-event-ledger.js";
 import { hashCanonicalSpecialistHandoffJson } from "../../agent/src/specialist-handoff-manifest.js";
 import { consumeMountedSpecialistHandoffAuthorityWitness } from "../../agent/src/specialist-handoff-authority.js";
 import { createPortableWorkspace } from "../../workspace/src/index.js";
@@ -654,6 +656,40 @@ describe("portable mounted agent artifact stores", () => {
 
       await expect(result.binding.materialStore.put(Buffer.from("must-not-write", "utf8")))
         .rejects.toThrow(/cursor|ledger|authority/i);
+    }
+  });
+
+  it("rejects an in-place rewrite of an accepted SQLite ledger row after its encoding was reused", async () => {
+    const fixture = authorityFixture();
+    const ledgerPath = join(tempDir(), "rewritten-ledger.db");
+    const backing = new SQLiteEventLedger(ledgerPath);
+    const writer = new DatabaseSync(ledgerPath);
+    try {
+      for (const event of [historicalEvent(), startedEvent()]) {
+        writer.prepare(`INSERT INTO ontology_events
+          (id, type, version, stream_id, stream_sequence, context_json, payload_json)
+          VALUES (?, ?, ?, ?, ?, ?, ?)`).run(event.id, event.type, event.version, event.streamId, event.sequence,
+          JSON.stringify(event.context), JSON.stringify(event.payload));
+      }
+      Object.defineProperty(fixture.handle.ledger, "readAll", {
+        configurable: true,
+        value: async () => await backing.readAll()
+      });
+      const { result } = await issuedBinding(fixture);
+      const stored = await result.binding.materialStore.put(Buffer.from("accepted-before-rewrite", "utf8"));
+      expect(await result.binding.materialStore.get(stored.contentHash)).toEqual(Buffer.from("accepted-before-rewrite", "utf8"));
+
+      const historical = historicalEvent();
+      writer.prepare("UPDATE ontology_events SET payload_json = ? WHERE id = ?").run(
+        JSON.stringify({ ...historical.payload, title: "Rewritten historical task." }),
+        historical.id
+      );
+
+      await expect(result.binding.materialStore.put(Buffer.from("must-not-write-after-rewrite", "utf8")))
+        .rejects.toThrow(/cursor|ledger|authority/i);
+    } finally {
+      writer.close();
+      backing.close();
     }
   });
 

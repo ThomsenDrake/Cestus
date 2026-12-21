@@ -45,8 +45,49 @@ interface StoredEventRow {
   payload_json: string;
 }
 
+interface ValidatedStoredEvent {
+  readonly row: StoredEventRow;
+  readonly event: KnowledgeEvent;
+}
+
 function cloneSnapshot<T>(value: T): T {
   return structuredClone(value);
+}
+
+function sameStoredEventRow(left: StoredEventRow, right: StoredEventRow): boolean {
+  return left.id === right.id &&
+    left.type === right.type &&
+    left.version === right.version &&
+    left.stream_id === right.stream_id &&
+    left.stream_sequence === right.stream_sequence &&
+    left.context_json === right.context_json &&
+    left.payload_json === right.payload_json;
+}
+
+function storedEventRowSnapshot(row: StoredEventRow): StoredEventRow {
+  return Object.freeze({
+    id: row.id,
+    type: row.type,
+    version: row.version,
+    stream_id: row.stream_id,
+    stream_sequence: row.stream_sequence,
+    context_json: row.context_json,
+    payload_json: row.payload_json
+  });
+}
+
+const immutableStoredEvents = new WeakSet<object>();
+
+export function isImmutableStoredLedgerEvent(value: unknown): boolean {
+  return value !== null && typeof value === "object" && immutableStoredEvents.has(value);
+}
+
+function deepFreeze<T>(value: T): T {
+  if (value !== null && typeof value === "object") {
+    for (const child of Object.values(value)) deepFreeze(child);
+    Object.freeze(value);
+  }
+  return value;
 }
 
 function assertSynchronousPrecommitGuard(guard: (() => void) | undefined): void {
@@ -75,6 +116,7 @@ export function openReadOnlyEventLedger(dbPath: string): ReadOnlyEventLedger {
 
 export class SQLiteEventLedger implements PrecommitGuardedEventLedger {
   private readonly db: DatabaseSync;
+  private validatedEvents = new Map<string, ValidatedStoredEvent>();
 
   constructor(dbPath: string, options?: { readonly readOnly?: boolean }) {
     if (options?.readOnly === true) {
@@ -311,7 +353,14 @@ export class SQLiteEventLedger implements PrecommitGuardedEventLedger {
       `)
       .all() as unknown as StoredEventRow[];
 
-    return rows.map((row) => this.eventFromRow(row));
+    const validated = new Map<string, ValidatedStoredEvent>();
+    const events = rows.map((row) => {
+      const entry = this.validatedStoredEvent(row);
+      validated.set(row.id, entry);
+      return entry.event;
+    });
+    this.validatedEvents = validated;
+    return events;
   }
 
   async readKnowledgeReviewSnapshot(decisionStream: string): Promise<KnowledgeReviewSnapshot> {
@@ -409,6 +458,18 @@ export class SQLiteEventLedger implements PrecommitGuardedEventLedger {
   }
 
   private eventFromRow(row: StoredEventRow): KnowledgeEvent {
+    return cloneSnapshot(this.validatedStoredEvent(row).event);
+  }
+
+  private validatedStoredEvent(row: StoredEventRow): ValidatedStoredEvent {
+    const cached = this.validatedEvents.get(row.id);
+    if (cached !== undefined && sameStoredEventRow(cached.row, row)) return cached;
+    const entry = Object.freeze({ row: storedEventRowSnapshot(row), event: this.validateStoredRow(row) });
+    this.validatedEvents.set(row.id, entry);
+    return entry;
+  }
+
+  private validateStoredRow(row: StoredEventRow): KnowledgeEvent {
     let context: unknown;
     let payload: unknown;
 
@@ -433,7 +494,9 @@ export class SQLiteEventLedger implements PrecommitGuardedEventLedger {
       throw new Error(`Stored knowledge event ${row.id} is invalid: ${result.error.message}`);
     }
 
-    return cloneSnapshot(result.data);
+    const event = deepFreeze(cloneSnapshot(result.data));
+    immutableStoredEvents.add(event);
+    return event;
   }
 
   private isConstraintError(error: unknown): boolean {
