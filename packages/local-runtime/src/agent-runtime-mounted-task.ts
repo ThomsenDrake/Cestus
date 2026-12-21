@@ -62,7 +62,12 @@ import {
   type VerifiedResolvedContextPack
 } from "../../agent/src/index.js";
 import { registerContextPackPayloadParserAuthority } from "../../agent/src/context-packs.js";
-import { registerCorpusPassagesContextPack } from "../../agent/src/investigative-specialist-tools.js";
+import {
+  corpusPassagesFromPacks,
+  registerCorpusPassagesContextPack,
+  verifyCorpusClaims
+} from "../../agent/src/investigative-specialist-tools.js";
+import { validateProductionSpecialistProviderOutput } from "../../agent/src/production-specialist-output-contracts.js";
 import { byokModelProviders, type ByokModelProviderName } from "../../agent/src/byok-model-provider.js";
 import dispatcherDefault from "../../agent/src/domain-execution-dispatcher.js";
 import { acceptedGraphAssertionReviewDescriptor } from "../../agent/src/adapters/accepted-graph-review.js";
@@ -557,17 +562,20 @@ export class MountedResidentTaskError extends Error {
   readonly status: 400 | 404 | 409 | 503;
   readonly safeMessage: string;
   readonly allowedRepairActions: readonly string[];
+  readonly category: MountedAdvisoryFailureCategory | undefined;
 
   constructor(
     status: 400 | 404 | 409 | 503,
     safeMessage: string,
-    allowedRepairActions: readonly string[]
+    allowedRepairActions: readonly string[],
+    category?: MountedAdvisoryFailureCategory
   ) {
     super("mounted-resident-task-failed");
     this.name = "MountedResidentTaskError";
     this.status = status;
     this.safeMessage = safeMessage;
     this.allowedRepairActions = Object.freeze([...allowedRepairActions]);
+    this.category = category;
   }
 }
 
@@ -1311,11 +1319,17 @@ async function assertCurrentMountedAdvisoryTransferPreview(input: {
   throw mountedConflict("Live advisory transfer approval is missing or stale.");
 }
 
-type MountedAdvisoryFailureCategory = "approval-denied" | "approval-required" | "approval-stale" | "stale-source" | "provider-unavailable";
+export type MountedAdvisoryFailureCategory =
+  | "approval-denied"
+  | "approval-required"
+  | "approval-stale"
+  | "stale-source"
+  | "provider-unavailable"
+  | "model-output-invalid";
 
 function allowedFailureAction(category: MountedAdvisoryFailureCategory): string {
-  if (category === "stale-source") return "refresh-advisory-context-and-retry";
-  if (category === "provider-unavailable") return "retry-advisory-model-call";
+  if (category === "model-output-invalid") return "inspect-model-output";
+  if (category === "stale-source" || category === "provider-unavailable") return "queue-a-new-advisory-task";
   return "inspect-advisory-transfer";
 }
 
@@ -1373,7 +1387,7 @@ async function failMountedAdvisoryLiveAttempt(input: {
     type: "agent.specialist-run.failed", version: 1, streamId: `agent_run_${input.runId}`, context,
     payload: {
       runId: input.runId, failedAt: occurredAt, category: input.category, message: input.reason,
-      retryable: input.category !== "approval-denied", allowedActions: [allowedFailureAction(input.category)]
+      retryable: false, allowedActions: [allowedFailureAction(input.category)]
     }
   }];
   await ledger.appendBatchWithPrecommitGuard([
@@ -1383,7 +1397,7 @@ async function failMountedAdvisoryLiveAttempt(input: {
       payload: {
         taskId: started.payload.taskId, runType: started.payload.runType, attemptId: claim.payload.attemptId,
         retryGeneration: claim.payload.retryGeneration, runId: input.runId, failedAt: occurredAt,
-        category: input.category, message: input.reason, retryable: input.category !== "approval-denied",
+        category: input.category, message: input.reason, retryable: false,
         allowedActions: [allowedFailureAction(input.category)],
         relatedEventIds: runAlreadyFailed ? [started.id, priorRunFailure!.id] : [started.id]
       }
@@ -2690,19 +2704,29 @@ async function runMountedAdvisoryTaskInternal(
   const issued = await factoryIssued.acquireHandoff();
   const advisoryLabel = input.runType === "investigation-planner" ? "planner" : "PRR advice";
   const advisoryFailure = async (error: unknown): Promise<never> => {
-    const providerFailed = (await input.handle.ledger.readAll()).some((event) =>
+    const events = await input.handle.ledger.readAll();
+    const providerFailed = events.some((event) =>
       event.type === "agent.model-invocation.failed" && event.payload.runId === input.runId);
+    const outputInvalid = !providerFailed && events.some((event) =>
+      event.type === "agent.specialist-run.failed" && event.payload.runId === input.runId &&
+      event.payload.category === "model-output-invalid");
+    const category: MountedAdvisoryFailureCategory = providerFailed
+      ? "provider-unavailable"
+      : outputInvalid ? "model-output-invalid" : "stale-source";
+    const reason = providerFailed
+      ? `The ${advisoryLabel} model call failed before a handoff was recorded; queue a new ${advisoryLabel} task to try again.`
+      : outputInvalid
+        ? `The ${advisoryLabel} model output failed validation${input.runType === "investigation-planner" ? " after one repair turn" : ""}; inspect the model output and queue a new ${advisoryLabel} task.`
+        : `Mounted ${advisoryLabel} run stopped before recording a handoff; queue a new ${advisoryLabel} task.`;
     await failMountedAdvisoryLiveAttempt({
       handle: input.handle,
       now: operationNow,
       runId: input.runId,
-      category: providerFailed ? "provider-unavailable" : "stale-source",
-      reason: providerFailed
-        ? `The ${advisoryLabel} model call failed before a handoff was recorded; retry the ${advisoryLabel}.`
-        : `Mounted ${advisoryLabel} run stopped before recording a handoff; refresh its context and retry.`
+      category,
+      reason
     }).catch(() => undefined);
-    if (providerFailed) {
-      throw mountedConflict(`The ${advisoryLabel} model call failed before a handoff was recorded; retry the ${advisoryLabel}.`);
+    if (providerFailed || outputInvalid) {
+      throw new MountedResidentTaskError(409, reason, [allowedFailureAction(category)], category);
     }
     throw error;
   };
@@ -2713,6 +2737,7 @@ async function runMountedAdvisoryTaskInternal(
           return Object.freeze({
             ...prepared.commonResolution,
             investigationId: input.investigationId!,
+            retryableFailures: false,
             mountedCorpusRead: graphContext === undefined
               ? { harnessToolId: "investigation.harness.read", helixReportHitCount: 0 }
               : { harnessToolId: "helix_search_passages", helixReportHitCount: graphContext.passageHitCount }
@@ -6872,8 +6897,37 @@ function mountedInvestigationPlannerOutput(
       approvalRequirements: ["human-review" as const]
     }],
     prrDrafts: [],
-    safeNextSteps: ["Review the local plan and decide whether to create a separate task."]
+    safeNextSteps: ["Review the local plan and decide whether to create a separate task."],
+    claims: mountedPlannerCorpusClaims(contextPacks, `claim_${suffix}`)
   });
+}
+
+function mountedPlannerCorpusClaims(contextPacks: readonly VerifiedResolvedContextPack[], claimId: string) {
+  const corpus = corpusPassagesFromPacks(contextPacks);
+  if (corpus?.status !== "bound") return [];
+  for (const passage of corpus.passages) {
+    const sentences = passage.text.split(/(?<=[.!?])\s+/).map((sentence) => sentence.trim());
+    for (const quote of [...sentences, passage.text.slice(0, 120).trim()]) {
+      if (quote.length < 12 || quote.length > 300) continue;
+      const claim = {
+        claimId,
+        statement: "This corpus passage is a lead for investigator review.",
+        passageId: passage.passageId,
+        quote
+      };
+      if (verifyCorpusClaims([claim], corpus).claims.length !== 1) continue;
+      try {
+        validateProductionSpecialistProviderOutput({
+          runType: "investigation-planner",
+          value: { planSummary: "Review the corpus lead.", objectiveRefs: [], gapIds: [], taskCandidates: [], claims: [claim] }
+        });
+      } catch {
+        continue;
+      }
+      return [claim];
+    }
+  }
+  return [];
 }
 
 function mountedAdvisorySummaryIds(

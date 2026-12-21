@@ -705,6 +705,11 @@ export interface VerifiedCorpusClaim {
   readonly endUtf16: number;
 }
 
+export interface VerifiedCorpusClaims {
+  readonly claims: readonly VerifiedCorpusClaim[];
+  readonly droppedClaimCount: number;
+}
+
 export function verifyCorpusClaims(
   claims: readonly {
     readonly claimId: string;
@@ -714,17 +719,18 @@ export function verifyCorpusClaims(
     readonly startUtf16?: number | undefined;
   }[],
   corpus: CorpusPassagesPayload | undefined
-): readonly VerifiedCorpusClaim[] | undefined {
-  if (claims.length === 0) return Object.freeze([]);
-  if (corpus === undefined || corpus.status !== "bound") return undefined;
-  if (new Set(claims.map((claim) => claim.claimId)).size !== claims.length) return undefined;
+): VerifiedCorpusClaims {
   const verified: VerifiedCorpusClaim[] = [];
+  const claimIds = new Set<string>();
   for (const claim of claims) {
-    const passage = corpus.passages.find((candidate) => candidate.passageId === claim.passageId);
-    if (passage === undefined || sha256Text(passage.text) !== passage.textSha256) return undefined;
+    const passage = corpus?.status === "bound"
+      ? corpus.passages.find((candidate) => candidate.passageId === claim.passageId)
+      : undefined;
+    if (claimIds.has(claim.claimId) || passage === undefined || sha256Text(passage.text) !== passage.textSha256) continue;
     const matched = matchSourceQuote(passage.text, claim.quote, claim.startUtf16 === undefined ? undefined : { startUtf16: claim.startUtf16, exactStart: true });
     if (matched === undefined || matched.quote !== claim.quote ||
-      passage.text.slice(matched.startUtf16, matched.endUtf16) !== claim.quote) return undefined;
+      passage.text.slice(matched.startUtf16, matched.endUtf16) !== claim.quote) continue;
+    claimIds.add(claim.claimId);
     verified.push(Object.freeze({
       claimId: claim.claimId,
       statement: claim.statement,
@@ -736,7 +742,7 @@ export function verifyCorpusClaims(
       endUtf16: matched.endUtf16
     }));
   }
-  return Object.freeze(verified);
+  return Object.freeze({ claims: Object.freeze(verified), droppedClaimCount: claims.length - verified.length });
 }
 
 function unboundCorpusPayload(): CorpusPassagesPayload {

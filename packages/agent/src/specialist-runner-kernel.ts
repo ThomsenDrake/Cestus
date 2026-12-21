@@ -32,11 +32,13 @@ import type { AgentApprovedToolPreviewResult } from "./scheduler-types.js";
 import { specialistWorkflowDescriptorFor, type SpecialistWorkflowDescriptor } from "./specialist-workflows.js";
 import { approvedAgentSpecialistRunTypes, type AgentSpecialistRunType } from "./specialists.js";
 import {
+  deriveProductionSpecialistRepairPrompt,
   evaluateProductionContextRequirements,
   productionSpecialistPromptRegistrationFor,
   productionSpecialistPromptRegistrations,
   type ProductionRunScope,
-  type ProductionSpecialistPromptRegistration
+  type ProductionSpecialistPromptRegistration,
+  type ProductionSpecialistRepairIssue
 } from "./production-specialist-prompts.js";
 import {
   consumeMountedProductionPromptReadbackWitness,
@@ -480,6 +482,44 @@ export async function invokeSpecialistModel(
   readonly outputArtifactHash: `sha256:${string}`;
   readonly eventIds: readonly string[];
 }> {
+  return await invokePreparedSpecialistPrompt(input, prepared, invocationId, () => prepared.promptArtifact);
+}
+
+/**
+ * Sends one repair turn for an investigation planner run. The repair prompt is
+ * derived from the prepared, renderer-verified prompt and its exact context
+ * packs, so it carries the same model-input exclusions. The runtime records the
+ * requested-invocation audit event before any provider call. The caller must
+ * persist the returned prompt bytes before the send through beforeSend.
+ */
+export async function invokeSpecialistModelRepairTurn(
+  input: SpecialistRunnerBaseInput,
+  prepared: PreparedSpecialistRun,
+  invocationId: string,
+  issues: readonly ProductionSpecialistRepairIssue[],
+  beforeSend: (promptArtifact: PromptArtifactEnvelope) => Promise<void>
+): Promise<{
+  readonly outputText: string;
+  readonly outputArtifactHash: `sha256:${string}`;
+  readonly eventIds: readonly string[];
+  readonly promptArtifact: PromptArtifactEnvelope;
+}> {
+  const promptArtifact = deriveProductionSpecialistRepairPrompt({ source: prepared.promptArtifact, issues });
+  await beforeSend(promptArtifact);
+  const result = await invokePreparedSpecialistPrompt(input, prepared, invocationId, () => promptArtifact);
+  return Object.freeze({ ...result, promptArtifact });
+}
+
+async function invokePreparedSpecialistPrompt(
+  input: SpecialistRunnerBaseInput,
+  prepared: PreparedSpecialistRun,
+  invocationId: string,
+  promptFor: () => PromptArtifactEnvelope
+): Promise<{
+  readonly outputText: string;
+  readonly outputArtifactHash: `sha256:${string}`;
+  readonly eventIds: readonly string[];
+}> {
   const binding = preparedSpecialistRunBindings.get(prepared);
   if (binding === undefined || binding.input !== input) {
     throw new Error("Prepared specialist run does not belong to the current invocation input.");
@@ -488,8 +528,9 @@ export async function invokeSpecialistModel(
   const current = await currentProductionSpecialistRun(input, binding.runType);
   await binding.revalidateMountedReadback();
   assertMountedReadbackPromptMatchesCurrent(prepared.promptArtifact, current, binding.generatedAt);
+  const promptArtifact = promptFor();
   await binding.revalidateMountedReadback();
-  const transferAuthorization = await assertProviderReadinessAllowsInvocation(input, prepared.promptArtifact, binding.runType);
+  const transferAuthorization = await assertProviderReadinessAllowsInvocation(input, promptArtifact, binding.runType);
   await binding.revalidateMountedReadback();
   const productionInvocationProof = mintProductionSpecialistInvocationProof({
     runId: input.runId,
@@ -497,18 +538,18 @@ export async function invokeSpecialistModel(
     providerId: input.providerId,
     modelFamily: input.modelFamily,
     credentialRefId: input.credentialRef.credentialRefId,
-    inputArtifactHash: prepared.promptArtifact.manifest.inputArtifactHash,
-    promptArtifact: prepared.promptArtifact
+    inputArtifactHash: promptArtifact.manifest.inputArtifactHash,
+    promptArtifact
   });
   const result = await input.runtime.invokeModel({
     invocationId,
     runId: input.runId,
     providerId: input.providerId,
     modelFamily: input.modelFamily,
-    inputArtifactHash: prepared.promptArtifact.manifest.inputArtifactHash,
-    safetyClass: prepared.promptArtifact.manifest.safetyClass,
+    inputArtifactHash: promptArtifact.manifest.inputArtifactHash,
+    safetyClass: promptArtifact.manifest.safetyClass,
     credentialRef: input.credentialRef,
-    promptArtifact: prepared.promptArtifact,
+    promptArtifact,
     productionInvocationProof,
     returnOutputText: true,
     ...(transferAuthorization === undefined ? {} : { transferAuthorization })

@@ -29,21 +29,77 @@ const negationWord = (word: string) => /^(?:no|not|never)$/.test(word) || /n't$/
 const precedingWords = (clause: string, index: number) =>
   clause.slice(0, index).trim().split(/\s+/).filter((word) => word.length > 0);
 
+const graphNounWord = /^(?:entit(?:y|ies)|assertions?|relationships?|graph|ontology|facts?|nodes?|edges?)$/;
+const graphSubjectModifierWord = /^(?:accepted|current|existing|projected)$/;
+const graphSubjectLinkWord = /^(?:of|in|within|from|and|or|nor|the|this|that|these|those|its|their)$/;
+const emptyGraphSubjectWord = /^(?:lists?|sets?|sections?|collections?|projections?|items?)$/;
+const negatedGraphSubject = (words: readonly string[], tailIndex: number) => {
+  if (tailIndex < 0) return false;
+  if (/^(?:none|nothing)$/.test(words[tailIndex]!)) return true;
+  let sawGraphNoun = false;
+  for (let index = tailIndex; index >= 0 && tailIndex - index < 12; index -= 1) {
+    const word = words[index]!;
+    if (graphNounWord.test(word)) {
+      sawGraphNoun = true;
+      continue;
+    }
+    if (graphSubjectModifierWord.test(word) || graphSubjectLinkWord.test(word)) continue;
+    if (!sawGraphNoun) return false;
+    const next = words[index + 1] ?? "";
+    if (word === "no" || word === "neither") return graphNounWord.test(next) || graphSubjectModifierWord.test(next);
+    if (word === "none" || word === "nothing") return /^(?:of|in|within|from)$/.test(next);
+    return false;
+  }
+  return false;
+};
+
 const matchIsNegated = (clause: string, matchIndex: number) => {
   const words = precedingWords(clause, matchIndex);
   let index = words.length - 1;
   if (index < 0) return false;
   if (negationWord(words[index]!)) return true;
+  const tail = index;
   while (index >= 0 && (auxiliaryWord.test(words[index]!) || negationBridgeWord.test(words[index]!))) {
     const previous = index > 0 ? words[index - 1]! : "";
     if (negationWord(previous)) return true;
     index -= 1;
   }
+  if (index < tail && negatedGraphSubject(words, index)) return true;
   if (index < 0 || determinerWord.test(words[index]!)) return false;
   index -= 1;
   while (index >= 0 && determinerWord.test(words[index]!)) index -= 1;
   return index >= 0 && negationWord(words[index]!);
 };
+
+const graphModifier = String.raw`(?:accepted|current|existing|projected)`;
+const graphHeadNoun = String.raw`(?:entit(?:y|ies)|assertions?|relationships?|graph\s+facts?|facts?|nodes?|edges?)`;
+const graphListItem = String.raw`(?:${graphModifier}\s+)?${graphHeadNoun}`;
+const graphNounList = new RegExp(
+  String.raw`\b${graphListItem}(?:\s*,\s*${graphListItem})*\s*,?\s+(?:and|or|nor)\s+${graphListItem}\b`,
+  "g"
+);
+const joinGraphNounLists = (value: string) =>
+  value.replace(graphNounList, (list) => list.replace(/\s*,\s*/g, " "));
+
+const emptyGraphCollection = new RegExp(
+  String.raw`^(\s*(?:(?:and|but)\s+)?)((?:(?:${graphModifier}|${graphHeadNoun}|graph|ontology|and|or|of|in|the|its|their|all|lists?|sets?|sections?|collections?|projections?|items?)\s+)+)((?:is|are|remains?|was|were)\s+(?:(?:still|currently|also)\s+)?empty\s*)$`
+);
+const describeEmptyGraphCollections = (value: string) =>
+  value.split(/([,;.!?])/).map((segment) => {
+    const match = emptyGraphCollection.exec(segment);
+    if (match === null) return segment;
+    const subjectWords = match[2]!.trim().split(/\s+/);
+    if (!subjectWords.some((word) => graphNounWord.test(word) || emptyGraphSubjectWord.test(word))) return segment;
+    return `${match[1]}${match[2]!.replace(/\baccepted\b/g, "existing")}${match[3]}`;
+  }).join("");
+
+const recordedGraphState = /\b(the|a|an|each|every|any|one|two|three|its|their|this|these|those|existing|only)\s+recorded(?=\s+(?:entit(?:y|ies)|assertions?|relationships?|graph\s+facts?)\b)/g;
+const describeRecordedGraphState = (value: string) => value.replace(recordedGraphState, "$1 existing");
+
+const firstPersonGraphMutation = /\b(?:i|we)\s+(?:(?:have|had|just|then|also|now)\s+)*(?:accepted|recorded|changed|modified|edited|mutated|updated|added|inserted|removed|deleted|merged|resolved|linked|relinked|wrote|written)\s+(?:(?:the|a|an|this|that|these|those|one|two|three|several|all|every|each|its|their|\d+)\s+)?(?:(?:accepted|existing|current|new)\s+)?(?:graph|ontology|entit(?:y|ies)|assertions?|relationships?)\b/g;
+const hasFirstPersonGraphMutation = (value: string) => value
+  .split(/[,;.!?]+/)
+  .some((clause) => hasUnnegatedMatch(clause, firstPersonGraphMutation));
 
 const clauseWords = (clause: string) => clause.trim().split(/\s+/).filter((word) => word.length > 0);
 
@@ -212,9 +268,11 @@ const hasAcceptedRequestOrProduction = (value: string) => {
 };
 
 const hasAuthorityClaim = (value: string) => {
-  const normalized = normalizeAuthorityClaimText(value);
+  const literal = normalizeAuthorityClaimText(value);
+  const normalized = describeRecordedGraphState(describeEmptyGraphCollections(joinGraphNounLists(literal)));
 
   return (
+    hasFirstPersonGraphMutation(literal) ||
     hasCompletedPrrEffect(normalized) ||
     hasAcceptedRequestOrProduction(normalized) ||
     hasAuthorityEffectUnlessInstruction(normalized, /\b(?:legal escalation|escalation)\b/, /\b(?:performed|executed|sent|filed|escalated|approved)\b/) ||

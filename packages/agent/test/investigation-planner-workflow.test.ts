@@ -1328,8 +1328,10 @@ describe("investigation planner evidence engine", () => {
     ["changed case in the quote", (claim: Record<string, unknown>) => ({ ...claim, quote: "Guaranteed minimum of 450 beds per day" })],
     ["changed punctuation in the quote", (claim: Record<string, unknown>) => ({ ...claim, quote: "IGSA–24–0117 sets a guaranteed minimum" })]
   ] as const) {
-    it(`fails the whole planner output closed on a claim with ${name}`, async () => {
+    it(`drops and counts a claim with ${name} and keeps the rest of the plan`, async () => {
+      const prompts: string[] = [];
       const { ledger, runtime } = await preparedRuntime("investigation-planner", true, undefined, (prompt) => {
+        prompts.push(prompt);
         const output = oraclePlannerOutput(prompt);
         return JSON.stringify({ ...output, claims: (output.claims ?? []).map((claim) => mutate(claim)) });
       });
@@ -1344,17 +1346,153 @@ describe("investigation planner evidence engine", () => {
         })
       });
 
-      expect(result.handoff).toMatchObject({
-        status: "failed",
-        outputArtifacts: [],
-        failure: { category: "model-output-invalid", code: "investigation-planner-claim-quote-unverified" }
-      });
-      const eventTypes = (await ledger.readAll()).map((event) => event.type);
-      expect(eventTypes).toContain("agent.model-invocation.completed");
-      expect(eventTypes).toContain("agent.specialist-run.failed");
-      expect(eventTypes).not.toContain("agent.specialist-handoff.recorded");
+      expect(result.handoff).toMatchObject({ status: "ready-for-review", lifecycle: "handoff-recorded" });
+      expect(result.handoff.safeSummary).toContain("Corpus claims: 0 cited, 1 dropped");
+      expect(prompts).toHaveLength(1);
+      const plan = await readPlanArtifact(result.handoff, handoffStore);
+      expect(plan.claims).toBeUndefined();
+      expect(plan.claimAudit).toEqual({ offeredPassageCount: 1, citedClaimCount: 0, droppedClaimCount: 1 });
+      expect(plan.taskCandidates).toHaveLength(1);
     });
   }
+
+  it("keeps a verified claim, drops an invalid one, and shows both counts in the handoff", async () => {
+    const { ledger, runtime } = await preparedRuntime("investigation-planner", true, undefined, (prompt) => {
+      const output = oraclePlannerOutput(prompt);
+      const valid = output.claims![0]!;
+      return JSON.stringify({ ...output, claims: [valid, { ...valid, claimId: "claim_igsa_minimum_002", quote: "minimum of 999 beds" }] });
+    });
+    await appendPlannerEvidence(ledger, "ev_planner_001");
+    const handoffStore = createDerivativeStore();
+    const result = await runInvestigationPlannerWorkflow({
+      ...plannerWorkflowInput({ ledger, runtime, handoffStore }),
+      contextPacks: createPlannerContextPacks(false, false, (await ledger.readAll()).map((event) => event.id), {
+        client: createFixtureHelixReadClient([passageRow("passage:ev_planner_001:parse_001:0", "ev_planner_001", agreementPassage)]),
+        databaseName: "ws_local_corpus",
+        readEvents: async () => await ledger.readAll()
+      })
+    });
+
+    expect(result.handoff).toMatchObject({ status: "ready-for-review" });
+    expect(result.handoff.safeSummary).toContain("Corpus claims: 1 cited, 1 dropped");
+    const plan = await readPlanArtifact(result.handoff, handoffStore) as { claims: readonly { claimId: string }[]; claimAudit: unknown };
+    expect(plan.claims.map((claim) => claim.claimId)).toEqual(["claim_igsa_minimum_001"]);
+    expect(plan.claimAudit).toEqual({ offeredPassageCount: 1, citedClaimCount: 1, droppedClaimCount: 1 });
+  });
+
+  for (const scenario of ["claims-repaired", "claims-still-missing"] as const) {
+    it(`asks once for claims when passages were offered and none were returned: ${scenario}`, async () => {
+      const prompts: string[] = [];
+      const { ledger, runtime } = await preparedRuntime("investigation-planner", true, undefined, (prompt) => {
+        prompts.push(prompt);
+        const output = oraclePlannerOutput(prompt);
+        if (!prompt.includes("Repair turn:")) return JSON.stringify({ ...output, claims: [] });
+        return JSON.stringify(scenario === "claims-repaired" ? { repairs: [], claims: output.claims } : { repairs: [] });
+      });
+      await appendPlannerEvidence(ledger, "ev_planner_001");
+      const handoffStore = createDerivativeStore();
+      const result = await runInvestigationPlannerWorkflow({
+        ...plannerWorkflowInput({ ledger, runtime, handoffStore }),
+        contextPacks: createPlannerContextPacks(false, false, (await ledger.readAll()).map((event) => event.id), {
+          client: createFixtureHelixReadClient([passageRow("passage:ev_planner_001:parse_001:0", "ev_planner_001", agreementPassage)]),
+          databaseName: "ws_local_corpus",
+          readEvents: async () => await ledger.readAll()
+        })
+      });
+
+      expect(prompts).toHaveLength(2);
+      expect(prompts[1]!.startsWith(prompts[0]!)).toBe(true);
+      expect(prompts[1]).toContain("Field claims failed the rule: claims must include at least one claim that quotes an offered corpus passage.");
+      const sends = (await ledger.readAll()).filter((event): event is KnowledgeEventOf<"agent.model-invocation.requested"> =>
+        event.type === "agent.model-invocation.requested");
+      expect(sends.map((event) => event.payload.invocationId)).toEqual([
+        "inv_run_investigation_001_investigation_planner",
+        "inv_run_investigation_001_investigation_planner_repair"
+      ]);
+      if (scenario === "claims-repaired") {
+        expect(result.handoff).toMatchObject({ status: "ready-for-review" });
+        const plan = await readPlanArtifact(result.handoff, handoffStore) as { claims: readonly unknown[] };
+        expect(plan.claims).toHaveLength(1);
+        return;
+      }
+      expect(result.handoff).toMatchObject({
+        status: "failed",
+        failure: { category: "model-output-invalid", code: "investigation-planner-model-output-invalid" }
+      });
+    });
+  }
+
+  it("repairs only the flagged authority-claim field through a second audited send and keeps every other field", async () => {
+    const prompts: string[] = [];
+    const { ledger, runtime } = await preparedRuntime("investigation-planner", true, undefined, (prompt) => {
+      prompts.push(prompt);
+      if (prompt.includes("Repair turn:")) {
+        return JSON.stringify({ repairs: [{ path: "prioritizedGaps.0.rationale", text: "The bed minimum decides which invoices to request next." }] });
+      }
+      const output = oraclePlannerOutput(prompt);
+      return JSON.stringify({
+        ...output,
+        prioritizedGaps: output.prioritizedGaps.map((gap) => ({ ...gap, rationale: "I accepted the assertion about the bed minimum." }))
+      });
+    });
+    await appendPlannerEvidence(ledger, "ev_planner_001");
+    const handoffStore = createDerivativeStore();
+    const result = await runInvestigationPlannerWorkflow({
+      ...plannerWorkflowInput({ ledger, runtime, handoffStore }),
+      providerReadiness: cloudProviderReadinessDto(),
+      cloudModelTransfer: "audited",
+      contextPacks: createPlannerContextPacks(false, false, (await ledger.readAll()).map((event) => event.id), {
+        client: createFixtureHelixReadClient([passageRow("passage:ev_planner_001:parse_001:0", "ev_planner_001", agreementPassage)]),
+        databaseName: "ws_local_corpus",
+        readEvents: async () => await ledger.readAll()
+      })
+    });
+
+    expect(result.handoff).toMatchObject({ status: "ready-for-review", lifecycle: "handoff-recorded" });
+    expect(prompts).toHaveLength(2);
+    expect(prompts[1]).toContain("Field prioritizedGaps.0.rationale failed the rule: prioritizedGaps.0.rationale must not claim authority, an external effect, or accepted ontology truth. Previous text: \"I accepted the assertion about the bed minimum.\"");
+    const plan = await readPlanArtifact(result.handoff, handoffStore) as {
+      planSummary: string; prioritizedGaps: readonly { rationale: string }[]; claims: readonly unknown[];
+    };
+    expect(plan.prioritizedGaps[0]!.rationale).toBe("The bed minimum decides which invoices to request next.");
+    expect(plan.planSummary).toBe("Agreement IGSA-24-0117 sets the bed minimum; compare it with the invoices.");
+    expect(plan.claims).toHaveLength(1);
+    const events = await ledger.readAll();
+    const sends = events.filter((event): event is KnowledgeEventOf<"agent.model-invocation.requested"> =>
+      event.type === "agent.model-invocation.requested");
+    expect(sends).toHaveLength(2);
+    expect(sends[1]!.payload.contextPackRefs).toEqual(sends[0]!.payload.contextPackRefs);
+    expect(sends[1]!.payload.inputArtifactHash).not.toBe(sends[0]!.payload.inputArtifactHash);
+    for (const send of sends) {
+      const promptBytes = await handoffStore.get(send.payload.inputArtifactHash as `sha256:${string}`);
+      expect(sha256Bytes(promptBytes)).toBe(send.payload.inputArtifactHash);
+      const completed = events.findIndex((event) => event.type === "agent.model-invocation.completed" &&
+        event.payload.invocationId === send.payload.invocationId);
+      expect(events.indexOf(send)).toBeLessThan(completed);
+    }
+  });
+
+  it("does not repair a field that also fails a provider-error or path rule and fails as before", async () => {
+    const prompts: string[] = [];
+    const { ledger, runtime } = await preparedRuntime("investigation-planner", true, undefined, (prompt) => {
+      prompts.push(prompt);
+      const output = oraclePlannerOutput(prompt);
+      return JSON.stringify({ ...output, planSummary: "I accepted the assertion. The provider error: timeout left a note in /srv/cases/notes.txt." });
+    });
+    await appendPlannerEvidence(ledger, "ev_planner_001");
+    const handoffStore = createDerivativeStore();
+    const result = await runInvestigationPlannerWorkflow({
+      ...plannerWorkflowInput({ ledger, runtime, handoffStore }),
+      contextPacks: createPlannerContextPacks(false, false, (await ledger.readAll()).map((event) => event.id), {
+        client: createFixtureHelixReadClient([passageRow("passage:ev_planner_001:parse_001:0", "ev_planner_001", agreementPassage)]),
+        databaseName: "ws_local_corpus",
+        readEvents: async () => await ledger.readAll()
+      })
+    });
+
+    expect(prompts).toHaveLength(1);
+    expect(result.handoff).toMatchObject({ status: "failed", failure: { category: "model-output-invalid" } });
+  });
 
   it("keeps redaction-required and unreviewed passages in the planner pack but tombstoned, quarantined, credential-risk and out-of-scope passages out", async () => {
     const ledger = new InMemoryEventLedger();
@@ -1477,7 +1615,8 @@ describe("investigation planner evidence engine", () => {
   });
 
   it("sends a cloud planner prompt without a per-send approval and audits the exact prompt and pack hashes", async () => {
-    const { ledger, runtime } = await preparedRuntime();
+    const { ledger, runtime } = await preparedRuntime("investigation-planner", true, undefined, (prompt) =>
+      JSON.stringify(oraclePlannerOutput(prompt)));
     await appendPlannerEvidence(ledger, "ev_planner_001");
     const handoffStore = createDerivativeStore();
     const readiness = cloudProviderReadinessDto();

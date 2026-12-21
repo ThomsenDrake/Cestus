@@ -147,7 +147,7 @@ export async function handleAgentHttpRoute(
           return json(error.status, diagnostic(error.safeMessage, error.allowedRepairActions));
         }
         if (error instanceof MountedResidentTaskError) {
-          return json(error.status, diagnostic(error.safeMessage, error.allowedRepairActions));
+          return json(error.status, diagnostic(error.safeMessage, error.allowedRepairActions, error.category));
         }
         throw error;
       }
@@ -193,7 +193,7 @@ export async function handleAgentHttpRoute(
         }
       } catch (error) {
         if (error instanceof MountedResidentTaskError) {
-          return json(error.status, diagnostic(error.safeMessage, error.allowedRepairActions));
+          return json(error.status, diagnostic(error.safeMessage, error.allowedRepairActions, error.category));
         }
         throw error;
       }
@@ -1793,18 +1793,20 @@ function isJsonObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function diagnostic(message: string, allowedRepairActions: readonly string[]): {
+function diagnostic(message: string, allowedRepairActions: readonly string[], category?: string): {
   readonly ok: false;
   readonly diagnostic: {
     readonly message: string;
     readonly allowedRepairActions: readonly string[];
+    readonly category?: string;
   };
 } {
   return Object.freeze({
     ok: false,
     diagnostic: Object.freeze({
       message,
-      allowedRepairActions: Object.freeze([...allowedRepairActions])
+      allowedRepairActions: Object.freeze([...allowedRepairActions]),
+      ...(category === undefined ? {} : { category })
     })
   });
 }
@@ -1973,7 +1975,7 @@ function allApprovalItems(cockpit: Awaited<ReturnType<typeof approvalCockpit>>) 
 
 function approvalDecisionErrorResponse(error: unknown): LocalRuntimeResponse {
   if (error instanceof MountedResidentTaskError) {
-    return json(error.status, diagnostic(error.safeMessage, error.allowedRepairActions));
+    return json(error.status, diagnostic(error.safeMessage, error.allowedRepairActions, error.category));
   }
   if (error instanceof Error) {
     if (error.message.includes("Tool request was not found.")) {

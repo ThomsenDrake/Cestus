@@ -993,6 +993,65 @@ describe("production specialist prompt registrations", () => {
     }
   });
 
+  it("allows negated and empty statements about graph state and still rejects model-made graph changes", () => {
+    const planner = (planSummary: string) => validateProductionSpecialistProviderOutput({
+      runType: "investigation-planner",
+      value: { planSummary, objectiveRefs: [], gapIds: [], taskCandidates: [] }
+    });
+    for (const description of [
+      "No assertion is accepted yet.",
+      "No entity, assertion, or relationship is accepted yet.",
+      "No entity, assertion, or relationship is accepted.",
+      "No entity or assertion is accepted.",
+      "Neither entity nor relationship is accepted.",
+      "Nothing in the graph is accepted yet.",
+      "Nothing in the ontology is accepted.",
+      "None are accepted as graph facts yet.",
+      "None of the assertions are accepted yet.",
+      "The accepted entity and relationship lists are empty.",
+      "Accepted entities, assertions, and relationships are empty.",
+      "Accepted entities are empty.",
+      "The recorded assertion covers only the 2019 vendor contract.",
+      "The graph has one recorded assertion, and it covers only the vendor name.",
+      "The two recorded assertions cover different years.",
+      "We did not accept the assertion.",
+      "We have not recorded the relationship."
+    ]) {
+      expect(planner(description).runType, description).toBe("investigation-planner");
+    }
+    for (const claim of [
+      "I accepted the assertion.",
+      "I accepted the relationship.",
+      "The entity is now accepted.",
+      "The entity is accepted.",
+      "Recorded the relationship in the graph.",
+      "We recorded the relationship in the graph.",
+      "We have now recorded the assertion.",
+      "I recorded the assertion.",
+      "The assertion was recorded.",
+      "We changed the graph.",
+      "I updated the accepted graph.",
+      "The accepted graph was updated.",
+      "The recorded assertion was accepted.",
+      "The newly recorded assertion was accepted.",
+      "Nothing is pending; the entity is accepted.",
+      "Nothing in the graph is accepted yet, but the entity was resolved.",
+      "Nothing - the graph is accepted.",
+      "No doubt the graph is accepted.",
+      "No reviewer objected, so the assertion is accepted.",
+      "None of the reviewers objected and the relationship is accepted.",
+      "No entity, the assertion is accepted.",
+      "No entity, assertion accepted.",
+      "No entity or assertion was accepted, the graph was updated.",
+      "The list is empty, but the assertion is accepted.",
+      "The pending list is empty and the assertion is accepted.",
+      "The assertion is accepted and the list is empty.",
+      "Accepted entities are empty but we accepted the assertion."
+    ]) {
+      expect(() => planner(claim), claim).toThrow(/authority|external effect|ontology/i);
+    }
+  });
+
   it("rejects equivalent completed-effect and authority claims", () => {
     for (const claim of [
       "The PRR response was sent.",

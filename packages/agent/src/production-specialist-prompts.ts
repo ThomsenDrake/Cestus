@@ -271,6 +271,7 @@ const canonicalProductionPromptTemplateMaterial: CanonicalProductionPromptTempla
         "Keep prioritized gaps in descending urgency and bind every cited evidence, timeline, contradiction, and dependency to a verified canonical reference.",
         "Discover gaps from the corpus. Do not repeat a canned record name that the verified passages do not contain.",
         "safeNextSteps are local advisory actions only and must not claim that an external task, message, legal action, provider transfer, or graph acceptance occurred.",
+        "Describe graph context neutrally, for example: the graph projection lists no entities or relationships yet. Never say that you changed graph content or that its review status changed.",
         "Identifier patterns: taskId task_..., research actionId research_..., draftId draft_...; refs must be canonical identifiers or sha256 hashes.",
         "approvalRequirements enum choices: human-review, external-message-send, provider-byte-transfer, legal-escalation, export-or-publication.",
         "prrDrafts items are objects {\"draftId\":\"draft_context_001\",\"addressee\":\"string\",\"body\":\"string\",\"citedRuleRefs\":[],\"evidenceRefs\":[],\"status\":\"draft-for-human-review\",\"externalEffect\":\"none\"}. draftId uses the draft_ prefix. status is the literal draft-for-human-review. externalEffect is the literal none. The draft is not sent.",
@@ -419,10 +420,10 @@ const plannerCorpusPassageMaterial = Object.freeze({
     "Corpus passage": "\\u0043orpus passage"
   }),
   claimGuidance: [
-    "Optional claims items are objects {\"claimId\":\"claim_context_001\",\"statement\":\"string\",\"passageId\":\"string\",\"quote\":\"string\"}. claimId uses the claim_ prefix. Add startUtf16 only to pick among repeated quotes.",
-    "Each claim cites one corpus passage: copy passageId character-for-character from a Corpus passage block and copy quote verbatim from that passage text, as a short span that occurs exactly once in it.",
-    "Any claim whose passageId is not offered or whose quote does not match the passage text makes the whole output fail.",
-    "Claims are advisory leads for human review. They do not accept facts, merge or resolve entities, or trigger any action. Use [] when no corpus passage supports a claim."
+    "claims items are objects {\"claimId\":\"claim_context_001\",\"statement\":\"string\",\"passageId\":\"string\",\"quote\":\"string\"}. claimId uses the claim_ prefix. Add startUtf16 only to pick among repeated quotes.",
+    "When any Corpus passage block is offered, include at least one claim. Each claim cites one corpus passage: copy passageId character-for-character from a Corpus passage block and copy quote verbatim from that passage text, as a short span that occurs exactly once in it.",
+    "A claim whose passageId is not offered or whose quote does not match the passage text is dropped and counted for the reviewer. The rest of the output is kept.",
+    "Claims are advisory leads for human review. They do not accept facts, merge or resolve entities, or trigger any action. Use [] only when no Corpus passage block is offered."
   ].join("\n")
 });
 
@@ -518,6 +519,81 @@ export function renderProductionSpecialistPrompt(
       resolvedPayloadAudits: payloadAudits(resolvedContextPacks)
     },
     resolvedContextPacks
+  });
+  rendererVerifiedProductionPromptArtifacts.add(artifact);
+  return artifact;
+}
+
+export type ProductionSpecialistRepairRule = "authority-claim" | "claims-required";
+
+export interface ProductionSpecialistRepairIssue {
+  readonly path: string;
+  readonly rule: ProductionSpecialistRepairRule;
+  readonly previousText?: string;
+}
+
+const productionSpecialistRepairRules: Readonly<Record<ProductionSpecialistRepairRule, string>> = Object.freeze({
+  "authority-claim": "must not claim authority, an external effect, or accepted ontology truth",
+  "claims-required": "must include at least one claim that quotes an offered corpus passage"
+});
+
+const repairIssuePath = /^[a-zA-Z]+(?:\.(?:0|[1-9][0-9]{0,2}|[a-zA-Z]+)){0,3}$/;
+
+export function productionSpecialistRepairRuleText(rule: ProductionSpecialistRepairRule): string {
+  return productionSpecialistRepairRules[rule];
+}
+
+export function deriveProductionSpecialistRepairPrompt(input: {
+  readonly source: PromptArtifactEnvelope;
+  readonly issues: readonly ProductionSpecialistRepairIssue[];
+}): PromptArtifactEnvelope {
+  const source = input.source;
+  const production = source.manifest.production;
+  if (!isProductionSpecialistPromptArtifactRendererVerified(source) ||
+    source.manifest.runType !== "investigation-planner" ||
+    production?.schemaVersion !== "agent-production-prompt-binding.v1" ||
+    source.resolvedContextPacks === undefined) {
+    throw new Error("A repair turn requires a renderer-verified investigation planner prompt artifact");
+  }
+  if (input.issues.length === 0 || input.issues.length > 48 ||
+    new Set(input.issues.map((issue) => issue.path)).size !== input.issues.length ||
+    input.issues.some((issue) =>
+      !repairIssuePath.test(issue.path) ||
+      productionSpecialistRepairRules[issue.rule] === undefined ||
+      (issue.rule === "claims-required") !== (issue.path === "claims") ||
+      (issue.previousText !== undefined && issue.previousText.length > 10_000))) {
+    throw new Error("Repair turn issues must name bounded planner output fields and registered rules");
+  }
+  const textPaths = input.issues.filter((issue) => issue.rule === "authority-claim").map((issue) => issue.path);
+  const claimsListed = input.issues.some((issue) => issue.rule === "claims-required");
+  const section = [
+    "Repair turn: your previous JSON output was checked and only the fields listed below failed. Every other field is kept exactly as you returned it.",
+    ...input.issues.map((issue) => issue.rule === "claims-required"
+      ? `Field claims failed the rule: claims ${productionSpecialistRepairRules[issue.rule]}.`
+      : `Field ${issue.path} failed the rule: ${issue.path} ${productionSpecialistRepairRules[issue.rule]}. Previous text: ${JSON.stringify(issue.previousText ?? "")}`),
+    "Return exactly one JSON object and nothing else, shaped {\"repairs\":[{\"path\":\"<listed field>\",\"text\":\"<replacement text>\"}],\"claims\":[]}.",
+    textPaths.length === 0
+      ? "repairs is []."
+      : `repairs has one item for each of these fields and no others: ${textPaths.join(", ")}. Each replacement keeps the field's meaning as an advisory lead and describes the evidence or the plan; it never says that you, the system, or anyone accepted, recorded, resolved, sent, filed, or changed anything.`,
+    claimsListed
+      ? "claims lists at least one claim in the claims shape above, each quoting an offered corpus passage verbatim."
+      : "Omit claims."
+  ].join("\n");
+  const text = `${source.text}\n\n${section}`;
+  assertAgentSecretSafeText(text, "rendered production repair prompt");
+  const artifact = buildPromptArtifact({
+    promptTemplateId: source.manifest.promptTemplateId,
+    promptTemplateVersion: source.manifest.promptTemplateVersion,
+    generatedAt: source.manifest.generatedAt,
+    runType: source.manifest.runType,
+    safetyClass: source.manifest.safetyClass,
+    transferApprovalClass: source.manifest.transferApprovalClass,
+    contextPackRefs: source.manifest.contextPackRefs,
+    text,
+    safeSummary: `Provider-approved ${source.manifest.runType} specialist repair-turn prompt artifact.`,
+    omissions: source.manifest.omissions,
+    production: { ...production },
+    resolvedContextPacks: source.resolvedContextPacks
   });
   rendererVerifiedProductionPromptArtifacts.add(artifact);
   return artifact;

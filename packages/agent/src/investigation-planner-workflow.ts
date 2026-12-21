@@ -20,6 +20,7 @@ import {
 } from "./investigative-specialist-tools.js";
 import { investigationHarnessReadTool } from "./investigation-harness.js";
 import type { PromptArtifactEnvelope } from "./prompt-artifacts.js";
+import type { ProductionSpecialistRepairIssue } from "./production-specialist-prompts.js";
 import {
   parseLegacySpecialistWorkflowHandoff,
   type LegacySpecialistWorkflowHandoffDto,
@@ -31,6 +32,7 @@ import {
   appendSpecialistFinalOutputStep,
   governanceLockIsActive,
   invokeSpecialistModel,
+  invokeSpecialistModelRepairTurn,
   prepareSpecialistRun,
   recordAuthorityBoundSpecialistHandoff,
   writeSpecialistDerivativeArtifact,
@@ -49,6 +51,8 @@ export interface RunInvestigationPlannerWorkflowInput extends SpecialistRunnerBa
   /** Factory-injected opaque authority for one exact V2 task/run handoff lifecycle. */
   readonly handoffAuthorityWitness?: MountedSpecialistHandoffAuthorityWitness | undefined;
   readonly mountedCorpusRead?: Omit<CorpusReadBinding, "hits">;
+  /** False when a failed run cannot be retried on the same task, as in the mounted runtime. */
+  readonly retryableFailures?: boolean;
 }
 
 export interface InvestigationPlannerWorkflowDiagnostic {
@@ -146,11 +150,30 @@ export async function runInvestigationPlannerWorkflow(
   const corpusRead = corpus.status === "bound"
     ? { harnessToolId: input.mountedCorpusRead?.harnessToolId ?? investigationHarnessReadTool.toolId, helixReportHitCount: corpus.passages.length }
     : input.mountedCorpusRead!;
-  const invocation = await invokeSpecialistModel(input, prepared, invocationId);
-  const output = parseModelOutput(invocation.outputText);
-  if (output === undefined) {
+  const firstInvocation = await invokeSpecialistModel(input, prepared, invocationId);
+  const claimsRequired = corpus.status === "bound" && corpus.passages.length > 0;
+  const first = checkPlannerModelOutput(firstInvocation.outputText, claimsRequired);
+  let checked = first;
+  const invocationEventIds = [...firstInvocation.eventIds];
+  if (first.kind === "repairable" && input.providerTransferApproval === undefined) {
+    const repair = await invokeSpecialistModelRepairTurn(
+      input,
+      prepared,
+      `${invocationId}_repair`,
+      first.issues,
+      async (promptArtifact) => {
+        if (materialStore !== handoffStore) await persistRepairPrompt(materialStore, promptArtifact);
+        await persistRepairPrompt(handoffStore, promptArtifact);
+      }
+    );
+    invocationEventIds.push(...repair.eventIds);
+    checked = applyPlannerRepair(first, repair.outputText, claimsRequired);
+  }
+  const invocation = { eventIds: Object.freeze([...invocationEventIds]) };
+  if (checked.kind !== "valid") {
     return await failedModelOutputResult(input, prepared, handoffStore, sourceEventIds, invocation.eventIds);
   }
+  const output = checked.output;
   if (!investigationPlannerReferencesAreExact(input, prepared, output)) {
     return await failedPlannerReferenceResult(input, prepared, invocation.eventIds);
   }
@@ -158,10 +181,13 @@ export async function runInvestigationPlannerWorkflow(
   if (specialistOutputCrossContaminated(jurisdictionPackName(resolvedPacks), output)) {
     return await failedPlannerReferenceResult(input, prepared, invocation.eventIds);
   }
-  const claims = verifyCorpusClaims(output.claims, corpus);
-  if (claims === undefined) {
-    return await failedPlannerReferenceResult(input, prepared, invocation.eventIds, plannerClaimFailure);
-  }
+  const verifiedClaims = verifyCorpusClaims(output.claims, corpus);
+  const claims = verifiedClaims.claims;
+  const claimAudit = {
+    offeredPassageCount: corpus.status === "bound" ? corpus.passages.length : 0,
+    citedClaimCount: claims.length,
+    droppedClaimCount: verifiedClaims.droppedClaimCount
+  };
   const artifactPayload = {
     schemaVersion: "investigation-planner-handoff.v1",
     runId: input.runId,
@@ -207,6 +233,7 @@ export async function runInvestigationPlannerWorkflow(
     })) }),
     ...(output.contentHashRefs.length === 0 ? {} : { contentHashRefs: [...output.contentHashRefs] }),
     ...(claims.length === 0 ? {} : { claims: claims.map((claim) => ({ ...claim })) }),
+    ...(claimAudit.offeredPassageCount === 0 && claimAudit.droppedClaimCount === 0 ? {} : { claimAudit }),
     corpusRead: { harnessToolId: corpusRead.harnessToolId, helixReportHitCount: corpusRead.helixReportHitCount },
     sourceEventIds: [...sourceEventIds],
     contextPackRefs: prepared.contextPackRefs,
@@ -281,7 +308,9 @@ export async function runInvestigationPlannerWorkflow(
     );
   }
   const plannerGate = {
-    safeSummary: "Investigation plan, local task suggestions, and PRR draft candidates are ready for review.",
+    safeSummary: claimAudit.offeredPassageCount === 0 && claimAudit.droppedClaimCount === 0
+      ? "Investigation plan, local task suggestions, and PRR draft candidates are ready for review."
+      : `Investigation plan, local task suggestions, and PRR draft candidates are ready for review. Corpus claims: ${claimAudit.citedClaimCount} cited, ${claimAudit.droppedClaimCount} dropped because the quote or passage did not match.`,
     nextSafeActions: [{ effect: "none" }]
   };
   assertSpecialistHandoffGates(plannerGate);
@@ -786,22 +815,139 @@ function outputPersistedResult(input: {
   );
 }
 
-function parseModelOutput(outputText: string) {
+type PlannerModelOutput = Extract<ReturnType<typeof validateProductionSpecialistProviderOutput>, { readonly runType: "investigation-planner" }>["value"];
+
+type PlannerOutputCheck =
+  | { readonly kind: "valid"; readonly output: PlannerModelOutput }
+  | { readonly kind: "repairable"; readonly json: Record<string, unknown>; readonly issues: readonly ProductionSpecialistRepairIssue[] }
+  | { readonly kind: "invalid" };
+
+const authorityClaimIssue = /must not claim authority, an external effect, or accepted ontology truth$/;
+
+function checkPlannerModelOutput(outputText: string, claimsRequired: boolean): PlannerOutputCheck {
+  let json: unknown;
   try {
-    const output = validateProductionSpecialistProviderOutput({
-      runType: "investigation-planner",
-      value: JSON.parse(boundedJsonObject(outputText))
-    });
-    return output.runType === "investigation-planner" ? output.value : undefined;
+    json = JSON.parse(boundedJsonObject(outputText));
   } catch {
-    return undefined;
+    return { kind: "invalid" };
   }
+  return checkPlannerOutputValue(json, claimsRequired);
+}
+
+function checkPlannerOutputValue(json: unknown, claimsRequired: boolean): PlannerOutputCheck {
+  if (json === null || typeof json !== "object" || Array.isArray(json)) return { kind: "invalid" };
+  const record = json as Record<string, unknown>;
+  const claimsMissing = claimsRequired && (!Array.isArray(record.claims) || record.claims.length === 0);
+  const claimsIssue: readonly ProductionSpecialistRepairIssue[] = claimsMissing ? [{ path: "claims", rule: "claims-required" }] : [];
+  let output: PlannerModelOutput;
+  try {
+    const validated = validateProductionSpecialistProviderOutput({ runType: "investigation-planner", value: json });
+    if (validated.runType !== "investigation-planner") return { kind: "invalid" };
+    output = validated.value;
+  } catch (error) {
+    const issues = authorityClaimRepairIssues(record, error);
+    return issues === undefined ? { kind: "invalid" } : { kind: "repairable", json: record, issues: [...issues, ...claimsIssue] };
+  }
+  return claimsIssue.length === 0 ? { kind: "valid", output } : { kind: "repairable", json: record, issues: claimsIssue };
+}
+
+function authorityClaimRepairIssues(
+  json: Record<string, unknown>,
+  error: unknown
+): readonly ProductionSpecialistRepairIssue[] | undefined {
+  const zodIssues = (error as { readonly issues?: unknown } | null)?.issues;
+  if (!Array.isArray(zodIssues) || zodIssues.length === 0) return undefined;
+  const issues = new Map<string, ProductionSpecialistRepairIssue>();
+  for (const issue of zodIssues as readonly { readonly code?: unknown; readonly message?: unknown; readonly path?: unknown }[]) {
+    if (issue.code !== "custom" || typeof issue.message !== "string" || !authorityClaimIssue.test(issue.message) ||
+      !Array.isArray(issue.path) || issue.path.length === 0 ||
+      !issue.path.every((segment) => typeof segment === "string" || typeof segment === "number")) {
+      return undefined;
+    }
+    const segments = issue.path as readonly (string | number)[];
+    const previousText = valueAtPath(json, segments);
+    const path = segments.join(".");
+    if (typeof previousText !== "string" || path === "claims") return undefined;
+    issues.set(path, { path, rule: "authority-claim", previousText });
+  }
+  return [...issues.values()];
+}
+
+function applyPlannerRepair(
+  first: Extract<PlannerOutputCheck, { readonly kind: "repairable" }>,
+  outputText: string,
+  claimsRequired: boolean
+): PlannerOutputCheck {
+  let reply: unknown;
+  try {
+    reply = JSON.parse(boundedJsonObject(outputText));
+  } catch {
+    return { kind: "invalid" };
+  }
+  if (reply === null || typeof reply !== "object" || Array.isArray(reply)) return { kind: "invalid" };
+  const { repairs, claims, ...unknownFields } = reply as Record<string, unknown>;
+  if (Object.keys(unknownFields).length > 0 || (repairs !== undefined && !Array.isArray(repairs))) return { kind: "invalid" };
+  const textPaths = new Set(first.issues.filter((issue) => issue.rule === "authority-claim").map((issue) => issue.path));
+  const claimsListed = first.issues.some((issue) => issue.rule === "claims-required");
+  const merged = structuredClone(first.json);
+  const repaired = new Set<string>();
+  for (const item of (repairs ?? []) as readonly unknown[]) {
+    if (item === null || typeof item !== "object" || Array.isArray(item)) return { kind: "invalid" };
+    const { path, text, ...extra } = item as Record<string, unknown>;
+    if (Object.keys(extra).length > 0 || typeof path !== "string" || typeof text !== "string" ||
+      !textPaths.has(path) || repaired.has(path)) {
+      return { kind: "invalid" };
+    }
+    if (!setValueAtPath(merged, path.split("."), text)) return { kind: "invalid" };
+    repaired.add(path);
+  }
+  if (claims !== undefined) {
+    if (!claimsListed) return { kind: "invalid" };
+    merged.claims = claims;
+  }
+  const checked = checkPlannerOutputValue(merged, claimsRequired);
+  return checked.kind === "valid" ? checked : { kind: "invalid" };
+}
+
+function valueAtPath(value: unknown, path: readonly (string | number)[]): unknown {
+  let current = value;
+  for (const segment of path) {
+    if (current === null || typeof current !== "object") return undefined;
+    if (Array.isArray(current) !== (typeof segment === "number")) return undefined;
+    if (!Object.prototype.hasOwnProperty.call(current, segment)) return undefined;
+    current = (current as Record<string | number, unknown>)[segment];
+  }
+  return current;
+}
+
+function setValueAtPath(target: Record<string, unknown>, path: readonly string[], text: string): boolean {
+  let current: unknown = target;
+  for (const [index, raw] of path.entries()) {
+    const segment: string | number = Array.isArray(current) && /^(?:0|[1-9][0-9]*)$/.test(raw) ? Number(raw) : raw;
+    if (current === null || typeof current !== "object" || !Object.prototype.hasOwnProperty.call(current, segment)) return false;
+    const container = current as Record<string | number, unknown>;
+    if (index === path.length - 1) {
+      if (typeof container[segment] !== "string") return false;
+      container[segment] = text;
+      return true;
+    }
+    current = container[segment];
+  }
+  return false;
+}
+
+async function persistRepairPrompt(store: SpecialistHandoffManifestStore, promptArtifact: PromptArtifactEnvelope): Promise<void> {
+  await writeAndReadExact(
+    store,
+    promptArtifact.manifest.inputArtifactHash as `sha256:${string}`,
+    canonicalPromptArtifactBytes(promptArtifact)
+  );
 }
 
 function investigationPlannerReferencesAreExact(
   input: RunInvestigationPlannerWorkflowInput,
   prepared: PreparedSpecialistRun,
-  output: NonNullable<ReturnType<typeof parseModelOutput>>
+  output: PlannerModelOutput
 ): boolean {
   const resolved = prepared.promptArtifact.resolvedContextPacks ?? [];
   const contextRefs = new Set<string>([input.taskId, input.investigationId ?? ""]);
@@ -892,16 +1038,6 @@ const plannerReferenceFailure: PlannerFailureReason = Object.freeze({
   failureSummary: "Planner references did not match the selected resolved context."
 });
 
-const plannerClaimFailure: PlannerFailureReason = Object.freeze({
-  message: "Investigation planner claims did not quote an offered corpus passage verbatim.",
-  allowedAction: "retry with claims quoted verbatim from offered corpus passages",
-  safeSummary: "Investigation planning returned a claim whose quote could not be verified.",
-  actionSuffix: "retry_claim_quotes",
-  label: "Retry with verbatim corpus passage quotes",
-  code: "investigation-planner-claim-quote-unverified",
-  failureSummary: "A planner claim quote did not match its cited corpus passage."
-});
-
 async function failedPlannerReferenceResult(
   input: RunInvestigationPlannerWorkflowInput,
   prepared: PreparedSpecialistRun,
@@ -915,8 +1051,8 @@ async function failedPlannerReferenceResult(
     runId: input.runId,
     category: "model-output-invalid",
     message: reason.message,
-    retryable: true,
-    allowedActions: [reason.allowedAction],
+    retryable: input.retryableFailures !== false,
+    allowedActions: [input.retryableFailures === false ? "inspect-model-output" : reason.allowedAction],
     ...(invocationEventIds.at(-1) === undefined ? {} : { causationId: invocationEventIds.at(-1) })
   });
   const handoff = parseLegacySpecialistWorkflowHandoff({
@@ -933,17 +1069,12 @@ async function failedPlannerReferenceResult(
     outputArtifacts: [],
     toolRequestIds: [],
     approvalRequirements: [],
-    nextSafeActions: [{
-      actionId: `action_${input.runId}_${reason.actionSuffix}`,
-      label: reason.label,
-      kind: "retry",
-      effect: "none"
-    }],
+    nextSafeActions: [failureNextAction(input, reason.actionSuffix, reason.label)],
     failure: {
       category: "model-output-invalid",
       code: reason.code,
       safeSummary: reason.failureSummary,
-      retryable: true
+      retryable: input.retryableFailures !== false
     }
   });
   return resultWithLegacyHandoff(handoff, [...invocationEventIds, failed.id]);
@@ -964,17 +1095,12 @@ async function failedModelOutputResult(
     outputArtifacts: [],
     toolRequestIds: [],
     approvalRequirements: [],
-    nextSafeActions: [{
-      actionId: `action_${input.runId}_retry_model`,
-      label: "Retry investigation planner model output",
-      kind: "retry",
-      effect: "none"
-    }],
+    nextSafeActions: [failureNextAction(input, "retry_model", "Retry investigation planner model output")],
     failure: {
       category: "model-output-invalid",
       code: "investigation-planner-model-output-invalid",
       safeSummary: "Model output failed investigation planner schema validation.",
-      retryable: true
+      retryable: input.retryableFailures !== false
     },
     sourceEventIds,
     relatedEventIds: uniqueStrings(invocationEventIds)
@@ -985,6 +1111,16 @@ async function failedModelOutputResult(
     material,
     eventIds: invocationEventIds
   });
+}
+
+function failureNextAction(
+  input: RunInvestigationPlannerWorkflowInput,
+  retrySuffix: string,
+  retryLabel: string
+): { readonly actionId: string; readonly label: string; readonly kind: "retry" | "inspect"; readonly effect: "none" } {
+  return input.retryableFailures === false
+    ? { actionId: `action_${input.runId}_inspect_model_output`, label: "Inspect the investigation planner model output", kind: "inspect", effect: "none" }
+    : { actionId: `action_${input.runId}_${retrySuffix}`, label: retryLabel, kind: "retry", effect: "none" };
 }
 
 async function failedDerivativeArtifactResult(
