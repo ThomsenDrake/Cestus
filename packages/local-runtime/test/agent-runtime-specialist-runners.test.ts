@@ -474,6 +474,60 @@ describe("untrusted specialist runner", () => {
   }, mountedSourcedMultiWorkflowTimeoutMs);
 
   it.each([
+    ["withholds credential-risk source text from a cloud planner run without a graph", "credential-risk"],
+    ["withholds credential-shaped source text from a cloud planner run without a graph", "credential-shaped"],
+    ["sends redaction-required source text to a cloud planner run without a graph", "redaction-required"]
+  ] as const)("%s", async (_name, sourceState) => {
+    const operator = { id: "actor_sourced_operator", kind: "human" as const, label: "Sourced operator" };
+    vi.stubEnv("CESTUS_AGENT_MISTRAL_MODEL", "approved-model");
+    vi.stubEnv("CESTUS_AGENT_MISTRAL_API_KEY", "disposable-source-model-key");
+    const fixture = await mountedSourcedResidentFactoryFixture({
+      operator,
+      sourceBytes: Buffer.from(sourceState === "credential-shaped"
+        ? "Synthetic vendor setup note. GITHUB_TOKEN=fixture-sensitive-value"
+        : "Synthetic vendor ledger note marker KILO for the planner.")
+    });
+    const modelFetch = vi.fn(async () => new Response(JSON.stringify({
+      choices: [{ message: { role: "assistant", content: JSON.stringify(cloudPlannerOutput(fixture.evidenceId)) } }],
+      usage: { prompt_tokens: 12, completion_tokens: 34 }
+    }), { status: 200 }));
+    vi.stubGlobal("fetch", modelFetch);
+    try {
+      const governance = new GovernanceService({ ledger: fixture.handle.ledger, actor: operator });
+      if (sourceState === "credential-risk") {
+        await governance.classifyEvidence({
+          evidenceId: fixture.evidenceId,
+          policy: activeGovernancePolicyRef(await fixture.handle.ledger.readAll()),
+          classifier: { actorId: operator.id, kind: "human", label: operator.label },
+          tags: [{ tag: "credential_risk", confidence: 1, rationale: "Synthetic credential-risk marker." }]
+        });
+      }
+      if (sourceState === "redaction-required") {
+        await governance.applyEvidenceRedaction({
+          evidenceId: fixture.evidenceId, redactionId: "redaction_synthetic_002", appliedBy: operator.id,
+          rationale: "Synthetic redaction-required marker."
+        });
+      }
+      await fixture.supervision.executeSourcedInvestigation({
+        taskId: fixture.plannerTaskId, runId: fixture.plannerRunId, runType: "investigation-planner",
+        investigationId: "inv_sourced_factory_001"
+      });
+      expect(modelFetch).toHaveBeenCalledTimes(1);
+      const sent = String((modelFetch.mock.calls[0] as unknown as [unknown, { body: string }])[1].body);
+      if (sourceState === "redaction-required") {
+        expect(sent).toContain("marker KILO");
+      } else {
+        expect(sent).toContain(`Evidence ${fixture.evidenceId} source text is withheld from model input.`);
+        expect(sent).not.toContain("fixture-sensitive-value");
+        expect(sent).not.toContain("marker KILO");
+      }
+    } finally {
+      vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
+    }
+  }, mountedSourcedMultiWorkflowTimeoutMs);
+
+  it.each([
     ["sends an unreviewed passage to a cloud planner run without a per-send approval", "unreviewed"],
     ["sends a redaction-required passage to a cloud planner run without a per-send approval", "redaction-required"],
     ["refuses a cloud planner run over credential-risk evidence before any send", "credential-risk"]
@@ -1507,6 +1561,14 @@ describe("untrusted specialist runner", () => {
           })
         });
         expect(planner.status, planner.body).toBe(409);
+        const plannerEvents = (await fixture.handle.ledger.readAll()).filter(event =>
+          "runId" in event.payload && event.payload.runId === fixture.plannerRunId);
+        expect(plannerEvents.map(event => event.type)).toEqual(expect.arrayContaining([
+          "agent.model-invocation.requested", "agent.model-invocation.failed", "agent.specialist-run.failed"
+        ]));
+        expect(plannerEvents.map(event => event.type)).not.toContain("agent.tool.requested");
+        expect(plannerEvents.find(event => event.type === "agent.specialist-run.failed")?.payload)
+          .toMatchObject({ category: "provider-unavailable", retryable: true });
       }
     } finally {
       await firstHandler.close();
@@ -4132,6 +4194,29 @@ function mountedSourcedArtifactSnapshot(handle: LocalRuntimeHandle): readonly st
     visit(root, label);
   }
   return Object.freeze(files.sort());
+}
+
+function cloudPlannerOutput(evidenceId: string) {
+  return {
+    planSummary: "Review the evidence-bound investigation gap and decide the next local task.",
+    objectiveRefs: ["inv_sourced_factory_001"],
+    gapIds: ["gap_sourced_factory_planner"],
+    prioritizedGaps: [{
+      gapId: "gap_sourced_factory_planner", priority: "high", linkedEvidenceRefs: [evidenceId],
+      timelineRefs: [], contradictionRefs: [],
+      rationale: "The selected evidence leaves a bounded question for investigator review.",
+      dependencyRefs: ["inv_sourced_factory_001"]
+    }],
+    taskCandidates: [{
+      taskId: "task_candidate_sourced_factory_planner",
+      summary: "Review the selected evidence and document the remaining investigation gap.",
+      priorityRationale: "This local review preserves provenance before any later action.",
+      linkedRefs: ["inv_sourced_factory_001", "gap_sourced_factory_planner"],
+      approvalRequirements: ["human-review"]
+    }],
+    prrDrafts: [],
+    safeNextSteps: ["Review the local plan and decide whether to create a separate task."]
+  };
 }
 
 async function mountedPlannerCorpusFixture(options: {

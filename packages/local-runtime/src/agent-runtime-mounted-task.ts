@@ -85,6 +85,7 @@ import { FileBlobStore } from "../../ontology/src/blob-store.js";
 import { isReadableIngestionTextMediaType } from "../../ingestion/src/media-type.js";
 import { resolveJurisdictionPack } from "../../prr/src/draft-events.js";
 import { buildGovernanceProjection } from "../../ontology/src/governance-projection.js";
+import { containsCredentialShapedEvidenceText } from "../../ontology/src/credential-text.js";
 import { defaultGovernancePolicy } from "../../ontology/src/governance-policy.js";
 import { buildGraphProjection } from "../../ontology/src/graph-projection.js";
 import { matchGroundedValue, usesUSDateOrder } from "../../ontology/src/knowledge-grounding.js";
@@ -1297,8 +1298,12 @@ async function assertCurrentMountedAdvisoryTransferPreview(input: {
   throw mountedConflict("Live advisory transfer approval is missing or stale.");
 }
 
-function allowedFailureAction(category: "approval-denied" | "approval-required" | "approval-stale" | "stale-source"): string {
-  return category === "stale-source" ? "refresh-planner-corpus-and-retry" : "inspect-advisory-transfer";
+type MountedAdvisoryFailureCategory = "approval-denied" | "approval-required" | "approval-stale" | "stale-source" | "provider-unavailable";
+
+function allowedFailureAction(category: MountedAdvisoryFailureCategory): string {
+  if (category === "stale-source") return "refresh-planner-corpus-and-retry";
+  if (category === "provider-unavailable") return "retry-planner-model-call";
+  return "inspect-advisory-transfer";
 }
 
 async function failMountedAdvisoryLiveAttempt(input: {
@@ -1306,7 +1311,7 @@ async function failMountedAdvisoryLiveAttempt(input: {
   readonly now: () => string;
   readonly runId: string;
   readonly actor?: ActorRef;
-  readonly category: "approval-denied" | "approval-required" | "approval-stale" | "stale-source";
+  readonly category: MountedAdvisoryFailureCategory;
   readonly reason: string;
 }): Promise<void> {
   const ledger = input.handle.ledger;
@@ -2406,7 +2411,8 @@ async function runMountedAdvisoryTaskInternal(
     events: contextEvents,
     now: operationNow,
     graphConfigured: graphContext !== undefined,
-    graphFindings
+    graphFindings,
+    plannerModelInput: input.runType === "investigation-planner"
   });
   if (input.runType === "investigation-planner") {
     registerCorpusPassagesContextPack(contextRegistry, {
@@ -2670,13 +2676,20 @@ async function runMountedAdvisoryTaskInternal(
   }
   const issued = await factoryIssued.acquireHandoff();
   const plannerFailure = async (error: unknown): Promise<never> => {
+    const providerFailed = (await input.handle.ledger.readAll()).some((event) =>
+      event.type === "agent.model-invocation.failed" && event.payload.runId === input.runId);
     await failMountedAdvisoryLiveAttempt({
       handle: input.handle,
       now: operationNow,
       runId: input.runId,
-      category: "stale-source",
-      reason: "Mounted planner run stopped before recording a handoff; refresh the corpus and retry."
+      category: providerFailed ? "provider-unavailable" : "stale-source",
+      reason: providerFailed
+        ? "The planner model call failed before a handoff was recorded; retry the planner."
+        : "Mounted planner run stopped before recording a handoff; refresh the corpus and retry."
     }).catch(() => undefined);
+    if (providerFailed) {
+      throw mountedConflict("The planner model call failed before a handoff was recorded; retry the planner.");
+    }
     throw error;
   };
   const mounted = input.runType === "investigation-planner"
@@ -5825,16 +5838,22 @@ function sameExactStringSet(left: readonly string[], right: readonly string[]): 
 async function mountedEvidencePassageText(
   authority: { readSourceArtifact(contentHash: ContentHash): Promise<Buffer> },
   contentHash: ContentHash,
-  evidenceId: string
+  evidenceId: string,
+  withholdCredentialShapedText = false
 ): Promise<string> {
   let text = `Evidence ${evidenceId} is mounted for local triage.`;
   try {
     const decoded = (await authority.readSourceArtifact(contentHash)).toString("utf8").replace(/\u0000/g, "").replace(/\s+/g, " ").trim();
     if (decoded.length >= 8 && !decoded.includes("\uFFFD")) text = decoded.slice(0, 2_000);
+    if (withholdCredentialShapedText && containsCredentialShapedEvidenceText(text)) text = withheldModelInputText(evidenceId);
   } catch {
     text = `Evidence ${evidenceId} is mounted for local triage.`;
   }
   return text;
+}
+
+function withheldModelInputText(evidenceId: string): string {
+  return `Evidence ${evidenceId} source text is withheld from model input.`;
 }
 
 function createMountedEvidenceTriageContextRegistry(input: {
@@ -5845,8 +5864,15 @@ function createMountedEvidenceTriageContextRegistry(input: {
   readonly now: () => string;
   readonly graphConfigured?: boolean;
   readonly graphFindings?: ReadonlyMap<string, SpecialistGraphFindingSummary> | undefined;
+  readonly plannerModelInput?: boolean;
 }) {
   const registry = createContextPackRegistry();
+  const governance = input.plannerModelInput === true ? buildGovernanceProjection(input.events) : undefined;
+  const sourceTextWithheld = (evidenceId: string) => {
+    const state = governance?.evidenceGovernance.get(evidenceId);
+    return state?.tombstoned === true || state?.quarantined === true ||
+      state?.currentTags.get("credential_risk")?.status === "active";
+  };
   const investigativeScope = Object.freeze({ kind: "task" as const, id: input.taskId });
   const acceptedAssertions = acceptedGraphAssertionRows(input.events, input.evidence);
   const governanceRestrictions = mountedGovernanceRestrictionRows(input.events, input.evidence);
@@ -5936,7 +5962,9 @@ function createMountedEvidenceTriageContextRegistry(input: {
             governanceTags: Object.freeze([]),
             ...(input.graphConfigured
               ? (input.graphFindings?.get(evidenceId) === undefined ? {} : { safeNarrative: input.graphFindings.get(evidenceId)!.narrative })
-              : { safeNarrative: await mountedEvidencePassageText(input.authority, binding.contentHash, binding.evidenceId) })
+              : { safeNarrative: sourceTextWithheld(evidenceId)
+                  ? withheldModelInputText(evidenceId)
+                  : await mountedEvidencePassageText(input.authority, binding.contentHash, binding.evidenceId, input.plannerModelInput === true) })
           });
         }));
       }
