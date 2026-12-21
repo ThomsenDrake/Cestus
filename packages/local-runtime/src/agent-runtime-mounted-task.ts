@@ -1323,7 +1323,10 @@ async function failMountedAdvisoryLiveAttempt(input: {
   const projection = buildAgentProjection(events);
   const task = projection.tasks.get(started.payload.taskId);
   const run = projection.runs.get(input.runId);
-  if (task === undefined || run === undefined || run.state !== "running" ||
+  const priorRunFailure = events.findLast((event): event is KnowledgeEventOf<"agent.specialist-run.failed"> =>
+    event.type === "agent.specialist-run.failed" && event.payload.runId === input.runId);
+  const runAlreadyFailed = run?.state === "failed" && priorRunFailure !== undefined && input.category !== "approval-denied";
+  if (task === undefined || run === undefined || (run.state !== "running" && !runAlreadyFailed) ||
     (task.status !== "running" && task.status !== "waiting-for-approval")) {
     return;
   }
@@ -1350,21 +1353,23 @@ async function failMountedAdvisoryLiveAttempt(input: {
   const taskStream = events.filter((event) => event.streamId === `agent_task_${started.payload.taskId}`);
   const runStream = events.filter((event) => event.streamId === `agent_run_${input.runId}`);
   const claimStream = events.filter((event) => event.streamId === claim.streamId);
+  const runFailure: AppendableKnowledgeEvent<"agent.specialist-run.failed">[] = runAlreadyFailed ? [] : [{
+    type: "agent.specialist-run.failed", version: 1, streamId: `agent_run_${input.runId}`, context,
+    payload: {
+      runId: input.runId, failedAt: occurredAt, category: input.category, message: input.reason,
+      retryable: input.category !== "approval-denied", allowedActions: [allowedFailureAction(input.category)]
+    }
+  }];
   await ledger.appendBatchWithPrecommitGuard([
-    {
-      type: "agent.specialist-run.failed", version: 1, streamId: `agent_run_${input.runId}`, context,
-      payload: {
-        runId: input.runId, failedAt: occurredAt, category: input.category, message: input.reason,
-        retryable: input.category !== "approval-denied", allowedActions: [allowedFailureAction(input.category)]
-      }
-    },
+    ...runFailure,
     {
       type: "agent.task.orchestration.failed", version: 1, streamId: claim.streamId, context,
       payload: {
         taskId: started.payload.taskId, runType: started.payload.runType, attemptId: claim.payload.attemptId,
         retryGeneration: claim.payload.retryGeneration, runId: input.runId, failedAt: occurredAt,
         category: input.category, message: input.reason, retryable: input.category !== "approval-denied",
-        allowedActions: [allowedFailureAction(input.category)], relatedEventIds: [started.id]
+        allowedActions: [allowedFailureAction(input.category)],
+        relatedEventIds: runAlreadyFailed ? [started.id, priorRunFailure!.id] : [started.id]
       }
     },
     {
@@ -1378,7 +1383,7 @@ async function failMountedAdvisoryLiveAttempt(input: {
     decisionId: `advisory-live-failure:${input.runId}:${input.category}`,
     expectedGlobalEventCount: events.length,
     expectedNextSequences: {
-      [`agent_run_${input.runId}`]: runStream.length + 1,
+      ...(runAlreadyFailed ? {} : { [`agent_run_${input.runId}`]: runStream.length + 1 }),
       [claim.streamId]: claimStream.length + 1,
       [`agent_task_${started.payload.taskId}`]: taskStream.length + 1
     }
@@ -2516,6 +2521,9 @@ async function runMountedAdvisoryTaskInternal(
     runId: input.runId,
     allowedTaskStatuses: ["running"],
     allowedRunStates: ["running", "completed"]
+  }, {
+    evidenceIds: evidence.map((binding) => binding.evidenceId),
+    preparedEvents: contextEvents
   });
   if (issued !== undefined) {
     const materialStore = taskFencedManifestStore(issued.binding.materialStore, input.handle, input.taskId, input.runId);
@@ -5792,6 +5800,18 @@ function withheldModelInputText(evidenceId: string): string {
   return `Evidence ${evidenceId} source text is withheld from model input.`;
 }
 
+function mountedModelInputWithheldEvidence(
+  events: readonly KnowledgeEvent[],
+  evidenceIds: readonly string[]
+): Set<string> {
+  const governance = buildGovernanceProjection(events);
+  return new Set(evidenceIds.filter((evidenceId) => {
+    const state = governance.evidenceGovernance.get(evidenceId);
+    return state?.tombstoned === true || state?.quarantined === true ||
+      state?.currentTags.get("credential_risk")?.status === "active";
+  }));
+}
+
 function createMountedEvidenceTriageContextRegistry(input: {
   readonly authority: MountedTaskAuthority;
   readonly taskId: string;
@@ -5803,12 +5823,10 @@ function createMountedEvidenceTriageContextRegistry(input: {
   readonly modelInput?: boolean;
 }) {
   const registry = createContextPackRegistry();
-  const governance = input.modelInput === true ? buildGovernanceProjection(input.events) : undefined;
-  const sourceTextWithheld = (evidenceId: string) => {
-    const state = governance?.evidenceGovernance.get(evidenceId);
-    return state?.tombstoned === true || state?.quarantined === true ||
-      state?.currentTags.get("credential_risk")?.status === "active";
-  };
+  const withheld = input.modelInput === true
+    ? mountedModelInputWithheldEvidence(input.events, input.evidence.map((binding) => binding.evidenceId))
+    : new Set<string>();
+  const sourceTextWithheld = (evidenceId: string) => withheld.has(evidenceId);
   const investigativeScope = Object.freeze({ kind: "task" as const, id: input.taskId });
   const acceptedAssertions = acceptedGraphAssertionRows(input.events, input.evidence);
   const governanceRestrictions = mountedGovernanceRestrictionRows(input.events, input.evidence);
@@ -6258,9 +6276,16 @@ function revalidatingMountedLedger(
     readonly runId: string;
     readonly allowedTaskStatuses: readonly string[];
     readonly allowedRunStates: readonly string[];
+  },
+  modelInputFence?: {
+    readonly evidenceIds: readonly string[];
+    readonly preparedEvents: readonly KnowledgeEvent[];
   }
 ): EventLedger {
   const ledger = handle.ledger;
+  const preparedWithheld = modelInputFence === undefined
+    ? undefined
+    : mountedModelInputWithheldEvidence(modelInputFence.preparedEvents, modelInputFence.evidenceIds);
   return Object.freeze({
     async append(event: AppendableKnowledgeEvent, options?: AppendOptions) {
       await authority.revalidate();
@@ -6273,6 +6298,13 @@ function revalidatingMountedLedger(
             taskFence.allowedTaskStatuses,
             taskFence.allowedRunStates
           );
+      if (modelInputFence !== undefined && preparedWithheld !== undefined &&
+        event.type === "agent.model-invocation.requested") {
+        const current = mountedModelInputWithheldEvidence(fenceEvents ?? await ledger.readAll(), modelInputFence.evidenceIds);
+        if ([...current].some((evidenceId) => !preparedWithheld.has(evidenceId))) {
+          throw mountedConflict("Evidence governance changed after the model prompt was prepared; refresh the context and retry.");
+        }
+      }
       if (!hasPrecommitGuardedAppend(ledger)) {
         throw mountedConflict("Mounted execution write boundary is unavailable.");
       }

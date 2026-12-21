@@ -121,18 +121,13 @@ function mountedSpecialistReadScope(
   };
 }
 
-export function createMountedCorpusPassageSearch(input: MountedSpecialistReadInput & {
-  readonly handle: MountedSpecialistReadInput["handle"] & {
-    readonly mountedWorkspace?: {
-      readonly workspaceId: string;
-      readonly paths: { readonly derivativeRoot: string };
-    };
-  };
-  readonly evidence: readonly { evidenceId: string; contentHash: ContentHash }[];
-}): CorpusPassageSearch {
+function credentialFreeExtractionCheck(
+  handle: { readonly mountedWorkspace?: { readonly paths: { readonly derivativeRoot: string } } },
+  revalidate: () => Promise<void>
+): (events: readonly KnowledgeEvent[], evidenceId: string) => Promise<boolean> {
   const credentialFree = new Map<string, boolean>();
-  const extractionsAreCredentialFree = async (events: readonly KnowledgeEvent[], evidenceId: string) => {
-    const derivativeRoot = input.handle.mountedWorkspace?.paths.derivativeRoot;
+  return async (events, evidenceId) => {
+    const derivativeRoot = handle.mountedWorkspace?.paths.derivativeRoot;
     if (derivativeRoot === undefined) throw new Error("Specialist graph requires a mounted workspace.");
     const outputHashes = new Set(events.flatMap(event =>
       event.type === "ingestion.parse.completed" && event.payload.evidenceId === evidenceId &&
@@ -140,9 +135,9 @@ export function createMountedCorpusPassageSearch(input: MountedSpecialistReadInp
     for (const outputHash of outputHashes) {
       let safe = credentialFree.get(outputHash);
       if (safe === undefined) {
-        await input.revalidate();
+        await revalidate();
         const bytes = await new FileBlobStore(derivativeRoot).get(outputHash as ContentHash);
-        await input.revalidate();
+        await revalidate();
         const artifact = extractionArtifactSchema.parse(JSON.parse(bytes.toString("utf8")));
         safe = !containsCredentialShapedEvidenceText(artifact.text) &&
           !artifact.passages.some(passage => containsCredentialShapedEvidenceText(passage.text));
@@ -152,6 +147,18 @@ export function createMountedCorpusPassageSearch(input: MountedSpecialistReadInp
     }
     return true;
   };
+}
+
+export function createMountedCorpusPassageSearch(input: MountedSpecialistReadInput & {
+  readonly handle: MountedSpecialistReadInput["handle"] & {
+    readonly mountedWorkspace?: {
+      readonly workspaceId: string;
+      readonly paths: { readonly derivativeRoot: string };
+    };
+  };
+  readonly evidence: readonly { evidenceId: string; contentHash: ContentHash }[];
+}): CorpusPassageSearch {
+  const extractionsAreCredentialFree = credentialFreeExtractionCheck(input.handle, input.revalidate);
   return async (queryText, limit) => {
     const workspace = input.handle.mountedWorkspace;
     if (!workspace) throw new Error("Specialist graph requires a mounted workspace.");
@@ -214,7 +221,16 @@ export async function readMountedSpecialistGraph(input: {
   const policy: SpecialistEvidencePolicy = input.planner || input.modelInput === true
     ? modelInputPolicy
     : Object.freeze({ exportableOnly: input.exportableOnly, includeRedactionRequired: false });
-  const evidenceIds = eligibleSpecialistEvidence(events, input.evidence, policy);
+  const eligible = eligibleSpecialistEvidence(events, input.evidence, policy);
+  const evidenceIds: string[] = [];
+  if (policy === modelInputPolicy) {
+    const extractionsAreCredentialFree = credentialFreeExtractionCheck(input.handle, input.revalidate);
+    for (const evidenceId of eligible) {
+      if (await extractionsAreCredentialFree(events, evidenceId)) evidenceIds.push(evidenceId);
+    }
+  } else {
+    evidenceIds.push(...eligible);
+  }
   const scope = mountedSpecialistReadScope(input, workspace, events, evidenceIds, policy);
   const tools = bindSpecialistReads(scope);
   const sourced = input.runType === "timeline-builder" || input.runType === "contradiction-finder" || input.runType === "report-builder";
