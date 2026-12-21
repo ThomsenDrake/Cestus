@@ -1051,7 +1051,7 @@ describe("untrusted specialist runner", () => {
     vi.stubGlobal("fetch", modelFetch);
     const open = (actor = operator) => createLocalRuntimeHttpHandler({
       config: { ...config, http: { ...config.http, authRequired: true, authToken: token } },
-      actor, now: fixture.now, seedEvents: [],
+      actor, now: fixture.now, seedEvents: [], legacySourcedTurnApprovalForTest: true,
       residentIdentityBootstrapForTest: async ({ workspaceId }) => ({
         schemaVersion: "resident-identity-lifecycle.v1", state: "ready", residentAgentId: "agent_default",
         workspaceId, initialized: true, eventIds: [],
@@ -1616,6 +1616,283 @@ describe("untrusted specialist runner", () => {
     }
   }
 
+  async function openPolicySourcedRun(options: {
+    readonly runType: "timeline-builder" | "contradiction-finder";
+    readonly secondEvidence?: boolean;
+    readonly legacy?: boolean;
+  }) {
+    const evidenceText = "From: Parker Reed\nDate: 2026-04-02\n\nmounted resident sourced evidence bytes";
+    const fixture = await mountedSourcedResidentFactoryFixture({
+      ontologyReviewEvidence: true, mediaType: "text/plain", sourceBytes: Buffer.from(evidenceText, "utf8"),
+      ...(options.secondEvidence === true ? { secondEvidence: "undated", contradictionIncludesSecondEvidence: true } : {})
+    });
+    const operator = { id: "actor_sourced_operator", kind: "human" as const, label: "Sourced operator" };
+    const token = "disposable-sourced-policy-operator-token";
+    vi.stubEnv("CESTUS_AGENT_OPENROUTER_MODEL", "approved-model");
+    vi.stubEnv("CESTUS_AGENT_OPENROUTER_API_KEY", "disposable-source-model-key");
+    const modelFetch = vi.fn(async (_url: unknown, init: RequestInit) => {
+      const body = JSON.parse(String(init.body));
+      const packet = JSON.parse(body.messages.find((message: { role: string }) => message.role === "user").content);
+      if (packet.graphReview !== undefined) {
+        return new Response(JSON.stringify({ choices: [{ message: {
+          role: "assistant", content: "The operator accepted one sourced assertion."
+        } }] }));
+      }
+      const choice = packet.choices.find((entry: { evidenceId: string }) => entry.evidenceId === fixture.evidenceId);
+      return new Response(JSON.stringify({ choices: [{ message: {
+        role: "assistant", content: "Please review this source.",
+        tool_calls: [{ id: "call_sourced_review", type: "function", function: {
+          name: "select_graph_review_target",
+          arguments: JSON.stringify({ choiceId: choice.id, ...(choice.action === "propose" ? { assertion: {
+            subjectRef: "Parker Reed", predicate: "has-reviewed-record", object: true, confidence: 0.8,
+            grounding: { claimKind: "reported-statement", sourceActor: "Parker Reed", asOfDate: "2026-04-02",
+              quote: "mounted resident sourced evidence bytes" }
+          } } : {}) })
+        } }]
+      } }] }));
+    });
+    vi.stubGlobal("fetch", modelFetch);
+    const open = (legacy = options.legacy === true) => createLocalRuntimeHttpHandler({
+      config: { ...fixture.handle.config, http: { ...fixture.handle.config.http, authRequired: true, authToken: token } },
+      actor: operator, now: fixture.now, seedEvents: [],
+      ...(legacy ? { legacySourcedTurnApprovalForTest: true } : {}),
+      residentIdentityBootstrapForTest: async ({ workspaceId }) => ({
+        schemaVersion: "resident-identity-lifecycle.v1", state: "ready", residentAgentId: "agent_default",
+        workspaceId, initialized: true, eventIds: [],
+        safeMessage: "Resident identity is ready.", allowedRepairActions: []
+      })
+    });
+    const headers = { authorization: `Bearer ${token}` };
+    const taskId = options.runType === "timeline-builder" ? fixture.timelineTaskId : fixture.contradictionTaskId;
+    const runId = options.runType === "timeline-builder" ? fixture.timelineRunId : fixture.contradictionRunId;
+    const evidenceIds = options.secondEvidence === true ? [fixture.evidenceId, fixture.secondEvidenceId!] : [fixture.evidenceId];
+    const start = async (handler: ReturnType<typeof open>) => await handler({
+      method: "POST", url: `/api/agent/tasks/${taskId}/sourced-investigation`, headers,
+      body: JSON.stringify({ runId, runType: options.runType, evidenceIds })
+    });
+    return { fixture, operator, modelFetch, open, headers, taskId, runId, start };
+  }
+
+  async function expectAuditedPolicySend(
+    fixture: Awaited<ReturnType<typeof mountedSourcedResidentFactoryFixture>>,
+    request: KnowledgeEventOf<"agent.tool.requested">,
+    sentBody: string
+  ) {
+    const events = await fixture.handle.ledger.readAll();
+    const stream = events.filter(event => event.streamId === request.streamId);
+    expect(stream.map(event => event.type)).toEqual(["agent.tool.requested", "agent.tool.policy-authorized.v1"]);
+    const authorization = stream[1];
+    if (authorization?.type !== "agent.tool.policy-authorized.v1") throw new Error("Expected a policy authorization.");
+    expect(authorization.context.actor).toMatchObject({ id: "agent_default", kind: "agent" });
+    expect(authorization.payload).toMatchObject({
+      toolRequestId: request.payload.toolRequestId, operatorId: "actor_sourced_operator",
+      authorizedPreviewHash: request.payload.previewHash, packetHash: request.payload.inputArtifactHashes?.[0],
+      approvalClass: "provider-byte-transfer", policyRef: "model-input-policy:drake:2026-12-21"
+    });
+    const invocation = events.find((event): event is KnowledgeEventOf<"agent.model-invocation.requested"> =>
+      event.type === "agent.model-invocation.requested" && event.context.causationId === authorization.id);
+    if (invocation === undefined) throw new Error("Expected an audit record before the send.");
+    const completed = events.find(event => event.type === "agent.model-invocation.completed" &&
+      event.context.causationId === invocation.id);
+    expect(events.indexOf(invocation)).toBeLessThan(events.indexOf(completed!));
+    expect(invocation.payload).toMatchObject({ providerId: "provider_openrouter", modelFamily: "approved-model", runId: request.payload.runId });
+    const packet = await new FileBlobStore(join(fixture.handle.mountedWorkspace!.paths.derivativeRoot, "mounted-sourced-turns"))
+      .get(authorization.payload.packetHash as `sha256:${string}`);
+    expect(`sha256:${createHash("sha256").update(packet).digest("hex")}`).toBe(authorization.payload.packetHash);
+    const { turn } = JSON.parse(packet.toString("utf8")) as { turn: { messages: { content: string }[]; tools: unknown[] } };
+    expect(`sha256:${createHash("sha256").update(JSON.stringify({ messages: turn.messages, tools: turn.tools })).digest("hex")}`)
+      .toBe(invocation.payload.inputArtifactHash);
+    const sent = JSON.parse(sentBody) as { messages: { content: string }[] };
+    expect(sent.messages.map(message => message.content)).toEqual(turn.messages.map(message => message.content));
+    return authorization;
+  }
+
+  it.each(["timeline-builder", "contradiction-finder"] as const)(
+    "sends both %s model turns under the standing model-input policy with an audit record and no per-send approval",
+    async (runType) => {
+      const run = await openPolicySourcedRun({ runType });
+      let handler = run.open();
+      try {
+        const started = await run.start(handler);
+        expect(started.status, started.body).toBe(200);
+        expect(started.body).not.toContain("mounted resident sourced evidence bytes");
+        expect(run.modelFetch).toHaveBeenCalledTimes(1);
+        let events = await run.fixture.handle.ledger.readAll();
+        expect(events.some(event => event.type === "agent.tool.approved")).toBe(false);
+        const first = events.find((event): event is KnowledgeEventOf<"agent.tool.requested"> =>
+          event.type === "agent.tool.requested" && event.payload.runId === run.runId &&
+          event.payload.toolId === "agent.provider-byte-transfer.turn");
+        if (first === undefined) throw new Error("Expected the first sourced turn request.");
+        await expectAuditedPolicySend(run.fixture, first, String((run.modelFetch.mock.calls[0] as unknown as [unknown, { body: string }])[1].body));
+        const queue = JSON.parse((await handler({ method: "GET", url: "/api/agent/approvals", headers: run.headers })).body).queue;
+        expect(queue.pending.some((item: { toolRequestId: string }) => item.toolRequestId === first.payload.toolRequestId)).toBe(false);
+        const humanApproval = await handler({
+          method: "POST", url: `/api/agent/approvals/${first.payload.toolRequestId}/approve`, headers: run.headers,
+          body: JSON.stringify({ rationale: "Approve this exact sourced transfer.", approvedPreviewHash: first.payload.previewHash })
+        });
+        expect(humanApproval.status, humanApproval.body).toBe(409);
+        const graph = events.find(event => event.type === "agent.resident-domain.requested.v1" &&
+          event.payload.logicalLocator.runId === run.runId);
+        if (graph?.type !== "agent.resident-domain.requested.v1") throw new Error("Expected a pending graph review.");
+        expect(events.some(event => event.type === "assertion.accepted")).toBe(false);
+        expect(run.modelFetch).toHaveBeenCalledTimes(1);
+        await handler.close();
+        run.fixture.advancePastLeaseExpiry();
+        handler = run.open();
+        const graphApproval = await handler({
+          method: "POST", url: `/api/agent/approvals/${graph.payload.logicalLocator.toolRequestId}/approve`, headers: run.headers,
+          body: JSON.stringify({ approvedPreviewHash: graph.payload.previewHash, rationale: "Reviewed the selected source." })
+        });
+        expect(graphApproval.status, graphApproval.body).toBe(200);
+        expect(run.modelFetch).toHaveBeenCalledTimes(2);
+        events = await run.fixture.handle.ledger.readAll();
+        expect(events.filter(event => event.type === "agent.resident-domain.human-approved.v1")).toHaveLength(1);
+        const graphCompleted = events.find(event => event.type === "agent.resident-domain.completed.v1");
+        const second = events.find((event): event is KnowledgeEventOf<"agent.tool.requested"> =>
+          event.type === "agent.tool.requested" && event.context.causationId === graphCompleted?.id);
+        if (second === undefined) throw new Error("Expected the second sourced turn request.");
+        await expectAuditedPolicySend(run.fixture, second, String((run.modelFetch.mock.calls[1] as unknown as [unknown, { body: string }])[1].body));
+        expect(events.some(event => event.type === "agent.tool.approved")).toBe(false);
+        expect(events.some(event => event.type === "agent.specialist-handoff.recorded" && event.payload.runId === run.runId)).toBe(true);
+      } finally {
+        await handler.close();
+        vi.unstubAllGlobals();
+        vi.unstubAllEnvs();
+      }
+    }, mountedSourcedMultiWorkflowTimeoutMs);
+
+  it.each([true, false])("drops credential-risk evidence from a sourced model turn and carries on with the rest (tagged: %s)", async (tagged) => {
+    const run = await openPolicySourcedRun({ runType: "contradiction-finder", secondEvidence: true });
+    const handler = run.open();
+    try {
+      if (tagged) {
+        await new GovernanceService({ ledger: run.fixture.handle.ledger, actor: run.operator }).classifyEvidence({
+          evidenceId: run.fixture.secondEvidenceId!,
+          policy: activeGovernancePolicyRef(await run.fixture.handle.ledger.readAll()),
+          classifier: { actorId: run.operator.id, kind: "human", label: run.operator.label },
+          tags: [{ tag: "credential_risk", confidence: 1, rationale: "Synthetic credential-risk marker." }]
+        });
+      }
+      const started = await run.start(handler);
+      expect(started.status, started.body).toBe(200);
+      expect(run.modelFetch).toHaveBeenCalledTimes(1);
+      const sent = String((run.modelFetch.mock.calls[0] as unknown as [unknown, { body: string }])[1].body);
+      expect(sent).toContain("mounted resident sourced evidence bytes");
+      if (tagged) {
+        expect(sent).not.toContain("mounted resident second sourced evidence bytes");
+        expect(sent).not.toContain(run.fixture.secondEvidenceId!);
+      } else {
+        expect(sent).toContain("mounted resident second sourced evidence bytes");
+      }
+    } finally {
+      await handler.close();
+      vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
+    }
+  }, mountedSourcedMultiWorkflowTimeoutMs);
+
+  it.each(["credential-risk", "quarantined"] as const)(
+    "refuses a sourced model turn when all selected evidence is %s, before any claim or send",
+    async (state) => {
+      const run = await openPolicySourcedRun({ runType: "timeline-builder" });
+      const handler = run.open();
+      try {
+        const governance = new GovernanceService({ ledger: run.fixture.handle.ledger, actor: run.operator });
+        if (state === "credential-risk") {
+          await governance.classifyEvidence({
+            evidenceId: run.fixture.evidenceId,
+            policy: activeGovernancePolicyRef(await run.fixture.handle.ledger.readAll()),
+            classifier: { actorId: run.operator.id, kind: "human", label: run.operator.label },
+            tags: [{ tag: "credential_risk", confidence: 1, rationale: "Synthetic credential-risk marker." }]
+          });
+        } else {
+          await governance.quarantineEvidence({
+            evidenceId: run.fixture.evidenceId, quarantineId: "quarantine_synthetic_sourced",
+            quarantinedBy: run.operator.id, reason: "Synthetic quarantine marker.", lockLevel: "workflow"
+          });
+        }
+        const started = await run.start(handler);
+        expect(started.status, started.body).toBe(409);
+        expect(started.body).not.toContain("mounted resident sourced evidence bytes");
+        expect(run.modelFetch).not.toHaveBeenCalled();
+        expect((await run.fixture.handle.ledger.readAll()).some(event =>
+          event.type === "agent.task.orchestration.claimed" && event.payload.taskId === run.taskId)).toBe(false);
+      } finally {
+        await handler.close();
+        vi.unstubAllGlobals();
+        vi.unstubAllEnvs();
+      }
+    }, mountedSourcedMultiWorkflowTimeoutMs);
+
+  it("sends redaction-required sourced evidence to the model under the standing policy", async () => {
+    const run = await openPolicySourcedRun({ runType: "timeline-builder" });
+    const handler = run.open();
+    try {
+      await new GovernanceService({ ledger: run.fixture.handle.ledger, actor: run.operator }).applyEvidenceRedaction({
+        evidenceId: run.fixture.evidenceId, redactionId: "redaction_synthetic_sourced", appliedBy: run.operator.id,
+        rationale: "Synthetic redaction-required marker."
+      });
+      const started = await run.start(handler);
+      expect(started.status, started.body).toBe(200);
+      expect(run.modelFetch).toHaveBeenCalledTimes(1);
+      expect(String((run.modelFetch.mock.calls[0] as unknown as [unknown, { body: string }])[1].body))
+        .toContain("mounted resident sourced evidence bytes");
+    } finally {
+      await handler.close();
+      vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
+    }
+  }, mountedSourcedMultiWorkflowTimeoutMs);
+
+  it("keeps an old pending sourced transfer approval closed instead of authorizing it by policy", async () => {
+    const run = await openPolicySourcedRun({ runType: "timeline-builder", legacy: true });
+    let handler = run.open(true);
+    try {
+      const started = await run.start(handler);
+      expect(started.status, started.body).toBe(200);
+      const awaiting = JSON.parse(started.body) as { status: string; toolRequestId: string; previewHash: string };
+      expect(awaiting.status).toBe("waiting-for-approval");
+      await handler.close();
+      handler = run.open(false);
+      const resumed = await handler({ method: "POST", url: "/api/agent/supervision/resume", headers: run.headers });
+      expect(resumed.status, resumed.body).toBe(200);
+      const events = await run.fixture.handle.ledger.readAll();
+      expect(events.some(event => event.type === "agent.tool.policy-authorized.v1")).toBe(false);
+      expect(run.modelFetch).not.toHaveBeenCalled();
+      const queue = JSON.parse((await handler({ method: "GET", url: "/api/agent/approvals", headers: run.headers })).body).queue;
+      expect(queue.pending.some((item: { toolRequestId: string }) => item.toolRequestId === awaiting.toolRequestId)).toBe(true);
+      const stale = await handler({
+        method: "POST", url: `/api/agent/approvals/${awaiting.toolRequestId}/approve`, headers: run.headers,
+        body: JSON.stringify({ rationale: "Approve a changed preview.", approvedPreviewHash: `sha256:${"0".repeat(64)}` })
+      });
+      expect(stale.status, stale.body).toBeGreaterThanOrEqual(400);
+      expect(run.modelFetch).not.toHaveBeenCalled();
+    } finally {
+      await handler.close();
+      vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
+    }
+  }, mountedSourcedMultiWorkflowTimeoutMs);
+
+  it("refuses to start a sourced model turn while a resident wake lease holds the workspace", async () => {
+    const run = await openPolicySourcedRun({ runType: "timeline-builder" });
+    const handler = run.open();
+    try {
+      const wake = await handler({ method: "POST", url: "/api/agent/supervision/resume", headers: run.headers });
+      expect(wake.status, wake.body).toBe(200);
+      const started = await run.start(handler);
+      expect(started.status, started.body).toBe(409);
+      expect(started.body).toContain("wake lease");
+      expect(run.modelFetch).not.toHaveBeenCalled();
+      expect((await run.fixture.handle.ledger.readAll()).some(event =>
+        event.type === "agent.task.orchestration.claimed" && event.payload.taskId === run.taskId)).toBe(false);
+    } finally {
+      await handler.close();
+      vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
+    }
+  }, mountedSourcedMultiWorkflowTimeoutMs);
+
   it.each(sourcedHttpCases)("binds the private mounted factory before dispatching the first approved sourced HTTP turn (live lease: $liveLease; reversed evidence: $reversed; interleaved: $interleaved; deny: $deny; graph denial: $denyGraph; same task: $touchRun; media: $mediaType; encoding: $encoding; credential: $credential; text only: $textOnly; foreign choice: $foreignChoice)", async (testCase) => {
     await runSourcedHttpCase(testCase);
   });
@@ -1635,7 +1912,7 @@ describe("untrusted specialist runner", () => {
     vi.stubGlobal("fetch", modelFetch);
     const handler = createLocalRuntimeHttpHandler({
       config: { ...fixture.handle.config, http: { ...fixture.handle.config.http, authRequired: true, authToken: token } },
-      actor: operator, now: fixture.now, seedEvents: [],
+      actor: operator, now: fixture.now, seedEvents: [], legacySourcedTurnApprovalForTest: true,
       residentIdentityBootstrapForTest: async ({ workspaceId }) => ({
         schemaVersion: "resident-identity-lifecycle.v1", state: "ready", residentAgentId: "agent_default",
         workspaceId, initialized: true, eventIds: [],
@@ -1685,7 +1962,7 @@ describe("untrusted specialist runner", () => {
     vi.stubGlobal("fetch", modelFetch);
     const handler = createLocalRuntimeHttpHandler({
       config: { ...fixture.handle.config, http: { ...fixture.handle.config.http, authRequired: true, authToken: token } },
-      actor: operator, now: fixture.now, seedEvents: [],
+      actor: operator, now: fixture.now, seedEvents: [], legacySourcedTurnApprovalForTest: true,
       residentIdentityBootstrapForTest: async ({ workspaceId }) => ({
         schemaVersion: "resident-identity-lifecycle.v1", state: "ready", residentAgentId: "agent_default",
         workspaceId, initialized: true, eventIds: [],

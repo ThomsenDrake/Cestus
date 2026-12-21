@@ -360,6 +360,26 @@ export function buildAgentProjection(events: readonly KnowledgeEvent[], options:
         break;
       }
 
+      case "agent.tool.policy-authorized.v1": {
+        const previous = toolRequests.get(event.payload.toolRequestId);
+        if (previous && previous.state === "requested") {
+          toolRequests.set(
+            event.payload.toolRequestId,
+            freezeToolRequest(previous, {
+              ...previous,
+              state: "approved",
+              approvedBy: event.context.actor.id,
+              approvedPreviewHash: event.payload.authorizedPreviewHash,
+              approvalClass: event.payload.approvalClass,
+              approvalRationale: "Authorized by the standing model-input policy, not a human approval.",
+              approvedAt: event.payload.authorizedAt,
+              ...nextProvenance(previous, event)
+            })
+          );
+        }
+        break;
+      }
+
       case "agent.tool.execution.claimed": {
         const previous = toolRequests.get(event.payload.toolRequestId);
         if (previous && toolRequestCanAcceptExecutionClaim(previous.state)) {

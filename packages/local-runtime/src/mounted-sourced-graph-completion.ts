@@ -47,11 +47,14 @@ export async function completeMountedSourcedGraphInvestigation(input: {
     invocation.payload.invocationId !== modelCompleted.payload.invocationId ||
     invocation.payload.runId !== runId || invocation.payload.providerId !== modelCompleted.payload.providerId ||
     invocation.payload.modelFamily !== modelCompleted.payload.modelFamily ||
-    transferDecision?.type !== "agent.tool.approved" || transferDecision.streamId !== secondTransfer.streamId ||
+    (transferDecision?.type !== "agent.tool.approved" && transferDecision?.type !== "agent.tool.policy-authorized.v1") ||
+    transferDecision.streamId !== secondTransfer.streamId ||
     transferDecision.context.causationId !== secondTransfer.id ||
-    transferDecision.payload.approvedPreviewHash !== secondTransfer.payload.previewHash ||
+    (transferDecision.type === "agent.tool.approved"
+      ? transferDecision.payload.approvedPreviewHash : transferDecision.payload.authorizedPreviewHash) !== secondTransfer.payload.previewHash ||
     graphCompleted.payload.authorization.authorizationKind !== "human-approval" ||
-    transferDecision.payload.approvedBy !== graphCompleted.payload.authorization.approvedBy) throw unavailable();
+    (transferDecision.type === "agent.tool.approved"
+      ? transferDecision.payload.approvedBy : transferDecision.payload.operatorId) !== graphCompleted.payload.authorization.approvedBy) throw unavailable();
 
   const stepSchemaId = authoritativeFinalOutputStepSchemaId(runType);
   if (stepSchemaId === undefined) throw unavailable();

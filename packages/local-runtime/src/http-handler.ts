@@ -101,6 +101,7 @@ export interface CreateLocalRuntimeHttpHandlerInput {
   readonly ontologyReaderForTest?: OntologyReaderForTest;
   readonly helixTransportForTest?: HelixGraphTransport;
   readonly residentIdentityBootstrapForTest?: ResidentIdentityBootstrapExecutor;
+  readonly legacySourcedTurnApprovalForTest?: boolean;
   readonly mountedTaskAdmissionPrecommitForTest?: (() => void) | undefined;
   readonly residentBackgroundExecutionForTest?: ResidentBackgroundExecutionPort | undefined;
   readonly mountedTaskBeforeCompletionMemoryForTest?: (() => void | Promise<void>) | undefined;
@@ -135,7 +136,8 @@ export function createLocalRuntimeHttpHandler(
     databaseName: input.config.helix.databaseName
   } : undefined;
   const sourcedInvestigationExecution = createMountedSourcedInvestigationExecutionPort({
-    handle, now: runtimeNow, operator: input.actor, specialistGraph
+    handle, now: runtimeNow, operator: input.actor, specialistGraph,
+    ...(input.legacySourcedTurnApprovalForTest === true ? { legacySourcedTurnApprovalForTest: true } : {})
   });
   const residentSupervision = createResidentSupervisionRuntime({
     runtimeHandle: handle,

@@ -2616,6 +2616,19 @@ const agentToolExecutionClaimedPayloadSchema = z.object({
   }
 });
 
+export const sourcedTurnModelInputPolicyRef = "model-input-policy:drake:2026-12-21";
+
+const agentToolPolicyAuthorizedPayloadSchema = z.object({
+  toolRequestId: agentToolRequestIdSchema,
+  runId: z.string().min(1),
+  operatorId: actorIdSchema,
+  authorizedPreviewHash: agentArtifactHashSchema,
+  packetHash: agentArtifactHashSchema,
+  approvalClass: z.literal("provider-byte-transfer"),
+  policyRef: z.literal(sourcedTurnModelInputPolicyRef),
+  authorizedAt: z.string().datetime()
+}).strict();
+
 const agentToolDeniedPayloadSchema = z.object({
   toolRequestId: agentToolRequestIdSchema,
   deniedBy: actorIdSchema,
@@ -3698,6 +3711,7 @@ export const payloadSchemas = {
   "agent.model-invocation.failed": agentModelInvocationFailedPayloadSchema,
   "agent.tool.requested": agentToolRequestedPayloadSchema,
   "agent.tool.approved": agentToolApprovedPayloadSchema,
+  "agent.tool.policy-authorized.v1": agentToolPolicyAuthorizedPayloadSchema,
   "agent.tool.execution.claimed": agentToolExecutionClaimedPayloadSchema,
   "agent.tool.denied": agentToolDeniedPayloadSchema,
   "agent.tool.completed": agentToolCompletedPayloadSchema,
@@ -4238,6 +4252,17 @@ export const eventContracts = {
     description: "Records human approval for a specific resident-agent tool request preview.",
     agentGuidance: "Required provenance fields: toolRequestId, approvedBy, approvedPreviewHash, approvalClass, rationale, and human context actor. Forbidden autonomous effects: an agent actor must not approve its own tools or broaden approval beyond the bound preview hash.",
     invariants: ["context actor must be human", "toolRequestId must route the stream", "approvedPreviewHash must match the reviewed preview"]
+  },
+  "agent.tool.policy-authorized.v1": {
+    type: "agent.tool.policy-authorized.v1",
+    version: 1,
+    description: "Records that a sourced model turn transfer is authorized by the standing model-input policy instead of a per-send human approval.",
+    agentGuidance: "Append only from the sourced turn transfer for the exact pending request, bound to its preview and sealed packet hashes. This is not a human approval and grants nothing beyond one model turn transfer; graph review, outputs, exports, and sends keep their own human gates.",
+    invariants: [
+      "context actor is the default resident agent, never a human",
+      "toolRequestId must route the stream and the event follows its exact request",
+      "authorizedPreviewHash and packetHash match the sealed request"
+    ]
   },
   "agent.tool.execution.claimed": {
     type: "agent.tool.execution.claimed",
@@ -5117,6 +5142,17 @@ const rawKnowledgeEventSchema = knowledgeEventBaseSchema
           path: ["payload", "signedBy"]
         });
       }
+    }
+
+    if (event.type === "agent.tool.policy-authorized.v1" &&
+      (event.context.actor.kind !== "agent" || event.context.actor.id !== "agent_default" ||
+        event.context.causationId === undefined)
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        message: "policy authorization must be recorded by the default resident agent for its exact request",
+        path: ["context"]
+      });
     }
 
     if (event.type === "agent.provider.mounted-authorized.v1" &&
