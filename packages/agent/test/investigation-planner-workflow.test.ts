@@ -1804,6 +1804,7 @@ describe("investigation planner evidence engine", () => {
         ev_contract: "/tmp/private/IGSA-24-0117_Detention_Agreement.pdf",
         ev_invoice: "Harbor_Transport_Invoice_Q3.pdf",
         ev_opaque: "ev_opaque.txt",
+        ev_dataset: "Public ingestion import src_batch_01/imp_batch_01",
         ev_secret: "GITHUB_TOKEN=fixture-sensitive-value.txt"
       }
     });
@@ -1812,6 +1813,8 @@ describe("investigation planner evidence engine", () => {
     expect(plan.bm25.some((query) => query.includes("Harbor Transport Invoice"))).toBe(true);
     expect(plan.bm25.join(" ")).not.toContain("/tmp/private");
     expect(plan.bm25.join(" ")).not.toContain("ev_opaque");
+    expect(plan.bm25.join(" ")).not.toContain("imp_batch_01");
+    expect(plan.bm25.join(" ")).not.toContain("imp batch");
     expect(plan.bm25.join(" ")).not.toContain("fixture-sensitive-value");
   });
 

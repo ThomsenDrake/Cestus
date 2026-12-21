@@ -526,8 +526,9 @@ const gapKindPattern = new RegExp(`\\b(${Object.keys(gapKindQueries).join("|")})
 const agreementIdentifierPattern = /\b(?:contract|agreement|igsa|iga|mou|moa|purchase\s+order|task\s+order|po)\b[\s.:#-]*(?:no\.?|number|num\.?|#)?[\s.:#-]*([A-Za-z0-9][A-Za-z0-9./-]{2,39})/gi;
 const codedIdentifierPattern = /\b[A-Z]{2,10}-\d{2,}(?:-[A-Z0-9]+)*\b/g;
 const evidenceExtensionPattern = /\.(?:pdf|csv|xlsx|xls|docx|doc|txt|md|json|xml|html|htm|eml|msg|rtf|tsv|png|jpg|jpeg|tiff|tif)$/i;
-const opaqueEvidenceIdPattern = /^ev_[A-Za-z0-9_-]+$/i;
-const opaqueScopeIdPattern = /^(?:inv|task|run|ws|ev)_[A-Za-z0-9_-]+$/i;
+const opaqueEvidenceIdPattern = /^(?:ev|imp|src|occ)_[A-Za-z0-9_-]+$/i;
+const opaqueScopeIdPattern = /^(?:inv|task|run|ws|ev|imp|src|occ)_[A-Za-z0-9_-]+$/i;
+const importDatasetLabelPattern = /^Public ingestion import\b/i;
 const queryStopWords = new Set([
   "the", "and", "for", "with", "from", "that", "this", "into", "onto", "about", "over", "under",
   "are", "was", "were", "has", "have", "had", "not", "but", "all", "any", "its", "our", "their",
@@ -544,7 +545,7 @@ export interface CorpusQueryPlan {
 export interface CorpusQuerySeeds {
   readonly taskTitle?: string | undefined;
   readonly objective?: string | undefined;
-  readonly evidenceLabels?: Readonly<Record<string, string>> | readonly string[] | undefined;
+  readonly evidenceLabels?: Readonly<Record<string, string | readonly string[]>> | readonly string[] | undefined;
 }
 
 export interface CorpusPassageSearchHit {
@@ -835,7 +836,7 @@ async function readCorpusPassages(
     ...(querySeeds?.taskTitle === undefined ? {} : { taskTitle: querySeeds.taskTitle }),
     ...(querySeeds?.objective === undefined ? {} : { objective: querySeeds.objective }),
     evidenceLabels: Array.isArray(querySeeds?.evidenceLabels)
-      ? [...eligibleLabels.values(), ...querySeeds.evidenceLabels]
+      ? [...[...eligibleLabels.values()].flat(), ...querySeeds.evidenceLabels]
       : Object.fromEntries(eligibleLabels)
   });
   const perDocumentQueries = buildPerDocumentQueries(eligible, eligibleLabels, queryPlan);
@@ -956,15 +957,17 @@ function compareCandidates(leftId: string, left: CorpusCandidate, rightId: strin
 
 function buildPerDocumentQueries(
   eligible: ReadonlyMap<string, string>,
-  eligibleLabels: ReadonlyMap<string, string>,
+  eligibleLabels: ReadonlyMap<string, readonly string[]>,
   queryPlan: CorpusQueryPlan
 ): readonly CorpusPassageBatchQuery[] {
   if (eligible.size <= 1) return [];
   const primarySeed = queryPlan.bm25[0] ?? queryPlan.exact[0] ?? "";
   const queries: CorpusPassageBatchQuery[] = [];
   for (const evidenceId of [...eligible.keys()].sort()) {
-    const labelPhrase = labelQueryFromFilename(eligibleLabels.get(evidenceId) ?? "", evidenceId).phrase;
-    const text = mergeQueryTerms([labelPhrase, primarySeed], 240);
+    const labelPhrases = (eligibleLabels.get(evidenceId) ?? [])
+      .map((label) => labelQueryFromFilename(label, evidenceId).phrase)
+      .filter((phrase) => phrase.length > 0);
+    const text = mergeQueryTerms([...labelPhrases, primarySeed], 240);
     if (text.length === 0) continue;
     queries.push({ text, evidenceId, limit: corpusPerDocumentQueryLimit });
   }
@@ -1144,16 +1147,29 @@ function eligibleCorpusEvidence(
 ): {
   readonly eligible: ReadonlyMap<string, string>;
   readonly governanceWithheld: ReadonlySet<string>;
-  readonly eligibleLabels: ReadonlyMap<string, string>;
+  readonly eligibleLabels: ReadonlyMap<string, readonly string[]>;
 } {
   const withheld = modelInputWithheldEvidenceIds(events, scope.keys());
   const eligible = new Map<string, string>();
   const governanceWithheld = new Set<string>();
-  const eligibleLabels = new Map<string, string>();
-  const explicitLabels: Readonly<Record<string, string>> | undefined =
+  const eligibleLabels = new Map<string, readonly string[]>();
+  const explicitLabels: Readonly<Record<string, string | readonly string[]>> | undefined =
     seedLabels !== undefined && !Array.isArray(seedLabels)
-      ? seedLabels as Readonly<Record<string, string>>
+      ? seedLabels as Readonly<Record<string, string | readonly string[]>>
       : undefined;
+  const occurrenceNameById = new Map<string, string>();
+  const linkedOccurrencesByEvidence = new Map<string, Set<string>>();
+  for (const event of events) {
+    if (event.type === "ingestion.occurrence.observed") {
+      const rawPath = event.payload.internalPath ?? event.payload.sourcePath;
+      const base = rawPath.split(/[\\/]/).filter(Boolean).at(-1);
+      if (base !== undefined) occurrenceNameById.set(event.payload.occurrenceId, base);
+    } else if (event.type === "ingestion.evidence.linked" && scope.get(event.payload.evidenceId) === event.payload.contentHash) {
+      const ids = linkedOccurrencesByEvidence.get(event.payload.evidenceId) ?? new Set<string>();
+      for (const occurrenceId of event.payload.occurrenceIds) ids.add(occurrenceId);
+      linkedOccurrencesByEvidence.set(event.payload.evidenceId, ids);
+    }
+  }
   for (const [evidenceId, contentHash] of scope) {
     const ingested = events.filter((event) => event.type === "evidence.ingested" && event.payload.evidenceId === evidenceId);
     const original = ingested[0];
@@ -1163,8 +1179,24 @@ function eligibleCorpusEvidence(
       continue;
     }
     eligible.set(evidenceId, original.id);
-    const label = explicitLabels?.[evidenceId] ?? original.payload.source.label;
-    if (typeof label === "string" && label.trim().length > 0) eligibleLabels.set(evidenceId, label);
+    const explicit = explicitLabels?.[evidenceId];
+    const explicitList = typeof explicit === "string"
+      ? [explicit]
+      : Array.isArray(explicit)
+        ? explicit.filter((value): value is string => typeof value === "string")
+        : [];
+    const occurrenceNames = [...(linkedOccurrencesByEvidence.get(evidenceId) ?? [])]
+      .sort()
+      .map((occurrenceId) => occurrenceNameById.get(occurrenceId))
+      .filter((name): name is string => name !== undefined && name.trim().length > 0);
+    const uniqueLabels = [...new Set(
+      explicitList.length > 0
+        ? explicitList
+        : occurrenceNames.length > 0
+          ? occurrenceNames
+          : [original.payload.source.label]
+    )].filter((label) => label.trim().length > 0);
+    if (uniqueLabels.length > 0) eligibleLabels.set(evidenceId, uniqueLabels);
   }
   return { eligible, governanceWithheld, eligibleLabels };
 }
@@ -1187,18 +1219,27 @@ function evidenceLabelEntries(
   }
   return Object.entries(evidenceLabels)
     .sort(([left], [right]) => left.localeCompare(right))
-    .map(([evidenceId, label]) => ({ evidenceId, label }));
+    .flatMap(([evidenceId, value]) => {
+      const labels = typeof value === "string"
+        ? [value]
+        : Array.isArray(value)
+          ? value.filter((item): item is string => typeof item === "string")
+          : [];
+      return labels.map((label) => ({ evidenceId, label }));
+    });
 }
 
 function labelQueryFromFilename(rawLabel: string, evidenceId?: string): { readonly identifiers: readonly string[]; readonly phrase: string } {
-  const baseName = rawLabel.trim().split(/[/\\]/).at(-1)?.trim() ?? "";
+  const trimmed = rawLabel.trim();
+  if (trimmed.length === 0 || importDatasetLabelPattern.test(trimmed)) return { identifiers: [], phrase: "" };
+  const baseName = trimmed.split(/[/\\]/).filter(Boolean).at(-1)?.trim() ?? "";
   if (baseName.length === 0) return { identifiers: [], phrase: "" };
   const stem = baseName.replace(evidenceExtensionPattern, "").trim();
   if (stem.length === 0 || (evidenceId !== undefined && stem === evidenceId) ||
     opaqueEvidenceIdPattern.test(stem) || !isSafeSeedText(stem)) {
     return { identifiers: [], phrase: "" };
   }
-  const identifiers = identifiersIn(stem);
+  const identifiers = identifiersIn(stem.replace(/_+/g, " "));
   const tokens = dedupeWords(
     stem.split(/[^A-Za-z0-9]+/)
       .filter((token) => token.length >= 3 && !/^\d+$/.test(token) && !queryStopWords.has(token.toLowerCase()))

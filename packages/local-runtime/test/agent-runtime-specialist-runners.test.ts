@@ -474,6 +474,23 @@ describe("untrusted specialist runner", () => {
       readonly passages: readonly string[];
     }) => {
       const stored = await blobStore.put(input.sourceBytes);
+      const occurrenceId = `occ_${input.evidenceId}`;
+      await handle.ledger.append({
+        type: "ingestion.occurrence.observed",
+        version: 1,
+        streamId: `ingestion_occurrence_${occurrenceId}`,
+        context,
+        payload: {
+          occurrenceId,
+          scanBatchId: "scan_cold_start",
+          sourceCollectionId: "src_cold_start",
+          contentHash: stored.contentHash,
+          sourcePath: `county_records/2026/${input.label}`,
+          sizeBytes: stored.sizeBytes,
+          observedAt: sourcedNow,
+          status: "new"
+        }
+      });
       const ingested = await handle.ledger.append({
         type: "evidence.ingested",
         version: 1,
@@ -481,7 +498,7 @@ describe("untrusted specialist runner", () => {
         context,
         payload: {
           evidenceId: input.evidenceId,
-          source: { kind: "file", label: input.label },
+          source: { kind: "dataset", label: "Public ingestion import src_cold_start/imp_cold_start" },
           contentHash: stored.contentHash,
           mediaType: input.mediaType,
           sizeBytes: stored.sizeBytes
@@ -497,7 +514,7 @@ describe("untrusted specialist runner", () => {
           sourceCollectionId: "src_cold_start",
           importBatchId: "imp_cold_start",
           contentHash: stored.contentHash,
-          occurrenceIds: [`occ_${input.evidenceId}`]
+          occurrenceIds: [occurrenceId]
         }
       });
       const extractionId = `parse_${input.evidenceId}`;
@@ -701,7 +718,15 @@ describe("untrusted specialist runner", () => {
       omitted: { governance: number; budget: number };
     };
     expect(pack.status).toBe("bound");
-    expect(JSON.stringify(pack.queryPlan)).not.toContain("Whistleblower");
+    const serializedPlan = JSON.stringify(pack.queryPlan);
+    expect(serializedPlan).toContain("IGSA-24-0117");
+    expect(serializedPlan).toContain("Harbor Transport Invoice");
+    expect(serializedPlan).toContain("Sheriff Staffing Memo");
+    expect(serializedPlan).toContain("Records Custodian Reply");
+    expect(serializedPlan).not.toContain("imp_cold_start");
+    expect(serializedPlan).not.toContain("imp cold start");
+    expect(serializedPlan).not.toContain("county_records/2026");
+    expect(serializedPlan).not.toContain("Whistleblower");
     const countsByDoc = new Map<string, number>();
     for (const passage of pack.passages) {
       countsByDoc.set(passage.evidenceId, (countsByDoc.get(passage.evidenceId) ?? 0) + 1);
