@@ -67,7 +67,7 @@ interface SpecialistEvidencePolicy {
   readonly includeRedactionRequired: boolean;
 }
 
-const plannerModelInputPolicy: SpecialistEvidencePolicy = Object.freeze({ exportableOnly: false, includeRedactionRequired: true });
+const modelInputPolicy: SpecialistEvidencePolicy = Object.freeze({ exportableOnly: false, includeRedactionRequired: true });
 
 function eligibleSpecialistEvidence(
   snapshot: readonly KnowledgeEvent[],
@@ -157,14 +157,14 @@ export function createMountedCorpusPassageSearch(input: MountedSpecialistReadInp
     if (!workspace) throw new Error("Specialist graph requires a mounted workspace.");
     await input.revalidate();
     const events = await input.handle.ledger.readAll();
-    const eligible = eligibleSpecialistEvidence(events, input.evidence, plannerModelInputPolicy);
+    const eligible = eligibleSpecialistEvidence(events, input.evidence, modelInputPolicy);
     const evidenceIds: string[] = [];
     for (const evidenceId of eligible) {
       if (await extractionsAreCredentialFree(events, evidenceId)) evidenceIds.push(evidenceId);
     }
     if (evidenceIds.length === 0) return [];
     const selected = new Map(input.evidence.map(binding => [binding.evidenceId, binding.contentHash]));
-    const { hits } = await searchInvestigativePassages(mountedSpecialistReadScope(input, workspace, events, evidenceIds, plannerModelInputPolicy), {
+    const { hits } = await searchInvestigativePassages(mountedSpecialistReadScope(input, workspace, events, evidenceIds, modelInputPolicy), {
       text: queryText.slice(0, 500), limit
     });
     return hits.map(hit => {
@@ -196,6 +196,7 @@ export async function readMountedSpecialistGraph(input: {
   readonly readSourceArtifact: (contentHash: ContentHash) => Promise<Buffer>;
   readonly exportableOnly: boolean;
   readonly planner: boolean;
+  readonly modelInput?: boolean;
   readonly searchText: string;
   readonly runType?: string | undefined;
 }): Promise<MountedSpecialistGraphContext> {
@@ -210,8 +211,8 @@ export async function readMountedSpecialistGraph(input: {
       throw new Error("Specialist graph source revision changed.");
     }
   };
-  const policy: SpecialistEvidencePolicy = input.planner
-    ? plannerModelInputPolicy
+  const policy: SpecialistEvidencePolicy = input.planner || input.modelInput === true
+    ? modelInputPolicy
     : Object.freeze({ exportableOnly: input.exportableOnly, includeRedactionRequired: false });
   const evidenceIds = eligibleSpecialistEvidence(events, input.evidence, policy);
   const scope = mountedSpecialistReadScope(input, workspace, events, evidenceIds, policy);

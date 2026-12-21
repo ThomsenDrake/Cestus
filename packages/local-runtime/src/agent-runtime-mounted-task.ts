@@ -71,13 +71,10 @@ import { assertSourcedTurnCredentialSafe, createSourcedInvestigationTurnTransfer
 import {
   assertMountedAdvisoryTransferPreviewCurrent,
   buildMountedAdvisoryTransferPreviewInput,
-  exactMountedAdvisoryProviderApproval,
   mountedAdvisoryLiveReadiness,
   mountedAdvisoryTransferToolRequestId,
   readMountedAdvisoryTransferApprovalProof,
-  readMountedPrrAdvisoryResumeFields,
-  suspendMountedAdvisoryForLiveTransfer,
-  writeMountedPrrAdvisoryResumeFields
+  readMountedPrrAdvisoryResumeFields
 } from "./mounted-advisory-live.js";
 import { taskOrchestrationStreamId } from "../../agent/src/task-orchestrator-events.js";
 import type { TaskOrchestratorRunnerDispatchInput } from "../../agent/src/task-orchestrator.js";
@@ -1301,8 +1298,8 @@ async function assertCurrentMountedAdvisoryTransferPreview(input: {
 type MountedAdvisoryFailureCategory = "approval-denied" | "approval-required" | "approval-stale" | "stale-source" | "provider-unavailable";
 
 function allowedFailureAction(category: MountedAdvisoryFailureCategory): string {
-  if (category === "stale-source") return "refresh-planner-corpus-and-retry";
-  if (category === "provider-unavailable") return "retry-planner-model-call";
+  if (category === "stale-source") return "refresh-advisory-context-and-retry";
+  if (category === "provider-unavailable") return "retry-advisory-model-call";
   return "inspect-advisory-transfer";
 }
 
@@ -2305,21 +2302,7 @@ async function runMountedAdvisoryTaskInternal(
     .filter((attempt) => attempt.taskId === input.taskId);
   const liveModel = configuredSourcedTurn(input.handle, input.now, input.operator);
   const resumingLive = factoryIssued.resumeApproval !== undefined;
-  const auditedCloudPlanner = liveModel !== undefined && !resumingLive && input.runType === "investigation-planner";
-  if (liveModel !== undefined && !resumingLive && !auditedCloudPlanner) {
-    try {
-      exactMountedAdvisoryProviderApproval({
-        events: eventsBeforeRun,
-        operator: liveModel.operator,
-        providerId: liveModel.provider.describe().providerId,
-        adapterVersion: liveModel.provider.describe().adapterVersion,
-        runId: input.runId,
-        evidence
-      });
-    } catch (error) {
-      throw mountedConflict(error instanceof Error ? error.message : "Live advisory transfer requires one human provider approval for this run and import batch.");
-    }
-  }
+  const auditedCloudAdvice = liveModel !== undefined && !resumingLive;
   if (resumingLive) {
     if (liveModel === undefined || task.status !== "waiting-for-approval" ||
       task.runId !== input.runId || !projectionBeforeRun.runs.has(input.runId) ||
@@ -2339,7 +2322,7 @@ async function runMountedAdvisoryTaskInternal(
     throw mountedConflict("Mounted resident task is not an untouched queued advisory task.");
   }
   await verifyMountedEvidenceSourceBytes(authority, evidence);
-  const graphContext = await mountedSpecialistFindings(input, authority, evidence, task.title);
+  const graphContext = await mountedSpecialistFindings(input, authority, evidence, task.title, false, true);
   const graphFindings = graphContext?.findings;
   const [priorTimelineDraft, priorContradictionDraft] = input.runType === "investigation-planner"
     ? await Promise.all([
@@ -2412,7 +2395,7 @@ async function runMountedAdvisoryTaskInternal(
     now: operationNow,
     graphConfigured: graphContext !== undefined,
     graphFindings,
-    plannerModelInput: input.runType === "investigation-planner"
+    modelInput: true
   });
   if (input.runType === "investigation-planner") {
     registerCorpusPassagesContextPack(contextRegistry, {
@@ -2618,64 +2601,14 @@ async function runMountedAdvisoryTaskInternal(
           kind: liveModel.credentialRef.kind
         },
     ...(resumedApproval === undefined ? {} : { providerTransferApproval: resumedApproval }),
-    ...(auditedCloudPlanner ? { cloudModelTransfer: "audited" as const } : {}),
+    ...(auditedCloudAdvice ? { cloudModelTransfer: "audited" as const } : {}),
     mountedPromptReadbackWitness: promptReadback.witness
   });
     return Object.freeze({ commonResolution, prrRequestEvent, contextEvents, promptArtifact, evidence });
   };
-  if (liveModel !== undefined && !resumingLive && !auditedCloudPlanner) {
-    let waiting: Awaited<ReturnType<typeof suspendMountedAdvisoryForLiveTransfer>>;
-    try {
-      const prepared = await prepareCommonResolution();
-      const previewInput = await buildMountedAdvisoryTransferPreviewInput({
-        handle: input.handle,
-        now: operationNow,
-        taskId: input.taskId,
-        runId: input.runId,
-        model: liveModel,
-        evidence: prepared.evidence,
-        promptArtifact: prepared.promptArtifact
-      });
-      if (input.runType === "prr-negotiation") {
-        await writeMountedPrrAdvisoryResumeFields({
-          handle: input.handle,
-          taskId: input.taskId,
-          runId: input.runId,
-          prrRequestId: input.prrRequestId!,
-          correspondenceId: input.correspondenceId!,
-          jurisdictionRuleRefs: input.jurisdictionRuleRefs ?? []
-        });
-      }
-      waiting = await suspendMountedAdvisoryForLiveTransfer({
-        handle: input.handle,
-        now: operationNow,
-        taskId: input.taskId,
-        runId: input.runId,
-        previewInput
-      });
-    } catch (error) {
-      await failMountedAdvisoryLiveAttempt({
-        handle: input.handle,
-        now: operationNow,
-        runId: input.runId,
-        category: "approval-required",
-        reason: error instanceof Error ? error.message : "Live advisory transfer could not be prepared."
-      }).catch(() => undefined);
-      throw mountedConflict(error instanceof Error ? error.message : "Live advisory transfer could not be prepared.");
-    }
-    return Object.freeze({
-      state: "waiting-for-approval" as const,
-      taskId: input.taskId,
-      runId: input.runId,
-      approval: Object.freeze({
-        toolRequestId: waiting.toolRequestId,
-        requiredApprovalClass: "provider-byte-transfer" as const,
-        previewHash: waiting.previewHash
-      })
-    });
-  }
   const issued = await factoryIssued.acquireHandoff();
-  const plannerFailure = async (error: unknown): Promise<never> => {
+  const advisoryLabel = input.runType === "investigation-planner" ? "planner" : "PRR advice";
+  const advisoryFailure = async (error: unknown): Promise<never> => {
     const providerFailed = (await input.handle.ledger.readAll()).some((event) =>
       event.type === "agent.model-invocation.failed" && event.payload.runId === input.runId);
     await failMountedAdvisoryLiveAttempt({
@@ -2684,11 +2617,11 @@ async function runMountedAdvisoryTaskInternal(
       runId: input.runId,
       category: providerFailed ? "provider-unavailable" : "stale-source",
       reason: providerFailed
-        ? "The planner model call failed before a handoff was recorded; retry the planner."
-        : "Mounted planner run stopped before recording a handoff; refresh the corpus and retry."
+        ? `The ${advisoryLabel} model call failed before a handoff was recorded; retry the ${advisoryLabel}.`
+        : `Mounted ${advisoryLabel} run stopped before recording a handoff; refresh its context and retry.`
     }).catch(() => undefined);
     if (providerFailed) {
-      throw mountedConflict("The planner model call failed before a handoff was recorded; retry the planner.");
+      throw mountedConflict(`The ${advisoryLabel} model call failed before a handoff was recorded; retry the ${advisoryLabel}.`);
     }
     throw error;
   };
@@ -2704,7 +2637,7 @@ async function runMountedAdvisoryTaskInternal(
               : { harnessToolId: "helix_search_passages", helixReportHitCount: graphContext.passageHitCount }
           });
         }
-      }).dispatch({ dispatch, retryGeneration, handoff: issued }).catch(plannerFailure)
+      }).dispatch({ dispatch, retryGeneration, handoff: issued }).catch(advisoryFailure)
     : await createMountedPrrNegotiationSpecialistRunner({
         resolve: async () => {
           const prepared = await prepareCommonResolution(issued);
@@ -2724,7 +2657,7 @@ async function runMountedAdvisoryTaskInternal(
             })
           });
         }
-      }).dispatch({ dispatch, retryGeneration, handoff: issued });
+      }).dispatch({ dispatch, retryGeneration, handoff: issued }).catch(advisoryFailure);
   await authority.revalidate();
   if (mounted.result.handoff.status !== "ready-for-review" || mounted.authorityConsumption === undefined) {
     throw mountedConflict("Mounted advisory did not produce and consume an exact reviewable handoff.");
@@ -2883,7 +2816,7 @@ export async function runMountedEvidenceTriageTask(
     throw mountedConflict("Mounted resident task is not an untouched queued evidence-triage task.");
   }
   await verifyMountedEvidenceSourceBytes(authority, evidence);
-  const graphContext = await mountedSpecialistFindings(input, authority, evidence, task.title, input.providerMode === "remote-gated");
+  const graphContext = await mountedSpecialistFindings(input, authority, evidence, task.title, false, true);
   const handoffAuthority = input.providerMode === "local-fake"
     ? await acquireMountedTaskHandoffAuthority({
         handle: input.handle,
@@ -2936,7 +2869,8 @@ export async function runMountedEvidenceTriageTask(
       events: contextEvents,
       graphFindings: graphContext?.findings,
       graphConfigured: graphContext !== undefined,
-      now: operationNow
+      now: operationNow,
+      modelInput: true
     });
     const scope = Object.freeze({ kind: "task", refs: Object.freeze([input.taskId]) });
     await authority.revalidate();
@@ -3205,14 +3139,16 @@ async function mountedSpecialistFindings(
   authority: MountedTaskAuthority,
   evidence: readonly EvidenceBinding[],
   searchText: string,
-  exportableOnly = false
+  exportableOnly = false,
+  modelInput = false
 ) {
   if (!input.specialistGraph) return undefined;
   try {
     return await readMountedSpecialistGraph({
       graph: input.specialistGraph, handle: input.handle, evidence, revalidate: authority.revalidate,
       readSourceArtifact: authority.readSourceArtifact,
-      planner: input.runType === "investigation-planner", runType: input.runType, exportableOnly, searchText: searchText.slice(0, 500)
+      planner: input.runType === "investigation-planner", runType: input.runType, exportableOnly, modelInput,
+      searchText: searchText.slice(0, 500)
     });
   } catch {
     throw mountedConflict("Mounted specialist graph is unavailable for the current evidence scope.");
@@ -5864,10 +5800,10 @@ function createMountedEvidenceTriageContextRegistry(input: {
   readonly now: () => string;
   readonly graphConfigured?: boolean;
   readonly graphFindings?: ReadonlyMap<string, SpecialistGraphFindingSummary> | undefined;
-  readonly plannerModelInput?: boolean;
+  readonly modelInput?: boolean;
 }) {
   const registry = createContextPackRegistry();
-  const governance = input.plannerModelInput === true ? buildGovernanceProjection(input.events) : undefined;
+  const governance = input.modelInput === true ? buildGovernanceProjection(input.events) : undefined;
   const sourceTextWithheld = (evidenceId: string) => {
     const state = governance?.evidenceGovernance.get(evidenceId);
     return state?.tombstoned === true || state?.quarantined === true ||
@@ -5964,7 +5900,7 @@ function createMountedEvidenceTriageContextRegistry(input: {
               ? (input.graphFindings?.get(evidenceId) === undefined ? {} : { safeNarrative: input.graphFindings.get(evidenceId)!.narrative })
               : { safeNarrative: sourceTextWithheld(evidenceId)
                   ? withheldModelInputText(evidenceId)
-                  : await mountedEvidencePassageText(input.authority, binding.contentHash, binding.evidenceId, input.plannerModelInput === true) })
+                  : await mountedEvidencePassageText(input.authority, binding.contentHash, binding.evidenceId, input.modelInput === true) })
           });
         }));
       }

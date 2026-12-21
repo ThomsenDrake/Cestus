@@ -2301,6 +2301,30 @@ describe("agent HTTP routes", () => {
     expect(prompt).toContain(quarantineEventId);
   });
 
+  it("withholds quarantined source text from the mounted triage model input", async () => {
+    const config = portableConfig("ws_mounted_triage_quarantined_source_text");
+    await seedMountedEvidenceTriageSource(config);
+    await seedMountedGovernanceRestriction(config);
+    const handler = testHandler({ config });
+    await createMountedEvidenceTriageTask(handler, "task_route_mounted_triage_quarantined_text");
+
+    const response = await handler({
+      method: "POST",
+      url: "/api/agent/tasks/task_route_mounted_triage_quarantined_text/evidence-triage",
+      body: JSON.stringify({
+        runId: "run_route_mounted_triage_quarantined_text",
+        evidenceIds: ["ev_route_mounted_triage"],
+        providerMode: "remote-gated"
+      })
+    });
+    expect(response.status, response.body).toBe(200);
+    const body = JSON.parse(response.body) as { readonly promptArtifactHash: `sha256:${string}` };
+    const prompt = readMountedPromptArtifact(config, body.promptArtifactHash);
+
+    expect(prompt).not.toContain("bounded mounted evidence triage fixture");
+    expect(prompt).toContain("Evidence ev_route_mounted_triage source text is withheld from model input.");
+  });
+
   it("writes the authority-bound handoff manifest to its canonical mounted manifest store", async () => {
     const config = clonedCompletedMountedTaskConfig();
     const handler = testHandler({ config });

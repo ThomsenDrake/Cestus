@@ -701,6 +701,7 @@ export async function findInvestigativeGaps(scope: InvestigativeReadScope, query
   if (query.kind === "roster-agency-without-production" || query.kind === "agreement-without-invoice" ||
       query.kind === "county-na-blindspots") return findDocumentaryGaps(scope, query.kind, limit);
   return currentRead(scope, async (events, graph) => {
+    if (scope.evidenceIds?.length === 0) return { gaps: [], truncated: false };
     const { start, hop, edges, nodes } = graph;
     let label: string;
     let grounded: Nodes;

@@ -244,7 +244,7 @@ export interface SpecialistRunnerBaseInput {
   readonly runtime: SpecialistRunnerModelInvoker;
   readonly providerReadiness: SpecialistRunnerProviderReadiness;
   readonly providerTransferApproval?: SpecialistRunnerProviderTransferApprovalProof;
-  /** Cloud planner sends without a per-send approval; the runtime's requested-invocation event is the audit record. */
+  /** Cloud specialist sends without a per-send approval; the runtime's requested-invocation event is the audit record. */
   readonly cloudModelTransfer?: "audited";
   /** Internal mounted-store authority; public prompt objects are inert here. */
   readonly mountedPromptReadbackWitness?: MountedProductionPromptReadbackWitness | undefined;
@@ -563,6 +563,11 @@ export async function assertSelectedSpecialistProviderByteTransferApproval(
   throw new Error("Selected provider readiness is not ready for provider byte-transfer approval.");
 }
 
+const auditedCloudRunTypes: ReadonlySet<Exclude<AgentSpecialistRunType, "ontology-bootstrap">> = new Set([
+  "investigation-planner",
+  "prr-negotiation"
+]);
+
 async function assertProviderReadinessAllowsInvocation(
   input: SpecialistRunnerBaseInput,
   promptArtifact: PromptArtifactEnvelope,
@@ -587,7 +592,7 @@ async function assertProviderReadinessAllowsInvocation(
   if (input.providerTransferApproval === undefined) {
     if (
       input.cloudModelTransfer === "audited" &&
-      runType === "investigation-planner" &&
+      auditedCloudRunTypes.has(runType) &&
       promptArtifact.manifest.production?.schemaVersion === "agent-production-prompt-binding.v1"
     ) {
       assertPromptArtifactCanTransferToRemoteProvider(promptArtifact);

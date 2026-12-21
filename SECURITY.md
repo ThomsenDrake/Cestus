@@ -25,21 +25,27 @@ development methodology, tool, model, or execution environment.
 ## Model Inputs
 
 Decided by Drake on 2026-12-21. Cloud models are treated as zero-data-retention
-and as secure as local models for model inputs.
+and as secure as local models for model inputs. This covers the investigation
+planner, PRR advice, and evidence triage.
 
-- The investigation planner sends all selected evidence to its configured model,
-  cloud or local, including evidence not yet human-reviewed and evidence marked
+- Specialist model inputs include all selected evidence, cloud or local,
+  including evidence not yet human-reviewed and evidence marked
   redaction-required.
-- Planner model inputs never include tombstoned or quarantined evidence,
-  evidence tagged `credential_risk`, or credential-shaped text. The secret scan
-  stays on every rendered production prompt.
-- Cloud planner sends need no per-send human approval. This standing decision
-  is the authorization for those sends. Each send is first recorded in the
-  append-only ledger (`agent.model-invocation.requested`: provider, model, run,
-  exact-byte hash of the prompt artifact and of each context pack, time). If the
-  record cannot be written, nothing is sent.
-- Other specialist runs keep their existing provider-transfer approvals until
-  changed explicitly.
+- Specialist model inputs never include tombstoned or quarantined evidence,
+  evidence tagged `credential_risk`, or credential-shaped text. Such evidence
+  is dropped, or its source text is replaced with a withheld marker, and the
+  run carries on. The secret scan stays on every rendered production prompt.
+- Cloud planner and PRR advice sends need no per-send human approval. This
+  standing decision is the authorization for those sends. Each send is first
+  recorded in the append-only ledger (`agent.model-invocation.requested`:
+  provider, model, run, exact-byte hash of the prompt artifact and of each
+  context pack, time). If the record cannot be written, nothing is sent.
+- Evidence triage has no cloud send path; its remote mode only records a
+  pending request.
+- Sourced turns of timeline and contradiction runs keep their existing input
+  filters and exact-byte provider-transfer approval until a follow-up change
+  moves them to this policy. Pending approvals that no longer match the exact
+  prompt bytes still fail closed.
 - This covers model inputs only. Every output, export, and publication gate
   below and in the product code is unchanged.
 
