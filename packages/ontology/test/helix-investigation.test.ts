@@ -509,6 +509,86 @@ it("compares two selected tabular snapshots without changing the ledger", async 
   expect(await ledger.readAll()).toEqual(events);
 });
 
+it("verifies a large workbook extraction once per county gap read and still refuses tampered bytes", async () => {
+  const ledger = new InMemoryEventLedger();
+  const records = new Map<string, Buffer>();
+  const reads = { blob: 0, derivative: 0 };
+  const put = (bytes: string) => {
+    const buffer = Buffer.from(bytes);
+    const hash = sha256ContentHash(buffer);
+    records.set(hash, buffer);
+    return hash;
+  };
+  const get = async (hash: ContentHash) => {
+    const bytes = records.get(hash);
+    if (!bytes) throw new Error("Missing fixture bytes");
+    return Buffer.from(bytes);
+  };
+  const blobStore = { async get(hash: ContentHash) { reads.blob += 1; return await get(hash); } };
+  const derivativeStore = { async get(hash: ContentHash) { reads.derivative += 1; return await get(hash); } };
+  const evidenceId = "ev_large_roster";
+  const extractionId = "parse_large_roster";
+  const headers = ["id", "county"];
+  const rowCount = 150;
+  const counties = Array.from({ length: rowCount }, (_, index) => index === rowCount - 1 ? "N/A" : `County ${index}`);
+  const contentHash = put(["id,county", ...counties.map((county, index) => `${index + 1},${county}`)].join("\n"));
+  const passages = counties.map((county, index) => ({
+    text: `id: ${index + 1}\ncounty: ${county}`,
+    locator: { kind: "csv", sheet: "roster.csv", headerRow: 1, columnStart: 1, columnEnd: 2, headers, row: index + 2,
+      omittedColumns: [], cells: [{ column: 1, header: "id", value: String(index + 1) }, { column: 2, header: "county", value: county }] }
+  }));
+  const extractionHash = put(JSON.stringify({
+    schemaVersion: "evidence-extraction.v1", extractionId, evidenceId, sourceContentHash: contentHash,
+    extractor: localExtractorIdentity, format: "csv", text: passages.map(passage => passage.text).join("\n\n"), passages
+  }));
+  const original = await ledger.append({ type: "evidence.ingested", version: 1, streamId: evidenceId, context,
+    payload: { evidenceId, source: { kind: "file", label: "roster.csv" }, contentHash, mediaType: "text/csv", sizeBytes: 20 } });
+  const completed = await ledger.append({ type: "ingestion.parse.completed", version: 1, streamId: extractionId, context,
+    payload: { sourceCollectionId: "src_table", importBatchId: "imp_table", evidenceId, parseJobId: extractionId, lane: "local",
+      parser: localExtractorIdentity, outputHash: extractionHash, outputMediaType: extractionMediaType, completedAt: context.occurredAt } });
+  const events = await ledger.readAll();
+  const { revision, lastEventId, logDigest } = ledgerWatermarkFromEvents(events);
+  const watermark = { nodes: [{ $label: WATERMARK_NODE_LABEL, _db: workspaceId, stableKey: "watermark:fixture",
+    revision, lastAuthorityId: lastEventId, logDigest, sourceId: workspaceId, sourceEventId: lastEventId, authorityId: lastEventId }] };
+  const marker = { marker: [{ $label: investigativeProjectionLabel, _db: workspaceId, stableKey: investigativeProjectionKey,
+    sourceId: workspaceId, authorityId: events[0]!.id, sourceEventId: events[0]!.id }] };
+  const rows = passages.map((passage, index) => ({
+    $label: "Passage", _db: workspaceId, stableKey: `passage:${evidenceId}:${extractionId}:${index}`, sourceId: evidenceId,
+    evidenceId, contentHash, extractionId, extractionContentHash: extractionHash, authorityId: completed.id,
+    sourceEventId: completed.id, passageIndex: index, locatorKind: "csv", locator: JSON.stringify(passage.locator)
+  }));
+  const graphRead = () => vi.fn().mockResolvedValueOnce(watermark).mockResolvedValueOnce(marker)
+    .mockResolvedValueOnce({ documentaryGaps: rows }).mockResolvedValueOnce(watermark);
+  const scopeFor = (executeRead: ReturnType<typeof graphRead>) => ({
+    databaseName: workspaceId, workspaceId, readEvents: () => ledger.readAll(), authorizeLocalRead: () => {},
+    client: { async executeRead<R>(batch: Parameters<HelixClient["executeRead"]>[0]): Promise<R> {
+      return executeRead(batch) as R;
+    } }, blobStore, derivativeStore, evidenceIds: [evidenceId]
+  });
+
+  const result = await findInvestigativeGaps(scopeFor(graphRead()), { kind: "county-na-blindspots" });
+  expect(result.gaps).toMatchObject([{ evidenceId, contentHash, quote: passages[rowCount - 1]!.text,
+    locator: passages[rowCount - 1]!.locator, sourceEventIds: [original.id, completed.id] }]);
+  expect(reads).toEqual({ blob: 1, derivative: 1 });
+
+  const derivativeBytes = records.get(extractionHash)!;
+  records.set(extractionHash, Buffer.from(derivativeBytes.toString("utf8").replace("County 0", "County X")));
+  await expect(findInvestigativeGaps(scopeFor(graphRead()), { kind: "county-na-blindspots" }))
+    .rejects.toThrow("Neighborhood extraction hash changed.");
+  records.set(extractionHash, derivativeBytes);
+
+  const sourceBytes = records.get(contentHash)!;
+  records.set(contentHash, Buffer.from(sourceBytes.toString("utf8").replace("County 0", "County X")));
+  await expect(findInvestigativeGaps(scopeFor(graphRead()), { kind: "county-na-blindspots" }))
+    .rejects.toThrow("Neighborhood evidence does not match the ledger.");
+  records.set(contentHash, sourceBytes);
+
+  reads.blob = 0;
+  reads.derivative = 0;
+  await expect(findInvestigativeGaps(scopeFor(graphRead()), { kind: "county-na-blindspots" })).resolves.toEqual(result);
+  expect(reads).toEqual({ blob: 1, derivative: 1 });
+});
+
 describe.runIf(Boolean(url))("Milestone 3 on pinned Helix", () => {
   const databaseName = `ws_m3_queries_${Date.now()}`;
   const foreignDatabase = `${databaseName}_foreign`;

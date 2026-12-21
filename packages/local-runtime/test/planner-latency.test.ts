@@ -15,6 +15,17 @@ describe("mounted investigation planner latency", () => {
     expect(result.handoffManifestBytes).toBeGreaterThanOrEqual(docs * blobBytes);
   }, 120_000);
 
+  it("reads a large tabular extraction a bounded number of times while planning over its passages", async () => {
+    const result = await runPlannerLatencyBenchmark({
+      docs: 2, blobBytes: 64 * 1024, fillerEvents: 0, modelDelayMs: 0, tabularPassages: 2_000
+    });
+
+    expect(result.modelCalls).toBe(1);
+    expect(result.tabularPassages).toBe(2_000);
+    expect(result.tabularExtractionReads).toBeGreaterThan(0);
+    expect(result.tabularExtractionReads).toBeLessThanOrEqual(4);
+  }, 120_000);
+
   it("still fails closed before any model call when a source blob no longer matches its content hash", async () => {
     await expect(runPlannerLatencyBenchmark({
       docs: 3,

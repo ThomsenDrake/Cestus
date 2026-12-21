@@ -6,7 +6,11 @@ import { join } from "node:path";
 import { performance } from "node:perf_hooks";
 import { pathToFileURL } from "node:url";
 import { createAgentRuntime } from "../../packages/agent/src/runtime.js";
+import { InMemoryHelixGraphTransport, WATERMARK_NODE_LABEL, type HelixClient } from "../../packages/helix-contrib/src/index.js";
+import { extractDocument } from "../../packages/ingestion/src/extraction.js";
 import { FileBlobStore } from "../../packages/ontology/src/blob-store.js";
+import { extractionMediaType } from "../../packages/ontology/src/extraction-contracts.js";
+import { rebuildHelixFromLedger } from "../../packages/ontology/src/helix-adapter.js";
 import type { AppendableKnowledgeEvent, KnowledgeEvent } from "../../packages/ontology/src/contracts.js";
 import { createPortableWorkspace } from "../../packages/workspace/src/index.js";
 import { handleAgentHttpRoute } from "../../packages/local-runtime/src/agent-http-routes.js";
@@ -14,6 +18,7 @@ import { bindMountedAdvisoryHandoffForLocalAgentRuntimeFactory } from "../../pac
 import { createMountedSourcedInvestigationExecutionPort } from "../../packages/local-runtime/src/agent-runtime-mounted-task.js";
 import { resolveLocalRuntimeConfig } from "../../packages/local-runtime/src/config.js";
 import { createSqlitePrrRuntime } from "../../packages/local-runtime/src/runtime-factory.js";
+import type { MountedSpecialistGraph } from "../../packages/local-runtime/src/specialist-graph-context.js";
 import { createResidentSupervisionRuntime } from "../../packages/local-runtime/src/wake-supervisor-runtime.js";
 
 export interface PlannerLatencyBenchmarkOptions {
@@ -23,6 +28,7 @@ export interface PlannerLatencyBenchmarkOptions {
   readonly modelDelayMs: number;
   readonly keepWorkspace?: boolean;
   readonly tamperFirstSourceBlob?: boolean;
+  readonly tabularPassages?: number;
 }
 
 export interface PlannerLatencyBenchmarkResult {
@@ -41,6 +47,9 @@ export interface PlannerLatencyBenchmarkResult {
   readonly blobReadBytes: number;
   readonly handoffMaterialBytes: number;
   readonly handoffManifestBytes: number;
+  readonly tabularPassages: number;
+  readonly tabularExtractionBytes: number;
+  readonly tabularExtractionReads: number;
 }
 
 const now = () => "2026-08-03T12:00:00.000Z";
@@ -98,6 +107,46 @@ function syntheticPlannerOutput(evidenceId: string) {
     }],
     prrDrafts: [],
     safeNextSteps: ["Review the local plan and decide whether to create a separate task."]
+  };
+}
+
+function syntheticRosterCsv(rows: number): Buffer {
+  const lines = ["Agency,Name,County,Amount"];
+  for (let index = 0; index < rows; index += 1) {
+    const county = index >= rows - 3 ? "N/A" : `County ${index % 67}`;
+    lines.push(`Agency ${index % 37},Person ${index},${county},${index * 3}`);
+  }
+  return Buffer.from(lines.join("\n"), "utf8");
+}
+
+function syntheticSpecialistGraph(databaseName: string, transport: InMemoryHelixGraphTransport): MountedSpecialistGraph {
+  const rowBudget = 200;
+  const nodesFor = async (label: string): Promise<Record<string, unknown>[]> =>
+    (await transport.findNodesByLabel(databaseName, label))
+      .map(node => ({ $label: node.label, stableKey: node.stableKey, ...node.properties }));
+  return {
+    databaseName,
+    client: {
+      async executeRead<R>(batch: Parameters<HelixClient["executeRead"]>[0]): Promise<R> {
+        const json = batch.toQueryJson();
+        const binding = (JSON.parse(json) as { query: { read: { returns: string[] } } }).query.read.returns[0];
+        if (binding === "documentaryGaps") {
+          if (!json.includes("locatorKind")) return { documentaryGaps: [], producers: [] } as R;
+          const passages = (await nodesFor("Passage"))
+            .filter(node => node.locatorKind === "csv" || node.locatorKind === "xlsx")
+            .sort((left, right) => String(left.stableKey) < String(right.stableKey) ? -1 : 1)
+            .slice(0, rowBudget + 1);
+          return { documentaryGaps: passages } as R;
+        }
+        if (binding === "passages") return { passages: [] } as R;
+        const labels: Record<string, string> = { nodes: WATERMARK_NODE_LABEL, marker: "InvestigativeProjection", gaps: "Document" };
+        const label = binding === undefined ? undefined : labels[binding];
+        if (binding === undefined || label === undefined) throw new Error(`Unexpected synthetic graph query ${binding}.`);
+        const nodes = await nodesFor(label);
+        if (binding !== "gaps") return { [binding]: nodes } as R;
+        return { gaps: nodes.sort((left, right) => String(left.stableKey) < String(right.stableKey) ? -1 : 1).slice(0, 9) } as R;
+      }
+    }
   };
 }
 
@@ -200,6 +249,61 @@ export async function runPlannerLatencyBenchmark(
       const digest = inputArtifactHashes[0].slice("sha256:".length);
       writeFileSync(join(mounted.paths.blobRoot, "sha256", digest.slice(0, 2), digest), syntheticBlob(-1, options.blobBytes));
     }
+    const tabularPassages = options.tabularPassages ?? 0;
+    let tabularExtractionHash: `sha256:${string}` | undefined;
+    let tabularExtractionBytes = 0;
+    if (tabularPassages > 0) {
+      const evidenceId = "ev_planner_bench_roster";
+      const extractionId = "parse_planner_bench_roster";
+      const csv = syntheticRosterCsv(tabularPassages);
+      const stored = await blobs.put(csv);
+      const ingested = await handle.ledger.append({
+        type: "evidence.ingested",
+        version: 1,
+        streamId: `evidence_${evidenceId}`,
+        context,
+        payload: {
+          evidenceId,
+          source: { kind: "file", label: "synthetic-roster.csv" },
+          contentHash: stored.contentHash,
+          mediaType: "text/csv",
+          sizeBytes: stored.sizeBytes
+        }
+      } satisfies AppendableKnowledgeEvent<"evidence.ingested">);
+      const linked = await handle.ledger.append({
+        type: "ingestion.evidence.linked",
+        version: 1,
+        streamId: `ingestion_evidence_link_${evidenceId}`,
+        context: { ...context, causationId: ingested.id },
+        payload: {
+          evidenceId,
+          sourceCollectionId: "src_planner_bench",
+          importBatchId: "imp_planner_bench",
+          contentHash: stored.contentHash,
+          occurrenceIds: [`occ_${evidenceId}`]
+        }
+      } satisfies AppendableKnowledgeEvent<"ingestion.evidence.linked">);
+      const artifact = await extractDocument({
+        evidenceId, extractionId, sourceContentHash: stored.contentHash, content: csv, mediaType: "text/csv", sheetLabel: "Roster"
+      });
+      const artifactBytes = Buffer.from(JSON.stringify(artifact), "utf8");
+      const derivative = await new FileBlobStore(mounted.paths.derivativeRoot).put(artifactBytes);
+      tabularExtractionHash = derivative.contentHash;
+      tabularExtractionBytes = artifactBytes.byteLength;
+      await handle.ledger.append({
+        type: "ingestion.parse.completed",
+        version: 1,
+        streamId: extractionId,
+        context: { ...context, causationId: linked.id },
+        payload: {
+          sourceCollectionId: "src_planner_bench", importBatchId: "imp_planner_bench", evidenceId,
+          parseJobId: extractionId, lane: "local", parser: artifact.extractor, outputHash: derivative.contentHash,
+          outputMediaType: extractionMediaType, completedAt: now()
+        }
+      } satisfies AppendableKnowledgeEvent<"ingestion.parse.completed">);
+      sourceEventIds.push(ingested.id, linked.id);
+      inputArtifactHashes.push(stored.contentHash);
+    }
     const taskId = "task_planner_bench";
     const created = await setup.createTask({
       taskId,
@@ -210,6 +314,17 @@ export async function runPlannerLatencyBenchmark(
       inputArtifactHashes
     });
     if (!created.ok) throw new Error("benchmark planner task was not created");
+    let specialistGraph: MountedSpecialistGraph | undefined;
+    if (tabularPassages > 0) {
+      const databaseName = "ws_planner_bench_graph";
+      const transport = new InMemoryHelixGraphTransport();
+      await rebuildHelixFromLedger({
+        databaseName, transport, events: await handle.ledger.readAll(),
+        blobStore: new FileBlobStore(mounted.paths.blobRoot),
+        derivativeStore: new FileBlobStore(mounted.paths.derivativeRoot)
+      });
+      specialistGraph = syntheticSpecialistGraph(databaseName, transport);
+    }
     const supervision = createResidentSupervisionRuntime({
       runtimeHandle: handle,
       actor,
@@ -224,7 +339,7 @@ export async function runPlannerLatencyBenchmark(
           investigationId
         });
       },
-      sourcedInvestigationExecution: createMountedSourcedInvestigationExecutionPort({ handle, now, operator })
+      sourcedInvestigationExecution: createMountedSourcedInvestigationExecutionPort({ handle, now, operator, specialistGraph })
     });
     supervisions.push(supervision);
 
@@ -258,6 +373,7 @@ export async function runPlannerLatencyBenchmark(
     let blobReadBytes = 0;
     let sourceBlobReads = 0;
     let sourceBlobReadBytes = 0;
+    let tabularExtractionReads = 0;
     const sourceRoot = mounted.paths.blobRoot;
     FileBlobStore.prototype.get = async function (this: FileBlobStore, contentHash) {
       const bytes = await originalGet.call(this, contentHash);
@@ -267,6 +383,7 @@ export async function runPlannerLatencyBenchmark(
         sourceBlobReads += 1;
         sourceBlobReadBytes += bytes.byteLength;
       }
+      if (contentHash === tabularExtractionHash) tabularExtractionReads += 1;
       return bytes;
     };
 
@@ -302,7 +419,10 @@ export async function runPlannerLatencyBenchmark(
       blobReads,
       blobReadBytes,
       handoffMaterialBytes: directoryBytes(join(mounted.paths.derivativeRoot, "specialist-handoff-material")),
-      handoffManifestBytes: directoryBytes(join(mounted.paths.derivativeRoot, "specialist-handoff-manifest"))
+      handoffManifestBytes: directoryBytes(join(mounted.paths.derivativeRoot, "specialist-handoff-manifest")),
+      tabularPassages,
+      tabularExtractionBytes,
+      tabularExtractionReads
     });
   } finally {
     FileBlobStore.prototype.get = originalGet;
@@ -337,7 +457,8 @@ if (import.meta.url === entrypoint) {
     blobBytes: nonNegativeInteger("CESTUS_BENCH_BLOB_KB", 1024) * 1024,
     fillerEvents: nonNegativeInteger("CESTUS_BENCH_FILLER_EVENTS", 2000),
     modelDelayMs: nonNegativeInteger("CESTUS_BENCH_MODEL_DELAY_MS", 1000),
-    keepWorkspace: process.env.CESTUS_BENCH_KEEP === "1"
+    keepWorkspace: process.env.CESTUS_BENCH_KEEP === "1",
+    tabularPassages: nonNegativeInteger("CESTUS_BENCH_TABULAR_PASSAGES", 0)
   });
   process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
 }

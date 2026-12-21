@@ -5,7 +5,7 @@ import {
 } from "../../helix-contrib/src/index.js";
 import type { KnowledgeEvent } from "./contracts.js";
 import { containsCredentialShapedEvidenceText } from "./evidence-service.js";
-import { extractionArtifactSchema, extractionMediaType } from "./extraction-contracts.js";
+import { extractionArtifactSchema, extractionMediaType, type ExtractionArtifact } from "./extraction-contracts.js";
 import { buildGovernanceProjection } from "./governance-projection.js";
 import { buildGraphProjection } from "./graph-projection.js";
 import type { ReadOnlyBlobStore } from "./helix-adapter.js";
@@ -465,7 +465,45 @@ const neighborhoodProperties = new Set([
   "extractionId", "passageIndex", "mediaType"
 ]);
 
-async function verifyNeighborhoodReference(scope: InvestigativeReadScope, events: readonly KnowledgeEvent[], ref: KnowledgeCitation) {
+interface CanonicalExtraction {
+  readonly artifact: ExtractionArtifact;
+  readonly textHasCredential: boolean;
+}
+
+interface CanonicalCitationReads {
+  sourceMatches(contentHash: ContentHash): Promise<boolean>;
+  extraction(extractionContentHash: ContentHash): Promise<CanonicalExtraction>;
+}
+
+function canonicalCitationReads(scope: InvestigativeReadScope): CanonicalCitationReads {
+  const sources = new Map<ContentHash, Promise<boolean>>();
+  const extractions = new Map<ContentHash, Promise<CanonicalExtraction>>();
+  return {
+    sourceMatches(contentHash) {
+      let matches = sources.get(contentHash);
+      if (matches === undefined) {
+        matches = scope.blobStore.get(contentHash).then(bytes => sha256ContentHash(bytes) === contentHash);
+        sources.set(contentHash, matches);
+      }
+      return matches;
+    },
+    extraction(extractionContentHash) {
+      let extraction = extractions.get(extractionContentHash);
+      if (extraction === undefined) {
+        extraction = scope.derivativeStore.get(extractionContentHash).then(bytes => {
+          if (sha256ContentHash(bytes) !== extractionContentHash) throw new Error("Neighborhood extraction hash changed.");
+          const artifact = extractionArtifactSchema.parse(JSON.parse(bytes.toString("utf8")));
+          return { artifact, textHasCredential: containsCredentialShapedEvidenceText(artifact.text) };
+        });
+        extractions.set(extractionContentHash, extraction);
+      }
+      return extraction;
+    }
+  };
+}
+
+async function verifyNeighborhoodReference(scope: InvestigativeReadScope, events: readonly KnowledgeEvent[], ref: KnowledgeCitation,
+  reads: CanonicalCitationReads) {
   const original = events.find(event => event.type === "evidence.ingested" &&
     event.payload.evidenceId === ref.evidenceId && event.payload.contentHash === ref.sourceContentHash);
   const parse = events.find(event => event.type === "ingestion.parse.completed" &&
@@ -475,20 +513,18 @@ async function verifyNeighborhoodReference(scope: InvestigativeReadScope, events
       !ref.provenanceEventIds.includes(original.id) || !ref.provenanceEventIds.includes(parse.id) ||
       !isValidContentHash(ref.extractionContentHash))
     throw new Error("Neighborhood citation lacks canonical extraction provenance.");
-  const bytes = await scope.derivativeStore.get(ref.extractionContentHash);
-  if (sha256ContentHash(bytes) !== ref.extractionContentHash) throw new Error("Neighborhood extraction hash changed.");
-  const artifact = extractionArtifactSchema.parse(JSON.parse(bytes.toString("utf8")));
+  const { artifact, textHasCredential } = await reads.extraction(ref.extractionContentHash);
   const passage = artifact.passages[ref.passageIndex];
   if (!passage || artifact.evidenceId !== ref.evidenceId || artifact.sourceContentHash !== ref.sourceContentHash ||
       artifact.extractionId !== ref.extractionId || !isDeepStrictEqual(passage.locator, ref.locator) ||
-      !passage.text.includes(ref.quote) || containsCredentialShapedEvidenceText(artifact.text) ||
+      !passage.text.includes(ref.quote) || textHasCredential ||
       containsCredentialShapedEvidenceText(passage.text))
     throw new Error("Neighborhood citation does not match a safe canonical passage.");
   return [original.id, parse.id];
 }
 
 async function citeNeighborhoodNode(scope: InvestigativeReadScope, events: readonly KnowledgeEvent[],
-  row: StoredHelixNode, hidden: ReadonlySet<string>) {
+  row: StoredHelixNode, hidden: ReadonlySet<string>, reads: CanonicalCitationReads) {
   const { sourceId, contentHash, authorityId, sourceEventId, locator } = row.properties;
   const authority = events.find(event => event.id === authorityId);
   if (!authority || typeof sourceId !== "string" || (sourceEventId !== undefined && sourceEventId !== authorityId))
@@ -499,7 +535,7 @@ async function citeNeighborhoodNode(scope: InvestigativeReadScope, events: reado
   if (typeof contentHash === "string" && isValidContentHash(contentHash)) {
     const original = events.find(event => event.type === "evidence.ingested" &&
       event.payload.evidenceId === sourceId && event.payload.contentHash === contentHash);
-    if (!original || hidden.has(sourceId) || sha256ContentHash(await scope.blobStore.get(contentHash)) !== contentHash)
+    if (!original || hidden.has(sourceId) || !await reads.sourceMatches(contentHash))
       throw new Error("Neighborhood evidence does not match the ledger.");
     let verifiedLocator: KnowledgeCitation["locator"] | undefined;
     if (row.label === "Passage") {
@@ -511,15 +547,13 @@ async function citeNeighborhoodNode(scope: InvestigativeReadScope, events: reado
           typeof passageIndex !== "number" || !Number.isSafeInteger(passageIndex) ||
           row.stableKey !== helixPassageStableKey(sourceId, authority.payload.parseJobId, passageIndex))
         throw new Error("Neighborhood passage authority does not match the ledger.");
-      const bytes = await scope.derivativeStore.get(extractionContentHash);
-      if (sha256ContentHash(bytes) !== extractionContentHash) throw new Error("Neighborhood extraction hash changed.");
-      const artifact = extractionArtifactSchema.parse(JSON.parse(bytes.toString("utf8")));
+      const { artifact, textHasCredential } = await reads.extraction(extractionContentHash);
       const passage = artifact.passages[passageIndex];
       if (!passage || artifact.evidenceId !== sourceId || artifact.sourceContentHash !== contentHash ||
           artifact.extractionId !== extractionId || JSON.stringify(passage.locator) !== locator ||
-          containsCredentialShapedEvidenceText(artifact.text) || containsCredentialShapedEvidenceText(passage.text))
+          textHasCredential || containsCredentialShapedEvidenceText(passage.text))
         throw new Error("Neighborhood passage locator does not match the extraction.");
-      verifiedLocator = passage.locator;
+      verifiedLocator = structuredClone(passage.locator);
       if (passage.text.length <= 2_000 && !containsCredentialShapedEvidenceText(passage.text))
         quote = passage.text;
     } else if (row.label === "Date") {
@@ -533,7 +567,7 @@ async function citeNeighborhoodNode(scope: InvestigativeReadScope, events: reado
         bridgeValue(proposal, role, item, index, usesUSDateOrder(events, scope.workspaceId, authority.id))?.value === date);
       if (!proposal || !supporting || row.stableKey !== `date:${proposal.assertionId}:${role}`)
         throw new Error("Neighborhood date does not match an accepted cited date.");
-      citedEvents = [proposal.proposalEventId, ...await verifyNeighborhoodReference(scope, events, supporting)];
+      citedEvents = [proposal.proposalEventId, ...await verifyNeighborhoodReference(scope, events, supporting, reads)];
       verifiedLocator = supporting.locator;
       if (supporting.quote.length <= 2_000 && !containsCredentialShapedEvidenceText(supporting.quote))
         quote = supporting.quote;
@@ -592,12 +626,13 @@ export async function readInvestigativeNeighborhood(scope: InvestigativeReadScop
     }
     const result = await scope.client.executeRead(batch.returning(names));
     let truncated = false;
+    const reads = canonicalCitationReads(scope);
     const layers = await Promise.all(names.map(async (name, index) => {
       const rows = decode(result, name, scope, query.hops[index]!.toLabel, limit + 1);
       if (evidenceIds && rows.some(row => typeof row.properties.sourceId !== "string" || !evidenceIds.has(row.properties.sourceId)))
         throw new Error("Helix neighborhood result is outside the selected evidence.");
       truncated ||= rows.length > limit;
-      return Promise.all(rows.slice(0, limit).map(row => citeNeighborhoodNode(scope, events, row, graph.hidden)));
+      return Promise.all(rows.slice(0, limit).map(row => citeNeighborhoodNode(scope, events, row, graph.hidden, reads)));
     }));
     return { layers, truncated };
   }, { readsAssertionNodes });
@@ -788,10 +823,11 @@ async function findDocumentaryGaps(scope: InvestigativeReadScope,
       }));
     const knowledge = kind === "county-na-blindspots" ? undefined : buildGraphProjection(events).knowledge;
     const gaps = [];
+    const reads = canonicalCitationReads(scope);
     for (const row of rows.slice(0, rowBudget)) {
       if (scope.evidenceIds && !scope.evidenceIds.some(id => row.properties.sourceId === id))
         throw new Error("Helix gap is outside the selected evidence.");
-      const cited = await citeNeighborhoodNode(scope, events, row, graph.hidden);
+      const cited = await citeNeighborhoodNode(scope, events, row, graph.hidden, reads);
       const { citation } = cited;
       const { evidenceId, contentHash, sourceEventIds } = citation;
       if (!evidenceId || !contentHash) throw new Error("Helix gap has no evidence citation.");
@@ -817,7 +853,7 @@ async function findDocumentaryGaps(scope: InvestigativeReadScope,
         if (!proposal || !ref || proposal.value.type !== "string") continue;
         if (kind === "roster-agency-without-production" &&
             producerNames.has(normalizeBridgeValue("organization", proposal.value.value))) continue;
-        const supporting = await verifyNeighborhoodReference(scope, events, ref);
+        const supporting = await verifyNeighborhoodReference(scope, events, ref, reads);
         locator = ref.locator;
         quote = ref.quote;
         if (quote.length > 2_000 || containsCredentialShapedEvidenceText(quote)) continue;
