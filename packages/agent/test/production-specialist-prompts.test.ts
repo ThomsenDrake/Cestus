@@ -1088,7 +1088,8 @@ describe("production specialist prompt registrations", () => {
       "Neither legal lock nor governance lock was cleared.",
       "None of the governance locks were cleared.",
       "No legal escalation was filed and no governance lock was cleared.",
-      "No public records request was sent and no governance lock was cleared."
+      "No public records request was sent and no governance lock was cleared.",
+      "Review only. No public records request was sent."
     ]) {
       expect(prr(denial).runType, denial).toBe("prr-negotiation");
     }
@@ -1103,6 +1104,13 @@ describe("production specialist prompt registrations", () => {
       "A legal escalation was filed.",
       "The legal escalation was executed.",
       "The public records request was sent.",
+      "It is false that no governance lock was cleared.",
+      "It is untrue that no governance lock was cleared.",
+      "It is false that no legal escalation was filed and no governance lock was cleared.",
+      "We denied that no governance lock was cleared and no legal lock was cleared.",
+      "The yes/no review task was created.",
+      "The yes/no governance lock was cleared.",
+      "The yes/no public records request was sent.",
       "No one disputes the governance lock was cleared.",
       "No clerk wrote that the governance lock was cleared.",
       "No evidence the governance lock was cleared.",

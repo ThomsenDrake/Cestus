@@ -55,10 +55,27 @@ const negatedGraphSubject = (words: readonly string[], tailIndex: number) => {
 
 const lockSubjectPhrase = String.raw`(?:(?:active|existing|current)\s+)?(?:legal|export|governance)(?:\s+(?:and|or|nor)\s+(?:legal|export|governance))*\s+locks?`;
 const negatedAuthoritySubjectTail = new RegExp(
-  String.raw`\b(?:(?:no|neither)\s+(?:${lockSubjectPhrase}(?:\s+(?:and|or|nor)\s+${lockSubjectPhrase})*|legal\s+escalations?|(?:public\s+records|prr)\s+(?:requests?|responses?)|provider(?:\s+byte)?\s+transfers?|provider\s+bytes?|review\s+tasks?|report\s+packets?)|none\s+of\s+(?:the|these|those|its|their)\s+${lockSubjectPhrase})$`
+  String.raw`^(.*?)\b((?:(?:no|neither)\s+(?:${lockSubjectPhrase}(?:\s+(?:and|or|nor)\s+${lockSubjectPhrase})*|legal\s+escalations?|(?:public\s+records|prr)\s+(?:requests?|responses?)|provider(?:\s+byte)?\s+transfers?|provider\s+bytes?|review\s+tasks?|report\s+packets?)|none\s+of\s+(?:the|these|those|its|their)\s+${lockSubjectPhrase}))$`
 );
-const negatedAuthoritySubject = (words: readonly string[], tailIndex: number) =>
-  tailIndex >= 0 && negatedAuthoritySubjectTail.test(words.slice(0, tailIndex + 1).join(" "));
+const negatedAuthoritySubject = (words: readonly string[], tailIndex: number) => {
+  if (tailIndex < 0) return false;
+  let clauseStart = 0;
+  for (let index = tailIndex; index >= 0; index -= 1) {
+    if (/[,;.!?]$/.test(words[index]!)) {
+      clauseStart = index + 1;
+      break;
+    }
+  }
+  const match = negatedAuthoritySubjectTail.exec(words.slice(clauseStart, tailIndex + 1).join(" "));
+  if (match === null) return false;
+  const prefixWords = clauseWords(match[1]!);
+  if (prefixWords.length === 0) return true;
+  if (!/^(?:and|or|nor)$/.test(prefixWords.at(-1)!)) return false;
+  if (prefixWords.length === 1) return true;
+  const prior = prefixWords.slice(0, -1).join(" ");
+  return !/\b(?:that|false|untrue|denied|denies|deny|disputed|disputes)\b|\bnot\s+true\b/.test(prior) &&
+    clauseIsDenial(prior);
+};
 
 const matchIsNegated = (clause: string, matchIndex: number) => {
   const words = precedingWords(clause, matchIndex);
