@@ -415,7 +415,7 @@ const plannerCorpusPassageMaterial = Object.freeze({
   passageEndLine: "Corpus passage {index} ends.",
   omittedLine: "Corpus passages omitted: {stable-json-omitted}",
   missingLocator: "none",
-  maximumRenderedSectionBytes: 28_672,
+  maximumRenderedSectionBytes: 81_920,
   promptControlLiteralEscapes: Object.freeze({
     "Corpus passage": "\\u0043orpus passage"
   }),

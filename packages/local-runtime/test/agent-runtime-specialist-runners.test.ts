@@ -429,6 +429,321 @@ describe("untrusted specialist runner", () => {
     expect(corpus.searches.length).toBeGreaterThan(0);
   }, mountedSourcedMultiWorkflowTimeoutMs);
 
+  it("recalls passages across smaller narrative docs and caps a dominant spreadsheet on mounted cold-start planning in one ontology batch", async () => {
+    const databaseName = "ws_synthetic_cold_start_multidoc";
+    const workspaceId = `ws_cold_start_${mountedTempDirs.length + 1}`;
+    const workspaceRoot = mkdtempSync(join(tmpdir(), "cestus-cold-start-"));
+    mountedTempDirs.push(workspaceRoot);
+    createPortableWorkspace({
+      rootDir: workspaceRoot,
+      workspaceId,
+      label: "Mounted cold-start multi-doc corpus",
+      createdAt: sourcedNow,
+      createdBy: "agent_default"
+    });
+    const handle = createSqlitePrrRuntime({
+      config: resolveLocalRuntimeConfig({
+        cwd: workspaceRoot,
+        env: { CESTUS_LOCAL_STORAGE: "portable-workspace", CESTUS_WORKSPACE_ROOT: workspaceRoot }
+      }),
+      actor: { id: "actor_cold_start_test", kind: "system", label: "Cold Start Test" },
+      now: () => sourcedNow
+    });
+    mountedHandles.push(handle);
+    const actor = Object.freeze({ id: "agent_default" as const, kind: "agent" as const, label: "Cestus Agent" as const });
+    const operator = Object.freeze({ id: "actor_cold_start_op", kind: "human" as const, label: "Cold Start Operator" });
+    const setup = createAgentRuntime({ ledger: handle.ledger, actor, now: () => sourcedNow, providers: [] });
+    await setup.initializeDefaultIdentity({ workspaceId, allowedRunTypes: ["investigation-planner"] });
+    const mount = handle.mountedWorkspace!;
+    const blobStore = new FileBlobStore(mount.paths.blobRoot);
+    const derivativeStore = new FileBlobStore(mount.paths.derivativeRoot);
+    const context = {
+      actor: operator,
+      occurredAt: sourcedNow,
+      correlationId: "corr_cold_start",
+      coreVersion: "0.1.0",
+      packVersions: { core: "0.1.0", ingestion: "0.1.0" }
+    };
+    const sourceEventIds: string[] = [];
+    const inputArtifactHashes: `sha256:${string}`[] = [];
+    const ingestDoc = async (input: {
+      readonly evidenceId: string;
+      readonly label: string;
+      readonly mediaType: string;
+      readonly sourceBytes: Buffer;
+      readonly passages: readonly string[];
+    }) => {
+      const stored = await blobStore.put(input.sourceBytes);
+      const occurrenceId = `occ_${input.evidenceId}`;
+      await handle.ledger.append({
+        type: "ingestion.occurrence.observed",
+        version: 1,
+        streamId: `ingestion_occurrence_${occurrenceId}`,
+        context,
+        payload: {
+          occurrenceId,
+          scanBatchId: "scan_cold_start",
+          sourceCollectionId: "src_cold_start",
+          contentHash: stored.contentHash,
+          sourcePath: `county_records/2026/${input.label}`,
+          sizeBytes: stored.sizeBytes,
+          observedAt: sourcedNow,
+          status: "new"
+        }
+      });
+      const ingested = await handle.ledger.append({
+        type: "evidence.ingested",
+        version: 1,
+        streamId: `evidence_${input.evidenceId}`,
+        context,
+        payload: {
+          evidenceId: input.evidenceId,
+          source: { kind: "dataset", label: "Public ingestion import src_cold_start/imp_cold_start" },
+          contentHash: stored.contentHash,
+          mediaType: input.mediaType,
+          sizeBytes: stored.sizeBytes
+        }
+      });
+      const linked = await handle.ledger.append({
+        type: "ingestion.evidence.linked",
+        version: 1,
+        streamId: `ingestion_evidence_link_${input.evidenceId}`,
+        context: { ...context, causationId: ingested.id },
+        payload: {
+          evidenceId: input.evidenceId,
+          sourceCollectionId: "src_cold_start",
+          importBatchId: "imp_cold_start",
+          contentHash: stored.contentHash,
+          occurrenceIds: [occurrenceId]
+        }
+      });
+      const extractionId = `parse_${input.evidenceId}`;
+      const derivative = await derivativeStore.put(Buffer.from(JSON.stringify({
+        schemaVersion: "evidence-extraction.v1",
+        extractionId,
+        evidenceId: input.evidenceId,
+        sourceContentHash: stored.contentHash,
+        extractor: localExtractorIdentity,
+        format: "text",
+        text: input.passages.join("\n"),
+        passages: input.passages.map((text, index) => ({
+          locator: { kind: "text", block: index + 1, start: 0, end: text.length },
+          text
+        }))
+      })));
+      await handle.ledger.append({
+        type: "ingestion.parse.completed",
+        version: 1,
+        streamId: extractionId,
+        context: { ...context, causationId: linked.id },
+        payload: {
+          sourceCollectionId: "src_cold_start",
+          importBatchId: "imp_cold_start",
+          evidenceId: input.evidenceId,
+          parseJobId: extractionId,
+          lane: "local",
+          parser: localExtractorIdentity,
+          outputHash: derivative.contentHash,
+          outputMediaType: extractionMediaType,
+          completedAt: sourcedNow
+        }
+      });
+      sourceEventIds.push(ingested.id, linked.id);
+      inputArtifactHashes.push(stored.contentHash);
+    };
+
+    const rosterRows = Array.from({ length: 200 }, (_, index) =>
+      `Detention roster row ${index}: County ${index % 12}, Agency ${index % 7}, bed minimum billing contract line ${index}.`
+    );
+    await ingestDoc({
+      evidenceId: "ev_roster_dominant",
+      label: "county_detention_roster.csv",
+      mediaType: "text/csv",
+      sourceBytes: Buffer.from(rosterRows.join("\n"), "utf8"),
+      passages: rosterRows
+    });
+    const narrativeDocs = [
+      {
+        evidenceId: "ev_agreement_01",
+        label: "IGSA-24-0117_Detention_Agreement.pdf",
+        text: "Agreement IGSA-24-0117 establishes a guaranteed daily minimum of 450 detention beds."
+      },
+      {
+        evidenceId: "ev_invoice_02",
+        label: "Harbor_Transport_Invoice.pdf",
+        text: "Harbor Transport invoice charges quarterly detention transport and bed fees."
+      },
+      {
+        evidenceId: "ev_memo_03",
+        label: "Sheriff_Staffing_Memo.pdf",
+        text: "Sheriff staffing memo documents open detention facility shift vacancies."
+      },
+      {
+        evidenceId: "ev_reply_04",
+        label: "Records_Custodian_Reply.txt",
+        text: "Records custodian reply confirms missing detention agreement amendments."
+      }
+    ] as const;
+    for (const doc of narrativeDocs) {
+      await ingestDoc({
+        evidenceId: doc.evidenceId,
+        label: doc.label,
+        mediaType: "text/plain",
+        sourceBytes: Buffer.from(doc.text, "utf8"),
+        passages: [doc.text]
+      });
+    }
+    const restrictedBytes = Buffer.from("Restricted whistleblower interview notes on county detention.");
+    await ingestDoc({
+      evidenceId: "ev_quarantined_05",
+      label: "Whistleblower_Confidential_Notes.txt",
+      mediaType: "text/plain",
+      sourceBytes: restrictedBytes,
+      passages: [restrictedBytes.toString("utf8")]
+    });
+    await new GovernanceService({ ledger: handle.ledger, actor: operator }).quarantineEvidence({
+      evidenceId: "ev_quarantined_05",
+      quarantineId: "quarantine_cold_start_mounted",
+      quarantinedBy: operator.id,
+      reason: "Restricted draft.",
+      lockLevel: "workflow"
+    });
+
+    const transport = new InMemoryHelixGraphTransport();
+    await rebuildHelixFromLedger({
+      databaseName,
+      transport,
+      events: await handle.ledger.readAll(),
+      blobStore,
+      derivativeStore
+    });
+    let markerReads = 0;
+    let passageSearchReads = 0;
+    const graph: MountedSpecialistGraph = {
+      databaseName,
+      client: {
+        async executeRead<R>(batch: Parameters<HelixClient["executeRead"]>[0]): Promise<R> {
+          const json = batch.toQueryJson();
+          const { query } = JSON.parse(json);
+          const binding = query.read.returns[0] as string;
+          if (binding === "marker") markerReads += 1;
+          if (binding === "documentaryGaps") return { documentaryGaps: [], producers: [] } as R;
+          if (binding === "passages" && json.includes("text_search_nodes")) {
+            passageSearchReads += 1;
+            const queryText = JSON.parse(`"${/"query_text":\{"value":\{"string":"((?:[^"\\]|\\.)*)"\}\}/.exec(json)?.[1] ?? ""}"`) as string;
+            const kMatch = /"k":\{"literal":(\d+)\}/.exec(json);
+            const k = kMatch === null ? 20 : Number(kMatch[1]);
+            const terms = queryText.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
+            const allowed = /"string_array":(\[[^\]]*\])/.exec(json);
+            const candidates = allowed === null ? undefined : JSON.parse(allowed[1]!) as string[];
+            const nodes = await transport.findNodesByLabel(databaseName, "Passage");
+            return {
+              passages: nodes
+                .filter(node => candidates === undefined || candidates.includes(String(node.properties.extractionId)))
+                .map(node => ({
+                  node,
+                  score: terms.filter(term => String(node.properties.text).toLowerCase().includes(term)).length +
+                    (node.properties.evidenceId === "ev_roster_dominant" ? 5 : 0)
+                }))
+                .filter(entry => entry.score > 0)
+                .sort((left, right) => right.score - left.score || left.node.stableKey.localeCompare(right.node.stableKey))
+                .slice(0, k)
+                .map(({ node, score }) => ({
+                  $id: node.stableKey,
+                  $label: node.label,
+                  $score: score,
+                  stableKey: node.stableKey,
+                  ...node.properties
+                }))
+            } as R;
+          }
+          const labels: Record<string, string> = { nodes: WATERMARK_NODE_LABEL, marker: "InvestigativeProjection", gaps: "Document" };
+          if (labels[binding] === undefined) throw new Error(`Unexpected graph query ${binding}.`);
+          const nodes = await transport.findNodesByLabel(databaseName, labels[binding]!);
+          return { [binding]: nodes.map(node => ({ $label: node.label, ...node.properties })) } as R;
+        }
+      }
+    };
+
+    const taskId = "task_cold_start_planner";
+    const created = await setup.createTask({
+      taskId,
+      title: "Investigate county detention agreements, bed minimums, and vendor invoices",
+      requestedBy: actor.id,
+      priority: "normal",
+      sourceEventIds,
+      inputArtifactHashes
+    });
+    expect(created.ok).toBe(true);
+    const supervision = createResidentSupervisionRuntime({
+      runtimeHandle: handle,
+      actor,
+      now: () => sourcedNow,
+      issueMountedSourcedInvestigationHandoff: async (wakeRuntime, task) => {
+        const advisory = task as unknown as { readonly taskId: string; readonly runId: string };
+        return await bindMountedAdvisoryHandoffForLocalAgentRuntimeFactory({
+          wakeRuntime,
+          taskId: advisory.taskId,
+          runId: advisory.runId,
+          runType: "investigation-planner",
+          investigationId: "inv_cold_start_001"
+        });
+      },
+      sourcedInvestigationExecution: createMountedSourcedInvestigationExecutionPort({
+        handle,
+        now: () => sourcedNow,
+        operator,
+        specialistGraph: graph
+      })
+    });
+    mountedSupervisions.push(supervision);
+
+    const result = await supervision.executeSourcedInvestigation({
+      taskId,
+      runId: "run_cold_start_planner",
+      runType: "investigation-planner",
+      investigationId: "inv_cold_start_001"
+    }) as { recorded: { handoff: { status: string; outputArtifacts: readonly { artifactKind: string; artifactHash: `sha256:${string}` }[] } } };
+    expect(result.recorded.handoff.status).toBe("ready-for-review");
+    const artifact = result.recorded.handoff.outputArtifacts.find(item => item.artifactKind === "investigation-plan-artifact");
+    const plan = await readMountedSourcedOutputArtifact(handle, artifact!.artifactHash) as {
+      contextPackRefs: readonly { contextPackId: string; contentHash: `sha256:${string}` }[];
+      promptArtifactHash: `sha256:${string}`;
+    };
+    const corpusRef = plan.contextPackRefs.find(ref => ref.contextPackId === "corpus-passages.v1");
+    const pack = await readMountedSourcedOutputArtifact(handle, corpusRef!.contentHash) as {
+      status: string;
+      queryPlan: { exact: string[]; bm25: string[] };
+      passages: readonly { evidenceId: string; text: string }[];
+      omitted: { governance: number; budget: number };
+    };
+    expect(pack.status).toBe("bound");
+    const serializedPlan = JSON.stringify(pack.queryPlan);
+    expect(serializedPlan).toContain("IGSA-24-0117");
+    expect(serializedPlan).toContain("Harbor Transport Invoice");
+    expect(serializedPlan).toContain("Sheriff Staffing Memo");
+    expect(serializedPlan).toContain("Records Custodian Reply");
+    expect(serializedPlan).not.toContain("imp_cold_start");
+    expect(serializedPlan).not.toContain("imp cold start");
+    expect(serializedPlan).not.toContain("county_records/2026");
+    expect(serializedPlan).not.toContain("Whistleblower");
+    const countsByDoc = new Map<string, number>();
+    for (const passage of pack.passages) {
+      countsByDoc.set(passage.evidenceId, (countsByDoc.get(passage.evidenceId) ?? 0) + 1);
+    }
+    for (const doc of narrativeDocs) {
+      expect(countsByDoc.get(doc.evidenceId)).toBe(1);
+    }
+    expect(countsByDoc.get("ev_roster_dominant")).toBeLessThanOrEqual(4);
+    expect(countsByDoc.has("ev_quarantined_05")).toBe(false);
+    expect(pack.omitted.governance).toBe(1);
+    expect(passageSearchReads).toBeGreaterThan(markerReads);
+
+    const prompt = await readMountedSourcedOutputArtifact(handle, plan.promptArtifactHash) as { text: string };
+    for (const doc of narrativeDocs) expect(prompt.text).toContain(doc.text);
+    expect(prompt.text).not.toContain("Whistleblower");
+  }, mountedSourcedMultiWorkflowTimeoutMs);
+
   it("cites a short offered passage verbatim in the local mounted planner output", async () => {
     const corpus = await mountedPlannerCorpusFixture({ passageText: "Date 5/1/24" });
     const result = await corpus.fixture.supervision.executeSourcedInvestigation({

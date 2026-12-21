@@ -136,7 +136,7 @@ import {
   createSourcedInvestigationSpecialistRunner,
   type UntrustedSpecialistRunner
 } from "./agent-runtime-specialist-runners.js";
-import { createMountedCorpusPassageSearch, readMountedSpecialistGraph, type MountedSpecialistGraph, type MountedSpecialistGraphContext, type SpecialistGraphFindingSummary } from "./specialist-graph-context.js";
+import { createMountedCorpusPassagesSource, readMountedSpecialistGraph, type MountedSpecialistGraph, type MountedSpecialistGraphContext, type SpecialistGraphFindingSummary } from "./specialist-graph-context.js";
 import { registerLocalRuntimeSelectedPrrContextPacks } from "./agent-prr-context-packs.js";
 import { serializeMountedTaskArtifactEffect } from "./mounted-task-effect-coordination.js";
 import { createLocalAgentProviderConfiguration } from "./agent-provider-readiness.js";
@@ -2488,20 +2488,47 @@ async function runMountedAdvisoryTaskInternal(
     handle: input.handle
   });
   if (input.runType === "investigation-planner") {
+    const selectedEvidenceIds = new Set(evidence.map((binding) => binding.evidenceId));
+    const occurrenceNameById = new Map<string, string>();
+    const ingestedLabelByEvidenceId = new Map<string, string>();
+    for (const event of contextEvents) {
+      if (event.type === "ingestion.occurrence.observed") {
+        const rawPath = event.payload.internalPath ?? event.payload.sourcePath;
+        const base = rawPath.split(/[\\/]/).filter(Boolean).at(-1);
+        if (base !== undefined) occurrenceNameById.set(event.payload.occurrenceId, base);
+      } else if (event.type === "evidence.ingested" && selectedEvidenceIds.has(event.payload.evidenceId)) {
+        ingestedLabelByEvidenceId.set(event.payload.evidenceId, event.payload.source.label);
+      }
+    }
+    const evidenceLabels: Record<string, readonly string[]> = {};
+    for (const binding of evidence) {
+      const occurrenceNames = [...new Set(
+        [...binding.occurrenceIds]
+          .sort()
+          .map((occurrenceId) => occurrenceNameById.get(occurrenceId))
+          .filter((name): name is string => name !== undefined && name.trim().length > 0)
+      )];
+      if (occurrenceNames.length > 0) {
+        evidenceLabels[binding.evidenceId] = occurrenceNames;
+      } else {
+        const fallbackLabel = ingestedLabelByEvidenceId.get(binding.evidenceId);
+        if (fallbackLabel !== undefined) evidenceLabels[binding.evidenceId] = [fallbackLabel];
+      }
+    }
     registerCorpusPassagesContextPack(contextRegistry, {
       generatedAt: operationTimestamp,
-      source: input.specialistGraph === undefined ? undefined : {
-        searchPassages: createMountedCorpusPassageSearch({
-          graph: input.specialistGraph,
-          handle: input.handle,
-          evidence,
-          revalidate: authority.revalidate,
-          readSourceArtifact: authority.readSourceArtifact
-        }),
-        readEvents: async () => await input.handle.ledger.readAll(),
-        readWithheldEvidenceIds: async (events, evidenceIds) =>
-          await mountedModelInputWithheldEvidence(input.handle, events, evidenceIds)
-      }
+      querySeeds: {
+        taskTitle: task.title,
+        ...(task.description === undefined ? {} : { objective: task.description }),
+        evidenceLabels
+      },
+      source: input.specialistGraph === undefined ? undefined : createMountedCorpusPassagesSource({
+        graph: input.specialistGraph,
+        handle: input.handle,
+        evidence,
+        revalidate: authority.revalidate,
+        readSourceArtifact: authority.readSourceArtifact
+      })
     });
     if (priorTimelineDraft === undefined) {
       registerMountedAdvisoryPlaceholderContextPack({

@@ -137,20 +137,52 @@ function decode(rows: Record<string, unknown>, binding: string, scope: Investiga
   return nodes;
 }
 
-export async function searchInvestigativePassages(scope: InvestigativeReadScope, query: {
+export interface InvestigativePassageQuery {
   readonly text: string;
-  readonly evidenceId?: string;
-  readonly limit?: number;
-}) {
-  const limit = limitFor(query.limit);
-  if (!query.text.trim() || query.text.length > 500) throw new Error("Invalid passage search query.");
+  readonly evidenceId?: string | undefined;
+  readonly limit?: number | undefined;
+}
+
+export interface InvestigativePassageHit {
+  readonly passageId: string;
+  readonly score: number;
+  readonly evidenceId: string;
+  readonly contentHash: ContentHash;
+  readonly extractionId: string;
+  readonly quote: string;
+  readonly locator: KnowledgeCitation["locator"];
+  readonly sourceEventIds: readonly string[];
+}
+
+export interface InvestigativePassageSearchResult {
+  readonly hits: readonly InvestigativePassageHit[];
+  readonly truncated: boolean;
+}
+
+const maxPassageBatchQueries = 128;
+const passageBatchConcurrency = 8;
+
+export async function searchInvestigativePassagesBatch(
+  scope: InvestigativeReadScope,
+  queries: readonly InvestigativePassageQuery[]
+): Promise<readonly InvestigativePassageSearchResult[]> {
+  if (queries.length > maxPassageBatchQueries) throw new Error("Passage search batch exceeds the query limit.");
+  const normalized = queries.map(query => {
+    const limit = limitFor(query.limit);
+    if (!query.text.trim() || query.text.length > 500) throw new Error("Invalid passage search query.");
+    return { text: query.text, evidenceId: query.evidenceId, limit };
+  });
+  const preselected = new Set(scope.evidenceIds);
+  if (scope.evidenceIds === undefined || preselected.size > 100 ||
+      normalized.some(query => query.evidenceId !== undefined && !preselected.has(query.evidenceId)))
+    throw new Error("Passage search requires a bounded selected evidence scope.");
+  if (normalized.length === 0) return [];
   return currentRead(scope, async (events, graph) => {
     const selected = new Set(scope.evidenceIds);
     if (scope.evidenceIds === undefined || selected.size > 100 ||
-        (query.evidenceId !== undefined && !selected.has(query.evidenceId)))
+        normalized.some(query => query.evidenceId !== undefined && !selected.has(query.evidenceId)))
       throw new Error("Passage search requires a bounded selected evidence scope.");
-    const permits = (id: string) => selected.has(id) && !graph.hidden.has(id) &&
-      (query.evidenceId === undefined || query.evidenceId === id);
+    const permits = (id: string) => selected.has(id) && !graph.hidden.has(id);
     const originals = new Map<string, Extract<KnowledgeEvent, { type: "evidence.ingested" }>>();
     const latest = new Map<string, Extract<KnowledgeEvent, { type: "ingestion.parse.completed" }>>();
     const terminal = new Map<string, Extract<KnowledgeEvent, { type: "ingestion.parse.completed" }>>();
@@ -164,56 +196,77 @@ export async function searchInvestigativePassages(scope: InvestigativeReadScope,
       }
     }
     for (const event of terminal.values()) latest.set(event.payload.evidenceId, event);
-    if (!latest.size) return { hits: [], truncated: false };
-    const ranked = await searchNodeTextIndex(scope.client, {
-      label: "Passage", property: "text", tenantValue: scope.databaseName, queryText: query.text,
-      k: limit + 1, binding: "passages",
-      candidates: { property: "extractionId", values: [...new Set([...latest.values()].map(event => event.payload.parseJobId))] },
-      properties: ["evidenceId", "sourceId", "contentHash", "extractionId", "extractionContentHash", "authorityId", "passageIndex", "locator"]
-    });
-    if (ranked.length > limit + 1) throw new Error("Invalid bounded Helix passage result.");
-    const hits = [];
-    let omitted = false;
-    for (const { node, score } of ranked) {
-      const { evidenceId, sourceId, contentHash, extractionId, extractionContentHash, authorityId, passageIndex, locator } = node.properties;
-      const original = typeof evidenceId === "string" ? originals.get(evidenceId) : undefined;
-      const extraction = typeof evidenceId === "string" ? latest.get(evidenceId) : undefined;
-      if (node.label !== "Passage" || node.properties._db !== scope.databaseName || !original || !extraction ||
-          typeof evidenceId !== "string" || sourceId !== evidenceId || contentHash !== original.payload.contentHash ||
-          typeof contentHash !== "string" || !isValidContentHash(contentHash) ||
-          extractionId !== extraction.payload.parseJobId || extractionContentHash !== extraction.payload.outputHash ||
-          typeof extractionContentHash !== "string" || !isValidContentHash(extractionContentHash) ||
-          extraction.payload.outputMediaType !== extractionMediaType || authorityId !== extraction.id ||
-          typeof passageIndex !== "number" || !Number.isSafeInteger(passageIndex) || passageIndex < 0 ||
-          node.stableKey !== helixPassageStableKey(evidenceId, extractionId, passageIndex))
-        throw new Error("Helix passage has no current selected evidence provenance.");
-      if (hits.length === limit) {
-        omitted = true;
-        continue;
+    const allExtractionIds = [...new Set([...latest.values()].map(event => event.payload.parseJobId))];
+    const reads = canonicalCitationReads(scope, "Helix passage bytes do not match canonical hashes.");
+    const runQuery = async (query: typeof normalized[number]): Promise<InvestigativePassageSearchResult> => {
+      let candidateExtractionIds: string[];
+      if (query.evidenceId !== undefined) {
+        const extraction = latest.get(query.evidenceId);
+        if (!extraction) return { hits: [], truncated: false };
+        candidateExtractionIds = [extraction.payload.parseJobId];
+      } else {
+        if (!allExtractionIds.length) return { hits: [], truncated: false };
+        candidateExtractionIds = allExtractionIds;
       }
-      const [bytes, derivative] = await Promise.all([
-        scope.blobStore.get(contentHash), scope.derivativeStore.get(extractionContentHash)
-      ]);
-      if (sha256ContentHash(bytes) !== contentHash || sha256ContentHash(derivative) !== extractionContentHash)
-        throw new Error("Helix passage bytes do not match canonical hashes.");
-      const artifact = extractionArtifactSchema.parse(JSON.parse(derivative.toString("utf8")));
-      const passage = artifact.passages[passageIndex];
-      if (!passage || artifact.evidenceId !== evidenceId || artifact.extractionId !== extractionId ||
-          artifact.sourceContentHash !== contentHash || JSON.stringify(passage.locator) !== locator ||
-          passage.text !== node.properties.text || containsCredentialShapedEvidenceText(artifact.text) ||
-          containsCredentialShapedEvidenceText(passage.text))
-        throw new Error("Helix passage does not match a safe canonical passage.");
-      if (passage.text.length > 2_000) {
-        omitted = true;
-        continue;
-      }
-      hits.push({
-        passageId: node.stableKey, score, evidenceId, contentHash, extractionId,
-        quote: passage.text, locator: passage.locator, sourceEventIds: [original.id, extraction.id]
+      const ranked = await searchNodeTextIndex(scope.client, {
+        label: "Passage", property: "text", tenantValue: scope.databaseName, queryText: query.text,
+        k: query.limit + 1, binding: "passages",
+        candidates: { property: "extractionId", values: candidateExtractionIds },
+        properties: ["evidenceId", "sourceId", "contentHash", "extractionId", "extractionContentHash", "authorityId", "passageIndex", "locator"]
       });
+      if (ranked.length > query.limit + 1) throw new Error("Invalid bounded Helix passage result.");
+      const hits: InvestigativePassageHit[] = [];
+      let omitted = false;
+      for (const { node, score } of ranked) {
+        const { evidenceId, sourceId, contentHash, extractionId, extractionContentHash, authorityId, passageIndex, locator } = node.properties;
+        const original = typeof evidenceId === "string" ? originals.get(evidenceId) : undefined;
+        const extraction = typeof evidenceId === "string" ? latest.get(evidenceId) : undefined;
+        if (node.label !== "Passage" || node.properties._db !== scope.databaseName || !original || !extraction ||
+            typeof evidenceId !== "string" || (query.evidenceId !== undefined && evidenceId !== query.evidenceId) ||
+            sourceId !== evidenceId || contentHash !== original.payload.contentHash ||
+            typeof contentHash !== "string" || !isValidContentHash(contentHash) ||
+            extractionId !== extraction.payload.parseJobId || extractionContentHash !== extraction.payload.outputHash ||
+            typeof extractionContentHash !== "string" || !isValidContentHash(extractionContentHash) ||
+            extraction.payload.outputMediaType !== extractionMediaType || authorityId !== extraction.id ||
+            typeof passageIndex !== "number" || !Number.isSafeInteger(passageIndex) || passageIndex < 0 ||
+            node.stableKey !== helixPassageStableKey(evidenceId, extractionId, passageIndex))
+          throw new Error("Helix passage has no current selected evidence provenance.");
+        if (hits.length === query.limit) {
+          omitted = true;
+          continue;
+        }
+        const [sourceOk, canonical] = await Promise.all([
+          reads.sourceMatches(contentHash), reads.extraction(extractionContentHash)
+        ]);
+        if (!sourceOk) throw new Error("Helix passage bytes do not match canonical hashes.");
+        const { artifact, textHasCredential } = canonical;
+        const passage = artifact.passages[passageIndex];
+        if (!passage || artifact.evidenceId !== evidenceId || artifact.extractionId !== extractionId ||
+            artifact.sourceContentHash !== contentHash || JSON.stringify(passage.locator) !== locator ||
+            passage.text !== node.properties.text || textHasCredential ||
+            containsCredentialShapedEvidenceText(passage.text))
+          throw new Error("Helix passage does not match a safe canonical passage.");
+        if (passage.text.length > 2_000) {
+          omitted = true;
+          continue;
+        }
+        hits.push({
+          passageId: node.stableKey, score, evidenceId, contentHash, extractionId,
+          quote: passage.text, locator: structuredClone(passage.locator), sourceEventIds: [original.id, extraction.id]
+        });
+      }
+      return { hits, truncated: omitted };
+    };
+    const results: InvestigativePassageSearchResult[] = [];
+    for (let index = 0; index < normalized.length; index += passageBatchConcurrency) {
+      results.push(...await Promise.all(normalized.slice(index, index + passageBatchConcurrency).map(runQuery)));
     }
-    return { hits, truncated: omitted };
+    return results;
   });
+}
+
+export async function searchInvestigativePassages(scope: InvestigativeReadScope, query: InvestigativePassageQuery) {
+  return (await searchInvestigativePassagesBatch(scope, [query]))[0]!;
 }
 
 export async function findCrossAgencyBridges(scope: InvestigativeReadScope, query: {
@@ -475,7 +528,10 @@ interface CanonicalCitationReads {
   extraction(extractionContentHash: ContentHash): Promise<CanonicalExtraction>;
 }
 
-function canonicalCitationReads(scope: InvestigativeReadScope): CanonicalCitationReads {
+function canonicalCitationReads(
+  scope: InvestigativeReadScope,
+  extractionHashError = "Neighborhood extraction hash changed."
+): CanonicalCitationReads {
   const sources = new Map<ContentHash, Promise<boolean>>();
   const extractions = new Map<ContentHash, Promise<CanonicalExtraction>>();
   return {
@@ -491,7 +547,7 @@ function canonicalCitationReads(scope: InvestigativeReadScope): CanonicalCitatio
       let extraction = extractions.get(extractionContentHash);
       if (extraction === undefined) {
         extraction = scope.derivativeStore.get(extractionContentHash).then(bytes => {
-          if (sha256ContentHash(bytes) !== extractionContentHash) throw new Error("Neighborhood extraction hash changed.");
+          if (sha256ContentHash(bytes) !== extractionContentHash) throw new Error(extractionHashError);
           const artifact = extractionArtifactSchema.parse(JSON.parse(bytes.toString("utf8")));
           return { artifact, textHasCredential: containsCredentialShapedEvidenceText(artifact.text) };
         });

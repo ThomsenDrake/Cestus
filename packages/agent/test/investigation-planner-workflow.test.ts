@@ -18,7 +18,15 @@ import {
 } from "../src/index.js";
 import type { ProviderReadinessDto } from "../src/index.js";
 import { registerContextPackPayloadParserAuthority } from "../src/context-packs.js";
-import { planCorpusQueries, registerCorpusPassagesContextPack, type CorpusPassagesSource } from "../src/investigative-specialist-tools.js";
+import {
+  corpusPassageLimit,
+  corpusPassagesPerDocumentQuota,
+  planCorpusQueries,
+  registerCorpusPassagesContextPack,
+  type CorpusPassageBatchQuery,
+  type CorpusPassagesSource,
+  type CorpusQuerySeeds
+} from "../src/investigative-specialist-tools.js";
 import { GovernanceService } from "../../ontology/src/governance-service.js";
 import { buildSpecialistHandoffMaterial } from "../src/specialist-handoff-manifest.js";
 import {
@@ -1784,6 +1792,179 @@ describe("investigation planner evidence engine", () => {
     });
     expect(planCorpusQueries([])).toEqual({ exact: [], bm25: [] });
   });
+
+  it("seeds cold-start corpus queries from task title, objective, and evidence filenames without leaking paths or secrets", () => {
+    const plan = planCorpusQueries([
+      { ref: { contextPackId: "evidence-summary.v1" }, payload: { items: [] } },
+      { ref: { contextPackId: "accepted-graph-projection.v1" }, payload: { items: { assertions: [], entities: [], relationships: [] } } }
+    ], {
+      taskTitle: "Investigate county detention agreements and vendor invoices",
+      objective: "Review bed minimums under IGSA-24-0117 across agency productions",
+      evidenceLabels: {
+        ev_contract: "/tmp/private/IGSA-24-0117_Detention_Agreement.pdf",
+        ev_invoice: "Harbor_Transport_Invoice_Q3.pdf",
+        ev_opaque: "ev_opaque.txt",
+        ev_dataset: "Public ingestion import src_batch_01/imp_batch_01",
+        ev_secret: "GITHUB_TOKEN=fixture-sensitive-value.txt"
+      }
+    });
+    expect(plan.exact).toContain("IGSA-24-0117");
+    expect(plan.bm25.some((query) => query.includes("detention") && query.includes("invoices"))).toBe(true);
+    expect(plan.bm25.some((query) => query.includes("Harbor Transport Invoice"))).toBe(true);
+    expect(plan.bm25.join(" ")).not.toContain("/tmp/private");
+    expect(plan.bm25.join(" ")).not.toContain("ev_opaque");
+    expect(plan.bm25.join(" ")).not.toContain("imp_batch_01");
+    expect(plan.bm25.join(" ")).not.toContain("imp batch");
+    expect(plan.bm25.join(" ")).not.toContain("fixture-sensitive-value");
+  });
+
+  it("recalls passages across smaller narrative docs alongside a dominant spreadsheet on cold start using one batched search and per-doc quotas", async () => {
+    const ledger = new InMemoryEventLedger();
+    const dominantId = "ev_roster_big";
+    const narrativeDocs = [
+      { id: "ev_narr_1", label: "IGSA-24-0117_Detention_Agreement.pdf", text: "Agreement IGSA-24-0117 guarantees 450 detention beds per day." },
+      { id: "ev_narr_2", label: "Harbor_Transport_Invoice.pdf", text: "Harbor Transport invoice bills quarterly detention bed transport." },
+      { id: "ev_narr_3", label: "Sheriff_Staffing_Memo.pdf", text: "Sheriff staffing memo flags unfilled detention shift posts." },
+      { id: "ev_narr_4", label: "County_Audit_Summary.pdf", text: "County audit summary compares detention invoices to contracts." },
+      { id: "ev_narr_5", label: "Records_Custodian_Reply.txt", text: "Records custodian reply lists detention contract amendments." },
+      { id: "ev_narr_6", label: "Vendor_Compliance_Letter.pdf", text: "Vendor compliance letter reviews detention facility billing." }
+    ] as const;
+    const quarantinedId = "ev_secret_quarantined";
+    const appendLabeled = async (evidenceId: string, label: string, contentHash = distinctEvidenceHash(evidenceId)) => {
+      await ledger.append({
+        type: "evidence.ingested",
+        version: 1,
+        streamId: `evidence_${evidenceId}`,
+        context: {
+          actor: { id: "actor_ingestion", kind: "system", label: "Ingestion" },
+          occurredAt: now(),
+          correlationId: `corr_${evidenceId}`,
+          coreVersion: "0.1.0",
+          packVersions: { core: "0.1.0" }
+        },
+        payload: {
+          evidenceId,
+          source: { kind: "file", label },
+          contentHash,
+          mediaType: label.endsWith(".csv") ? "text/csv" : "application/pdf",
+          sizeBytes: 128
+        }
+      });
+    };
+    await appendLabeled(dominantId, "county_detention_roster.csv");
+    for (const doc of narrativeDocs) await appendLabeled(doc.id, doc.label);
+    await appendLabeled(quarantinedId, "Confidential_Whistleblower_Draft.pdf");
+    await new GovernanceService({ ledger, actor: humanReviewer }).quarantineEvidence({
+      evidenceId: quarantinedId,
+      quarantineId: "quarantine_cold_start_001",
+      quarantinedBy: humanReviewer.id,
+      reason: "Under review.",
+      lockLevel: "workflow"
+    });
+
+    const dominantHits = Array.from({ length: 200 }, (_, index) => ({
+      passageId: `passage:${dominantId}:parse_roster:${index}`,
+      evidenceId: dominantId,
+      contentHash: distinctEvidenceHash(dominantId),
+      text: `Detention roster row ${index}: County ${index % 10}, Agency ${index % 5}, detention contract billing code ${index}.`,
+      locator: `{"kind":"csv","row":${index + 2}}`,
+      score: 100 - index * 0.01
+    }));
+    const narrativeHits = narrativeDocs.flatMap((doc) => [0, 1].map((index) => ({
+      passageId: `passage:${doc.id}:parse_${doc.id}:${index}`,
+      evidenceId: doc.id,
+      contentHash: distinctEvidenceHash(doc.id),
+      text: `${doc.text} Passage ${index + 1}.`,
+      locator: `{"kind":"text","block":${index + 1}}`,
+      score: 10 - index
+    })));
+    const allHits = [...dominantHits, ...narrativeHits];
+    const batchCalls: (readonly CorpusPassageBatchQuery[])[] = [];
+    const allIds = [dominantId, ...narrativeDocs.map((doc) => doc.id), quarantinedId];
+    const overrides = {
+      "evidence-summary.v1": {
+        items: allIds.map((id) => ({
+          evidenceId: id,
+          ingestionEventId: "evt_planner_context_001",
+          contentHash: distinctEvidenceHash(id),
+          occurrenceIds: [`occurrence_${id}`],
+          safeNarrative: "The graph has no grounded date for this document; review the source."
+        }))
+      },
+      "accepted-graph-projection.v1": {
+        items: { assertions: [], entities: [], relationships: [] }
+      }
+    };
+    const registry = createPlannerContextPacks(
+      false,
+      false,
+      (await ledger.readAll()).map((event) => event.id),
+      {
+        searchPassagesBatch: async (queries) => {
+          batchCalls.push(queries);
+          return queries.map((query) => {
+            const terms = query.text.toLowerCase().split(/[^a-z0-9]+/).filter((term) => term.length >= 3);
+            return allHits
+              .filter((hit) => query.evidenceId === undefined || hit.evidenceId === query.evidenceId)
+              .filter((hit) => terms.some((term) => hit.text.toLowerCase().includes(term)))
+              .sort((left, right) => right.score - left.score)
+              .slice(0, query.limit);
+          });
+        },
+        readEvents: async () => await ledger.readAll()
+      },
+      overrides,
+      {
+        taskTitle: "Investigate county detention contracts and invoices",
+        evidenceLabels: {
+          [dominantId]: "county_detention_roster.csv",
+          [quarantinedId]: "Confidential_Whistleblower_Draft.pdf",
+          ...Object.fromEntries(narrativeDocs.map((doc) => [doc.id, doc.label]))
+        }
+      }
+    );
+
+    const resolved = await Promise.all(productionSpecialistPromptRegistrationFor("investigation-planner").contextRequirements
+      .filter((requirement) => requirement.requirementMode === "always")
+      .map(async (requirement) => await registry.buildResolved(requirement.contextPackId)));
+    const pack = resolved.find((candidate) => candidate.ref.contextPackId === "corpus-passages.v1")!;
+    const payload = pack.payload as {
+      queryPlan: { exact: string[]; bm25: string[] };
+      passages: { evidenceId: string; passageId: string }[];
+      omitted: { governance: number; budget: number };
+    };
+
+    expect(batchCalls).toHaveLength(1);
+    expect(batchCalls[0]!.some((query) => query.evidenceId === "ev_narr_1")).toBe(true);
+    expect(batchCalls[0]!.some((query) => query.evidenceId === quarantinedId)).toBe(false);
+    expect(JSON.stringify(payload.queryPlan)).not.toContain("Whistleblower");
+    const countsByDoc = new Map<string, number>();
+    for (const passage of payload.passages) {
+      countsByDoc.set(passage.evidenceId, (countsByDoc.get(passage.evidenceId) ?? 0) + 1);
+    }
+    for (const doc of narrativeDocs) {
+      expect(countsByDoc.get(doc.id)).toBe(2);
+    }
+    expect(countsByDoc.get(dominantId)).toBe(corpusPassagesPerDocumentQuota);
+    expect(countsByDoc.has(quarantinedId)).toBe(false);
+    expect(payload.passages.length).toBeLessThanOrEqual(corpusPassageLimit);
+    expect(payload.omitted.governance).toBe(1);
+    expect(payload.omitted.budget).toBeGreaterThan(0);
+
+    const firstRoundDocs = payload.passages.slice(0, 7).map((passage) => passage.evidenceId);
+    expect(new Set(firstRoundDocs).size).toBe(7);
+
+    const prompt = renderProductionSpecialistPrompt({
+      taskId: "task_investigation_001",
+      runId: "run_investigation_001",
+      runType: "investigation-planner",
+      generatedAt: now(),
+      scope: { kind: "task", refs: ["task_investigation_001"] },
+      resolvedContextPacks: resolved
+    }).text;
+    for (const doc of narrativeDocs) expect(prompt).toContain(doc.text);
+    expect(prompt).not.toContain("Whistleblower");
+  });
 });
 
 function oraclePlannerOutput(prompt: string) {
@@ -2428,10 +2609,15 @@ function createPlannerContextPacks(
   staleEvidence = false,
   sourceEventIds: readonly string[] = ["evt_context_001"],
   corpus: CorpusPassagesSource = emptyCorpusSource(),
-  payloadOverrides: Readonly<Record<string, AgentContextPackJsonValue>> = {}
+  payloadOverrides: Readonly<Record<string, AgentContextPackJsonValue>> = {},
+  querySeeds?: CorpusQuerySeeds
 ) {
   const registry = createContextPackRegistry();
-  registerCorpusPassagesContextPack(registry, { generatedAt: now(), source: corpus });
+  registerCorpusPassagesContextPack(registry, {
+    generatedAt: now(),
+    source: corpus,
+    ...(querySeeds === undefined ? {} : { querySeeds })
+  });
   for (const contextPackId of [
     "accepted-graph-projection.v1", "evidence-summary.v1", "prr-read-model.v1",
     "timeline-draft-summary.v1", "contradiction-candidate-summary.v1", "governance-locks.v1",

@@ -7,7 +7,7 @@ import { InMemoryEventLedger } from "../src/event-ledger.js";
 import { extractionArtifactSchema, extractionMediaType, localExtractorIdentity } from "../src/extraction-contracts.js";
 import { CESTUS_PASSAGE_TEXT_INDEX, planHelixReplayFromLedger, rebuildHelixFromLedger } from "../src/helix-adapter.js";
 import { investigativeProjectionKey, investigativeProjectionLabel } from "../src/helix-bridge.js";
-import { compareInvestigativeTabularSnapshots, findCrossAgencyBridges, findInvestigativeGaps, readInvestigativeNeighborhood, searchInvestigativePassages } from "../src/helix-investigation.js";
+import { compareInvestigativeTabularSnapshots, findCrossAgencyBridges, findInvestigativeGaps, readInvestigativeNeighborhood, searchInvestigativePassages, searchInvestigativePassagesBatch } from "../src/helix-investigation.js";
 import { queryHelixPassages, queryHelixPassagesByBm25 } from "../src/helix-text-query.js";
 import { ledgerWatermarkFromEvents } from "../src/helix-watermark.js";
 import { investigationVocabulary, type KnowledgeCitation, type KnowledgeProposal } from "../src/knowledge-contracts.js";
@@ -587,6 +587,146 @@ it("verifies a large workbook extraction once per county gap read and still refu
   reads.derivative = 0;
   await expect(findInvestigativeGaps(scopeFor(graphRead()), { kind: "county-na-blindspots" })).resolves.toEqual(result);
   expect(reads).toEqual({ blob: 1, derivative: 1 });
+});
+
+it("batches passage searches under one watermark read with shared extraction verification caching", async () => {
+  const ledger = new InMemoryEventLedger();
+  const records = new Map<string, Buffer>();
+  const reads = { blob: 0, derivative: 0, ledger: 0 };
+  const put = (bytes: string) => {
+    const buffer = Buffer.from(bytes);
+    const hash = sha256ContentHash(buffer);
+    records.set(hash, buffer);
+    return hash;
+  };
+  const get = async (hash: ContentHash) => {
+    const bytes = records.get(hash);
+    if (!bytes) throw new Error("Missing fixture bytes");
+    return Buffer.from(bytes);
+  };
+  const blobStore = { async get(hash: ContentHash) { reads.blob += 1; return await get(hash); } };
+  const derivativeStore = { async get(hash: ContentHash) { reads.derivative += 1; return await get(hash); } };
+
+  const rosterPassages = Array.from({ length: 120 }, (_, index) => ({
+    text: `Agency ${index % 10}, Person ${index}, County ${index % 5}, detention roster row ${index}`,
+    locator: { kind: "text" as const, block: index + 1, start: 0, end: 64 }
+  }));
+  const rosterHash = put(rosterPassages.map(passage => passage.text).join("\n"));
+  const rosterExtractionHash = put(JSON.stringify({
+    schemaVersion: "evidence-extraction.v1", extractionId: "parse_roster", evidenceId: "ev_roster",
+    sourceContentHash: rosterHash, extractor: localExtractorIdentity, format: "text",
+    text: rosterPassages.map(passage => passage.text).join("\n\n"), passages: rosterPassages
+  }));
+  const memoPassages = [
+    { text: "Detention agreement IGSA-24-0117 requires quarterly invoice reconciliation.", locator: { kind: "text" as const, block: 1, start: 0, end: 72 } },
+    { text: "County staffing memo notes bed minimums under agreement IGSA-24-0117.", locator: { kind: "text" as const, block: 2, start: 0, end: 69 } }
+  ];
+  const memoHash = put(memoPassages.map(passage => passage.text).join("\n"));
+  const memoExtractionHash = put(JSON.stringify({
+    schemaVersion: "evidence-extraction.v1", extractionId: "parse_memo", evidenceId: "ev_memo",
+    sourceContentHash: memoHash, extractor: localExtractorIdentity, format: "text",
+    text: memoPassages.map(passage => passage.text).join("\n\n"), passages: memoPassages
+  }));
+
+  const rosterIngested = await ledger.append({ type: "evidence.ingested", version: 1, streamId: "ev_roster", context,
+    payload: { evidenceId: "ev_roster", source: { kind: "file", label: "roster.csv" }, contentHash: rosterHash, mediaType: "text/csv", sizeBytes: 100 } });
+  const rosterParsed = await ledger.append({ type: "ingestion.parse.completed", version: 1, streamId: "parse_roster", context,
+    payload: { sourceCollectionId: "src_batch", importBatchId: "imp_batch", evidenceId: "ev_roster", parseJobId: "parse_roster", lane: "local",
+      parser: localExtractorIdentity, outputHash: rosterExtractionHash, outputMediaType: extractionMediaType, completedAt: context.occurredAt } });
+  const memoIngested = await ledger.append({ type: "evidence.ingested", version: 1, streamId: "ev_memo", context,
+    payload: { evidenceId: "ev_memo", source: { kind: "file", label: "agreement_memo.pdf" }, contentHash: memoHash, mediaType: "application/pdf", sizeBytes: 100 } });
+  const memoParsed = await ledger.append({ type: "ingestion.parse.completed", version: 1, streamId: "parse_memo", context,
+    payload: { sourceCollectionId: "src_batch", importBatchId: "imp_batch", evidenceId: "ev_memo", parseJobId: "parse_memo", lane: "local",
+      parser: localExtractorIdentity, outputHash: memoExtractionHash, outputMediaType: extractionMediaType, completedAt: context.occurredAt } });
+
+  const events = await ledger.readAll();
+  const { revision, lastEventId, logDigest } = ledgerWatermarkFromEvents(events);
+  const watermark = { nodes: [{ $label: WATERMARK_NODE_LABEL, _db: workspaceId, stableKey: "watermark:fixture",
+    revision, lastAuthorityId: lastEventId, logDigest, sourceId: workspaceId, sourceEventId: lastEventId, authorityId: lastEventId }] };
+  const marker = { marker: [{ $label: investigativeProjectionLabel, _db: workspaceId, stableKey: investigativeProjectionKey,
+    sourceId: workspaceId, authorityId: events[0]!.id, sourceEventId: events[0]!.id }] };
+  const rosterRow = (index: number, score: number) => ({
+    $label: "Passage", $score: score, _db: workspaceId, stableKey: `passage:ev_roster:parse_roster:${index}`,
+    sourceId: "ev_roster", evidenceId: "ev_roster", contentHash: rosterHash, extractionId: "parse_roster",
+    extractionContentHash: rosterExtractionHash, authorityId: rosterParsed.id, passageIndex: index,
+    locator: JSON.stringify(rosterPassages[index]!.locator), text: rosterPassages[index]!.text
+  });
+  const memoRow = (index: number, score: number) => ({
+    $label: "Passage", $score: score, _db: workspaceId, stableKey: `passage:ev_memo:parse_memo:${index}`,
+    sourceId: "ev_memo", evidenceId: "ev_memo", contentHash: memoHash, extractionId: "parse_memo",
+    extractionContentHash: memoExtractionHash, authorityId: memoParsed.id, passageIndex: index,
+    locator: JSON.stringify(memoPassages[index]!.locator), text: memoPassages[index]!.text
+  });
+
+  const executeRead = vi.fn()
+    .mockResolvedValueOnce(watermark)
+    .mockResolvedValueOnce(marker)
+    .mockResolvedValueOnce({ passages: [rosterRow(0, 4), rosterRow(1, 3), rosterRow(2, 2)] })
+    .mockResolvedValueOnce({ passages: [rosterRow(3, 5), rosterRow(4, 4)] })
+    .mockResolvedValueOnce({ passages: [memoRow(0, 6), memoRow(1, 5)] })
+    .mockResolvedValueOnce(watermark);
+  const scope = {
+    databaseName: workspaceId, workspaceId,
+    readEvents: async () => { reads.ledger += 1; return await ledger.readAll(); },
+    authorizeLocalRead: () => {},
+    client: { async executeRead<R>(batch: Parameters<HelixClient["executeRead"]>[0]): Promise<R> {
+      return executeRead(batch) as R;
+    } },
+    blobStore, derivativeStore, evidenceIds: ["ev_roster", "ev_memo"]
+  };
+
+  const results = await searchInvestigativePassagesBatch(scope, [
+    { text: "detention roster", limit: 3 },
+    { text: "County", evidenceId: "ev_roster", limit: 2 },
+    { text: "IGSA-24-0117 invoice", evidenceId: "ev_memo", limit: 2 }
+  ]);
+  expect(results).toHaveLength(3);
+  expect(results[0]!.hits.map(hit => hit.passageId)).toEqual([
+    "passage:ev_roster:parse_roster:0", "passage:ev_roster:parse_roster:1", "passage:ev_roster:parse_roster:2"
+  ]);
+  expect(results[1]!.hits.map(hit => hit.passageId)).toEqual([
+    "passage:ev_roster:parse_roster:3", "passage:ev_roster:parse_roster:4"
+  ]);
+  expect(results[2]!.hits).toMatchObject([
+    { passageId: "passage:ev_memo:parse_memo:0", evidenceId: "ev_memo", sourceEventIds: [memoIngested.id, memoParsed.id] },
+    { passageId: "passage:ev_memo:parse_memo:1", evidenceId: "ev_memo", sourceEventIds: [memoIngested.id, memoParsed.id] }
+  ]);
+  expect(results[0]!.hits[0]!.sourceEventIds).toEqual([rosterIngested.id, rosterParsed.id]);
+  expect(executeRead).toHaveBeenCalledTimes(6);
+  expect(reads).toEqual({ blob: 2, derivative: 2, ledger: 2 });
+
+  const tamperedScope = {
+    ...scope,
+    client: { async executeRead<R>(batch: Parameters<HelixClient["executeRead"]>[0]): Promise<R> {
+      return mismatchedRead(batch) as R;
+    } }
+  };
+  const mismatchedRead = vi.fn()
+    .mockResolvedValueOnce(watermark)
+    .mockResolvedValueOnce(marker)
+    .mockResolvedValueOnce({ passages: [rosterRow(0, 4)] });
+  await expect(searchInvestigativePassagesBatch(tamperedScope, [
+    { text: "IGSA-24-0117", evidenceId: "ev_memo", limit: 2 }
+  ])).rejects.toThrow("no current selected evidence provenance");
+
+  const derivativeBytes = records.get(rosterExtractionHash)!;
+  records.set(rosterExtractionHash, Buffer.from(derivativeBytes.toString("utf8").replace("Person 0", "Person X")));
+  const tamperedBytesRead = vi.fn()
+    .mockResolvedValueOnce(watermark)
+    .mockResolvedValueOnce(marker)
+    .mockResolvedValueOnce({ passages: [rosterRow(0, 4)] });
+  await expect(searchInvestigativePassagesBatch({
+    ...scope,
+    client: { async executeRead<R>(batch: Parameters<HelixClient["executeRead"]>[0]): Promise<R> {
+      return tamperedBytesRead(batch) as R;
+    } }
+  }, [{ text: "roster", limit: 2 }])).rejects.toThrow("Helix passage bytes do not match canonical hashes.");
+  records.set(rosterExtractionHash, derivativeBytes);
+
+  await expect(searchInvestigativePassagesBatch(scope, [{ text: "roster", evidenceId: "ev_unselected", limit: 2 }]))
+    .rejects.toThrow("bounded selected evidence scope");
+  await expect(searchInvestigativePassagesBatch(scope, Array.from({ length: 129 }, () => ({ text: "roster", limit: 1 }))))
+    .rejects.toThrow("exceeds the query limit");
 });
 
 describe.runIf(Boolean(url))("Milestone 3 on pinned Helix", () => {
