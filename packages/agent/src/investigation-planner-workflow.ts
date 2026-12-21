@@ -9,17 +9,16 @@ import {
 import type { KnowledgeEvent, KnowledgeEventOf } from "../../ontology/src/contracts.js";
 import { boundedJsonObject } from "./bounded-json.js";
 import { validateProductionSpecialistProviderOutput } from "./production-specialist-output-contracts.js";
-import type { HelixReadClient } from "../../helix-contrib/src/index.js";
 import {
   assertSpecialistHandoffGates,
-  bindCorpusRead,
-  corpusReadWithoutSearchTerms,
-  corpusTermsFromPacks,
+  corpusPassagesFromPacks,
   jurisdictionPackName,
   residentStatutoryReview,
   specialistOutputCrossContaminated,
+  verifyCorpusClaims,
   type CorpusReadBinding
 } from "./investigative-specialist-tools.js";
+import { investigationHarnessReadTool } from "./investigation-harness.js";
 import type { PromptArtifactEnvelope } from "./prompt-artifacts.js";
 import {
   parseLegacySpecialistWorkflowHandoff,
@@ -49,8 +48,6 @@ export interface RunInvestigationPlannerWorkflowInput extends SpecialistRunnerBa
   readonly handoffStore?: SpecialistHandoffManifestStore;
   /** Factory-injected opaque authority for one exact V2 task/run handoff lifecycle. */
   readonly handoffAuthorityWitness?: MountedSpecialistHandoffAuthorityWitness | undefined;
-  readonly corpusClient?: HelixReadClient;
-  readonly corpusDatabaseName?: string;
   readonly mountedCorpusRead?: Omit<CorpusReadBinding, "hits">;
 }
 
@@ -139,28 +136,23 @@ export async function runInvestigationPlannerWorkflow(
   }
 
   const invocationId = `inv_${input.runId}_investigation_planner`;
-  const plannerPacks = prepared.promptArtifact.resolvedContextPacks ?? [];
-  const corpusTerms = corpusTermsFromPacks(plannerPacks);
-  if (input.corpusClient === undefined && input.mountedCorpusRead === undefined) {
+  const corpus = corpusPassagesFromPacks(prepared.promptArtifact.resolvedContextPacks ?? []);
+  if (corpus === undefined) {
+    return blockedHandoff(input, "Corpus passages must be bound to the planner prompt before planning.", prepared.contextPackRefs);
+  }
+  if (corpus.status === "unbound" && input.mountedCorpusRead === undefined) {
     return blockedHandoff(input, "A local corpus reader is required before planning.");
   }
-  const corpusDatabaseName = input.corpusDatabaseName ?? "ws_local_corpus";
-  const corpusRead = input.corpusClient === undefined
-    ? input.mountedCorpusRead!
-    : corpusTerms.length === 0
-    ? await corpusReadWithoutSearchTerms({
-      runId: input.runId,
-      taskId: input.taskId,
-      databaseName: corpusDatabaseName,
-      client: input.corpusClient
-    })
-    : await bindCorpusRead({
-      runId: input.runId,
-      taskId: input.taskId,
-      databaseName: corpusDatabaseName,
-      terms: corpusTerms,
-      client: input.corpusClient
-    });
+  if (corpus.status === "bound" && !corpus.exportableOnly && !providerIsLocalOnly(input)) {
+    return blockedHandoff(
+      input,
+      "A provider that is not local-only may only receive exportable corpus passages.",
+      prepared.contextPackRefs
+    );
+  }
+  const corpusRead = corpus.status === "bound"
+    ? { harnessToolId: investigationHarnessReadTool.toolId, helixReportHitCount: corpus.passages.length }
+    : input.mountedCorpusRead!;
   const invocation = await invokeSpecialistModel(input, prepared, invocationId);
   const output = parseModelOutput(invocation.outputText);
   if (output === undefined) {
@@ -172,6 +164,10 @@ export async function runInvestigationPlannerWorkflow(
   const resolvedPacks = prepared.promptArtifact.resolvedContextPacks ?? [];
   if (specialistOutputCrossContaminated(jurisdictionPackName(resolvedPacks), output)) {
     return await failedPlannerReferenceResult(input, prepared, invocation.eventIds);
+  }
+  const claims = verifyCorpusClaims(output.claims, corpus);
+  if (claims === undefined) {
+    return await failedPlannerReferenceResult(input, prepared, invocation.eventIds, plannerClaimFailure);
   }
   const artifactPayload = {
     schemaVersion: "investigation-planner-handoff.v1",
@@ -217,6 +213,7 @@ export async function runInvestigationPlannerWorkflow(
       evidenceRefs: [...action.evidenceRefs]
     })) }),
     ...(output.contentHashRefs.length === 0 ? {} : { contentHashRefs: [...output.contentHashRefs] }),
+    ...(claims.length === 0 ? {} : { claims: claims.map((claim) => ({ ...claim })) }),
     corpusRead: { harnessToolId: corpusRead.harnessToolId, helixReportHitCount: corpusRead.helixReportHitCount },
     sourceEventIds: [...sourceEventIds],
     contextPackRefs: prepared.contextPackRefs,
@@ -882,10 +879,46 @@ function collectFieldStrings(value: unknown, field: string, output: Set<string>)
   }
 }
 
+interface PlannerFailureReason {
+  readonly message: string;
+  readonly allowedAction: string;
+  readonly safeSummary: string;
+  readonly actionSuffix: string;
+  readonly label: string;
+  readonly code: string;
+  readonly failureSummary: string;
+}
+
+const plannerReferenceFailure: PlannerFailureReason = Object.freeze({
+  message: "Investigation planner output references were not bound to the selected resolved context.",
+  allowedAction: "retry with exact selected investigation context references",
+  safeSummary: "Investigation planning returned references outside the selected context.",
+  actionSuffix: "retry_context_refs",
+  label: "Retry with exact selected investigation references",
+  code: "investigation-planner-reference-binding-invalid",
+  failureSummary: "Planner references did not match the selected resolved context."
+});
+
+const plannerClaimFailure: PlannerFailureReason = Object.freeze({
+  message: "Investigation planner claims did not quote an offered corpus passage verbatim.",
+  allowedAction: "retry with claims quoted verbatim from offered corpus passages",
+  safeSummary: "Investigation planning returned a claim whose quote could not be verified.",
+  actionSuffix: "retry_claim_quotes",
+  label: "Retry with verbatim corpus passage quotes",
+  code: "investigation-planner-claim-quote-unverified",
+  failureSummary: "A planner claim quote did not match its cited corpus passage."
+});
+
+function providerIsLocalOnly(input: RunInvestigationPlannerWorkflowInput): boolean {
+  const cards = input.providerReadiness.cards.filter((card) => card.providerId === input.providerId);
+  return cards.length > 0 && cards.every((card) => card.dataHandlingPosture === "local-only");
+}
+
 async function failedPlannerReferenceResult(
   input: RunInvestigationPlannerWorkflowInput,
   prepared: PreparedSpecialistRun,
-  invocationEventIds: readonly string[]
+  invocationEventIds: readonly string[],
+  reason: PlannerFailureReason = plannerReferenceFailure
 ): Promise<RunInvestigationPlannerWorkflowResult> {
   const failed = await appendSpecialistFailure({
     ledger: input.ledger,
@@ -893,9 +926,9 @@ async function failedPlannerReferenceResult(
     now: input.now,
     runId: input.runId,
     category: "model-output-invalid",
-    message: "Investigation planner output references were not bound to the selected resolved context.",
+    message: reason.message,
     retryable: true,
-    allowedActions: ["retry with exact selected investigation context references"],
+    allowedActions: [reason.allowedAction],
     ...(invocationEventIds.at(-1) === undefined ? {} : { causationId: invocationEventIds.at(-1) })
   });
   const handoff = parseLegacySpecialistWorkflowHandoff({
@@ -906,22 +939,22 @@ async function failedPlannerReferenceResult(
     residentAgentId: "agent_default",
     generatedAt: input.now(),
     status: "failed",
-    safeSummary: "Investigation planning returned references outside the selected context.",
+    safeSummary: reason.safeSummary,
     contextPackRefs: prepared.contextPackRefs,
     promptArtifactHash: prepared.promptArtifact.manifest.inputArtifactHash,
     outputArtifacts: [],
     toolRequestIds: [],
     approvalRequirements: [],
     nextSafeActions: [{
-      actionId: `action_${input.runId}_retry_context_refs`,
-      label: "Retry with exact selected investigation references",
+      actionId: `action_${input.runId}_${reason.actionSuffix}`,
+      label: reason.label,
       kind: "retry",
       effect: "none"
     }],
     failure: {
       category: "model-output-invalid",
-      code: "investigation-planner-reference-binding-invalid",
-      safeSummary: "Planner references did not match the selected resolved context.",
+      code: reason.code,
+      safeSummary: reason.failureSummary,
       retryable: true
     }
   });

@@ -15,7 +15,6 @@ import type { HelixReadClient } from "../../helix-contrib/src/index.js";
 import {
   assertSpecialistHandoffGates,
   bindCorpusRead,
-  corpusReadWithoutSearchTerms,
   bindDeterministicFeeAudit,
   corpusTermsFromPacks,
   jurisdictionPackName,
@@ -24,6 +23,7 @@ import {
   type CorpusReadBinding
 } from "./investigative-specialist-tools.js";
 import { createAgentToolGateway } from "./tool-gateway.js";
+import { investigationHarnessReadTool } from "./investigation-harness.js";
 import {
   parseLegacySpecialistWorkflowHandoff,
   type LegacySpecialistWorkflowHandoffDto,
@@ -130,12 +130,7 @@ export async function runPrrNegotiationWorkflow(
   const corpusRead = input.corpusClient === undefined
     ? input.mountedCorpusRead!
     : corpusTerms.length === 0
-    ? await corpusReadWithoutSearchTerms({
-      runId: input.runId,
-      taskId: input.taskId,
-      databaseName: corpusDatabaseName,
-      client: input.corpusClient
-    })
+    ? { harnessToolId: investigationHarnessReadTool.toolId, helixReportHitCount: 0 }
     : await bindCorpusRead({
       runId: input.runId,
       taskId: input.taskId,

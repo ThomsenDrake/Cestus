@@ -61,6 +61,7 @@ import {
   type VerifiedResolvedContextPack
 } from "../../agent/src/index.js";
 import { registerContextPackPayloadParserAuthority } from "../../agent/src/context-packs.js";
+import { registerCorpusPassagesContextPack } from "../../agent/src/investigative-specialist-tools.js";
 import { byokModelProviders, type ByokModelProviderName } from "../../agent/src/byok-model-provider.js";
 import dispatcherDefault from "../../agent/src/domain-execution-dispatcher.js";
 import { acceptedGraphAssertionReviewDescriptor } from "../../agent/src/adapters/accepted-graph-review.js";
@@ -2403,6 +2404,7 @@ async function runMountedAdvisoryTaskInternal(
     graphFindings
   });
   if (input.runType === "investigation-planner") {
+    registerCorpusPassagesContextPack(contextRegistry, { generatedAt: operationTimestamp });
     if (priorTimelineDraft === undefined) {
       registerMountedAdvisoryPlaceholderContextPack({
         registry: contextRegistry,

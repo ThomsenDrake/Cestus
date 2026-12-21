@@ -1,5 +1,5 @@
 import type { ReadBatch } from "@helix-db/helix-db";
-import type { HelixReadClient } from "../../helix-contrib/src/index.js";
+import { helixTextTokens, type HelixReadClient } from "../../helix-contrib/src/index.js";
 
 export interface FixtureHelixRow {
   readonly label: string;
@@ -16,6 +16,10 @@ export function createFixtureHelixReadClient(nodes: readonly FixtureHelixRow[]):
     reads,
     async executeRead<R>(batch: ReadBatch): Promise<R> {
       reads.push(batch);
+      const search = parseTextSearch(batch.toQueryJson());
+      if (search !== undefined) {
+        return { [search.binding]: rankFixtureNodes(nodes, search) } as R;
+      }
       const parsed = parseReadBatch(batch.toQueryJson());
       let matched = nodes.filter((node) => node.label === parsed.label);
       if (parsed.databaseName !== null) {
@@ -30,6 +34,87 @@ export function createFixtureHelixReadClient(nodes: readonly FixtureHelixRow[]):
       return { [parsed.binding]: matched.map((node) => node.row) } as R;
     }
   };
+}
+
+interface ParsedTextSearch {
+  readonly binding: string;
+  readonly label: string;
+  readonly property: string;
+  readonly databaseName: string;
+  readonly queryText: string;
+  readonly k: number;
+  readonly candidates?: { readonly property: string; readonly values: readonly string[] };
+}
+
+function parseTextSearch(json: string): ParsedTextSearch | undefined {
+  const parsed: unknown = JSON.parse(json);
+  const search = findKey(parsed, "text_search_nodes") ?? findKey(parsed, "text_search_nodes_within");
+  if (search === undefined) {
+    return undefined;
+  }
+  const inIs = findKey(search, "is_in");
+  const candidateProperty = (inIs?.value as { property?: unknown } | undefined)?.property;
+  const candidateValues = ((inIs?.values as { constant?: { string_array?: unknown } } | undefined)?.constant)?.string_array;
+  return {
+    binding: returnBinding(parsed),
+    label: String(search.label),
+    property: String(search.property),
+    databaseName: String((search.tenant_value as { value: { string: unknown } }).value.string),
+    queryText: String((search.query_text as { value: { string: unknown } }).value.string),
+    k: Number((search.k as { literal: unknown }).literal),
+    ...(typeof candidateProperty === "string" && Array.isArray(candidateValues)
+      ? { candidates: { property: candidateProperty, values: candidateValues.map(String) } }
+      : {})
+  };
+}
+
+function findKey(value: unknown, key: string): Record<string, unknown> | undefined {
+  if (value === null || typeof value !== "object") {
+    return undefined;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const found = findKey(item, key);
+      if (found !== undefined) return found;
+    }
+    return undefined;
+  }
+  const record = value as Record<string, unknown>;
+  const direct = record[key];
+  if (direct !== null && typeof direct === "object" && !Array.isArray(direct)) {
+    return direct as Record<string, unknown>;
+  }
+  for (const child of Object.values(record)) {
+    const found = findKey(child, key);
+    if (found !== undefined) return found;
+  }
+  return undefined;
+}
+
+function rankFixtureNodes(nodes: readonly FixtureHelixRow[], search: ParsedTextSearch): Record<string, unknown>[] {
+  const corpus = nodes.filter((node) =>
+    node.label === search.label &&
+    node.row._db === search.databaseName &&
+    typeof node.row[search.property] === "string" &&
+    (search.candidates === undefined || search.candidates.values.includes(String(node.row[search.candidates.property])))
+  );
+  const documents = corpus.map((node) => helixTextTokens(String(node.row[search.property])));
+  const averageLength = documents.reduce((sum, tokens) => sum + tokens.length, 0) / Math.max(1, documents.length);
+  const queryTokens = [...new Set(helixTextTokens(search.queryText))];
+  const scored = corpus.map((node, index) => {
+    const tokens = documents[index]!;
+    let score = 0;
+    for (const token of queryTokens) {
+      const frequency = tokens.filter((candidate) => candidate === token).length;
+      if (frequency === 0) continue;
+      const containing = documents.filter((document) => document.includes(token)).length;
+      const idf = Math.log(1 + (documents.length - containing + 0.5) / (containing + 0.5));
+      score += idf * (frequency * 2.2) / (frequency + 1.2 * (0.25 + 0.75 * tokens.length / Math.max(1, averageLength)));
+    }
+    return { node, score };
+  }).filter((entry) => entry.score > 0);
+  scored.sort((left, right) => right.score - left.score || String(left.node.row.stableKey).localeCompare(String(right.node.row.stableKey)));
+  return scored.slice(0, search.k).map(({ node, score }) => ({ $id: node.row.stableKey, $label: node.label, $score: score, ...node.row }));
 }
 
 interface ParsedReadBatch {

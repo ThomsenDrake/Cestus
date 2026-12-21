@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { registerCorpusPassagesContextPack } from "../src/investigative-specialist-tools.js";
 import * as publicAgentApi from "../src/index.js";
 import * as productionSpecialistPrompts from "../src/production-specialist-prompts.js";
 import {
@@ -328,8 +329,12 @@ describe("production specialist prompt registrations", () => {
   it("renders each run type output instruction as the final prompt section", async () => {
     for (const registration of productionSpecialistPromptRegistrations) {
       const artifact = await renderedArtifactForRunType(registration.runType);
-      const instruction = productionSpecialistRendererMaterialFor(registration.runType)
-        .template.providerOutputInstructions[registration.runType];
+      const material = productionSpecialistRendererMaterialFor(registration.runType);
+      const baseInstruction = material.template.providerOutputInstructions[registration.runType];
+      const instruction = material.corpusPassages === undefined
+        ? baseInstruction
+        : `${baseInstruction}\n${material.corpusPassages.claimGuidance}`;
+      expect(material.corpusPassages === undefined).toBe(registration.runType !== "investigation-planner");
       expect(extractRenderedOutputInstruction(artifact.text)).toBe(instruction);
       expect(artifact.text.trimEnd().endsWith(instruction)).toBe(true);
     }
@@ -2652,6 +2657,7 @@ function rendererContextPackRegistry(
       )
     });
   }
+  registerCorpusPassagesContextPack(registry, { generatedAt: "2026-07-10T12:00:00.000Z" });
   return registry;
 }
 

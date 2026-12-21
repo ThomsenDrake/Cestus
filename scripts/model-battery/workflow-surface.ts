@@ -26,6 +26,7 @@ import { issueMountedSpecialistHandoffAuthorityWitness } from "../../packages/ag
 import { buildTaskAttemptId, taskOrchestrationStreamId } from "../../packages/agent/src/task-orchestrator-events.js";
 import { runEvidenceTriageWorkflow } from "../../packages/agent/src/evidence-triage-workflow.js";
 import { runInvestigationPlannerWorkflow } from "../../packages/agent/src/investigation-planner-workflow.js";
+import { registerCorpusPassagesContextPack } from "../../packages/agent/src/investigative-specialist-tools.js";
 import { runPrrNegotiationWorkflow } from "../../packages/agent/src/prr-negotiation-workflow.js";
 import { executeLocalReportBuilderWorkflow } from "../../packages/agent/src/report-builder-workflow.js";
 import { SecretMaterial, StaticSecretStore, type SecretStore } from "../../packages/agent/src/secret-store.js";
@@ -351,6 +352,18 @@ async function runPlanner(
   const derivative = createSpecialistDerivativeArtifactStore(blobStore);
   const handoffStore = { put: derivative.put, get: blobStore.get.bind(blobStore) };
   const registry = plannerRegistry(entry, evidence);
+  registerCorpusPassagesContextPack(registry, {
+    generatedAt: now(),
+    source: {
+      client: createFixtureHelixReadClient([{
+        label: "Passage",
+        row: { stableKey: `passage:${entry.evidenceId}`, _db: "ws_local_corpus", text: entry.narrative, evidenceId: entry.evidenceId, contentHash: evidence.contentHash }
+      }]),
+      databaseName: "ws_local_corpus",
+      readEvents: async () => await ledger.readAll(),
+      exportableOnly: true
+    }
+  });
   const scope = { kind: "investigation" as const, refs: [investigationId] };
   const registration = productionSpecialistPromptRegistrationFor("investigation-planner");
   const resolvedContextPacks = await Promise.all(registration.contextRequirements
@@ -380,10 +393,6 @@ async function runPlanner(
     derivativeStore: handoffStore,
     handoffStore,
     investigationId,
-    corpusClient: createFixtureHelixReadClient([{
-      label: "Passage",
-      row: { stableKey: `passage:${entry.evidenceId}`, _db: "ws_local_corpus", text: entry.narrative, evidenceId: entry.evidenceId, contentHash: evidence.contentHash }
-    }]),
     scope,
     promptArtifact: rendered,
     providerTransferApproval: proof,
