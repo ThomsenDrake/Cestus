@@ -32,6 +32,8 @@ export interface InvestigativeReadScope {
   readonly derivativeStore: ReadOnlyBlobStore;
   readonly evidenceIds?: readonly string[];
   readonly allowAgentLedgerTail?: boolean;
+  /** Specialist model-input reads only. Output and export paths keep redaction-required evidence hidden. */
+  readonly includeRedactionRequiredEvidence?: boolean;
   /** Trusted local callers must enforce workspace-wide read access. Not an export or transfer grant. */
   readonly authorizeLocalRead: (events: readonly KnowledgeEvent[]) => void | Promise<void>;
 }
@@ -79,7 +81,7 @@ async function currentRead<T>(
     ? events.slice(0, watermark.revision) : events;
   const projectionHead = ledgerWatermarkFromEvents(projectionEvents);
   assertHelixWatermarkCurrent(scope.databaseName, projectionHead, watermark);
-  const graph = scopedGraph(scope.databaseName, events);
+  const graph = scopedGraph(scope.databaseName, events, scope.includeRedactionRequiredEvidence === true);
   const marker = readBatch().varAs("marker", graph.start(investigativeProjectionLabel)
     .has("stableKey", investigativeProjectionKey).limit(2).valueMap()).returning(["marker"]);
   const markers = decode(await scope.client.executeRead(marker), "marker", scope, investigativeProjectionLabel, 2);
@@ -97,12 +99,14 @@ async function currentRead<T>(
   return result;
 }
 
-function scopedGraph(databaseName: string, events: readonly KnowledgeEvent[]) {
+function scopedGraph(databaseName: string, events: readonly KnowledgeEvent[], includeRedactionRequired = false) {
   const governance = buildGovernanceProjection(events);
   const hidden = [...governance.evidenceGovernance.values()]
     .filter(state => state.quarantined || state.tombstoned || state.currentTags.get("credential_risk")?.status === "active")
     .map(state => state.evidenceId);
-  for (const event of events) if (event.type === "evidence.redaction.applied") hidden.push(event.payload.evidenceId);
+  if (!includeRedactionRequired) {
+    for (const event of events) if (event.type === "evidence.redaction.applied") hidden.push(event.payload.evidenceId);
+  }
   const visible = Predicate.not(Predicate.isIn("sourceId", hidden));
   const nodes = (start: Nodes): Nodes => {
     const scoped = start.has("_db", databaseName);

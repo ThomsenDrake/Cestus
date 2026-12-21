@@ -360,8 +360,7 @@ async function runPlanner(
         row: { stableKey: `passage:${entry.evidenceId}`, _db: "ws_local_corpus", text: entry.narrative, evidenceId: entry.evidenceId, contentHash: evidence.contentHash }
       }]),
       databaseName: "ws_local_corpus",
-      readEvents: async () => await ledger.readAll(),
-      exportableOnly: true
+      readEvents: async () => await ledger.readAll()
     }
   });
   const scope = { kind: "investigation" as const, refs: [investigationId] };

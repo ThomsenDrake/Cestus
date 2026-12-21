@@ -62,18 +62,26 @@ interface MountedSpecialistReadInput {
   readonly readSourceArtifact: (contentHash: ContentHash) => Promise<Buffer>;
 }
 
+interface SpecialistEvidencePolicy {
+  readonly exportableOnly: boolean;
+  readonly includeRedactionRequired: boolean;
+}
+
+const plannerModelInputPolicy: SpecialistEvidencePolicy = Object.freeze({ exportableOnly: false, includeRedactionRequired: true });
+
 function eligibleSpecialistEvidence(
   snapshot: readonly KnowledgeEvent[],
   evidence: readonly { evidenceId: string }[],
-  exportableOnly: boolean
+  policy: SpecialistEvidencePolicy
 ): string[] {
   const governance = buildGovernanceProjection(snapshot);
   const evidenceIds = evidence.filter(({ evidenceId }) => {
     const state = governance.evidenceGovernance.get(evidenceId);
     if (state?.tombstoned || state?.quarantined ||
-        snapshot.some(event => event.type === "evidence.redaction.applied" && event.payload.evidenceId === evidenceId) ||
+        (!policy.includeRedactionRequired &&
+          snapshot.some(event => event.type === "evidence.redaction.applied" && event.payload.evidenceId === evidenceId)) ||
         state?.currentTags.get("credential_risk")?.status === "active") return false;
-    if (!exportableOnly) return true;
+    if (!policy.exportableOnly) return true;
     const tag = state?.currentTags.get("public_safe");
     return tag?.status === "active" && tag.source === "human" &&
       snapshot.some(event => event.id === tag.eventId && event.type === "evidence.governance.reviewed") &&
@@ -87,7 +95,8 @@ function mountedSpecialistReadScope(
   input: MountedSpecialistReadInput,
   workspace: { readonly workspaceId: string; readonly paths: { readonly derivativeRoot: string } },
   events: readonly KnowledgeEvent[],
-  evidenceIds: readonly string[]
+  evidenceIds: readonly string[],
+  policy: SpecialistEvidencePolicy
 ): InvestigativeReadScope {
   return {
     client: input.graph.client,
@@ -103,6 +112,7 @@ function mountedSpecialistReadScope(
     } },
     evidenceIds: [...evidenceIds],
     allowAgentLedgerTail: true,
+    ...(policy.includeRedactionRequired ? { includeRedactionRequiredEvidence: true } : {}),
     authorizeLocalRead: async current => {
       await input.revalidate();
       if (current.length !== events.length || current.at(-1)?.id !== events.at(-1)?.id)
@@ -119,7 +129,6 @@ export function createMountedCorpusPassageSearch(input: MountedSpecialistReadInp
     };
   };
   readonly evidence: readonly { evidenceId: string; contentHash: ContentHash }[];
-  readonly exportableOnly: boolean;
 }): CorpusPassageSearch {
   const credentialFree = new Map<string, boolean>();
   const extractionsAreCredentialFree = async (events: readonly KnowledgeEvent[], evidenceId: string) => {
@@ -148,14 +157,14 @@ export function createMountedCorpusPassageSearch(input: MountedSpecialistReadInp
     if (!workspace) throw new Error("Specialist graph requires a mounted workspace.");
     await input.revalidate();
     const events = await input.handle.ledger.readAll();
-    const eligible = eligibleSpecialistEvidence(events, input.evidence, input.exportableOnly);
+    const eligible = eligibleSpecialistEvidence(events, input.evidence, plannerModelInputPolicy);
     const evidenceIds: string[] = [];
     for (const evidenceId of eligible) {
       if (await extractionsAreCredentialFree(events, evidenceId)) evidenceIds.push(evidenceId);
     }
     if (evidenceIds.length === 0) return [];
     const selected = new Map(input.evidence.map(binding => [binding.evidenceId, binding.contentHash]));
-    const { hits } = await searchInvestigativePassages(mountedSpecialistReadScope(input, workspace, events, evidenceIds), {
+    const { hits } = await searchInvestigativePassages(mountedSpecialistReadScope(input, workspace, events, evidenceIds, plannerModelInputPolicy), {
       text: queryText.slice(0, 500), limit
     });
     return hits.map(hit => {
@@ -201,8 +210,11 @@ export async function readMountedSpecialistGraph(input: {
       throw new Error("Specialist graph source revision changed.");
     }
   };
-  const evidenceIds = eligibleSpecialistEvidence(events, input.evidence, input.exportableOnly);
-  const scope = mountedSpecialistReadScope(input, workspace, events, evidenceIds);
+  const policy: SpecialistEvidencePolicy = input.planner
+    ? plannerModelInputPolicy
+    : Object.freeze({ exportableOnly: input.exportableOnly, includeRedactionRequired: false });
+  const evidenceIds = eligibleSpecialistEvidence(events, input.evidence, policy);
+  const scope = mountedSpecialistReadScope(input, workspace, events, evidenceIds, policy);
   const tools = bindSpecialistReads(scope);
   const sourced = input.runType === "timeline-builder" || input.runType === "contradiction-finder" || input.runType === "report-builder";
   const neighborhoodEvidenceLimit = 8;

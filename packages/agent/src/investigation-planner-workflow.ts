@@ -143,13 +143,6 @@ export async function runInvestigationPlannerWorkflow(
   if (corpus.status === "unbound" && input.mountedCorpusRead === undefined) {
     return blockedHandoff(input, "A local corpus reader is required before planning.");
   }
-  if (corpus.status === "bound" && !corpus.exportableOnly && !providerIsLocalOnly(input)) {
-    return blockedHandoff(
-      input,
-      "A provider that is not local-only may only receive exportable corpus passages.",
-      prepared.contextPackRefs
-    );
-  }
   const corpusRead = corpus.status === "bound"
     ? { harnessToolId: input.mountedCorpusRead?.harnessToolId ?? investigationHarnessReadTool.toolId, helixReportHitCount: corpus.passages.length }
     : input.mountedCorpusRead!;
@@ -908,11 +901,6 @@ const plannerClaimFailure: PlannerFailureReason = Object.freeze({
   code: "investigation-planner-claim-quote-unverified",
   failureSummary: "A planner claim quote did not match its cited corpus passage."
 });
-
-function providerIsLocalOnly(input: RunInvestigationPlannerWorkflowInput): boolean {
-  const cards = input.providerReadiness.cards.filter((card) => card.providerId === input.providerId);
-  return cards.length > 0 && cards.every((card) => card.dataHandlingPosture === "local-only");
-}
 
 async function failedPlannerReferenceResult(
   input: RunInvestigationPlannerWorkflowInput,

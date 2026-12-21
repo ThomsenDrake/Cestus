@@ -244,6 +244,8 @@ export interface SpecialistRunnerBaseInput {
   readonly runtime: SpecialistRunnerModelInvoker;
   readonly providerReadiness: SpecialistRunnerProviderReadiness;
   readonly providerTransferApproval?: SpecialistRunnerProviderTransferApprovalProof;
+  /** Cloud planner sends without a per-send approval; the runtime's requested-invocation event is the audit record. */
+  readonly cloudModelTransfer?: "audited";
   /** Internal mounted-store authority; public prompt objects are inert here. */
   readonly mountedPromptReadbackWitness?: MountedProductionPromptReadbackWitness | undefined;
   readonly promptArtifact?: PromptArtifactEnvelope;
@@ -487,7 +489,7 @@ export async function invokeSpecialistModel(
   await binding.revalidateMountedReadback();
   assertMountedReadbackPromptMatchesCurrent(prepared.promptArtifact, current, binding.generatedAt);
   await binding.revalidateMountedReadback();
-  await assertProviderReadinessAllowsInvocation(input, prepared.promptArtifact);
+  await assertProviderReadinessAllowsInvocation(input, prepared.promptArtifact, binding.runType);
   await binding.revalidateMountedReadback();
   const productionInvocationProof = mintProductionSpecialistInvocationProof({
     runId: input.runId,
@@ -563,7 +565,8 @@ export async function assertSelectedSpecialistProviderByteTransferApproval(
 
 async function assertProviderReadinessAllowsInvocation(
   input: SpecialistRunnerBaseInput,
-  promptArtifact: PromptArtifactEnvelope
+  promptArtifact: PromptArtifactEnvelope,
+  runType: Exclude<AgentSpecialistRunType, "ontology-bootstrap">
 ): Promise<void> {
   const card = providerReadinessCards(input.providerReadiness).find((candidate) => candidate.providerId === input.providerId);
   if (card === undefined) {
@@ -582,6 +585,14 @@ async function assertProviderReadinessAllowsInvocation(
     throw new Error("Selected provider readiness is not ready for specialist invocation.");
   }
   if (input.providerTransferApproval === undefined) {
+    if (
+      input.cloudModelTransfer === "audited" &&
+      runType === "investigation-planner" &&
+      promptArtifact.manifest.production?.schemaVersion === "agent-production-prompt-binding.v1"
+    ) {
+      assertPromptArtifactCanTransferToRemoteProvider(promptArtifact);
+      return;
+    }
     throw new Error("Provider byte-transfer approval is required before remote specialist invocation.");
   }
   const approval = await assertSelectedSpecialistProviderByteTransferApproval({

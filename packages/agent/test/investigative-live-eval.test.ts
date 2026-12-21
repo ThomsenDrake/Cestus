@@ -636,8 +636,7 @@ async function runLivePlanner(provider: LiveMistral) {
         }
       }]),
       databaseName: "ws_local_corpus",
-      readEvents: async () => await ledger.readAll(),
-      exportableOnly: true
+      readEvents: async () => await ledger.readAll()
     }
   });
   const input: RunInvestigationPlannerWorkflowInput = {
