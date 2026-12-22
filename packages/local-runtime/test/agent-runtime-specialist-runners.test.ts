@@ -6059,6 +6059,105 @@ describe("untrusted specialist runner", () => {
     }
   }, mountedSourcedMultiWorkflowTimeoutMs);
 
+  it("keeps an inherited planner wake lease alive across a 575s initial turn and a 575s repair turn", async () => {
+    vi.useFakeTimers();
+    const operator = { id: "actor_sourced_operator", kind: "human" as const, label: "Sourced operator" };
+    vi.stubEnv("CESTUS_AGENT_MISTRAL_MODEL", "approved-model");
+    vi.stubEnv("CESTUS_AGENT_MISTRAL_API_KEY", "disposable-source-model-key");
+    const firstEntered = Promise.withResolvers<void>();
+    const releaseFirst = Promise.withResolvers<void>();
+    const repairEntered = Promise.withResolvers<void>();
+    const releaseRepair = Promise.withResolvers<void>();
+    const fixture = await mountedSourcedResidentFactoryFixture({
+      operator,
+      sourceBytes: Buffer.from("Synthetic vendor ledger note marker MU for slow planner repair heartbeat.")
+    });
+    const baseOutput = cloudPlannerOutput(fixture.evidenceId);
+    const repairableOutput = {
+      ...baseOutput,
+      prioritizedGaps: baseOutput.prioritizedGaps.map((gap, index) =>
+        index === 0 ? { ...gap, rationale: "I accepted the assertion for the selected evidence." } : gap
+      )
+    };
+    const repairReply = {
+      repairs: [{
+        path: "prioritizedGaps.0.rationale",
+        text: "The selected evidence leaves a bounded question for investigator review."
+      }]
+    };
+    let callCount = 0;
+    const modelFetch = vi.fn(async () => {
+      callCount += 1;
+      if (callCount === 1) {
+        firstEntered.resolve();
+        await releaseFirst.promise;
+        return new Response(JSON.stringify({
+          choices: [{ message: { role: "assistant", content: JSON.stringify(repairableOutput) } }],
+          usage: { prompt_tokens: 18, completion_tokens: 64 }
+        }), { status: 200 });
+      }
+      repairEntered.resolve();
+      await releaseRepair.promise;
+      return new Response(JSON.stringify({
+        choices: [{ message: { role: "assistant", content: JSON.stringify(repairReply) } }],
+        usage: { prompt_tokens: 14, completion_tokens: 28 }
+      }), { status: 200 });
+    });
+    vi.stubGlobal("fetch", modelFetch);
+    const advanceClockAndTimers = async (totalMs: number) => {
+      const stepMs = 25_000;
+      for (let remaining = totalMs; remaining > 0; remaining -= stepMs) {
+        const delta = Math.min(stepMs, remaining);
+        fixture.advanceClock(delta);
+        await vi.advanceTimersByTimeAsync(delta);
+      }
+    };
+    try {
+      await fixture.supervision.snapshot();
+      await advanceClockAndTimers(60_000);
+
+      const plannerPromise = handleAgentHttpRoute({
+        request: {
+          method: "POST",
+          url: `/api/agent/tasks/${fixture.plannerTaskId}/sourced-investigation`,
+          body: JSON.stringify({
+            runId: fixture.plannerRunId,
+            runType: "investigation-planner",
+            investigationId: "inv_sourced_factory_001"
+          })
+        },
+        handle: fixture.handle,
+        actor: operator,
+        now: fixture.now,
+        supervision: fixture.supervision
+      });
+
+      await firstEntered.promise;
+      await advanceClockAndTimers(575_000);
+      releaseFirst.resolve();
+
+      await repairEntered.promise;
+      await advanceClockAndTimers(575_000);
+      releaseRepair.resolve();
+
+      const planner = await plannerPromise;
+      expect(planner?.status, planner?.body).toBe(200);
+      expect(modelFetch).toHaveBeenCalledTimes(2);
+      expect(JSON.parse(planner!.body)).toMatchObject({
+        recorded: { handoff: { status: "ready-for-review" } }
+      });
+      const events = await fixture.handle.ledger.readAll();
+      expect(events.some((event) =>
+        event.type === "agent.specialist-handoff.recorded" && event.payload.runId === fixture.plannerRunId
+      )).toBe(true);
+    } finally {
+      releaseFirst.resolve();
+      releaseRepair.resolve();
+      vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
+    }
+  }, mountedSourcedMultiWorkflowTimeoutMs);
+
   it("keeps a sourced cloud model turn alive across a 360s model call without tripping durableLedgerEventCount or currentness", async () => {
     vi.useFakeTimers();
     const run = await openPolicySourcedRun({ runType: "timeline-builder" });

@@ -195,6 +195,7 @@ export class ResidentSourcedInvestigationLeaseUnavailableError extends Error {
 const wakeLeaseRenewalThresholdMs = 150_000;
 const wakeLeaseHeartbeatIntervalMs = 30_000;
 const maximumActiveRunLeaseRenewalWindowMs = highReasoningChatTurnTimeoutMs + 300_000;
+const maximumPlannerRunLeaseRenewalWindowMs = highReasoningChatTurnTimeoutMs * 2 + 300_000;
 
 export interface MountedWakeLeaseHeartbeat {
   ensureFresh(): Promise<void>;
@@ -575,7 +576,10 @@ export function createResidentSupervisionRuntime(
               shouldContinue: () => cycleActive && !stopped && !pausePending && !authorityLost,
               onRenewed: () => {
                 leaseRenewedDuringCycle = true;
-              }
+              },
+              maxActiveDurationMs: task.runType === "investigation-planner"
+                ? maximumPlannerRunLeaseRenewalWindowMs
+                : maximumActiveRunLeaseRenewalWindowMs
             });
             activeSourcedLeaseHeartbeat = cycleLeaseHeartbeat;
             try {
