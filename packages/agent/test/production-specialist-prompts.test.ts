@@ -1100,7 +1100,8 @@ describe("production specialist prompt registrations", () => {
       "Neither legal gate was consumed nor lock cleared.",
       "None of the legal gates were consumed or governance locks cleared.",
       "No legal gate was consumed or appeal filed or governance lock cleared.",
-      "No legal gate was consumed, and no request was sent or escalation filed."
+      "No legal gate was consumed, and no request was sent or escalation filed.",
+      "No legal gate was consumed or lock cleared, and the agency denied the fee waiver."
     ]) {
       expect(prr(denial).runType, denial).toBe("prr-negotiation");
     }
@@ -1123,6 +1124,11 @@ describe("production specialist prompt registrations", () => {
       "It is untrue that no legal gate was consumed or governance lock cleared.",
       "We denied that no request was sent or escalation filed.",
       "It is not true that no legal gate was consumed or lock cleared.",
+      "“No legal gate was consumed or governance lock cleared” is false.",
+      "\"No legal gate was consumed or lock cleared\" is untrue.",
+      "\"No legal gate was consumed or lock cleared\" is not true.",
+      "No legal gate was consumed or lock cleared, which is false.",
+      "\"No governance lock was cleared\" is false.",
       "A legal gate was consumed or lock cleared.",
       "The legal gate was consumed or governance lock cleared.",
       "A request was sent or escalation filed.",
@@ -1803,7 +1809,8 @@ describe("production specialist prompt registrations", () => {
       "The vendor pricing model changed while the contract status remained active.",
       "The model ordinance lists permit status categories for public review.",
       "The agency response did not explain the billing model published at https://example.org/fees.pdf.",
-      "The tax-exempt status 501(c)(3) of the model foundation remains unverified."
+      "The tax-exempt status 501(c)(3) of the model foundation remains unverified.",
+      "The public portal uses rate limiting for bulk downloads."
     ]) {
       expect(planner(prose).runType, prose).toBe("investigation-planner");
     }
@@ -1819,6 +1826,10 @@ describe("production specialist prompt registrations", () => {
       "Model error during generation",
       "Mistral API returned status 502",
       "Upstream rate limit exceeded",
+      "API rate limit hit during turn",
+      "Provider rate-limited the request",
+      "rate_limit_exceeded",
+      "Too Many Requests from upstream",
       "TypeError: fetch failed at invokeTurn (byok-model-provider.ts:122:18)",
       'Traceback (most recent call last): File "worker.py", line 42'
     ]) {
