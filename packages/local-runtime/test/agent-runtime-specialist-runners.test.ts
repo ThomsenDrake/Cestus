@@ -5969,6 +5969,440 @@ describe("untrusted specialist runner", () => {
     }
   }, mountedSourcedMultiWorkflowTimeoutMs);
 
+  it("renews a partially-elapsed poll lease through a 240s cloud planner model turn and returns HTTP 200 ready-for-review", async () => {
+    vi.useFakeTimers();
+    const operator = { id: "actor_sourced_operator", kind: "human" as const, label: "Sourced operator" };
+    vi.stubEnv("CESTUS_AGENT_MISTRAL_MODEL", "approved-model");
+    vi.stubEnv("CESTUS_AGENT_MISTRAL_API_KEY", "disposable-source-model-key");
+    const modelEntered = Promise.withResolvers<void>();
+    const releaseModel = Promise.withResolvers<void>();
+    const fixture = await mountedSourcedResidentFactoryFixture({
+      operator,
+      sourceBytes: Buffer.from("Synthetic vendor ledger note marker LAMBDA for mid-lease 240s cloud planner.")
+    });
+    const modelFetch = vi.fn(async () => {
+      modelEntered.resolve();
+      await releaseModel.promise;
+      return new Response(JSON.stringify({
+        choices: [{ message: { role: "assistant", content: JSON.stringify(cloudPlannerOutput(fixture.evidenceId)) } }],
+        usage: { prompt_tokens: 18, completion_tokens: 64 }
+      }), { status: 200 });
+    });
+    vi.stubGlobal("fetch", modelFetch);
+    try {
+      await fixture.supervision.snapshot();
+      expect((await fixture.handle.ledger.readAll()).filter((event) =>
+        event.type === "agent.wake.supervisor.lease.claimed.v1"
+      )).toHaveLength(1);
+
+      fixture.advanceClock(180_000);
+      await vi.advanceTimersByTimeAsync(180_000);
+
+      const plannerPromise = handleAgentHttpRoute({
+        request: {
+          method: "POST",
+          url: `/api/agent/tasks/${fixture.plannerTaskId}/sourced-investigation`,
+          body: JSON.stringify({
+            runId: fixture.plannerRunId,
+            runType: "investigation-planner",
+            investigationId: "inv_sourced_factory_001"
+          })
+        },
+        handle: fixture.handle,
+        actor: operator,
+        now: fixture.now,
+        supervision: fixture.supervision
+      });
+
+      await modelEntered.promise;
+      for (let step = 0; step < 8; step += 1) {
+        fixture.advanceClock(30_000);
+        await vi.advanceTimersByTimeAsync(30_000);
+      }
+
+      releaseModel.resolve();
+      const planner = await plannerPromise;
+      expect(planner?.status, planner?.body).toBe(200);
+      expect(JSON.parse(planner!.body)).toMatchObject({
+        recorded: { handoff: { status: "ready-for-review" } }
+      });
+
+      const events = await fixture.handle.ledger.readAll();
+      const leaseClaims = events.filter((event) =>
+        event.type === "agent.wake.supervisor.lease.claimed.v1"
+      );
+      expect(leaseClaims.length).toBeGreaterThanOrEqual(2);
+      expect(events.some((event) =>
+        event.type === "agent.specialist-handoff.recorded" && event.payload.runId === fixture.plannerRunId
+      )).toBe(true);
+
+      const immediateFollowUp = await handleAgentHttpRoute({
+        request: {
+          method: "POST",
+          url: `/api/agent/tasks/${fixture.timelineTaskId}/sourced-investigation`,
+          body: JSON.stringify({
+            runId: fixture.timelineRunId,
+            runType: "timeline-builder",
+            evidenceIds: [fixture.evidenceId]
+          })
+        },
+        handle: fixture.handle,
+        actor: operator,
+        now: fixture.now,
+        supervision: fixture.supervision
+      });
+      expect(immediateFollowUp?.status, immediateFollowUp?.body).toBe(409);
+    } finally {
+      releaseModel.resolve();
+      vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
+    }
+  }, mountedSourcedMultiWorkflowTimeoutMs);
+
+  it("keeps an inherited planner wake lease alive across a 575s initial turn and a 575s repair turn", async () => {
+    vi.useFakeTimers();
+    const operator = { id: "actor_sourced_operator", kind: "human" as const, label: "Sourced operator" };
+    vi.stubEnv("CESTUS_AGENT_MISTRAL_MODEL", "approved-model");
+    vi.stubEnv("CESTUS_AGENT_MISTRAL_API_KEY", "disposable-source-model-key");
+    const firstEntered = Promise.withResolvers<void>();
+    const releaseFirst = Promise.withResolvers<void>();
+    const repairEntered = Promise.withResolvers<void>();
+    const releaseRepair = Promise.withResolvers<void>();
+    const fixture = await mountedSourcedResidentFactoryFixture({
+      operator,
+      sourceBytes: Buffer.from("Synthetic vendor ledger note marker MU for slow planner repair heartbeat.")
+    });
+    const baseOutput = cloudPlannerOutput(fixture.evidenceId);
+    const repairableOutput = {
+      ...baseOutput,
+      prioritizedGaps: baseOutput.prioritizedGaps.map((gap, index) =>
+        index === 0 ? { ...gap, rationale: "I accepted the assertion for the selected evidence." } : gap
+      )
+    };
+    const repairReply = {
+      repairs: [{
+        path: "prioritizedGaps.0.rationale",
+        text: "The selected evidence leaves a bounded question for investigator review."
+      }]
+    };
+    let callCount = 0;
+    const modelFetch = vi.fn(async () => {
+      callCount += 1;
+      if (callCount === 1) {
+        firstEntered.resolve();
+        await releaseFirst.promise;
+        return new Response(JSON.stringify({
+          choices: [{ message: { role: "assistant", content: JSON.stringify(repairableOutput) } }],
+          usage: { prompt_tokens: 18, completion_tokens: 64 }
+        }), { status: 200 });
+      }
+      repairEntered.resolve();
+      await releaseRepair.promise;
+      return new Response(JSON.stringify({
+        choices: [{ message: { role: "assistant", content: JSON.stringify(repairReply) } }],
+        usage: { prompt_tokens: 14, completion_tokens: 28 }
+      }), { status: 200 });
+    });
+    vi.stubGlobal("fetch", modelFetch);
+    const advanceClockAndTimers = async (totalMs: number) => {
+      const stepMs = 25_000;
+      for (let remaining = totalMs; remaining > 0; remaining -= stepMs) {
+        const delta = Math.min(stepMs, remaining);
+        fixture.advanceClock(delta);
+        await vi.advanceTimersByTimeAsync(delta);
+      }
+    };
+    try {
+      await fixture.supervision.snapshot();
+      await advanceClockAndTimers(60_000);
+
+      const plannerPromise = handleAgentHttpRoute({
+        request: {
+          method: "POST",
+          url: `/api/agent/tasks/${fixture.plannerTaskId}/sourced-investigation`,
+          body: JSON.stringify({
+            runId: fixture.plannerRunId,
+            runType: "investigation-planner",
+            investigationId: "inv_sourced_factory_001"
+          })
+        },
+        handle: fixture.handle,
+        actor: operator,
+        now: fixture.now,
+        supervision: fixture.supervision
+      });
+
+      await firstEntered.promise;
+      await advanceClockAndTimers(575_000);
+      releaseFirst.resolve();
+
+      await repairEntered.promise;
+      await advanceClockAndTimers(575_000);
+      releaseRepair.resolve();
+
+      const planner = await plannerPromise;
+      expect(planner?.status, planner?.body).toBe(200);
+      expect(modelFetch).toHaveBeenCalledTimes(2);
+      expect(JSON.parse(planner!.body)).toMatchObject({
+        recorded: { handoff: { status: "ready-for-review" } }
+      });
+      const events = await fixture.handle.ledger.readAll();
+      expect(events.some((event) =>
+        event.type === "agent.specialist-handoff.recorded" && event.payload.runId === fixture.plannerRunId
+      )).toBe(true);
+    } finally {
+      releaseFirst.resolve();
+      releaseRepair.resolve();
+      vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
+    }
+  }, mountedSourcedMultiWorkflowTimeoutMs);
+
+  it("keeps a sourced cloud model turn alive across a 360s model call without tripping durableLedgerEventCount or currentness", async () => {
+    vi.useFakeTimers();
+    const run = await openPolicySourcedRun({ runType: "timeline-builder" });
+    const modelEntered = Promise.withResolvers<void>();
+    const releaseModel = Promise.withResolvers<void>();
+    const baseFetch = run.modelFetch;
+    vi.stubGlobal("fetch", vi.fn(async (url: unknown, init: RequestInit) => {
+      modelEntered.resolve();
+      await releaseModel.promise;
+      return await baseFetch(url, init);
+    }));
+    const handler = run.open();
+    try {
+      const startedPromise = run.start(handler);
+      await modelEntered.promise;
+      for (let step = 0; step < 12; step += 1) {
+        run.fixture.advanceClock(30_000);
+        await vi.advanceTimersByTimeAsync(30_000);
+      }
+      releaseModel.resolve();
+      const started = await startedPromise;
+      expect(started.status, started.body).toBe(200);
+      const events = await run.fixture.handle.ledger.readAll();
+      expect(events.filter((event) =>
+        event.type === "agent.wake.supervisor.lease.claimed.v1"
+      ).length).toBeGreaterThanOrEqual(2);
+      expect(events.some((event) =>
+        event.type === "agent.resident-domain.requested.v1" &&
+        event.payload.logicalLocator.runId === run.runId
+      )).toBe(true);
+    } finally {
+      releaseModel.resolve();
+      await handler.close();
+      vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
+    }
+  }, mountedSourcedMultiWorkflowTimeoutMs);
+
+  it("fails closed with HTTP 409 on foreign owner takeover and durable pause mid-flight, while dead owners still lose their lease after TTL", async () => {
+    vi.useFakeTimers();
+    const operator = { id: "actor_sourced_operator", kind: "human" as const, label: "Sourced operator" };
+    vi.stubEnv("CESTUS_AGENT_MISTRAL_MODEL", "approved-model");
+    vi.stubEnv("CESTUS_AGENT_MISTRAL_API_KEY", "disposable-source-model-key");
+    const foreignEntered = Promise.withResolvers<void>();
+    const releaseForeign = Promise.withResolvers<void>();
+    const foreignFixture = await mountedSourcedResidentFactoryFixture({
+      operator,
+      sourceBytes: Buffer.from("Synthetic vendor ledger note marker THETA for foreign takeover mid-flight.")
+    });
+    vi.stubGlobal("fetch", vi.fn(async () => {
+      foreignEntered.resolve();
+      await releaseForeign.promise;
+      return new Response(JSON.stringify({
+        choices: [{ message: { role: "assistant", content: JSON.stringify(cloudPlannerOutput(foreignFixture.evidenceId)) } }],
+        usage: { prompt_tokens: 12, completion_tokens: 34 }
+      }), { status: 200 });
+    }));
+    try {
+      await foreignFixture.supervision.snapshot();
+      const plannerPromise = handleAgentHttpRoute({
+        request: {
+          method: "POST",
+          url: `/api/agent/tasks/${foreignFixture.plannerTaskId}/sourced-investigation`,
+          body: JSON.stringify({
+            runId: foreignFixture.plannerRunId,
+            runType: "investigation-planner",
+            investigationId: "inv_sourced_factory_001"
+          })
+        },
+        handle: foreignFixture.handle,
+        actor: operator,
+        now: foreignFixture.now,
+        supervision: foreignFixture.supervision
+      });
+      await foreignEntered.promise;
+      const existingLease = (await foreignFixture.handle.ledger.readAll()).findLast(
+        (event): event is KnowledgeEventOf<"agent.wake.supervisor.lease.claimed.v1"> =>
+          event.type === "agent.wake.supervisor.lease.claimed.v1"
+      )!;
+      await foreignFixture.handle.ledger.append({
+        type: "agent.wake.supervisor.lease.claimed.v1",
+        version: 1,
+        streamId: `agent_wake_supervisor_${existingLease.payload.workspaceId}_epoch_foreign_owner`,
+        context: {
+          ...existingLease.context,
+          occurredAt: foreignFixture.now()
+        },
+        payload: {
+          ...existingLease.payload,
+          supervisorEpoch: "epoch_foreign_owner",
+          leaseId: "lease_foreign_owner",
+          leaseExpiresAt: new Date(Date.parse(foreignFixture.now()) + 300_000).toISOString()
+        }
+      });
+      foreignFixture.advanceClock(180_000);
+      await vi.advanceTimersByTimeAsync(180_000);
+      releaseForeign.resolve();
+      const foreignResponse = await plannerPromise;
+      expect(foreignResponse?.status, foreignResponse?.body).toBe(409);
+      expect(JSON.parse(foreignResponse!.body)).toMatchObject({
+        ok: false,
+        diagnostic: { category: "stale-source" }
+      });
+      expect((await foreignFixture.handle.ledger.readAll()).some((event) =>
+        event.type === "agent.specialist-handoff.recorded" && event.payload.runId === foreignFixture.plannerRunId
+      )).toBe(false);
+    } finally {
+      releaseForeign.resolve();
+      vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
+    }
+
+    vi.stubEnv("CESTUS_AGENT_MISTRAL_MODEL", "approved-model");
+    vi.stubEnv("CESTUS_AGENT_MISTRAL_API_KEY", "disposable-source-model-key");
+    const pauseEntered = Promise.withResolvers<void>();
+    const releasePause = Promise.withResolvers<void>();
+    const pauseFixture = await mountedSourcedResidentFactoryFixture({
+      operator,
+      sourceBytes: Buffer.from("Synthetic vendor ledger note marker ZETA for durable pause mid-flight.")
+    });
+    vi.stubGlobal("fetch", vi.fn(async () => {
+      pauseEntered.resolve();
+      await releasePause.promise;
+      return new Response(JSON.stringify({
+        choices: [{ message: { role: "assistant", content: JSON.stringify(cloudPlannerOutput(pauseFixture.evidenceId)) } }],
+        usage: { prompt_tokens: 12, completion_tokens: 34 }
+      }), { status: 200 });
+    }));
+    try {
+      await pauseFixture.supervision.snapshot();
+      const plannerPromise = handleAgentHttpRoute({
+        request: {
+          method: "POST",
+          url: `/api/agent/tasks/${pauseFixture.plannerTaskId}/sourced-investigation`,
+          body: JSON.stringify({
+            runId: pauseFixture.plannerRunId,
+            runType: "investigation-planner",
+            investigationId: "inv_sourced_factory_001"
+          })
+        },
+        handle: pauseFixture.handle,
+        actor: operator,
+        now: pauseFixture.now,
+        supervision: pauseFixture.supervision
+      });
+      await pauseEntered.promise;
+      const existingLease = (await pauseFixture.handle.ledger.readAll()).findLast(
+        (event): event is KnowledgeEventOf<"agent.wake.supervisor.lease.claimed.v1"> =>
+          event.type === "agent.wake.supervisor.lease.claimed.v1"
+      )!;
+      await pauseFixture.handle.ledger.append({
+        type: "agent.wake.supervisor.paused.v1",
+        version: 1,
+        streamId: existingLease.streamId,
+        context: {
+          ...existingLease.context,
+          occurredAt: pauseFixture.now()
+        },
+        payload: {
+          workspaceId: existingLease.payload.workspaceId,
+          residentId: "agent_default",
+          supervisorEpoch: existingLease.payload.supervisorEpoch,
+          workspaceIdentityEventId: existingLease.payload.workspaceIdentityEventId,
+          mountInstanceId: existingLease.payload.mountInstanceId,
+          mountEvidenceId: existingLease.payload.mountEvidenceId,
+          authorityEvidenceId: existingLease.payload.authorityEvidenceId,
+          policyVersion: existingLease.payload.policyVersion,
+          policyDigest: existingLease.payload.policyDigest,
+          lockStateDigest: existingLease.payload.lockStateDigest,
+          highWaterMark: existingLease.payload.highWaterMark,
+          causation: existingLease.payload.causation,
+          pauseRequestEventId: existingLease.id
+        }
+      });
+      pauseFixture.advanceClock(180_000);
+      await vi.advanceTimersByTimeAsync(180_000);
+      releasePause.resolve();
+      const pausedResponse = await plannerPromise;
+      expect(pausedResponse?.status, pausedResponse?.body).toBe(409);
+      expect(JSON.parse(pausedResponse!.body)).toMatchObject({
+        ok: false,
+        diagnostic: { category: "stale-source" }
+      });
+      expect((await pauseFixture.handle.ledger.readAll()).some((event) =>
+        event.type === "agent.specialist-handoff.recorded" && event.payload.runId === pauseFixture.plannerRunId
+      )).toBe(false);
+    } finally {
+      releasePause.resolve();
+      vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
+    }
+
+    const deadOwnerFixture = await mountedSourcedResidentFactoryFixture();
+    await deadOwnerFixture.supervision.snapshot();
+    await deadOwnerFixture.supervision.stop();
+
+    const successor = createResidentSupervisionRuntime({
+      runtimeHandle: deadOwnerFixture.handle,
+      actor: { id: "agent_default", kind: "agent", label: "Cestus Agent" },
+      now: deadOwnerFixture.now,
+      createSupervisorOwnerId: () => "owner_after_dead_owner",
+      issueMountedSourcedInvestigationHandoff: async (wakeRuntime, task) => {
+        if (task.runType !== "timeline-builder") throw new Error("unexpected run type");
+        return await bindMountedSourcedInvestigationHandoffForLocalAgentRuntimeFactory({
+          wakeRuntime,
+          taskId: task.taskId,
+          runId: task.runId,
+          runType: task.runType
+        });
+      },
+      sourcedInvestigationExecution: createMountedSourcedInvestigationExecutionPort({
+        handle: deadOwnerFixture.handle,
+        now: deadOwnerFixture.now
+      })
+    });
+    mountedSupervisions.push(successor);
+
+    const requestSuccessor = () => handleAgentHttpRoute({
+      request: {
+        method: "POST",
+        url: `/api/agent/tasks/${deadOwnerFixture.timelineTaskId}/sourced-investigation`,
+        body: JSON.stringify({
+          runId: deadOwnerFixture.timelineRunId,
+          runType: "timeline-builder",
+          evidenceIds: [deadOwnerFixture.evidenceId]
+        })
+      },
+      handle: deadOwnerFixture.handle,
+      actor: operator,
+      now: deadOwnerFixture.now,
+      supervision: successor
+    });
+
+    const beforeExpiry = await requestSuccessor();
+    expect(beforeExpiry?.status, beforeExpiry?.body).toBe(409);
+    expect(JSON.parse(beforeExpiry!.body)).toMatchObject({
+      ok: false,
+      diagnostic: { category: "supervisor-lease-held" }
+    });
+
+    deadOwnerFixture.advancePastLeaseExpiry();
+    const afterExpiry = await requestSuccessor();
+    expect(afterExpiry?.status, afterExpiry?.body).toBe(200);
+  }, mountedSourcedMultiWorkflowTimeoutMs);
+
   it("dispatches through mounted authority and replays the handoff into the selected-run cockpit", async () => {
     expect(Reflect.get(specialistRunnerSurface, "consumeMountedSourcedInvestigationDispatch"))
       .toBeTypeOf("function");

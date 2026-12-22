@@ -82,6 +82,7 @@ interface ProducerState {
 
 interface CapturedOrigin {
   readonly snapshot: SnapshotTuple;
+  readonly supervisorEpoch: string;
   readonly workspace: WorkspaceTuple;
   readonly mounted: MountedTuple;
   readonly ledger: ReturnType<typeof inspectMountedArtifactAuthorityOperationForPortableMountedAgentArtifactStores>["ledger"];
@@ -669,6 +670,7 @@ function captureOrigin(authorityOperation: MountedArtifactAuthorityOperation): C
     const inspected = inspectMountedArtifactAuthorityOperationForPortableMountedAgentArtifactStores(authorityOperation);
     return Object.freeze({
       snapshot: snapshotTuple(inspected.snapshot),
+      supervisorEpoch: requiredText(inspected.supervisorEpoch),
       workspace: workspaceTuple(inspected.workspace),
       mounted: mountedTuple(inspected.mountedWorkspace),
       ledger: inspected.ledger
@@ -684,7 +686,7 @@ async function inspectCursor(cursor: CursorState): Promise<void> {
     assertOriginCurrent(cursor);
     const rawEvents = await cursor.origin.ledger.readAll();
     const { events, encoded } = normalizeAndEncodeLedgerEvents(rawEvents);
-    assertOriginCurrent(cursor);
+    const currentInspected = assertOriginCurrent(cursor);
     if (cursor.accepted === undefined) {
       const { snapshot, mounted } = cursor.origin;
       const artifacts = new FileBlobStore(join(mounted.derivativeRoot, "mounted-sourced-turns"));
@@ -737,6 +739,9 @@ async function inspectCursor(cursor: CursorState): Promise<void> {
     let lastRelevantEventId = cursor.lastRelevantEventId;
     const newEventIds: string[] = [];
     for (const event of events.slice(cursor.accepted.length)) {
+      if (isOwnedSameEpochLeaseRenewal(event, cursor.origin, currentInspected.isOwnedLeaseRenewalEventId)) {
+        continue;
+      }
       const nextPrelude = advanceDispatchPrelude(phase, prelude, event, cursor.binding, lastRelevantEventId);
       if (nextPrelude !== undefined) {
         prelude = nextPrelude;
@@ -764,16 +769,49 @@ async function inspectCursor(cursor: CursorState): Promise<void> {
   }
 }
 
-function assertOriginCurrent(cursor: CursorState): void {
+function isOwnedSameEpochLeaseRenewal(
+  event: NormalizedJson,
+  origin: CapturedOrigin,
+  isOwnedLeaseRenewalEventId: (eventId: string) => boolean
+): boolean {
+  const record = normalizedOwnDataRecord(event);
+  if (
+    record.type !== "agent.wake.supervisor.lease.claimed.v1" ||
+    record.version !== 1 ||
+    typeof record.id !== "string" ||
+    !/^evt_[a-zA-Z0-9_-]+$/.test(record.id) ||
+    !isOwnedLeaseRenewalEventId(record.id) ||
+    !validateKnowledgeEvent(record).success
+  ) {
+    return false;
+  }
+  const payload = normalizedOwnDataRecord(record.payload);
+  const { snapshot, supervisorEpoch } = origin;
+  return record.streamId === `agent_wake_supervisor_${snapshot.workspaceId}_${supervisorEpoch}` &&
+    payload.workspaceId === snapshot.workspaceId &&
+    payload.residentId === "agent_default" &&
+    payload.supervisorEpoch === supervisorEpoch &&
+    payload.workspaceIdentityEventId === snapshot.workspaceIdentityEventId &&
+    payload.mountInstanceId === snapshot.mountInstanceId &&
+    payload.mountEvidenceId === snapshot.mountEvidenceId &&
+    payload.authorityEvidenceId === snapshot.authorityEvidenceId &&
+    payload.policyVersion === snapshot.policyVersion &&
+    payload.policyDigest === snapshot.policyDigest &&
+    payload.lockStateDigest === snapshot.lockStateDigest;
+}
+
+function assertOriginCurrent(cursor: CursorState) {
   const inspected = inspectMountedArtifactAuthorityOperationForPortableMountedAgentArtifactStores(cursor.authorityOperation);
   const current = Object.freeze({
     snapshot: snapshotTuple(inspected.snapshot),
+    supervisorEpoch: requiredText(inspected.supervisorEpoch),
     workspace: workspaceTuple(inspected.workspace),
     mounted: mountedTuple(inspected.mountedWorkspace),
     ledger: inspected.ledger
   });
   if (
     current.ledger !== cursor.origin.ledger
+    || current.supervisorEpoch !== cursor.origin.supervisorEpoch
     || !sameSnapshotTuple(current.snapshot, cursor.origin.snapshot)
     || !sameWorkspaceTuple(current.workspace, cursor.origin.workspace)
     || !sameMountedTuple(current.mounted, cursor.origin.mounted)
@@ -781,6 +819,7 @@ function assertOriginCurrent(cursor: CursorState): void {
     throw authorityError();
   }
   remountCurrent(cursor.origin);
+  return inspected;
 }
 
 function remountCurrent(origin: CapturedOrigin) {

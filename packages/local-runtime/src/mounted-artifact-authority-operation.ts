@@ -49,6 +49,8 @@ const mountedOfficialFlowFeasibilityInspectionBrand = Symbol(
 export interface PortableMountedArtifactAuthorityOperationInspection {
   readonly [portableMountedArtifactAuthorityOperationInspectionBrand]: "portable-mounted-artifact-authority-operation-inspection.v1";
   readonly snapshot: MountedArtifactAuthoritySnapshot;
+  readonly supervisorEpoch: string;
+  readonly isOwnedLeaseRenewalEventId: (eventId: string) => boolean;
   readonly ledger: LocalRuntimeHandle["ledger"];
   readonly mountedWorkspace: NonNullable<LocalRuntimeHandle["mountedWorkspace"]>;
   readonly workspace: FactoryIssuedMountedWorkspaceSnapshot;
@@ -93,12 +95,14 @@ interface FactoryAuthenticatedMountedWakeCapturedState {
 interface FactoryAuthenticatedMountedWakeStoreCurrentness {
   readonly revalidate: () => void;
   readonly invalidate: () => void;
+  readonly isOwnedLeaseRenewalEventId?: ((eventId: string) => boolean) | undefined;
 }
 
 interface FactoryAuthenticatedMountedWakeStoreAuthority extends FactoryAuthenticatedMountedWakeCapturedState {
   readonly bindCurrentness: (currentness: FactoryAuthenticatedMountedWakeStoreCurrentness) => void;
   readonly revalidate: () => void;
   readonly invalidate: () => void;
+  readonly isOwnedLeaseRenewalEventId: (eventId: string) => boolean;
 }
 
 interface WakeRuntimeRegistration {
@@ -224,6 +228,9 @@ function createMountedWakeStoreAuthority(
     },
     invalidate() {
       burnMountedWakeCapability(state);
+    },
+    isOwnedLeaseRenewalEventId(eventId: string) {
+      return !state.burned && (state.storeCurrentness?.isOwnedLeaseRenewalEventId?.(eventId) ?? false);
     }
   });
   state.storeAuthority = authority;
@@ -322,6 +329,8 @@ export function inspectMountedArtifactAuthorityOperationForPortableMountedAgentA
   return Object.freeze({
     [portableMountedArtifactAuthorityOperationInspectionBrand]: "portable-mounted-artifact-authority-operation-inspection.v1" as const,
     snapshot: snapshotFor(state.facts, state.admission),
+    supervisorEpoch: state.admission.identityAndMount.supervisorEpoch,
+    isOwnedLeaseRenewalEventId: (eventId: string) => state.registration.storeAuthority.isOwnedLeaseRenewalEventId(eventId),
     ledger: captured.ledger,
     mountedWorkspace: captured.mountedWorkspace,
     workspace: captured.workspace,

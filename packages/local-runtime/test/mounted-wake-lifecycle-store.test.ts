@@ -11,6 +11,7 @@ import { registerMountedArtifactAuthorityIssuerForWakeRuntime } from "../src/mou
 import { resolveLocalRuntimeConfig } from "../src/config.js";
 import {
   createMountedWakeLifecycleStore,
+  renewMountedWakeLifecycleStoreLease,
   type MountedWakeLifecycleStore,
   type MountedWakeLifecycleStoreInput
 } from "../src/mounted-wake-lifecycle-store.js";
@@ -570,6 +571,70 @@ describe("mounted wake lifecycle store", () => {
       }
     })).rejects.toThrow(/invalid|current|authority/i);
     expect(await ledger.readAll()).toEqual(durableBefore);
+  });
+
+  it("renews an active lease before expiry and fails closed on expiry, pause, or foreign takeover", async () => {
+    let now = "2026-07-16T00:00:00.000Z";
+    const active = await fixture({ now: () => now });
+    const initial = await active.store.readOrAcquireSupervisorLease();
+    expect(initial.outcome).toBe("acquired-and-read-back");
+
+    now = "2026-07-16T00:01:00.000Z";
+    const skipped = await renewMountedWakeLifecycleStoreLease(active.store, {
+      renewBelowRemainingMs: 150_000
+    });
+    expect(skipped.renewed).toBe(false);
+    expect(skipped.expiresAt).toBe("2026-07-16T00:05:00.000Z");
+
+    now = "2026-07-16T00:03:00.000Z";
+    const renewed = await renewMountedWakeLifecycleStoreLease(active.store, {
+      renewBelowRemainingMs: 150_000
+    });
+    expect(renewed).toMatchObject({
+      renewed: true,
+      expiresAt: "2026-07-16T00:08:00.000Z",
+      remainingMs: 300_000
+    });
+
+    now = "2026-07-16T00:06:00.000Z";
+    await expect(active.store.readMountedFacts()).resolves.toMatchObject({
+      workspaceId: "ws_mounted_wake"
+    });
+
+    now = "2026-07-16T00:08:00.000Z";
+    await expect(renewMountedWakeLifecycleStoreLease(active.store, {
+      renewBelowRemainingMs: 150_000
+    })).rejects.toThrow(/expired|current/i);
+    await expect(active.store.readMountedFacts()).rejects.toThrow(/current|invalid/i);
+
+    let pauseNow = "2026-07-16T00:00:00.000Z";
+    const paused = await fixture({ now: () => pauseNow });
+    await paused.store.readOrAcquireSupervisorLease();
+    const facts = await paused.store.readMountedFacts();
+    await paused.store.appendAndReadBack({
+      type: "agent.wake.supervisor.paused.v1",
+      causation: { causationId: facts.workspaceIdentityEventId, correlationId: "corr_pause_renewal" },
+      pauseRequestEventId: facts.workspaceIdentityEventId
+    });
+    pauseNow = "2026-07-16T00:03:00.000Z";
+    await expect(renewMountedWakeLifecycleStoreLease(paused.store, {
+      renewBelowRemainingMs: 150_000
+    })).rejects.toThrow(/expired|current/i);
+
+    let foreignNow = "2026-07-16T00:00:00.000Z";
+    const foreignTarget = await fixture({ now: () => foreignNow });
+    await foreignTarget.store.readOrAcquireSupervisorLease();
+    const foreignStore = createMountedWakeLifecycleStore({
+      ...foreignTarget.input,
+      capability: authenticate(foreignTarget.handle),
+      supervisorEpoch: "epoch_foreign_takeover",
+      now: () => "2026-07-16T00:02:00.000Z"
+    });
+    await appendLease(foreignStore);
+    foreignNow = "2026-07-16T00:03:00.000Z";
+    await expect(renewMountedWakeLifecycleStoreLease(foreignTarget.store, {
+      renewBelowRemainingMs: 150_000
+    })).rejects.toThrow(/expired|current/i);
   });
 });
 
