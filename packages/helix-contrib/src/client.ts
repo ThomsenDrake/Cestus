@@ -1,11 +1,11 @@
 import {
   BatchCondition,
-  Client,
   EdgeRef,
   HelixError,
   NodeRef,
   Predicate,
   g,
+  parseJson,
   readBatch,
   writeBatch,
   type ReadBatch,
@@ -179,30 +179,65 @@ export function assertTelemetryDisabled(env: HelixEnv = process.env): void {
   }
 }
 
+export interface HelixRetryOptions {
+  readonly maxRetries?: number;
+  readonly initialDelayMs?: number;
+  readonly maxDelayMs?: number;
+  readonly backoffMultiplier?: number;
+  readonly retryPreCommitWrites?: boolean;
+  readonly sleep?: (ms: number) => Promise<void>;
+}
+
+export interface HelixRawReadClient {
+  executeRawRead<R = Record<string, unknown>>(
+    payload: string | Readonly<Record<string, unknown>>
+  ): Promise<R>;
+}
+
 export interface HelixClientOptions {
   readonly url: string;
   readonly env?: HelixEnv;
   readonly fetchImpl?: typeof fetch;
   readonly timeoutMs?: number;
+  readonly retry?: HelixRetryOptions;
   readonly textIndexActivation?: TextIndexActivationControl;
 }
 
-export class HelixClient {
+interface NormalizedRetryPolicy {
+  readonly maxRetries: number;
+  readonly initialDelayMs: number;
+  readonly maxDelayMs: number;
+  readonly backoffMultiplier: number;
+  readonly retryPreCommitWrites: boolean;
+  readonly sleep: (ms: number) => Promise<void>;
+}
+
+const DEFAULT_QUERY_TIMEOUT_MS = 15_000;
+const DEFAULT_MAX_RETRIES = 3;
+const DEFAULT_INITIAL_RETRY_DELAY_MS = 100;
+const DEFAULT_MAX_RETRY_DELAY_MS = 2_000;
+const DEFAULT_BACKOFF_MULTIPLIER = 2;
+
+export class HelixClient implements HelixRawReadClient {
   readonly endpoint: string;
-  private readonly sdkClient: Client;
   private readonly env: HelixEnv;
   private readonly fetchImpl: typeof fetch;
   private readonly timeoutMs: number;
+  private readonly retry: NormalizedRetryPolicy;
   readonly textIndexActivation: TextIndexActivationControl;
   private readonly readyEqualityIndexes = new Set<string>();
 
   constructor(options: HelixClientOptions) {
     const parsed = parseBaseUrl(options.url);
     this.endpoint = parsed.toString().replace(/\/+$/, "");
-    this.sdkClient = Client.server(this.endpoint);
     this.env = options.env ?? process.env;
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch;
-    this.timeoutMs = options.timeoutMs ?? 15_000;
+    const timeoutMs = options.timeoutMs ?? DEFAULT_QUERY_TIMEOUT_MS;
+    if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1) {
+      throw new HelixClientError("Helix client timeoutMs must be a positive safe integer.");
+    }
+    this.timeoutMs = timeoutMs;
+    this.retry = normalizeRetryPolicy(options.retry);
     const deadline = this.env.CESTUS_HELIX_INDEX_WAIT_MS;
     this.textIndexActivation = options.textIndexActivation ?? (deadline === undefined ? {} : { timeoutMs: Number(deadline) });
   }
@@ -291,24 +326,22 @@ export class HelixClient {
   }
 
   async executeRead<R = Record<string, unknown>>(batch: ReadBatch): Promise<R> {
-    try {
-      return await this.sdkClient.query<R>(batch.toQueryRequest()).send();
-    } catch (error) {
-      throw wrapSdkError("Helix read query failed", error);
-    }
+    return this.postQuery<R>(batch.toQueryRequest().toJsonString(), { kind: "read" });
+  }
+
+  async executeRawRead<R = Record<string, unknown>>(
+    payload: string | Readonly<Record<string, unknown>>
+  ): Promise<R> {
+    const serialized = serializeReadOnlyRawQuery(payload);
+    return this.postQuery<R>(serialized, { kind: "read" });
   }
 
   async executeWrite<R = Record<string, unknown>>(batch: WriteBatch): Promise<R> {
     this.assertWritePreconditions();
-    try {
-      return await this.sdkClient
-        .requestBuilder<R>()
-        .shouldAwaitDurability(true)
-        .query(batch.toQueryRequest())
-        .send();
-    } catch (error) {
-      throw wrapSdkError("Helix write query failed", error);
-    }
+    return this.postQuery<R>(batch.toQueryRequest().toJsonString(), {
+      kind: "write",
+      awaitDurable: true
+    });
   }
 
   hasReadyEqualityIndex(spec: StableKeyEqualityIndexSpec): boolean {
@@ -323,8 +356,105 @@ export class HelixClient {
     this.readyEqualityIndexes.delete(stableKeyEqualityIndexKey(spec));
   }
 
-  async close(): Promise<void> {
-    await this.sdkClient.close();
+  async close(): Promise<void> {}
+
+  private async postQuery<R>(
+    body: string,
+    options: { readonly kind: "read" | "write"; readonly awaitDurable?: boolean }
+  ): Promise<R> {
+    const url = `${this.endpoint}/v2/query`;
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+      accept: "application/json",
+      ...(options.awaitDurable ? { "x-helix-await-durable": "true" } : {})
+    };
+    const errorPrefix = options.kind === "read" ? "Helix read query failed" : "Helix write query failed";
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        return await this.executeSingleQueryAttempt<R>(url, headers, body, options.kind);
+      } catch (error) {
+        const shouldRetry =
+          attempt < this.retry.maxRetries &&
+          error instanceof HelixError &&
+          (options.kind === "read"
+            ? isRetryableReadHelixError(error)
+            : this.retry.retryPreCommitWrites && isRetryablePreCommitWriteHelixError(error));
+        if (!shouldRetry) {
+          throw wrapSdkError(errorPrefix, error);
+        }
+        const backoffMs = computeRetryDelayMs(this.retry, attempt);
+        await this.retry.sleep(backoffMs);
+      }
+    }
+  }
+
+  private async executeSingleQueryAttempt<R>(
+    url: string,
+    headers: Record<string, string>,
+    body: string,
+    kind: "read" | "write"
+  ): Promise<R> {
+    const controller = new AbortController();
+    let timedOut = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeoutPromise = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+        reject(new Error(`request timed out after ${this.timeoutMs}ms`));
+      }, this.timeoutMs);
+    });
+    const runAttempt = async (): Promise<R> => {
+      const response = await this.fetchImpl(url, {
+        method: "POST",
+        headers,
+        body,
+        signal: controller.signal
+      });
+      if (response.status === 204) {
+        return undefined as R;
+      }
+      if (response.status === 200) {
+        const text = await response.text();
+        try {
+          return parseJson(text) as R;
+        } catch (error) {
+          throw HelixError.serialization(error instanceof Error ? error.message : String(error));
+        }
+      }
+      let errorBody = "";
+      try {
+        errorBody = await response.text();
+      } catch {
+        errorBody = "";
+      }
+      throw HelixError.remote(
+        response.status,
+        errorBody,
+        response.statusText || `unknown error with code: ${response.status}`
+      );
+    };
+    const attemptPromise = runAttempt();
+    attemptPromise.catch(() => {});
+    try {
+      return await Promise.race([attemptPromise, timeoutPromise]);
+    } catch (error) {
+      if (error instanceof HelixError) {
+        throw error;
+      }
+      if (timedOut) {
+        const message = `request timed out after ${this.timeoutMs}ms`;
+        throw new HelixClientError(
+          `Helix ${kind} query timed out after ${this.timeoutMs}ms.`,
+          HelixError.network(message, url)
+        );
+      }
+      throw HelixError.network(error instanceof Error ? error.message : String(error), url);
+    } finally {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
+    }
   }
 
   private async fetchWithTimeout(url: string): Promise<Response> {
@@ -998,6 +1128,103 @@ export class InMemoryHelixGraphTransport implements HelixGraphTransport {
       throw new HelixClientError("Helix transport is unavailable.");
     }
   }
+}
+
+function normalizeRetryPolicy(options: HelixRetryOptions | undefined): NormalizedRetryPolicy {
+  const maxRetries = options?.maxRetries ?? DEFAULT_MAX_RETRIES;
+  if (!Number.isSafeInteger(maxRetries) || maxRetries < 0) {
+    throw new HelixClientError("Helix retry maxRetries must be a non-negative safe integer.");
+  }
+  const initialDelayMs = options?.initialDelayMs ?? DEFAULT_INITIAL_RETRY_DELAY_MS;
+  if (!Number.isSafeInteger(initialDelayMs) || initialDelayMs < 0) {
+    throw new HelixClientError("Helix retry initialDelayMs must be a non-negative safe integer.");
+  }
+  const maxDelayMs = options?.maxDelayMs ?? Math.max(DEFAULT_MAX_RETRY_DELAY_MS, initialDelayMs);
+  if (!Number.isSafeInteger(maxDelayMs) || maxDelayMs < initialDelayMs) {
+    throw new HelixClientError("Helix retry maxDelayMs must be a safe integer >= initialDelayMs.");
+  }
+  const backoffMultiplier = options?.backoffMultiplier ?? DEFAULT_BACKOFF_MULTIPLIER;
+  if (typeof backoffMultiplier !== "number" || !Number.isFinite(backoffMultiplier) || backoffMultiplier < 1) {
+    throw new HelixClientError("Helix retry backoffMultiplier must be a finite number >= 1.");
+  }
+  return Object.freeze({
+    maxRetries,
+    initialDelayMs,
+    maxDelayMs,
+    backoffMultiplier,
+    retryPreCommitWrites: options?.retryPreCommitWrites ?? false,
+    sleep: options?.sleep ?? sleepMs
+  });
+}
+
+function isRetryableReadHelixError(error: HelixError): boolean {
+  if (error.kind !== "Remote" || error.retryable === false) {
+    return false;
+  }
+  if (error.statusCode === 429) {
+    return (
+      error.code === "index_backpressure" ||
+      error.code === "query_memory_limit_exceeded" ||
+      (error.code === undefined && error.retryable === true)
+    );
+  }
+  if (error.statusCode === 408) {
+    return true;
+  }
+  return false;
+}
+
+function isRetryablePreCommitWriteHelixError(error: HelixError): boolean {
+  if (error.kind !== "Remote" || error.retryable === false) {
+    return false;
+  }
+  if (error.statusCode === 429 && error.code === "index_backpressure") {
+    return true;
+  }
+  if (error.statusCode === 409 && error.code === "transaction_conflict" && error.retryable === true) {
+    return true;
+  }
+  return false;
+}
+
+function computeRetryDelayMs(policy: NormalizedRetryPolicy, attempt: number): number {
+  const scaled = Math.round(policy.initialDelayMs * policy.backoffMultiplier ** attempt);
+  return Math.min(policy.maxDelayMs, Math.max(0, scaled));
+}
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
+function serializeReadOnlyRawQuery(payload: string | Readonly<Record<string, unknown>>): string {
+  let parsed: unknown;
+  let serialized: string;
+  if (typeof payload === "string") {
+    serialized = payload;
+    try {
+      parsed = JSON.parse(payload);
+    } catch (error) {
+      throw new HelixClientError("Raw Helix read query must be valid JSON.", error);
+    }
+  } else {
+    parsed = payload;
+    try {
+      serialized = JSON.stringify(payload);
+    } catch (error) {
+      throw new HelixClientError("Raw Helix read query could not be serialized to JSON.", error);
+    }
+  }
+  const record = asRecord(parsed);
+  if (record.request_type !== "read") {
+    throw new HelixClientError("executeRawRead only permits read requests (request_type === \"read\").");
+  }
+  const query = asRecord(record.query);
+  if (query.read === undefined || query.write !== undefined) {
+    throw new HelixClientError("executeRawRead only permits query.read batches.");
+  }
+  return serialized;
 }
 
 function parseBaseUrl(rawUrl: string): URL {

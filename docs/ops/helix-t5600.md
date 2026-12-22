@@ -11,9 +11,9 @@ live Helix graph with rebuild verification (Milestone 2).
 
 Justification:
 - Upstream `HelixDB/helix-db` releases prebuilt binaries only for the `helix`
-  CLI (`v3.10.0`), not standalone `helix-server` binaries. The official
+  CLI (`v3.10.1`), not standalone `helix-server` binaries. The official
   standalone server artifact is the distroless OCI image
-  `ghcr.io/helixdb/helixdb:v0.0.22` (`/bin/helix-server` as PID 1, nonroot
+  `ghcr.io/helixdb/helixdb:v0.0.23` (`/bin/helix-server` as PID 1, nonroot
   `65532:65532`). Running natively requires either compiling the Rust workspace
   from source or extracting `/bin/helix-server` from the OCI layer.
 - Docker Compose enforces exact digest pinning, nonroot isolation,
@@ -26,23 +26,47 @@ Justification:
 
 ### Pinned Versions & Digests
 
-- **Server image:** `ghcr.io/helixdb/helixdb:v0.0.22`
-- **Multi-arch manifest digest:** `sha256:6fb507d4ae9ebd8bdcae0280a1ffb72fbd4a8614675b2a157bc8ec0bf538bfd0`
-- **`linux/amd64` manifest digest:** `sha256:75ad32362aac947979e80ccda4eb4717eb9979b9b321e640300958152afc5577`
-- **`/bin/helix-server` binary SHA-256 (`linux/amd64`):** `10739e455461f560ac2cd457642f79c0425ee059ac88fc64f4c94b248b52413a`
+- **Server image:** `ghcr.io/helixdb/helixdb:v0.0.23`
+- **Multi-arch manifest digest:** `sha256:9c1678ad89746689eac5da74927476267737a26345a08313db27c674afe553ac`
+- **`linux/amd64` manifest digest:** `sha256:ccdf7db73d737c92b1d0c6811196a31a4941b170efb4d5435a0dbbed26438669`
+- **`/bin/helix-server` binary SHA-256 (`linux/amd64`):** `a0a4381cbead77e70760d3d4b27c5fa6ec763c32fbefe0fa2fd9e2a83148967a`
 - **TypeScript client pin:** `@helix-db/helix-db@4.1.0` (`POST /v2/query`),
-  wrapped inside `packages/helix-contrib`.
+  wrapped inside `packages/helix-contrib` (which adds typed v0.0.23 AST
+  wrappers for native RRF hybrid search, range-index pagination, chunked `$id`
+  point reads, and bidirectional `shortest_path`).
 
-The v0.0.22 pair was tested on scratch only; it is not a live rollout approval.
-The first unique edge equality index upgrades storage to version 10, which
-v0.0.21 and earlier cannot read. No unique edge index was enabled in the
-benchmark. See the [v3.10.0 release notes](https://github.com/HelixDB/helix-db/releases/tag/v3.10.0).
+`v0.0.23` (CLI `v3.10.1`) is storage-compatible with `v0.0.22` (`v3.10.0`):
+neither the storage format nor the index format version changed between
+`v0.0.22` and `v0.0.23`, so an existing `v0.0.22` volume opens directly on
+`v0.0.23`. As on `v0.0.22`, creating a unique edge equality index upgrades
+storage to version 10, which `v0.0.21` and earlier cannot read; Cestus does not
+use unique edge indexes. See the
+[v3.10.1 release notes](https://github.com/HelixDB/helix-db/releases/tag/v3.10.1).
+
+### SST compression (`HELIX_SST_COMPRESSION=zstd`)
+
+`ops/helix/docker-compose.yml` sets `HELIX_SST_COMPRESSION=zstd` so SlateDB
+compresses newly written SST blocks (including WAL SSTs) with zstd. This
+reduces on-disk footprint for large corpora (500k+ passages on the T5600) while
+preserving `DO_NOT_TRACK=1`, `HELIX_TELEMETRY_LEVEL=off`, and loopback-only
+binds. Existing uncompressed SSTs remain readable without migration; newly
+flushed and compacted SSTs write with zstd.
+
+### Rollback and rebuild
+
+Because `v0.0.23` keeps the same storage and index format versions as `v0.0.22`,
+stopping the container and pinning back to `ghcr.io/helixdb/helixdb:v0.0.22`
+opens the existing volume directly. If you want to discard compressed SSTs or
+return to a clean uncompressed volume (or recover from any unexpected state),
+treat HelixDB as a derived projection: recreate the `cestus_helixdb_data`
+volume with `HELIX_SST_COMPRESSION` unset (or `none`) and run an authorized
+ledger rebuild via `npm run workspace:ops -- projection rebuild --root <workspace> --projection helix`.
 
 ### WAL flush interval
 
 `ops/helix/docker-compose.yml` does not set `HELIX_WAL_FLUSH_INTERVAL_MS`.
 Leave the variable unset so the pinned server keeps its built-in flush
-interval (100 ms on v0.0.22). That default is the crash-durability behavior
+interval (100 ms on v0.0.23). That default is the crash-durability behavior
 for this deployment.
 
 A shorter interval is an explicit opt-in for local-disk latency, for example
@@ -79,7 +103,7 @@ docker compose -f ops/helix/docker-compose.yml up -d
 Verify the pinned image digest actually running (note: `.RepoDigests` lives on the image object, not on a container, so compare the container's `.Image` ID against the pinned image's `.Id`):
 
 ```bash
-PINNED_IMAGE="ghcr.io/helixdb/helixdb:v0.0.22@sha256:6fb507d4ae9ebd8bdcae0280a1ffb72fbd4a8614675b2a157bc8ec0bf538bfd0"
+PINNED_IMAGE="ghcr.io/helixdb/helixdb:v0.0.23@sha256:9c1678ad89746689eac5da74927476267737a26345a08313db27c674afe553ac"
 CONTAINER_IMAGE_ID=$(docker inspect --format='{{.Image}}' cestus-helixdb)
 PINNED_IMAGE_ID=$(docker image inspect --format='{{.Id}}' "$PINNED_IMAGE")
 test "$CONTAINER_IMAGE_ID" = "$PINNED_IMAGE_ID" && echo "OK: container runs pinned image $CONTAINER_IMAGE_ID"
@@ -673,13 +697,14 @@ directly on `0.0.0.0` or the tailnet interface.
 
 If you ever need to run `helix-server` directly without Docker on Linux `x86_64`
 (the same method used for live CI/VM verification), extract `/bin/helix-server`
-from the pinned `v0.0.22` `linux/amd64` OCI layer, verify its SHA-256 equals
-`10739e455461f560ac2cd457642f79c0425ee059ac88fc64f4c94b248b52413a`, and run it
+from the pinned `v0.0.23` `linux/amd64` OCI layer, verify its SHA-256 equals
+`a0a4381cbead77e70760d3d4b27c5fa6ec763c32fbefe0fa2fd9e2a83148967a`, and run it
 with:
 
 ```bash
 DO_NOT_TRACK=1 \
 HELIX_TELEMETRY_LEVEL=off \
+HELIX_SST_COMPRESSION=zstd \
 HELIX_HTTP_ADDR=127.0.0.1:6969 \
 HELIX_GRPC_ADDR=127.0.0.1:6970 \
 HELIX_DATA_DIR=/var/lib/cestus-helix \
