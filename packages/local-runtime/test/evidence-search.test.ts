@@ -248,9 +248,22 @@ it("replays a derivation that was already written and maps the copy back to its 
   });
   await expect(readEvidenceContent(workspace, actor, evidenceId, extractionId)).rejects.toThrow("unavailable under current provenance or governance");
   const revocationRead = vi.spyOn(workspace.ledger, "readAll").mockRejectedValue(new Error("Revocation sync read full history."));
-  await expect(syncLedgerToHelix(projection).finally(() => revocationRead.mockRestore()))
+  await expect(syncLedgerToHelix({ ...projection, incrementalOnly: true }).finally(() => revocationRead.mockRestore()))
     .rejects.toThrow("visibility changes require an explicit ledger rebuild");
   expect(await writer.readLatestWatermark()).toEqual(before);
+  const targetedRead = vi.spyOn(workspace.ledger, "readAll").mockRejectedValue(new Error("Targeted revocation read full history."));
+  const dropDbSpy = vi.spyOn(transport, "dropDatabase");
+  await syncLedgerToHelix(projection).finally(() => targetedRead.mockRestore());
+  expect(dropDbSpy).not.toHaveBeenCalled();
+  dropDbSpy.mockRestore();
+  const afterRevocation = await readOntologyWorkspaceFromHelix(projection);
+  expect(afterRevocation.documents?.some(doc => doc.evidenceId === source.item.evidenceId || doc.evidenceId === evidenceId)).toBe(false);
+  expect((await transport.findNodesByLabel(projection.databaseName, "Passage")).some(
+    node => node.properties.evidenceId === source.item.evidenceId || node.properties.evidenceId === evidenceId
+  )).toBe(false);
+  const cleanAfter = new InMemoryHelixGraphTransport();
+  await rebuildHelixFromLedger({ ...projection, transport: cleanAfter, events: await workspace.ledger.readAll() });
+  expect(afterRevocation).toEqual(await readOntologyWorkspaceFromHelix({ ...projection, transport: cleanAfter }));
 });
 it("uses two request-scoped ledger reads, preserves PDF page coverage and binds it to the transfer selection", async () => {
   const workspace = await prepared();

@@ -1,11 +1,14 @@
 import { EndpointAllowlist, type EndpointAllowlistRule } from "./allowlist.js";
 import {
   HelixClientError,
+  helixNodeLookupKey,
   type FreshReplayEdge,
   type FreshReplayNode,
+  type HelixEdgeKeySelector,
   type HelixGraphTransport,
   type HelixHealthStatus,
   type HelixNodeSelector,
+  type HelixPropertyFilter,
   type StoredHelixEdge,
   type StoredHelixNode
 } from "./client.js";
@@ -42,6 +45,24 @@ export const PROVENANCE_PROPERTY_KEYS = Object.freeze([
 ] as const);
 
 export const WATERMARK_NODE_LABEL = "_AppendOnlyWatermark";
+export const REPLAY_CHUNK_MAX_ENTRIES = 1024;
+export const REPLAY_CHUNK_MAX_BYTES = 768 * 1024;
+
+export interface RebuildOptions {
+  readonly recreateEqualityIndexes?: boolean;
+}
+
+export interface DropDerivedElementsInput {
+  readonly databaseName: string;
+  readonly nodeFilters: readonly HelixPropertyFilter[];
+  readonly edgeSelectors?: readonly HelixEdgeKeySelector[];
+  readonly verifyZeroNodeFilters: readonly HelixPropertyFilter[];
+}
+
+export interface DropDerivedElementsResult {
+  readonly verifiedClean: boolean;
+  readonly residualNodeCount: number;
+}
 
 export class HelixAppendOnlyError extends Error {
   readonly code = "HELIX_APPEND_ONLY_VIOLATION";
@@ -271,9 +292,11 @@ export class AppendOnlyHelixWriter {
       if (existing !== undefined) {
         assertReplayProperties(existing.properties, properties);
       } else if (this.transport.insertFreshReplayNodes) {
-        const [record] = await this.transport.insertFreshReplayNodes(this.databaseName, [
-          { label: WATERMARK_NODE_LABEL, stableKey, properties }
-        ]);
+        const [record] = await this.transport.insertFreshReplayNodes(
+          this.databaseName,
+          [{ label: WATERMARK_NODE_LABEL, stableKey, properties }],
+          { echoProperties: true }
+        );
         if (!record) throw new HelixClientError("Watermark is missing from the write result.");
         assertReplayProperties(record.properties, properties);
       } else {
@@ -372,7 +395,8 @@ export class AppendOnlyHelixWriter {
   async rebuild(
     targetDatabaseName: string,
     entries: readonly ReplayLogEntry[],
-    watermark?: WatermarkRecordInput
+    watermark?: WatermarkRecordInput,
+    options?: RebuildOptions
   ): Promise<RebuildFingerprint> {
     this.transport.assertWritePreconditions();
     if (targetDatabaseName !== this.databaseName) {
@@ -443,10 +467,11 @@ export class AppendOnlyHelixWriter {
       }
     }
 
-    // A node drop leaves secondary indexes in place. Recreate stable-key
-    // equality indexes after replay, then drop and recreate the text index,
-    // and wait until each new build is active, before the watermark is recorded.
-    await this.recreateEqualityIndexes();
+    if (options?.recreateEqualityIndexes) {
+      await this.recreateEqualityIndexes();
+    } else {
+      await this.ensureEqualityIndexes();
+    }
     await this.recreateTextIndexes();
 
     if (watermark !== undefined) {
@@ -515,32 +540,128 @@ export class AppendOnlyHelixWriter {
     return { nodes, edges, nodeKeys, key };
   }
 
-  async writeDelta(entries: readonly ReplayLogEntry[]) {
-    if (this.transport.insertNewDelta && entries.length > 0 && entries.length <= 64 &&
-        Buffer.byteLength(JSON.stringify(entries)) <= 128 * 1024) {
-      this.transport.assertWritePreconditions();
-      const plan = this.prepareReplay(entries);
-      if (plan) {
-        const { nodes, edges } = plan;
-        const written = await this.transport.insertNewDelta(this.databaseName,
-          nodes.map(({ input }) => input), edges.map(({ input }) => input));
-        if (written) {
-          const results: AppendWriteResult<StoredHelixNode | StoredHelixEdge>[] = [];
-          for (const [offset, { index, input }] of nodes.entries()) {
-            const record = written.nodes[offset]!;
-            assertReplayProperties(record.properties, input.properties);
-            results[index] = { inserted: true, superseded: false, record };
+  async writeDelta(entries: readonly ReplayLogEntry[]): Promise<readonly AppendWriteResult<StoredHelixNode | StoredHelixEdge>[]> {
+    if (entries.length === 0) return [];
+    if (!this.transport.insertNewDelta) return this.writeBatch(entries);
+    this.transport.assertWritePreconditions();
+    const plan = this.prepareReplay(entries);
+    if (!plan) return this.writeBatch(entries);
+    const { nodes, edges } = plan;
+    const totalBytes = serializedEntriesBytes(nodes) + serializedEntriesBytes(edges);
+    if (nodes.length + edges.length <= REPLAY_CHUNK_MAX_ENTRIES && totalBytes <= REPLAY_CHUNK_MAX_BYTES) {
+      const written = await this.transport.insertNewDelta(
+        this.databaseName,
+        nodes.map(({ input }) => input),
+        edges.map(({ input }) => input)
+      );
+      if (written) {
+        const results: AppendWriteResult<StoredHelixNode | StoredHelixEdge>[] = [];
+        for (const [offset, { index, input }] of nodes.entries()) {
+          const record = written.nodes[offset];
+          if (record === undefined) throw new HelixClientError("Delta node is missing from the write result.");
+          assertReplayProperties(record.properties, input.properties);
+          results[index] = { inserted: true, superseded: false, record };
+        }
+        for (const [offset, { index, input }] of edges.entries()) {
+          const record = written.edges[offset];
+          if (record === undefined) throw new HelixClientError("Delta edge is missing from the write result.");
+          assertReplayProperties(record.properties, input.properties);
+          results[index] = { inserted: true, record };
+        }
+        return results;
+      }
+      return this.writeBatch(entries);
+    }
+
+    const results: AppendWriteResult<StoredHelixNode | StoredHelixEdge>[] = [];
+    const knownNodeEngineIds = new Map<string, string>();
+    for (const chunk of replayChunks(nodes)) {
+      const written = await this.transport.insertNewDelta(
+        this.databaseName,
+        chunk.map(({ input }) => input),
+        []
+      );
+      if (written) {
+        for (const [offset, { index, input }] of chunk.entries()) {
+          const record = written.nodes[offset];
+          if (record === undefined) throw new HelixClientError("Delta node is missing from the write result.");
+          assertReplayProperties(record.properties, input.properties);
+          if (record.engineId !== undefined) {
+            knownNodeEngineIds.set(helixNodeLookupKey(input.label, input.stableKey), record.engineId);
           }
-          for (const [offset, { index, input }] of edges.entries()) {
-            const record = written.edges[offset]!;
-            assertReplayProperties(record.properties, input.properties);
-            results[index] = { inserted: true, record };
+          results[index] = { inserted: true, superseded: false, record };
+        }
+      } else {
+        const fallback = await this.writeBatch(chunk.map(({ index }) => entries[index]!));
+        for (const [offset, { index, input }] of chunk.entries()) {
+          const write = fallback[offset]!;
+          results[index] = write;
+          if (write.record.engineId !== undefined) {
+            knownNodeEngineIds.set(helixNodeLookupKey(input.label, input.stableKey), write.record.engineId);
           }
-          return results;
         }
       }
     }
-    return this.writeBatch(entries);
+    for (const chunk of replayChunks(edges)) {
+      const written = await this.transport.insertNewDelta(
+        this.databaseName,
+        [],
+        chunk.map(({ input }) => input),
+        { knownNodeEngineIds }
+      );
+      if (written) {
+        for (const [offset, { index, input }] of chunk.entries()) {
+          const record = written.edges[offset];
+          if (record === undefined) throw new HelixClientError("Delta edge is missing from the write result.");
+          assertReplayProperties(record.properties, input.properties);
+          results[index] = { inserted: true, record };
+        }
+      } else {
+        const fallback = await this.writeBatch(chunk.map(({ index }) => entries[index]!));
+        for (const [offset, { index }] of chunk.entries()) {
+          results[index] = fallback[offset]!;
+        }
+      }
+    }
+    return results;
+  }
+
+  async dropDerivedElements(input: DropDerivedElementsInput): Promise<DropDerivedElementsResult> {
+    this.transport.assertWritePreconditions();
+    if (input.databaseName !== this.databaseName) {
+      throw new HelixAppendOnlyError(
+        `Targeted drop target "${input.databaseName}" does not match configured database "${this.databaseName}".`
+      );
+    }
+    for (const filter of [...input.nodeFilters, ...input.verifyZeroNodeFilters]) {
+      if (filter.label === WATERMARK_NODE_LABEL) {
+        throw new HelixAppendOnlyError("Targeted drop cannot remove watermark records.");
+      }
+      if (filter.property === "_db") {
+        throw new HelixAppendOnlyError("Targeted drop cannot filter on reserved tenant property _db.");
+      }
+    }
+    const edgeSelectors = input.edgeSelectors ?? [];
+    if (
+      !this.transport.dropNodesByProperty ||
+      !this.transport.findNodesByProperty ||
+      (edgeSelectors.length > 0 && !this.transport.dropEdgesByStableKeys)
+    ) {
+      return Object.freeze({ verifiedClean: false, residualNodeCount: 0 });
+    }
+    if (input.nodeFilters.length > 0) {
+      await this.transport.dropNodesByProperty(this.databaseName, input.nodeFilters);
+    }
+    if (edgeSelectors.length > 0) {
+      await this.transport.dropEdgesByStableKeys!(this.databaseName, edgeSelectors);
+    }
+    const residual = input.verifyZeroNodeFilters.length > 0
+      ? await this.transport.findNodesByProperty(this.databaseName, input.verifyZeroNodeFilters, { limitPerFilter: 1 })
+      : [];
+    return Object.freeze({
+      verifiedClean: residual.length === 0,
+      residualNodeCount: residual.length
+    });
   }
 
   private async writeFreshReplay(entries: readonly ReplayLogEntry[]): Promise<readonly AppendWriteResult<StoredHelixNode | StoredHelixEdge>[]> {
@@ -763,12 +884,20 @@ function assertReplayProperties(
   }
 }
 
+function serializedEntriesBytes<T extends { input: unknown }>(entries: readonly T[]): number {
+  let bytes = 0;
+  for (const entry of entries) {
+    bytes += Buffer.byteLength(JSON.stringify(entry.input));
+  }
+  return bytes;
+}
+
 function* replayChunks<T extends { input: unknown }>(entries: readonly T[]): Generator<readonly T[]> {
   let chunk: T[] = [];
   let bytes = 0;
   for (const entry of entries) {
     const size = Buffer.byteLength(JSON.stringify(entry.input));
-    if (chunk.length === 1024 || (chunk.length && bytes + size > 768 * 1024)) {
+    if (chunk.length === REPLAY_CHUNK_MAX_ENTRIES || (chunk.length && bytes + size > REPLAY_CHUNK_MAX_BYTES)) {
       yield chunk;
       chunk = [];
       bytes = 0;

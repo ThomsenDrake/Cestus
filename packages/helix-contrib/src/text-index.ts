@@ -69,13 +69,15 @@ export interface HelixTextIndexWriter {
 
 export interface TextIndexActivationControl {
   readonly pollIntervalMs?: number;
+  readonly maxPollIntervalMs?: number;
   readonly maxPolls?: number;
   readonly timeoutMs?: number;
   readonly onProgress?: (status: IndexOperationStatus) => void;
   readonly sleep?: (ms: number) => Promise<void>;
 }
 
-const DEFAULT_INDEX_POLL_INTERVAL_MS = 200;
+const DEFAULT_INDEX_POLL_INTERVAL_MS = 25;
+const DEFAULT_INDEX_MAX_POLL_INTERVAL_MS = 100;
 const DEFAULT_INDEX_TIMEOUT_MS = 15 * 60 * 1_000;
 
 export interface RankedTextNode {
@@ -351,7 +353,16 @@ async function waitUntilIndexBuildSucceeded(
   control: TextIndexActivationControl
 ): Promise<void> {
   const sleep = control.sleep ?? delay;
-  const interval = control.pollIntervalMs ?? DEFAULT_INDEX_POLL_INTERVAL_MS;
+  const initialInterval = control.pollIntervalMs ?? DEFAULT_INDEX_POLL_INTERVAL_MS;
+  if (typeof initialInterval !== "number" || !Number.isFinite(initialInterval) || initialInterval < 0) {
+    throw new HelixTextIndexError("invalid_search_input", "Text index readiness pollIntervalMs must be a non-negative finite number.");
+  }
+  const maxInterval =
+    control.maxPollIntervalMs ??
+    (control.pollIntervalMs !== undefined ? control.pollIntervalMs : DEFAULT_INDEX_MAX_POLL_INTERVAL_MS);
+  if (typeof maxInterval !== "number" || !Number.isFinite(maxInterval) || maxInterval < initialInterval) {
+    throw new HelixTextIndexError("invalid_search_input", "Text index readiness maxPollIntervalMs must be a finite number >= pollIntervalMs.");
+  }
   const maxPolls = control.maxPolls ?? Number.MAX_SAFE_INTEGER;
   if (!Number.isSafeInteger(maxPolls) || maxPolls < 1) {
     throw new HelixTextIndexError("invalid_search_input", "Text index readiness maxPolls must be a positive integer.");
@@ -377,7 +388,10 @@ async function waitUntilIndexBuildSucceeded(
     if (status.status === "aborted") {
       throw new HelixTextIndexError("text_index_error", "Helix text index build was aborted. The projection is not ready.");
     }
-    if (attempt + 1 < maxPolls) await sleep(Math.max(0, Math.min(interval, deadline - performance.now())));
+    if (attempt + 1 < maxPolls) {
+      const nextInterval = Math.min(maxInterval, Math.round(initialInterval * 2 ** Math.min(attempt, 30)));
+      await sleep(Math.max(0, Math.min(nextInterval, deadline - performance.now())));
+    }
   }
   throw new HelixTextIndexError(
     "text_index_error",

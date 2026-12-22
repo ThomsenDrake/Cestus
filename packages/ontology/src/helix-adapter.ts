@@ -3,12 +3,15 @@ import {
   HelixAppendOnlyError,
   WATERMARK_NODE_LABEL,
   extractElementProvenance,
+  helixNodeLookupKey,
   latestStoredWatermark,
   prepareTextSpanNode,
   provenanceRecordsEqual,
   sha256ContentHash,
   type ContentHash,
+  type HelixEdgeKeySelector,
   type HelixGraphTransport,
+  type HelixPropertyFilter,
   type NodeTextIndexSpec,
   type RebuildFingerprint,
   type ReplayLogEntry,
@@ -29,7 +32,11 @@ import {
   type ExtractionArtifact
 } from "./extraction-contracts.js";
 import { buildGovernanceProjection } from "./governance-projection.js";
-import { investigativeProjectionKey, investigativeProjectionLabel } from "./helix-bridge.js";
+import {
+  investigativeBridgeLabel,
+  investigativeProjectionKey,
+  investigativeProjectionLabel
+} from "./helix-bridge.js";
 import {
   applyVersion2KnowledgeProjection,
   helixPassageStableKey
@@ -68,6 +75,19 @@ export const CESTUS_PASSAGE_TEXT_INDEX: NodeTextIndexSpec = Object.freeze({
   property: "text",
   tenantProperty: "_db"
 });
+
+const EVIDENCE_DERIVED_NODE_LABELS = Object.freeze([
+  "Document",
+  "ExtractionRecord",
+  "Passage",
+  "EvidenceProducer",
+  "Mention",
+  "Assertion",
+  investigativeBridgeLabel,
+  "Date",
+  "Occurrence",
+  "Hypothesis"
+] as const);
 
 export { CESTUS_HELIX_ALLOWLIST } from "./helix-schema.js";
 
@@ -849,6 +869,7 @@ async function applyLedgerToHelix(input: SyncHelixInput): Promise<HelixSyncResul
       throw new HelixAppendOnlyError("Helix investigative projection schema requires an explicit ledger rebuild.");
     }
   }
+  let scopedTargetedDropDeclined = false;
   if ("ledger" in input && current && input.ledger.readTail) {
     const tail = await input.ledger.readTail(current.revision, { lastEventId: current.lastAuthorityId, logDigest: current.logDigest });
     if (tail.events.every(event => event.type === "ingestion.source.label.updated" || event.type.startsWith("agent."))) {
@@ -866,7 +887,11 @@ async function applyLedgerToHelix(input: SyncHelixInput): Promise<HelixSyncResul
     }
     if (current.revision > 0) {
       const prefix = await readHelixKnowledgePrefix(input.ledger, current.lastAuthorityId, tail.events, current.revision);
-      if (prefix) return applyScopedTail(input, writer, prefix, tail);
+      if (prefix) {
+        const scoped = await applyScopedTail(input, writer, prefix, tail);
+        if (scoped !== undefined) return scoped;
+        scopedTargetedDropDeclined = true;
+      }
     }
   }
   const events = "ledger" in input ? await input.ledger.readAll() : input.events as readonly KnowledgeEvent[];
@@ -882,12 +907,30 @@ async function applyLedgerToHelix(input: SyncHelixInput): Promise<HelixSyncResul
       lastEventId: events.at(-1)?.id ?? null, nodesInserted: 0, nodesSuperseded: 0, edgesInserted: 0, documents: []
     });
   }
-  const visibilityChanged = events.slice(prefix.length).some(event =>
-    event.type === "evidence.quarantined" || event.type === "evidence.tombstoned");
+  const tailEvents = events.slice(prefix.length);
+  const tailVisibilityIds = collectVisibilityChangedEvidenceIds(tailEvents);
+  const visibilityChanged = tailVisibilityIds.length > 0;
   if (input.incrementalOnly && visibilityChanged)
     throw new HelixAppendOnlyError("Helix visibility changes require an explicit ledger rebuild.");
   const revision = current?.revision ?? 0;
-  const checkpoint = current && !visibilityChanged ? {
+
+  if (current !== undefined && visibilityChanged) {
+    if (!scopedTargetedDropDeclined) {
+      const targeted = await tryTargetedFullHistoryVisibilityDrop(
+        input,
+        writer,
+        events,
+        prefix,
+        revision,
+        tailVisibilityIds
+      );
+      if (targeted !== undefined) return targeted;
+    }
+    const fullPlan = await planHelixReplayFromLedger({ ...input, events });
+    return rebuildSyncResult(input, writer, fullPlan);
+  }
+
+  const checkpoint = current ? {
     revision,
     extractions: new Map(prefix.some(event => event.type === "ingestion.parse.completed")
       ? (await writer.findNodesByLabel("ExtractionRecord")).map(node => [node.stableKey, node] as const) : [])
@@ -897,34 +940,75 @@ async function applyLedgerToHelix(input: SyncHelixInput): Promise<HelixSyncResul
   if (previous !== undefined && await replayRequiresRebuild(writer, previous, plan)) {
     throw new HelixAppendOnlyError("Helix projection changes require an explicit ledger rebuild.");
   }
-  if (plan.hiddenEvidenceIds.length > 0 && (current === undefined || visibilityChanged)) {
+  if (plan.hiddenEvidenceIds.length > 0 && current === undefined) {
     if (input.incrementalOnly) {
       throw new HelixAppendOnlyError("Helix visibility changes require an explicit ledger rebuild.");
     }
-    const rebuilt = await writer.rebuild(input.databaseName, plan.entries, plan.watermark);
-    return Object.freeze({
-      databaseName: input.databaseName,
-      endpoint: input.transport.endpoint,
-      ledgerEventCount: plan.ledgerEventCount,
-      lastEventId: plan.lastEventId,
-      nodesInserted: rebuilt.nodeCount,
-      nodesSuperseded: 0,
-      edgesInserted: rebuilt.edgeCount,
-      documents: plan.documents
-    });
+    return rebuildSyncResult(input, writer, plan);
   }
 
   return writeReplayDelta(input, writer, plan, previous, current !== undefined);
 }
 
+async function rebuildSyncResult(
+  input: SyncHelixInput,
+  writer: AppendOnlyHelixWriter,
+  plan: HelixReplayPlan
+): Promise<HelixSyncResult> {
+  const rebuilt = await writer.rebuild(input.databaseName, plan.entries, plan.watermark);
+  return Object.freeze({
+    databaseName: input.databaseName,
+    endpoint: input.transport.endpoint,
+    ledgerEventCount: plan.ledgerEventCount,
+    lastEventId: plan.lastEventId,
+    nodesInserted: rebuilt.nodeCount,
+    nodesSuperseded: 0,
+    edgesInserted: rebuilt.edgeCount,
+    documents: plan.documents
+  });
+}
+
+async function tryTargetedFullHistoryVisibilityDrop(
+  input: SyncHelixInput,
+  writer: AppendOnlyHelixWriter,
+  events: readonly KnowledgeEvent[],
+  prefix: readonly KnowledgeEvent[],
+  revision: number,
+  tailVisibilityIds: readonly string[]
+): Promise<HelixSyncResult | undefined> {
+  let plan: HelixReplayPlan;
+  let previous: HelixReplayPlan;
+  try {
+    const checkpoint = {
+      revision,
+      extractions: new Map(prefix.some(event => event.type === "ingestion.parse.completed")
+        ? (await writer.findNodesByLabel("ExtractionRecord")).map(node => [node.stableKey, node] as const) : [])
+    };
+    plan = await planHelixReplayFromLedger({ ...input, events }, { ...checkpoint, verifyOriginals: true });
+    previous = await planHelixReplayFromLedger({ ...input, events: prefix }, { ...checkpoint, verifyOriginals: false });
+  } catch (error) {
+    if (error instanceof HelixAppendOnlyError) return undefined;
+    throw error;
+  }
+  const newlyHidden = plan.hiddenEvidenceIds.filter((id) => !previous.hiddenEvidenceIds.includes(id));
+  const unhidden = previous.hiddenEvidenceIds.filter((id) => !plan.hiddenEvidenceIds.includes(id));
+  if (unhidden.length > 0) return undefined;
+  const restrictedEvidenceIds = [...new Set([...newlyHidden, ...tailVisibilityIds])];
+  return applyTargetedVisibilityDrop(input, writer, previous, plan, { restrictedEvidenceIds });
+}
+
 async function applyScopedTail(
   input: SyncHelixInput, writer: AppendOnlyHelixWriter,
   prefix: NonNullable<Awaited<ReturnType<typeof readHelixKnowledgePrefix>>>, tail: LedgerTail
-): Promise<HelixSyncResult> {
+): Promise<HelixSyncResult | undefined> {
   if (prefix.previousLag !== prefix.nextLag) {
     throw new HelixAppendOnlyError("Helix ontology checkpoint changes require an explicit ledger rebuild.");
   }
   const before = prefix.records.map(({ event }) => event);
+  const tailVisibilityIds = collectVisibilityChangedEvidenceIds(tail.events);
+  if (input.incrementalOnly && tailVisibilityIds.length > 0) {
+    throw new HelixAppendOnlyError("Helix visibility changes require an explicit ledger rebuild.");
+  }
   const keys = [...new Set(before.flatMap(event => event.type === "ingestion.parse.completed"
     ? [`extraction:${event.payload.evidenceId}:${event.payload.parseJobId}`] : []))];
   const extractions = new Map<string, StoredHelixNode>();
@@ -936,17 +1020,25 @@ async function applyScopedTail(
   const ordinals = new Map(prefix.records.map(({ event, ordinal }) => [event.id, ordinal]));
   for (const [index, event] of tail.events.entries()) ordinals.set(event.id, revision + index);
   const checkpoint = { revision, extractions, ordinals, verifyOriginals: false, scoped: true, checkpointLag: prefix.nextLag };
-  const previous = await planHelixReplayFromLedger({ ...input, events: before }, checkpoint);
-  const next = await planHelixReplayFromLedger({ ...input, events: [...before, ...tail.events] }, { ...checkpoint, verifyOriginals: true });
-  if (next.hiddenEvidenceIds.some(id => !previous.hiddenEvidenceIds.includes(id) && before.some(event =>
-      event.type === "evidence.ingested" && event.payload.evidenceId === id)) ||
-      previous.hiddenEvidenceIds.some(id => !next.hiddenEvidenceIds.includes(id))) {
-    throw new HelixAppendOnlyError("Helix visibility changes require an explicit ledger rebuild.");
+  let previous: HelixReplayPlan;
+  let next: HelixReplayPlan;
+  try {
+    previous = await planHelixReplayFromLedger({ ...input, events: before }, checkpoint);
+    next = await planHelixReplayFromLedger({ ...input, events: [...before, ...tail.events] }, { ...checkpoint, verifyOriginals: true });
+  } catch (error) {
+    if (error instanceof HelixAppendOnlyError && tailVisibilityIds.length > 0 && !input.incrementalOnly) {
+      return undefined;
+    }
+    throw error;
   }
-  if (await replayRequiresRebuild(writer, previous, next)) {
-    throw new HelixAppendOnlyError("Helix projection changes require an explicit ledger rebuild.");
-  }
-  return writeReplayDelta(input, writer, {
+  const newlyHidden = next.hiddenEvidenceIds.filter((id) => !previous.hiddenEvidenceIds.includes(id));
+  const newlyHiddenExisting = newlyHidden.filter((id) =>
+    before.some((event) => event.type === "evidence.ingested" && event.payload.evidenceId === id)
+  );
+  const unhidden = previous.hiddenEvidenceIds.filter((id) => !next.hiddenEvidenceIds.includes(id));
+  const hasVisibilityChange =
+    newlyHiddenExisting.length > 0 || unhidden.length > 0 || tailVisibilityIds.length > 0;
+  const scopedPlan: HelixReplayPlan = {
     ...next,
     ledgerEventCount: tail.revision,
     lastEventId: tail.lastEventId,
@@ -954,7 +1046,202 @@ async function applyScopedTail(
       revision: tail.revision, lastAuthorityId: tail.lastEventId, logDigest: tail.logDigest,
       provenance: { sourceId: input.databaseName, sourceEventId: tail.lastEventId, authorityId: tail.lastEventId }
     }
-  }, previous, true);
+  };
+  if (hasVisibilityChange) {
+    if (input.incrementalOnly) {
+      throw new HelixAppendOnlyError("Helix visibility changes require an explicit ledger rebuild.");
+    }
+    if (unhidden.length > 0) return undefined;
+    const restrictedEvidenceIds = [...new Set([...newlyHidden, ...tailVisibilityIds])];
+    return applyTargetedVisibilityDrop(input, writer, previous, scopedPlan, {
+      restrictedEvidenceIds,
+      scopedEvents: [...before, ...tail.events]
+    });
+  }
+  if (await replayRequiresRebuild(writer, previous, next)) {
+    throw new HelixAppendOnlyError("Helix projection changes require an explicit ledger rebuild.");
+  }
+  return writeReplayDelta(input, writer, scopedPlan, previous, true);
+}
+
+function collectVisibilityChangedEvidenceIds(events: readonly KnowledgeEvent[]): readonly string[] {
+  const ids = new Set<string>();
+  for (const event of events) {
+    if (event.type === "evidence.quarantined" || event.type === "evidence.tombstoned") {
+      ids.add(event.payload.evidenceId);
+    }
+  }
+  return [...ids];
+}
+
+async function applyTargetedVisibilityDrop(
+  input: SyncHelixInput,
+  writer: AppendOnlyHelixWriter,
+  previous: HelixReplayPlan,
+  plan: HelixReplayPlan,
+  context: {
+    readonly restrictedEvidenceIds: readonly string[];
+    readonly scopedEvents?: readonly KnowledgeEvent[];
+  }
+): Promise<HelixSyncResult | undefined> {
+  const prevByKey = new Map(previous.entries.map((entry) => [replayKey(entry), entry]));
+  const nextByKey = new Map(plan.entries.map((entry) => [replayKey(entry), entry]));
+  const restrictedSet = new Set(context.restrictedEvidenceIds);
+  const hiddenSet = new Set(plan.hiddenEvidenceIds);
+
+  const removedNodes: { label: string; stableKey: string }[] = [];
+  const removedNodeLookupKeys = new Set<string>();
+  const preservedProductionKeys = new Set<string>();
+  const removedEdges: { edgeLabel: string; stableKey: string; fromLookupKey: string; toLookupKey: string; toStableKey: string }[] = [];
+  const supersededNodes: ReplayLogEntry[] = [];
+
+  for (const before of previous.entries) {
+    const key = replayKey(before);
+    const after = nextByKey.get(key);
+    if (after !== undefined && JSON.stringify(before) === JSON.stringify(after)) continue;
+
+    if (after === undefined) {
+      if (before.kind === "edge") {
+        removedEdges.push({
+          edgeLabel: before.edgeLabel,
+          stableKey: before.stableKey,
+          fromLookupKey: helixNodeLookupKey(before.from.label, before.from.stableKey),
+          toLookupKey: helixNodeLookupKey(before.to.label, before.to.stableKey),
+          toStableKey: before.to.stableKey
+        });
+        continue;
+      }
+      const label = before.kind === "text-span" ? (before.label ?? "TextSpan") : before.label;
+      if (label === investigativeProjectionLabel || label === WATERMARK_NODE_LABEL) {
+        return undefined;
+      }
+      if (context.scopedEvents !== undefined && label === "Production") {
+        const sourceCollectionId = stringProp(before.properties?.sourceCollectionId);
+        const importBatchId = stringProp(before.properties?.importBatchId);
+        if (sourceCollectionId !== undefined && importBatchId !== undefined) {
+          const otherEvidenceIds = [...new Set(
+            context.scopedEvents.flatMap((event) =>
+              event.type === "ingestion.evidence.linked" &&
+              event.payload.sourceCollectionId === sourceCollectionId &&
+              event.payload.importBatchId === importBatchId &&
+              !hiddenSet.has(event.payload.evidenceId) &&
+              !restrictedSet.has(event.payload.evidenceId)
+                ? [event.payload.evidenceId]
+                : []
+            )
+          )];
+          if (otherEvidenceIds.length > 0) {
+            let hasSurvivingDocument = false;
+            for (let start = 0; start < otherEvidenceIds.length; start += 64) {
+              const slice = otherEvidenceIds.slice(start, start + 64);
+              const docGroups = await writer.findNodeGroups(
+                slice.map((id) => ({ label: "Document", stableKey: `doc:${id}` }))
+              );
+              if (docGroups.some((group) => group.length > 0)) {
+                hasSurvivingDocument = true;
+                break;
+              }
+            }
+            if (hasSurvivingDocument) {
+              preservedProductionKeys.add(before.stableKey);
+              continue;
+            }
+          }
+        }
+      }
+      removedNodes.push({ label, stableKey: before.stableKey });
+      removedNodeLookupKeys.add(helixNodeLookupKey(label, before.stableKey));
+      continue;
+    }
+
+    if (
+      after.kind === "node" &&
+      before.kind === "node" &&
+      after.provenance.sourceId === before.provenance.sourceId &&
+      after.supersedesAuthorityIds?.includes(before.provenance.authorityId)
+    ) {
+      const stored = await writer.findNodeByStableKey(before.label, before.stableKey);
+      if (
+        stored !== undefined &&
+        !replayPropertiesMatch(before, stored.properties) &&
+        !replayPropertiesMatch(after, stored.properties)
+      ) {
+        return undefined;
+      }
+      supersededNodes.push(after);
+      continue;
+    }
+
+    return undefined;
+  }
+
+  const standaloneRemovedEdges: HelixEdgeKeySelector[] = [];
+  for (const edge of removedEdges) {
+    if (removedNodeLookupKeys.has(edge.fromLookupKey) || removedNodeLookupKeys.has(edge.toLookupKey)) {
+      continue;
+    }
+    if (edge.edgeLabel === "PRODUCED" && preservedProductionKeys.has(edge.toStableKey)) {
+      continue;
+    }
+    standaloneRemovedEdges.push({ edgeLabel: edge.edgeLabel, stableKey: edge.stableKey });
+  }
+
+  const nodeFilters: HelixPropertyFilter[] = [];
+  if (context.restrictedEvidenceIds.length > 0) {
+    for (const label of EVIDENCE_DERIVED_NODE_LABELS) {
+      nodeFilters.push({ label, property: "evidenceId", values: context.restrictedEvidenceIds });
+      nodeFilters.push({ label, property: "sourceId", values: context.restrictedEvidenceIds });
+    }
+  }
+  const removedKeysByLabel = new Map<string, string[]>();
+  for (const { label, stableKey } of removedNodes) {
+    const list = removedKeysByLabel.get(label);
+    if (list) list.push(stableKey);
+    else removedKeysByLabel.set(label, [stableKey]);
+  }
+  for (const [label, values] of removedKeysByLabel.entries()) {
+    nodeFilters.push({ label, property: "stableKey", values });
+  }
+
+  await writer.ensureEqualityIndexes();
+  const dropResult = await writer.dropDerivedElements({
+    databaseName: input.databaseName,
+    nodeFilters,
+    edgeSelectors: standaloneRemovedEdges,
+    verifyZeroNodeFilters: nodeFilters
+  });
+  if (!dropResult.verifiedClean) {
+    return undefined;
+  }
+
+  const additions = plan.entries.filter((entry) => !prevByKey.has(replayKey(entry)));
+  const updated = supersededNodes.length > 0 ? await writer.writeBatch(supersededNodes) : [];
+  const added = additions.length > 0 ? await writer.writeDelta(additions) : [];
+  if (additions.some((entry) => entry.kind === "text-span")) {
+    await writer.ensureTextIndexes();
+  }
+  await writer.appendWatermark(plan.watermark);
+
+  const nodesInserted =
+    updated.filter((write, i) => write.inserted && supersededNodes[i]?.kind !== "edge").length +
+    added.filter((write, i) => write.inserted && additions[i]?.kind !== "edge").length;
+  const nodesSuperseded =
+    updated.filter((write) => write.superseded).length +
+    added.filter((write) => write.superseded).length;
+  const edgesInserted =
+    updated.filter((write, i) => write.inserted && supersededNodes[i]?.kind === "edge").length +
+    added.filter((write, i) => write.inserted && additions[i]?.kind === "edge").length;
+
+  return Object.freeze({
+    databaseName: input.databaseName,
+    endpoint: input.transport.endpoint,
+    ledgerEventCount: plan.ledgerEventCount,
+    lastEventId: plan.lastEventId,
+    nodesInserted,
+    nodesSuperseded,
+    edgesInserted,
+    documents: plan.documents
+  });
 }
 
 async function writeReplayDelta(
@@ -965,16 +1252,14 @@ async function writeReplayDelta(
   const priorEntries = new Map(previous?.entries.map(entry => [replayKey(entry), JSON.stringify(entry)]));
   const delta = plan.entries.filter(entry => priorEntries.get(replayKey(entry)) !== JSON.stringify(entry));
   const needsIndex = !hasWatermark || delta.some(entry => entry.kind === "text-span");
-  const writes = needsIndex ? await writer.writeBatch(delta) : await (async () => {
-    const updates = delta.filter(entry => priorEntries.has(replayKey(entry)));
-    const additions = delta.filter(entry => !priorEntries.has(replayKey(entry)));
-    const updated = await writer.writeBatch(updates);
-    const added = await writer.writeDelta(additions);
-    let updateIndex = 0;
-    let additionIndex = 0;
-    return delta.map(entry => priorEntries.has(replayKey(entry))
-      ? updated[updateIndex++]! : added[additionIndex++]!);
-  })();
+  const updates = delta.filter(entry => priorEntries.has(replayKey(entry)));
+  const additions = delta.filter(entry => !priorEntries.has(replayKey(entry)));
+  const updated = updates.length > 0 ? await writer.writeBatch(updates) : [];
+  const added = additions.length > 0 ? await writer.writeDelta(additions) : [];
+  let updateIndex = 0;
+  let additionIndex = 0;
+  const writes = delta.map(entry => priorEntries.has(replayKey(entry))
+    ? updated[updateIndex++]! : added[additionIndex++]!);
   const nodesInserted = writes.filter((write, i) => write.inserted && delta[i]?.kind !== "edge").length;
   const nodesSuperseded = writes.filter(write => write.superseded).length;
   const edgesInserted = writes.filter((write, i) => write.inserted && delta[i]?.kind === "edge").length;
