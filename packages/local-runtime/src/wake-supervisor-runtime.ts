@@ -201,6 +201,7 @@ export function createResidentSupervisionRuntime(
   let safeIdOrdinal = 0;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let pollCycle: Promise<void> | undefined;
+  let deferredPollAfterSourcedCycle = false;
   let backgroundRetryTimer: ReturnType<typeof setTimeout> | undefined;
   let backgroundCycle: Promise<void> | undefined;
   let backgroundCycleScheduled = false;
@@ -274,6 +275,7 @@ export function createResidentSupervisionRuntime(
       requireCurrentWorkspace(input.runtimeHandle);
       pendingPauseControls += 1;
       pausePending = true;
+      deferredPollAfterSourcedCycle = false;
       cancelTimer();
       cancelBackgroundRetry();
       backgroundRescanRequested = false;
@@ -397,6 +399,9 @@ export function createResidentSupervisionRuntime(
         throw new Error("Mounted sourced-investigation execution is unavailable.");
       }
       return await serializeSupervisionControl(async () => {
+        if (pollCycle !== undefined) {
+          await pollCycle.catch(() => undefined);
+        }
         assertServiceRunning();
         requireCurrentWorkspace(input.runtimeHandle);
         if (pausePending || activeCycle ||
@@ -406,23 +411,29 @@ export function createResidentSupervisionRuntime(
         if (sourcedHandoffWakeRuntime !== undefined) {
           if (wakeRuntime !== sourcedHandoffWakeRuntime) {
             sourcedHandoffWakeRuntime = undefined;
-          } else if (!await retireExpiredSourcedWake(sourcedHandoffWakeRuntime)) {
+          } else if (!await retireExpiredWake(sourcedHandoffWakeRuntime)) {
             throw new ResidentSourcedInvestigationLeaseUnavailableError();
           }
+        } else if (wakeRuntime !== undefined) {
+          await retireExpiredWake(wakeRuntime);
         }
         return await serializeResidentExecution(async () => {
           assertServiceRunning();
           requireCurrentWorkspace(input.runtimeHandle);
-          if (pausePending || activeCycle ||
-            (await durableSupervisionState(input.runtimeHandle, input.now())).mode === "paused") {
+          let durable = await durableSupervisionState(input.runtimeHandle, input.now());
+          while (pollCycle !== undefined) {
+            await pollCycle.catch(() => undefined);
+            assertServiceRunning();
+            requireCurrentWorkspace(input.runtimeHandle);
+            durable = await durableSupervisionState(input.runtimeHandle, input.now());
+          }
+          if (pausePending || activeCycle || durable.mode === "paused") {
             throw new Error("Resident supervision is not available for sourced investigation.");
           }
-          const operationTimestamp = input.now();
-          const operationNow = () => operationTimestamp;
           activeCycle = true;
           activeTaskId = task.taskId;
           const cycle = execution.execute(task, async () => {
-            const issued = wakeRuntime ?? await issueWakeRuntime(`sourced_${task.runId}`, operationNow);
+            const issued = wakeRuntime ?? await issueWakeRuntime(`sourced_${task.runId}`);
             if (wakeStatus === undefined) {
               try {
                 const started = await issued.supervision.start();
@@ -455,6 +466,10 @@ export function createResidentSupervisionRuntime(
             if (sourcedExecutionCycle === trackedCycle) sourcedExecutionCycle = undefined;
             activeCycle = false;
             activeTaskId = undefined;
+            if (deferredPollAfterSourcedCycle) {
+              deferredPollAfterSourcedCycle = false;
+              await rescheduleDeferredWakePoll().catch(() => undefined);
+            }
           }
         });
       });
@@ -478,6 +493,7 @@ export function createResidentSupervisionRuntime(
       if (stopPromise !== undefined) return await stopPromise;
       stopped = true;
       pausePending = true;
+      deferredPollAfterSourcedCycle = false;
       cancelTimer();
       cancelBackgroundRetry();
       backgroundRescanRequested = false;
@@ -523,8 +539,8 @@ export function createResidentSupervisionRuntime(
     return wakeRuntime;
   }
 
-  async function retireExpiredSourcedWake(issued: WakeSupervisorRuntime): Promise<boolean> {
-    if (wakeRuntime !== issued || sourcedHandoffWakeRuntime !== issued) return false;
+  async function retireExpiredWake(issued: WakeSupervisorRuntime): Promise<boolean> {
+    if (wakeRuntime !== issued) return false;
     requireCurrentWorkspace(input.runtimeHandle);
     const observedAt = input.now();
     const observedAtMs = Date.parse(observedAt);
@@ -590,10 +606,23 @@ export function createResidentSupervisionRuntime(
     timer.unref?.();
   }
 
+  async function rescheduleDeferredWakePoll(): Promise<void> {
+    if (stopped || pausePending || authorityLost) return;
+    const currentness = inspectPortableWorkspaceCurrentness(input.runtimeHandle);
+    if (!currentness.ok) return;
+    const durable = await durableSupervisionState(input.runtimeHandle, input.now());
+    if (stopped || pausePending || authorityLost || durable.mode === "paused") return;
+    scheduleWake(durable.nextWakeAt ?? input.now());
+  }
+
   async function pollAfterLeaseExpiry(): Promise<void> {
     if (stopped) return;
     await input.beforeLeaseExpiryPollForTest?.();
     if (stopped) return;
+    if (sourcedExecutionCycle !== undefined) {
+      deferredPollAfterSourcedCycle = true;
+      return;
+    }
     const currentness = inspectPortableWorkspaceCurrentness(input.runtimeHandle);
     if (!currentness.ok) {
       authorityLost = true;
