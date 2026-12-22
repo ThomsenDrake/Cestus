@@ -294,6 +294,7 @@ export interface RunMountedEvidenceTriageTaskInput {
   readonly beforeRunStartSnapshotForTest?: (() => void | Promise<void>) | undefined;
   /** Deterministic seam after run-start commit and before task-running validation. */
   readonly beforeTaskRunningForTest?: (() => void | Promise<void>) | undefined;
+  readonly verifiedSourceArtifactCacheBytesForTest?: number | undefined;
 }
 
 export interface AdmitMountedEvidenceTriageTaskInput
@@ -2996,7 +2997,12 @@ export async function runMountedEvidenceTriageTask(
   assertMountedResidentTaskRuntimeBinding({ handle: input.handle, runtime: input.runtime });
   let operationTimestamp = input.now();
   const operationNow = () => operationTimestamp;
-  const authority = await captureMountedTaskAuthority(input.handle, input.runtime);
+  const authority = await captureMountedTaskAuthority(
+    input.handle,
+    input.runtime,
+    "evidence-triage",
+    input.verifiedSourceArtifactCacheBytesForTest
+  );
   await authority.revalidate();
   const eventsBeforeRun = await input.handle.ledger.readAll();
   const projectionBeforeRun = buildAgentProjection(eventsBeforeRun);
@@ -4400,7 +4406,8 @@ const mountedVerifiedSourceArtifactCacheBytes = 1024 * 1024 * 1024;
 async function captureMountedTaskAuthority(
   handle: LocalRuntimeHandle,
   runtime: LocalAgentRuntime,
-  requiredRunType: "evidence-triage" | MountedResidentSpecialistRunType = "evidence-triage"
+  requiredRunType: "evidence-triage" | MountedResidentSpecialistRunType = "evidence-triage",
+  verifiedSourceArtifactCacheLimitBytes = mountedVerifiedSourceArtifactCacheBytes
 ): Promise<MountedTaskAuthority> {
   let capturedWorkspace: MountedPortableWorkspace;
   let capturedManifestBytes: Buffer;
@@ -4482,7 +4489,6 @@ async function captureMountedTaskAuthority(
   };
   await revalidate();
   const verifiedSourceArtifacts = new Map<ContentHash, Buffer>();
-  const verifiedSourceArtifactSizes = new Map<ContentHash, number>();
   const verifiedSourceArtifactUtf8 = new Map<ContentHash, string | undefined>();
   let verifiedSourceArtifactBytes = 0;
   const sourceBlobStore = new FileBlobStore(capturedWorkspace.paths.blobRoot);
@@ -4496,8 +4502,7 @@ async function captureMountedTaskAuthority(
         throw mountedConflict("Mounted evidence source bytes are unavailable.");
       }
       verified = bytes;
-      verifiedSourceArtifactSizes.set(contentHash, verified.byteLength);
-      if (verifiedSourceArtifactBytes + verified.byteLength <= mountedVerifiedSourceArtifactCacheBytes) {
+      if (verifiedSourceArtifactBytes + verified.byteLength <= verifiedSourceArtifactCacheLimitBytes) {
         verifiedSourceArtifacts.set(contentHash, verified);
         verifiedSourceArtifactBytes += verified.byteLength;
       }
@@ -4529,11 +4534,10 @@ async function captureMountedTaskAuthority(
     ): Promise<void> {
       await revalidate();
       for (const binding of bindings) {
-        let sizeBytes = verifiedSourceArtifactSizes.get(binding.contentHash);
-        if (sizeBytes === undefined) {
-          const verified = await loadVerifiedSourceArtifact(binding.contentHash);
-          sizeBytes = verified.byteLength;
-        }
+        const retained = verifiedSourceArtifacts.get(binding.contentHash);
+        const sizeBytes = retained !== undefined
+          ? retained.byteLength
+          : (await loadVerifiedSourceArtifact(binding.contentHash)).byteLength;
         if (binding.sizeBytes !== undefined && sizeBytes !== binding.sizeBytes) {
           throw mountedConflict("Mounted evidence source size does not match its ledger binding.");
         }
@@ -4541,20 +4545,35 @@ async function captureMountedTaskAuthority(
       await revalidate();
     },
     async readSourceArtifactSize(contentHash: ContentHash): Promise<number> {
-      const cached = verifiedSourceArtifactSizes.get(contentHash);
-      if (cached !== undefined) return cached;
+      const retained = verifiedSourceArtifacts.get(contentHash);
+      if (retained !== undefined) return retained.byteLength;
+      await revalidate();
+      let verified: { readonly contentHash: ContentHash; readonly sizeBytes: number };
+      try {
+        verified = await sourceBlobStore.verify(contentHash);
+      } catch {
+        throw mountedConflict("Mounted evidence source bytes are unavailable.");
+      }
+      await revalidate();
+      return verified.sizeBytes;
+    },
+    async readSourceArtifactUtf8Text(contentHash: ContentHash): Promise<string | undefined> {
+      const retained = verifiedSourceArtifacts.get(contentHash);
+      if (retained !== undefined) {
+        if (verifiedSourceArtifactUtf8.has(contentHash)) {
+          return verifiedSourceArtifactUtf8.get(contentHash);
+        }
+        const text = isUtf8(retained) ? retained.toString("utf8").replace(/\u0000/g, "") : undefined;
+        verifiedSourceArtifactUtf8.set(contentHash, text);
+        return text;
+      }
       await revalidate();
       const verified = await loadVerifiedSourceArtifact(contentHash);
       await revalidate();
-      return verified.byteLength;
-    },
-    async readSourceArtifactUtf8Text(contentHash: ContentHash): Promise<string | undefined> {
-      if (verifiedSourceArtifactUtf8.has(contentHash)) {
-        return verifiedSourceArtifactUtf8.get(contentHash);
-      }
-      const verified = verifiedSourceArtifacts.get(contentHash) ?? await loadVerifiedSourceArtifact(contentHash);
       const text = isUtf8(verified) ? verified.toString("utf8").replace(/\u0000/g, "") : undefined;
-      verifiedSourceArtifactUtf8.set(contentHash, text);
+      if (verifiedSourceArtifacts.has(contentHash)) {
+        verifiedSourceArtifactUtf8.set(contentHash, text);
+      }
       return text;
     },
     async handoffStores(storeInput: {
