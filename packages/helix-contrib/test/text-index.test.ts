@@ -14,12 +14,14 @@ import {
   buildCreateNodeTextIndexBatch,
   buildDropNodeTextIndexBatch,
   buildNodeTextSearchBatch,
+  buildNodeTextSearchMultiBatch,
   createNodeTextIndex,
   recreateNodeTextIndex,
   helixTextQueryTokens,
   helixTextTokens,
   readNodesContainingAny,
   searchNodeTextIndex,
+  searchNodeTextIndexBatch,
   sha256ContentHash,
   type NodeTextIndexSpec,
   type ProvenanceRecord,
@@ -121,6 +123,62 @@ describe("helix text index batches", () => {
         k: 5
       })
     ).rejects.toBeInstanceOf(HelixTextIndexError);
+  });
+
+  it("packs multiple BM25 queries into one ReadBatch with direct text_search_nodes and post-filters candidates and tenants", async () => {
+    const queries = [
+      {
+        label: "Passage",
+        property: "text",
+        tenantValue: "db_bm25",
+        binding: "passages_0",
+        properties: ["evidenceId", "extractionId"],
+        candidates: { property: "extractionId", values: ["ex_1"] },
+        queryText: "invoice audit",
+        k: 25
+      },
+      {
+        label: "Passage",
+        property: "text",
+        tenantValue: "db_bm25",
+        binding: "passages_1",
+        properties: ["evidenceId", "extractionId"],
+        queryText: "detention roster",
+        k: 40
+      }
+    ] as const;
+    const multi = buildNodeTextSearchMultiBatch(queries);
+    const json = multi.toQueryJson();
+    expect(json).toContain("text_search_nodes");
+    expect(json).not.toContain("nodes_where");
+    expect(json).not.toContain("is_in");
+    expect(json).toContain("passages_0");
+    expect(json).toContain("passages_1");
+
+    let rpcCount = 0;
+    const results = await searchNodeTextIndexBatch(
+      {
+        async executeRead<R>(batch: { toQueryJson(): string }): Promise<R> {
+          rpcCount += 1;
+          expect(batch.toQueryJson()).not.toContain("nodes_where");
+          return {
+            passages_0: [
+              { $id: "1", $label: "Passage", $score: 3.2, stableKey: "p:0", _db: "db_bm25", text: "invoice audit", extractionId: "ex_1" },
+              { $id: "2", $label: "Passage", $score: 8.1, stableKey: "p:stale", _db: "db_bm25", text: "invoice audit", extractionId: "ex_old" },
+              { $id: "3", $label: "Passage", $score: 9.9, stableKey: "p:foreign", _db: "db_other", text: "invoice audit", extractionId: "ex_1" }
+            ],
+            passages_1: [
+              { $id: "4", $label: "Passage", $score: 2.1, stableKey: "p:1", _db: "db_bm25", text: "detention roster", extractionId: "ex_2" }
+            ]
+          } as R;
+        }
+      },
+      queries
+    );
+    expect(rpcCount).toBe(1);
+    expect(results).toHaveLength(2);
+    expect(results[0]!.map((hit) => hit.node.stableKey)).toEqual(["p:0"]);
+    expect(results[1]!.map((hit) => hit.node.stableKey)).toEqual(["p:1"]);
   });
 });
 

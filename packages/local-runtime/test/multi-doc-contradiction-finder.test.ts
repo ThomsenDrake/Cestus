@@ -355,8 +355,20 @@ async function createColdStartContradictionFixture(options?: {
     client: {
       async executeRead<R>(batch: Parameters<HelixClient["executeRead"]>[0]): Promise<R> {
         const json = batch.toQueryJson();
-        const { query } = JSON.parse(json) as { readonly query: { readonly read: { readonly returns: readonly string[] } } };
+        const { query } = JSON.parse(json) as {
+          readonly query: {
+            readonly read: {
+              readonly returns: readonly string[];
+              readonly entries?: readonly { readonly query?: { readonly name?: string; readonly root?: unknown } }[];
+            };
+          };
+        };
         const returns = query.read.returns;
+        const entryByName = new Map(
+          (query.read.entries ?? []).flatMap((entry) =>
+            typeof entry.query?.name === "string" ? [[entry.query.name, entry.query.root] as const] : []
+          )
+        );
         const labels: Record<string, string> = {
           nodes: WATERMARK_NODE_LABEL,
           marker: "InvestigativeProjection",
@@ -370,14 +382,15 @@ async function createColdStartContradictionFixture(options?: {
           if (binding === "documentaryGaps" || binding === "producers" || binding === "bridges" || binding === "result1") {
             return [binding, []];
           }
-          if (binding === "passages" && json.includes("text_search_nodes")) {
+          const entryJson = JSON.stringify(entryByName.get(binding) ?? {});
+          if ((binding === "passages" || binding.startsWith("passages_")) && entryJson.includes("text_search_nodes")) {
             batchSearchQueries += 1;
             if (options?.emptyCorpusPassages === true) return [binding, []];
-            const queryText = JSON.parse(`"${/"query_text":\{"value":\{"string":"((?:[^"\\]|\\.)*)"\}\}/.exec(json)?.[1] ?? ""}"`) as string;
-            const kMatch = /"k":\{"literal":(\d+)\}/.exec(json);
+            const queryText = JSON.parse(`"${/"query_text":\{"value":\{"string":"((?:[^"\\]|\\.)*)"\}\}/.exec(entryJson)?.[1] ?? ""}"`) as string;
+            const kMatch = /"k":\{"literal":(\d+)\}/.exec(entryJson);
             const k = kMatch === null ? 20 : Number(kMatch[1]);
             const terms = queryText.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
-            const allowed = /"string_array":(\[[^\]]*\])/.exec(json);
+            const allowed = /"string_array":(\[[^\]]*\])/.exec(entryJson);
             const candidates = allowed === null ? undefined : JSON.parse(allowed[1]!) as string[];
             const nodes = await transport.findNodesByLabel(databaseName, "Passage");
             return [binding, nodes

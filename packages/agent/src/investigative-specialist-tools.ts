@@ -1,10 +1,13 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import {
+  HELIX_TEXT_SEARCH_LIMIT,
   HelixTextIndexError,
   readNodesContainingAny,
-  searchNodeTextIndex,
+  searchNodeTextIndexBatch,
   type HelixReadClient,
+  type NodeTextSearchQuery,
+  type RankedTextHit,
   type StoredHelixNode
 } from "../../helix-contrib/src/index.js";
 import type { KnowledgeEvent } from "../../ontology/src/contracts.js";
@@ -508,9 +511,11 @@ function record(value: unknown): Record<string, unknown> | undefined {
 export const corpusPassagesContextPackId = "corpus-passages.v1";
 export const corpusPassageLimit = 32;
 export const corpusPassagesPerDocumentQuota = 4;
+export const corpusMaxPerDocumentQueries = 64;
 const corpusPerDocumentQueryLimit = corpusPassagesPerDocumentQuota;
 const corpusQueryLimit = 12;
 const corpusMaxBatchQueries = 128;
+const corpusBm25BatchReadSize = 12;
 const corpusPassageMaxCharacters = 2_000;
 export const corpusPassageTextBudgetBytes = 32_768;
 export const corpusPassagesPayloadBudgetBytes = 65_536;
@@ -1080,16 +1085,24 @@ function buildPerDocumentQueries(
 ): readonly CorpusPassageBatchQuery[] {
   if (eligible.size <= 1) return [];
   const primarySeed = queryPlan.bm25[0] ?? queryPlan.exact[0] ?? "";
-  const queries: CorpusPassageBatchQuery[] = [];
+  const entries: { readonly query: CorpusPassageBatchQuery; readonly hasLabel: boolean }[] = [];
   for (const evidenceId of [...eligible.keys()].sort()) {
     const labelPhrases = (eligibleLabels.get(evidenceId) ?? [])
       .map((label) => labelQueryFromFilename(label, evidenceId).phrase)
       .filter((phrase) => phrase.length > 0);
     const text = mergeQueryTerms([...labelPhrases, primarySeed], 240);
     if (text.length === 0) continue;
-    queries.push({ text, evidenceId, limit: corpusPerDocumentQueryLimit });
+    entries.push({
+      query: { text, evidenceId, limit: corpusPerDocumentQueryLimit },
+      hasLabel: labelPhrases.length > 0
+    });
   }
-  return queries;
+  if (entries.length <= corpusMaxPerDocumentQueries) {
+    return entries.map((entry) => entry.query);
+  }
+  const labeled = entries.filter((entry) => entry.hasLabel);
+  const unlabeled = entries.filter((entry) => !entry.hasLabel);
+  return [...labeled, ...unlabeled].slice(0, corpusMaxPerDocumentQueries).map((entry) => entry.query);
 }
 
 async function helixCorpusCandidates(
@@ -1129,63 +1142,118 @@ async function helixCorpusCandidates(
     });
     for (const node of exact) add(node, "exact", 0);
   }
-  const hasBm25Queries = queryPlan.bm25.length > 0 || perDocumentQueries.length > 0;
-  let bm25: CorpusPassagesPayload["bm25"] = hasBm25Queries ? "ranked" : "not-run";
+  interface PlannedHelixBm25Query {
+    readonly text: string;
+    readonly limit: number;
+    readonly initialK: number;
+    readonly evidenceId?: string;
+    readonly expectedExtractionId?: string;
+  }
+  const staleCount = Math.max(0, extractions.length - latest.size);
+  const totalExtractions = Math.max(extractions.length, latest.size);
+  const planned: PlannedHelixBm25Query[] = [];
   for (const queryText of queryPlan.bm25) {
-    try {
-      const ranked = await searchNodeTextIndex(client, {
+    const initialK = latest.size === 0 || staleCount === 0
+      ? corpusPassageLimit
+      : Math.min(HELIX_TEXT_SEARCH_LIMIT, Math.max(corpusPassageLimit * 2, corpusPassageLimit + staleCount * 4));
+    planned.push({ text: queryText, limit: corpusPassageLimit, initialK });
+  }
+  for (const query of perDocumentQueries) {
+    const evidenceId = query.evidenceId;
+    if (evidenceId === undefined) continue;
+    const expectedExtractionId = latest.size > 0 ? latest.get(evidenceId) : undefined;
+    if (latest.size > 0 && expectedExtractionId === undefined) continue;
+    const initialK = totalExtractions <= 1
+      ? query.limit
+      : Math.min(HELIX_TEXT_SEARCH_LIMIT, Math.max(query.limit * Math.min(totalExtractions, 16) * 4, 256));
+    planned.push({
+      text: query.text,
+      limit: query.limit,
+      initialK,
+      evidenceId,
+      ...(expectedExtractionId === undefined ? {} : { expectedExtractionId })
+    });
+  }
+  if (planned.length === 0) return { candidates, bm25: "not-run" };
+
+  const executeChunked = async (
+    items: readonly { readonly text: string; readonly k: number }[]
+  ): Promise<readonly (readonly RankedTextHit[])[] | "index-unavailable"> => {
+    const all: (readonly RankedTextHit[])[] = [];
+    for (let offset = 0; offset < items.length; offset += corpusBm25BatchReadSize) {
+      const chunk = items.slice(offset, offset + corpusBm25BatchReadSize);
+      const batchQueries: NodeTextSearchQuery[] = chunk.map((item, chunkIndex) => ({
         label: "Passage",
         property: "text",
         tenantValue: databaseName,
-        queryText,
-        k: corpusPassageLimit,
-        binding: "passages",
-        properties: corpusPassageProperties,
-        ...(latest.size === 0 ? {} : { candidates: { property: "extractionId", values: [...new Set(latest.values())].sort() } })
-      });
-      for (const hit of ranked) add(hit.node, "bm25", hit.score);
-    } catch (error) {
-      if (error instanceof HelixTextIndexError && error.code === "index_not_found") {
-        bm25 = "index-unavailable";
-        break;
-      }
-      throw error;
-    }
-  }
-  if (bm25 === "ranked") {
-    for (const query of perDocumentQueries) {
-      const evidenceId = query.evidenceId;
-      if (evidenceId === undefined) continue;
-      let candidateFilter: { readonly property: string; readonly values: readonly string[] };
-      if (latest.size > 0) {
-        const extractionId = latest.get(evidenceId);
-        if (extractionId === undefined) continue;
-        candidateFilter = { property: "extractionId", values: [extractionId] };
-      } else {
-        candidateFilter = { property: "evidenceId", values: [evidenceId] };
-      }
+        queryText: item.text,
+        k: item.k,
+        binding: chunk.length === 1 ? "passages" : `passages_${chunkIndex}`,
+        properties: corpusPassageProperties
+      }));
       try {
-        const ranked = await searchNodeTextIndex(client, {
-          label: "Passage",
-          property: "text",
-          tenantValue: databaseName,
-          queryText: query.text,
-          k: query.limit,
-          binding: "passages",
-          properties: corpusPassageProperties,
-          candidates: candidateFilter
-        });
-        for (const hit of ranked) add(hit.node, "bm25", hit.score);
+        const chunkResults = await searchNodeTextIndexBatch(client, batchQueries);
+        for (const hits of chunkResults) all.push(hits);
       } catch (error) {
         if (error instanceof HelixTextIndexError && error.code === "index_not_found") {
-          bm25 = "index-unavailable";
-          break;
+          return "index-unavailable";
         }
         throw error;
       }
     }
+    return all;
+  };
+
+  const filterHits = (hits: readonly RankedTextHit[], entry: PlannedHelixBm25Query): RankedTextHit[] => {
+    const kept = hits.filter((hit) => {
+      if (hit.node.databaseName !== databaseName) return false;
+      const evidenceId = passageEvidenceId(hit.node);
+      if (entry.evidenceId !== undefined && evidenceId !== entry.evidenceId) return false;
+      if (entry.expectedExtractionId !== undefined && hit.node.properties.extractionId !== entry.expectedExtractionId) {
+        return false;
+      }
+      if (latest.size > 0) {
+        const current = evidenceId === undefined ? undefined : latest.get(evidenceId);
+        if (current !== undefined && hit.node.properties.extractionId !== current) return false;
+      }
+      return true;
+    });
+    kept.sort((left, right) => right.score - left.score || left.node.stableKey.localeCompare(right.node.stableKey));
+    return kept;
+  };
+
+  const initial = await executeChunked(planned.map((entry) => ({ text: entry.text, k: entry.initialK })));
+  if (initial === "index-unavailable") return { candidates, bm25: "index-unavailable" };
+
+  const filteredByIndex = planned.map((entry, index) => filterHits(initial[index]!, entry));
+  const retryIndices: number[] = [];
+  for (let index = 0; index < planned.length; index += 1) {
+    const entry = planned[index]!;
+    if (
+      filteredByIndex[index]!.length < entry.limit &&
+      initial[index]!.length >= entry.initialK &&
+      entry.initialK < HELIX_TEXT_SEARCH_LIMIT
+    ) {
+      retryIndices.push(index);
+    }
   }
-  return { candidates, bm25 };
+  if (retryIndices.length > 0) {
+    const retried = await executeChunked(
+      retryIndices.map((index) => ({ text: planned[index]!.text, k: HELIX_TEXT_SEARCH_LIMIT }))
+    );
+    if (retried === "index-unavailable") return { candidates, bm25: "index-unavailable" };
+    for (let offset = 0; offset < retryIndices.length; offset += 1) {
+      const index = retryIndices[offset]!;
+      filteredByIndex[index] = filterHits(retried[offset]!, planned[index]!);
+    }
+  }
+  for (let index = 0; index < planned.length; index += 1) {
+    const entry = planned[index]!;
+    for (const hit of filteredByIndex[index]!.slice(0, entry.limit)) {
+      add(hit.node, "bm25", hit.score);
+    }
+  }
+  return { candidates, bm25: "ranked" };
 }
 
 async function batchedCorpusCandidates(

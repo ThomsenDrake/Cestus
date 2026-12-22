@@ -133,7 +133,8 @@ function syntheticSpecialistGraph(databaseName: string, transport: InMemoryHelix
     client: {
       async executeRead<R>(batch: Parameters<HelixClient["executeRead"]>[0]): Promise<R> {
         const json = batch.toQueryJson();
-        const binding = (JSON.parse(json) as { query: { read: { returns: string[] } } }).query.read.returns[0];
+        const returns = (JSON.parse(json) as { query: { read: { returns: string[] } } }).query.read.returns;
+        const binding = returns[0];
         if (binding === "documentaryGaps") {
           if (!json.includes("locatorKind")) return { documentaryGaps: [], producers: [] } as R;
           const passages = (await nodesFor("Passage"))
@@ -142,7 +143,9 @@ function syntheticSpecialistGraph(databaseName: string, transport: InMemoryHelix
             .slice(0, rowBudget + 1);
           return { documentaryGaps: passages } as R;
         }
-        if (binding === "passages") return { passages: [] } as R;
+        if (returns.every(name => name === "passages" || name.startsWith("passages_"))) {
+          return Object.fromEntries(returns.map(name => [name, []])) as R;
+        }
         const labels: Record<string, string> = { nodes: WATERMARK_NODE_LABEL, marker: "InvestigativeProjection", gaps: "Document" };
         const label = binding === undefined ? undefined : labels[binding];
         if (binding === undefined || label === undefined) throw new Error(`Unexpected synthetic graph query ${binding}.`);

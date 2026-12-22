@@ -1,11 +1,12 @@
 import { g, NodeRef, Order, Predicate, readBatch, sub, type ReadBatch, type Traversal } from "@helix-db/helix-db";
 import { isDeepStrictEqual } from "node:util";
 import {
-  isValidContentHash, searchNodeTextIndex, sha256ContentHash, storedNodesFromReadRows, type ContentHash, type HelixReadClient, type StoredHelixNode
+  HELIX_TEXT_SEARCH_LIMIT, isValidContentHash, searchNodeTextIndexBatch, sha256ContentHash, storedNodesFromReadRows,
+  type ContentHash, type HelixReadClient, type NodeTextSearchQuery, type RankedTextHit, type StoredHelixNode
 } from "../../helix-contrib/src/index.js";
 import type { KnowledgeEvent } from "./contracts.js";
 import { containsCredentialShapedEvidenceText } from "./evidence-service.js";
-import { extractionArtifactSchema, extractionMediaType, type ExtractionArtifact } from "./extraction-contracts.js";
+import { extractionMediaType } from "./extraction-contracts.js";
 import { buildGovernanceProjection } from "./governance-projection.js";
 import { buildGraphProjection } from "./graph-projection.js";
 import type { ReadOnlyBlobStore } from "./helix-adapter.js";
@@ -13,15 +14,45 @@ import { bridgeKinds, investigativeBridgeLabel, investigativeProjectionKey, inve
   normalizeBridgeValue, quoteNamesBridge, type BridgeKind } from "./helix-bridge.js";
 import { helixPassageStableKey } from "./helix-knowledge-replay.js";
 import { CESTUS_HELIX_ALLOWLIST } from "./helix-schema.js";
-import { assertHelixWatermarkCurrent, ledgerWatermarkFromEvents, readHelixWatermark } from "./helix-watermark.js";
+import {
+  assertHelixWatermarkCurrent, ledgerWatermarkFromEvents, readHelixWatermark,
+  type HelixWatermarkView, type LedgerWatermarkView
+} from "./helix-watermark.js";
 import { projectIngestionProducers } from "./ingestion-producer.js";
 import type { KnowledgeCitation } from "./knowledge-contracts.js";
 import { matchGroundedValue, usesUSDateOrder } from "./knowledge-grounding.js";
 import type { ReviewedKnowledgeProposal } from "./knowledge-projection.js";
 import { diffTabularSnapshots, tabularSheetFromArtifact } from "./knowledge-table.js";
+import {
+  createVerifiedExtractionCache, type VerifiedExtractionCache, type VerifiedExtractionEntry
+} from "./verified-extraction-cache.js";
 
 type Nodes = Traversal<"nodes", "read">;
 type Edges = Traversal<"edges", "read">;
+type ScopedGraph = ReturnType<typeof scopedGraph>;
+
+interface InvestigativeEventIndex {
+  readonly byId: ReadonlyMap<string, KnowledgeEvent>;
+  readonly ingestedByEvidenceAndHash: ReadonlyMap<string, Extract<KnowledgeEvent, { type: "evidence.ingested" }>>;
+  readonly parseCompletedByKey: ReadonlyMap<string, Extract<KnowledgeEvent, { type: "ingestion.parse.completed" }>>;
+  getKnowledge(): ReturnType<typeof buildGraphProjection>["knowledge"];
+  getAcceptedDateProposal(workspaceId: string, authorityId: string): ReviewedKnowledgeProposal | undefined;
+  usesUSDateOrder(workspaceId: string, authorityId: string): boolean;
+}
+
+export interface InvestigativeReadSnapshot {
+  readonly databaseName: string;
+  readonly workspaceId: string;
+  readonly includeRedactionRequiredEvidence: boolean;
+  readonly events: readonly KnowledgeEvent[];
+  readonly head: LedgerWatermarkView;
+  readonly projectionHead: LedgerWatermarkView;
+  readonly watermark: HelixWatermarkView | undefined;
+  readonly verifiedForAssertionReads: boolean;
+  readonly graph: ScopedGraph;
+  readonly extractionCache: VerifiedExtractionCache;
+  readonly eventIndex: InvestigativeEventIndex;
+}
 
 export interface InvestigativeReadScope {
   readonly client: HelixReadClient;
@@ -36,6 +67,9 @@ export interface InvestigativeReadScope {
   readonly includeRedactionRequiredEvidence?: boolean;
   /** Trusted local callers must enforce workspace-wide read access. Not an export or transfer grant. */
   readonly authorizeLocalRead: (events: readonly KnowledgeEvent[]) => void | Promise<void>;
+  readonly extractionCache?: VerifiedExtractionCache | undefined;
+  readonly readSnapshot?: InvestigativeReadSnapshot | undefined;
+  readonly skipCredentialShapedExtractions?: boolean | undefined;
 }
 
 export interface BridgeSource {
@@ -65,23 +99,91 @@ const isAgentLedgerTailEvent = (event: KnowledgeEvent) => event.type.startsWith(
 const isSpecialistGraphTailEvent = (event: KnowledgeEvent) =>
   isAgentLedgerTailEvent(event) || event.type === "assertion.proposed" || event.type === "assertion.accepted";
 
-async function currentRead<T>(
+function createInvestigativeEventIndex(events: readonly KnowledgeEvent[]): InvestigativeEventIndex {
+  const byId = new Map<string, KnowledgeEvent>();
+  const ingestedByEvidenceAndHash = new Map<string, Extract<KnowledgeEvent, { type: "evidence.ingested" }>>();
+  const parseCompletedByKey = new Map<string, Extract<KnowledgeEvent, { type: "ingestion.parse.completed" }>>();
+  for (const event of events) {
+    byId.set(event.id, event);
+    if (event.type === "evidence.ingested") {
+      const key = `${event.payload.evidenceId}\0${event.payload.contentHash}`;
+      if (!ingestedByEvidenceAndHash.has(key)) ingestedByEvidenceAndHash.set(key, event);
+    } else if (event.type === "ingestion.parse.completed" && event.payload.outputMediaType === extractionMediaType) {
+      const key = `${event.payload.evidenceId}\0${event.payload.parseJobId}\0${event.payload.outputHash}`;
+      if (!parseCompletedByKey.has(key)) parseCompletedByKey.set(key, event);
+    }
+  }
+  let knowledgeCache: ReturnType<typeof buildGraphProjection>["knowledge"] | undefined;
+  let acceptedDateProposals: Map<string, ReviewedKnowledgeProposal> | undefined;
+  const usDateOrderCache = new Map<string, boolean>();
+  const getKnowledge = () => {
+    if (knowledgeCache === undefined) knowledgeCache = buildGraphProjection(events).knowledge;
+    return knowledgeCache;
+  };
+  return {
+    byId,
+    ingestedByEvidenceAndHash,
+    parseCompletedByKey,
+    getKnowledge,
+    getAcceptedDateProposal(workspaceId: string, authorityId: string) {
+      if (acceptedDateProposals === undefined) {
+        acceptedDateProposals = new Map();
+        for (const proposal of getKnowledge().proposals) {
+          if (proposal.reviewState !== "accepted") continue;
+          const acceptedId = proposal.history.findLast(entry => entry.action === "accept")?.eventId;
+          if (acceptedId === undefined) continue;
+          const key = `${proposal.workspaceId}\0${acceptedId}`;
+          if (!acceptedDateProposals.has(key)) acceptedDateProposals.set(key, proposal);
+        }
+      }
+      return acceptedDateProposals.get(`${workspaceId}\0${authorityId}`);
+    },
+    usesUSDateOrder(workspaceId: string, authorityId: string) {
+      const key = `${workspaceId}\0${authorityId}`;
+      let value = usDateOrderCache.get(key);
+      if (value === undefined) {
+        value = usesUSDateOrder(events, workspaceId, authorityId);
+        usDateOrderCache.set(key, value);
+      }
+      return value;
+    }
+  };
+}
+
+function projectionEventsForTail(
+  events: readonly KnowledgeEvent[],
+  watermark: HelixWatermarkView | undefined,
+  allowAgentLedgerTail: boolean | undefined,
+  readsAssertionNodes: boolean
+): readonly KnowledgeEvent[] {
+  const tailAllowed = readsAssertionNodes ? isAgentLedgerTailEvent : isSpecialistGraphTailEvent;
+  return allowAgentLedgerTail && watermark && watermark.revision > 0 &&
+    watermark.revision < events.length && events.slice(watermark.revision).every(tailAllowed)
+    ? events.slice(0, watermark.revision)
+    : events;
+}
+
+export async function beginInvestigativeReadSnapshot(
   scope: InvestigativeReadScope,
-  run: (events: readonly KnowledgeEvent[], graph: ReturnType<typeof scopedGraph>) => Promise<T>,
-  options: { readonly readsAssertionNodes?: boolean } = {}
-): Promise<T> {
-  const events = await scope.readEvents();
+  options: {
+    readonly readsAssertionNodes?: boolean;
+    readonly extractionCache?: VerifiedExtractionCache;
+    readonly precomputedEvents?: readonly KnowledgeEvent[];
+    readonly precomputedGovernance?: ReturnType<typeof buildGovernanceProjection>;
+  } = {}
+): Promise<InvestigativeReadSnapshot> {
+  const events = options.precomputedEvents ?? await scope.readEvents();
   await scope.authorizeLocalRead(events);
   const head = ledgerWatermarkFromEvents(events);
-  const readWatermark = () => readHelixWatermark(scope.client, scope.databaseName, { requireProvenance: true });
-  const watermark = await readWatermark();
-  const tailAllowed = options.readsAssertionNodes === true ? isAgentLedgerTailEvent : isSpecialistGraphTailEvent;
-  const projectionEvents = scope.allowAgentLedgerTail && watermark && watermark.revision > 0 &&
-    watermark.revision < events.length && events.slice(watermark.revision).every(tailAllowed)
-    ? events.slice(0, watermark.revision) : events;
+  const watermark = await readHelixWatermark(scope.client, scope.databaseName, { requireProvenance: true });
+  const readsAssertionNodes = options.readsAssertionNodes === true;
+  const projectionEvents = projectionEventsForTail(events, watermark, scope.allowAgentLedgerTail, readsAssertionNodes);
   const projectionHead = ledgerWatermarkFromEvents(projectionEvents);
   assertHelixWatermarkCurrent(scope.databaseName, projectionHead, watermark);
-  const graph = scopedGraph(scope.databaseName, events, scope.includeRedactionRequiredEvidence === true);
+  const strictTailEvents = projectionEventsForTail(events, watermark, scope.allowAgentLedgerTail, true);
+  const verifiedForAssertionReads = strictTailEvents.length === projectionEvents.length;
+  const includeRedactionRequiredEvidence = scope.includeRedactionRequiredEvidence === true;
+  const graph = scopedGraph(scope.databaseName, events, includeRedactionRequiredEvidence, options.precomputedGovernance);
   const marker = readBatch().varAs("marker", graph.start(investigativeProjectionLabel)
     .has("stableKey", investigativeProjectionKey).limit(2).valueMap()).returning(["marker"]);
   const markers = decode(await scope.client.executeRead(marker), "marker", scope, investigativeProjectionLabel, 2);
@@ -89,18 +191,74 @@ async function currentRead<T>(
   if (!firstEventId || markers.length !== 1 || markers[0]!.properties.authorityId !== firstEventId ||
       markers[0]!.properties.sourceEventId !== firstEventId || markers[0]!.properties.sourceId !== scope.databaseName)
     throw new Error("Investigative projection is not initialized; sync the ledger before querying.");
-  const result = await run(events, graph);
-  assertHelixWatermarkCurrent(scope.databaseName, projectionHead, await readWatermark());
+  return Object.freeze({
+    databaseName: scope.databaseName,
+    workspaceId: scope.workspaceId,
+    includeRedactionRequiredEvidence,
+    events,
+    head,
+    projectionHead,
+    watermark,
+    verifiedForAssertionReads,
+    graph,
+    extractionCache: options.extractionCache ?? scope.extractionCache ?? createVerifiedExtractionCache(),
+    eventIndex: createInvestigativeEventIndex(events)
+  });
+}
+
+export async function verifyInvestigativeReadSnapshot(
+  scope: InvestigativeReadScope,
+  snapshot: InvestigativeReadSnapshot
+): Promise<void> {
+  assertHelixWatermarkCurrent(
+    scope.databaseName,
+    snapshot.projectionHead,
+    await readHelixWatermark(scope.client, scope.databaseName, { requireProvenance: true })
+  );
   const current = await scope.readEvents();
   await scope.authorizeLocalRead(current);
   assertHelixWatermarkCurrent(scope.databaseName, ledgerWatermarkFromEvents(current), {
-    revision: head.revision, lastAuthorityId: head.lastEventId, logDigest: head.logDigest
+    revision: snapshot.head.revision,
+    lastAuthorityId: snapshot.head.lastEventId,
+    logDigest: snapshot.head.logDigest
   });
+}
+
+async function currentRead<T>(
+  scope: InvestigativeReadScope,
+  run: (events: readonly KnowledgeEvent[], graph: ScopedGraph, eventIndex: InvestigativeEventIndex) => Promise<T>,
+  options: { readonly readsAssertionNodes?: boolean } = {}
+): Promise<T> {
+  const snapshot = scope.readSnapshot;
+  if (snapshot !== undefined) {
+    if (
+      snapshot.databaseName !== scope.databaseName ||
+      snapshot.workspaceId !== scope.workspaceId ||
+      snapshot.includeRedactionRequiredEvidence !== (scope.includeRedactionRequiredEvidence === true)
+    ) {
+      throw new Error("Investigative read snapshot does not match the requested scope.");
+    }
+    if (options.readsAssertionNodes === true && !snapshot.verifiedForAssertionReads) {
+      const strictHead = ledgerWatermarkFromEvents(
+        projectionEventsForTail(snapshot.events, snapshot.watermark, scope.allowAgentLedgerTail, true)
+      );
+      assertHelixWatermarkCurrent(scope.databaseName, strictHead, snapshot.watermark);
+    }
+    return await run(snapshot.events, snapshot.graph, snapshot.eventIndex);
+  }
+  const fresh = await beginInvestigativeReadSnapshot(scope, options);
+  const result = await run(fresh.events, fresh.graph, fresh.eventIndex);
+  await verifyInvestigativeReadSnapshot(scope, fresh);
   return result;
 }
 
-function scopedGraph(databaseName: string, events: readonly KnowledgeEvent[], includeRedactionRequired = false) {
-  const governance = buildGovernanceProjection(events);
+function scopedGraph(
+  databaseName: string,
+  events: readonly KnowledgeEvent[],
+  includeRedactionRequired = false,
+  precomputedGovernance?: ReturnType<typeof buildGovernanceProjection>
+) {
+  const governance = precomputedGovernance ?? buildGovernanceProjection(events);
   const hidden = [...governance.evidenceGovernance.values()]
     .filter(state => state.quarantined || state.tombstoned || state.currentTags.get("credential_risk")?.status === "active")
     .map(state => state.evidenceId);
@@ -160,7 +318,64 @@ export interface InvestigativePassageSearchResult {
 }
 
 const maxPassageBatchQueries = 128;
-const passageBatchConcurrency = 8;
+const passageBatchReadSize = 12;
+const passageBatchChunkConcurrency = 4;
+const passageSearchProperties = [
+  "evidenceId", "sourceId", "contentHash", "extractionId", "extractionContentHash", "authorityId", "passageIndex", "locator"
+] as const;
+
+function oversampledPassageSearchK(
+  limit: number,
+  candidateExtractionCount: number,
+  totalExtractions: number,
+  singleEvidence: boolean
+): number {
+  const target = limit + 1;
+  if (totalExtractions <= candidateExtractionCount) {
+    return Math.min(HELIX_TEXT_SEARCH_LIMIT, target);
+  }
+  if (singleEvidence) {
+    return Math.min(HELIX_TEXT_SEARCH_LIMIT, Math.max(target * Math.min(totalExtractions, 16) * 4, 256));
+  }
+  const excluded = Math.max(1, totalExtractions - candidateExtractionCount);
+  const ratio = totalExtractions / Math.max(1, candidateExtractionCount);
+  return Math.min(
+    HELIX_TEXT_SEARCH_LIMIT,
+    Math.max(Math.ceil(target * ratio * 2), target + excluded * 8, 64)
+  );
+}
+
+async function runChunkedTextSearchBatches(
+  client: HelixReadClient,
+  databaseName: string,
+  items: readonly { readonly text: string; readonly k: number }[]
+): Promise<readonly (readonly RankedTextHit[])[]> {
+  if (items.length === 0) return [];
+  const chunks: (readonly { readonly text: string; readonly k: number }[])[] = [];
+  for (let index = 0; index < items.length; index += passageBatchReadSize) {
+    chunks.push(items.slice(index, index + passageBatchReadSize));
+  }
+  const results: (readonly RankedTextHit[])[] = [];
+  for (let offset = 0; offset < chunks.length; offset += passageBatchChunkConcurrency) {
+    const wave = chunks.slice(offset, offset + passageBatchChunkConcurrency);
+    const waveResults = await Promise.all(wave.map(async (chunk) => {
+      const queries: NodeTextSearchQuery[] = chunk.map((item, chunkIndex) => ({
+        label: "Passage",
+        property: "text",
+        tenantValue: databaseName,
+        queryText: item.text,
+        k: item.k,
+        binding: chunk.length === 1 ? "passages" : `passages_${chunkIndex}`,
+        properties: passageSearchProperties
+      }));
+      return await searchNodeTextIndexBatch(client, queries);
+    }));
+    for (const chunkResult of waveResults) {
+      for (const hits of chunkResult) results.push(hits);
+    }
+  }
+  return results;
+}
 
 export async function searchInvestigativePassagesBatch(
   scope: InvestigativeReadScope,
@@ -186,7 +401,9 @@ export async function searchInvestigativePassagesBatch(
     const originals = new Map<string, Extract<KnowledgeEvent, { type: "evidence.ingested" }>>();
     const latest = new Map<string, Extract<KnowledgeEvent, { type: "ingestion.parse.completed" }>>();
     const terminal = new Map<string, Extract<KnowledgeEvent, { type: "ingestion.parse.completed" }>>();
+    let totalExtractions = 0;
     for (const event of events) {
+      if (event.type === "ingestion.parse.completed") totalExtractions += 1;
       if (event.type === "evidence.ingested" && permits(event.payload.evidenceId))
         originals.set(event.payload.evidenceId, event);
       if ((event.type === "ingestion.parse.completed" || event.type === "ingestion.parse.failed") && permits(event.payload.evidenceId)) {
@@ -197,27 +414,110 @@ export async function searchInvestigativePassagesBatch(
     }
     for (const event of terminal.values()) latest.set(event.payload.evidenceId, event);
     const allExtractionIds = [...new Set([...latest.values()].map(event => event.payload.parseJobId))];
+    const allExtractionSet = new Set(allExtractionIds);
     const reads = canonicalCitationReads(scope, "Helix passage bytes do not match canonical hashes.");
-    const runQuery = async (query: typeof normalized[number]): Promise<InvestigativePassageSearchResult> => {
-      let candidateExtractionIds: string[];
+
+    interface PlannedPassageQuery {
+      readonly index: number;
+      readonly query: typeof normalized[number];
+      readonly candidateExtractionSet: ReadonlySet<string>;
+      readonly initialK: number;
+    }
+
+    const planned: PlannedPassageQuery[] = [];
+    for (let index = 0; index < normalized.length; index += 1) {
+      const query = normalized[index]!;
+      let candidateExtractionSet: ReadonlySet<string>;
       if (query.evidenceId !== undefined) {
         const extraction = latest.get(query.evidenceId);
-        if (!extraction) return { hits: [], truncated: false };
-        candidateExtractionIds = [extraction.payload.parseJobId];
+        if (!extraction) continue;
+        candidateExtractionSet = new Set([extraction.payload.parseJobId]);
       } else {
-        if (!allExtractionIds.length) return { hits: [], truncated: false };
-        candidateExtractionIds = allExtractionIds;
+        if (allExtractionSet.size === 0) continue;
+        candidateExtractionSet = allExtractionSet;
       }
-      const ranked = await searchNodeTextIndex(scope.client, {
-        label: "Passage", property: "text", tenantValue: scope.databaseName, queryText: query.text,
-        k: query.limit + 1, binding: "passages",
-        candidates: { property: "extractionId", values: candidateExtractionIds },
-        properties: ["evidenceId", "sourceId", "contentHash", "extractionId", "extractionContentHash", "authorityId", "passageIndex", "locator"]
+      planned.push({
+        index,
+        query,
+        candidateExtractionSet,
+        initialK: oversampledPassageSearchK(
+          query.limit,
+          candidateExtractionSet.size,
+          totalExtractions,
+          query.evidenceId !== undefined
+        )
       });
-      if (ranked.length > query.limit + 1) throw new Error("Invalid bounded Helix passage result.");
+    }
+
+    const results: InvestigativePassageSearchResult[] = normalized.map(() => ({ hits: [], truncated: false }));
+    if (planned.length === 0) return results;
+
+    const filterInScope = (
+      ranked: readonly RankedTextHit[],
+      requestedK: number,
+      candidateExtractionSet: ReadonlySet<string>
+    ): RankedTextHit[] => {
+      if (ranked.length > requestedK) throw new Error("Invalid bounded Helix passage result.");
+      const kept: RankedTextHit[] = [];
+      for (const hit of ranked) {
+        const { node } = hit;
+        const extractionId = node.properties.extractionId;
+        if (node.label !== "Passage" || node.properties._db !== scope.databaseName || typeof extractionId !== "string") {
+          throw new Error("Helix passage has no current selected evidence provenance.");
+        }
+        if (!candidateExtractionSet.has(extractionId)) continue;
+        kept.push(hit);
+      }
+      kept.sort((left, right) => right.score - left.score || left.node.stableKey.localeCompare(right.node.stableKey));
+      return kept;
+    };
+
+    const initialBatches = await runChunkedTextSearchBatches(
+      scope.client,
+      scope.databaseName,
+      planned.map((entry) => ({ text: entry.query.text, k: entry.initialK }))
+    );
+
+    const rawByPlannedIndex: (readonly RankedTextHit[])[] = [...initialBatches];
+    const finalKByPlannedIndex: number[] = planned.map((entry) => entry.initialK);
+    const inScopeByPlannedIndex: RankedTextHit[][] = planned.map((entry, plannedIndex) =>
+      filterInScope(rawByPlannedIndex[plannedIndex]!, entry.initialK, entry.candidateExtractionSet)
+    );
+
+    const retryPlannedIndices: number[] = [];
+    for (let plannedIndex = 0; plannedIndex < planned.length; plannedIndex += 1) {
+      const entry = planned[plannedIndex]!;
+      const raw = rawByPlannedIndex[plannedIndex]!;
+      const inScope = inScopeByPlannedIndex[plannedIndex]!;
+      if (inScope.length <= entry.query.limit && raw.length >= entry.initialK && entry.initialK < HELIX_TEXT_SEARCH_LIMIT) {
+        retryPlannedIndices.push(plannedIndex);
+      }
+    }
+    if (retryPlannedIndices.length > 0) {
+      const retryBatches = await runChunkedTextSearchBatches(
+        scope.client,
+        scope.databaseName,
+        retryPlannedIndices.map((plannedIndex) => ({ text: planned[plannedIndex]!.query.text, k: HELIX_TEXT_SEARCH_LIMIT }))
+      );
+      for (let retryOffset = 0; retryOffset < retryPlannedIndices.length; retryOffset += 1) {
+        const plannedIndex = retryPlannedIndices[retryOffset]!;
+        const entry = planned[plannedIndex]!;
+        const retryRaw = retryBatches[retryOffset]!;
+        rawByPlannedIndex[plannedIndex] = retryRaw;
+        finalKByPlannedIndex[plannedIndex] = HELIX_TEXT_SEARCH_LIMIT;
+        inScopeByPlannedIndex[plannedIndex] = filterInScope(retryRaw, HELIX_TEXT_SEARCH_LIMIT, entry.candidateExtractionSet);
+      }
+    }
+
+    const skipCredential = scope.skipCredentialShapedExtractions === true;
+    for (let plannedIndex = 0; plannedIndex < planned.length; plannedIndex += 1) {
+      const { index, query } = planned[plannedIndex]!;
+      const inScope = inScopeByPlannedIndex[plannedIndex]!;
+      const raw = rawByPlannedIndex[plannedIndex]!;
+      const finalK = finalKByPlannedIndex[plannedIndex]!;
       const hits: InvestigativePassageHit[] = [];
       let omitted = false;
-      for (const { node, score } of ranked) {
+      for (const { node, score } of inScope) {
         const { evidenceId, sourceId, contentHash, extractionId, extractionContentHash, authorityId, passageIndex, locator } = node.properties;
         const original = typeof evidenceId === "string" ? originals.get(evidenceId) : undefined;
         const extraction = typeof evidenceId === "string" ? latest.get(evidenceId) : undefined;
@@ -243,9 +543,12 @@ export async function searchInvestigativePassagesBatch(
         const passage = artifact.passages[passageIndex];
         if (!passage || artifact.evidenceId !== evidenceId || artifact.extractionId !== extractionId ||
             artifact.sourceContentHash !== contentHash || JSON.stringify(passage.locator) !== locator ||
-            passage.text !== node.properties.text || textHasCredential ||
-            containsCredentialShapedEvidenceText(passage.text))
+            passage.text !== node.properties.text)
           throw new Error("Helix passage does not match a safe canonical passage.");
+        if (textHasCredential || containsCredentialShapedEvidenceText(passage.text)) {
+          if (skipCredential) continue;
+          throw new Error("Helix passage does not match a safe canonical passage.");
+        }
         if (passage.text.length > 2_000) {
           omitted = true;
           continue;
@@ -255,11 +558,10 @@ export async function searchInvestigativePassagesBatch(
           quote: passage.text, locator: structuredClone(passage.locator), sourceEventIds: [original.id, extraction.id]
         });
       }
-      return { hits, truncated: omitted };
-    };
-    const results: InvestigativePassageSearchResult[] = [];
-    for (let index = 0; index < normalized.length; index += passageBatchConcurrency) {
-      results.push(...await Promise.all(normalized.slice(index, index + passageBatchConcurrency).map(runQuery)));
+      results[index] = {
+        hits,
+        truncated: omitted || (raw.length >= finalK && finalK === HELIX_TEXT_SEARCH_LIMIT)
+      };
     }
     return results;
   });
@@ -281,7 +583,7 @@ export async function findCrossAgencyBridges(scope: InvestigativeReadScope, quer
   if (!kinds.length || kinds.some(kind => !bridgeKinds.includes(kind)) ||
       (query.value !== undefined && (query.value.length > 200 || kinds.some(kind => !normalizeBridgeValue(kind, query.value!)))))
     throw new Error("Invalid bridge query.");
-  return currentRead(scope, async (events, graph) => {
+  return currentRead(scope, async (events, graph, eventIndex) => {
     const cursorScope = sha256ContentHash(JSON.stringify([
       scope.workspaceId, scope.databaseName, ledgerWatermarkFromEvents(events),
       scope.evidenceIds, kinds, query.value, query.acceptedOnly === true
@@ -290,7 +592,7 @@ export async function findCrossAgencyBridges(scope: InvestigativeReadScope, quer
     if (query.cursor !== undefined && (!Number.isSafeInteger(offset) || offset < 1 ||
         query.cursor !== `${cursorScope}/${offset}`))
       throw new Error("Invalid or stale bridge cursor.");
-    const knowledge = buildGraphProjection(events).knowledge;
+    const knowledge = eventIndex.getKnowledge();
     const eligibleAuthorities = knowledge.proposals.flatMap(proposal => {
       if (proposal.workspaceId !== scope.workspaceId || proposal.evidence.some(citation => graph.hidden.has(citation.evidenceId))) return [];
       if (scope.evidenceIds && proposal.evidence.some(citation => !scope.evidenceIds!.includes(citation.evidenceId))) return [];
@@ -309,7 +611,7 @@ export async function findCrossAgencyBridges(scope: InvestigativeReadScope, quer
     const matches = kinds.map(kind => query.value === undefined ? Predicate.eq("kind", kind) : Predicate.and([
       Predicate.eq("kind", kind), Predicate.eq("normalizedValue", normalizeBridgeValue(kind, query.value))
     ]));
-    const verify = bridgeVerifier(scope, events, graph.hidden, knowledge);
+    const verify = bridgeVerifier(scope, events, graph.hidden, knowledge, eventIndex);
     const groups = new Map<string, { kind: BridgeKind; normalizedValue: string; sources: BridgeSource[] }>();
     if (eligibleAuthorities.length) {
       const candidates = graph.start(investigativeBridgeLabel)
@@ -371,8 +673,13 @@ function rankBridgeReviews(hits: readonly { kind: BridgeKind; normalizedValue: s
   return [...reviews.values()].sort((a, b) => b.score - a.score);
 }
 
-function bridgeVerifier(scope: InvestigativeReadScope, events: readonly KnowledgeEvent[], hidden: ReadonlySet<string>,
-  knowledge: ReturnType<typeof buildGraphProjection>["knowledge"]) {
+function bridgeVerifier(
+  scope: InvestigativeReadScope,
+  events: readonly KnowledgeEvent[],
+  hidden: ReadonlySet<string>,
+  knowledge: ReturnType<typeof buildGraphProjection>["knowledge"],
+  eventIndex: InvestigativeEventIndex
+) {
   const proposals = new Map(knowledge.proposals.map(item => [item.assertionId, item]));
   const bindings = new Map(knowledge.bindings.map(item => [item.mentionId, item]));
   const originals = new Map<string, Extract<KnowledgeEvent, { type: "evidence.ingested" }>>();
@@ -408,6 +715,8 @@ function bridgeVerifier(scope: InvestigativeReadScope, events: readonly Knowledg
     if (event.type === "ingestion.parse.failed")
       extractions.delete(JSON.stringify([event.payload.evidenceId, event.payload.parseJobId]));
   }
+  const reads = canonicalCitationReads(scope, "Helix bridge citation bytes do not match canonical hashes.");
+  const skipCredential = scope.skipCredentialShapedExtractions === true;
   return async (row: StoredHelixNode, remainingSources: number) => {
     const p = row.properties;
     const proposal = typeof p.assertionId === "string" ? proposals.get(p.assertionId) : undefined;
@@ -430,7 +739,7 @@ function bridgeVerifier(scope: InvestigativeReadScope, events: readonly Knowledg
       throw new Error("Helix bridge citation does not match ledger authority.");
     if (hidden.has(citation.evidenceId)) return undefined;
     const value = bridgeValue(proposal, p.role, citation, index,
-      acceptanceId !== undefined && usesUSDateOrder(events, proposal.workspaceId, acceptanceId));
+      acceptanceId !== undefined && eventIndex.usesUSDateOrder(proposal.workspaceId, acceptanceId));
     if (!value || p.kind !== value.kind || p.normalizedValue !== normalizeBridgeValue(value.kind, value.value))
       throw new Error("Helix bridge value is not grounded by its citation.");
     const production = productions.get(citation.evidenceId)?.get(citation.sourceContentHash);
@@ -450,20 +759,25 @@ function bridgeVerifier(scope: InvestigativeReadScope, events: readonly Knowledg
     const { sourceContentHash, extractionContentHash } = citation;
     if (!isValidContentHash(sourceContentHash) || !isValidContentHash(extractionContentHash))
       throw new Error("Invalid bridge citation hash.");
-    const [originalBytes, derivativeBytes] = await Promise.all([
-      scope.blobStore.get(sourceContentHash), scope.derivativeStore.get(extractionContentHash)
+    const [sourceOk, canonical] = await Promise.all([
+      reads.sourceMatches(sourceContentHash), reads.extraction(extractionContentHash)
     ]);
-    if (sha256ContentHash(originalBytes) !== citation.sourceContentHash ||
-        sha256ContentHash(derivativeBytes) !== citation.extractionContentHash)
+    if (!sourceOk)
       throw new Error("Helix bridge citation bytes do not match canonical hashes.");
-    const artifact = extractionArtifactSchema.parse(JSON.parse(derivativeBytes.toString("utf8")));
-    if (containsCredentialShapedEvidenceText(artifact.text))
+    const { artifact, textHasCredential } = canonical;
+    if (textHasCredential) {
+      if (skipCredential) return undefined;
       throw new Error("Helix bridge content requires credential-risk review.");
+    }
     const passage = artifact.passages[citation.passageIndex];
     if (artifact.evidenceId !== citation.evidenceId || artifact.sourceContentHash !== citation.sourceContentHash ||
         artifact.extractionId !== citation.extractionId || !passage || !passage.text.includes(citation.quote) ||
         JSON.stringify(passage.locator) !== JSON.stringify(citation.locator))
       throw new Error("Helix bridge quote and locator do not match the canonical passage.");
+    if (containsCredentialShapedEvidenceText(passage.text)) {
+      if (skipCredential) return undefined;
+      throw new Error("Helix bridge content requires credential-risk review.");
+    }
     const mentionId = value.kind !== "date" ? proposal.mentionId ?? null : null;
     const binding = mentionId === null ? undefined : bindings.get(mentionId);
     const sources = producers.map((producer): BridgeSource => ({
@@ -518,53 +832,34 @@ const neighborhoodProperties = new Set([
   "extractionId", "passageIndex", "mediaType"
 ]);
 
-interface CanonicalExtraction {
-  readonly artifact: ExtractionArtifact;
-  readonly textHasCredential: boolean;
-}
-
 interface CanonicalCitationReads {
   sourceMatches(contentHash: ContentHash): Promise<boolean>;
-  extraction(extractionContentHash: ContentHash): Promise<CanonicalExtraction>;
+  extraction(extractionContentHash: ContentHash): Promise<VerifiedExtractionEntry>;
 }
 
 function canonicalCitationReads(
   scope: InvestigativeReadScope,
   extractionHashError = "Neighborhood extraction hash changed."
 ): CanonicalCitationReads {
-  const sources = new Map<ContentHash, Promise<boolean>>();
-  const extractions = new Map<ContentHash, Promise<CanonicalExtraction>>();
+  const cache = scope.extractionCache ?? scope.readSnapshot?.extractionCache ?? createVerifiedExtractionCache();
   return {
     sourceMatches(contentHash) {
-      let matches = sources.get(contentHash);
-      if (matches === undefined) {
-        matches = scope.blobStore.get(contentHash).then(bytes => sha256ContentHash(bytes) === contentHash);
-        sources.set(contentHash, matches);
-      }
-      return matches;
+      return cache.sourceMatches(contentHash, hash => scope.blobStore.get(hash));
     },
     extraction(extractionContentHash) {
-      let extraction = extractions.get(extractionContentHash);
-      if (extraction === undefined) {
-        extraction = scope.derivativeStore.get(extractionContentHash).then(bytes => {
-          if (sha256ContentHash(bytes) !== extractionContentHash) throw new Error(extractionHashError);
-          const artifact = extractionArtifactSchema.parse(JSON.parse(bytes.toString("utf8")));
-          return { artifact, textHasCredential: containsCredentialShapedEvidenceText(artifact.text) };
-        });
-        extractions.set(extractionContentHash, extraction);
-      }
-      return extraction;
+      return cache.getExtraction(extractionContentHash, hash => scope.derivativeStore.get(hash), extractionHashError);
     }
   };
 }
 
-async function verifyNeighborhoodReference(scope: InvestigativeReadScope, events: readonly KnowledgeEvent[], ref: KnowledgeCitation,
-  reads: CanonicalCitationReads) {
-  const original = events.find(event => event.type === "evidence.ingested" &&
-    event.payload.evidenceId === ref.evidenceId && event.payload.contentHash === ref.sourceContentHash);
-  const parse = events.find(event => event.type === "ingestion.parse.completed" &&
-    event.payload.evidenceId === ref.evidenceId && event.payload.parseJobId === ref.extractionId &&
-    event.payload.outputHash === ref.extractionContentHash && event.payload.outputMediaType === extractionMediaType);
+async function verifyNeighborhoodReference(
+  scope: InvestigativeReadScope,
+  eventIndex: InvestigativeEventIndex,
+  ref: KnowledgeCitation,
+  reads: CanonicalCitationReads
+): Promise<readonly string[] | undefined> {
+  const original = eventIndex.ingestedByEvidenceAndHash.get(`${ref.evidenceId}\0${ref.sourceContentHash}`);
+  const parse = eventIndex.parseCompletedByKey.get(`${ref.evidenceId}\0${ref.extractionId}\0${ref.extractionContentHash}`);
   if (!original || !parse || ref.provenanceEventIds.length !== 2 ||
       !ref.provenanceEventIds.includes(original.id) || !ref.provenanceEventIds.includes(parse.id) ||
       !isValidContentHash(ref.extractionContentHash))
@@ -573,24 +868,31 @@ async function verifyNeighborhoodReference(scope: InvestigativeReadScope, events
   const passage = artifact.passages[ref.passageIndex];
   if (!passage || artifact.evidenceId !== ref.evidenceId || artifact.sourceContentHash !== ref.sourceContentHash ||
       artifact.extractionId !== ref.extractionId || !isDeepStrictEqual(passage.locator, ref.locator) ||
-      !passage.text.includes(ref.quote) || textHasCredential ||
-      containsCredentialShapedEvidenceText(passage.text))
+      !passage.text.includes(ref.quote))
     throw new Error("Neighborhood citation does not match a safe canonical passage.");
+  if (textHasCredential || containsCredentialShapedEvidenceText(passage.text)) {
+    if (scope.skipCredentialShapedExtractions === true) return undefined;
+    throw new Error("Neighborhood citation does not match a safe canonical passage.");
+  }
   return [original.id, parse.id];
 }
 
-async function citeNeighborhoodNode(scope: InvestigativeReadScope, events: readonly KnowledgeEvent[],
-  row: StoredHelixNode, hidden: ReadonlySet<string>, reads: CanonicalCitationReads) {
+async function citeNeighborhoodNode(
+  scope: InvestigativeReadScope,
+  eventIndex: InvestigativeEventIndex,
+  row: StoredHelixNode,
+  hidden: ReadonlySet<string>,
+  reads: CanonicalCitationReads
+) {
   const { sourceId, contentHash, authorityId, sourceEventId, locator } = row.properties;
-  const authority = events.find(event => event.id === authorityId);
+  const authority = typeof authorityId === "string" ? eventIndex.byId.get(authorityId) : undefined;
   if (!authority || typeof sourceId !== "string" || (sourceEventId !== undefined && sourceEventId !== authorityId))
     throw new Error("Neighborhood node has no ledger authority.");
   let citation: NeighborhoodCitation;
   let quote: string | undefined;
   let citedEvents: readonly string[] = [];
   if (typeof contentHash === "string" && isValidContentHash(contentHash)) {
-    const original = events.find(event => event.type === "evidence.ingested" &&
-      event.payload.evidenceId === sourceId && event.payload.contentHash === contentHash);
+    const original = eventIndex.ingestedByEvidenceAndHash.get(`${sourceId}\0${contentHash}`);
     if (!original || hidden.has(sourceId) || !await reads.sourceMatches(contentHash))
       throw new Error("Neighborhood evidence does not match the ledger.");
     let verifiedLocator: KnowledgeCitation["locator"] | undefined;
@@ -606,24 +908,29 @@ async function citeNeighborhoodNode(scope: InvestigativeReadScope, events: reado
       const { artifact, textHasCredential } = await reads.extraction(extractionContentHash);
       const passage = artifact.passages[passageIndex];
       if (!passage || artifact.evidenceId !== sourceId || artifact.sourceContentHash !== contentHash ||
-          artifact.extractionId !== extractionId || JSON.stringify(passage.locator) !== locator ||
-          textHasCredential || containsCredentialShapedEvidenceText(passage.text))
+          artifact.extractionId !== extractionId || JSON.stringify(passage.locator) !== locator)
         throw new Error("Neighborhood passage locator does not match the extraction.");
+      if (textHasCredential || containsCredentialShapedEvidenceText(passage.text)) {
+        if (scope.skipCredentialShapedExtractions === true) return undefined;
+        throw new Error("Neighborhood passage locator does not match the extraction.");
+      }
       verifiedLocator = structuredClone(passage.locator);
       if (passage.text.length <= 2_000 && !containsCredentialShapedEvidenceText(passage.text))
         quote = passage.text;
     } else if (row.label === "Date") {
-      const proposal = buildGraphProjection(events).knowledge.proposals.find(item =>
-        item.workspaceId === scope.workspaceId && item.reviewState === "accepted" &&
-        item.history.findLast(entry => entry.action === "accept")?.eventId === authorityId);
+      const proposal = typeof authorityId === "string"
+        ? eventIndex.getAcceptedDateProposal(scope.workspaceId, authorityId)
+        : undefined;
       const date = row.properties.date;
       const role = row.properties.role;
       const supporting = proposal?.evidence.find((item, index) => typeof role === "string" && typeof date === "string" &&
         item.evidenceId === sourceId && item.sourceContentHash === contentHash && JSON.stringify(item.locator) === locator &&
-        bridgeValue(proposal, role, item, index, usesUSDateOrder(events, scope.workspaceId, authority.id))?.value === date);
+        bridgeValue(proposal, role, item, index, eventIndex.usesUSDateOrder(scope.workspaceId, authority.id))?.value === date);
       if (!proposal || !supporting || row.stableKey !== `date:${proposal.assertionId}:${role}`)
         throw new Error("Neighborhood date does not match an accepted cited date.");
-      citedEvents = [proposal.proposalEventId, ...await verifyNeighborhoodReference(scope, events, supporting, reads)];
+      const verifiedRef = await verifyNeighborhoodReference(scope, eventIndex, supporting, reads);
+      if (verifiedRef === undefined) return undefined;
+      citedEvents = [proposal.proposalEventId, ...verifiedRef];
       verifiedLocator = supporting.locator;
       if (supporting.quote.length <= 2_000 && !containsCredentialShapedEvidenceText(supporting.quote))
         quote = supporting.quote;
@@ -662,7 +969,7 @@ export async function readInvestigativeNeighborhood(scope: InvestigativeReadScop
     from = hop.toLabel;
   }
   const readsAssertionNodes = query.start.label === "Assertion" || query.hops.some(hop => hop.toLabel === "Assertion");
-  return currentRead(scope, async (events, graph) => {
+  return currentRead(scope, async (_events, graph, eventIndex) => {
     const evidenceIds = scope.evidenceIds === undefined ? undefined : new Set(scope.evidenceIds);
     if (evidenceIds?.size === 0) return { layers: query.hops.map(() => []), truncated: false };
     const evidence = evidenceIds && Predicate.isIn("sourceId", [...evidenceIds]);
@@ -688,7 +995,8 @@ export async function readInvestigativeNeighborhood(scope: InvestigativeReadScop
       if (evidenceIds && rows.some(row => typeof row.properties.sourceId !== "string" || !evidenceIds.has(row.properties.sourceId)))
         throw new Error("Helix neighborhood result is outside the selected evidence.");
       truncated ||= rows.length > limit;
-      return Promise.all(rows.slice(0, limit).map(row => citeNeighborhoodNode(scope, events, row, graph.hidden, reads)));
+      const cited = await Promise.all(rows.slice(0, limit).map(row => citeNeighborhoodNode(scope, eventIndex, row, graph.hidden, reads)));
+      return cited.filter((item): item is NonNullable<typeof item> => item !== undefined);
     }));
     return { layers, truncated };
   }, { readsAssertionNodes });
@@ -727,6 +1035,7 @@ export async function compareInvestigativeTabularSnapshots(scope: InvestigativeR
     const rows = decode(await scope.client.executeRead(batch), "snapshots", scope, "ExtractionRecord", rowBudget + 1);
     if (rows.length > rowBudget || rows.some(row => !ids.some(id => row.properties.evidenceId === id)))
       throw new Error("Invalid bounded workbook snapshot result.");
+    const reads = canonicalCitationReads(scope, "Workbook bytes do not match canonical hashes.");
     const load = async (evidenceId: string, sheet: string, headerRow: number, expectedExtractionId?: string) => {
       const original = events.findLast(event => event.type === "evidence.ingested" && event.payload.evidenceId === evidenceId);
       const terminal = new Map<string, Extract<KnowledgeEvent, { type: "ingestion.parse.completed" }>>();
@@ -750,12 +1059,13 @@ export async function compareInvestigativeTabularSnapshots(scope: InvestigativeR
           node.authorityId !== extraction.id || node.extractionId !== extractionId || node.contentHash !== contentHash ||
           node.extractionHash !== extractionHash || !isValidContentHash(contentHash) || !isValidContentHash(extractionHash))
         throw new Error("Helix workbook snapshot does not match canonical provenance.");
-      const [bytes, derivative] = await Promise.all([scope.blobStore.get(contentHash), scope.derivativeStore.get(extractionHash)]);
-      if (sha256ContentHash(bytes) !== contentHash || sha256ContentHash(derivative) !== extractionHash)
-        throw new Error("Workbook bytes do not match canonical hashes.");
-      const artifact = extractionArtifactSchema.parse(JSON.parse(derivative.toString("utf8")));
+      const [sourceOk, canonical] = await Promise.all([
+        reads.sourceMatches(contentHash), reads.extraction(extractionHash)
+      ]);
+      if (!sourceOk) throw new Error("Workbook bytes do not match canonical hashes.");
+      const { artifact, textHasCredential } = canonical;
       if (artifact.evidenceId !== evidenceId || artifact.extractionId !== extractionId ||
-          artifact.sourceContentHash !== contentHash || containsCredentialShapedEvidenceText(artifact.text))
+          artifact.sourceContentHash !== contentHash || textHasCredential)
         throw new Error("Workbook does not match a safe canonical extraction.");
       const table = tabularSheetFromArtifact(artifact, sheet, headerRow);
       if (query.keyColumns.some(column => column < table.columnStart || column > table.columnEnd))
@@ -836,7 +1146,7 @@ export async function findInvestigativeGaps(scope: InvestigativeReadScope, query
 
 async function findDocumentaryGaps(scope: InvestigativeReadScope,
   kind: "roster-agency-without-production" | "agreement-without-invoice" | "county-na-blindspots", limit: number) {
-  return currentRead(scope, async (events, graph) => {
+  return currentRead(scope, async (events, graph, eventIndex) => {
     if (scope.evidenceIds?.length === 0) return { gaps: [], truncated: false };
     const withinEvidence = (nodes: Nodes) => scope.evidenceIds
       ? nodes.where(Predicate.isIn("sourceId", [...scope.evidenceIds])) : nodes;
@@ -877,13 +1187,14 @@ async function findDocumentaryGaps(scope: InvestigativeReadScope,
           throw new Error("Helix producer does not match the ledger.");
         return normalizeBridgeValue("organization", name);
       }));
-    const knowledge = kind === "county-na-blindspots" ? undefined : buildGraphProjection(events).knowledge;
+    const knowledge = kind === "county-na-blindspots" ? undefined : eventIndex.getKnowledge();
     const gaps = [];
     const reads = canonicalCitationReads(scope);
     for (const row of rows.slice(0, rowBudget)) {
       if (scope.evidenceIds && !scope.evidenceIds.some(id => row.properties.sourceId === id))
         throw new Error("Helix gap is outside the selected evidence.");
-      const cited = await citeNeighborhoodNode(scope, events, row, graph.hidden, reads);
+      const cited = await citeNeighborhoodNode(scope, eventIndex, row, graph.hidden, reads);
+      if (cited === undefined) continue;
       const { citation } = cited;
       const { evidenceId, contentHash, sourceEventIds } = citation;
       if (!evidenceId || !contentHash) throw new Error("Helix gap has no evidence citation.");
@@ -909,7 +1220,8 @@ async function findDocumentaryGaps(scope: InvestigativeReadScope,
         if (!proposal || !ref || proposal.value.type !== "string") continue;
         if (kind === "roster-agency-without-production" &&
             producerNames.has(normalizeBridgeValue("organization", proposal.value.value))) continue;
-        const supporting = await verifyNeighborhoodReference(scope, events, ref, reads);
+        const supporting = await verifyNeighborhoodReference(scope, eventIndex, ref, reads);
+        if (supporting === undefined) continue;
         locator = ref.locator;
         quote = ref.quote;
         if (quote.length > 2_000 || containsCredentialShapedEvidenceText(quote)) continue;

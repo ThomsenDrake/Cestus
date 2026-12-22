@@ -7,7 +7,17 @@ import { InMemoryEventLedger } from "../src/event-ledger.js";
 import { extractionArtifactSchema, extractionMediaType, localExtractorIdentity } from "../src/extraction-contracts.js";
 import { CESTUS_PASSAGE_TEXT_INDEX, planHelixReplayFromLedger, rebuildHelixFromLedger } from "../src/helix-adapter.js";
 import { investigativeProjectionKey, investigativeProjectionLabel } from "../src/helix-bridge.js";
-import { compareInvestigativeTabularSnapshots, findCrossAgencyBridges, findInvestigativeGaps, readInvestigativeNeighborhood, searchInvestigativePassages, searchInvestigativePassagesBatch } from "../src/helix-investigation.js";
+import {
+  beginInvestigativeReadSnapshot,
+  compareInvestigativeTabularSnapshots,
+  findCrossAgencyBridges,
+  findInvestigativeGaps,
+  readInvestigativeNeighborhood,
+  searchInvestigativePassages,
+  searchInvestigativePassagesBatch,
+  verifyInvestigativeReadSnapshot
+} from "../src/helix-investigation.js";
+import { createVerifiedExtractionCache } from "../src/verified-extraction-cache.js";
 import { queryHelixPassages, queryHelixPassagesByBm25 } from "../src/helix-text-query.js";
 import { ledgerWatermarkFromEvents } from "../src/helix-watermark.js";
 import { investigationVocabulary, type KnowledgeCitation, type KnowledgeProposal } from "../src/knowledge-contracts.js";
@@ -661,9 +671,11 @@ it("batches passage searches under one watermark read with shared extraction ver
   const executeRead = vi.fn()
     .mockResolvedValueOnce(watermark)
     .mockResolvedValueOnce(marker)
-    .mockResolvedValueOnce({ passages: [rosterRow(0, 4), rosterRow(1, 3), rosterRow(2, 2)] })
-    .mockResolvedValueOnce({ passages: [rosterRow(3, 5), rosterRow(4, 4)] })
-    .mockResolvedValueOnce({ passages: [memoRow(0, 6), memoRow(1, 5)] })
+    .mockResolvedValueOnce({
+      passages_0: [rosterRow(0, 4), rosterRow(1, 3), rosterRow(2, 2)],
+      passages_1: [memoRow(0, 9), rosterRow(3, 5), rosterRow(4, 4)],
+      passages_2: [rosterRow(0, 9), memoRow(0, 6), memoRow(1, 5)]
+    })
     .mockResolvedValueOnce(watermark);
   const scope = {
     databaseName: workspaceId, workspaceId,
@@ -692,7 +704,11 @@ it("batches passage searches under one watermark read with shared extraction ver
     { passageId: "passage:ev_memo:parse_memo:1", evidenceId: "ev_memo", sourceEventIds: [memoIngested.id, memoParsed.id] }
   ]);
   expect(results[0]!.hits[0]!.sourceEventIds).toEqual([rosterIngested.id, rosterParsed.id]);
-  expect(executeRead).toHaveBeenCalledTimes(6);
+  expect(executeRead).toHaveBeenCalledTimes(4);
+  const passageBatchJson = (executeRead.mock.calls[2]![0] as Parameters<HelixClient["executeRead"]>[0]).toQueryJson();
+  expect(passageBatchJson).toContain("text_search_nodes");
+  expect(passageBatchJson).not.toContain("nodes_where");
+  expect(passageBatchJson).not.toContain("is_in");
   expect(reads).toEqual({ blob: 2, derivative: 2, ledger: 2 });
 
   const tamperedScope = {
@@ -704,7 +720,7 @@ it("batches passage searches under one watermark read with shared extraction ver
   const mismatchedRead = vi.fn()
     .mockResolvedValueOnce(watermark)
     .mockResolvedValueOnce(marker)
-    .mockResolvedValueOnce({ passages: [rosterRow(0, 4)] });
+    .mockResolvedValueOnce({ passages: [{ ...memoRow(0, 4), evidenceId: "ev_roster" }] });
   await expect(searchInvestigativePassagesBatch(tamperedScope, [
     { text: "IGSA-24-0117", evidenceId: "ev_memo", limit: 2 }
   ])).rejects.toThrow("no current selected evidence provenance");
@@ -727,6 +743,430 @@ it("batches passage searches under one watermark read with shared extraction ver
     .rejects.toThrow("bounded selected evidence scope");
   await expect(searchInvestigativePassagesBatch(scope, Array.from({ length: 129 }, () => ({ text: "roster", limit: 1 }))))
     .rejects.toThrow("exceeds the query limit");
+});
+
+it("packs 25 BM25 queries into <= ceil(25/12) ReadBatch RPCs, post-filters superseded extractions, and retries starved single-doc queries", async () => {
+  const ledger = new InMemoryEventLedger();
+  const records = new Map<ContentHash, Buffer>();
+  const store = (buf: Buffer) => {
+    const hash = sha256ContentHash(buf);
+    records.set(hash, buf);
+    return hash;
+  };
+  const rosterSourceHash = store(Buffer.from("Synthetic roster row 0\nSynthetic roster row 1"));
+  const memoSourceHash = store(Buffer.from("Synthetic memo paragraph for single doc query"));
+  const oldExtractionHash = store(Buffer.from(JSON.stringify(extractionArtifactSchema.parse({
+    schemaVersion: "evidence-extraction.v1",
+    extractionId: "parse_memo_old",
+    evidenceId: "ev_memo",
+    sourceContentHash: memoSourceHash,
+    extractor: localExtractorIdentity,
+    format: "text",
+    text: "Synthetic memo superseded",
+    passages: [{
+      text: "Synthetic memo superseded",
+      locator: { kind: "text", block: 1, start: 0, end: 25 }
+    }]
+  }))));
+  const memoExtractionHash = store(Buffer.from(JSON.stringify(extractionArtifactSchema.parse({
+    schemaVersion: "evidence-extraction.v1",
+    extractionId: "parse_memo_new",
+    evidenceId: "ev_memo",
+    sourceContentHash: memoSourceHash,
+    extractor: localExtractorIdentity,
+    format: "text",
+    text: "Synthetic memo paragraph for single doc query",
+    passages: [{
+      text: "Synthetic memo paragraph for single doc query",
+      locator: { kind: "text", block: 1, start: 0, end: 45 }
+    }]
+  }))));
+  const rosterExtractionHash = store(Buffer.from(JSON.stringify(extractionArtifactSchema.parse({
+    schemaVersion: "evidence-extraction.v1",
+    extractionId: "parse_roster",
+    evidenceId: "ev_roster",
+    sourceContentHash: rosterSourceHash,
+    extractor: localExtractorIdentity,
+    format: "text",
+    text: "Synthetic roster row 0",
+    passages: [{
+      text: "Synthetic roster row 0",
+      locator: { kind: "text", block: 1, start: 0, end: 22 }
+    }]
+  }))));
+
+  await ledger.append({
+    type: "evidence.ingested",
+    version: 1,
+    streamId: "ev_roster",
+    context,
+    payload: {
+      evidenceId: "ev_roster",
+      source: { kind: "file", label: "roster.txt" },
+      contentHash: rosterSourceHash,
+      mediaType: "text/plain",
+      sizeBytes: 45
+    }
+  });
+  await ledger.append({
+    type: "evidence.ingested",
+    version: 1,
+    streamId: "ev_memo",
+    context,
+    payload: {
+      evidenceId: "ev_memo",
+      source: { kind: "file", label: "memo.txt" },
+      contentHash: memoSourceHash,
+      mediaType: "text/plain",
+      sizeBytes: 45
+    }
+  });
+  const rosterParsed = await ledger.append({
+    type: "ingestion.parse.completed",
+    version: 1,
+    streamId: "parse_roster",
+    context,
+    payload: {
+      sourceCollectionId: "src_batch",
+      importBatchId: "imp_batch",
+      evidenceId: "ev_roster",
+      parseJobId: "parse_roster",
+      lane: "local",
+      parser: localExtractorIdentity,
+      outputHash: rosterExtractionHash,
+      outputMediaType: extractionMediaType,
+      completedAt: context.occurredAt
+    }
+  });
+  const memoOldParsed = await ledger.append({
+    type: "ingestion.parse.completed",
+    version: 1,
+    streamId: "parse_memo_old",
+    context,
+    payload: {
+      sourceCollectionId: "src_batch",
+      importBatchId: "imp_batch",
+      evidenceId: "ev_memo",
+      parseJobId: "parse_memo_old",
+      lane: "local",
+      parser: localExtractorIdentity,
+      outputHash: oldExtractionHash,
+      outputMediaType: extractionMediaType,
+      completedAt: context.occurredAt
+    }
+  });
+  const memoNewParsed = await ledger.append({
+    type: "ingestion.parse.completed",
+    version: 1,
+    streamId: "parse_memo_new",
+    context,
+    payload: {
+      sourceCollectionId: "src_batch",
+      importBatchId: "imp_batch",
+      evidenceId: "ev_memo",
+      parseJobId: "parse_memo_new",
+      lane: "local",
+      parser: localExtractorIdentity,
+      outputHash: memoExtractionHash,
+      outputMediaType: extractionMediaType,
+      completedAt: context.occurredAt
+    }
+  });
+
+  const events = await ledger.readAll();
+  const db = workspaceId;
+  const { revision, lastEventId, logDigest } = ledgerWatermarkFromEvents(events);
+  const watermark = {
+    nodes: [{
+      $label: WATERMARK_NODE_LABEL,
+      _db: db,
+      stableKey: "watermark:fixture",
+      revision,
+      lastAuthorityId: lastEventId,
+      logDigest,
+      sourceId: db,
+      sourceEventId: lastEventId,
+      authorityId: lastEventId
+    }]
+  };
+  const marker = {
+    marker: [{
+      $label: investigativeProjectionLabel,
+      _db: db,
+      stableKey: investigativeProjectionKey,
+      sourceId: db,
+      authorityId: events[0]!.id,
+      sourceEventId: events[0]!.id
+    }]
+  };
+  let bm25Rpcs = 0;
+  let retryRpcs = 0;
+
+  const rosterHit = (score: number) => ({
+    $id: "1",
+    $label: "Passage",
+    $score: score,
+    _db: db,
+    stableKey: "passage:ev_roster:parse_roster:0",
+    sourceId: "ev_roster",
+    evidenceId: "ev_roster",
+    extractionId: "parse_roster",
+    extractionContentHash: rosterExtractionHash,
+    authorityId: rosterParsed.id,
+    passageIndex: 0,
+    contentHash: rosterSourceHash,
+    locator: JSON.stringify({ kind: "text", block: 1, start: 0, end: 22 }),
+    text: "Synthetic roster row 0"
+  });
+  const supersededMemoHit = (index: number) => ({
+    $id: String(100 + index),
+    $label: "Passage",
+    $score: 9 - index * 0.001,
+    _db: db,
+    stableKey: `passage:ev_memo:parse_memo_old:${index}`,
+    sourceId: "ev_memo",
+    evidenceId: "ev_memo",
+    extractionId: "parse_memo_old",
+    extractionContentHash: oldExtractionHash,
+    authorityId: memoOldParsed.id,
+    passageIndex: index,
+    contentHash: memoSourceHash,
+    locator: JSON.stringify({ kind: "text", block: 1, start: 0, end: 25 }),
+    text: "Synthetic memo superseded"
+  });
+  const currentMemoHit = {
+    $id: "999",
+    $label: "Passage",
+    $score: 3.5,
+    _db: db,
+    stableKey: "passage:ev_memo:parse_memo_new:0",
+    sourceId: "ev_memo",
+    evidenceId: "ev_memo",
+    extractionId: "parse_memo_new",
+    extractionContentHash: memoExtractionHash,
+    authorityId: memoNewParsed.id,
+    passageIndex: 0,
+    contentHash: memoSourceHash,
+    locator: JSON.stringify({ kind: "text", block: 1, start: 0, end: 45 }),
+    text: "Synthetic memo paragraph for single doc query"
+  };
+
+  let readEventsCount = 0;
+  let watermarkReads = 0;
+  let derivativeReads = 0;
+
+  const client = {
+    async executeRead<R>(batch: Parameters<HelixClient["executeRead"]>[0]): Promise<R> {
+      const json = batch.toQueryJson();
+      if (json.includes(WATERMARK_NODE_LABEL)) {
+        watermarkReads += 1;
+        return watermark as R;
+      }
+      if (json.includes(investigativeProjectionLabel)) {
+        return marker as R;
+      }
+      expect(json).toContain("text_search_nodes");
+      expect(json).not.toContain("nodes_where");
+      expect(json).not.toContain("is_in");
+      const parsed = JSON.parse(json) as {
+        query?: {
+          read?: {
+            entries?: Array<{
+              query?: {
+                name?: string;
+                root?: unknown;
+              };
+            }>;
+          };
+        };
+      };
+      const findTextSearch = (node: unknown): Record<string, unknown> | undefined => {
+        if (!node || typeof node !== "object") return undefined;
+        if (Array.isArray(node)) {
+          for (const item of node) {
+            const hit = findTextSearch(item);
+            if (hit) return hit;
+          }
+          return undefined;
+        }
+        const rec = node as Record<string, unknown>;
+        if (rec.text_search_nodes && typeof rec.text_search_nodes === "object") {
+          return rec.text_search_nodes as Record<string, unknown>;
+        }
+        for (const value of Object.values(rec)) {
+          const hit = findTextSearch(value);
+          if (hit) return hit;
+        }
+        return undefined;
+      };
+      const entries = (parsed.query?.read?.entries ?? []).flatMap((entry) => {
+        const search = findTextSearch(entry.query?.root);
+        if (!search) return [];
+        const name = entry.query?.name ?? "passages";
+        const query = String((search.query_text as { value: { string: unknown } }).value.string);
+        const k = Number((search.k as { literal: unknown }).literal);
+        return [{ name, query, k }];
+      });
+      const isRetry = entries.some((entry) => entry.k === 800);
+      if (isRetry) {
+        retryRpcs += 1;
+      } else {
+        bm25Rpcs += 1;
+      }
+      const out: Record<string, unknown[]> = {};
+      for (const entry of entries) {
+        if (entry.query === "starved memo") {
+          out[entry.name] = entry.k < 800
+            ? Array.from({ length: entry.k }, (_, i) => supersededMemoHit(i))
+            : [supersededMemoHit(0), currentMemoHit];
+        } else {
+          out[entry.name] = [supersededMemoHit(0), rosterHit(4.2)];
+        }
+      }
+      return out as R;
+    }
+  };
+
+  const extractionCache = createVerifiedExtractionCache();
+  const baseScope = {
+    client,
+    databaseName: db,
+    workspaceId: db,
+    evidenceIds: ["ev_roster", "ev_memo"],
+    readEvents: async () => {
+      readEventsCount += 1;
+      return ledger.readAll();
+    },
+    blobStore: { get: async (hash: ContentHash) => records.get(hash)! },
+    derivativeStore: {
+      get: async (hash: ContentHash) => {
+        derivativeReads += 1;
+        return records.get(hash)!;
+      }
+    },
+    authorizeLocalRead: vi.fn(),
+    extractionCache
+  };
+
+  const snapshot = await beginInvestigativeReadSnapshot(baseScope);
+  const queries = [
+    ...Array.from({ length: 24 }, (_, idx) => ({ text: `roster query ${idx}`, limit: 1 })),
+    { text: "starved memo", evidenceId: "ev_memo", limit: 1 }
+  ];
+  const results = await searchInvestigativePassagesBatch({ ...baseScope, readSnapshot: snapshot }, queries);
+  await verifyInvestigativeReadSnapshot(baseScope, snapshot);
+
+  expect(bm25Rpcs).toBeLessThanOrEqual(Math.ceil(25 / 12));
+  expect(bm25Rpcs).toBe(3);
+  expect(retryRpcs).toBe(1);
+  expect(results).toHaveLength(25);
+  for (let i = 0; i < 24; i += 1) {
+    expect(results[i]!.hits.map((hit) => hit.passageId)).toEqual(["passage:ev_roster:parse_roster:0"]);
+  }
+  expect(results[24]!.hits.map((hit) => hit.passageId)).toEqual(["passage:ev_memo:parse_memo_new:0"]);
+  expect(readEventsCount).toBe(2);
+  expect(watermarkReads).toBe(2);
+  expect(derivativeReads).toBe(2);
+});
+
+it("memoizes bridgeVerifier extraction reads across multiple bridge rows citing the same extraction", async () => {
+  const input = await fixture();
+  const events = await input.ledger.readAll();
+  const db = workspaceId;
+  const { revision, lastEventId, logDigest } = ledgerWatermarkFromEvents(events);
+  const watermark = {
+    nodes: [{
+      $label: WATERMARK_NODE_LABEL,
+      _db: db,
+      stableKey: "watermark:fixture",
+      revision,
+      lastAuthorityId: lastEventId,
+      logDigest,
+      sourceId: db,
+      sourceEventId: lastEventId,
+      authorityId: lastEventId
+    }]
+  };
+  const marker = {
+    marker: [{
+      $label: investigativeProjectionLabel,
+      _db: db,
+      stableKey: investigativeProjectionKey,
+      sourceId: db,
+      authorityId: events[0]!.id,
+      sourceEventId: events[0]!.id
+    }]
+  };
+  const replay = new InMemoryHelixGraphTransport();
+  await rebuildHelixFromLedger({
+    ...input,
+    transport: replay,
+    databaseName: db,
+    events
+  });
+  const projectedBridges = (await replay.findNodesByLabel(db, "InvestigativeBridge"))
+    .map((node) => ({
+      $label: node.label,
+      _db: db,
+      stableKey: node.stableKey,
+      ...node.properties
+    }));
+
+  const derivativeReads = new Map<string, number>();
+  const extractionCache = createVerifiedExtractionCache();
+  let readEventsCount = 0;
+  let watermarkReads = 0;
+  const baseScope = {
+    client: {
+      async executeRead<R>(batch: Parameters<HelixClient["executeRead"]>[0]): Promise<R> {
+        const json = batch.toQueryJson();
+        if (json.includes(WATERMARK_NODE_LABEL)) {
+          watermarkReads += 1;
+          return watermark as R;
+        }
+        if (json.includes(investigativeProjectionLabel)) {
+          return marker as R;
+        }
+        return {
+          bridges: projectedBridges.filter(
+            (row) => {
+              const kind = (row as Record<string, unknown>).kind;
+              return kind === "person" || kind === "facility";
+            }
+          )
+        } as R;
+      }
+    },
+    databaseName: db,
+    workspaceId: db,
+    readEvents: async () => {
+      readEventsCount += 1;
+      return events;
+    },
+    blobStore: input.blobStore,
+    derivativeStore: {
+      get: async (hash: ContentHash) => {
+        derivativeReads.set(hash, (derivativeReads.get(hash) ?? 0) + 1);
+        return input.derivativeStore.get(hash);
+      }
+    },
+    authorizeLocalRead: vi.fn(),
+    extractionCache
+  };
+
+  const snapshot = await beginInvestigativeReadSnapshot(baseScope);
+  const res = await findCrossAgencyBridges(
+    { ...baseScope, readSnapshot: snapshot },
+    { kinds: ["person", "facility"] }
+  );
+  await verifyInvestigativeReadSnapshot(baseScope, snapshot);
+  expect(res.hits.length).toBe(2);
+  expect(readEventsCount).toBe(2);
+  expect(watermarkReads).toBe(2);
+  expect(derivativeReads.size).toBeGreaterThan(0);
+  for (const [, count] of derivativeReads) {
+    expect(count).toBe(1);
+  }
 });
 
 describe.runIf(Boolean(url))("Milestone 3 on pinned Helix", () => {
