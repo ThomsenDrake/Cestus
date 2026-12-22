@@ -1,4 +1,8 @@
 import { assertAgentSecretSafeText } from "../../agent/src/secret-safety.js";
+import {
+  productionSpecialistRendererMaterialFor,
+  type ProductionSpecialistRendererMaterial
+} from "../../agent/src/production-specialist-prompts.js";
 import { acceptedKnowledgeSource } from "../../ontology/src/accepted-knowledge-source.js";
 import { isUtf8 } from "node:buffer";
 import { createHash } from "node:crypto";
@@ -33,6 +37,8 @@ import {
   FakeModelProvider,
   runEvidenceTriageWorkflow,
   serializePromptArtifactEnvelope,
+  investigativeContextPackDefaultLimits,
+  isAgentSecretSafeText,
   serializeContextPackPayload,
   parseAuthorityBoundSpecialistHandoffManifest,
   parseLocalReportPacket,
@@ -42,10 +48,14 @@ import {
   type AgentReportPublicSafePreviewDto,
   type AgentContextPackJsonValue,
   type AcceptedGraphAssertionRow,
+  type AcceptedGraphEntityRow,
+  type AcceptedGraphRelationshipRow,
   type ContextPackRef,
   type GovernanceRestrictionRow,
+  type InvestigativeContextOmissionAggregate,
   type InvestigativeContextPackDependencies,
   type InvestigativeEvidenceRow,
+  type InvestigativeSelectionIncludedRef,
   type InvestigativeSelectionManifest,
   type InvestigativeSelectionManifestBody,
   type OperationalContextPackProvider,
@@ -82,7 +92,8 @@ import {
 } from "./mounted-model-input-restriction.js";
 import {
   hasWithheldModelInputPrefixSegment,
-  modelInputPrefixSegments
+  modelInputPrefixSegments,
+  modelInputRestrictedEvidenceIds
 } from "../../ontology/src/model-input-restriction.js";
 import { assertSourcedTurnCredentialSafe, createSourcedInvestigationTurnTransfer, sourcedTurnTransferToolId } from "../../agent/src/sourced-investigation-turn-transfer.js";
 import {
@@ -2692,6 +2703,7 @@ async function runMountedAdvisoryTaskInternal(
   const contextRegistry = createMountedEvidenceTriageContextRegistry({
     authority,
     taskId: input.taskId,
+    runType: input.runType,
     evidence,
     events: contextEvents,
     now: operationNow,
@@ -3341,6 +3353,7 @@ async function runMountedContradictionCloudTaskInternal(
       const contextRegistry = createMountedEvidenceTriageContextRegistry({
         authority,
         taskId: input.taskId,
+        runType: "contradiction-finder",
         evidence,
         events: contextEvents,
         now: operationNow,
@@ -3732,6 +3745,7 @@ export async function runMountedEvidenceTriageTask(
     const contextRegistry = createMountedEvidenceTriageContextRegistry({
       authority,
       taskId: input.taskId,
+      runType: "evidence-triage",
       evidence,
       events: contextEvents,
       graphFindings: graphContext?.findings,
@@ -5429,9 +5443,13 @@ async function seedContextProvenanceArtifacts(
       );
     }
     const items = plainRecord(payload?.items);
-    const assertions = Array.isArray(items?.assertions) ? items.assertions : [];
-    for (const assertion of assertions) {
-      const row = plainRecord(assertion);
+    const graphRows = [
+      ...(Array.isArray(items?.assertions) ? items.assertions : []),
+      ...(Array.isArray(items?.entities) ? items.entities : []),
+      ...(Array.isArray(items?.relationships) ? items.relationships : [])
+    ];
+    for (const item of graphRows) {
+      const row = plainRecord(item);
       if (row === undefined || typeof row.rowHash !== "string" || !isContentHash(row.rowHash) ||
         !(pack.ref.artifactHashes ?? []).includes(row.rowHash)) continue;
       const { rowHash, ...rowMaterial } = row;
@@ -7011,9 +7029,113 @@ function sourcedTurnMessagesContainWithheldPassage(
   return false;
 }
 
+function stableRenderedJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(stableRenderedJson).join(",")}]`;
+  if (value !== null && typeof value === "object") {
+    const object = value as Record<string, unknown>;
+    return `{${Object.keys(object).sort().map((key) => `${JSON.stringify(key)}:${stableRenderedJson(object[key])}`).join(",")}}`;
+  }
+  return JSON.stringify(value);
+}
+
+function renderPromptFieldValue(
+  value: unknown,
+  limits: ProductionSpecialistRendererMaterial["limits"]
+): string | undefined {
+  const truncate = (text: string) =>
+    text.length <= limits.maximumPayloadFieldTextCharacters
+      ? text
+      : `${text.slice(0, limits.maximumPayloadFieldTextCharacters)}${limits.truncationSuffix}`;
+  const escape = (renderedJson: string) =>
+    Object.entries(limits.promptControlLiteralEscapes).reduce(
+      (rendered, [literal, escapedLiteral]) => rendered.replaceAll(literal, escapedLiteral),
+      renderedJson
+    );
+  if (typeof value === "string") return escape(stableRenderedJson(truncate(value)));
+  if (typeof value === "number" || typeof value === "boolean") return stableRenderedJson(value);
+  if (!Array.isArray(value)) return undefined;
+  const boundedValues: Array<string | number | boolean> = [];
+  for (const item of value.slice(0, limits.maximumPayloadArrayItems)) {
+    if (typeof item === "string") boundedValues.push(truncate(item));
+    else if (typeof item === "number" || typeof item === "boolean") boundedValues.push(item);
+  }
+  return boundedValues.length === 0 ? undefined : escape(stableRenderedJson(boundedValues));
+}
+
+function renderedAcceptedGraphSectionBytes(
+  material: ProductionSpecialistRendererMaterial,
+  assertions: readonly AcceptedGraphAssertionRow[],
+  entities: readonly AcceptedGraphEntityRow[],
+  relationships: readonly AcceptedGraphRelationshipRow[]
+): number {
+  const { template, limits, fieldRules } = material;
+  const renderer = material.payloadRenderers["accepted-graph-projection.v1"];
+  const collections: readonly {
+    readonly label: string;
+    readonly fieldRule: keyof typeof fieldRules;
+    readonly rows: readonly Record<string, unknown>[];
+  }[] = [
+    {
+      label: "Accepted assertion",
+      fieldRule: "graphAssertion",
+      rows: [...assertions].sort((left, right) => left.assertionId.localeCompare(right.assertionId)) as unknown as readonly Record<string, unknown>[]
+    },
+    {
+      label: "Accepted entity",
+      fieldRule: "graphEntity",
+      rows: [...entities].sort((left, right) => left.entityId.localeCompare(right.entityId)) as unknown as readonly Record<string, unknown>[]
+    },
+    {
+      label: "Accepted relationship",
+      fieldRule: "graphRelationship",
+      rows: [...relationships].sort((left, right) => left.relationshipId.localeCompare(right.relationshipId)) as unknown as readonly Record<string, unknown>[]
+    }
+  ];
+  const renderedFields: string[] = [];
+  for (const collection of collections) {
+    const allowedFields = fieldRules[collection.fieldRule];
+    if (collection.rows.length === 0) {
+      renderedFields.push(limits.fieldLineFormat
+        .replace("{label}", collection.label)
+        .replace("{field}", "items")
+        .replace("{value}", "[]"));
+      continue;
+    }
+    const visible = collection.rows.slice(0, limits.maximumPayloadArrayItems);
+    for (let index = 0; index < visible.length; index += 1) {
+      const record = visible[index]!;
+      const label = `${collection.label} ${index + 1}`;
+      for (const field of allowedFields) {
+        const renderedValue = renderPromptFieldValue(record[field], limits);
+        if (renderedValue !== undefined) {
+          renderedFields.push(limits.fieldLineFormat
+            .replace("{label}", label)
+            .replace("{field}", field)
+            .replace("{value}", renderedValue));
+        }
+      }
+    }
+    const omitted = Math.max(0, collection.rows.length - limits.maximumPayloadArrayItems);
+    if (omitted > 0) {
+      renderedFields.push(limits.fieldLineFormat
+        .replace("{label}", collection.label)
+        .replace("{field}", "omittedItems")
+        .replace("{value}", String(omitted)));
+    }
+  }
+  const section = [
+    template.contextPackIdLine.replace("{contextPackId}", "accepted-graph-projection.v1"),
+    template.contentHashLine.replace("{contentHash}", `sha256:${"0".repeat(64)}`),
+    template.packLabelLine.replace("{packLabel}", renderer.label),
+    ...renderedFields
+  ].join(template.payloadSectionLineSeparator);
+  return Buffer.byteLength(section, "utf8");
+}
+
 function createMountedEvidenceTriageContextRegistry(input: {
   readonly authority: MountedTaskAuthority;
   readonly taskId: string;
+  readonly runType?: Parameters<typeof productionSpecialistRendererMaterialFor>[0] | undefined;
   readonly evidence: readonly EvidenceBinding[];
   readonly events: readonly KnowledgeEvent[];
   readonly now: () => string;
@@ -7038,16 +7160,45 @@ function createMountedEvidenceTriageContextRegistry(input: {
   const evidenceById = new Map(input.evidence.map((binding) => [binding.evidenceId, binding]));
   const eventsById = new Map(input.events.map((event) => [event.id, event]));
   const investigativeScope = Object.freeze({ kind: "task" as const, id: input.taskId });
-  const acceptedAssertions = acceptedGraphAssertionRows(input.events, input.evidence);
+  let acceptedGraphPromise: Promise<AcceptedGraphProjectionRows> | undefined;
+  const loadAcceptedGraph = () => acceptedGraphPromise ??= (async () => {
+    const activeRestriction = await restriction();
+    return acceptedGraphProjectionRows(input.events, input.evidence, {
+      modelInput: input.modelInput === true,
+      restriction: activeRestriction
+    });
+  })();
   const governanceRestrictions = mountedGovernanceRestrictionRows(input.events, input.evidence);
-  const window = Object.freeze({
-    cursor: `cursor_${input.taskId}`,
-    offset: 0,
-    limit: Math.max(1, input.evidence.length + acceptedAssertions.length + governanceRestrictions.length),
-    stableSort: "ref-kind-ref-id-content-hash-v1" as const
+  const rendererMaterial = productionSpecialistRendererMaterialFor(input.runType ?? "evidence-triage");
+  const maxIncludedRefs = investigativeContextPackDefaultLimits.selectionWindowLimit;
+  const omissionSampleLimit = investigativeContextPackDefaultLimits.omissionSampleLimit;
+  const buildOmission = (
+    reasonCode: string,
+    refKind: InvestigativeSelectionIncludedRef["refKind"],
+    aggregateKey: string,
+    omitted: readonly InvestigativeSelectionIncludedRef[]
+  ): InvestigativeContextOmissionAggregate => Object.freeze({
+    reasonCode,
+    refKind,
+    aggregateKey,
+    count: omitted.length,
+    sampleRefs: Object.freeze(omitted.slice(0, omissionSampleLimit).map((ref) => Object.freeze({
+      refKind: ref.refKind,
+      refId: ref.refId,
+      ...(ref.contentHash !== undefined ? { contentHash: ref.contentHash } : ref.rowHash !== undefined ? { contentHash: ref.rowHash } : {})
+    })))
   });
-  const selection = async (contextPackId: string): Promise<InvestigativeSelectionManifest> => {
-    const evidenceRefs = input.evidence.map((binding) => Object.freeze({
+  const rankEvidenceRefs = (refs: readonly InvestigativeSelectionIncludedRef[]) => {
+    return [...refs].sort((left, right) => {
+      const leftFinding = input.graphFindings?.get(left.refId);
+      const rightFinding = input.graphFindings?.get(right.refId);
+      const leftScore = (leftFinding ? 10 + leftFinding.sourceEventIds.length + (leftFinding.documentaryGaps?.length ?? 0) * 2 : 0);
+      const rightScore = (rightFinding ? 10 + rightFinding.sourceEventIds.length + (rightFinding.documentaryGaps?.length ?? 0) * 2 : 0);
+      return rightScore - leftScore || left.refId.localeCompare(right.refId);
+    });
+  };
+  const selection = async (contextPackId: string, sizeBudgetBytes: number): Promise<InvestigativeSelectionManifest> => {
+    const evidenceRefs: InvestigativeSelectionIncludedRef[] = input.evidence.map((binding) => Object.freeze({
       refKind: "evidence" as const,
       refId: binding.evidenceId,
       sortKey: `evidence/${binding.evidenceId}/${binding.contentHash}`,
@@ -7058,27 +7209,231 @@ function createMountedEvidenceTriageContextRegistry(input: {
       ])]),
       mandatory: true
     }));
-    const includedRefs = contextPackId === "evidence-summary.v1"
-      ? evidenceRefs
-      : contextPackId === "accepted-graph-projection.v1"
-        ? [...evidenceRefs, ...acceptedAssertions.map((row) => Object.freeze({
-            refKind: "assertion" as const,
-            refId: row.assertionId,
-            sortKey: `assertion/${row.assertionId}/${row.rowHash}`,
-            rowHash: row.rowHash,
-            sourceEventIds: row.sourceEventIds,
-            mandatory: true
-          }))]
-        : contextPackId === "governance-locks.v1"
-          ? [...evidenceRefs, ...governanceRestrictions.map((row) => Object.freeze({
-              refKind: "governance-restriction" as const,
-              refId: row.restrictionId,
-              sortKey: `governance-restriction/${row.restrictionId}`,
-              sourceEventIds: row.sourceEventIds,
-              mandatory: true
-            }))]
-          : [];
-    const selectionWindow = Object.freeze({ ...window, limit: Math.max(1, includedRefs.length) });
+    const serializedBytes = (value: unknown) =>
+      Buffer.byteLength(serializeContextPackPayload(value as AgentContextPackJsonValue), "utf8");
+    let includedRefs: InvestigativeSelectionIncludedRef[] = [];
+    let totalEligibleCount = 0;
+    const aggregateOmissions: InvestigativeContextOmissionAggregate[] = [];
+    if (contextPackId === "evidence-summary.v1") {
+      const ranked = rankEvidenceRefs(evidenceRefs);
+      totalEligibleCount = ranked.length;
+      const byteCeiling = Math.max(4_096, sizeBudgetBytes - 4_096);
+      let estimatedBytes = 0;
+      const keptEvidence: InvestigativeSelectionIncludedRef[] = [];
+      const omittedEvidence: InvestigativeSelectionIncludedRef[] = [];
+      for (const ref of ranked) {
+        const binding = evidenceById.get(ref.refId);
+        const minItemCost = binding === undefined ? 0 : serializedBytes({
+          evidenceId: binding.evidenceId,
+          ingestionEventId: binding.evidenceEventId,
+          contentHash: binding.contentHash,
+          ...(binding.mediaType === undefined ? {} : { mediaType: binding.mediaType }),
+          ...(binding.sizeBytes === undefined ? {} : { sizeBytes: binding.sizeBytes }),
+          sourceCollectionId: binding.sourceCollectionId,
+          importBatchId: binding.importBatchId,
+          occurrenceIds: binding.occurrenceIds,
+          parseJobs: [],
+          governanceTags: []
+        });
+        const stalenessCost = serializedBytes({
+          kind: "source-byte-current-hash",
+          ref: ref.refId,
+          value: ref.contentHash ?? ""
+        });
+        const cost = serializedBytes(ref) + minItemCost + stalenessCost + 96;
+        if (keptEvidence.length < maxIncludedRefs && (keptEvidence.length === 0 || estimatedBytes + cost <= byteCeiling)) {
+          keptEvidence.push(ref);
+          estimatedBytes += cost;
+        } else {
+          omittedEvidence.push(ref);
+        }
+      }
+      includedRefs = keptEvidence;
+      if (omittedEvidence.length > 0) {
+        const reasonCode = keptEvidence.length >= maxIncludedRefs ? "selection-window-limit" : "context-budget-omitted";
+        aggregateOmissions.push(buildOmission(reasonCode, "evidence", "ingestion.evidence", omittedEvidence));
+      }
+    } else if (contextPackId === "accepted-graph-projection.v1") {
+      const acceptedGraph = await loadAcceptedGraph();
+      const assertionRefs: InvestigativeSelectionIncludedRef[] = acceptedGraph.assertions.map((row) => Object.freeze({
+        refKind: "assertion" as const,
+        refId: row.assertionId,
+        sortKey: `assertion/${row.assertionId}/${row.rowHash}`,
+        rowHash: row.rowHash,
+        sourceEventIds: row.sourceEventIds,
+        mandatory: true
+      }));
+      const relationshipEndpointIds = new Set<string>();
+      for (const relationship of acceptedGraph.relationships) {
+        relationshipEndpointIds.add(relationship.sourceEntityId);
+        relationshipEndpointIds.add(relationship.targetEntityId);
+      }
+      const orderedEntities = [...acceptedGraph.entities].sort((left, right) =>
+        Number(relationshipEndpointIds.has(right.entityId)) - Number(relationshipEndpointIds.has(left.entityId)) ||
+        left.entityId.localeCompare(right.entityId)
+      );
+      const entityRefs: InvestigativeSelectionIncludedRef[] = orderedEntities.map((row) => Object.freeze({
+        refKind: "entity" as const,
+        refId: row.entityId,
+        sortKey: `entity/${row.entityId}/${row.rowHash}`,
+        rowHash: row.rowHash,
+        sourceEventIds: row.sourceEventIds,
+        mandatory: true
+      }));
+      const relationshipRefs: InvestigativeSelectionIncludedRef[] = acceptedGraph.relationships.map((row) => Object.freeze({
+        refKind: "relationship" as const,
+        refId: row.relationshipId,
+        sortKey: `relationship/${row.relationshipId}/${row.rowHash}`,
+        rowHash: row.rowHash,
+        sourceEventIds: row.sourceEventIds,
+        mandatory: true
+      }));
+      totalEligibleCount = evidenceRefs.length + assertionRefs.length + entityRefs.length + relationshipRefs.length;
+      const byteCeiling = Math.max(4_096, sizeBudgetBytes - 8_192);
+      const renderedBudget = Math.max(1_024, rendererMaterial.limits.maximumRenderedPayloadSectionBytes - 128);
+      let estimatedBytes = 0;
+      const addEstimate = (ref: InvestigativeSelectionIncludedRef, row?: unknown) =>
+        serializedBytes(ref) + (row === undefined ? 0 : serializedBytes(row)) + 96;
+
+      const keptAssertions: InvestigativeSelectionIncludedRef[] = [];
+      const keptAssertionRows: AcceptedGraphAssertionRow[] = [];
+      const omittedAssertions: InvestigativeSelectionIncludedRef[] = [];
+      for (const ref of assertionRefs) {
+        const row = acceptedGraph.assertionsById.get(ref.refId);
+        if (row === undefined) {
+          omittedAssertions.push(ref);
+          continue;
+        }
+        const cost = addEstimate(ref, row);
+        const nextAssertionRows = [...keptAssertionRows, row];
+        const fitsPayload = keptAssertions.length === 0 || estimatedBytes + cost <= byteCeiling;
+        const fitsRendered = renderedAcceptedGraphSectionBytes(rendererMaterial, nextAssertionRows, [], []) <= renderedBudget;
+        if (keptAssertions.length < maxIncludedRefs && fitsPayload && fitsRendered) {
+          keptAssertions.push(ref);
+          keptAssertionRows.push(row);
+          estimatedBytes += cost;
+        } else {
+          omittedAssertions.push(ref);
+        }
+      }
+      const keptEntities: InvestigativeSelectionIncludedRef[] = [];
+      const keptEntityRows: AcceptedGraphEntityRow[] = [];
+      const keptEntityIds = new Set<string>();
+      const omittedEntities: InvestigativeSelectionIncludedRef[] = [];
+      for (const ref of entityRefs) {
+        const row = acceptedGraph.entitiesById.get(ref.refId);
+        if (row === undefined) {
+          omittedEntities.push(ref);
+          continue;
+        }
+        const cost = addEstimate(ref, row);
+        const nextEntityRows = [...keptEntityRows, row];
+        const fitsPayload = estimatedBytes + cost <= byteCeiling;
+        const fitsRendered = renderedAcceptedGraphSectionBytes(rendererMaterial, keptAssertionRows, nextEntityRows, []) <= renderedBudget;
+        if (keptAssertions.length + keptEntities.length < maxIncludedRefs && fitsPayload && fitsRendered) {
+          keptEntities.push(ref);
+          keptEntityRows.push(row);
+          keptEntityIds.add(ref.refId);
+          estimatedBytes += cost;
+        } else {
+          omittedEntities.push(ref);
+        }
+      }
+      const keptRelationships: InvestigativeSelectionIncludedRef[] = [];
+      const keptRelationshipRows: AcceptedGraphRelationshipRow[] = [];
+      const omittedRelationships: InvestigativeSelectionIncludedRef[] = [];
+      for (const ref of relationshipRefs) {
+        const row = acceptedGraph.relationshipsById.get(ref.refId);
+        const endpointsKept = row !== undefined && keptEntityIds.has(row.sourceEntityId) && keptEntityIds.has(row.targetEntityId);
+        if (!endpointsKept || row === undefined) {
+          omittedRelationships.push(ref);
+          continue;
+        }
+        const cost = addEstimate(ref, row);
+        const nextRelationshipRows = [...keptRelationshipRows, row];
+        const fitsPayload = estimatedBytes + cost <= byteCeiling;
+        const fitsRendered = renderedAcceptedGraphSectionBytes(
+          rendererMaterial,
+          keptAssertionRows,
+          keptEntityRows,
+          nextRelationshipRows
+        ) <= renderedBudget;
+        if (keptAssertions.length + keptEntities.length + keptRelationships.length < maxIncludedRefs &&
+            fitsPayload && fitsRendered) {
+          keptRelationships.push(ref);
+          keptRelationshipRows.push(row);
+          estimatedBytes += cost;
+        } else {
+          omittedRelationships.push(ref);
+        }
+      }
+      const rankedEvidence = rankEvidenceRefs(evidenceRefs);
+      const keptEvidence: InvestigativeSelectionIncludedRef[] = [];
+      const omittedEvidence: InvestigativeSelectionIncludedRef[] = [];
+      const graphRefCount = keptAssertions.length + keptEntities.length + keptRelationships.length;
+      for (const ref of rankedEvidence) {
+        const cost = addEstimate(ref);
+        if (graphRefCount + keptEvidence.length < maxIncludedRefs && estimatedBytes + cost <= byteCeiling) {
+          keptEvidence.push(ref);
+          estimatedBytes += cost;
+        } else {
+          omittedEvidence.push(ref);
+        }
+      }
+      includedRefs = [...keptEvidence, ...keptAssertions, ...keptEntities, ...keptRelationships];
+      if (omittedEvidence.length > 0) {
+        const reasonCode = graphRefCount + keptEvidence.length >= maxIncludedRefs ? "selection-window-limit" : "context-budget-omitted";
+        aggregateOmissions.push(buildOmission(reasonCode, "evidence", "ingestion.evidence", omittedEvidence));
+      }
+      if (omittedAssertions.length > 0) {
+        aggregateOmissions.push(buildOmission("context-budget-omitted", "assertion", "ontology.accepted-assertion", omittedAssertions));
+      }
+      if (omittedEntities.length > 0) {
+        aggregateOmissions.push(buildOmission("context-budget-omitted", "entity", "ontology.accepted-entity", omittedEntities));
+      }
+      if (omittedRelationships.length > 0) {
+        aggregateOmissions.push(buildOmission("context-budget-omitted", "relationship", "ontology.accepted-relationship", omittedRelationships));
+      }
+    } else if (contextPackId === "governance-locks.v1") {
+      const restrictionRefs: InvestigativeSelectionIncludedRef[] = governanceRestrictions.map((row) => Object.freeze({
+        refKind: "governance-restriction" as const,
+        refId: row.restrictionId,
+        sortKey: `governance-restriction/${row.restrictionId}`,
+        sourceEventIds: row.sourceEventIds,
+        mandatory: true
+      }));
+      totalEligibleCount = evidenceRefs.length + restrictionRefs.length;
+      const mandatoryBytes = 2_048 +
+        restrictionRefs.reduce((sum, ref) => sum + serializedBytes(ref) + 16, 0) +
+        governanceRestrictions.reduce((sum, row) => sum + serializedBytes(row) + 128, 0) +
+        1_536;
+      const remainingByteBudget = Math.max(0, sizeBudgetBytes - mandatoryBytes);
+      const evidenceSlots = Math.max(0, maxIncludedRefs - restrictionRefs.length);
+      const ranked = rankEvidenceRefs(evidenceRefs);
+      const keptEvidence: InvestigativeSelectionIncludedRef[] = [];
+      const omittedEvidence: InvestigativeSelectionIncludedRef[] = [];
+      let evidenceBytes = 0;
+      for (const ref of ranked) {
+        const cost = serializedBytes(ref) + 16;
+        if (keptEvidence.length < evidenceSlots && evidenceBytes + cost <= remainingByteBudget) {
+          keptEvidence.push(ref);
+          evidenceBytes += cost;
+        } else {
+          omittedEvidence.push(ref);
+        }
+      }
+      includedRefs = [...keptEvidence, ...restrictionRefs];
+      if (omittedEvidence.length > 0) {
+        const reasonCode = keptEvidence.length >= evidenceSlots ? "selection-window-limit" : "context-budget-omitted";
+        aggregateOmissions.push(buildOmission(reasonCode, "evidence", "ingestion.evidence", omittedEvidence));
+      }
+    }
+    const selectionWindow = Object.freeze({
+      cursor: `cursor_${input.taskId}`,
+      offset: 0,
+      limit: Math.max(1, includedRefs.length),
+      stableSort: "ref-kind-ref-id-content-hash-v1" as const
+    });
     const body: InvestigativeSelectionManifestBody = {
       manifestVersion: "investigative-selection-manifest.v1",
       scope: investigativeScope,
@@ -7090,9 +7445,9 @@ function createMountedEvidenceTriageContextRegistry(input: {
       },
       ordering: "ref-kind-ref-id-content-hash-v1",
       window: selectionWindow,
-      totalEligibleCount: includedRefs.length,
+      totalEligibleCount,
       includedRefs,
-      aggregateOmissions: Object.freeze([])
+      aggregateOmissions: Object.freeze(aggregateOmissions)
     };
     return Object.freeze({ ...body, manifestHash: buildSelectionManifestHash(body) });
   };
@@ -7104,7 +7459,7 @@ function createMountedEvidenceTriageContextRegistry(input: {
     registrationIdentity: investigativeRegistrationIdentity,
     selection: {
       capabilityVersion: "investigative-selection.v1",
-      select: async ({ contextPackId }) => await selection(contextPackId)
+      select: async ({ contextPackId, sizeBudgetBytes }) => await selection(contextPackId, sizeBudgetBytes)
     },
     evidenceReader: {
       readEvidenceByIds: async ({ evidenceIds, contentHashes }) => {
@@ -7155,16 +7510,27 @@ function createMountedEvidenceTriageContextRegistry(input: {
       }
     },
     graphReader: {
-      readAcceptedGraphByIds: async ({ assertionIds, entityIds, relationshipIds }) => Object.freeze({
-        assertions: Object.freeze(assertionIds.map((assertionId) => {
-          const row = acceptedAssertions.find((candidate) => candidate.assertionId === assertionId);
-          if (row === undefined) throw mountedConflict("Accepted graph projection row is unavailable.");
-          return row;
-        })),
-        entities: Object.freeze([]),
-        relationships: Object.freeze([]),
-        relationshipProjectionAvailable: entityIds.length === 0 && relationshipIds.length === 0
-      })
+      readAcceptedGraphByIds: async ({ assertionIds, entityIds, relationshipIds }) => {
+        const acceptedGraph = await loadAcceptedGraph();
+        return Object.freeze({
+          assertions: Object.freeze(assertionIds.map((assertionId) => {
+            const row = acceptedGraph.assertionsById.get(assertionId);
+            if (row === undefined) throw mountedConflict("Accepted graph projection row is unavailable.");
+            return row;
+          })),
+          entities: Object.freeze(entityIds.map((entityId) => {
+            const row = acceptedGraph.entitiesById.get(entityId);
+            if (row === undefined) throw mountedConflict("Accepted graph entity projection row is unavailable.");
+            return row;
+          })),
+          relationships: Object.freeze(relationshipIds.map((relationshipId) => {
+            const row = acceptedGraph.relationshipsById.get(relationshipId);
+            if (row === undefined) throw mountedConflict("Accepted graph relationship projection row is unavailable.");
+            return row;
+          })),
+          relationshipProjectionAvailable: true
+        });
+      }
     },
     governanceReader: {
       readActiveRestrictionsByIds: async ({ restrictionIds }) => Object.freeze(restrictionIds.map((restrictionId) => {
@@ -7222,7 +7588,12 @@ function createMountedEvidenceTriageContextRegistry(input: {
   registerInvestigativeContextPacks(registry, {
     deps,
     scope: investigativeScope,
-    window
+    window: Object.freeze({
+      cursor: `cursor_${input.taskId}`,
+      offset: 0,
+      limit: maxIncludedRefs,
+      stableSort: "ref-kind-ref-id-content-hash-v1" as const
+    })
   });
   registerOperationalContextPackBuilders(registry, operationalContextProvider(input));
   assertPackageOwnedContextRegistrations(registry);
@@ -7392,29 +7763,83 @@ function operationalContextProvider(input: {
   };
 }
 
-function acceptedGraphAssertionRows(
+interface AcceptedGraphProjectionRows {
+  readonly assertions: readonly AcceptedGraphAssertionRow[];
+  readonly entities: readonly AcceptedGraphEntityRow[];
+  readonly relationships: readonly AcceptedGraphRelationshipRow[];
+  readonly assertionsById: ReadonlyMap<string, AcceptedGraphAssertionRow>;
+  readonly entitiesById: ReadonlyMap<string, AcceptedGraphEntityRow>;
+  readonly relationshipsById: ReadonlyMap<string, AcceptedGraphRelationshipRow>;
+}
+
+function acceptedGraphProjectionRows(
   events: readonly KnowledgeEvent[],
-  evidence: readonly EvidenceBinding[]
-): readonly AcceptedGraphAssertionRow[] {
+  evidence: readonly EvidenceBinding[],
+  options: {
+    readonly modelInput: boolean;
+    readonly restriction?: MountedModelInputRestriction | undefined;
+  }
+): AcceptedGraphProjectionRows {
   const evidenceById = new Map(evidence.map((binding) => [binding.evidenceId, binding]));
+  const eventsById = new Map(events.map((event) => [event.id, event]));
   const projection = buildGraphProjection(events);
-  const rows: AcceptedGraphAssertionRow[] = [];
+  const proposalsByAssertionId = new Map(projection.knowledge.proposals.map((proposal) => [proposal.assertionId, proposal]));
+  const ledgerRestricted = modelInputRestrictedEvidenceIds(events);
+  const withheldEvidenceIds = new Set<string>([
+    ...ledgerRestricted,
+    ...(options.restriction?.withheldEvidenceIds ?? [])
+  ]);
+  const isSafeGraphText = (text: string): boolean =>
+    text.trim().length > 0 &&
+    isAgentSecretSafeText(text) &&
+    !containsCredentialShapedEvidenceText(text) &&
+    options.restriction?.isWithheldPassage(text) !== true &&
+    options.restriction?.isWithheldDocumentText(text) !== true &&
+    (options.restriction === undefined ||
+      !hasWithheldModelInputPrefixSegment(text, 2048, "raw", options.restriction.isWithheldPassage));
+  const assertionReferencesWithheld = (assertionId: string): boolean => {
+    const assertion = projection.assertions.get(assertionId);
+    if (assertion !== undefined && withheldEvidenceIds.has(assertion.evidenceId)) return true;
+    const proposal = proposalsByAssertionId.get(assertionId);
+    if (proposal !== undefined) {
+      if (proposal.evidence.some((ref) =>
+        withheldEvidenceIds.has(ref.evidenceId) ||
+        containsCredentialShapedEvidenceText(ref.quote) ||
+        options.restriction?.isWithheldPassage(ref.quote) === true ||
+        options.restriction?.isWithheldDocumentText(ref.quote) === true ||
+        (options.restriction !== undefined &&
+          hasWithheldModelInputPrefixSegment(ref.quote, 2048, "raw", options.restriction.isWithheldPassage))
+      )) {
+        return true;
+      }
+      if (proposal.value.type === "string" && !isSafeGraphText(proposal.value.value)) return true;
+    }
+    return false;
+  };
+
+  const assertionRows: AcceptedGraphAssertionRow[] = [];
   for (const assertion of projection.assertions.values()) {
     const binding = evidenceById.get(assertion.evidenceId);
     if (binding === undefined || assertion.acceptedByEventId === undefined) continue;
+    if (options.modelInput && (withheldEvidenceIds.has(assertion.evidenceId) || assertionReferencesWithheld(assertion.assertionId))) {
+      continue;
+    }
     const rich = acceptedKnowledgeSource(projection, events, assertion.assertionId);
     if (rich) {
       if (rich.evidence.some(ref => !evidenceById.has(ref.evidenceId))) continue;
+      if (options.modelInput && (!isSafeGraphText(rich.safeStatement) ||
+          rich.evidence.some(ref => withheldEvidenceIds.has(ref.evidenceId) || !isSafeGraphText(ref.quote)))) {
+        continue;
+      }
       const { evidence: _citations, ...rowMaterial } = rich;
       assertAgentSecretSafeText(rowMaterial.safeStatement, "Accepted knowledge statement");
-      rows.push(Object.freeze({ ...rowMaterial, rowHash: hashBytes(Buffer.from(serializeContextPackPayload(rowMaterial))) }));
+      assertionRows.push(Object.freeze({ ...rowMaterial, rowHash: hashBytes(Buffer.from(serializeContextPackPayload(rowMaterial))) }));
       continue;
     }
-    const proposed = events.find((event): event is KnowledgeEventOf<"assertion.proposed"> =>
-      event.id === assertion.proposedByEventId && event.type === "assertion.proposed");
-    const accepted = events.find((event): event is KnowledgeEventOf<"assertion.accepted"> =>
-      event.id === assertion.acceptedByEventId && event.type === "assertion.accepted");
-    if (proposed === undefined || accepted === undefined || accepted.context.actor.kind !== "human" ||
+    const proposed = eventsById.get(assertion.proposedByEventId);
+    const accepted = eventsById.get(assertion.acceptedByEventId);
+    if (proposed?.type !== "assertion.proposed" || accepted?.type !== "assertion.accepted" ||
+      accepted.context.actor.kind !== "human" ||
       accepted.context.causationId !== proposed.id || accepted.payload.assertionId !== assertion.assertionId) {
       throw mountedConflict("Accepted graph assertion lacks exact human review provenance.");
     }
@@ -7428,12 +7853,141 @@ function acceptedGraphAssertionRows(
       sourceEventIds,
       safeStatement: `Human-reviewed assertion ${assertion.assertionId} is present in the read-only accepted graph.`
     });
-    rows.push(Object.freeze({
+    assertionRows.push(Object.freeze({
       ...rowMaterial,
       rowHash: hashBytes(Buffer.from(serializeContextPackPayload(rowMaterial)))
     }));
   }
-  return Object.freeze(rows.sort((left, right) => left.assertionId.localeCompare(right.assertionId)));
+  assertionRows.sort((left, right) => left.assertionId.localeCompare(right.assertionId));
+  const assertionsById = new Map(assertionRows.map((row) => [row.assertionId, row]));
+
+  const entityResolvedEventsByEntityId = new Map<string, KnowledgeEventOf<"entity.resolved">[]>();
+  for (const event of events) {
+    if (event.type !== "entity.resolved") continue;
+    const list = entityResolvedEventsByEntityId.get(event.payload.entityId) ?? [];
+    list.push(event);
+    entityResolvedEventsByEntityId.set(event.payload.entityId, list);
+  }
+  const latestBindingByMentionId = new Map<string, (typeof projection.knowledge.bindingHistory)[number]>();
+  for (const entry of projection.knowledge.bindingHistory) {
+    latestBindingByMentionId.set(entry.mentionId, entry);
+  }
+  const activeBindingsByEntityId = new Map<string, (typeof projection.knowledge.bindingHistory)[number][]>();
+  for (const entry of latestBindingByMentionId.values()) {
+    const list = activeBindingsByEntityId.get(entry.entityId) ?? [];
+    list.push(entry);
+    activeBindingsByEntityId.set(entry.entityId, list);
+  }
+
+  const entityRows: AcceptedGraphEntityRow[] = [];
+  for (const entity of projection.entities.values()) {
+    if (!isSafeGraphText(entity.entityId)) continue;
+    const cleanBindings = (activeBindingsByEntityId.get(entity.entityId) ?? []).filter((bindingEntry) =>
+      assertionsById.has(bindingEntry.assertionId) &&
+      !assertionReferencesWithheld(bindingEntry.assertionId) &&
+      eventsById.has(bindingEntry.eventId) &&
+      isSafeGraphText(bindingEntry.label)
+    );
+    const cleanResolvedEvents = (entityResolvedEventsByEntityId.get(entity.entityId) ?? []).filter((resolvedEvent) =>
+      resolvedEvent.payload.assertionIds.length > 0 &&
+      resolvedEvent.payload.assertionIds.every((assertionId) =>
+        assertionsById.has(assertionId) && !assertionReferencesWithheld(assertionId)
+      ) &&
+      isSafeGraphText(resolvedEvent.payload.canonicalLabel)
+    );
+    if (cleanBindings.length === 0 && cleanResolvedEvents.length === 0) continue;
+    const safeLabel = (
+      cleanBindings.at(-1)?.label ??
+      cleanResolvedEvents.at(-1)?.payload.canonicalLabel ??
+      entity.canonicalLabel
+    ).trim();
+    if (!isSafeGraphText(safeLabel)) continue;
+    const sourceEventIdSet = new Set<string>();
+    for (const bindingEntry of cleanBindings) {
+      sourceEventIdSet.add(bindingEntry.eventId);
+      const assertion = assertionsById.get(bindingEntry.assertionId);
+      if (assertion !== undefined) {
+        for (const eventId of assertion.sourceEventIds) sourceEventIdSet.add(eventId);
+      }
+    }
+    for (const resolvedEvent of cleanResolvedEvents) {
+      sourceEventIdSet.add(resolvedEvent.id);
+      for (const assertionId of resolvedEvent.payload.assertionIds) {
+        const assertion = assertionsById.get(assertionId);
+        if (assertion !== undefined) {
+          for (const eventId of assertion.sourceEventIds) sourceEventIdSet.add(eventId);
+        }
+      }
+    }
+    const sourceEventIds = [...sourceEventIdSet]
+      .filter((eventId) => /^evt_[a-zA-Z0-9_-]+$/.test(eventId) && eventsById.has(eventId))
+      .sort();
+    if (sourceEventIds.length === 0) continue;
+    const rowMaterial = Object.freeze({
+      entityId: entity.entityId,
+      safeLabel,
+      sourceEventIds: Object.freeze(sourceEventIds)
+    });
+    entityRows.push(Object.freeze({
+      ...rowMaterial,
+      rowHash: hashBytes(Buffer.from(serializeContextPackPayload(rowMaterial)))
+    }));
+  }
+  entityRows.sort((left, right) => left.entityId.localeCompare(right.entityId));
+  const entitiesById = new Map(entityRows.map((row) => [row.entityId, row]));
+
+  const relationshipRows: AcceptedGraphRelationshipRow[] = [];
+  for (const relationship of projection.relationships.values()) {
+    if (!entitiesById.has(relationship.fromEntityId) || !entitiesById.has(relationship.toEntityId)) continue;
+    if (!isSafeGraphText(relationship.relationshipId) || !isSafeGraphText(relationship.relationshipType)) continue;
+    if (relationship.assertionIds.some((assertionId) => assertionReferencesWithheld(assertionId))) continue;
+    const acceptedEvent = eventsById.get(relationship.acceptedByEventId);
+    const validHumanAcceptance = acceptedEvent !== undefined &&
+      acceptedEvent.context.actor.kind === "human" &&
+      (acceptedEvent.type === "relationship.accepted" ||
+        (acceptedEvent.type === "knowledge.reviewed" && acceptedEvent.payload.action === "accept"));
+    if (!validHumanAcceptance) continue;
+    const supportingAssertions = relationship.assertionIds
+      .map((assertionId) => assertionsById.get(assertionId))
+      .filter((row): row is AcceptedGraphAssertionRow =>
+        row !== undefined && !withheldEvidenceIds.has(row.evidenceId)
+      );
+    const primaryAssertion = supportingAssertions[0];
+    if (primaryAssertion === undefined) continue;
+    const sourceEventIdSet = new Set<string>([acceptedEvent.id]);
+    for (const assertion of supportingAssertions) {
+      for (const eventId of assertion.sourceEventIds) sourceEventIdSet.add(eventId);
+    }
+    const sourceEventIds = [...sourceEventIdSet]
+      .filter((eventId) => /^evt_[a-zA-Z0-9_-]+$/.test(eventId) && eventsById.has(eventId))
+      .sort();
+    if (!sourceEventIds.includes(acceptedEvent.id)) continue;
+    const rowMaterial = Object.freeze({
+      relationshipId: relationship.relationshipId,
+      acceptedByEventId: acceptedEvent.id,
+      evidenceId: primaryAssertion.evidenceId,
+      evidenceContentHash: primaryAssertion.evidenceContentHash,
+      sourceEventIds: Object.freeze(sourceEventIds),
+      sourceEntityId: relationship.fromEntityId,
+      targetEntityId: relationship.toEntityId,
+      relationshipType: relationship.relationshipType
+    });
+    relationshipRows.push(Object.freeze({
+      ...rowMaterial,
+      rowHash: hashBytes(Buffer.from(serializeContextPackPayload(rowMaterial)))
+    }));
+  }
+  relationshipRows.sort((left, right) => left.relationshipId.localeCompare(right.relationshipId));
+  const relationshipsById = new Map(relationshipRows.map((row) => [row.relationshipId, row]));
+
+  return Object.freeze({
+    assertions: Object.freeze(assertionRows),
+    entities: Object.freeze(entityRows),
+    relationships: Object.freeze(relationshipRows),
+    assertionsById,
+    entitiesById,
+    relationshipsById
+  });
 }
 
 function mountedGovernanceRestrictionRows(
@@ -7991,6 +8545,16 @@ function mountedInvestigationPlannerOutput(
   if (input.investigationId === undefined || evidenceIds.length === 0) {
     throw mountedConflict("Mounted investigation planning requires exact investigation and evidence context.");
   }
+  const summaryEvidenceIds = mountedAdvisorySummaryIds(
+    contextPacks,
+    "evidence-summary.v1",
+    "evidenceId",
+    /^ev_[a-zA-Z0-9_-]+$/
+  );
+  const summaryEvidenceSet = new Set(summaryEvidenceIds);
+  const verifiableEvidenceIds = summaryEvidenceIds.length > 0
+    ? evidenceIds.filter((id) => summaryEvidenceSet.has(id))
+    : evidenceIds;
   const timelineRefs = mountedAdvisorySummaryIds(
     contextPacks,
     "timeline-draft-summary.v1",
@@ -8005,8 +8569,9 @@ function mountedInvestigationPlannerOutput(
   );
   const suffix = input.taskId.replace(/^task_/, "");
   const gapId = `gap_${suffix}`;
-  const dateGapEvidence = evidenceIds.filter(id => graphFindings?.get(id)?.missingGroundedDate);
-  const documentary = evidenceIds.flatMap(id => (graphFindings?.get(id)?.documentaryGaps ?? []).map(kind => ({ id, kind })));
+  const dateGapEvidence = verifiableEvidenceIds.filter(id => graphFindings?.get(id)?.missingGroundedDate);
+  const linkedEvidenceRefs = (dateGapEvidence.length ? dateGapEvidence : verifiableEvidenceIds).slice(0, 24);
+  const documentary = verifiableEvidenceIds.flatMap(id => (graphFindings?.get(id)?.documentaryGaps ?? []).map(kind => ({ id, kind })));
   const documentaryIds = documentary.map(({ id, kind }) =>
     `gap_${createHash("sha256").update(JSON.stringify([input.runId, id, kind])).digest("hex").slice(0, 24)}`);
   return Object.freeze({
@@ -8016,7 +8581,7 @@ function mountedInvestigationPlannerOutput(
     prioritizedGaps: [{
       gapId,
       priority: "high" as const,
-      linkedEvidenceRefs: dateGapEvidence.length ? dateGapEvidence : evidenceIds,
+      linkedEvidenceRefs,
       timelineRefs,
       contradictionRefs,
       rationale: dateGapEvidence.length ? "The graph has no grounded date for these selected documents; review the sources." :
@@ -8070,8 +8635,8 @@ function mountedPlannerCorpusClaims(contextPacks: readonly VerifiedResolvedConte
 
 function mountedAdvisorySummaryIds(
   contextPacks: readonly VerifiedResolvedContextPack[],
-  contextPackId: "timeline-draft-summary.v1" | "contradiction-candidate-summary.v1",
-  field: "itemId" | "candidateId",
+  contextPackId: "evidence-summary.v1" | "timeline-draft-summary.v1" | "contradiction-candidate-summary.v1",
+  field: "evidenceId" | "itemId" | "candidateId",
   pattern: RegExp
 ): readonly string[] {
   const pack = contextPacks.find((candidate) => candidate.ref.contextPackId === contextPackId);
