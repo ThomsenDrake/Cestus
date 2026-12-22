@@ -140,6 +140,99 @@ describe("live planner harness", () => {
     expect(calls, result.handoff.safeSummary).toHaveLength(1);
     expect(result.handoff.status).not.toBe("blocked");
   }, 120_000);
+
+  it("binds matching corpus passages into the planner prompt and verifies grounded claims while keeping empty gapIds fail-closed", async () => {
+    const prompts: string[] = [];
+    const inner = createByokModelProvider({
+      provider: "mistral",
+      model: liveModel,
+      secretStore: new StaticSecretStore({ [credentialRefId]: SecretMaterial.fromTestValue("dry-run") }),
+      fetch: async () => { throw new Error("dry-run fetch"); }
+    });
+    const groundedReply = JSON.stringify({
+      planSummary: "Review the county vendor payment list and meeting notice before proposing local follow-up work.",
+      objectiveRefs: ["objective_procurement_001"],
+      gapIds: ["gap_vendor_payment_records_001"],
+      prioritizedGaps: [{
+        gapId: "gap_vendor_payment_records_001",
+        priority: "high",
+        linkedEvidenceRefs: ["ev_planner_001"],
+        timelineRefs: ["timeline_procurement_001"],
+        contradictionRefs: ["contradiction_procurement_001"],
+        rationale: "The vendor payment list and public meeting notice need underlying procurement records.",
+        hypothesis: "County procurement vouchers or board minutes may link the March vendor payment to an approval record.",
+        dependencyRefs: ["objective_procurement_001"]
+      }],
+      taskCandidates: [{
+        taskId: "task_review_vendor_payments_001",
+        summary: "Review the March vendor payment list alongside the county meeting notice.",
+        priorityRationale: "Clarifies whether the meeting notice corresponds to the vendor payment.",
+        linkedRefs: ["ev_planner_001", "gap_vendor_payment_records_001"],
+        approvalRequirements: ["human-review"]
+      }],
+      claims: [{
+        claimId: "claim_vendor_payment_001",
+        statement: "The county file references a March vendor payment list and a public meeting notice.",
+        passageId: "passage:ev_planner_001",
+        quote: "vendor payment list dated March and a public meeting notice"
+      }]
+    });
+    const groundedProvider: LiveMistral = {
+      completions: [],
+      adapter: {
+        describe: () => inner.describe(),
+        async invoke(request) {
+          prompts.push(request.inputText ?? "");
+          groundedProvider.completions.push(groundedReply);
+          return {
+            outputText: groundedReply,
+            outputArtifactHash: hashText(groundedReply),
+            usage: { inputUnits: 1, outputUnits: 1 }
+          };
+        }
+      }
+    };
+    const groundedResult = await runLivePlanner(groundedProvider);
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0]).toContain("Corpus passages status: bound; bm25: \"ranked\"; passages: 1");
+    expect(prompts[0]).toContain("\"passage:ev_planner_001\"");
+    expect(prompts[0]).toContain(hashText(plannerPassage));
+    expect(prompts[0]).toContain(plannerPassage);
+    expect(prompts[0]).toContain("Corpus passages omitted: {\"budget\":0,\"governance\":0,\"outOfScope\":0,\"overLength\":0,\"secretRisk\":0}");
+    expect(groundedResult.handoff.status).toBe("ready-for-review");
+    expect(groundedResult.handoff.safeSummary).toContain("Corpus claims: 1 cited, 0 dropped");
+
+    const emptyGapReply = JSON.stringify({
+      planSummary: "Review the verified file.",
+      objectiveRefs: ["objective_procurement_001"],
+      gapIds: [],
+      prioritizedGaps: [],
+      taskCandidates: [],
+      claims: [{
+        claimId: "claim_vendor_payment_001",
+        statement: "The county file references a March vendor payment list and a public meeting notice.",
+        passageId: "passage:ev_planner_001",
+        quote: "vendor payment list dated March and a public meeting notice"
+      }]
+    });
+    const emptyGapProvider: LiveMistral = {
+      completions: [],
+      adapter: {
+        describe: () => inner.describe(),
+        async invoke() {
+          emptyGapProvider.completions.push(emptyGapReply);
+          return {
+            outputText: emptyGapReply,
+            outputArtifactHash: hashText(emptyGapReply),
+            usage: { inputUnits: 1, outputUnits: 1 }
+          };
+        }
+      }
+    };
+    const emptyGapResult = await runLivePlanner(emptyGapProvider);
+    expect(emptyGapResult.handoff.status).toBe("failed");
+    expect(emptyGapResult.handoff.failure?.code).toBe("investigation-planner-reference-binding-invalid");
+  }, 120_000);
 });
 
 liveDescribe("live investigative workflows on synthetic corpora", () => {
@@ -601,7 +694,7 @@ async function runLivePlanner(provider: LiveMistral) {
   await runtime.initializeDefaultIdentity({ workspaceId: "ws_investigation" });
   await runtime.createTask({
     taskId: "task_investigation_001",
-    title: "Plan investigation",
+    title: "Plan county vendor payment list investigation",
     requestedBy: "actor_investigator",
     priority: "normal"
   });
@@ -615,7 +708,8 @@ async function runLivePlanner(provider: LiveMistral) {
   await appendAttemptBinding(ledger, { runId: "run_investigation_001" });
   const transferEvidence = await appendLiveTransferEvidence(ledger, {
     evidenceId: "ev_planner_001",
-    narrative: plannerPassage
+    narrative: plannerPassage,
+    sourceLabel: "county-vendor-payment-list.txt"
   });
   const blobStore = new FileBlobStore(mkdtempSync(join(tmpdir(), "cestus-live-planner-")));
   await blobStore.put(Buffer.from(plannerPassage));
@@ -624,6 +718,10 @@ async function runLivePlanner(provider: LiveMistral) {
   const contextPacks = createPlannerContextPacks((await ledger.readAll()).map((event) => event.id), transferEvidence);
   registerCorpusPassagesContextPack(contextPacks, {
     generatedAt: now(),
+    querySeeds: {
+      taskTitle: "Plan county vendor payment list investigation",
+      evidenceLabels: { ev_planner_001: "county-vendor-payment-list.txt" }
+    },
     source: {
       client: createFixtureHelixReadClient([{
         label: "Passage",
@@ -632,7 +730,7 @@ async function runLivePlanner(provider: LiveMistral) {
           _db: "ws_local_corpus",
           text: plannerPassage,
           evidenceId: "ev_planner_001",
-          contentHash: "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+          contentHash: transferEvidence.contentHash
         }
       }]),
       databaseName: "ws_local_corpus",
@@ -841,7 +939,7 @@ function createPlannerContextPacks(sourceEventIds: readonly string[], transferEv
         contextPackId,
         version: 1,
         generatedAt: now(),
-        payload: plannerContextPayload(contextPackId),
+        payload: plannerContextPayload(contextPackId, transferEvidence.contentHash),
         safeSummary: `${contextPackId} is safe for planning.`,
         ...liveTransferPackBinding(transferEvidence, ["event:evt_context_001"]),
         sourceEventIds: [...new Set([...sourceEventIds, transferEvidence.evidenceEventId, transferEvidence.linkEventId])],
@@ -859,10 +957,10 @@ function plannerContextPackParser(contextPackId: string) {
   return parser;
 }
 
-function plannerContextPayload(contextPackId: string): AgentContextPackJsonValue {
+function plannerContextPayload(contextPackId: string, contentHash: `sha256:${string}`): AgentContextPackJsonValue {
   switch (contextPackId) {
-    case "accepted-graph-projection.v1": return { items: { assertions: [{ assertionId: "assertion_planner_001", evidenceId: "ev_planner_001", evidenceContentHash: "sha256:1111111111111111111111111111111111111111111111111111111111111111", proposedByEventId: "evt_planner_context_001", acceptedByEventId: "evt_planner_context_001", sourceEventIds: ["evt_planner_context_001"], rowHash: "sha256:1111111111111111111111111111111111111111111111111111111111111111", safeStatement: "The March payment list names a vendor and an amount." }], entities: [{ entityId: "objective_procurement_001" }], relationships: [] } };
-    case "evidence-summary.v1": return { items: [{ evidenceId: "ev_planner_001", ingestionEventId: "evt_planner_context_001", contentHash: "sha256:1111111111111111111111111111111111111111111111111111111111111111", occurrenceIds: ["occurrence_planner_001"], safeNarrative: plannerPassage }] };
+    case "accepted-graph-projection.v1": return { items: { assertions: [{ assertionId: "assertion_planner_001", evidenceId: "ev_planner_001", evidenceContentHash: contentHash, proposedByEventId: "evt_planner_context_001", acceptedByEventId: "evt_planner_context_001", sourceEventIds: ["evt_planner_context_001"], rowHash: "sha256:1111111111111111111111111111111111111111111111111111111111111111", safeStatement: "The March payment list names a vendor and an amount." }], entities: [{ entityId: "objective_procurement_001" }], relationships: [] } };
+    case "evidence-summary.v1": return { items: [{ evidenceId: "ev_planner_001", ingestionEventId: "evt_planner_context_001", contentHash, occurrenceIds: ["occurrence_planner_001"], safeNarrative: plannerPassage }] };
     case "timeline-draft-summary.v1": return { items: [{ itemId: "timeline_procurement_001", summary: "A meeting notice is dated the same month as the payment list." }], omissions: [] };
     case "contradiction-candidate-summary.v1": return { items: [{ candidateId: "contradiction_procurement_001", rationale: "The notice and the payment list do not share a document title." }], omissions: [] };
     case "governance-locks.v1": return { items: { activeLocks: [], governanceRestrictions: [{ restrictionId: "restriction_planner_001", restrictionKind: "review", affectedRef: "inv_scope_001", sourceEventIds: ["evt_planner_context_001"], projectionProvenanceRefs: ["evt_planner_context_001"], policyVersion: "v1", safeReasonCode: "review-required" }] } };
@@ -922,6 +1020,7 @@ function liveTransferPackBinding(evidence: LiveTransferEvidence, provenanceRefs:
 async function appendLiveTransferEvidence(ledger: InMemoryEventLedger, input: {
   readonly evidenceId: string;
   readonly narrative: string;
+  readonly sourceLabel?: string;
 }): Promise<LiveTransferEvidence> {
   const contentHash = hashText(input.narrative);
   const byteCount = Buffer.byteLength(input.narrative);
@@ -938,7 +1037,7 @@ async function appendLiveTransferEvidence(ledger: InMemoryEventLedger, input: {
     },
     payload: {
       evidenceId: input.evidenceId,
-      source: { kind: "file", label: "live-transfer.txt" },
+      source: { kind: "file", label: input.sourceLabel ?? "live-transfer.txt" },
       contentHash,
       mediaType: "text/plain",
       sizeBytes: byteCount

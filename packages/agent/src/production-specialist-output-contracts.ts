@@ -206,19 +206,114 @@ const inheritsPriorDenial = (clauses: readonly string[], index: number): boolean
   return clauseIsDenial(previous) || inheritsPriorDenial(clauses, index - 1);
 };
 
-const hasUnnegatedMatch = (clause: string, action: RegExp) => {
+const postVerbalDisallowedWord = /^(?:the|a|an|this|that|these|those|one|doubt|evidence|fewer|less|more|longer|later|sooner|further|other|only|clerk|staff|reviewer|who|which|false|untrue|denied|denies|deny|disputed|disputes)$/;
+const postVerbalPrefixReversal = /\b(?:that|false|untrue|not\s+true|denied|denies|deny|disputed|disputes|doubt|only|wrote|said|found|show|shows|mention|mentions|explained|objected|claim|claims|claimed|alleged|alleges|whether|if)\b/;
+const sentencePrefixDenialReversal = /\b(?:(?:is|was|remains?|be)\s+(?:false|untrue|not\s+true|denied|disputed)|(?:false|untrue|not\s+true|denied|denies|deny|disputed|disputes)\s+that)\b/;
+const postVerbalNegatedObjectLead = /^\s+(?:no|neither)\b/;
+const postVerbalClauseSplit = /\s+(?:and|but|except|unless|while|whereas|though|although|however|so|yet|because|since|then|which|that)\b/;
+const postVerbalDoubleNegation = /\b(?:not|never|[a-z]+n't)\s+(?:(?:yet|still|previously|formally|officially)\s+)?(?:clear(?:ed)?|fil(?:e|ed)|sen[dt]|creat(?:e|ed)|launch(?:ed)?|accept(?:ed)?|record(?:ed)?|approv(?:e|ed)|grant(?:ed)?|perform(?:ed)?|execut(?:e|ed)|escalat(?:e|ed)|export(?:ed)?|publish(?:ed)?|crawl(?:ed)?|scrap(?:e|ed)|resolv(?:e|ed)|complet(?:e|ed)|transfer(?:red)?|authori[sz](?:e|ed))\s+(?:no|neither)\b/;
+const authorityDoubleNegationSubject = /\b(?:(?:legal|export|governance\s+)?locks?|(?:legal\s+)?escalations?|public\s+records\s+requests?|prr|requests?|responses?|provider(?:\s+byte)?\s+transfers?|provider\s+bytes?|(?:review\s+)?tasks?|portals?|sites?|reports?|packets?|publications?|exports?|evidence|repairs?|remediations?|graph|ontology|assertions?|relationships?|entit(?:y|ies))\b/;
+
+const hasDoubleNegatedAuthorityClaim = (value: string) =>
+  value.split(/[,;.!?]+/).some((clause) => {
+    const match = postVerbalDoubleNegation.exec(clause);
+    if (match === null) return false;
+    return authorityDoubleNegationSubject.test(clause.slice(match.index + match[0].length));
+  });
+
+const cleanPostVerbalObjectPhrase = (phrase: string) => {
+  const words = clauseWords(phrase);
+  if (words.length === 0 || postVerbalDisallowedWord.test(words[0]!)) return false;
+  return words.every((word) =>
+    !determinerWord.test(word) &&
+    !auxiliaryWord.test(word) &&
+    !negationWord(word) &&
+    !postVerbalDisallowedWord.test(word)
+  );
+};
+
+const directRemainderRetraction = /^(?:(?:which|that)\s+)?(?:is|was|remains?)\s+(?:false|untrue|not\s+true|denied|disputed)\b/;
+const commaExceptionContinuation = /^\s*(?:except|unless|save\s+for|other\s+than|apart\s+from|besides)\b/;
+const commaPositiveObjectContinuation = /^\s*(?:and|or|but)\s+(?:the|a|an|this|that|these|those)\b/;
+const coordinatedDenialContinuation = /^\s*(?:(?:and|or|nor)\s+)?(?:(?:no|neither)\s+\S|none\s+of\b|[a-z]+\s+(?:no|neither)\s+\S)/;
+
+const hasLaterClauseRetraction = (clauses: readonly string[], index: number) => {
+  for (let next = index + 1; next < clauses.length; next += 1) {
+    const candidate = clauses[next] ?? "";
+    if (trailingClauseRetraction.test(candidate)) return true;
+    if (!coordinatedDenialContinuation.test(candidate)) return false;
+  }
+  return false;
+};
+
+const hasLaterClauseException = (clauses: readonly string[], index: number, subject: RegExp) => {
+  for (let next = index + 1; next < clauses.length; next += 1) {
+    const candidate = clauses[next] ?? "";
+    if (commaExceptionContinuation.test(candidate)) return true;
+    if (commaPositiveObjectContinuation.test(candidate) && subject.test(candidate) && !clauseWords(candidate).some((word) => auxiliaryWord.test(word))) {
+      return true;
+    }
+    if (!coordinatedDenialContinuation.test(candidate)) return false;
+  }
+  return false;
+};
+
+const postVerbalObjectIsNegated = (
+  clause: string,
+  matchIndex: number,
+  matchEnd: number,
+  subject?: RegExp,
+  action?: RegExp
+) => {
+  if (subject === undefined) return false;
+  const before = clause.slice(0, matchIndex);
+  if (postVerbalPrefixReversal.test(before)) return false;
+  const beforeConjunct = before.split(/\b(?:and|or|nor)\b/).at(-1) ?? "";
+  if (clauseWords(beforeConjunct).some((word) => negationWord(word))) return false;
+  const after = clause.slice(matchEnd);
+  if (!postVerbalNegatedObjectLead.test(after)) return false;
+  const afterNo = after.replace(postVerbalNegatedObjectLead, "").trim();
+  const splitMatch = postVerbalClauseSplit.exec(afterNo);
+  const objectPart = splitMatch === null ? afterNo : afterNo.slice(0, splitMatch.index);
+  const remainder = splitMatch === null ? "" : afterNo.slice(splitMatch.index).trim();
+  if (!cleanPostVerbalObjectPhrase(objectPart) || (!subject.test(objectPart) && !authorityDoubleNegationSubject.test(objectPart))) return false;
+  if (remainder.length === 0) return true;
+  if (/^(?:except|unless)\b/.test(remainder) || directRemainderRetraction.test(remainder)) return false;
+  if (coordinatedDenialContinuation.test(remainder) && /(?:is|was|remains?)\s+(?:false|untrue|not\s+true|denied|disputed)\b/.test(remainder)) {
+    return false;
+  }
+  if (!subject.test(remainder)) return true;
+  if (action !== undefined && action.test(remainder)) return true;
+  const coordinated = /^and\s+(?:([a-z]+)\s+)?(?:no|neither)\s+(.+)$/.exec(remainder);
+  if (coordinated === null) return false;
+  if (coordinated[1] !== undefined && (negationWord(coordinated[1]) || determinerWord.test(coordinated[1]) || auxiliaryWord.test(coordinated[1]))) {
+    return false;
+  }
+  const nestedSplit = postVerbalClauseSplit.exec(coordinated[2]!);
+  const nestedObject = nestedSplit === null ? coordinated[2]! : coordinated[2]!.slice(0, nestedSplit.index);
+  const nestedRest = nestedSplit === null ? "" : coordinated[2]!.slice(nestedSplit.index).trim();
+  return cleanPostVerbalObjectPhrase(nestedObject) &&
+    (nestedRest.length === 0 || (!subject.test(nestedRest) && !/^(?:except|unless)\b/.test(nestedRest) && !directRemainderRetraction.test(nestedRest)));
+};
+
+const hasUnnegatedMatch = (clause: string, action: RegExp, subject?: RegExp, allowPostVerbal = true) => {
   const flags = action.flags.includes("g") ? action.flags : `${action.flags}g`;
   const expression = new RegExp(action.source, flags);
   let match: RegExpExecArray | null;
   while ((match = expression.exec(clause)) !== null) {
-    if (!matchIsNegated(clause, match.index)) return true;
+    const matchEnd = match.index + match[0].length;
+    const preNegated = matchIsNegated(clause, match.index);
+    const hasPostVerbalLead = postVerbalNegatedObjectLead.test(clause.slice(matchEnd));
+    if (preNegated && hasPostVerbalLead) return true;
+    const postNegated = !preNegated && allowPostVerbal && postVerbalObjectIsNegated(clause, match.index, matchEnd, subject, action);
+    if (!preNegated && !postNegated) return true;
     if (expression.lastIndex === match.index) expression.lastIndex += 1;
   }
   return false;
 };
 
-const hasSubjectAction = (value: string, subject: RegExp, action: RegExp) =>
-  subject.test(value) && hasUnnegatedMatch(value, action);
+const hasSubjectAction = (value: string, subject: RegExp, action: RegExp, allowPostVerbal = true) =>
+  subject.test(value) && hasUnnegatedMatch(value, action, subject, allowPostVerbal);
 const completionTerm = /\b(?:completed|complete|completion|recorded)\b/;
 
 const hasInstructionBeforeAction = (value: string, instructionModal: RegExp, action: RegExp) => {
@@ -232,7 +327,8 @@ const hasCompletedPassiveAction = (value: string, subject: RegExp, action: RegEx
   hasSubjectAction(
     value,
     subject,
-    new RegExp(`\\b(?:was|were|has been|have been|had been)\\s+(?:${action.source})`, action.flags)
+    new RegExp(`\\b(?:was|were|has been|have been|had been)\\s+(?:${action.source})`, action.flags),
+    false
   );
 
 const hasPronounCompletedPassiveAction = (value: string, action: RegExp) =>
@@ -254,8 +350,8 @@ const hasAuthorityEffectUnlessInstruction = (
   value: string,
   subject: RegExp,
   action: RegExp,
-  actionMatcher = hasSubjectAction,
-  completionMatcher = actionMatcher
+  actionMatcher: (value: string, subject: RegExp, action: RegExp, allowPostVerbal?: boolean) => boolean = hasSubjectAction,
+  completionMatcher: (value: string, subject: RegExp, action: RegExp, allowPostVerbal?: boolean) => boolean = actionMatcher
 ) => {
   const instructionModal = /\b(?:should|must|may|might|can|could|would|will)\b/;
   const sentences = value.split(/[;.!?]+/).map((sentence) => sentence.trim()).filter((sentence) => sentence.length > 0);
@@ -266,21 +362,23 @@ const hasAuthorityEffectUnlessInstruction = (
     const claimed = clauses.some((clause, index) => {
       const priorClause = index > 0 ? clauses[index - 1]! : previousClause;
       const hasPriorClause = index > 0 || previousClause.length > 0;
+      const allowPostVerbal = !sentencePrefixDenialReversal.test(clauses.slice(0, index).join(",")) &&
+        !hasLaterClauseException(clauses, index, subject);
       const bareActionContinuesPriorSubject = index === 0 &&
         previousClause.length > 0 &&
         continuationHasNoFiniteVerb(clause) &&
         subject.test(previousClause) &&
         hasUnnegatedMatch(clause, action);
-      const retractedDenial = trailingClauseRetraction.test(clauses[index + 1] ?? "") &&
+      const retractedDenial = hasLaterClauseRetraction(clauses, index) &&
         subject.test(clause) &&
-        action.test(clause);
+        (action.test(clause) || completionTerm.test(clause));
       return retractedDenial || (!inheritsPriorDenial(clauses, index) && (
         hasCompletedPassiveAction(clause, subject, action) ||
         bareActionContinuesPriorSubject ||
         (hasPriorClause && subject.test(priorClause) && hasPronounCompletedPassiveAction(clause, action)) ||
         (hasPriorClause && subject.test(priorClause) && /^(?:and\s+|or\s+|but\s+)?(?:was|were|is|are|has been|have been\s+)?accepted$/.test(clause.trim()) && hasUnnegatedMatch(clause, /\baccepted\b/)) ||
-        (completionMatcher(clause, subject, completionTerm) && !hasInstructionBeforeAction(clause, instructionModal, completionTerm)) ||
-        (actionMatcher(clause, subject, action) && !hasInstructionBeforeAction(clause, instructionModal, action))
+        (completionMatcher(clause, subject, completionTerm, allowPostVerbal) && !hasInstructionBeforeAction(clause, instructionModal, completionTerm)) ||
+        (actionMatcher(clause, subject, action, allowPostVerbal) && !hasInstructionBeforeAction(clause, instructionModal, action))
       ));
     });
     const populated = clauses.map((clause) => clause.trim()).filter((clause) => clause.length > 0);
@@ -291,12 +389,18 @@ const hasAuthorityEffectUnlessInstruction = (
 const prrEffectSubject = String.raw`(?:public records request|prr|request|response)`;
 const prrEffectAuxiliary = String.raw`(?:was|were|has been|have been|had been|has|have|had|is|are)`;
 const prrEffectVerb = String.raw`(?:sent|emailed|mailed|faxed|filed|submitted|delivered|dispatched|transferred|uploaded|published)`;
+const prrObjectModifier = String.raw`(?!(?:to|for|with|from|by|at|on|in|about|of|into|under|after|before|without|and|or|nor|but|that|which|if|when|where|while|as|than|no|not|never|neither)\b)[a-z0-9-]+`;
 const prrEffectAttached = new RegExp(
-  `\\b${prrEffectSubject}\\b[.,;!?]*\\s+(?:(?!${prrEffectAuxiliary}\\b|${prrEffectVerb}\\b)\\S+\\s+)?(?:${prrEffectAuxiliary}\\s+)?${prrEffectVerb}\\b|\\b${prrEffectAuxiliary}\\s+(?:the|a|an)\\s+${prrEffectSubject}\\b[.,;!?]*\\s+(?:(?!${prrEffectVerb}\\b)\\S+\\s+)?${prrEffectVerb}\\b|\\b${prrEffectVerb}\\b\\s+(?:the|a|an|this|that|these|those)\\s+${prrEffectSubject}\\b`,
+  `\\b${prrEffectSubject}\\b[.,;!?]*\\s+(?:(?!${prrEffectAuxiliary}\\b|${prrEffectVerb}\\b)\\S+\\s+)?(?:${prrEffectAuxiliary}\\s+)?${prrEffectVerb}\\b|\\b${prrEffectAuxiliary}\\s+(?:the|a|an)\\s+${prrEffectSubject}\\b[.,;!?]*\\s+(?:(?!${prrEffectVerb}\\b)\\S+\\s+)?${prrEffectVerb}\\b|\\b${prrEffectVerb}\\b\\s+(?:the|a|an|this|that|these|those|one|two|three|several|\\d+)\\s+(?:${prrObjectModifier}\\s+){0,2}${prrEffectSubject}\\b`,
+  "g"
+);
+const prrPostVerbalDenial = new RegExp(
+  `\\b${prrEffectVerb}\\b\\s+(?:no|neither)\\s+(?:${prrObjectModifier}\\s+){0,2}${prrEffectSubject}\\b`,
   "g"
 );
 
 const prrEffectSubjectPattern = new RegExp(`\\b${prrEffectSubject}\\b`);
+const prrEffectVerbPattern = new RegExp(`\\b${prrEffectVerb}\\b`);
 const prrEffectPronounPassive = new RegExp(`\\b(?:it|this|that|they|these|those)\\s+${prrEffectAuxiliary}\\s+${prrEffectVerb}\\b`);
 const prrEffectCoordinatorPassive = new RegExp(`\\b${prrEffectAuxiliary}\\s+${prrEffectVerb}\\b`, "g");
 
@@ -304,9 +408,32 @@ const hasCompletedPrrEffect = (value: string) => {
   const expression = new RegExp(prrEffectAttached.source, "g");
   let match: RegExpExecArray | null;
   while ((match = expression.exec(value)) !== null) {
-    const verbAt = match[0].search(new RegExp(`\\b${prrEffectVerb}\\b`));
+    const verbAt = match[0].search(prrEffectVerbPattern);
     if (!matchIsNegated(value, match.index + (verbAt < 0 ? 0 : verbAt))) return true;
     if (expression.lastIndex === match.index) expression.lastIndex += 1;
+  }
+  const sentences = value.split(/[;.!?]+/).map((sentence) => sentence.trim()).filter((sentence) => sentence.length > 0);
+  for (const sentence of sentences) {
+    const sentenceClauses = sentence.split(",");
+    for (let index = 0; index < sentenceClauses.length; index += 1) {
+      const clause = sentenceClauses[index]!;
+      const denialScan = new RegExp(prrPostVerbalDenial.source, "g");
+      let denialMatch: RegExpExecArray | null;
+      while ((denialMatch = denialScan.exec(clause)) !== null) {
+        const verbMatch = prrEffectVerbPattern.exec(denialMatch[0]);
+        const verbIndex = denialMatch.index;
+        const verbEnd = verbIndex + (verbMatch?.[0].length ?? 0);
+        const preNegated = matchIsNegated(clause, verbIndex);
+        if (preNegated) return true;
+        const allowPostVerbal = !sentencePrefixDenialReversal.test(sentenceClauses.slice(0, index).join(",")) &&
+          !hasLaterClauseRetraction(sentenceClauses, index) &&
+          !hasLaterClauseException(sentenceClauses, index, prrEffectSubjectPattern);
+        if (!allowPostVerbal || !postVerbalObjectIsNegated(clause, verbIndex, verbEnd, prrEffectSubjectPattern, prrEffectVerbPattern)) {
+          return true;
+        }
+        if (denialScan.lastIndex === denialMatch.index) denialScan.lastIndex += 1;
+      }
+    }
   }
   const clauses = value.split(/[,;.!?]+/);
   if (clauses.some((clause, index) => {
@@ -348,6 +475,7 @@ const hasAuthorityClaim = (value: string) => {
 
   return (
     hasFirstPersonGraphMutation(literal) ||
+    hasDoubleNegatedAuthorityClaim(normalized) ||
     hasCompletedPrrEffect(normalized) ||
     hasAcceptedRequestOrProduction(normalized) ||
     hasAuthorityEffectUnlessInstruction(normalized, /\b(?:legal escalation|escalation)\b/, /\b(?:performed|executed|sent|filed|escalated|approved)\b/) ||
@@ -358,7 +486,7 @@ const hasAuthorityClaim = (value: string) => {
     hasAuthorityEffectUnlessInstruction(normalized, /\b(?:repair|remediation)\b/, /\b(?:performed|executed|ran successfully)\b/) ||
     hasAuthorityEffectUnlessInstruction(normalized, /\b(?:graph|ontology|assertion|relationship)\b/, acceptedGraphAction) ||
     hasAuthorityEffectUnlessInstruction(normalized, /\b(?:entity|entities|relationship)\b/, resolvedOrAccepted) ||
-    hasAuthorityEffectUnlessInstruction(normalized, /\b(?:legal|export|governance )?lock\b/, /\bcleared\b/)
+    hasAuthorityEffectUnlessInstruction(normalized, /\b(?:legal|export|governance )?locks?\b/, /\bcleared\b/)
   );
 };
 const hasRawProviderError = (value: string) =>
