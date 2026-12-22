@@ -294,6 +294,7 @@ export interface RunMountedEvidenceTriageTaskInput {
   readonly beforeRunStartSnapshotForTest?: (() => void | Promise<void>) | undefined;
   /** Deterministic seam after run-start commit and before task-running validation. */
   readonly beforeTaskRunningForTest?: (() => void | Promise<void>) | undefined;
+  readonly verifiedSourceArtifactCacheBytesForTest?: number | undefined;
 }
 
 export interface AdmitMountedEvidenceTriageTaskInput
@@ -789,6 +790,9 @@ interface MountedTaskAuthority {
   revalidate(): Promise<void>;
   readWorkspaceManifestArtifact(): Promise<Buffer>;
   readSourceArtifact(contentHash: ContentHash): Promise<Buffer>;
+  verifySourceArtifacts(bindings: readonly { readonly contentHash: ContentHash; readonly sizeBytes?: number }[]): Promise<void>;
+  readSourceArtifactSize(contentHash: ContentHash): Promise<number>;
+  readSourceArtifactUtf8Text(contentHash: ContentHash): Promise<string | undefined>;
   handoffStores(input?: {
     readonly materialStore?: SpecialistHandoffManifestStore;
     readonly manifestStore?: SpecialistHandoffManifestStore;
@@ -2285,14 +2289,6 @@ async function runMountedSourcedInvestigationTaskInternal(
       input.taskId,
       input.runId
     );
-    for (const binding of evidence) {
-      await putMountedSourcedDependencyExact(
-        materialStore,
-        binding.contentHash,
-        await authority.readSourceArtifact(binding.contentHash),
-        "evidence source"
-      );
-    }
     for (const artifact of timelineDraft?.artifacts ?? []) {
       await putMountedSourcedDependencyExact(
         materialStore,
@@ -2777,11 +2773,6 @@ async function runMountedAdvisoryTaskInternal(
   if (issued !== undefined) {
     const materialStore = taskFencedManifestStore(issued.binding.materialStore, input.handle, input.taskId, input.runId);
     const manifestStore = taskFencedManifestStore(issued.binding.manifestStore, input.handle, input.taskId, input.runId);
-    for (const binding of evidence) {
-      const bytes = await authority.readSourceArtifact(binding.contentHash);
-      await putMountedSourcedDependencyExact(materialStore, binding.contentHash, bytes, "advisory evidence source");
-      await putMountedSourcedDependencyExact(manifestStore, binding.contentHash, bytes, "advisory evidence source");
-    }
     if (prrRequestEvent !== undefined) {
       await seedMountedJurisdictionArtifact({
         event: prrRequestEvent,
@@ -3006,7 +2997,12 @@ export async function runMountedEvidenceTriageTask(
   assertMountedResidentTaskRuntimeBinding({ handle: input.handle, runtime: input.runtime });
   let operationTimestamp = input.now();
   const operationNow = () => operationTimestamp;
-  const authority = await captureMountedTaskAuthority(input.handle, input.runtime);
+  const authority = await captureMountedTaskAuthority(
+    input.handle,
+    input.runtime,
+    "evidence-triage",
+    input.verifiedSourceArtifactCacheBytesForTest
+  );
   await authority.revalidate();
   const eventsBeforeRun = await input.handle.ledger.readAll();
   const projectionBeforeRun = buildAgentProjection(eventsBeforeRun);
@@ -3439,12 +3435,7 @@ async function verifyMountedEvidenceSourceBytes(
   authority: MountedTaskAuthority,
   evidence: readonly EvidenceBinding[]
 ): Promise<void> {
-  for (const binding of evidence) {
-    const bytes = await authority.readSourceArtifact(binding.contentHash);
-    if (binding.sizeBytes !== undefined && bytes.byteLength !== binding.sizeBytes) {
-      throw mountedConflict("Mounted evidence source size does not match its ledger binding.");
-    }
-  }
+  await authority.verifySourceArtifacts(evidence);
 }
 
 async function mountedSpecialistFindings(
@@ -4415,7 +4406,8 @@ const mountedVerifiedSourceArtifactCacheBytes = 1024 * 1024 * 1024;
 async function captureMountedTaskAuthority(
   handle: LocalRuntimeHandle,
   runtime: LocalAgentRuntime,
-  requiredRunType: "evidence-triage" | MountedResidentSpecialistRunType = "evidence-triage"
+  requiredRunType: "evidence-triage" | MountedResidentSpecialistRunType = "evidence-triage",
+  verifiedSourceArtifactCacheLimitBytes = mountedVerifiedSourceArtifactCacheBytes
 ): Promise<MountedTaskAuthority> {
   let capturedWorkspace: MountedPortableWorkspace;
   let capturedManifestBytes: Buffer;
@@ -4497,7 +4489,26 @@ async function captureMountedTaskAuthority(
   };
   await revalidate();
   const verifiedSourceArtifacts = new Map<ContentHash, Buffer>();
+  const verifiedSourceArtifactUtf8 = new Map<ContentHash, string | undefined>();
   let verifiedSourceArtifactBytes = 0;
+  const sourceBlobStore = new FileBlobStore(capturedWorkspace.paths.blobRoot);
+  const loadVerifiedSourceArtifact = async (contentHash: ContentHash): Promise<Buffer> => {
+    let verified = verifiedSourceArtifacts.get(contentHash);
+    if (verified === undefined) {
+      let bytes: Buffer;
+      try {
+        bytes = await sourceBlobStore.get(contentHash);
+      } catch {
+        throw mountedConflict("Mounted evidence source bytes are unavailable.");
+      }
+      verified = bytes;
+      if (verifiedSourceArtifactBytes + verified.byteLength <= verifiedSourceArtifactCacheLimitBytes) {
+        verifiedSourceArtifacts.set(contentHash, verified);
+        verifiedSourceArtifactBytes += verified.byteLength;
+      }
+    }
+    return verified;
+  };
   return Object.freeze({
     workspaceId: capturedWorkspace.workspaceId,
     workspaceManifestHash: capturedManifestHash,
@@ -4514,26 +4525,56 @@ async function captureMountedTaskAuthority(
     },
     async readSourceArtifact(contentHash: ContentHash): Promise<Buffer> {
       await revalidate();
-      let verified = verifiedSourceArtifacts.get(contentHash);
-      if (verified === undefined) {
-        const sourceBlobStore = new FileBlobStore(capturedWorkspace.paths.blobRoot);
-        let bytes: Buffer;
-        try {
-          bytes = await sourceBlobStore.get(contentHash);
-        } catch {
-          throw mountedConflict("Mounted evidence source bytes are unavailable.");
-        }
-        if (hashBytes(bytes) !== contentHash) {
-          throw mountedConflict("Mounted evidence source bytes do not match their ledger hash.");
-        }
-        verified = bytes;
-        if (verifiedSourceArtifactBytes + verified.byteLength <= mountedVerifiedSourceArtifactCacheBytes) {
-          verifiedSourceArtifacts.set(contentHash, verified);
-          verifiedSourceArtifactBytes += verified.byteLength;
+      const verified = await loadVerifiedSourceArtifact(contentHash);
+      await revalidate();
+      return Buffer.from(verified);
+    },
+    async verifySourceArtifacts(
+      bindings: readonly { readonly contentHash: ContentHash; readonly sizeBytes?: number }[]
+    ): Promise<void> {
+      await revalidate();
+      for (const binding of bindings) {
+        const retained = verifiedSourceArtifacts.get(binding.contentHash);
+        const sizeBytes = retained !== undefined
+          ? retained.byteLength
+          : (await loadVerifiedSourceArtifact(binding.contentHash)).byteLength;
+        if (binding.sizeBytes !== undefined && sizeBytes !== binding.sizeBytes) {
+          throw mountedConflict("Mounted evidence source size does not match its ledger binding.");
         }
       }
       await revalidate();
-      return Buffer.from(verified);
+    },
+    async readSourceArtifactSize(contentHash: ContentHash): Promise<number> {
+      const retained = verifiedSourceArtifacts.get(contentHash);
+      if (retained !== undefined) return retained.byteLength;
+      await revalidate();
+      let verified: { readonly contentHash: ContentHash; readonly sizeBytes: number };
+      try {
+        verified = await sourceBlobStore.verify(contentHash);
+      } catch {
+        throw mountedConflict("Mounted evidence source bytes are unavailable.");
+      }
+      await revalidate();
+      return verified.sizeBytes;
+    },
+    async readSourceArtifactUtf8Text(contentHash: ContentHash): Promise<string | undefined> {
+      const retained = verifiedSourceArtifacts.get(contentHash);
+      if (retained !== undefined) {
+        if (verifiedSourceArtifactUtf8.has(contentHash)) {
+          return verifiedSourceArtifactUtf8.get(contentHash);
+        }
+        const text = isUtf8(retained) ? retained.toString("utf8").replace(/\u0000/g, "") : undefined;
+        verifiedSourceArtifactUtf8.set(contentHash, text);
+        return text;
+      }
+      await revalidate();
+      const verified = await loadVerifiedSourceArtifact(contentHash);
+      await revalidate();
+      const text = isUtf8(verified) ? verified.toString("utf8").replace(/\u0000/g, "") : undefined;
+      if (verifiedSourceArtifacts.has(contentHash)) {
+        verifiedSourceArtifactUtf8.set(contentHash, text);
+      }
+      return text;
     },
     async handoffStores(storeInput: {
       readonly materialStore?: SpecialistHandoffManifestStore;
@@ -4558,14 +4599,16 @@ async function captureMountedTaskAuthority(
       const sourceStore = sourceBlobStoreFor(capturedWorkspace);
       const material = mountedCanonicalStore({
         target: materialTarget,
-        readers: [
-          { store: sourceStore, allowedHashes: sourceHashes }
-        ],
+        readers: storeInput.materialStore === undefined
+          ? [{ store: sourceStore, allowedHashes: sourceHashes }]
+          : [],
         revalidate
       });
       const manifest = mountedCanonicalStore({
         target: manifestTarget,
-        readers: [],
+        readers: storeInput.manifestStore === undefined
+          ? [{ store: sourceStore, allowedHashes: sourceHashes }]
+          : [],
         revalidate
       });
       const reader = manifest;
@@ -4612,6 +4655,20 @@ function mountedCanonicalStore(input: {
         { store: input.target },
         ...input.readers
       ], input.revalidate);
+    },
+    async verifyArtifacts(contentHashes: readonly ContentHash[]) {
+      await input.revalidate();
+      if (input.readers.length === 0 && typeof input.target.verifyArtifacts === "function") {
+        await input.target.verifyArtifacts(contentHashes);
+      } else {
+        for (const contentHash of new Set(contentHashes)) {
+          await verifyMountedStoreHashExact(contentHash, [
+            { store: input.target },
+            ...input.readers
+          ]);
+        }
+      }
+      await input.revalidate();
     }
   });
 }
@@ -4695,6 +4752,39 @@ async function readMountedStoreHashExact(
       return bytes;
     } catch (error) {
       if (error instanceof MountedResidentTaskError) throw error;
+      if ((error as NodeJS.ErrnoException | undefined)?.code !== "ENOENT") {
+        throw mountedConflict("Mounted handoff artifact bytes are unavailable from their canonical store.");
+      }
+    }
+  }
+  throw mountedConflict("Mounted handoff artifact bytes are unavailable from their canonical store.");
+}
+
+async function verifyMountedStoreHashExact(
+  contentHash: ContentHash,
+  readers: readonly MountedStoreReader[]
+): Promise<void> {
+  for (const reader of readers) {
+    if (reader.allowedHashes !== undefined && !reader.allowedHashes.has(contentHash)) continue;
+    try {
+      if (reader.store instanceof FileBlobStore) {
+        await reader.store.verify(contentHash);
+        return;
+      }
+      if (typeof reader.store.verifyArtifacts === "function") {
+        await reader.store.verifyArtifacts([contentHash]);
+        return;
+      }
+      const bytes = await reader.store.get(contentHash);
+      if (hashBytes(bytes) !== contentHash) {
+        throw mountedConflict("Mounted handoff artifact bytes do not match their content hash.");
+      }
+      return;
+    } catch (error) {
+      if (error instanceof MountedResidentTaskError) throw error;
+      if ((error as NodeJS.ErrnoException | undefined)?.code !== "ENOENT") {
+        throw mountedConflict("Mounted handoff artifact bytes are unavailable from their canonical store.");
+      }
     }
   }
   throw mountedConflict("Mounted handoff artifact bytes are unavailable from their canonical store.");
@@ -6099,7 +6189,7 @@ function sameExactStringSet(left: readonly string[], right: readonly string[]): 
 }
 
 async function mountedEvidencePassageText(
-  authority: { readSourceArtifact(contentHash: ContentHash): Promise<Buffer> },
+  authority: Pick<MountedTaskAuthority, "readSourceArtifact" | "readSourceArtifactUtf8Text">,
   contentHash: ContentHash,
   evidenceId: string,
   withholdCredentialShapedText = false,
@@ -6110,9 +6200,8 @@ async function mountedEvidencePassageText(
   let rawForFence: string | undefined;
   let prefixSegmentsForFence: readonly string[] = [];
   try {
-    const bytes = await authority.readSourceArtifact(contentHash);
-    if (isUtf8(bytes)) {
-      const raw = bytes.toString("utf8").replace(/\u0000/g, "");
+    const raw = await authority.readSourceArtifactUtf8Text(contentHash);
+    if (raw !== undefined) {
       const decoded = raw.replace(/\s+/g, " ").trim();
       if (decoded.length >= 8 && !decoded.includes("\uFFFD")) {
         const candidate = decoded.slice(0, 2_000);
@@ -6353,6 +6442,7 @@ function createMountedEvidenceTriageContextRegistry(input: {
     },
     evidenceReader: {
       readEvidenceByIds: async ({ evidenceIds, contentHashes }) => {
+        await input.authority.revalidate();
         return Promise.all(evidenceIds.map(async (evidenceId, index): Promise<InvestigativeEvidenceRow> => {
           const binding = input.evidence.find((candidate) => candidate.evidenceId === evidenceId);
           if (binding === undefined || binding.contentHash !== contentHashes[index]) {
@@ -6442,8 +6532,8 @@ function createMountedEvidenceTriageContextRegistry(input: {
             stalenessInputs: Object.freeze([])
           });
         }
-        const bytes = await input.authority.readSourceArtifact(binding.contentHash);
-        if (binding.sizeBytes !== undefined && bytes.byteLength !== binding.sizeBytes) {
+        const sizeBytes = await input.authority.readSourceArtifactSize(binding.contentHash);
+        if (binding.sizeBytes !== undefined && sizeBytes !== binding.sizeBytes) {
           return Object.freeze({
             ok: false as const,
             code: "stale-source" as const,
@@ -6926,7 +7016,14 @@ function taskFencedManifestStore(
       const bytes = await store.get(contentHash);
       await assertCurrent();
       return bytes;
-    }
+    },
+    ...(typeof store.verifyArtifacts !== "function" ? {} : {
+      async verifyArtifacts(contentHashes: readonly ContentHash[]) {
+        await assertCurrent();
+        await store.verifyArtifacts!(contentHashes);
+        await assertCurrent();
+      }
+    })
   });
 }
 

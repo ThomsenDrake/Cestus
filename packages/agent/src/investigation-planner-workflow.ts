@@ -578,8 +578,15 @@ async function persistHandoffDependencies(
     }
     await writeAndReadExact(store, resolved.ref.contentHash as `sha256:${string}`, Buffer.from(serializeContextPackPayload(resolved.payload)));
   }
-  for (const artifactHash of prepared.contextPackRefs.flatMap((ref) => ref.artifactHashes ?? [])) {
-    await readAndVerifyExisting(store, artifactHash as `sha256:${string}`);
+  const uniqueArtifactHashes = [...new Set(
+    prepared.contextPackRefs.flatMap((ref) => ref.artifactHashes ?? [])
+  )] as `sha256:${string}`[];
+  if (typeof store.verifyArtifacts === "function") {
+    await store.verifyArtifacts(uniqueArtifactHashes);
+  } else {
+    for (const artifactHash of uniqueArtifactHashes) {
+      await readAndVerifyExisting(store, artifactHash);
+    }
   }
   await writeAndReadExact(
     store,

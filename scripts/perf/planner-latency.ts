@@ -28,6 +28,7 @@ export interface PlannerLatencyBenchmarkOptions {
   readonly modelDelayMs: number;
   readonly keepWorkspace?: boolean;
   readonly tamperFirstSourceBlob?: boolean;
+  readonly tamperMidRunSourceBlob?: boolean;
   readonly tabularPassages?: number;
 }
 
@@ -38,6 +39,7 @@ export interface PlannerLatencyBenchmarkResult {
   readonly ledgerEventsBeforeRun: number;
   readonly modelDelayMs: number;
   readonly modelCalls: number;
+  readonly contextBuildMs: number;
   readonly plannerRunMs: number;
   readonly readAllCalls: number;
   readonly readAllMs: number;
@@ -45,6 +47,8 @@ export interface PlannerLatencyBenchmarkResult {
   readonly sourceBlobReadBytes: number;
   readonly blobReads: number;
   readonly blobReadBytes: number;
+  readonly blobWrites: number;
+  readonly blobWriteBytes: number;
   readonly handoffMaterialBytes: number;
   readonly handoffManifestBytes: number;
   readonly tabularPassages: number;
@@ -156,6 +160,8 @@ export async function runPlannerLatencyBenchmark(
   const workspaceRoot = mkdtempSync(join(tmpdir(), "cestus-planner-bench-"));
   const originalFetch = globalThis.fetch;
   const originalGet = FileBlobStore.prototype.get;
+  const originalVerify = FileBlobStore.prototype.verify;
+  const originalPut = FileBlobStore.prototype.put;
   const originalEnv = {
     model: process.env.CESTUS_AGENT_MISTRAL_MODEL,
     key: process.env.CESTUS_AGENT_MISTRAL_API_KEY
@@ -346,9 +352,16 @@ export async function runPlannerLatencyBenchmark(
     process.env.CESTUS_AGENT_MISTRAL_MODEL = "synthetic-bench-model";
     process.env.CESTUS_AGENT_MISTRAL_API_KEY = "synthetic-bench-key";
     let modelCalls = 0;
+    let firstModelCallMs: number | undefined;
+    let runStartedMs = 0;
     const plannerOutput = syntheticPlannerOutput(evidenceIdFor(0));
     globalThis.fetch = async () => {
       modelCalls += 1;
+      if (firstModelCallMs === undefined) firstModelCallMs = performance.now() - runStartedMs;
+      if (options.tamperMidRunSourceBlob === true && inputArtifactHashes[0] !== undefined) {
+        const digest = inputArtifactHashes[0].slice("sha256:".length);
+        writeFileSync(join(mounted.paths.blobRoot, "sha256", digest.slice(0, 2), digest), syntheticBlob(-2, options.blobBytes));
+      }
       await new Promise<void>((resolve) => setTimeout(resolve, options.modelDelayMs));
       return new Response(JSON.stringify({
         choices: [{ message: { role: "assistant", content: JSON.stringify(plannerOutput) } }],
@@ -371,6 +384,8 @@ export async function runPlannerLatencyBenchmark(
     };
     let blobReads = 0;
     let blobReadBytes = 0;
+    let blobWrites = 0;
+    let blobWriteBytes = 0;
     let sourceBlobReads = 0;
     let sourceBlobReadBytes = 0;
     let tabularExtractionReads = 0;
@@ -386,8 +401,26 @@ export async function runPlannerLatencyBenchmark(
       if (contentHash === tabularExtractionHash) tabularExtractionReads += 1;
       return bytes;
     };
+    FileBlobStore.prototype.verify = async function (this: FileBlobStore, contentHash) {
+      const verified = await originalVerify.call(this, contentHash);
+      blobReads += 1;
+      blobReadBytes += verified.sizeBytes;
+      if ((this as unknown as { readonly rootDir: string }).rootDir === sourceRoot) {
+        sourceBlobReads += 1;
+        sourceBlobReadBytes += verified.sizeBytes;
+      }
+      if (contentHash === tabularExtractionHash) tabularExtractionReads += 1;
+      return verified;
+    };
+    FileBlobStore.prototype.put = async function (this: FileBlobStore, content, options) {
+      const stored = await originalPut.call(this, content, options);
+      blobWrites += 1;
+      blobWriteBytes += stored.sizeBytes;
+      return stored;
+    };
 
     const started = performance.now();
+    runStartedMs = started;
     const response = await handleAgentHttpRoute({
       request: {
         method: "POST",
@@ -401,6 +434,8 @@ export async function runPlannerLatencyBenchmark(
     });
     const plannerRunMs = performance.now() - started;
     FileBlobStore.prototype.get = originalGet;
+    FileBlobStore.prototype.verify = originalVerify;
+    FileBlobStore.prototype.put = originalPut;
     if (response === undefined || response.status !== 200) {
       throw new Error(`planner run failed with status ${response?.status ?? "none"} after ${modelCalls} model calls`);
     }
@@ -411,6 +446,7 @@ export async function runPlannerLatencyBenchmark(
       ledgerEventsBeforeRun,
       modelDelayMs: options.modelDelayMs,
       modelCalls,
+      contextBuildMs: Math.round(firstModelCallMs ?? plannerRunMs),
       plannerRunMs: Math.round(plannerRunMs),
       readAllCalls,
       readAllMs: Math.round(readAllMs),
@@ -418,6 +454,8 @@ export async function runPlannerLatencyBenchmark(
       sourceBlobReadBytes,
       blobReads,
       blobReadBytes,
+      blobWrites,
+      blobWriteBytes,
       handoffMaterialBytes: directoryBytes(join(mounted.paths.derivativeRoot, "specialist-handoff-material")),
       handoffManifestBytes: directoryBytes(join(mounted.paths.derivativeRoot, "specialist-handoff-manifest")),
       tabularPassages,
@@ -426,6 +464,8 @@ export async function runPlannerLatencyBenchmark(
     });
   } finally {
     FileBlobStore.prototype.get = originalGet;
+    FileBlobStore.prototype.verify = originalVerify;
+    FileBlobStore.prototype.put = originalPut;
     globalThis.fetch = originalFetch;
     restoreEnv("CESTUS_AGENT_MISTRAL_MODEL", originalEnv.model);
     restoreEnv("CESTUS_AGENT_MISTRAL_API_KEY", originalEnv.key);

@@ -137,6 +137,7 @@ export interface SpecialistDerivativeArtifactStore {
 export interface SpecialistHandoffManifestStore {
   put(content: Buffer): Promise<{ readonly contentHash: `sha256:${string}`; readonly sizeBytes: number }>;
   get(contentHash: `sha256:${string}`): Promise<Buffer>;
+  verifyArtifacts?(contentHashes: readonly `sha256:${string}`[]): Promise<void>;
 }
 
 export interface AppendSpecialistFinalOutputStepInput {
@@ -1876,7 +1877,16 @@ async function assertReferencedHandoffArtifactsReadable(
   store: SpecialistHandoffManifestStore,
   material: SpecialistHandoffMaterial
 ): Promise<void> {
-  for (const hash of referencedHandoffArtifactHashes(material)) {
+  const hashes = referencedHandoffArtifactHashes(material);
+  if (typeof store.verifyArtifacts === "function") {
+    try {
+      await store.verifyArtifacts(hashes);
+      return;
+    } catch {
+      throw new Error("Referenced handoff artifact is missing from the content-addressed store.");
+    }
+  }
+  for (const hash of hashes) {
     let bytes: Buffer;
     try {
       bytes = await store.get(hash);

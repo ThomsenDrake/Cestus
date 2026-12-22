@@ -271,7 +271,7 @@ export async function consumeMountedSourcedInvestigationDispatch(
     ...preparation.handoffMaterial.outputArtifacts.map((artifact) => artifact.artifactHash)
   ]);
   for (const contentHash of dependencyHashes) {
-    await copyExactArtifact(
+    await copyMissingExactArtifact(
       input.stores.material,
       input.stores.manifest,
       contentHash
@@ -575,6 +575,23 @@ function uniqueHashes(values: readonly string[]): readonly `sha256:${string}`[] 
     hashes.add(value as `sha256:${string}`);
   }
   return Object.freeze([...hashes]);
+}
+
+async function copyMissingExactArtifact(
+  source: FactoryPortableMountedAgentHandoffProducerResultV1["binding"]["materialStore"],
+  target: FactoryPortableMountedAgentHandoffProducerResultV1["binding"]["manifestStore"],
+  contentHash: `sha256:${string}`
+): Promise<void> {
+  if (typeof target.verifyArtifacts === "function") {
+    try {
+      await target.verifyArtifacts([contentHash]);
+      return;
+    } catch {
+      await copyExactArtifact(source, target, contentHash);
+      return;
+    }
+  }
+  await copyExactArtifact(source, target, contentHash);
 }
 
 async function copyExactArtifact(
