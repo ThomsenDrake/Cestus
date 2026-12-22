@@ -816,7 +816,12 @@ export async function findCrossAgencyBridges(scope: InvestigativeReadScope, quer
     ]));
     const kindMatch = matches.length === 1 ? matches[0]! : Predicate.or(matches);
     const verify = bridgeVerifier(scope, events, graph.hidden, knowledge, eventIndex);
-    const groups = new Map<string, { kind: BridgeKind; normalizedValue: string; sources: BridgeSource[] }>();
+    const groups = new Map<string, {
+      kind: BridgeKind;
+      normalizedValue: string;
+      sources: BridgeSource[];
+      agencyCounts: Map<string, number>;
+    }>();
     let scanTruncated = false;
     let omittedSourceCount = 0;
     if (eligibleAuthorities.length) {
@@ -855,19 +860,13 @@ export async function findCrossAgencyBridges(scope: InvestigativeReadScope, quer
           throw new Error("Helix bridge is outside the requested review state.");
         omittedSourceCount += omittedSources;
         const key = JSON.stringify([kind, normalizedValue]);
-        const group = groups.get(key) ?? { kind, normalizedValue, sources: [] };
-        const room = Math.max(0, bridgeMaxSourcesPerGroup - group.sources.length);
-        if (sources.length <= room) {
-          for (const source of sources) group.sources.push(source);
-        } else {
-          for (const source of sources.slice(0, room)) group.sources.push(source);
-          omittedSourceCount += sources.length - room;
-        }
+        const group = groups.get(key) ?? { kind, normalizedValue, sources: [], agencyCounts: new Map<string, number>() };
+        omittedSourceCount += appendBoundedBridgeSources(group, sources, bridgeMaxSourcesPerGroup);
         groups.set(key, group);
       }
     }
-    const hits = [...groups.values()].filter(group =>
-      new Set(group.sources.map(source => source.agencyId)).size >= 2)
+    const hits = [...groups.values()].filter(group => group.agencyCounts.size >= 2)
+      .map(({ kind, normalizedValue, sources }) => ({ kind, normalizedValue, sources }))
       .sort((a, b) => a.kind.localeCompare(b.kind) || a.normalizedValue.localeCompare(b.normalizedValue));
     const reviews = rankBridgeReviews(hits);
     const end = offset + limit;
@@ -887,6 +886,67 @@ export async function findCrossAgencyBridges(scope: InvestigativeReadScope, quer
       ...(hasMorePages ? { nextCursor: `${cursorScope}/${end}` } : {})
     };
   });
+}
+
+function boundSourcesPreservingAgencies<T extends { readonly agencyId: string }>(
+  sources: readonly T[],
+  limit: number
+): { readonly kept: T[]; readonly omitted: number } {
+  if (sources.length <= limit) return { kept: [...sources], omitted: 0 };
+  const kept: T[] = [];
+  const seenAgencies = new Set<string>();
+  const deferred: T[] = [];
+  for (const source of sources) {
+    if (!seenAgencies.has(source.agencyId)) {
+      if (kept.length < limit) {
+        seenAgencies.add(source.agencyId);
+        kept.push(source);
+      }
+    } else {
+      deferred.push(source);
+    }
+  }
+  for (const source of deferred) {
+    if (kept.length >= limit) break;
+    kept.push(source);
+  }
+  return { kept, omitted: Math.max(0, sources.length - kept.length) };
+}
+
+function appendBoundedBridgeSources(
+  group: {
+    readonly sources: BridgeSource[];
+    readonly agencyCounts: Map<string, number>;
+  },
+  incoming: readonly BridgeSource[],
+  limit: number
+): number {
+  let omitted = 0;
+  for (const source of incoming) {
+    if (group.sources.length < limit) {
+      group.sources.push(source);
+      group.agencyCounts.set(source.agencyId, (group.agencyCounts.get(source.agencyId) ?? 0) + 1);
+      continue;
+    }
+    if (!group.agencyCounts.has(source.agencyId)) {
+      let replaceIndex = -1;
+      for (let index = group.sources.length - 1; index >= 0; index -= 1) {
+        const existingAgency = group.sources[index]!.agencyId;
+        if ((group.agencyCounts.get(existingAgency) ?? 0) > 1) {
+          replaceIndex = index;
+          break;
+        }
+      }
+      if (replaceIndex !== -1) {
+        const evictedAgency = group.sources[replaceIndex]!.agencyId;
+        group.agencyCounts.set(evictedAgency, (group.agencyCounts.get(evictedAgency) ?? 1) - 1);
+        group.sources[replaceIndex] = source;
+        group.agencyCounts.set(source.agencyId, 1);
+      }
+    }
+    omitted += 1;
+  }
+  return omitted;
 }
 
 function rankBridgeReviews(hits: readonly { kind: BridgeKind; normalizedValue: string; sources: readonly BridgeSource[] }[]) {
@@ -990,8 +1050,7 @@ function bridgeVerifier(
     if (!production?.size) return undefined;
     const allProducers = [...production.values()];
     allProducers.sort((a, b) => a.sourceCollectionId < b.sourceCollectionId ? -1 : a.sourceCollectionId > b.sourceCollectionId ? 1 : 0);
-    const producers = allProducers.slice(0, bridgeMaxSourcesPerGroup);
-    const omittedSources = Math.max(0, allProducers.length - producers.length);
+    const { kept: producers, omitted: omittedSources } = boundSourcesPreservingAgencies(allProducers, bridgeMaxSourcesPerGroup);
     const original = originals.get(citation.evidenceId);
     const extraction = extractions.get(JSON.stringify([citation.evidenceId, citation.extractionId]));
     if (!original || original.payload.contentHash !== citation.sourceContentHash ||

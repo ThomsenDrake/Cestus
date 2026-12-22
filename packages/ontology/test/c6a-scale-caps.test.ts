@@ -1075,4 +1075,278 @@ describe("Phase 1 C6a ontology scale caps", () => {
     expect(sampledResult.comparedAfterRowCount).toBeLessThan(4_000);
     expect(sampledResult.totalRemoved).toBe(0);
   });
+
+  it("preserves cross-agency bridges when one agency fills the 200-citation source cap before a second agency appears", async () => {
+    const workspaceId = "ws_c6a_agency_rep";
+    const ledger = new InMemoryEventLedger();
+    const { put, blobStore, derivativeStore } = makeBlobStores();
+    await ledger.append({
+      type: "knowledge.schema.recorded",
+      version: 2,
+      streamId: "knowledge",
+      context,
+      payload: investigationVocabulary
+    });
+
+    const registerProducer = async (agencyId: string, label: string, evidenceId: string, text: string) => {
+      const sourceCollectionId = `src_${agencyId}`;
+      const importBatchId = `imp_${agencyId}`;
+      const extractionId = `parse_${evidenceId}`;
+      const contentHash = put(text);
+      const passage = { text, locator: { kind: "text" as const, block: 1, start: 0, end: text.length } };
+      const extractionHash = put(JSON.stringify({
+        schemaVersion: "evidence-extraction.v1",
+        extractionId,
+        evidenceId,
+        sourceContentHash: contentHash,
+        extractor: localExtractorIdentity,
+        format: "text",
+        text,
+        passages: [passage]
+      }));
+      const producer = { agencyId, name: label };
+      await ledger.append({
+        type: "ingestion.source.registered",
+        version: 1,
+        streamId: sourceCollectionId,
+        context,
+        payload: {
+          sourceCollectionId,
+          label,
+          producer,
+          mode: "read-only",
+          adapter: { name: "local-filesystem", version: "1.0.0" },
+          rootUri: `file:///synthetic/${agencyId}`,
+          workspaceUri: "file:///synthetic"
+        }
+      });
+      const ingested = await ledger.append({
+        type: "evidence.ingested",
+        version: 1,
+        streamId: evidenceId,
+        context,
+        payload: {
+          evidenceId,
+          source: { kind: "file", label: `${evidenceId}.txt` },
+          contentHash,
+          mediaType: "text/plain",
+          sizeBytes: text.length
+        }
+      });
+      await ledger.append({
+        type: "ingestion.evidence.linked",
+        version: 1,
+        streamId: importBatchId,
+        context,
+        payload: {
+          sourceCollectionId,
+          importBatchId,
+          evidenceId,
+          producer,
+          contentHash,
+          occurrenceIds: [`occ_${evidenceId}`]
+        }
+      });
+      const parsed = await ledger.append({
+        type: "ingestion.parse.completed",
+        version: 1,
+        streamId: extractionId,
+        context,
+        payload: {
+          sourceCollectionId,
+          importBatchId,
+          evidenceId,
+          parseJobId: extractionId,
+          lane: "local",
+          parser: localExtractorIdentity,
+          outputHash: extractionHash,
+          outputMediaType: extractionMediaType,
+          completedAt: context.occurredAt
+        }
+      });
+      return { evidenceId, extractionId, contentHash, extractionHash, ingestedId: ingested.id, parsedId: parsed.id, passage };
+    };
+
+    const docA = await registerProducer("agency_alpha", "Alpha Sheriff", "ev_alpha_many", "Harbor Annex operations dossier.");
+    const docB = await registerProducer("agency_beta", "Beta Corrections", "ev_beta_late", "Harbor Annex transfer ledger.");
+
+    const bridgeNodes: Record<string, unknown>[] = [];
+    const addCitation = async (doc: typeof docA, assertionId: string, mentionId: string) => {
+      const proposed = await ledger.append({
+        type: "knowledge.proposed",
+        version: 2,
+        streamId: "knowledge",
+        context,
+        payload: {
+          assertionId,
+          workspaceId,
+          schemaId: investigationVocabulary.schemaId,
+          kind: "entity",
+          predicate: "name",
+          entityType: "organization",
+          mentionId,
+          value: { type: "string", value: "Harbor Annex" },
+          evidence: [{
+            workspaceId,
+            evidenceId: doc.evidenceId,
+            extractionId: doc.extractionId,
+            sourceContentHash: doc.contentHash,
+            extractionContentHash: doc.extractionHash,
+            passageIndex: 0,
+            locator: doc.passage.locator,
+            quote: doc.passage.text,
+            provenanceEventIds: [doc.ingestedId, doc.parsedId]
+          }],
+          provenance: { kind: "manual" }
+        }
+      });
+      await ledger.append({
+        type: "knowledge.reviewed",
+        version: 2,
+        streamId: "knowledge",
+        context,
+        payload: {
+          assertionId,
+          proposalEventId: proposed.id,
+          action: "accept",
+          rationale: "Verified facility",
+          decisionId: `acc_${assertionId}`
+        }
+      });
+      bridgeNodes.push({
+        $label: investigativeBridgeLabel,
+        _db: workspaceId,
+        stableKey: `bridge:${proposed.id}:name:0`,
+        authorityId: proposed.id,
+        assertionId,
+        role: "name",
+        citationIndex: 0,
+        kind: "organization",
+        normalizedValue: "harbor annex",
+        evidenceId: doc.evidenceId,
+        sourceId: doc.evidenceId,
+        contentHash: doc.contentHash,
+        quoteHash: sha256ContentHash(doc.passage.text),
+        locator: JSON.stringify(doc.passage.locator)
+      });
+    };
+
+    for (let i = 0; i < 210; i += 1) {
+      await addCitation(docA, `as_alpha_${String(i).padStart(4, "0")}`, `m_alpha_${String(i).padStart(4, "0")}`);
+    }
+    await addCitation(docB, "as_beta_0001", "m_beta_0001");
+
+    const idMap = new Map<string, string>();
+    let agencyACount = 0;
+    const rawEvents = await ledger.readAll();
+    const events = rawEvents.map((event) => {
+      if (event.type === "knowledge.proposed") {
+        const isAlpha = event.payload.assertionId.startsWith("as_alpha_");
+        const deterministicId = isAlpha
+          ? `evt_0000_alpha_${String(agencyACount++).padStart(4, "0")}`
+          : "evt_ffff_beta_0001";
+        idMap.set(event.id, deterministicId);
+        return { ...event, id: deterministicId };
+      }
+      if (event.type === "knowledge.reviewed") {
+        const mapped = idMap.get(event.payload.proposalEventId);
+        if (mapped !== undefined) {
+          return { ...event, payload: { ...event.payload, proposalEventId: mapped } };
+        }
+      }
+      return event;
+    });
+    const remappedBridgeNodes: Record<string, unknown>[] = bridgeNodes
+      .map((node) => {
+        const mappedAuth = idMap.get(String(node.authorityId)) ?? String(node.authorityId);
+        return {
+          ...node,
+          authorityId: mappedAuth,
+          stableKey: `bridge:${mappedAuth}:name:0`
+        };
+      })
+      .sort((a, b) => String(a.stableKey).localeCompare(String(b.stableKey)));
+    expect(remappedBridgeNodes.findIndex((node) => node["evidenceId"] === docB.evidenceId)).toBe(210);
+    const { watermark, marker } = makeWatermarkAndMarker(workspaceId, events);
+
+    const extractIsInAuthorities = (queryJson: string): Set<string> => {
+      const parsed = JSON.parse(queryJson) as unknown;
+      const values = new Set<string>();
+      const walk = (node: unknown): void => {
+        if (Array.isArray(node)) {
+          for (const item of node) walk(item);
+          return;
+        }
+        if (node !== null && typeof node === "object") {
+          const rec = node as Record<string, unknown>;
+          if (rec.is_in !== null && typeof rec.is_in === "object") {
+            const isIn = rec.is_in as { value?: { property?: string }; values?: { constant?: { string_array?: unknown[] } } };
+            if (isIn.value?.property === "authorityId" && Array.isArray(isIn.values?.constant?.string_array)) {
+              for (const v of isIn.values.constant.string_array) if (typeof v === "string") values.add(v);
+            }
+          }
+          for (const v of Object.values(rec)) walk(v);
+        }
+      };
+      walk(parsed);
+      return values;
+    };
+    const extractAfterStableKey = (queryJson: string): string | undefined => {
+      const parsed = JSON.parse(queryJson) as unknown;
+      let found: string | undefined;
+      const walk = (node: unknown): void => {
+        if (Array.isArray(node)) {
+          for (const item of node) walk(item);
+          return;
+        }
+        if (node !== null && typeof node === "object") {
+          const rec = node as Record<string, unknown>;
+          if (rec.gt !== null && typeof rec.gt === "object") {
+            const gt = rec.gt as { left?: { property?: string }; right?: { constant?: { string?: string } } };
+            if (gt.left?.property === "stableKey" && typeof gt.right?.constant?.string === "string") {
+              found = gt.right.constant.string;
+            }
+          }
+          for (const v of Object.values(rec)) walk(v);
+        }
+      };
+      walk(parsed);
+      return found;
+    };
+
+    const executeRead = vi.fn().mockImplementation(async (batch: Parameters<HelixClient["executeRead"]>[0]) => {
+      const json = batch.toQueryJson();
+      const { query } = JSON.parse(json) as { query: { read: { returns: string[] } } };
+      const returns = query.read.returns;
+      if (returns.includes("nodes")) return watermark;
+      if (returns.includes("marker")) return marker;
+      const auths = extractIsInAuthorities(json);
+      const after = extractAfterStableKey(json);
+      const matching = remappedBridgeNodes
+        .filter((row) => auths.has(String(row.authorityId)) && (after === undefined || String(row.stableKey) > after))
+        .slice(0, HELIX_MAX_FILTER_POINT_READS);
+      return { bridges: matching };
+    });
+
+    const result = await findCrossAgencyBridges(
+      {
+        databaseName: workspaceId,
+        workspaceId,
+        readEvents: async () => events,
+        authorizeLocalRead: () => {},
+        client: { executeRead: executeRead as HelixClient["executeRead"] },
+        blobStore,
+        derivativeStore,
+        evidenceIds: [docA.evidenceId, docB.evidenceId]
+      },
+      { kinds: ["organization"], limit: 10, acceptedOnly: true }
+    );
+
+    expect(result.hits).toHaveLength(1);
+    expect(result.hits[0]!.normalizedValue).toBe("harbor annex");
+    expect(result.hits[0]!.sources).toHaveLength(200);
+    expect(new Set(result.hits[0]!.sources.map((source) => source.agencyId))).toEqual(new Set(["agency_alpha", "agency_beta"]));
+    expect(result.omittedSourceCount).toBe(11);
+    expect(result.truncated).toBe(true);
+  });
 });

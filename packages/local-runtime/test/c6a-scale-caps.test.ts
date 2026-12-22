@@ -29,7 +29,10 @@ import { ledgerWatermarkFromEvents } from "../../ontology/src/helix-watermark.js
 import { investigationVocabulary } from "../../ontology/src/knowledge-contracts.js";
 import { KnowledgeService } from "../../ontology/src/knowledge-service.js";
 import { createPortableWorkspace, mountPortableWorkspace } from "../../workspace/src/index.js";
-import { bindMountedAdvisoryHandoffForLocalAgentRuntimeFactory } from "../src/agent-runtime-factory.js";
+import {
+  bindMountedAdvisoryHandoffForLocalAgentRuntimeFactory,
+  bindMountedSourcedInvestigationHandoffForLocalAgentRuntimeFactory
+} from "../src/agent-runtime-factory.js";
 import { createMountedSourcedInvestigationExecutionPort } from "../src/agent-runtime-mounted-task.js";
 import { resolveLocalRuntimeConfig } from "../src/config.js";
 import { createWorkspaceKnowledgeService } from "../src/knowledge-http-routes.js";
@@ -1085,4 +1088,698 @@ describe("Phase 1 C6a local-runtime scale caps & accepted graph projection", () 
       (mounted.workspace as { close?: () => void }).close?.();
     }
   });
+
+  it("caps accepted-graph-projection.v1 to the run-type 16 KiB rendered section limit on timeline-builder and keeps relationship endpoints together", async () => {
+    const workspaceRoot = mkdtempSync(join(tmpdir(), "cestus-c6a-16k-timeline-"));
+    tempDirs.push(workspaceRoot);
+    const workspaceId = "ws_c6a_16k_timeline";
+    createPortableWorkspace({
+      rootDir: workspaceRoot,
+      workspaceId,
+      label: "Synthetic 16 KiB rendered section test",
+      createdAt: nowIso,
+      createdBy: residentActor.id
+    });
+    const handle = createSqlitePrrRuntime({
+      config: resolveLocalRuntimeConfig({
+        cwd: workspaceRoot,
+        env: { CESTUS_LOCAL_STORAGE: "portable-workspace", CESTUS_WORKSPACE_ROOT: workspaceRoot }
+      }),
+      actor: { id: "actor_c6a_16k", kind: "system", label: "C6a 16k Runtime" },
+      now: () => nowIso
+    });
+    openHandles.push(handle);
+    const setup = createAgentRuntime({ ledger: handle.ledger, actor: residentActor, now: () => nowIso, providers: [] });
+    await setup.initializeDefaultIdentity({ workspaceId, allowedRunTypes: ["timeline-builder"] });
+    const mount = handle.mountedWorkspace!;
+    const blobStore = new FileBlobStore(mount.paths.blobRoot);
+    const derivativeStore = new FileBlobStore(mount.paths.derivativeRoot);
+    const context = {
+      actor: operator,
+      occurredAt: nowIso,
+      correlationId: `corr_${workspaceId}`,
+      coreVersion: "0.1.0",
+      packVersions: { core: "0.1.0", ingestion: "0.1.0", knowledge: "0.1.0" }
+    };
+
+    const text = "Synthetic procurement dossier dated 2026-03-14 listing 16 contracted entities and two award relationships.";
+    const stored = await blobStore.put(Buffer.from(text, "utf8"));
+    const occurrenceId = "occ_16k_01";
+    await handle.ledger.append({
+      type: "ingestion.occurrence.observed",
+      version: 1,
+      streamId: `ingestion_occurrence_${occurrenceId}`,
+      context,
+      payload: {
+        occurrenceId,
+        scanBatchId: "scan_16k",
+        sourceCollectionId: "src_16k",
+        contentHash: stored.contentHash,
+        sourcePath: "records/dossier_16k.txt",
+        sizeBytes: stored.sizeBytes,
+        observedAt: nowIso,
+        status: "new"
+      }
+    });
+    const ingested = await handle.ledger.append({
+      type: "evidence.ingested",
+      version: 1,
+      streamId: "evidence_ev_16k_01",
+      context,
+      payload: {
+        evidenceId: "ev_16k_01",
+        source: { kind: "file", label: "dossier_16k.txt" },
+        contentHash: stored.contentHash,
+        mediaType: "text/plain",
+        sizeBytes: stored.sizeBytes
+      }
+    });
+    const linked = await handle.ledger.append({
+      type: "ingestion.evidence.linked",
+      version: 1,
+      streamId: "ingestion_evidence_link_ev_16k_01",
+      context: { ...context, causationId: ingested.id },
+      payload: {
+        evidenceId: "ev_16k_01",
+        sourceCollectionId: "src_16k",
+        importBatchId: "imp_16k",
+        contentHash: stored.contentHash,
+        occurrenceIds: [occurrenceId]
+      }
+    });
+    const extractionId = "parse_ev_16k_01";
+    const locator = { kind: "text" as const, block: 1, start: 0, end: text.length };
+    const derivative = await derivativeStore.put(Buffer.from(JSON.stringify(extractionArtifactSchema.parse({
+      schemaVersion: "evidence-extraction.v1",
+      extractionId,
+      evidenceId: "ev_16k_01",
+      sourceContentHash: stored.contentHash,
+      extractor: localExtractorIdentity,
+      format: "text",
+      text,
+      passages: [{ text, locator }]
+    }))));
+    const parsed = await handle.ledger.append({
+      type: "ingestion.parse.completed",
+      version: 1,
+      streamId: extractionId,
+      context: { ...context, causationId: linked.id },
+      payload: {
+        sourceCollectionId: "src_16k",
+        importBatchId: "imp_16k",
+        evidenceId: "ev_16k_01",
+        parseJobId: extractionId,
+        lane: "local",
+        parser: localExtractorIdentity,
+        outputHash: derivative.contentHash,
+        outputMediaType: extractionMediaType,
+        completedAt: nowIso
+      }
+    });
+    await handle.ledger.append({
+      type: "knowledge.schema.recorded",
+      version: 2,
+      streamId: "knowledge",
+      context,
+      payload: investigationVocabulary
+    });
+
+    for (let i = 0; i < 16; i += 1) {
+      const idx = String(i).padStart(2, "0");
+      const assertionId = `as_16k_entity_${idx}`;
+      const mentionId = `m_16k_entity_${idx}`;
+      const label = `Synthetic Regional Contractor Organization ${idx} Operating Detention Transport Services`;
+      const proposed = await handle.ledger.append({
+        type: "knowledge.proposed",
+        version: 2,
+        streamId: "knowledge",
+        context,
+        payload: {
+          assertionId,
+          workspaceId,
+          schemaId: investigationVocabulary.schemaId,
+          kind: "entity",
+          predicate: "name",
+          entityType: "organization",
+          mentionId,
+          value: { type: "string", value: label },
+          evidence: [{
+            workspaceId,
+            evidenceId: "ev_16k_01",
+            extractionId,
+            sourceContentHash: stored.contentHash,
+            extractionContentHash: derivative.contentHash,
+            passageIndex: 0,
+            locator,
+            quote: text,
+            provenanceEventIds: [ingested.id, parsed.id]
+          }],
+          provenance: { kind: "manual" }
+        }
+      });
+      await handle.ledger.append({
+        type: "knowledge.mention.bound",
+        version: 2,
+        streamId: "knowledge",
+        context,
+        payload: {
+          mentionId,
+          assertionId,
+          entityId: `ent_16k_${idx}`,
+          entityType: "organization",
+          label,
+          previousEntityId: null,
+          decisionId: `bind_16k_${idx}`,
+          rationale: "Verified entity"
+        }
+      });
+      await handle.ledger.append({
+        type: "knowledge.reviewed",
+        version: 2,
+        streamId: "knowledge",
+        context,
+        payload: {
+          assertionId,
+          proposalEventId: proposed.id,
+          action: "accept",
+          rationale: "Accepted entity",
+          decisionId: `acc_16k_${idx}`
+        }
+      });
+    }
+    const relProposed = await handle.ledger.append({
+      type: "knowledge.proposed",
+      version: 2,
+      streamId: "knowledge",
+      context,
+      payload: {
+        assertionId: "as_16k_rel_00",
+        workspaceId,
+        schemaId: investigationVocabulary.schemaId,
+        kind: "relationship",
+        predicate: "awarded",
+        subjectMentionId: "m_16k_entity_00",
+        value: { type: "entity", mentionId: "m_16k_entity_01" },
+        evidence: [{
+          workspaceId,
+          evidenceId: "ev_16k_01",
+          extractionId,
+          sourceContentHash: stored.contentHash,
+          extractionContentHash: derivative.contentHash,
+          passageIndex: 0,
+          locator,
+          quote: text,
+          provenanceEventIds: [ingested.id, parsed.id]
+        }],
+        provenance: { kind: "manual" }
+      }
+    });
+    await handle.ledger.append({
+      type: "knowledge.reviewed",
+      version: 2,
+      streamId: "knowledge",
+      context,
+      payload: {
+        assertionId: "as_16k_rel_00",
+        proposalEventId: relProposed.id,
+        action: "accept",
+        rationale: "Accepted relationship",
+        decisionId: "acc_16k_rel_00"
+      }
+    });
+
+    const taskId = "task_c6a_16k_timeline";
+    const runId = "run_c6a_16k_timeline";
+    const createdTask = await setup.createTask({
+      taskId,
+      title: "Build timeline for 16-entity procurement dossier",
+      requestedBy: residentActor.id,
+      priority: "normal",
+      sourceEventIds: [ingested.id, linked.id],
+      inputArtifactHashes: [stored.contentHash]
+    });
+    expect(createdTask.ok).toBe(true);
+
+    const supervision = createResidentSupervisionRuntime({
+      runtimeHandle: handle,
+      actor: residentActor,
+      now: () => nowIso,
+      issueMountedSourcedInvestigationHandoff: async (wakeRuntime, task) => {
+        const sourced = task as unknown as { readonly taskId: string; readonly runId: string };
+        return await bindMountedSourcedInvestigationHandoffForLocalAgentRuntimeFactory({
+          wakeRuntime,
+          taskId: sourced.taskId,
+          runId: sourced.runId,
+          runType: "timeline-builder"
+        });
+      },
+      sourcedInvestigationExecution: createMountedSourcedInvestigationExecutionPort({
+        handle,
+        now: () => nowIso,
+        operator
+      })
+    });
+    const execution = await supervision.executeSourcedInvestigation({
+      taskId,
+      runId,
+      runType: "timeline-builder",
+      evidenceIds: ["ev_16k_01"]
+    }) as { recorded: { handoff: { status: string; outputArtifacts: readonly { artifactKind: string; artifactHash: ContentHash }[] } } };
+    await supervision.stop();
+
+    expect(execution.recorded.handoff.status).toBe("ready-for-review");
+    const artifactRef = execution.recorded.handoff.outputArtifacts.find((item) => item.artifactKind === "timeline-artifact")!;
+    const timelineArtifact = await readStoredJsonArtifact(handle, artifactRef.artifactHash) as {
+      contextPackRefs: readonly { contextPackId: string; contentHash: ContentHash }[];
+    };
+    const graphPackRef = timelineArtifact.contextPackRefs.find((ref) => ref.contextPackId === "accepted-graph-projection.v1")!;
+    const graphPack = await readStoredJsonArtifact(handle, graphPackRef.contentHash) as {
+      items: {
+        assertions: readonly { assertionId: string }[];
+        entities: readonly { entityId: string }[];
+        relationships: readonly { relationshipId: string; sourceEntityId: string; targetEntityId: string }[];
+      };
+      omissions: readonly { reasonCode: string; refKind: string; count: number }[];
+    };
+    expect(graphPack.omissions.some((omission) => omission.reasonCode === "context-budget-omitted")).toBe(true);
+    const entityIds = new Set(graphPack.items.entities.map((entity) => entity.entityId));
+    for (const rel of graphPack.items.relationships) {
+      expect(entityIds.has(rel.sourceEntityId)).toBe(true);
+      expect(entityIds.has(rel.targetEntityId)).toBe(true);
+    }
+  }, 20_000);
+
+  it("resolves all mounted planner context packs (including 32 KiB governance-locks.v1) for 110 production-shaped 71-char evidence IDs", async () => {
+    const workspaceRoot = mkdtempSync(join(tmpdir(), "cestus-c6a-110-prod-ids-"));
+    tempDirs.push(workspaceRoot);
+    const workspaceId = "ws_c6a_110_prod_ids";
+    createPortableWorkspace({
+      rootDir: workspaceRoot,
+      workspaceId,
+      label: "Synthetic 110 production-shaped evidence IDs",
+      createdAt: nowIso,
+      createdBy: residentActor.id
+    });
+    const handle = createSqlitePrrRuntime({
+      config: resolveLocalRuntimeConfig({
+        cwd: workspaceRoot,
+        env: { CESTUS_LOCAL_STORAGE: "portable-workspace", CESTUS_WORKSPACE_ROOT: workspaceRoot }
+      }),
+      actor: { id: "actor_c6a_110", kind: "system", label: "C6a 110 Runtime" },
+      now: () => nowIso
+    });
+    openHandles.push(handle);
+    const setup = createAgentRuntime({ ledger: handle.ledger, actor: residentActor, now: () => nowIso, providers: [] });
+    await setup.initializeDefaultIdentity({ workspaceId, allowedRunTypes: ["investigation-planner"] });
+    const mount = handle.mountedWorkspace!;
+    const blobStore = new FileBlobStore(mount.paths.blobRoot);
+    const context = {
+      actor: operator,
+      occurredAt: nowIso,
+      correlationId: `corr_${workspaceId}`,
+      coreVersion: "0.1.0",
+      packVersions: { core: "0.1.0", ingestion: "0.1.0", knowledge: "0.1.0" }
+    };
+
+    const sourceEventIds: string[] = [];
+    const inputArtifactHashes: `sha256:${string}`[] = [];
+    for (let i = 0; i < 110; i += 1) {
+      const text = `Synthetic production record ${i} for fiscal audit.`;
+      const stored = await blobStore.put(Buffer.from(text, "utf8"));
+      const evidenceId = `ev_${stored.contentHash.slice("sha256:".length)}`;
+      expect(evidenceId.length).toBe(67);
+      const occurrenceId = `occ_${String(i).padStart(4, "0")}`;
+      await handle.ledger.append({
+        type: "ingestion.occurrence.observed",
+        version: 1,
+        streamId: `ingestion_occurrence_${occurrenceId}`,
+        context,
+        payload: {
+          occurrenceId,
+          scanBatchId: "scan_110",
+          sourceCollectionId: "src_110",
+          contentHash: stored.contentHash,
+          sourcePath: `records/record_${String(i).padStart(4, "0")}.txt`,
+          sizeBytes: stored.sizeBytes,
+          observedAt: nowIso,
+          status: "new"
+        }
+      });
+      const ingested = await handle.ledger.append({
+        type: "evidence.ingested",
+        version: 1,
+        streamId: `evidence_${evidenceId}`,
+        context,
+        payload: {
+          evidenceId,
+          source: { kind: "file", label: `record_${String(i).padStart(4, "0")}.txt` },
+          contentHash: stored.contentHash,
+          mediaType: "text/plain",
+          sizeBytes: stored.sizeBytes
+        }
+      });
+      const linked = await handle.ledger.append({
+        type: "ingestion.evidence.linked",
+        version: 1,
+        streamId: `ingestion_evidence_link_${evidenceId}`,
+        context: { ...context, causationId: ingested.id },
+        payload: {
+          evidenceId,
+          sourceCollectionId: "src_110",
+          importBatchId: "imp_110",
+          contentHash: stored.contentHash,
+          occurrenceIds: [occurrenceId]
+        }
+      });
+      sourceEventIds.push(ingested.id, linked.id);
+      inputArtifactHashes.push(stored.contentHash);
+    }
+
+    const taskId = "task_c6a_110_prod";
+    const runId = "run_c6a_110_prod";
+    const createdTask = await setup.createTask({
+      taskId,
+      title: "Plan investigation across 110 production-shaped documents",
+      requestedBy: residentActor.id,
+      priority: "normal",
+      sourceEventIds,
+      inputArtifactHashes
+    });
+    expect(createdTask.ok).toBe(true);
+
+    const supervision = createResidentSupervisionRuntime({
+      runtimeHandle: handle,
+      actor: residentActor,
+      now: () => nowIso,
+      issueMountedSourcedInvestigationHandoff: async (wakeRuntime, task) => {
+        const advisory = task as unknown as { readonly taskId: string; readonly runId: string };
+        return await bindMountedAdvisoryHandoffForLocalAgentRuntimeFactory({
+          wakeRuntime,
+          taskId: advisory.taskId,
+          runId: advisory.runId,
+          runType: "investigation-planner",
+          investigationId: "inv_c6a_110_prod"
+        });
+      },
+      sourcedInvestigationExecution: createMountedSourcedInvestigationExecutionPort({
+        handle,
+        now: () => nowIso,
+        operator
+      })
+    });
+    const execution = await supervision.executeSourcedInvestigation({
+      taskId,
+      runId,
+      runType: "investigation-planner",
+      investigationId: "inv_c6a_110_prod"
+    }) as { recorded: { handoff: { status: string; outputArtifacts: readonly { artifactKind: string; artifactHash: ContentHash }[] } } };
+    await supervision.stop();
+
+    expect(execution.recorded.handoff.status).toBe("ready-for-review");
+    const planRef = execution.recorded.handoff.outputArtifacts.find((item) => item.artifactKind === "investigation-plan-artifact")!;
+    const plan = await readStoredJsonArtifact(handle, planRef.artifactHash) as {
+      contextPackRefs: readonly { contextPackId: string; contentHash: ContentHash; sizeBytes: number }[];
+    };
+    const govRef = plan.contextPackRefs.find((ref) => ref.contextPackId === "governance-locks.v1")!;
+    const evRef = plan.contextPackRefs.find((ref) => ref.contextPackId === "evidence-summary.v1")!;
+    expect(govRef.sizeBytes).toBeLessThanOrEqual(32_768);
+    expect(evRef.sizeBytes).toBeLessThanOrEqual(65_536);
+    const govPack = await readStoredJsonArtifact(handle, govRef.contentHash) as {
+      omissions: readonly { refKind: string; count: number }[];
+    };
+    expect(govPack.omissions.some((omission) => omission.refKind === "evidence" && omission.count > 0)).toBe(true);
+  }, 30_000);
+
+  it("uses only the latest binding per mention when an identity repair moves a mention to a new entity while the old entity survives", async () => {
+    const workspaceRoot = mkdtempSync(join(tmpdir(), "cestus-c6a-repair-mention-"));
+    tempDirs.push(workspaceRoot);
+    const workspaceId = "ws_c6a_repair_mention";
+    createPortableWorkspace({
+      rootDir: workspaceRoot,
+      workspaceId,
+      label: "Synthetic mention repair test",
+      createdAt: nowIso,
+      createdBy: residentActor.id
+    });
+    const handle = createSqlitePrrRuntime({
+      config: resolveLocalRuntimeConfig({
+        cwd: workspaceRoot,
+        env: { CESTUS_LOCAL_STORAGE: "portable-workspace", CESTUS_WORKSPACE_ROOT: workspaceRoot }
+      }),
+      actor: { id: "actor_c6a_repair", kind: "system", label: "C6a Repair Runtime" },
+      now: () => nowIso
+    });
+    openHandles.push(handle);
+    const setup = createAgentRuntime({ ledger: handle.ledger, actor: residentActor, now: () => nowIso, providers: [] });
+    await setup.initializeDefaultIdentity({ workspaceId, allowedRunTypes: ["investigation-planner"] });
+    const mount = handle.mountedWorkspace!;
+    const blobStore = new FileBlobStore(mount.paths.blobRoot);
+    const derivativeStore = new FileBlobStore(mount.paths.derivativeRoot);
+    const context = {
+      actor: operator,
+      occurredAt: nowIso,
+      correlationId: `corr_${workspaceId}`,
+      coreVersion: "0.1.0",
+      packVersions: { core: "0.1.0", ingestion: "0.1.0", knowledge: "0.1.0" }
+    };
+
+    const text = "Synthetic contract naming Original Surviving Org and Moved Target Org.";
+    const stored = await blobStore.put(Buffer.from(text, "utf8"));
+    await handle.ledger.append({
+      type: "ingestion.occurrence.observed",
+      version: 1,
+      streamId: "ingestion_occurrence_occ_rep_01",
+      context,
+      payload: {
+        occurrenceId: "occ_rep_01",
+        scanBatchId: "scan_rep",
+        sourceCollectionId: "src_rep",
+        contentHash: stored.contentHash,
+        sourcePath: "records/repair.txt",
+        sizeBytes: stored.sizeBytes,
+        observedAt: nowIso,
+        status: "new"
+      }
+    });
+    const ingested = await handle.ledger.append({
+      type: "evidence.ingested",
+      version: 1,
+      streamId: "evidence_ev_rep_01",
+      context,
+      payload: {
+        evidenceId: "ev_rep_01",
+        source: { kind: "file", label: "repair.txt" },
+        contentHash: stored.contentHash,
+        mediaType: "text/plain",
+        sizeBytes: stored.sizeBytes
+      }
+    });
+    const linked = await handle.ledger.append({
+      type: "ingestion.evidence.linked",
+      version: 1,
+      streamId: "ingestion_evidence_link_ev_rep_01",
+      context: { ...context, causationId: ingested.id },
+      payload: {
+        evidenceId: "ev_rep_01",
+        sourceCollectionId: "src_rep",
+        importBatchId: "imp_rep",
+        contentHash: stored.contentHash,
+        occurrenceIds: ["occ_rep_01"]
+      }
+    });
+    const extractionId = "parse_ev_rep_01";
+    const locator = { kind: "text" as const, block: 1, start: 0, end: text.length };
+    const derivative = await derivativeStore.put(Buffer.from(JSON.stringify(extractionArtifactSchema.parse({
+      schemaVersion: "evidence-extraction.v1",
+      extractionId,
+      evidenceId: "ev_rep_01",
+      sourceContentHash: stored.contentHash,
+      extractor: localExtractorIdentity,
+      format: "text",
+      text,
+      passages: [{ text, locator }]
+    }))));
+    const parsed = await handle.ledger.append({
+      type: "ingestion.parse.completed",
+      version: 1,
+      streamId: extractionId,
+      context: { ...context, causationId: linked.id },
+      payload: {
+        sourceCollectionId: "src_rep",
+        importBatchId: "imp_rep",
+        evidenceId: "ev_rep_01",
+        parseJobId: extractionId,
+        lane: "local",
+        parser: localExtractorIdentity,
+        outputHash: derivative.contentHash,
+        outputMediaType: extractionMediaType,
+        completedAt: nowIso
+      }
+    });
+    await handle.ledger.append({
+      type: "knowledge.schema.recorded",
+      version: 2,
+      streamId: "knowledge",
+      context,
+      payload: investigationVocabulary
+    });
+
+    const proposeAndAccept = async (assertionId: string, mentionId: string, value: string) => {
+      const proposed = await handle.ledger.append({
+        type: "knowledge.proposed",
+        version: 2,
+        streamId: "knowledge",
+        context,
+        payload: {
+          assertionId,
+          workspaceId,
+          schemaId: investigationVocabulary.schemaId,
+          kind: "entity",
+          predicate: "name",
+          entityType: "organization",
+          mentionId,
+          value: { type: "string", value },
+          evidence: [{
+            workspaceId,
+            evidenceId: "ev_rep_01",
+            extractionId,
+            sourceContentHash: stored.contentHash,
+            extractionContentHash: derivative.contentHash,
+            passageIndex: 0,
+            locator,
+            quote: text,
+            provenanceEventIds: [ingested.id, parsed.id]
+          }],
+          provenance: { kind: "manual" }
+        }
+      });
+      await handle.ledger.append({
+        type: "knowledge.reviewed",
+        version: 2,
+        streamId: "knowledge",
+        context,
+        payload: {
+          assertionId,
+          proposalEventId: proposed.id,
+          action: "accept",
+          rationale: "Accepted entity",
+          decisionId: `acc_${assertionId}`
+        }
+      });
+    };
+
+    await proposeAndAccept("as_rep_survive", "m_rep_survive", "Original Surviving Org");
+    await proposeAndAccept("as_rep_moved", "m_rep_moved", "Moved Target Org");
+
+    await handle.ledger.append({
+      type: "knowledge.mention.bound",
+      version: 2,
+      streamId: "knowledge",
+      context,
+      payload: {
+        mentionId: "m_rep_survive",
+        assertionId: "as_rep_survive",
+        entityId: "ent_surviving",
+        entityType: "organization",
+        label: "Original Surviving Org",
+        previousEntityId: null,
+        decisionId: "bind_survive",
+        rationale: "Initial binding"
+      }
+    });
+    const staleBind = await handle.ledger.append({
+      type: "knowledge.mention.bound",
+      version: 2,
+      streamId: "knowledge",
+      context,
+      payload: {
+        mentionId: "m_rep_moved",
+        assertionId: "as_rep_moved",
+        entityId: "ent_surviving",
+        entityType: "organization",
+        label: "Wrong Stale Alias",
+        previousEntityId: null,
+        decisionId: "bind_moved_initial",
+        rationale: "Mistakenly bound to surviving entity"
+      }
+    });
+    const repairedBind = await handle.ledger.append({
+      type: "knowledge.mention.bound",
+      version: 2,
+      streamId: "knowledge",
+      context,
+      payload: {
+        mentionId: "m_rep_moved",
+        assertionId: "as_rep_moved",
+        entityId: "ent_target",
+        entityType: "organization",
+        label: "Moved Target Org",
+        previousEntityId: "ent_surviving",
+        decisionId: "bind_moved_repaired",
+        rationale: "Moved mention to distinct target entity"
+      }
+    });
+
+    const taskId = "task_c6a_repair_mention";
+    const runId = "run_c6a_repair_mention";
+    const createdTask = await setup.createTask({
+      taskId,
+      title: "Plan investigation after mention identity repair",
+      requestedBy: residentActor.id,
+      priority: "normal",
+      sourceEventIds: [ingested.id, linked.id],
+      inputArtifactHashes: [stored.contentHash]
+    });
+    expect(createdTask.ok).toBe(true);
+
+    const supervision = createResidentSupervisionRuntime({
+      runtimeHandle: handle,
+      actor: residentActor,
+      now: () => nowIso,
+      issueMountedSourcedInvestigationHandoff: async (wakeRuntime, task) => {
+        const advisory = task as unknown as { readonly taskId: string; readonly runId: string };
+        return await bindMountedAdvisoryHandoffForLocalAgentRuntimeFactory({
+          wakeRuntime,
+          taskId: advisory.taskId,
+          runId: advisory.runId,
+          runType: "investigation-planner",
+          investigationId: "inv_c6a_repair"
+        });
+      },
+      sourcedInvestigationExecution: createMountedSourcedInvestigationExecutionPort({
+        handle,
+        now: () => nowIso,
+        operator
+      })
+    });
+    const execution = await supervision.executeSourcedInvestigation({
+      taskId,
+      runId,
+      runType: "investigation-planner",
+      investigationId: "inv_c6a_repair"
+    }) as { recorded: { handoff: { status: string; outputArtifacts: readonly { artifactKind: string; artifactHash: ContentHash }[] } } };
+    await supervision.stop();
+
+    expect(execution.recorded.handoff.status).toBe("ready-for-review");
+    const planRef = execution.recorded.handoff.outputArtifacts.find((item) => item.artifactKind === "investigation-plan-artifact")!;
+    const plan = await readStoredJsonArtifact(handle, planRef.artifactHash) as {
+      contextPackRefs: readonly { contextPackId: string; contentHash: ContentHash }[];
+    };
+    const graphPackRef = plan.contextPackRefs.find((ref) => ref.contextPackId === "accepted-graph-projection.v1")!;
+    const graphPack = await readStoredJsonArtifact(handle, graphPackRef.contentHash) as {
+      items: {
+        entities: readonly { entityId: string; safeLabel: string; sourceEventIds: readonly string[] }[];
+      };
+    };
+    const surviving = graphPack.items.entities.find((entity) => entity.entityId === "ent_surviving");
+    const target = graphPack.items.entities.find((entity) => entity.entityId === "ent_target");
+    expect(surviving).toBeDefined();
+    expect(surviving!.safeLabel).toBe("Original Surviving Org");
+    expect(surviving!.sourceEventIds).not.toContain(staleBind.id);
+    expect(surviving!.sourceEventIds).not.toContain(repairedBind.id);
+    expect(target).toBeDefined();
+    expect(target!.safeLabel).toBe("Moved Target Org");
+    expect(target!.sourceEventIds).toContain(repairedBind.id);
+    expect(target!.sourceEventIds).not.toContain(staleBind.id);
+  }, 20_000);
 });
