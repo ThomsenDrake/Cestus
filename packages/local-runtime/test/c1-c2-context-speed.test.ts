@@ -947,4 +947,431 @@ describe("C1 + C2 specialist context-build speed and security invariants", () =>
     }]);
     expect(ingestEvent.id).toBeTruthy();
   });
+
+  it("memoizes corpus-passages, evidence-summary, and accepted-graph-projection across 3 specialist waves and withholds embedded restricted passages during narrow-scope canonical recovery", async () => {
+    const rootDir = mkdtempSync(join(tmpdir(), "cestus-c1-c2-memo-"));
+    tempDirs.push(rootDir);
+    const workspaceId = "ws_synth_c1_c2_memo";
+    const created = createPortableWorkspace({
+      rootDir,
+      workspaceId,
+      label: "Synthetic C1 C2 Memo",
+      createdBy: operator.id
+    });
+    const blobStore = new FileBlobStore(created.paths.blobRoot);
+    const derivativeStore = new FileBlobStore(created.paths.derivativeRoot);
+    const ledger = new InMemoryEventLedger();
+
+    const restrictedSecretSegment = "Confidential witness shelter relocation schedule and unlisted facility intake protocol for quarterly detention audit.";
+    const cleanAuditPassage = "County quarterly detention audit memorandum confirming 450 minimum contracted beds and reconciliation deadline.";
+    const cleanFollowupPassage = "Supplemental quarterly detention audit note confirming invoice verification workflow for County Sheriff.";
+
+    const quarantinedSource = await blobStore.put(Buffer.from(restrictedSecretSegment));
+    const quarantinedIngest = await ledger.append({
+      type: "evidence.ingested",
+      version: 1,
+      streamId: "evidence_ev_memo_quar",
+      context: {
+        actor: { id: "actor_ingest", kind: "system", label: "Ingestion" },
+        occurredAt,
+        correlationId: "corr_memo_quar_ing",
+        coreVersion: "0.1.0",
+        packVersions: { core: "0.1.0" }
+      },
+      payload: {
+        evidenceId: "ev_memo_quar",
+        source: { kind: "file", label: "quarantined-dossier.txt" },
+        contentHash: quarantinedSource.contentHash,
+        mediaType: "text/plain",
+        sizeBytes: Buffer.byteLength(restrictedSecretSegment)
+      }
+    });
+    const quarantinedExtraction = await derivativeStore.put(Buffer.from(JSON.stringify({
+      schemaVersion: "evidence-extraction.v1",
+      extractionId: "parse_memo_quar",
+      evidenceId: "ev_memo_quar",
+      sourceContentHash: quarantinedSource.contentHash,
+      extractor: localExtractorIdentity,
+      format: "text",
+      text: restrictedSecretSegment,
+      passages: [{
+        locator: { kind: "text", block: 1, start: 0, end: restrictedSecretSegment.length },
+        text: restrictedSecretSegment
+      }]
+    })));
+    await ledger.append({
+      type: "ingestion.parse.completed",
+      version: 1,
+      streamId: "parse_memo_quar",
+      context: {
+        actor: { id: "actor_ingest", kind: "system", label: "Ingestion" },
+        occurredAt,
+        correlationId: "corr_memo_quar_parse",
+        coreVersion: "0.1.0",
+        packVersions: { core: "0.1.0" }
+      },
+      payload: {
+        sourceCollectionId: "src_memo",
+        importBatchId: "imp_memo",
+        evidenceId: "ev_memo_quar",
+        parseJobId: "parse_memo_quar",
+        lane: "local",
+        parser: localExtractorIdentity,
+        outputHash: quarantinedExtraction.contentHash,
+        outputMediaType: extractionMediaType,
+        completedAt: occurredAt
+      }
+    });
+    const governanceService = new GovernanceService({ ledger, actor: operator });
+    await governanceService.quarantineEvidence({
+      quarantineId: "quarantine_memo_01",
+      evidenceId: "ev_memo_quar",
+      quarantinedBy: operator.id,
+      lockLevel: "all",
+      reason: "Synthetic PR #143 governance quarantine."
+    });
+
+    const mixedPassages = [
+      { text: restrictedSecretSegment, locator: { kind: "text" as const, block: 1, start: 0, end: restrictedSecretSegment.length } },
+      { text: cleanAuditPassage, locator: { kind: "text" as const, block: 2, start: 0, end: cleanAuditPassage.length } },
+      { text: cleanFollowupPassage, locator: { kind: "text" as const, block: 3, start: 0, end: cleanFollowupPassage.length } }
+    ];
+    const mixedFullText = mixedPassages.map((p) => p.text).join("\n\n");
+    const mixedSource = await blobStore.put(Buffer.from(mixedFullText));
+    const mixedIngest = await ledger.append({
+      type: "evidence.ingested",
+      version: 1,
+      streamId: "evidence_ev_memo_mixed",
+      context: {
+        actor: { id: "actor_ingest", kind: "system", label: "Ingestion" },
+        occurredAt,
+        correlationId: "corr_memo_mixed_ing",
+        coreVersion: "0.1.0",
+        packVersions: { core: "0.1.0" }
+      },
+      payload: {
+        evidenceId: "ev_memo_mixed",
+        source: { kind: "file", label: "detention-audit-packet.txt" },
+        contentHash: mixedSource.contentHash,
+        mediaType: "text/plain",
+        sizeBytes: Buffer.byteLength(mixedFullText)
+      }
+    });
+    const mixedExtraction = await derivativeStore.put(Buffer.from(JSON.stringify({
+      schemaVersion: "evidence-extraction.v1",
+      extractionId: "parse_memo_mixed",
+      evidenceId: "ev_memo_mixed",
+      sourceContentHash: mixedSource.contentHash,
+      extractor: localExtractorIdentity,
+      format: "text",
+      text: mixedFullText,
+      passages: mixedPassages
+    })));
+    const mixedParse = await ledger.append({
+      type: "ingestion.parse.completed",
+      version: 1,
+      streamId: "parse_memo_mixed",
+      context: {
+        actor: { id: "actor_ingest", kind: "system", label: "Ingestion" },
+        occurredAt,
+        correlationId: "corr_memo_mixed_parse",
+        coreVersion: "0.1.0",
+        packVersions: { core: "0.1.0" }
+      },
+      payload: {
+        sourceCollectionId: "src_memo",
+        importBatchId: "imp_memo",
+        evidenceId: "ev_memo_mixed",
+        parseJobId: "parse_memo_mixed",
+        lane: "local",
+        parser: localExtractorIdentity,
+        outputHash: mixedExtraction.contentHash,
+        outputMediaType: extractionMediaType,
+        completedAt: occurredAt
+      }
+    });
+
+    const otherDocs: Array<{ evidenceId: string; contentHash: ContentHash; ingestId: string; extractionHash: ContentHash }> = [];
+    for (let i = 0; i < 3; i += 1) {
+      const evidenceId = `ev_memo_peer_${i}`;
+      const text = `Peer county correspondence ${i} referencing unrelated zoning permits.`;
+      const source = await blobStore.put(Buffer.from(text));
+      const ingest = await ledger.append({
+        type: "evidence.ingested",
+        version: 1,
+        streamId: `evidence_${evidenceId}`,
+        context: {
+          actor: { id: "actor_ingest", kind: "system", label: "Ingestion" },
+          occurredAt,
+          correlationId: `corr_memo_peer_ing_${i}`,
+          coreVersion: "0.1.0",
+          packVersions: { core: "0.1.0" }
+        },
+        payload: {
+          evidenceId,
+          source: { kind: "file", label: `peer-${i}.txt` },
+          contentHash: source.contentHash,
+          mediaType: "text/plain",
+          sizeBytes: Buffer.byteLength(text)
+        }
+      });
+      const extraction = await derivativeStore.put(Buffer.from(JSON.stringify({
+        schemaVersion: "evidence-extraction.v1",
+        extractionId: `parse_memo_peer_${i}`,
+        evidenceId,
+        sourceContentHash: source.contentHash,
+        extractor: localExtractorIdentity,
+        format: "text",
+        text,
+        passages: [{ locator: { kind: "text", block: 1, start: 0, end: text.length }, text }]
+      })));
+      await ledger.append({
+        type: "ingestion.parse.completed",
+        version: 1,
+        streamId: `parse_memo_peer_${i}`,
+        context: {
+          actor: { id: "actor_ingest", kind: "system", label: "Ingestion" },
+          occurredAt,
+          correlationId: `corr_memo_peer_parse_${i}`,
+          coreVersion: "0.1.0",
+          packVersions: { core: "0.1.0" }
+        },
+        payload: {
+          sourceCollectionId: "src_memo",
+          importBatchId: "imp_memo",
+          evidenceId,
+          parseJobId: `parse_memo_peer_${i}`,
+          lane: "local",
+          parser: localExtractorIdentity,
+          outputHash: extraction.contentHash,
+          outputMediaType: extractionMediaType,
+          completedAt: occurredAt
+        }
+      });
+      otherDocs.push({ evidenceId, contentHash: source.contentHash, ingestId: ingest.id, extractionHash: extraction.contentHash });
+    }
+
+    const events = await ledger.readAll();
+    const { revision, lastEventId, logDigest } = ledgerWatermarkFromEvents(events);
+    const watermarkResponse = {
+      nodes: [{
+        $label: WATERMARK_NODE_LABEL,
+        _db: workspaceId,
+        stableKey: "watermark:memo",
+        revision,
+        lastAuthorityId: lastEventId,
+        logDigest,
+        sourceId: workspaceId,
+        sourceEventId: lastEventId,
+        authorityId: lastEventId
+      }]
+    };
+    const markerResponse = {
+      marker: [{
+        $label: investigativeProjectionLabel,
+        _db: workspaceId,
+        stableKey: investigativeProjectionKey,
+        sourceId: workspaceId,
+        sourceEventId: events[0]!.id,
+        authorityId: events[0]!.id
+      }]
+    };
+    const outOfScopeRows = Array.from({ length: 1_000 }, (_, idx) => ({
+      $id: String(idx + 1),
+      $label: "Passage",
+      $score: 50 - idx * 0.01,
+      _db: workspaceId,
+      stableKey: `passage:ev_unselected_roster:parse_unselected:${idx}`,
+      sourceId: "ev_unselected_roster",
+      evidenceId: "ev_unselected_roster",
+      extractionId: "parse_unselected",
+      extractionContentHash: mixedExtraction.contentHash,
+      authorityId: mixedParse.id,
+      passageIndex: idx,
+      contentHash: mixedSource.contentHash,
+      locator: JSON.stringify({ kind: "text", block: idx + 1, start: 0, end: 24 }),
+      text: `Out-of-scope row ${idx} detention audit`
+    }));
+
+    let bm25BatchRpcCount = 0;
+    const perDocKs: number[] = [];
+    const broadKs: number[] = [];
+    const client: HelixReadClient = {
+      async executeRead<R>(batch: ReadBatch): Promise<R> {
+        const json = batch.toQueryJson();
+        if (json.includes(WATERMARK_NODE_LABEL)) return watermarkResponse as R;
+        if (json.includes(investigativeProjectionLabel)) return markerResponse as R;
+        bm25BatchRpcCount += 1;
+        const parsed = JSON.parse(json) as {
+          query?: { read?: { entries?: Array<{ query?: { name?: string; root?: unknown } }> } };
+        };
+        const out: Record<string, unknown[]> = {};
+        for (const entry of parsed.query?.read?.entries ?? []) {
+          const search = findTextSearch(entry.query?.root);
+          if (!search) continue;
+          const name = entry.query?.name ?? "passages";
+          const k = Number((search.k as { literal: unknown }).literal);
+          const queryText = String((search.query_text as { value: { string: unknown } }).value.string);
+          if (queryText.includes("detention audit packet") && queryText.includes("Quarterly")) {
+            perDocKs.push(k);
+          } else if (queryText === "detention audit packet") {
+            broadKs.push(k);
+          }
+          out[name] = outOfScopeRows.slice(0, k);
+        }
+        return out as R;
+      }
+    };
+
+    const evidenceList = [
+      { evidenceId: "ev_memo_mixed", contentHash: mixedSource.contentHash },
+      { evidenceId: "ev_memo_quar", contentHash: quarantinedSource.contentHash },
+      ...otherDocs.map((doc) => ({ evidenceId: doc.evidenceId, contentHash: doc.contentHash }))
+    ];
+    const restrictionCache = createMountedModelInputRestrictionCache();
+    const governance = buildGovernanceProjection(events);
+    const restriction = await mountedModelInputRestriction({
+      events,
+      evidenceIds: evidenceList.map((item) => item.evidenceId),
+      derivativeRoot: created.paths.derivativeRoot,
+      cache: restrictionCache
+    });
+    const contextBuildSnapshot: MountedContextBuildReadSnapshot = {
+      events,
+      governance,
+      restriction,
+      restrictionCache,
+      readSourceArtifact: async (hash) => blobStore.get(hash)
+    };
+
+    const registry = createContextPackRegistry();
+    const buildCounts = { evidenceSummary: 0, acceptedGraph: 0 };
+    const summaryParser = (payload: AgentContextPackJsonValue) => payload;
+    Object.defineProperty(summaryParser, "cestusContextPackParserId", {
+      value: "evidence-summary.v1",
+      enumerable: false,
+      configurable: false,
+      writable: false
+    });
+    registerContextPackPayloadParserAuthority(summaryParser);
+    registry.register({
+      descriptor: {
+        contextPackId: "evidence-summary.v1",
+        version: 1,
+        label: "Evidence summary",
+        maxBytes: 65_536,
+        requiredProvenanceKinds: ["event-id"],
+        redactionPolicy: "safe-summary",
+        sourceProjection: "ingestion.projection"
+      },
+      parsePayload: summaryParser,
+      build: () => {
+        buildCounts.evidenceSummary += 1;
+        return {
+          contextPackId: "evidence-summary.v1",
+          version: 1,
+          generatedAt: occurredAt,
+          safeSummary: "Synthetic evidence summary.",
+          provenanceRefs: [mixedIngest.id, quarantinedIngest.id],
+          sourceEventIds: [mixedIngest.id, quarantinedIngest.id],
+          payload: {
+            items: evidenceList.map((item) => ({
+              evidenceId: item.evidenceId,
+              contentHash: item.contentHash
+            }))
+          }
+        };
+      }
+    });
+    const graphParser = (payload: AgentContextPackJsonValue) => payload;
+    Object.defineProperty(graphParser, "cestusContextPackParserId", {
+      value: "accepted-graph-projection.v1",
+      enumerable: false,
+      configurable: false,
+      writable: false
+    });
+    registerContextPackPayloadParserAuthority(graphParser);
+    registry.register({
+      descriptor: {
+        contextPackId: "accepted-graph-projection.v1",
+        version: 1,
+        label: "Accepted graph projection",
+        maxBytes: 65_536,
+        requiredProvenanceKinds: ["event-id"],
+        redactionPolicy: "safe-summary",
+        sourceProjection: "ontology.graph"
+      },
+      parsePayload: graphParser,
+      build: () => {
+        buildCounts.acceptedGraph += 1;
+        return {
+          contextPackId: "accepted-graph-projection.v1",
+          version: 1,
+          generatedAt: occurredAt,
+          safeSummary: "Synthetic accepted graph projection.",
+          provenanceRefs: [mixedIngest.id],
+          sourceEventIds: [mixedIngest.id],
+          payload: { items: { assertions: [] } }
+        };
+      }
+    });
+    registerCorpusPassagesContextPack(registry, {
+      generatedAt: occurredAt,
+      querySeeds: {
+        taskTitle: "Quarterly detention audit reconciliation",
+        objective: "Check detention audit memorandum and bed counts",
+        evidenceLabels: {
+          ev_memo_mixed: ["detention-audit-packet.txt"],
+          ev_memo_quar: ["quarantined-dossier.txt"],
+          ev_memo_peer_0: ["peer-0.txt"],
+          ev_memo_peer_1: ["peer-1.txt"],
+          ev_memo_peer_2: ["peer-2.txt"]
+        }
+      },
+      source: createMountedCorpusPassagesSource({
+        graph: { client, databaseName: workspaceId },
+        handle: {
+          ledger,
+          mountedWorkspace: { workspaceId, paths: { derivativeRoot: created.paths.derivativeRoot } }
+        },
+        evidence: evidenceList,
+        revalidate: async () => undefined,
+        readSourceArtifact: contextBuildSnapshot.readSourceArtifact,
+        restrictionCache,
+        contextBuildSnapshot
+      })
+    });
+
+    const wave1 = await Promise.all([
+      registry.buildResolved("evidence-summary.v1"),
+      registry.buildResolved("accepted-graph-projection.v1"),
+      registry.buildResolved(corpusPassagesContextPackId)
+    ]);
+    const rpCountAfterWave1 = bm25BatchRpcCount;
+    const wave2 = await Promise.all([
+      registry.buildResolved("evidence-summary.v1"),
+      registry.buildResolved("accepted-graph-projection.v1"),
+      registry.buildResolved(corpusPassagesContextPackId)
+    ]);
+    const wave3 = await Promise.all([
+      registry.buildResolved("evidence-summary.v1"),
+      registry.buildResolved("accepted-graph-projection.v1"),
+      registry.buildResolved(corpusPassagesContextPackId)
+    ]);
+
+    expect(buildCounts.evidenceSummary).toBe(1);
+    expect(buildCounts.acceptedGraph).toBe(1);
+    expect(bm25BatchRpcCount).toBe(rpCountAfterWave1);
+    expect(wave2[2]).toBe(wave1[2]);
+    expect(wave3[2]).toBe(wave1[2]);
+    expect(perDocKs.length).toBeGreaterThan(0);
+    expect(perDocKs.every((k) => k <= 64)).toBe(true);
+    expect(broadKs).toContain(800);
+
+    const parsedCorpus = parseCorpusPassagesPayload(wave1[2]!.payload);
+    expect(parsedCorpus.passages.some((p) => p.text === cleanAuditPassage)).toBe(true);
+    expect(parsedCorpus.passages.some((p) => p.text.includes("shelter relocation schedule"))).toBe(false);
+    expect(parsedCorpus.passages.some((p) => p.evidenceId === "ev_memo_quar")).toBe(false);
+    expect(parsedCorpus.omitted.governance).toBeGreaterThanOrEqual(2);
+  });
 });

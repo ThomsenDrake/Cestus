@@ -321,6 +321,8 @@ export interface InvestigativePassageSearchResult {
 const maxPassageBatchQueries = 128;
 const passageBatchReadSize = 12;
 const passageBatchChunkConcurrency = 4;
+const narrowScopeMaxDocs = 2;
+const narrowScopeMaxInitialK = 64;
 const passageSearchProperties = [
   "evidenceId", "sourceId", "contentHash", "extractionId", "extractionContentHash", "authorityId", "passageIndex", "locator"
 ] as const;
@@ -329,14 +331,17 @@ function oversampledPassageSearchK(
   limit: number,
   candidateExtractionCount: number,
   totalExtractions: number,
-  singleEvidence: boolean
+  narrowScope: boolean
 ): number {
   const target = limit + 1;
   if (totalExtractions <= candidateExtractionCount) {
-    return Math.min(HELIX_TEXT_SEARCH_LIMIT, target);
+    return Math.min(narrowScope ? narrowScopeMaxInitialK : HELIX_TEXT_SEARCH_LIMIT, target);
   }
-  if (singleEvidence) {
-    return Math.min(HELIX_TEXT_SEARCH_LIMIT, Math.max(target * Math.min(totalExtractions, 16) * 4, 256));
+  if (narrowScope) {
+    return Math.min(
+      narrowScopeMaxInitialK,
+      Math.max(target * Math.min(totalExtractions, 16) * 2, 32)
+    );
   }
   const excluded = Math.max(1, totalExtractions - candidateExtractionCount);
   const ratio = totalExtractions / Math.max(1, candidateExtractionCount);
@@ -414,6 +419,7 @@ export async function searchInvestigativePassagesBatch(
       }
     }
     for (const event of terminal.values()) latest.set(event.payload.evidenceId, event);
+    const allEvidenceIds = [...latest.keys()];
     const allExtractionIds = [...new Set([...latest.values()].map(event => event.payload.parseJobId))];
     const allExtractionSet = new Set(allExtractionIds);
     const reads = canonicalCitationReads(scope, "Helix passage bytes do not match canonical hashes.");
@@ -421,31 +427,39 @@ export async function searchInvestigativePassagesBatch(
     interface PlannedPassageQuery {
       readonly index: number;
       readonly query: typeof normalized[number];
+      readonly candidateEvidenceIds: readonly string[];
       readonly candidateExtractionSet: ReadonlySet<string>;
+      readonly isNarrowScope: boolean;
       readonly initialK: number;
     }
 
     const planned: PlannedPassageQuery[] = [];
     for (let index = 0; index < normalized.length; index += 1) {
       const query = normalized[index]!;
+      let candidateEvidenceIds: readonly string[];
       let candidateExtractionSet: ReadonlySet<string>;
       if (query.evidenceId !== undefined) {
         const extraction = latest.get(query.evidenceId);
         if (!extraction) continue;
+        candidateEvidenceIds = [query.evidenceId];
         candidateExtractionSet = new Set([extraction.payload.parseJobId]);
       } else {
         if (allExtractionSet.size === 0) continue;
+        candidateEvidenceIds = allEvidenceIds;
         candidateExtractionSet = allExtractionSet;
       }
+      const isNarrowScope = candidateEvidenceIds.length <= narrowScopeMaxDocs;
       planned.push({
         index,
         query,
+        candidateEvidenceIds,
         candidateExtractionSet,
+        isNarrowScope,
         initialK: oversampledPassageSearchK(
           query.limit,
           candidateExtractionSet.size,
           totalExtractions,
-          query.evidenceId !== undefined
+          isNarrowScope
         )
       });
     }
@@ -633,6 +647,7 @@ export async function searchInvestigativePassagesBatch(
       const raw = rawByPlannedIndex[plannedIndex]!;
       const verified = verifiedByPlannedIndex[plannedIndex]!;
       if (
+        !entry.isNarrowScope &&
         (verified.hits.length < entry.query.limit || (!verified.omitted && verified.hits.length === entry.query.limit)) &&
         raw.length >= entry.initialK &&
         entry.initialK < HELIX_TEXT_SEARCH_LIMIT
@@ -659,15 +674,19 @@ export async function searchInvestigativePassagesBatch(
 
     const canonicalFallbackMaxDocs = 16;
     for (let plannedIndex = 0; plannedIndex < planned.length; plannedIndex += 1) {
-      const { index, query } = planned[plannedIndex]!;
+      const entry = planned[plannedIndex]!;
+      const { index, query, isNarrowScope } = entry;
       let verified = verifiedByPlannedIndex[plannedIndex]!;
       const raw = rawByPlannedIndex[plannedIndex]!;
       const finalK = finalKByPlannedIndex[plannedIndex]!;
       let recoveredExhaustively = false;
-      if (finalK === HELIX_TEXT_SEARCH_LIMIT && raw.length >= HELIX_TEXT_SEARCH_LIMIT && verified.hits.length < query.limit) {
-        const candidateEvidenceIds = query.evidenceId !== undefined
-          ? [query.evidenceId]
-          : (latest.size <= canonicalFallbackMaxDocs ? [...latest.keys()] : []);
+      const shouldRecoverCanonical = isNarrowScope
+        ? raw.length >= finalK && verified.hits.length < query.limit
+        : finalK === HELIX_TEXT_SEARCH_LIMIT && raw.length >= HELIX_TEXT_SEARCH_LIMIT && verified.hits.length < query.limit;
+      if (shouldRecoverCanonical) {
+        const candidateEvidenceIds = isNarrowScope
+          ? entry.candidateEvidenceIds
+          : (entry.candidateEvidenceIds.length <= canonicalFallbackMaxDocs ? entry.candidateEvidenceIds : []);
         if (candidateEvidenceIds.length > 0) {
           const recovered = await recoverSaturatedCanonicalHits(query, candidateEvidenceIds, verified.hits);
           verified = { hits: recovered.hits, omitted: verified.omitted || recovered.omitted };
@@ -676,7 +695,7 @@ export async function searchInvestigativePassagesBatch(
       }
       results[index] = {
         hits: verified.hits,
-        truncated: verified.omitted || (!recoveredExhaustively && raw.length >= finalK && finalK === HELIX_TEXT_SEARCH_LIMIT)
+        truncated: verified.omitted || (!recoveredExhaustively && raw.length >= finalK && (isNarrowScope || finalK === HELIX_TEXT_SEARCH_LIMIT))
       };
     }
     return results;

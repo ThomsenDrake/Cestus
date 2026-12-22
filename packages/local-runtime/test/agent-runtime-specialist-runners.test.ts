@@ -814,22 +814,89 @@ describe("untrusted specialist runner", () => {
     expect(plan.claimAudit).toEqual({ offeredPassageCount: 1, citedClaimCount: 1, droppedClaimCount: 0 });
   }, mountedSourcedMultiWorkflowTimeoutMs);
 
-  it.each([
-    ["removed", /prompt readback does not match/],
-    ["altered", /does not match a safe canonical passage/]
-  ] as const)("stops a mounted planner run when a corpus passage is %s after the prompt is rendered", async (change, reason) => {
-    let rendered = false;
+  it("stops a mounted planner run when a Helix corpus passage is altered", async () => {
+    const corpus = await mountedPlannerCorpusFixture({ titleSearchMisses: true });
+    corpus.change.current = "altered";
+    await expect(corpus.fixture.supervision.executeSourcedInvestigation({
+      taskId: corpus.fixture.plannerTaskId, runId: corpus.fixture.plannerRunId, runType: "investigation-planner",
+      investigationId: "inv_sourced_factory_001"
+    })).rejects.toThrow(/does not match a safe canonical passage/);
+    const events = await corpus.fixture.handle.ledger.readAll();
+    const types = events.map(event => event.type);
+    expect(types).not.toContain("agent.model-invocation.requested");
+    expect(types).not.toContain("agent.specialist-handoff.recorded");
+    expect(events.find(event => event.type === "agent.specialist-run.failed")?.payload).toMatchObject({
+      runId: corpus.fixture.plannerRunId, category: "stale-source", retryable: false
+    });
+    expect(events.find(event => event.type === "agent.task.orchestration.failed")?.payload).toMatchObject({
+      taskId: corpus.fixture.plannerTaskId, category: "stale-source", retryable: false
+    });
+    expect(events.filter(event => event.type === "agent.task.status.changed").at(-1)?.payload).toMatchObject({
+      taskId: corpus.fixture.plannerTaskId, status: "failed"
+    });
+  }, mountedSourcedMultiWorkflowTimeoutMs);
+
+  it("memoizes corpus-passages.v1 to a single Helix search wave per mounted planner run", async () => {
+    const corpus = await mountedPlannerCorpusFixture();
+    const result = await corpus.fixture.supervision.executeSourcedInvestigation({
+      taskId: corpus.fixture.plannerTaskId, runId: corpus.fixture.plannerRunId, runType: "investigation-planner",
+      investigationId: "inv_sourced_factory_001"
+    }) as { recorded: { handoff: { status: string } } };
+    expect(result.recorded.handoff.status).toBe("ready-for-review");
+    expect(corpus.searches.length).toBeGreaterThan(0);
+    expect(corpus.searches.length).toBe(new Set(corpus.searches).size);
+  }, mountedSourcedMultiWorkflowTimeoutMs);
+
+  it("stops a mounted planner run before model invocation when selected evidence finishes parsing after prompt preparation", async () => {
+    let parseCompletedAfterPrompt = false;
     const corpus = await mountedPlannerCorpusFixture({
-      beforePromptArtifactWriteForTest: () => {
-        rendered = true;
-        corpus.change.current = change;
+      beforePromptArtifactWriteForTest: async () => {
+        const ledger = corpus.fixture.handle.ledger;
+        const mount = corpus.fixture.handle.mountedWorkspace!;
+        const derivativeStore = new FileBlobStore(mount.paths.derivativeRoot);
+        const original = (await ledger.readAll()).find((event): event is KnowledgeEventOf<"evidence.ingested"> =>
+          event.type === "evidence.ingested" && event.payload.evidenceId === corpus.fixture.evidenceId);
+        if (original === undefined) throw new Error("Expected selected evidence ingestion event.");
+        const lateText = "Late OCR completion passage confirming 600 contracted beds per day.";
+        const lateExtractionId = "parse_planner_corpus_late_ocr";
+        const derivative = await derivativeStore.put(Buffer.from(JSON.stringify({
+          schemaVersion: "evidence-extraction.v1",
+          extractionId: lateExtractionId,
+          evidenceId: corpus.fixture.evidenceId,
+          sourceContentHash: original.payload.contentHash,
+          extractor: localExtractorIdentity,
+          format: "text",
+          text: lateText,
+          passages: [{ locator: { kind: "text", block: 1, start: 0, end: lateText.length }, text: lateText }]
+        })));
+        await ledger.append({
+          type: "ingestion.parse.completed",
+          version: 1,
+          streamId: lateExtractionId,
+          context: { ...original.context, actor: { id: "actor_late_ocr", kind: "system", label: "Late OCR" } },
+          payload: {
+            sourceCollectionId: "src_sourced_factory",
+            importBatchId: "imp_sourced_factory",
+            evidenceId: corpus.fixture.evidenceId,
+            parseJobId: lateExtractionId,
+            lane: "local",
+            parser: localExtractorIdentity,
+            outputHash: derivative.contentHash,
+            outputMediaType: extractionMediaType,
+            completedAt: corpus.fixture.now()
+          }
+        });
+        await corpus.rebuild();
+        parseCompletedAfterPrompt = true;
       }
     });
     await expect(corpus.fixture.supervision.executeSourcedInvestigation({
       taskId: corpus.fixture.plannerTaskId, runId: corpus.fixture.plannerRunId, runType: "investigation-planner",
       investigationId: "inv_sourced_factory_001"
-    })).rejects.toThrow(reason);
-    expect(rendered).toBe(true);
+    })).rejects.toThrow();
+    expect(parseCompletedAfterPrompt).toBe(true);
+    expect(corpus.searches.length).toBeGreaterThan(0);
+    expect(corpus.searches.length).toBe(new Set(corpus.searches).size);
     const events = await corpus.fixture.handle.ledger.readAll();
     const types = events.map(event => event.type);
     expect(types).not.toContain("agent.model-invocation.requested");

@@ -1184,4 +1184,155 @@ describe("agent context packs", () => {
     expect(Object.isFrozen(snapshot.contextPackIds)).toBe(true);
     expect(Object.isFrozen(snapshot.descriptors)).toBe(true);
   });
+
+  it("memoizes buildResolved per registry instance across concurrent and repeated specialist-run waves", async () => {
+    const buildCounts = new Map<string, number>();
+    let releaseEvidence!: () => void;
+    const evidenceGate = new Promise<void>((resolve) => {
+      releaseEvidence = resolve;
+    });
+    const registry = createContextPackRegistry();
+    const makeDescriptor = (contextPackId: string) => ({
+      contextPackId,
+      version: 1,
+      label: `Pack ${contextPackId}`,
+      maxBytes: 16_384,
+      requiredProvenanceKinds: ["event-id"],
+      redactionPolicy: "safe-summary",
+      sourceProjection: "agent.projection"
+    });
+    const recordBuild = (contextPackId: string) => {
+      buildCounts.set(contextPackId, (buildCounts.get(contextPackId) ?? 0) + 1);
+    };
+
+    registry.register({
+      descriptor: makeDescriptor("evidence-summary.v1"),
+      async build() {
+        recordBuild("evidence-summary.v1");
+        await evidenceGate;
+        return {
+          ...resolvedContextPackSentinelInput,
+          contextPackId: "evidence-summary.v1",
+          payload: { items: [{ evidenceId: "ev_01" }] }
+        };
+      },
+      parsePayload: (payload) => payload
+    });
+    registry.register({
+      descriptor: makeDescriptor("accepted-graph-projection.v1"),
+      async build() {
+        recordBuild("accepted-graph-projection.v1");
+        return {
+          ...resolvedContextPackSentinelInput,
+          contextPackId: "accepted-graph-projection.v1",
+          payload: { assertions: [] }
+        };
+      },
+      parsePayload: (payload) => payload
+    });
+    registry.register({
+      descriptor: makeDescriptor("corpus-passages.v1"),
+      async build() {
+        recordBuild("corpus-passages.v1");
+        const [summary, graph] = await Promise.all([
+          registry.buildResolved("evidence-summary.v1"),
+          registry.buildResolved("accepted-graph-projection.v1")
+        ]);
+        return {
+          ...resolvedContextPackSentinelInput,
+          contextPackId: "corpus-passages.v1",
+          payload: {
+            summaryHash: summary.ref.contentHash,
+            graphHash: graph.ref.contentHash,
+            passages: []
+          }
+        };
+      },
+      parsePayload: (payload) => payload
+    });
+
+    const wave1Promise = Promise.all([
+      registry.buildResolved("evidence-summary.v1"),
+      registry.buildResolved("accepted-graph-projection.v1"),
+      registry.buildResolved("corpus-passages.v1")
+    ]);
+    releaseEvidence();
+    const wave1 = await wave1Promise;
+    const wave2 = await Promise.all([
+      registry.buildResolved("evidence-summary.v1"),
+      registry.buildResolved("accepted-graph-projection.v1"),
+      registry.buildResolved("corpus-passages.v1")
+    ]);
+    const wave3 = await Promise.all([
+      registry.buildResolved("evidence-summary.v1"),
+      registry.buildResolved("accepted-graph-projection.v1"),
+      registry.buildResolved("corpus-passages.v1")
+    ]);
+
+    expect(buildCounts.get("corpus-passages.v1")).toBe(1);
+    expect(buildCounts.get("evidence-summary.v1")).toBe(1);
+    expect(buildCounts.get("accepted-graph-projection.v1")).toBe(1);
+    expect(wave2[0]).toBe(wave1[0]);
+    expect(wave2[1]).toBe(wave1[1]);
+    expect(wave2[2]).toBe(wave1[2]);
+    expect(wave3[2]).toBe(wave1[2]);
+  });
+
+  it("evicts rejected buildResolved promises so transient failures are not cached and keeps caches isolated per registry", async () => {
+    let attempts = 0;
+    let releaseFirstFailure!: () => void;
+    const failureGate = new Promise<void>((resolve) => {
+      releaseFirstFailure = resolve;
+    });
+
+    const registerTransientPack = (registry: ReturnType<typeof createContextPackRegistry>) => {
+      registry.register({
+        descriptor: {
+          contextPackId: "task-run-history.v1",
+          version: 1,
+          label: "Task history",
+          maxBytes: 16_384,
+          requiredProvenanceKinds: ["event-id"],
+          redactionPolicy: "safe-summary",
+          sourceProjection: "agent.projection"
+        },
+        async build() {
+          attempts += 1;
+          if (attempts === 1) {
+            await failureGate;
+            throw new Error("transient storage failure");
+          }
+          return {
+            ...resolvedContextPackSentinelInput,
+            payload: { attempt: attempts }
+          };
+        },
+        parsePayload: (payload) => payload
+      });
+    };
+
+    const firstRegistry = createContextPackRegistry();
+    registerTransientPack(firstRegistry);
+
+    const concurrentA = firstRegistry.buildResolved("task-run-history.v1");
+    const concurrentB = firstRegistry.buildResolved("task-run-history.v1");
+    releaseFirstFailure();
+    await expect(concurrentA).rejects.toThrow("transient storage failure");
+    await expect(concurrentB).rejects.toThrow("transient storage failure");
+    expect(attempts).toBe(1);
+
+    const recovered = await firstRegistry.buildResolved("task-run-history.v1");
+    expect(attempts).toBe(2);
+    expect(recovered.payload).toEqual({ attempt: 2 });
+    const cachedAgain = await firstRegistry.buildResolved("task-run-history.v1");
+    expect(attempts).toBe(2);
+    expect(cachedAgain).toBe(recovered);
+
+    const secondRegistry = createContextPackRegistry();
+    registerTransientPack(secondRegistry);
+    const fresh = await secondRegistry.buildResolved("task-run-history.v1");
+    expect(attempts).toBe(3);
+    expect(fresh.payload).toEqual({ attempt: 3 });
+    expect(fresh).not.toBe(recovered);
+  });
 });
