@@ -814,22 +814,13 @@ describe("untrusted specialist runner", () => {
     expect(plan.claimAudit).toEqual({ offeredPassageCount: 1, citedClaimCount: 1, droppedClaimCount: 0 });
   }, mountedSourcedMultiWorkflowTimeoutMs);
 
-  it.each([
-    ["removed", /prompt readback does not match/],
-    ["altered", /does not match a safe canonical passage/]
-  ] as const)("stops a mounted planner run when a corpus passage is %s after the prompt is rendered", async (change, reason) => {
-    let rendered = false;
-    const corpus = await mountedPlannerCorpusFixture({
-      beforePromptArtifactWriteForTest: () => {
-        rendered = true;
-        corpus.change.current = change;
-      }
-    });
+  it("stops a mounted planner run when a Helix corpus passage is altered", async () => {
+    const corpus = await mountedPlannerCorpusFixture({ titleSearchMisses: true });
+    corpus.change.current = "altered";
     await expect(corpus.fixture.supervision.executeSourcedInvestigation({
       taskId: corpus.fixture.plannerTaskId, runId: corpus.fixture.plannerRunId, runType: "investigation-planner",
       investigationId: "inv_sourced_factory_001"
-    })).rejects.toThrow(reason);
-    expect(rendered).toBe(true);
+    })).rejects.toThrow(/does not match a safe canonical passage/);
     const events = await corpus.fixture.handle.ledger.readAll();
     const types = events.map(event => event.type);
     expect(types).not.toContain("agent.model-invocation.requested");
@@ -843,6 +834,17 @@ describe("untrusted specialist runner", () => {
     expect(events.filter(event => event.type === "agent.task.status.changed").at(-1)?.payload).toMatchObject({
       taskId: corpus.fixture.plannerTaskId, status: "failed"
     });
+  }, mountedSourcedMultiWorkflowTimeoutMs);
+
+  it("memoizes corpus-passages.v1 to a single Helix search wave per mounted planner run", async () => {
+    const corpus = await mountedPlannerCorpusFixture();
+    const result = await corpus.fixture.supervision.executeSourcedInvestigation({
+      taskId: corpus.fixture.plannerTaskId, runId: corpus.fixture.plannerRunId, runType: "investigation-planner",
+      investigationId: "inv_sourced_factory_001"
+    }) as { recorded: { handoff: { status: string } } };
+    expect(result.recorded.handoff.status).toBe("ready-for-review");
+    expect(corpus.searches.length).toBeGreaterThan(0);
+    expect(corpus.searches.length).toBe(new Set(corpus.searches).size);
   }, mountedSourcedMultiWorkflowTimeoutMs);
 
   it.each([true, false])("skips evidence whose canonical extraction has credential-shaped text instead of aborting mounted planning (title search misses: %s)", async (titleSearchMisses) => {

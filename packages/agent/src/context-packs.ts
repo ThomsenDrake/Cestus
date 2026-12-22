@@ -363,11 +363,50 @@ export function hasVerifiedResolvedContextPackParserAuthority(
 
 export function createContextPackRegistry(options: CreateContextPackRegistryOptions = {}): ContextPackRegistry {
   const payloadResolver = options.payloadResolver;
-  const builders = new Map<string, {
+  type RegisteredBuilder = {
     readonly descriptor: ContextPackDescriptor;
     readonly build: () => ContextPackBuilderResult | Promise<ContextPackBuilderResult>;
     readonly parsePayload?: ContextPackPayloadParser;
-  }>();
+  };
+  const builders = new Map<string, RegisteredBuilder>();
+  const resolvedCache = new Map<string, Promise<VerifiedResolvedContextPack>>();
+
+  const resolveAndVerify = async (
+    contextPackId: string,
+    builder: RegisteredBuilder
+  ): Promise<VerifiedResolvedContextPack> => {
+    const result = await builder.build();
+    const ref = assertRegistryContextPackRef(contextPackId, builder.descriptor, normalizeContextPackBuilderResultForRef(result));
+    let resolved: ResolvedContextPack;
+    if (isBuildContextPackRefInput(result)) {
+      resolved = buildResolvedContextPack(result);
+    } else if (looksLikeResolvedContextPack(result)) {
+      resolved = normalizeResolvedContextPack(result);
+    } else {
+      if (payloadResolver === undefined) {
+        throw new Error("blocked.missing-payload");
+      }
+      let resolvedOrPayload: AgentContextPackJsonValue | ResolvedContextPack;
+      try {
+        resolvedOrPayload = await payloadResolver(ref);
+      } catch {
+        throw new Error("blocked.payload-resolution-failed");
+      }
+      if (resolvedOrPayload === undefined || resolvedOrPayload === null) {
+        throw new Error("blocked.missing-payload");
+      }
+      resolved = looksLikeResolvedContextPack(resolvedOrPayload)
+        ? normalizeResolvedContextPack(resolvedOrPayload)
+        : freezeResolvedContextPack({ ref, payload: normalizeRawResolvedPayload(resolvedOrPayload) });
+    }
+    if (!contextPackRefsEqual(ref, resolved.ref)) {
+      throw new Error("blocked.payload-ref-mismatch");
+    }
+    if (builder.parsePayload === undefined) {
+      throw new Error("blocked.missing-payload-parser");
+    }
+    return verifyResolvedContextPackForRegistry(resolved, builder.parsePayload);
+  };
 
   return Object.freeze({
     register(builder: ContextPackBuilder): void {
@@ -407,37 +446,19 @@ export function createContextPackRegistry(options: CreateContextPackRegistryOpti
         throw new Error(`Context pack ${contextPackId} is not registered`);
       }
 
-      const result = await builder.build();
-      const ref = assertRegistryContextPackRef(contextPackId, builder.descriptor, normalizeContextPackBuilderResultForRef(result));
-      let resolved: ResolvedContextPack;
-      if (isBuildContextPackRefInput(result)) {
-        resolved = buildResolvedContextPack(result);
-      } else if (looksLikeResolvedContextPack(result)) {
-        resolved = normalizeResolvedContextPack(result);
-      } else {
-        if (payloadResolver === undefined) {
-          throw new Error("blocked.missing-payload");
-        }
-        let resolvedOrPayload: AgentContextPackJsonValue | ResolvedContextPack;
-        try {
-          resolvedOrPayload = await payloadResolver(ref);
-        } catch {
-          throw new Error("blocked.payload-resolution-failed");
-        }
-        if (resolvedOrPayload === undefined || resolvedOrPayload === null) {
-          throw new Error("blocked.missing-payload");
-        }
-        resolved = looksLikeResolvedContextPack(resolvedOrPayload)
-          ? normalizeResolvedContextPack(resolvedOrPayload)
-          : freezeResolvedContextPack({ ref, payload: normalizeRawResolvedPayload(resolvedOrPayload) });
+      const cached = resolvedCache.get(contextPackId);
+      if (cached !== undefined) {
+        return await cached;
       }
-      if (!contextPackRefsEqual(ref, resolved.ref)) {
-        throw new Error("blocked.payload-ref-mismatch");
-      }
-      if (builder.parsePayload === undefined) {
-        throw new Error("blocked.missing-payload-parser");
-      }
-      return verifyResolvedContextPackForRegistry(resolved, builder.parsePayload);
+
+      const pending: Promise<VerifiedResolvedContextPack> = resolveAndVerify(contextPackId, builder).catch((error) => {
+        if (resolvedCache.get(contextPackId) === pending) {
+          resolvedCache.delete(contextPackId);
+        }
+        throw error;
+      });
+      resolvedCache.set(contextPackId, pending);
+      return await pending;
     },
 
     getDescriptor(contextPackId: string): ContextPackDescriptor | undefined {
