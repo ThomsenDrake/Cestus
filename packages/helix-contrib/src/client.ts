@@ -362,7 +362,7 @@ export class HelixClient implements HelixRawReadClient {
     body: string,
     options: { readonly kind: "read" | "write"; readonly awaitDurable?: boolean }
   ): Promise<R> {
-    const url = `${this.endpoint}/v2/query`;
+    const url = new URL("/v2/query", this.endpoint).toString();
     const headers: Record<string, string> = {
       "Content-Type": "application/json",
       accept: "application/json",

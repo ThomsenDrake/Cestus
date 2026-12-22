@@ -290,4 +290,16 @@ describe("HelixClient bounded exponential backoff retries", () => {
     ).rejects.toThrow(/only permits read requests/);
     expect(fetchMock).not.toHaveBeenCalled();
   });
+
+  it("resolves /v2/query against the server root when the configured URL includes a path or query string", async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(jsonResponse(200, { nodes: [] }));
+    const client = new HelixClient({
+      url: "http://127.0.0.1:6969/custom/prefix?token=ignored",
+      env: TELEMETRY_OFF_ENV,
+      fetchImpl: fetchMock
+    });
+
+    await client.executeRead(sampleReadBatch());
+    expect(fetchMock.mock.calls[0]?.[0]).toBe("http://127.0.0.1:6969/v2/query");
+  });
 });

@@ -221,6 +221,9 @@ export function buildRangePaginationBatch(query: RangePaginationQuery): ReadBatc
     ]);
     predicates.push(Predicate.or([primaryStep, tieBreak]));
   }
+  if (predicates.length === 0) {
+    predicates.push(Predicate.isNotNull(checked.property));
+  }
 
   const primaryOrder = checked.order === "desc" ? Order.Desc : Order.Asc;
   const orderings: [string, Order][] = [

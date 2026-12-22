@@ -358,6 +358,32 @@ describe("v0.0.23 range index DDL and bounded range-pagination helpers", () => {
       ["$id", "asc"]
     ]);
     expect(JSON.stringify(edgeOrderStep.input.where.predicate)).toContain('"lt"');
+
+    const unboundedNodeBatch = JSON.parse(
+      buildRangePaginationBatch({
+        kind: "node",
+        label: "Event",
+        databaseName: "ws_1",
+        property: "occurredAt",
+        limit: 10
+      }).toQueryJson()
+    );
+    expect(
+      unboundedNodeBatch.query.read.entries[0].query.root.value_map.input.limit.input.order_by_multiple.input.where.predicate
+    ).toEqual({ is_not_null: { property: "occurredAt" } });
+
+    const unboundedEdgeBatch = JSON.parse(
+      buildRangePaginationBatch({
+        kind: "edge",
+        label: "CITES",
+        databaseName: "ws_1",
+        property: "weight",
+        limit: 10
+      }).toQueryJson()
+    );
+    expect(
+      unboundedEdgeBatch.query.read.entries[0].query.root.edge_properties.input.limit.input.order_by_multiple.input.where.predicate
+    ).toEqual({ is_not_null: { property: "weight" } });
   });
 
   it("rejects conflicting bounds and returns keyset nextCursor on full pages", async () => {
