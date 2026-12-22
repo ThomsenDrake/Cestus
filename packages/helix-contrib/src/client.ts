@@ -2,6 +2,7 @@ import {
   BatchCondition,
   HelixError,
   NodeRef,
+  Order,
   Predicate,
   g,
   parseJson,
@@ -146,6 +147,11 @@ const BULK_NODE_CONFIRMATION_PROPERTIES = Object.freeze(["$id", "$label", "_db",
 const MAX_FILTER_VALUES_PER_PREDICATE = 256;
 const MAX_BATCH_ENTRIES_PER_FILTER_RPC = 64;
 
+export interface LabelPageOptions {
+  readonly afterStableKey?: string | undefined;
+  readonly limit: number;
+}
+
 export interface HelixGraphTransport {
   readonly endpoint: string;
   healthCheck(): Promise<HelixHealthStatus>;
@@ -153,6 +159,11 @@ export interface HelixGraphTransport {
   assertWritePreconditions(): void;
   findNode(databaseName: string, label: string, stableKey: string): Promise<StoredHelixNode | undefined>;
   findNodesByLabel(databaseName: string, label: string): Promise<readonly StoredHelixNode[]>;
+  findNodesByLabelPage?(
+    databaseName: string,
+    label: string,
+    options: LabelPageOptions
+  ): Promise<readonly StoredHelixNode[]>;
   findNodeGroups?(databaseName: string, selectors: readonly HelixNodeSelector[]): Promise<readonly (readonly StoredHelixNode[])[]>;
   findNodesByProperty?(
     databaseName: string,
@@ -177,6 +188,11 @@ export interface HelixGraphTransport {
   ): Promise<StoredHelixNode>;
   findEdge(databaseName: string, edgeLabel: string, stableKey: string): Promise<StoredHelixEdge | undefined>;
   findEdgesByLabel(databaseName: string, edgeLabel: string): Promise<readonly StoredHelixEdge[]>;
+  findEdgesByLabelPage?(
+    databaseName: string,
+    edgeLabel: string,
+    options: LabelPageOptions
+  ): Promise<readonly StoredHelixEdge[]>;
   insertEdge(input: InsertHelixEdgeInput): Promise<StoredHelixEdge>;
   insertFreshReplayNodes?(
     databaseName: string,
@@ -590,6 +606,28 @@ export class HttpHelixGraphTransport implements HelixGraphTransport {
     return result.nodes.map((row) => decodeStoredNode(row, databaseName, label));
   }
 
+  async findNodesByLabelPage(
+    databaseName: string,
+    label: string,
+    options: LabelPageOptions
+  ): Promise<readonly StoredHelixNode[]> {
+    if (!Number.isSafeInteger(options.limit) || options.limit < 1) {
+      throw new HelixClientError("findNodesByLabelPage limit must be a positive safe integer.");
+    }
+    let query = g().nWithLabel(label).has("_db", databaseName);
+    if (options.afterStableKey !== undefined) {
+      query = query.where(Predicate.gt("stableKey", options.afterStableKey));
+    }
+    const batch = readBatch()
+      .varAs("nodes", query.orderBy("stableKey", Order.Asc).limit(options.limit).valueMap())
+      .returning(["nodes"]);
+    const result = await this.client.executeRead<{ nodes?: unknown[] }>(batch);
+    if (!Array.isArray(result.nodes)) {
+      return [];
+    }
+    return result.nodes.map((row) => decodeStoredNode(row, databaseName, label));
+  }
+
   async findNodeGroups(databaseName: string, selectors: readonly HelixNodeSelector[]) {
     let batch = readBatch();
     const bindings = selectors.map(({ label, stableKey }, index) => {
@@ -727,6 +765,28 @@ export class HttpHelixGraphTransport implements HelixGraphTransport {
   async findEdgesByLabel(databaseName: string, edgeLabel: string): Promise<readonly StoredHelixEdge[]> {
     const batch = readBatch()
       .varAs("edges", g().eWithLabel(edgeLabel).has("_db", databaseName).edgeProperties())
+      .returning(["edges"]);
+    const result = await this.client.executeRead<{ edges?: unknown[] }>(batch);
+    if (!Array.isArray(result.edges)) {
+      return [];
+    }
+    return result.edges.map((row) => decodeStoredEdge(row, databaseName, edgeLabel));
+  }
+
+  async findEdgesByLabelPage(
+    databaseName: string,
+    edgeLabel: string,
+    options: LabelPageOptions
+  ): Promise<readonly StoredHelixEdge[]> {
+    if (!Number.isSafeInteger(options.limit) || options.limit < 1) {
+      throw new HelixClientError("findEdgesByLabelPage limit must be a positive safe integer.");
+    }
+    let query = g().eWithLabel(edgeLabel).has("_db", databaseName);
+    if (options.afterStableKey !== undefined) {
+      query = query.where(Predicate.gt("stableKey", options.afterStableKey));
+    }
+    const batch = readBatch()
+      .varAs("edges", query.orderBy("stableKey", Order.Asc).limit(options.limit).edgeProperties())
       .returning(["edges"]);
     const result = await this.client.executeRead<{ edges?: unknown[] }>(batch);
     if (!Array.isArray(result.edges)) {
@@ -1269,6 +1329,38 @@ export class InMemoryHelixGraphTransport implements HelixGraphTransport {
     return this.nodes.filter((node) => node.databaseName === databaseName && node.label === label);
   }
 
+  async findNodesByLabelPage(
+    databaseName: string,
+    label: string,
+    options: LabelPageOptions
+  ): Promise<readonly StoredHelixNode[]> {
+    if (!Number.isSafeInteger(options.limit) || options.limit < 1) {
+      throw new HelixClientError("findNodesByLabelPage limit must be a positive safe integer.");
+    }
+    const nodes = await this.findNodesByLabel(databaseName, label);
+    return nodes
+      .filter((node) => options.afterStableKey === undefined || node.stableKey > options.afterStableKey)
+      .sort((left, right) => left.stableKey < right.stableKey ? -1 : left.stableKey > right.stableKey ? 1 : 0)
+      .slice(0, options.limit);
+  }
+
+  async findNodeGroups(
+    databaseName: string,
+    selectors: readonly HelixNodeSelector[]
+  ): Promise<readonly (readonly StoredHelixNode[])[]> {
+    const byLabel = new Map<string, readonly StoredHelixNode[]>();
+    const results: (readonly StoredHelixNode[])[] = [];
+    for (const { label, stableKey } of selectors) {
+      let nodes = byLabel.get(label);
+      if (nodes === undefined) {
+        nodes = await this.findNodesByLabel(databaseName, label);
+        byLabel.set(label, nodes);
+      }
+      results.push(stableKey === undefined ? nodes : nodes.filter((node) => node.stableKey === stableKey));
+    }
+    return results;
+  }
+
   async insertNode(
     databaseName: string,
     label: string,
@@ -1336,6 +1428,21 @@ export class InMemoryHelixGraphTransport implements HelixGraphTransport {
   async findEdgesByLabel(databaseName: string, edgeLabel: string): Promise<readonly StoredHelixEdge[]> {
     this.assertHealthy();
     return this.edges.filter((edge) => edge.databaseName === databaseName && edge.label === edgeLabel);
+  }
+
+  async findEdgesByLabelPage(
+    databaseName: string,
+    edgeLabel: string,
+    options: LabelPageOptions
+  ): Promise<readonly StoredHelixEdge[]> {
+    if (!Number.isSafeInteger(options.limit) || options.limit < 1) {
+      throw new HelixClientError("findEdgesByLabelPage limit must be a positive safe integer.");
+    }
+    const edges = await this.findEdgesByLabel(databaseName, edgeLabel);
+    return edges
+      .filter((edge) => options.afterStableKey === undefined || edge.stableKey > options.afterStableKey)
+      .sort((left, right) => left.stableKey < right.stableKey ? -1 : left.stableKey > right.stableKey ? 1 : 0)
+      .slice(0, options.limit);
   }
 
   async insertEdge(input: InsertHelixEdgeInput): Promise<StoredHelixEdge> {

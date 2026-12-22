@@ -374,23 +374,27 @@ describe("untrusted specialist runner", () => {
         expect(items).toMatchObject([{ dateRange: { start: "2025-03-14", end: "2025-03-18" }, precision: "range",
           uncertainty: { categories: ["date-uncertain"], sourceRefs: [evidenceIds[0]] } }]);
       }
-      if (runType === "contradiction-finder" && oversizedSnapshot) {
-        expect(artifact).toMatchObject({ candidates: [] });
-        const { contextPackRefs } = artifact as { contextPackRefs: { contextPackId: string; contentHash: `sha256:${string}` }[] };
-        const summary = contextPackRefs.find(ref => ref.contextPackId === "evidence-summary.v1")!;
-        expect(JSON.stringify(await readMountedSourcedOutputArtifact(fixture.handle, summary.contentHash))).toContain("Workbook comparison skipped");
-      }
-      if (runType === "contradiction-finder" && !oversizedSnapshot) expect(artifact).toMatchObject({ candidates: expect.arrayContaining([
+      if (runType === "contradiction-finder") expect(artifact).toMatchObject({ candidates: expect.arrayContaining([
         expect.objectContaining({ candidateId: expect.stringMatching(/^contradiction_workbook_/), comparedSourceRefs: evidenceIds.slice(0, 2) })
       ]) });
-      if (runType === "report-builder") expect(artifact).toMatchObject({ riskNotes: expect.arrayContaining([
-        expect.objectContaining({ riskNoteId: "uncertainty_workbook_0", sourceRefs: unassertedWorkbook
-          ? ["as_sourced_factory_001"] : expect.arrayContaining([
+      if (runType === "contradiction-finder" && oversizedSnapshot) {
+        const { contextPackRefs } = artifact as { contextPackRefs: { contextPackId: string; contentHash: `sha256:${string}` }[] };
+        const summary = contextPackRefs.find(ref => ref.contextPackId === "evidence-summary.v1")!;
+        const summaryText = JSON.stringify(await readMountedSourcedOutputArtifact(fixture.handle, summary.contentHash));
+        expect(summaryText).toContain("tabular-comparison");
+        expect(summaryText).toContain("totalAdded");
+        expect(summaryText).not.toContain("Workbook comparison skipped");
+      }
+      if (runType === "report-builder" && !unassertedWorkbook) expect(artifact).toMatchObject({ riskNotes: expect.arrayContaining([
+        expect.objectContaining({ riskNoteId: "uncertainty_workbook_0", sourceRefs: expect.arrayContaining([
             supersededSplitRange ? "as_replacement_workbook_meeting" :
               primaryReusedAsEndpoint ? "as_other_workbook_meeting" : "as_sourced_factory_001", "as_sourced_factory_002"
           ]) })
       ]) });
-      if (runType === "report-builder" && oversizedSnapshot) expect(JSON.stringify(artifact)).toContain("Workbook comparison skipped");
+      if (runType === "report-builder" && unassertedWorkbook) {
+        expect((artifact as { riskNotes: { riskNoteId: string }[] }).riskNotes.some(note => note.riskNoteId === "uncertainty_workbook_0")).toBe(false);
+      }
+      if (runType === "report-builder" && oversizedSnapshot) expect(JSON.stringify(artifact)).not.toContain("Workbook comparison skipped");
       if (runType === "report-builder" && (scenario === "split range" || scenario === "unselected occurrence source")) {
         expect(artifact).toMatchObject({ riskNotes: expect.arrayContaining([
           expect.objectContaining({ riskNoteId: expect.stringMatching(/^uncertainty_timeline_helix_/),

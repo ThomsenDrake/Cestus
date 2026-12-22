@@ -2383,7 +2383,7 @@ describe.runIf(Boolean(url))("Milestone 3 on pinned Helix", () => {
     }
   });
 
-  it("rejects a bridge whose citation expands beyond the source budget", async () => {
+  it("bounds a bridge whose citation expands beyond 200 sources with explicit omission metadata instead of throwing", async () => {
     const input = await fixture();
     const budgetDatabase = `${databaseName}_budget`;
     try {
@@ -2399,10 +2399,13 @@ describe.runIf(Boolean(url))("Milestone 3 on pinned Helix", () => {
             contentHash: citation.sourceContentHash, occurrenceIds: [`occ_extra_${index}`] } });
       }
       await rebuild(input, budgetDatabase);
-      await expect(findCrossAgencyBridges({
+      const bounded = await findCrossAgencyBridges({
         ...scope(), ...input, databaseName: budgetDatabase, readEvents: () => input.ledger.readAll()
-      }, { kinds: ["person"], value: "Quinn Doe" }))
-        .rejects.toThrow("Bridge query exceeds the source budget");
+      }, { kinds: ["person"], value: "Quinn Doe" });
+      expect(bounded.hits).toHaveLength(1);
+      expect(bounded.hits[0]!.sources).toHaveLength(200);
+      expect(bounded.truncated).toBe(true);
+      expect(bounded.omittedSourceCount).toBeGreaterThan(0);
     } finally {
       await transport.dropDatabase(budgetDatabase);
     }

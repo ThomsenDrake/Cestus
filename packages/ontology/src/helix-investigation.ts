@@ -1,9 +1,9 @@
 import { g, NodeRef, Order, Predicate, readBatch, sub, type ReadBatch, type Traversal } from "@helix-db/helix-db";
 import { isDeepStrictEqual } from "node:util";
 import {
-  HELIX_TEXT_SEARCH_LIMIT, helixTextQueryTokens, helixTextTokens, isValidContentHash, searchNodeTextIndexBatch,
-  sha256ContentHash, storedNodesFromReadRows, type ContentHash, type HelixReadClient, type NodeTextSearchQuery,
-  type RankedTextHit, type StoredHelixNode
+  HELIX_MAX_FILTER_POINT_READS, HELIX_TEXT_SEARCH_LIMIT, helixTextQueryTokens, helixTextTokens, isValidContentHash,
+  searchNodeTextIndexBatch, sha256ContentHash, storedNodesFromReadRows, type ContentHash, type HelixReadClient,
+  type NodeTextSearchQuery, type RankedTextHit, type StoredHelixNode
 } from "../../helix-contrib/src/index.js";
 import type { KnowledgeEvent } from "./contracts.js";
 import { containsCredentialShapedEvidenceText } from "./evidence-service.js";
@@ -23,7 +23,7 @@ import { projectIngestionProducers } from "./ingestion-producer.js";
 import type { KnowledgeCitation } from "./knowledge-contracts.js";
 import { matchGroundedValue, usesUSDateOrder } from "./knowledge-grounding.js";
 import type { ReviewedKnowledgeProposal } from "./knowledge-projection.js";
-import { diffTabularSnapshots, tabularSheetFromArtifact } from "./knowledge-table.js";
+import { diffTabularSnapshotsBounded, tabularSheetFromArtifact } from "./knowledge-table.js";
 import {
   createVerifiedExtractionCache, type VerifiedExtractionCache, type VerifiedExtractionEntry
 } from "./verified-extraction-cache.js";
@@ -90,7 +90,12 @@ export interface BridgeSource {
   readonly sourceEventIds: readonly string[];
 }
 
-const rowBudget = 200;
+const filterChunkSize = HELIX_MAX_FILTER_POINT_READS;
+const defaultPageSize = HELIX_MAX_FILTER_POINT_READS;
+const bridgeMaxScanRows = 4_096;
+const bridgeMaxSourcesPerGroup = 200;
+const gapMaxScanRows = 10_000;
+const neighborhoodBatchSize = 8;
 const limitFor = (limit = 20) => {
   if (!Number.isInteger(limit) || limit < 1 || limit > 50) throw new Error("limit must be between 1 and 50.");
   return limit;
@@ -99,6 +104,63 @@ const ordered = (nodes: Nodes, limit: number) => nodes.dedup().orderBy("stableKe
 const isAgentLedgerTailEvent = (event: KnowledgeEvent) => event.type.startsWith("agent.");
 const isSpecialistGraphTailEvent = (event: KnowledgeEvent) =>
   isAgentLedgerTailEvent(event) || event.type === "assertion.proposed" || event.type === "assertion.accepted";
+
+function chunkValues<T>(values: readonly T[], size = filterChunkSize): readonly (readonly T[])[] {
+  if (values.length === 0) return [];
+  const chunks: (readonly T[])[] = [];
+  for (let offset = 0; offset < values.length; offset += size) {
+    chunks.push(values.slice(offset, offset + size));
+  }
+  return chunks;
+}
+
+function dedupSortedNodes(rows: readonly StoredHelixNode[]): StoredHelixNode[] {
+  const byKey = new Map<string, StoredHelixNode>();
+  for (const row of rows) {
+    if (!byKey.has(row.stableKey)) byKey.set(row.stableKey, row);
+  }
+  return [...byKey.values()].sort((left, right) => left.stableKey.localeCompare(right.stableKey));
+}
+
+async function paginateOrderedNodes(input: {
+  readonly scope: InvestigativeReadScope;
+  readonly label: string;
+  readonly binding: string;
+  readonly buildBatch: (afterStableKey: string | undefined, fetchLimit: number) => ReadBatch;
+  readonly pageSize?: number;
+  readonly maxRows: number;
+}): Promise<{ readonly rows: StoredHelixNode[]; readonly scanTruncated: boolean }> {
+  const pageSize = input.pageSize ?? defaultPageSize;
+  const collected: StoredHelixNode[] = [];
+  let afterStableKey: string | undefined;
+  let scanTruncated = false;
+  while (true) {
+    const remaining = input.maxRows - collected.length;
+    if (remaining <= 0) {
+      scanTruncated = true;
+      break;
+    }
+    const fetchLimit = Math.min(pageSize, remaining + 1);
+    const batch = input.buildBatch(afterStableKey, fetchLimit);
+    const result = await input.scope.client.executeRead<Record<string, unknown>>(batch);
+    const page = decode(result, input.binding, input.scope, input.label, fetchLimit);
+    if (page.length === 0) break;
+    if (collected.length + page.length > input.maxRows) {
+      collected.push(...page.slice(0, input.maxRows - collected.length));
+      scanTruncated = true;
+      break;
+    }
+    collected.push(...page);
+    if (page.length < fetchLimit) break;
+    const lastKey = page.at(-1)!.stableKey;
+    if (afterStableKey !== undefined && lastKey <= afterStableKey) {
+      scanTruncated = true;
+      break;
+    }
+    afterStableKey = lastKey;
+  }
+  return { rows: collected, scanTruncated };
+}
 
 function createInvestigativeEventIndex(events: readonly KnowledgeEvent[]): InvestigativeEventIndex {
   const byId = new Map<string, KnowledgeEvent>();
@@ -266,14 +328,19 @@ function scopedGraph(
   if (!includeRedactionRequired) {
     for (const event of events) if (event.type === "evidence.redaction.applied") hidden.push(event.payload.evidenceId);
   }
-  const visible = Predicate.not(Predicate.isIn("sourceId", hidden));
+  const uniqueHidden = [...new Set(hidden)];
+  const visible = uniqueHidden.length === 0
+    ? undefined
+    : uniqueHidden.length <= filterChunkSize
+      ? Predicate.not(Predicate.isIn("sourceId", uniqueHidden))
+      : Predicate.and(chunkValues(uniqueHidden).map(chunk => Predicate.not(Predicate.isIn("sourceId", [...chunk]))));
   const nodes = (start: Nodes): Nodes => {
     const scoped = start.has("_db", databaseName);
-    return hidden.length ? scoped.where(visible) : scoped;
+    return visible ? scoped.where(visible) : scoped;
   };
   const edges = (start: Edges): Edges => {
     const scoped = start.edgeHas("_db", databaseName);
-    return hidden.length ? scoped.where(visible) : scoped;
+    return visible ? scoped.where(visible) : scoped;
   };
   const relationshipEdges = new Set(["RELATES_TO", "paid", "awarded", "employed_by", "owns", "associated_with"]);
   const hop = (start: Nodes, direction: "out" | "in", label: string, evidence?: Predicate) => {
@@ -394,13 +461,13 @@ export async function searchInvestigativePassagesBatch(
     return { text: query.text, evidenceId: query.evidenceId, limit };
   });
   const preselected = new Set(scope.evidenceIds);
-  if (scope.evidenceIds === undefined || preselected.size > 100 ||
+  if (scope.evidenceIds === undefined ||
       normalized.some(query => query.evidenceId !== undefined && !preselected.has(query.evidenceId)))
     throw new Error("Passage search requires a bounded selected evidence scope.");
   if (normalized.length === 0) return [];
   return currentRead(scope, async (events, graph) => {
     const selected = new Set(scope.evidenceIds);
-    if (scope.evidenceIds === undefined || selected.size > 100 ||
+    if (scope.evidenceIds === undefined ||
         normalized.some(query => query.evidenceId !== undefined && !selected.has(query.evidenceId)))
       throw new Error("Passage search requires a bounded selected evidence scope.");
     const permits = (id: string) => selected.has(id) && !graph.hidden.has(id);
@@ -728,9 +795,10 @@ export async function findCrossAgencyBridges(scope: InvestigativeReadScope, quer
         query.cursor !== `${cursorScope}/${offset}`))
       throw new Error("Invalid or stale bridge cursor.");
     const knowledge = eventIndex.getKnowledge();
-    const eligibleAuthorities = knowledge.proposals.flatMap(proposal => {
+    const selectedEvidenceSet = scope.evidenceIds ? new Set(scope.evidenceIds) : undefined;
+    const eligibleAuthorities = [...new Set(knowledge.proposals.flatMap(proposal => {
       if (proposal.workspaceId !== scope.workspaceId || proposal.evidence.some(citation => graph.hidden.has(citation.evidenceId))) return [];
-      if (scope.evidenceIds && proposal.evidence.some(citation => !scope.evidenceIds!.includes(citation.evidenceId))) return [];
+      if (selectedEvidenceSet && proposal.evidence.some(citation => !selectedEvidenceSet.has(citation.evidenceId))) return [];
       const mentionKind = proposal.kind === "entity" ? mentionBridgeKind(proposal.entityType) : undefined;
       if (mentionKind && kinds.includes(mentionKind) && proposal.value.type === "string" &&
           (proposal.reviewState === "accepted" || (!query.acceptedOnly && proposal.reviewState === "proposed")) &&
@@ -742,30 +810,59 @@ export async function findCrossAgencyBridges(scope: InvestigativeReadScope, quer
         if (accepted) return [accepted.eventId];
       }
       return [];
-    });
+    }))];
     const matches = kinds.map(kind => query.value === undefined ? Predicate.eq("kind", kind) : Predicate.and([
       Predicate.eq("kind", kind), Predicate.eq("normalizedValue", normalizeBridgeValue(kind, query.value))
     ]));
+    const kindMatch = matches.length === 1 ? matches[0]! : Predicate.or(matches);
     const verify = bridgeVerifier(scope, events, graph.hidden, knowledge, eventIndex);
     const groups = new Map<string, { kind: BridgeKind; normalizedValue: string; sources: BridgeSource[] }>();
+    let scanTruncated = false;
+    let omittedSourceCount = 0;
     if (eligibleAuthorities.length) {
-      const candidates = graph.start(investigativeBridgeLabel)
-        .where(Predicate.isIn("authorityId", eligibleAuthorities))
-        .where(matches.length === 1 ? matches[0]! : Predicate.or(matches));
-      const batch = readBatch().varAs("bridges", ordered(candidates, rowBudget + 1).valueMap()).returning(["bridges"]);
-      const rows = decode(await scope.client.executeRead(batch), "bridges", scope, investigativeBridgeLabel, rowBudget + 1);
-      if (rows.length > rowBudget) throw new Error("Bridge query exceeds the source budget; narrow it by normalized value.");
-      let remainingSources = rowBudget;
+      const authorityChunks = chunkValues(eligibleAuthorities, filterChunkSize);
+      const rawRows: StoredHelixNode[] = [];
+      for (const authChunk of authorityChunks) {
+        const remainingBudget = bridgeMaxScanRows - rawRows.length;
+        if (remainingBudget <= 0) {
+          scanTruncated = true;
+          break;
+        }
+        const paged = await paginateOrderedNodes({
+          scope,
+          label: investigativeBridgeLabel,
+          binding: "bridges",
+          maxRows: remainingBudget,
+          buildBatch: (afterStableKey, fetchLimit) => {
+            let candidates = graph.start(investigativeBridgeLabel)
+              .where(Predicate.isIn("authorityId", [...authChunk]))
+              .where(kindMatch);
+            if (afterStableKey !== undefined) {
+              candidates = candidates.where(Predicate.gt("stableKey", afterStableKey));
+            }
+            return readBatch().varAs("bridges", ordered(candidates, fetchLimit).valueMap()).returning(["bridges"]);
+          }
+        });
+        rawRows.push(...paged.rows);
+        scanTruncated ||= paged.scanTruncated;
+      }
+      const rows = dedupSortedNodes(rawRows);
       for (const row of rows) {
-        const candidate = await verify(row, remainingSources);
+        const candidate = await verify(row);
         if (candidate === undefined) continue;
-        const { kind, normalizedValue, sources } = candidate;
+        const { kind, normalizedValue, sources, omittedSources } = candidate;
         if (query.acceptedOnly && sources.some(source => source.reviewState !== "accepted"))
           throw new Error("Helix bridge is outside the requested review state.");
-        remainingSources -= sources.length;
+        omittedSourceCount += omittedSources;
         const key = JSON.stringify([kind, normalizedValue]);
         const group = groups.get(key) ?? { kind, normalizedValue, sources: [] };
-        for (const source of sources) group.sources.push(source);
+        const room = Math.max(0, bridgeMaxSourcesPerGroup - group.sources.length);
+        if (sources.length <= room) {
+          for (const source of sources) group.sources.push(source);
+        } else {
+          for (const source of sources.slice(0, room)) group.sources.push(source);
+          omittedSourceCount += sources.length - room;
+        }
         groups.set(key, group);
       }
     }
@@ -774,9 +871,21 @@ export async function findCrossAgencyBridges(scope: InvestigativeReadScope, quer
       .sort((a, b) => a.kind.localeCompare(b.kind) || a.normalizedValue.localeCompare(b.normalizedValue));
     const reviews = rankBridgeReviews(hits);
     const end = offset + limit;
-    const truncated = hits.length > end || reviews.length > end;
-    return { hits: hits.slice(offset, end), reviews: reviews.slice(offset, end), truncated,
-      ...(truncated ? { nextCursor: `${cursorScope}/${end}` } : {}) };
+    const pageHits = hits.slice(offset, end);
+    const pageReviews = reviews.slice(offset, end);
+    const hasMorePages = hits.length > end || reviews.length > end;
+    const truncated = hasMorePages || scanTruncated || omittedSourceCount > 0;
+    return {
+      hits: pageHits,
+      reviews: pageReviews,
+      truncated,
+      totalCount: hits.length,
+      omittedCount: Math.max(0, hits.length - pageHits.length),
+      totalReviewCount: reviews.length,
+      omittedReviewCount: Math.max(0, reviews.length - pageReviews.length),
+      ...(omittedSourceCount > 0 ? { omittedSourceCount } : {}),
+      ...(hasMorePages ? { nextCursor: `${cursorScope}/${end}` } : {})
+    };
   });
 }
 
@@ -852,7 +961,7 @@ function bridgeVerifier(
   }
   const reads = canonicalCitationReads(scope, "Helix bridge citation bytes do not match canonical hashes.");
   const skipCredential = scope.skipCredentialShapedExtractions === true;
-  return async (row: StoredHelixNode, remainingSources: number) => {
+  return async (row: StoredHelixNode) => {
     const p = row.properties;
     const proposal = typeof p.assertionId === "string" ? proposals.get(p.assertionId) : undefined;
     const index = p.citationIndex;
@@ -879,10 +988,10 @@ function bridgeVerifier(
       throw new Error("Helix bridge value is not grounded by its citation.");
     const production = productions.get(citation.evidenceId)?.get(citation.sourceContentHash);
     if (!production?.size) return undefined;
-    if (production.size > remainingSources)
-      throw new Error("Bridge query exceeds the source budget; narrow it by normalized value.");
-    const producers = [...production.values()];
-    producers.sort((a, b) => a.sourceCollectionId < b.sourceCollectionId ? -1 : a.sourceCollectionId > b.sourceCollectionId ? 1 : 0);
+    const allProducers = [...production.values()];
+    allProducers.sort((a, b) => a.sourceCollectionId < b.sourceCollectionId ? -1 : a.sourceCollectionId > b.sourceCollectionId ? 1 : 0);
+    const producers = allProducers.slice(0, bridgeMaxSourcesPerGroup);
+    const omittedSources = Math.max(0, allProducers.length - producers.length);
     const original = originals.get(citation.evidenceId);
     const extraction = extractions.get(JSON.stringify([citation.evidenceId, citation.extractionId]));
     if (!original || original.payload.contentHash !== citation.sourceContentHash ||
@@ -925,7 +1034,7 @@ function bridgeVerifier(
         ...citation.provenanceEventIds, ...producer.sourceEventIds
       ])]
     }));
-    return { kind: value.kind, normalizedValue: normalizeBridgeValue(value.kind, value.value), sources };
+    return { kind: value.kind, normalizedValue: normalizeBridgeValue(value.kind, value.value), sources, omittedSources };
   };
 }
 
@@ -1087,26 +1196,119 @@ async function citeNeighborhoodNode(
   };
 }
 
-export async function readInvestigativeNeighborhood(scope: InvestigativeReadScope, query: {
-  readonly start: { readonly label: string; readonly stableKey: string };
-  readonly hops: readonly InvestigativeHop[];
-  readonly limit?: number;
-}) {
-  const limit = limitFor(query.limit);
-  if (query.hops.length < 1 || query.hops.length > 3 || !query.start.stableKey || query.start.stableKey.length > 500)
+function validateNeighborhoodQuery(
+  startLabel: string,
+  hops: readonly InvestigativeHop[],
+  limit?: number
+): number {
+  const checkedLimit = limitFor(limit);
+  if (hops.length < 1 || hops.length > 3)
     throw new Error("Neighborhood requires a scoped start and one to three hops.");
-  let from = query.start.label;
-  for (const hop of query.hops) {
+  let from = startLabel;
+  for (const hop of hops) {
     if (!CESTUS_HELIX_ALLOWLIST.rules.some(rule => rule.edgeLabel === hop.edge && (
       hop.direction === "out" ? rule.fromLabel === from && rule.toLabel === hop.toLabel :
         hop.direction === "in" && rule.toLabel === from && rule.fromLabel === hop.toLabel
     ))) throw new Error("Neighborhood hop is not in the accepted graph schema.");
     from = hop.toLabel;
   }
+  return checkedLimit;
+}
+
+async function readChunkedNeighborhoodForStart(input: {
+  readonly scope: InvestigativeReadScope;
+  readonly graph: ScopedGraph;
+  readonly eventIndex: InvestigativeEventIndex;
+  readonly reads: CanonicalCitationReads;
+  readonly start: { readonly label: string; readonly stableKey: string };
+  readonly hops: readonly InvestigativeHop[];
+  readonly limit: number;
+  readonly evidenceIds: ReadonlySet<string>;
+  readonly evidenceChunks: readonly (readonly string[])[];
+}) {
+  const seedBatch = readBatch()
+    .varAs("seed", input.graph.start(input.start.label).has("stableKey", input.start.stableKey).limit(1).valueMap())
+    .returning(["seed"]);
+  const seedRows = decode(
+    await input.scope.client.executeRead<Record<string, unknown>>(seedBatch),
+    "seed",
+    input.scope,
+    input.start.label,
+    1
+  );
+  const seed = seedRows[0];
+  if (seed === undefined || typeof seed.properties.sourceId !== "string" || !input.evidenceIds.has(seed.properties.sourceId)) {
+    return { layers: input.hops.map(() => []), truncated: false };
+  }
+  let prevLabel = input.start.label;
+  let prevKeys = [seed.stableKey];
+  let truncated = false;
+  const layers: NonNullable<Awaited<ReturnType<typeof citeNeighborhoodNode>>>[][] = [];
+  for (const hop of input.hops) {
+    if (prevKeys.length === 0) {
+      layers.push([]);
+      prevLabel = hop.toLabel;
+      continue;
+    }
+    const collected: StoredHelixNode[] = [];
+    for (const chunk of input.evidenceChunks) {
+      const evidencePred = Predicate.isIn("sourceId", [...chunk]);
+      const prevNodes = input.graph.start(prevLabel).where(Predicate.isIn("stableKey", prevKeys));
+      const hopNodes = ordered(
+        input.graph.hop(prevNodes, hop.direction, hop.edge, evidencePred).hasLabel(hop.toLabel).where(evidencePred),
+        input.limit + 1
+      );
+      const batch = readBatch().varAs("hop", hopNodes.valueMap()).returning(["hop"]);
+      const rows = decode(
+        await input.scope.client.executeRead<Record<string, unknown>>(batch),
+        "hop",
+        input.scope,
+        hop.toLabel,
+        input.limit + 1
+      );
+      if (rows.some(row => typeof row.properties.sourceId !== "string" || !input.evidenceIds.has(row.properties.sourceId)))
+        throw new Error("Helix neighborhood result is outside the selected evidence.");
+      collected.push(...rows);
+    }
+    const merged = dedupSortedNodes(collected);
+    truncated ||= merged.length > input.limit;
+    const bounded = merged.slice(0, input.limit);
+    const cited = await Promise.all(bounded.map(row =>
+      citeNeighborhoodNode(input.scope, input.eventIndex, row, input.graph.hidden, input.reads)
+    ));
+    layers.push(cited.filter((item): item is NonNullable<typeof item> => item !== undefined));
+    prevLabel = hop.toLabel;
+    prevKeys = bounded.map(row => row.stableKey);
+  }
+  return { layers, truncated };
+}
+
+export async function readInvestigativeNeighborhood(scope: InvestigativeReadScope, query: {
+  readonly start: { readonly label: string; readonly stableKey: string };
+  readonly hops: readonly InvestigativeHop[];
+  readonly limit?: number;
+}) {
+  if (!query.start.stableKey || query.start.stableKey.length > 500)
+    throw new Error("Neighborhood requires a scoped start and one to three hops.");
+  const limit = validateNeighborhoodQuery(query.start.label, query.hops, query.limit);
   const readsAssertionNodes = query.start.label === "Assertion" || query.hops.some(hop => hop.toLabel === "Assertion");
   return currentRead(scope, async (_events, graph, eventIndex) => {
     const evidenceIds = scope.evidenceIds === undefined ? undefined : new Set(scope.evidenceIds);
     if (evidenceIds?.size === 0) return { layers: query.hops.map(() => []), truncated: false };
+    const reads = canonicalCitationReads(scope);
+    if (evidenceIds !== undefined && evidenceIds.size > filterChunkSize) {
+      return await readChunkedNeighborhoodForStart({
+        scope,
+        graph,
+        eventIndex,
+        reads,
+        start: query.start,
+        hops: query.hops,
+        limit,
+        evidenceIds,
+        evidenceChunks: chunkValues([...evidenceIds], filterChunkSize)
+      });
+    }
     const evidence = evidenceIds && Predicate.isIn("sourceId", [...evidenceIds]);
     const withinEvidence = (nodes: Nodes) => evidence ? nodes.where(evidence) : nodes;
     let batch = readBatch().varAs("seed", withinEvidence(graph.start(query.start.label))
@@ -1124,7 +1326,6 @@ export async function readInvestigativeNeighborhood(scope: InvestigativeReadScop
     }
     const result = await scope.client.executeRead(batch.returning(names));
     let truncated = false;
-    const reads = canonicalCitationReads(scope);
     const layers = await Promise.all(names.map(async (name, index) => {
       const rows = decode(result, name, scope, query.hops[index]!.toLabel, limit + 1);
       if (evidenceIds && rows.some(row => typeof row.properties.sourceId !== "string" || !evidenceIds.has(row.properties.sourceId)))
@@ -1134,6 +1335,97 @@ export async function readInvestigativeNeighborhood(scope: InvestigativeReadScop
       return cited.filter((item): item is NonNullable<typeof item> => item !== undefined);
     }));
     return { layers, truncated };
+  }, { readsAssertionNodes });
+}
+
+export async function readInvestigativeNeighborhoodBatch(scope: InvestigativeReadScope, query: {
+  readonly starts: readonly { readonly label: string; readonly stableKey: string }[];
+  readonly hops: readonly InvestigativeHop[];
+  readonly limit?: number;
+}) {
+  if (query.starts.length === 0) return [];
+  const startLabel = query.starts[0]!.label;
+  if (query.starts.some(start => start.label !== startLabel || !start.stableKey || start.stableKey.length > 500))
+    throw new Error("Neighborhood batch requires scoped starts sharing one label.");
+  const limit = validateNeighborhoodQuery(startLabel, query.hops, query.limit);
+  const readsAssertionNodes = startLabel === "Assertion" || query.hops.some(hop => hop.toLabel === "Assertion");
+  return currentRead(scope, async (_events, graph, eventIndex) => {
+    const evidenceIds = scope.evidenceIds === undefined ? undefined : new Set(scope.evidenceIds);
+    if (evidenceIds?.size === 0) {
+      return query.starts.map(start => ({ start, layers: query.hops.map(() => []), truncated: false }));
+    }
+    const reads = canonicalCitationReads(scope);
+    const results: Array<{
+      readonly start: { readonly label: string; readonly stableKey: string };
+      readonly layers: NonNullable<Awaited<ReturnType<typeof citeNeighborhoodNode>>>[][];
+      readonly truncated: boolean;
+    }> = [];
+    if (evidenceIds !== undefined && evidenceIds.size > filterChunkSize) {
+      const evidenceChunks = chunkValues([...evidenceIds], filterChunkSize);
+      for (const wave of chunkValues(query.starts, neighborhoodBatchSize)) {
+        const waveResults = await Promise.all(wave.map(async (start) => {
+          const single = await readChunkedNeighborhoodForStart({
+            scope,
+            graph,
+            eventIndex,
+            reads,
+            start,
+            hops: query.hops,
+            limit,
+            evidenceIds,
+            evidenceChunks
+          });
+          return { start, ...single };
+        }));
+        results.push(...waveResults);
+      }
+      return results;
+    }
+    const evidence = evidenceIds && Predicate.isIn("sourceId", [...evidenceIds]);
+    const withinEvidence = (nodes: Nodes) => evidence ? nodes.where(evidence) : nodes;
+    for (const wave of chunkValues(query.starts, neighborhoodBatchSize)) {
+      let batch = readBatch();
+      const returningNames: string[] = [];
+      const perStartNames: string[][] = [];
+      for (let startIndex = 0; startIndex < wave.length; startIndex += 1) {
+        const start = wave[startIndex]!;
+        const seedVar = `seed_${startIndex}`;
+        batch = batch.varAs(seedVar, withinEvidence(graph.start(start.label))
+          .has("stableKey", start.stableKey).limit(1));
+        let previous = seedVar;
+        const names: string[] = [];
+        for (const [hopIndex, hop] of query.hops.entries()) {
+          const windowVar = `hop_${startIndex}_${hopIndex}`;
+          const resultVar = `result_${startIndex}_${hopIndex}`;
+          batch = batch.varAs(windowVar, ordered(withinEvidence(
+            graph.hop(g().n(NodeRef.var(previous)).limit(limit), hop.direction, hop.edge, evidence).hasLabel(hop.toLabel)
+          ), limit + 1));
+          previous = windowVar;
+          names.push(resultVar);
+          returningNames.push(resultVar);
+          batch = batch.varAs(resultVar, g().n(NodeRef.var(windowVar)).valueMap());
+        }
+        perStartNames.push(names);
+      }
+      const raw = await scope.client.executeRead<Record<string, unknown>>(batch.returning(returningNames));
+      for (let startIndex = 0; startIndex < wave.length; startIndex += 1) {
+        const start = wave[startIndex]!;
+        const names = perStartNames[startIndex]!;
+        let truncated = false;
+        const layers = await Promise.all(names.map(async (name, hopIndex) => {
+          const rows = decode(raw, name, scope, query.hops[hopIndex]!.toLabel, limit + 1);
+          if (evidenceIds && rows.some(row => typeof row.properties.sourceId !== "string" || !evidenceIds.has(row.properties.sourceId)))
+            throw new Error("Helix neighborhood result is outside the selected evidence.");
+          truncated ||= rows.length > limit;
+          const cited = await Promise.all(rows.slice(0, limit).map(row =>
+            citeNeighborhoodNode(scope, eventIndex, row, graph.hidden, reads)
+          ));
+          return cited.filter((item): item is NonNullable<typeof item> => item !== undefined);
+        }));
+        results.push({ start, layers, truncated });
+      }
+    }
+    return results;
   }, { readsAssertionNodes });
 }
 
@@ -1151,6 +1443,7 @@ export async function compareInvestigativeTabularSnapshots(scope: InvestigativeR
   readonly priorHeaderRow?: number;
   readonly keyColumns: readonly number[];
   readonly limit?: number;
+  readonly maxStreamingRows?: number;
 }) {
   const limit = limitFor(query.limit);
   const ids = [query.beforeEvidenceId, query.afterEvidenceId];
@@ -1161,14 +1454,26 @@ export async function compareInvestigativeTabularSnapshots(scope: InvestigativeR
       !priorSheet.trim() || priorSheet.length > 500 || !Number.isSafeInteger(priorHeaderRow) || priorHeaderRow < 1 ||
       query.keyColumns.length < 1 || query.keyColumns.length > 16 ||
       new Set(query.keyColumns).size !== query.keyColumns.length ||
-      query.keyColumns.some(column => !Number.isSafeInteger(column) || column < 1))
+      query.keyColumns.some(column => !Number.isSafeInteger(column) || column < 1) ||
+      (query.maxStreamingRows !== undefined && (!Number.isSafeInteger(query.maxStreamingRows) || query.maxStreamingRows < 1)))
     throw new Error("Comparison requires two selected workbooks and a bounded row key.");
   return currentRead(scope, async (events, graph) => {
     if (ids.some(id => graph.hidden.has(id))) throw new Error("Workbook evidence is unavailable.");
-    const batch = readBatch().varAs("snapshots", ordered(graph.start("ExtractionRecord")
-      .where(Predicate.isIn("evidenceId", ids)), rowBudget + 1).valueMap()).returning(["snapshots"]);
-    const rows = decode(await scope.client.executeRead(batch), "snapshots", scope, "ExtractionRecord", rowBudget + 1);
-    if (rows.length > rowBudget || rows.some(row => !ids.some(id => row.properties.evidenceId === id)))
+    const pagedSnapshots = await paginateOrderedNodes({
+      scope,
+      label: "ExtractionRecord",
+      binding: "snapshots",
+      maxRows: gapMaxScanRows,
+      buildBatch: (afterStableKey, fetchLimit) => {
+        let base = graph.start("ExtractionRecord").where(Predicate.isIn("evidenceId", ids));
+        if (afterStableKey !== undefined) {
+          base = base.where(Predicate.gt("stableKey", afterStableKey));
+        }
+        return readBatch().varAs("snapshots", ordered(base, fetchLimit).valueMap()).returning(["snapshots"]);
+      }
+    });
+    const rows = pagedSnapshots.rows;
+    if (rows.some(row => !ids.some(id => row.properties.evidenceId === id)))
       throw new Error("Invalid bounded workbook snapshot result.");
     const reads = canonicalCitationReads(scope, "Workbook bytes do not match canonical hashes.");
     const load = async (evidenceId: string, sheet: string, headerRow: number, expectedExtractionId?: string) => {
@@ -1215,15 +1520,24 @@ export async function compareInvestigativeTabularSnapshots(scope: InvestigativeR
       load(query.afterEvidenceId, query.sheet, query.headerRow, query.afterExtractionId)
     ]);
     const snapshots = { before: before.citation, after: after.citation, sheet: query.sheet, headerRow: query.headerRow, priorSheet, priorHeaderRow };
-    if (before.table.rows.length > 10_000 || after.table.rows.length > 10_000) return {
-      ...snapshots, added: [], removed: [], changed: [], truncated: true,
-      skippedReason: "Workbook comparison skipped because a mapped snapshot exceeds the 10,000-row limit."
-    };
-    const diff = diffTabularSnapshots(before.table, after.table, query.keyColumns);
+    const diff = diffTabularSnapshotsBounded(before.table, after.table, query.keyColumns, {
+      limit,
+      ...(query.maxStreamingRows === undefined ? {} : { maxIndexedRows: query.maxStreamingRows })
+    });
     return {
       ...snapshots,
-      added: diff.added.slice(0, limit), removed: diff.removed.slice(0, limit), changed: diff.changed.slice(0, limit),
-      truncated: [diff.added, diff.removed, diff.changed].some(rows => rows.length > limit),
+      added: diff.added,
+      removed: diff.removed,
+      changed: diff.changed,
+      totalAdded: diff.totalAdded,
+      totalRemoved: diff.totalRemoved,
+      totalChanged: diff.totalChanged,
+      beforeRowCount: diff.beforeRowCount,
+      afterRowCount: diff.afterRowCount,
+      comparedBeforeRowCount: diff.comparedBeforeRowCount,
+      comparedAfterRowCount: diff.comparedAfterRowCount,
+      sampled: diff.sampled,
+      truncated: diff.truncated,
       skippedReason: undefined
     };
   });
@@ -1232,12 +1546,21 @@ export async function compareInvestigativeTabularSnapshots(scope: InvestigativeR
 export async function findInvestigativeGaps(scope: InvestigativeReadScope, query: {
   readonly kind: InvestigativeGap;
   readonly limit?: number;
+  readonly cursor?: string;
 }) {
   const limit = limitFor(query.limit);
   if (query.kind === "roster-agency-without-production" || query.kind === "agreement-without-invoice" ||
-      query.kind === "county-na-blindspots") return findDocumentaryGaps(scope, query.kind, limit);
+      query.kind === "county-na-blindspots") return findDocumentaryGaps(scope, query.kind, limit, query.cursor);
   return currentRead(scope, async (events, graph) => {
-    if (scope.evidenceIds?.length === 0) return { gaps: [], truncated: false };
+    const cursorScope = sha256ContentHash(JSON.stringify([
+      scope.workspaceId, scope.databaseName, ledgerWatermarkFromEvents(events),
+      scope.evidenceIds, query.kind
+    ]));
+    const offset = query.cursor === undefined ? 0 : Number(query.cursor.split("/")[1]);
+    if (query.cursor !== undefined && (!Number.isSafeInteger(offset) || offset < 1 ||
+        query.cursor !== `${cursorScope}/${offset}`))
+      throw new Error("Invalid or stale gap cursor.");
+    if (scope.evidenceIds?.length === 0) return { gaps: [], truncated: false, totalCount: 0, omittedCount: 0 };
     const { start, hop, edges, nodes } = graph;
     let label: string;
     let grounded: Nodes;
@@ -1259,61 +1582,198 @@ export async function findInvestigativeGaps(scope: InvestigativeReadScope, query
       }
       default: throw new Error("Unknown investigative gap.");
     }
-    const candidates = scope.evidenceIds ? start(label).where(Predicate.isIn("sourceId", [...scope.evidenceIds])) : start(label);
-    const batch: ReadBatch = readBatch().varAs("grounded", grounded)
-      .varAs("gaps", ordered(candidates.without("grounded"), limit + 1).valueMap()).returning(["gaps"]);
-    const rows = decode(await scope.client.executeRead(batch), "gaps", scope, label, limit + 1);
+    const evidenceSet = scope.evidenceIds ? new Set(scope.evidenceIds) : undefined;
+    const evidenceChunks: readonly (readonly string[] | undefined)[] = evidenceSet
+      ? chunkValues([...evidenceSet], filterChunkSize)
+      : [undefined];
+    const collectedRows: StoredHelixNode[] = [];
+    let scanTruncated = false;
+    for (const chunk of evidenceChunks) {
+      const remainingBudget = gapMaxScanRows - collectedRows.length;
+      if (remainingBudget <= 0) {
+        scanTruncated = true;
+        break;
+      }
+      const paged = await paginateOrderedNodes({
+        scope,
+        label,
+        binding: "gaps",
+        maxRows: remainingBudget,
+        buildBatch: (afterStableKey, fetchLimit) => {
+          let candidates = chunk ? start(label).where(Predicate.isIn("sourceId", [...chunk])) : start(label);
+          if (afterStableKey !== undefined) {
+            candidates = candidates.where(Predicate.gt("stableKey", afterStableKey));
+          }
+          return readBatch()
+            .varAs("grounded", grounded)
+            .varAs("gaps", ordered(candidates.without("grounded"), fetchLimit).valueMap())
+            .returning(["gaps"]);
+        }
+      });
+      collectedRows.push(...paged.rows);
+      scanTruncated ||= paged.scanTruncated;
+    }
+    const rows = dedupSortedNodes(collectedRows);
     const originals = new Map(events.flatMap(event =>
       event.type === "evidence.ingested" ? [[event.payload.evidenceId, event] as const] : []));
-    const gaps = rows.slice(0, limit).map(row => {
+    const allGaps = rows.map(row => {
       const { evidenceId, sourceId, contentHash } = row.properties;
       const original = typeof evidenceId === "string" ? originals.get(evidenceId) : undefined;
       if (typeof evidenceId !== "string" || evidenceId !== sourceId || graph.hidden.has(evidenceId) ||
-          (scope.evidenceIds && !scope.evidenceIds.includes(evidenceId)) ||
+          (evidenceSet && !evidenceSet.has(evidenceId)) ||
           typeof contentHash !== "string" || !isValidContentHash(contentHash) ||
           original?.payload.contentHash !== contentHash || (label === "Document" && row.properties.authorityId !== original.id))
         throw new Error("Helix gap has no current evidence provenance.");
       return { label: row.label, stableKey: row.stableKey, evidenceId, contentHash, sourceEventId: original.id };
     });
-    return { gaps, truncated: rows.length > limit };
+    const end = offset + limit;
+    const pageGaps = allGaps.slice(offset, end);
+    const hasMore = allGaps.length > end;
+    const truncated = hasMore || scanTruncated;
+    return {
+      gaps: pageGaps,
+      truncated,
+      totalCount: allGaps.length,
+      omittedCount: Math.max(0, allGaps.length - pageGaps.length),
+      ...(hasMore ? { nextCursor: `${cursorScope}/${end}` } : {})
+    };
   });
 }
 
-async function findDocumentaryGaps(scope: InvestigativeReadScope,
-  kind: "roster-agency-without-production" | "agreement-without-invoice" | "county-na-blindspots", limit: number) {
+async function findDocumentaryGaps(
+  scope: InvestigativeReadScope,
+  kind: "roster-agency-without-production" | "agreement-without-invoice" | "county-na-blindspots",
+  limit: number,
+  cursor?: string
+) {
   return currentRead(scope, async (events, graph, eventIndex) => {
-    if (scope.evidenceIds?.length === 0) return { gaps: [], truncated: false };
-    const withinEvidence = (nodes: Nodes) => scope.evidenceIds
-      ? nodes.where(Predicate.isIn("sourceId", [...scope.evidenceIds])) : nodes;
+    const cursorScope = sha256ContentHash(JSON.stringify([
+      scope.workspaceId, scope.databaseName, ledgerWatermarkFromEvents(events),
+      scope.evidenceIds, kind
+    ]));
+    const offset = cursor === undefined ? 0 : Number(cursor.split("/")[1]);
+    if (cursor !== undefined && (!Number.isSafeInteger(offset) || offset < 1 ||
+        cursor !== `${cursorScope}/${offset}`))
+      throw new Error("Invalid or stale gap cursor.");
+    if (scope.evidenceIds?.length === 0) return { gaps: [], truncated: false, totalCount: 0, omittedCount: 0 };
     const label = kind === "county-na-blindspots" ? "Passage" : kind === "agreement-without-invoice" ? "Agreement" : "Agency";
-    let candidates = withinEvidence(graph.start(label));
-    let batch = readBatch();
-    if (kind === "agreement-without-invoice") {
-      const invoices = graph.start("Entity").has("entityType", "invoice").has("reviewState", "accepted");
-      const linked = invoices.union([
-        sub().inE("RELATES_TO").edgeHas("_db", scope.databaseName).edgeHas("reviewState", "accepted").inN(),
-        sub().outE("RELATES_TO").edgeHas("_db", scope.databaseName).edgeHas("reviewState", "accepted").outN()
-      ]).has("_db", scope.databaseName).hasLabel("Agreement");
-      batch = batch.varAs("linked", linked);
-      candidates = candidates.has("reviewState", "accepted").without("linked");
-    } else if (kind === "county-na-blindspots") {
-      candidates = candidates.where(Predicate.isIn("locatorKind", ["csv", "xlsx"]));
-    } else {
-      candidates = candidates.has("entityType", "agency").has("reviewState", "accepted");
-      const producers = graph.hop(graph.start("Production"), "in", "PRODUCED").hasLabel("Agency");
-      batch = batch.varAs("producers", ordered(producers, rowBudget + 1).valueMap());
+    const evidenceSet = scope.evidenceIds ? new Set(scope.evidenceIds) : undefined;
+    const evidenceChunks: readonly (readonly string[] | undefined)[] = evidenceSet
+      ? chunkValues([...evidenceSet], filterChunkSize)
+      : [undefined];
+
+    const buildCandidateBatch = (
+      chunk: readonly string[] | undefined,
+      afterStableKey: string | undefined,
+      fetchLimit: number,
+      includeProducers: boolean
+    ) => {
+      let candidates = chunk ? graph.start(label).where(Predicate.isIn("sourceId", [...chunk])) : graph.start(label);
+      let batch = readBatch();
+      if (kind === "agreement-without-invoice") {
+        const invoices = graph.start("Entity").has("entityType", "invoice").has("reviewState", "accepted");
+        const linked = invoices.union([
+          sub().inE("RELATES_TO").edgeHas("_db", scope.databaseName).edgeHas("reviewState", "accepted").inN(),
+          sub().outE("RELATES_TO").edgeHas("_db", scope.databaseName).edgeHas("reviewState", "accepted").outN()
+        ]).has("_db", scope.databaseName).hasLabel("Agreement");
+        batch = batch.varAs("linked", linked);
+        candidates = candidates.has("reviewState", "accepted").without("linked");
+      } else if (kind === "county-na-blindspots") {
+        candidates = candidates.where(Predicate.isIn("locatorKind", ["csv", "xlsx"]));
+      } else {
+        candidates = candidates.has("entityType", "agency").has("reviewState", "accepted");
+        if (includeProducers) {
+          const producers = graph.hop(graph.start("Production"), "in", "PRODUCED").hasLabel("Agency");
+          batch = batch.varAs("producers", ordered(producers, defaultPageSize).valueMap());
+        }
+      }
+      if (afterStableKey !== undefined) {
+        candidates = candidates.where(Predicate.gt("stableKey", afterStableKey));
+      }
+      return batch
+        .varAs("documentaryGaps", ordered(candidates, fetchLimit).valueMap())
+        .returning(includeProducers ? ["documentaryGaps", "producers"] : ["documentaryGaps"]);
+    };
+
+    const collectedRows: StoredHelixNode[] = [];
+    const collectedProducers: StoredHelixNode[] = [];
+    let scanTruncated = false;
+    let producersInitialized = kind !== "roster-agency-without-production";
+
+    for (const chunk of evidenceChunks) {
+      let afterStableKey: string | undefined;
+      while (true) {
+        const remainingBudget = gapMaxScanRows - collectedRows.length;
+        if (remainingBudget <= 0) {
+          scanTruncated = true;
+          break;
+        }
+        const fetchLimit = Math.min(defaultPageSize, remainingBudget + 1);
+        const includeProducers = !producersInitialized;
+        const result = await scope.client.executeRead<Record<string, unknown>>(
+          buildCandidateBatch(chunk, afterStableKey, fetchLimit, includeProducers)
+        );
+        if (includeProducers) {
+          producersInitialized = true;
+          const firstProducerPage = decode(result, "producers", scope, "Agency", defaultPageSize);
+          collectedProducers.push(...firstProducerPage);
+          if (firstProducerPage.length === defaultPageSize) {
+            let afterProducerKey = firstProducerPage.at(-1)!.stableKey;
+            while (collectedProducers.length < gapMaxScanRows) {
+              const remainingProducers = gapMaxScanRows - collectedProducers.length;
+              const producerFetchLimit = Math.min(defaultPageSize, remainingProducers + 1);
+              const producersBase = graph.hop(graph.start("Production"), "in", "PRODUCED")
+                .hasLabel("Agency")
+                .where(Predicate.gt("stableKey", afterProducerKey));
+              const producerBatch = readBatch()
+                .varAs("producers", ordered(producersBase, producerFetchLimit).valueMap())
+                .returning(["producers"]);
+              const nextProducerPage = decode(
+                await scope.client.executeRead<Record<string, unknown>>(producerBatch),
+                "producers",
+                scope,
+                "Agency",
+                producerFetchLimit
+              );
+              if (nextProducerPage.length === 0) break;
+              if (collectedProducers.length + nextProducerPage.length > gapMaxScanRows) {
+                collectedProducers.push(...nextProducerPage.slice(0, gapMaxScanRows - collectedProducers.length));
+                scanTruncated = true;
+                break;
+              }
+              collectedProducers.push(...nextProducerPage);
+              if (nextProducerPage.length < producerFetchLimit) break;
+              const nextLastKey = nextProducerPage.at(-1)!.stableKey;
+              if (nextLastKey <= afterProducerKey) {
+                scanTruncated = true;
+                break;
+              }
+              afterProducerKey = nextLastKey;
+            }
+          }
+        }
+        const page = decode(result, "documentaryGaps", scope, label, fetchLimit);
+        if (page.length === 0) break;
+        if (collectedRows.length + page.length > gapMaxScanRows) {
+          collectedRows.push(...page.slice(0, gapMaxScanRows - collectedRows.length));
+          scanTruncated = true;
+          break;
+        }
+        collectedRows.push(...page);
+        if (page.length < fetchLimit) break;
+        const lastKey = page.at(-1)!.stableKey;
+        if (afterStableKey !== undefined && lastKey <= afterStableKey) {
+          scanTruncated = true;
+          break;
+        }
+        afterStableKey = lastKey;
+      }
     }
-    const result = await scope.client.executeRead<Record<string, unknown>>(batch
-      .varAs("documentaryGaps", ordered(candidates, rowBudget + 1).valueMap())
-      .returning(kind === "roster-agency-without-production" ? ["documentaryGaps", "producers"] : ["documentaryGaps"]));
-    const rows = decode(result, "documentaryGaps", scope, label, rowBudget + 1);
-    const producers = result.producers;
-    if (kind === "roster-agency-without-production" &&
-        (!Array.isArray(producers) || producers.length > rowBudget))
-      throw new Error("Documentary gap query exceeds its source budget; narrow the evidence scope.");
+
+    const rows = dedupSortedNodes(collectedRows);
     const agencies = kind === "roster-agency-without-production" ? projectIngestionProducers(events).agencies : undefined;
     const producerNames = new Set(!agencies ? [] :
-      decode(result, "producers", scope, "Agency", rowBudget).map(row => {
+      dedupSortedNodes(collectedProducers).map(row => {
         const { sourceId, authorityId, sourceEventId, producerAgencyId, name, role } = row.properties;
         const agency = agencies.get(String(producerAgencyId));
         if (!agency || agency.registration.id !== authorityId || sourceEventId !== authorityId || role !== "producer" ||
@@ -1323,10 +1783,10 @@ async function findDocumentaryGaps(scope: InvestigativeReadScope,
         return normalizeBridgeValue("organization", name);
       }));
     const knowledge = kind === "county-na-blindspots" ? undefined : eventIndex.getKnowledge();
-    const gaps = [];
+    const allGaps = [];
     const reads = canonicalCitationReads(scope);
-    for (const row of rows.slice(0, rowBudget)) {
-      if (scope.evidenceIds && !scope.evidenceIds.some(id => row.properties.sourceId === id))
+    for (const row of rows) {
+      if (evidenceSet && (typeof row.properties.sourceId !== "string" || !evidenceSet.has(row.properties.sourceId)))
         throw new Error("Helix gap is outside the selected evidence.");
       const cited = await citeNeighborhoodNode(scope, eventIndex, row, graph.hidden, reads);
       if (cited === undefined) continue;
@@ -1360,16 +1820,24 @@ async function findDocumentaryGaps(scope: InvestigativeReadScope,
         locator = ref.locator;
         quote = ref.quote;
         if (quote.length > 2_000 || containsCredentialShapedEvidenceText(quote)) continue;
-        gaps.push({ label, stableKey: row.stableKey, evidenceId, contentHash, sourceEventId: sourceEventIds[0]!,
+        allGaps.push({ label, stableKey: row.stableKey, evidenceId, contentHash, sourceEventId: sourceEventIds[0]!,
           sourceEventIds: [...new Set([...sourceEventIds, ...supporting, proposal.proposalEventId,
             ...proposal.history.filter(entry => entry.action === "accept").slice(-1).map(entry => entry.eventId)])], locator, quote });
-        if (gaps.length > limit) break;
         continue;
       }
-      gaps.push({ label, stableKey: row.stableKey, evidenceId, contentHash, sourceEventId: sourceEventIds[0]!,
+      allGaps.push({ label, stableKey: row.stableKey, evidenceId, contentHash, sourceEventId: sourceEventIds[0]!,
         sourceEventIds, locator, quote });
-      if (gaps.length > limit) break;
     }
-    return { gaps: gaps.slice(0, limit), truncated: rows.length > rowBudget || gaps.length > limit };
+    const end = offset + limit;
+    const pageGaps = allGaps.slice(offset, end);
+    const hasMore = allGaps.length > end;
+    const truncated = hasMore || scanTruncated;
+    return {
+      gaps: pageGaps,
+      truncated,
+      totalCount: allGaps.length,
+      omittedCount: Math.max(0, allGaps.length - pageGaps.length),
+      ...(hasMore ? { nextCursor: `${cursorScope}/${end}` } : {})
+    };
   });
 }

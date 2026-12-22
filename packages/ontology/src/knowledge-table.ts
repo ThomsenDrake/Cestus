@@ -62,6 +62,20 @@ export interface TableDiff {
   }[];
 }
 
+export interface BoundedTableDiff extends TableDiff {
+  readonly totalAdded: number;
+  readonly totalRemoved: number;
+  readonly totalChanged: number;
+  readonly beforeRowCount: number;
+  readonly afterRowCount: number;
+  readonly comparedBeforeRowCount: number;
+  readonly comparedAfterRowCount: number;
+  readonly sampled: boolean;
+  readonly truncated: boolean;
+}
+
+export const TABULAR_COMPARISON_MAX_INDEXED_ROWS = 100_000;
+
 export class TableMappingError extends Error {}
 
 export function tabularSheetFromArtifact(artifact: ExtractionArtifact, sheet: string, headerRow: number): TabularSheet {
@@ -99,19 +113,122 @@ export function diffTabularSnapshots(before: TabularSheet | undefined, after: Ta
   const changed = [...next.entries()].flatMap(([key, row]) => {
     const previous = prior.get(key);
     if (previous === undefined) return [];
-    const columns = new Set([...previous.cells.map((cell) => cell.column), ...row.cells.map((cell) => cell.column)]);
-    const cells = [...columns].sort((left, right) => left - right).flatMap((column) => {
-      const beforeValue = cellValue(previous, column);
-      const afterValue = cellValue(row, column);
-      if (beforeValue === afterValue || cellWasOmitted(previous, column) || cellWasOmitted(row, column)) return [];
-      const header = row.cells.find((cell) => cell.column === column)?.header
-        ?? previous.cells.find((cell) => cell.column === column)?.header
-        ?? headerAt(after, column);
-      return [{ column, header, before: beforeValue, after: afterValue }];
-    });
+    const cells = diffRowCells(after, previous, row);
     return cells.length === 0 ? [] : [{ key, before: previous, after: row, cells }];
   });
   return { added, removed, changed };
+}
+
+export function diffTabularSnapshotsBounded(
+  before: TabularSheet | undefined,
+  after: TabularSheet,
+  keyColumns: readonly number[],
+  options: { readonly limit: number; readonly maxIndexedRows?: number }
+): BoundedTableDiff {
+  if (before !== undefined && !sameTableHeaders(before, after)) {
+    throw new TableMappingError("Snapshots do not share the approved headers.");
+  }
+  const maxIndexedRows = options.maxIndexedRows ?? TABULAR_COMPARISON_MAX_INDEXED_ROWS;
+  if (!Number.isSafeInteger(maxIndexedRows) || maxIndexedRows < 1) {
+    throw new TableMappingError("Workbook comparison streaming ceiling must be a positive integer.");
+  }
+  const beforeRows = before?.rows ?? [];
+  const afterRows = after.rows;
+  const beforeRowCount = beforeRows.length;
+  const afterRowCount = afterRows.length;
+  const sampled = beforeRowCount > maxIndexedRows || afterRowCount > maxIndexedRows;
+  const maxCount = Math.max(beforeRowCount, afterRowCount, 1);
+  const sampleThreshold = sampled ? Math.max(1, Math.floor(0xffffffff * (maxIndexedRows / maxCount))) : 0xffffffff;
+  const includeKey = (key: string) =>
+    !sampled || createHash("sha256").update(key).digest().readUInt32BE(0) <= sampleThreshold;
+
+  const priorIndex = new Map<string, number>();
+  for (let index = 0; index < beforeRowCount; index += 1) {
+    const row = beforeRows[index]!;
+    const key = rowKey(row, keyColumns);
+    if (!includeKey(key)) continue;
+    if (priorIndex.has(key)) throw new TableMappingError("A row key is not unique in the stored sheet.");
+    priorIndex.set(key, index);
+  }
+  const comparedBeforeRowCount = priorIndex.size;
+
+  const matchedBefore = new Uint8Array(beforeRowCount);
+  const seenAfterKeys = new Set<string>();
+  const added: { readonly key: string; readonly row: TabularRow }[] = [];
+  const removed: { readonly key: string; readonly row: TabularRow }[] = [];
+  const changed: {
+    readonly key: string;
+    readonly before: TabularRow;
+    readonly after: TabularRow;
+    readonly cells: readonly TableCellChange[];
+  }[] = [];
+  let totalAdded = 0;
+  let totalRemoved = 0;
+  let totalChanged = 0;
+
+  for (let index = 0; index < afterRowCount; index += 1) {
+    const row = afterRows[index]!;
+    const key = rowKey(row, keyColumns);
+    if (!includeKey(key)) continue;
+    if (seenAfterKeys.has(key)) throw new TableMappingError("A row key is not unique in the stored sheet.");
+    seenAfterKeys.add(key);
+    const priorIdx = priorIndex.get(key);
+    if (priorIdx === undefined) {
+      totalAdded += 1;
+      if (added.length < options.limit) added.push({ key, row });
+      continue;
+    }
+    matchedBefore[priorIdx] = 1;
+    const previous = beforeRows[priorIdx]!;
+    const cells = diffRowCells(after, previous, row);
+    if (cells.length > 0) {
+      totalChanged += 1;
+      if (changed.length < options.limit) changed.push({ key, before: previous, after: row, cells });
+    }
+  }
+  const comparedAfterRowCount = seenAfterKeys.size;
+
+  if (!after.incompleteRows) {
+    for (const [key, priorIdx] of priorIndex) {
+      if (matchedBefore[priorIdx] === 1) continue;
+      totalRemoved += 1;
+      if (removed.length < options.limit) removed.push({ key, row: beforeRows[priorIdx]! });
+    }
+  }
+
+  return {
+    added,
+    removed,
+    changed,
+    totalAdded,
+    totalRemoved,
+    totalChanged,
+    beforeRowCount,
+    afterRowCount,
+    comparedBeforeRowCount,
+    comparedAfterRowCount,
+    sampled,
+    truncated: sampled || totalAdded > options.limit || totalRemoved > options.limit || totalChanged > options.limit
+  };
+}
+
+function rowKey(row: TabularRow, keyColumns: readonly number[]): string {
+  const parts = keyColumns.map((column) => cellValue(row, column));
+  if (parts.some((part) => !part.trim())) throw new TableMappingError(`Row ${row.row} has a blank key column.`);
+  return parts.join("\u0000");
+}
+
+function diffRowCells(after: TabularSheet, previous: TabularRow, row: TabularRow): TableCellChange[] {
+  const columns = new Set([...previous.cells.map((cell) => cell.column), ...row.cells.map((cell) => cell.column)]);
+  return [...columns].sort((left, right) => left - right).flatMap((column) => {
+    const beforeValue = cellValue(previous, column);
+    const afterValue = cellValue(row, column);
+    if (beforeValue === afterValue || cellWasOmitted(previous, column) || cellWasOmitted(row, column)) return [];
+    const header = row.cells.find((cell) => cell.column === column)?.header
+      ?? previous.cells.find((cell) => cell.column === column)?.header
+      ?? headerAt(after, column);
+    return [{ column, header, before: beforeValue, after: afterValue }];
+  });
 }
 
 export function planTableMappingProposals(input: {

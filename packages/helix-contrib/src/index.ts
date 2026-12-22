@@ -52,6 +52,7 @@ export {
   type HelixRetryOptions,
   type InsertDeltaOptions,
   type InsertHelixEdgeInput,
+  type LabelPageOptions,
   type StoredHelixEdge,
   type StoredHelixNode
 } from "./client.js";

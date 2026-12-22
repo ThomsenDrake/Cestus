@@ -1,4 +1,6 @@
-import type { ContentHash, HelixReadClient } from "../../helix-contrib/src/index.js";
+import {
+  helixTextQueryTokens, helixTextTokens, type ContentHash, type HelixReadClient
+} from "../../helix-contrib/src/index.js";
 import { FileBlobStore } from "../../ontology/src/blob-store.js";
 import type { KnowledgeEvent } from "../../ontology/src/contracts.js";
 import { containsCredentialShapedEvidenceText } from "../../ontology/src/credential-text.js";
@@ -7,8 +9,9 @@ import { buildGovernanceProjection } from "../../ontology/src/governance-project
 import { restrictedExportTags } from "../../ontology/src/governance-policy.js";
 import {
   beginInvestigativeReadSnapshot, compareInvestigativeTabularSnapshots, findCrossAgencyBridges, findInvestigativeGaps,
-  readInvestigativeNeighborhood, searchInvestigativePassages, searchInvestigativePassagesBatch,
-  verifyInvestigativeReadSnapshot, type InvestigativeReadScope, type InvestigativeReadSnapshot
+  readInvestigativeNeighborhood, readInvestigativeNeighborhoodBatch, searchInvestigativePassages,
+  searchInvestigativePassagesBatch, verifyInvestigativeReadSnapshot, type InvestigativeReadScope,
+  type InvestigativeReadSnapshot
 } from "../../ontology/src/helix-investigation.js";
 import {
   assertHelixWatermarkCurrent, ledgerWatermarkFromEvents, readHelixWatermark
@@ -78,9 +81,23 @@ export interface SpecialistGraphFindingSummary {
   readonly documentaryGaps?: readonly string[];
 }
 
+export const SPECIALIST_PROMPT_EVIDENCE_CARD_LIMIT = 100;
+export const SPECIALIST_NEIGHBORHOOD_EVIDENCE_LIMIT = 24;
+
+export interface SpecialistNeighborhoodSelectionSummary {
+  readonly selectedCount: number;
+  readonly totalCandidateCount: number;
+  readonly omittedCount: number;
+}
+
 export interface MountedSpecialistGraphContext {
   readonly findings: ReadonlyMap<string, SpecialistGraphFindingSummary>;
   readonly passageHitCount: number;
+  readonly totalEvidenceCount: number;
+  readonly omittedEvidenceCount: number;
+  readonly totalFindingCount: number;
+  readonly omittedFindingCount: number;
+  readonly neighborhoodSelection: SpecialistNeighborhoodSelectionSummary;
   readonly dates: readonly { readonly stableKey: string; readonly date: string; readonly assertionId: string;
     readonly sources: readonly { readonly evidenceId: string; readonly contentHash: ContentHash }[];
     readonly rangeEnd?: string; readonly uncertain: boolean;
@@ -100,6 +117,7 @@ export function bindSpecialistReads(scope: InvestigativeReadScope) {
     helix_search_passages_batch: bind(searchInvestigativePassagesBatch),
     helix_cross_agency_bridges: bind(findCrossAgencyBridges),
     helix_traverse_neighborhood: bind(readInvestigativeNeighborhood),
+    helix_traverse_neighborhood_batch: bind(readInvestigativeNeighborhoodBatch),
     helix_find_structural_gaps: bind(findInvestigativeGaps),
     helix_compare_tabular_snapshots: bind(compareInvestigativeTabularSnapshots)
   };
@@ -145,18 +163,24 @@ async function eligibleSpecialistEvidence(
       })
       : undefined;
   const withheld = restriction?.withheldEvidenceIds ?? modelInputRestrictedEvidenceIds(snapshot);
-  const evidenceIds = evidence.filter(({ evidenceId }) => {
+  const seenEvidence = new Set<string>();
+  const evidenceIds: string[] = [];
+  for (const { evidenceId } of evidence) {
+    if (seenEvidence.has(evidenceId)) continue;
     const state = governance.evidenceGovernance.get(evidenceId);
     if (withheld.has(evidenceId) ||
         (!policy.includeRedactionRequired &&
-          snapshot.some(event => event.type === "evidence.redaction.applied" && event.payload.evidenceId === evidenceId))) return false;
-    if (!policy.exportableOnly) return true;
-    const tag = state?.currentTags.get("public_safe");
-    return tag?.status === "active" && tag.source === "human" &&
-      snapshot.some(event => event.id === tag.eventId && event.type === "evidence.governance.reviewed") &&
-      !restrictedExportTags.some(tag => state?.currentTags.get(tag)?.status === "active");
-  }).map(({ evidenceId }) => evidenceId);
-  if (evidenceIds.length > 100) throw new Error("Specialist graph evidence scope exceeds its bound.");
+          snapshot.some(event => event.type === "evidence.redaction.applied" && event.payload.evidenceId === evidenceId))) continue;
+    if (policy.exportableOnly) {
+      const tag = state?.currentTags.get("public_safe");
+      const allowed = tag?.status === "active" && tag.source === "human" &&
+        snapshot.some(event => event.id === tag.eventId && event.type === "evidence.governance.reviewed") &&
+        !restrictedExportTags.some(restrictedTag => state?.currentTags.get(restrictedTag)?.status === "active");
+      if (!allowed) continue;
+    }
+    seenEvidence.add(evidenceId);
+    evidenceIds.push(evidenceId);
+  }
   return { evidenceIds, restriction, governance };
 }
 
@@ -419,6 +443,65 @@ export function createMountedCorpusPassageSearch(input: MountedCorpusPassageInpu
   return async (queryText, limit) => (await searchBatch([{ text: queryText, limit }]))[0] ?? [];
 }
 
+function scoreNeighborhoodCandidates(input: {
+  readonly evidenceIds: readonly string[];
+  readonly events: readonly KnowledgeEvent[];
+  readonly searchText: string;
+  readonly knowledge: ReturnType<InvestigativeReadSnapshot["eventIndex"]["getKnowledge"]>;
+  readonly bridgeHits: readonly Awaited<ReturnType<typeof findCrossAgencyBridges>>["hits"][number][];
+  readonly bridgeReviews: readonly Awaited<ReturnType<typeof findCrossAgencyBridges>>["reviews"][number][];
+  readonly passageHits: readonly Awaited<ReturnType<typeof searchInvestigativePassages>>["hits"][number][];
+  readonly comparisonEvidenceIds: ReadonlySet<string>;
+  readonly withheldPassage: (text: string | undefined) => boolean;
+}): ReadonlyMap<string, number> {
+  const scores = new Map<string, number>(input.evidenceIds.map((id) => [id, 0]));
+  const add = (evidenceId: string, delta: number) => {
+    const current = scores.get(evidenceId);
+    if (current !== undefined) scores.set(evidenceId, current + delta);
+  };
+  for (const hit of input.bridgeHits) {
+    for (const source of hit.sources) {
+      if (!input.withheldPassage(source.quote)) add(source.evidenceId, 5);
+    }
+  }
+  for (const review of input.bridgeReviews) {
+    if (input.withheldPassage(review.left.quote) || input.withheldPassage(review.right.quote)) continue;
+    add(review.left.evidenceId, 3);
+    add(review.right.evidenceId, 3);
+  }
+  for (const hit of input.passageHits) {
+    if (!input.withheldPassage(hit.quote)) add(hit.evidenceId, 4);
+  }
+  for (const proposal of input.knowledge.proposals) {
+    if (proposal.reviewState !== "accepted") continue;
+    for (const citation of proposal.evidence) {
+      add(citation.evidenceId, 3);
+    }
+  }
+  for (const entity of input.knowledge.entities) {
+    for (const evidenceId of entity.evidenceIds) {
+      add(evidenceId, 2);
+    }
+  }
+  for (const evidenceId of input.comparisonEvidenceIds) {
+    add(evidenceId, 2);
+  }
+  const seedTokens = new Set(helixTextQueryTokens(input.searchText));
+  if (seedTokens.size > 0) {
+    for (const event of input.events) {
+      if (event.type !== "evidence.ingested" || !scores.has(event.payload.evidenceId)) continue;
+      const label = event.payload.source.label;
+      if (typeof label !== "string" || label.length === 0) continue;
+      const matched = new Set<string>();
+      for (const token of helixTextTokens(label)) {
+        if (seedTokens.has(token)) matched.add(token);
+      }
+      if (matched.size > 0) add(event.payload.evidenceId, matched.size * 2);
+    }
+  }
+  return scores;
+}
+
 export async function readMountedSpecialistGraph(input: {
   readonly graph: MountedSpecialistGraph;
   readonly handle: Pick<LocalRuntimeHandle, "ledger"> & {
@@ -437,6 +520,8 @@ export async function readMountedSpecialistGraph(input: {
   readonly runType?: string | undefined;
   readonly restrictionCache?: MountedModelInputRestrictionCache;
   readonly contextBuildSnapshot?: MountedContextBuildReadSnapshot | undefined;
+  readonly neighborhoodEvidenceLimit?: number | undefined;
+  readonly maxPromptFindings?: number | undefined;
 }): Promise<MountedSpecialistGraphContext> {
   const workspace = input.handle.mountedWorkspace;
   if (!workspace) throw new Error("Specialist graph requires a mounted workspace.");
@@ -463,6 +548,7 @@ export async function readMountedSpecialistGraph(input: {
     policy === modelInputPolicy ? input.contextBuildSnapshot?.restriction : undefined,
     input.contextBuildSnapshot?.governance
   );
+  const evidenceIdSet = new Set(evidenceIds);
   const withheldPassage = (text: string | undefined) => text !== undefined && restriction?.isWithheldPassage(text) === true;
   const baseScope = mountedSpecialistReadScope(input, workspace, events, evidenceIds, policy, {
     extractionCache: restrictionCache.verifiedExtractions,
@@ -475,27 +561,14 @@ export async function readMountedSpecialistGraph(input: {
   });
   const scope: InvestigativeReadScope = { ...baseScope, readSnapshot };
   const tools = bindSpecialistReads(scope);
-  const sourced = input.runType === "timeline-builder" || input.runType === "contradiction-finder" || input.runType === "report-builder";
-  const neighborhoodEvidenceLimit = 8;
-  const boundedDateEvidenceIds = new Set(sourced ? evidenceIds.slice(neighborhoodEvidenceLimit) : []);
-  const neighborhood = sourced ? await Promise.all(evidenceIds.slice(0, neighborhoodEvidenceLimit).map(async evidenceId => {
-    const result = await tools.helix_traverse_neighborhood({
-      start: { label: "Document", stableKey: `doc:${evidenceId}` },
-      hops: [{ direction: "out", edge: "HAS_PASSAGE", toLabel: "Passage" },
-        { direction: "in", edge: "CITES", toLabel: "Date" }], limit: 8
-    });
-    return { evidenceId, result };
-  })) : [];
-  for (const { evidenceId, result } of neighborhood) {
-    if (result.truncated) boundedDateEvidenceIds.add(evidenceId);
-  }
   const comparisonInputs = new Map<string, Parameters<typeof tools.helix_compare_tabular_snapshots>[0]>();
+  const comparisonEvidenceIds = new Set<string>();
   if (input.runType === "contradiction-finder" || input.runType === "report-builder") {
     for (const event of events) {
       if (event.type !== "knowledge.table.source_changed" || event.payload.workspaceId !== workspace.workspaceId) continue;
       const { prior, current, keyColumns } = event.payload;
-      if (prior.evidenceId === current.evidenceId || !evidenceIds.includes(prior.evidenceId) ||
-          !evidenceIds.includes(current.evidenceId) || !keyColumns || comparisonInputs.size >= 4) continue;
+      if (prior.evidenceId === current.evidenceId || !evidenceIdSet.has(prior.evidenceId) ||
+          !evidenceIdSet.has(current.evidenceId) || !keyColumns || comparisonInputs.size >= 4) continue;
       if (policy === modelInputPolicy) {
         const [beforeSafe, afterSafe] = await Promise.all([
           workbookEvidenceIsCredentialFree(workspace.paths.derivativeRoot, events, prior.evidenceId, restrictionCache.verifiedExtractions),
@@ -508,6 +581,8 @@ export async function readMountedSpecialistGraph(input: {
         sheet: current.sheet, headerRow: current.headerRow, priorSheet: prior.sheet, priorHeaderRow: prior.headerRow,
         keyColumns, limit: 8 };
       comparisonInputs.set(JSON.stringify(comparison), comparison);
+      comparisonEvidenceIds.add(prior.evidenceId);
+      comparisonEvidenceIds.add(current.evidenceId);
     }
   }
   const [bridges, gaps, passages, comparisons, documentary] = await Promise.all([
@@ -518,11 +593,63 @@ export async function readMountedSpecialistGraph(input: {
     input.planner ? Promise.all((["roster-agency-without-production", "agreement-without-invoice", "county-na-blindspots"] as const)
       .map(async kind => ({ kind, result: await tools.helix_find_structural_gaps({ kind, limit: 8 }) }))) : []
   ]);
+  const relevanceScores = scoreNeighborhoodCandidates({
+    evidenceIds,
+    events,
+    searchText: input.searchText,
+    knowledge: readSnapshot.eventIndex.getKnowledge(),
+    bridgeHits: bridges.hits,
+    bridgeReviews: bridges.reviews,
+    passageHits: passages.hits,
+    comparisonEvidenceIds,
+    withheldPassage
+  });
+  const sourced = input.runType === "timeline-builder" || input.runType === "contradiction-finder" || input.runType === "report-builder";
+  const neighborhoodEvidenceLimit = Math.max(
+    1,
+    input.neighborhoodEvidenceLimit ?? SPECIALIST_NEIGHBORHOOD_EVIDENCE_LIMIT
+  );
+  const rankedNeighborhoodCandidates = sourced
+    ? [...evidenceIds].sort((left, right) =>
+        (relevanceScores.get(right) ?? 0) - (relevanceScores.get(left) ?? 0) ||
+        left.localeCompare(right)
+      )
+    : [];
+  const selectedNeighborhoodIds = rankedNeighborhoodCandidates.slice(0, neighborhoodEvidenceLimit);
+  const boundedDateEvidenceIds = new Set(rankedNeighborhoodCandidates.slice(neighborhoodEvidenceLimit));
+  const neighborhoodSelection: SpecialistNeighborhoodSelectionSummary = Object.freeze({
+    selectedCount: selectedNeighborhoodIds.length,
+    totalCandidateCount: rankedNeighborhoodCandidates.length,
+    omittedCount: Math.max(0, rankedNeighborhoodCandidates.length - selectedNeighborhoodIds.length)
+  });
+  const neighborhood: Array<{
+    readonly evidenceId: string;
+    readonly result: Awaited<ReturnType<typeof tools.helix_traverse_neighborhood>>;
+  }> = [];
+  if (sourced && selectedNeighborhoodIds.length > 0) {
+    const waveSize = 8;
+    for (let offset = 0; offset < selectedNeighborhoodIds.length; offset += waveSize) {
+      const wave = selectedNeighborhoodIds.slice(offset, offset + waveSize);
+      const waveResults = await Promise.all(wave.map(async (evidenceId) => {
+        const result = await tools.helix_traverse_neighborhood({
+          start: { label: "Document", stableKey: `doc:${evidenceId}` },
+          hops: [{ direction: "out", edge: "HAS_PASSAGE", toLabel: "Passage" },
+            { direction: "in", edge: "CITES", toLabel: "Date" }],
+          limit: 8
+        });
+        return { evidenceId, result };
+      }));
+      neighborhood.push(...waveResults);
+    }
+  }
+  for (const { evidenceId, result } of neighborhood) {
+    if (result.truncated) boundedDateEvidenceIds.add(evidenceId);
+  }
   const selected = new Map(input.evidence.map(binding => [binding.evidenceId, binding.contentHash]));
   const findings = new Map<string, { messages: Set<string>; sourceEventIds: Set<string>; missingGroundedDate: boolean;
     documentaryGaps: Set<string> }>();
   const record = (evidenceId: string, contentHash: ContentHash, finding: string, sourceEventIds: readonly string[], missingGroundedDate = false) => {
-    if (!evidenceIds.includes(evidenceId) || selected.get(evidenceId) !== contentHash)
+    if (!evidenceIdSet.has(evidenceId) || selected.get(evidenceId) !== contentHash)
       throw new Error("Specialist graph result is outside its exact evidence scope.");
     const values = findings.get(evidenceId) ?? { messages: new Set<string>(), sourceEventIds: new Set<string>(),
       missingGroundedDate: false, documentaryGaps: new Set<string>() };
@@ -642,16 +769,43 @@ export async function readMountedSpecialistGraph(input: {
     const description = { kind: "tabular-comparison", sheet: comparison.sheet, headerRow: comparison.headerRow,
       priorSheet: comparison.priorSheet, priorHeaderRow: comparison.priorHeaderRow, before: comparison.before,
       after: comparison.after, added: comparison.added.length, removed: comparison.removed.length,
-      changed: comparison.changed.length, truncated: comparison.truncated };
+      changed: comparison.changed.length, totalAdded: comparison.totalAdded, totalRemoved: comparison.totalRemoved,
+      totalChanged: comparison.totalChanged, sampled: comparison.sampled, truncated: comparison.truncated };
     for (const source of [comparison.before, comparison.after])
       record(source.evidenceId, source.contentHash, comparison.skippedReason ?? JSON.stringify(description),
         [...comparison.before.sourceEventIds, ...comparison.after.sourceEventIds]);
   }
   await verifyInvestigativeReadSnapshot(baseScope, readSnapshot);
-  return { assertCurrent, dates, incompleteDateEvidenceIds, boundedDateEvidenceIds, comparisons, passageHitCount: allowedPassages.length, findings: new Map([...findings].map(([id, finding]) => [id, Object.freeze({
-    narrative: [...finding.messages].sort().join(" "),
-    sourceEventIds: Object.freeze([...finding.sourceEventIds].sort()),
-    missingGroundedDate: finding.missingGroundedDate,
-    ...(finding.documentaryGaps.size ? { documentaryGaps: [...finding.documentaryGaps].sort() } : {})
-  })])) };
+  const promptCardLimit = Math.max(1, input.maxPromptFindings ?? SPECIALIST_PROMPT_EVIDENCE_CARD_LIMIT);
+  const totalEvidenceCount = evidenceIds.length;
+  const omittedEvidenceCount = Math.max(0, totalEvidenceCount - Math.min(totalEvidenceCount, promptCardLimit));
+  const totalFindingCount = findings.size;
+  const rankedFindingEntries = [...findings.entries()].sort(([leftId, left], [rightId, right]) => {
+    const leftScore = (relevanceScores.get(leftId) ?? 0) + left.messages.size + left.documentaryGaps.size * 2 +
+      (left.missingGroundedDate ? 1 : 0);
+    const rightScore = (relevanceScores.get(rightId) ?? 0) + right.messages.size + right.documentaryGaps.size * 2 +
+      (right.missingGroundedDate ? 1 : 0);
+    return rightScore - leftScore || leftId.localeCompare(rightId);
+  });
+  const keptFindingEntries = rankedFindingEntries.slice(0, promptCardLimit);
+  const omittedFindingCount = Math.max(0, totalFindingCount - keptFindingEntries.length);
+  return {
+    assertCurrent,
+    dates,
+    incompleteDateEvidenceIds,
+    boundedDateEvidenceIds,
+    comparisons,
+    passageHitCount: allowedPassages.length,
+    totalEvidenceCount,
+    omittedEvidenceCount,
+    totalFindingCount,
+    omittedFindingCount,
+    neighborhoodSelection,
+    findings: new Map(keptFindingEntries.map(([id, finding]) => [id, Object.freeze({
+      narrative: [...finding.messages].sort().join(" "),
+      sourceEventIds: Object.freeze([...finding.sourceEventIds].sort()),
+      missingGroundedDate: finding.missingGroundedDate,
+      ...(finding.documentaryGaps.size ? { documentaryGaps: [...finding.documentaryGaps].sort() } : {})
+    })]))
+  };
 }
