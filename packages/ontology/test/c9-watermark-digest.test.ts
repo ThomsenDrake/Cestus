@@ -149,6 +149,46 @@ describe("C9 watermark range indexing and bounded audit-tail pruning", () => {
     await expect(writer.pruneSupersededWatermarks(6)).rejects.toThrow(HelixWatermarkReadError);
     expect(await transport.findNodesByLabel(databaseName, WATERMARK_NODE_LABEL)).toHaveLength(7);
 
+    const dbThreeTied = "ws_c9_three_tied";
+    const threeWriter = createCestusHelixWriter(transport, dbThreeTied);
+    for (let rev = 1; rev <= 5; rev += 1) {
+      await threeWriter.appendWatermark({
+        revision: rev,
+        lastAuthorityId: `evt_${rev}`,
+        logDigest: sha256ContentHash(`three_${rev}`),
+        provenance: { sourceId: dbThreeTied, sourceEventId: `evt_${rev}`, authorityId: `evt_${rev}` }
+      });
+    }
+    const agreedSixDigest = sha256ContentHash("three_6_agreed");
+    const conflictingSixDigest = sha256ContentHash("three_6_conflict");
+    await transport.insertNode(dbThreeTied, WATERMARK_NODE_LABEL, "watermark:6:copy1", {
+      revision: 6,
+      lastAuthorityId: "evt_6",
+      logDigest: agreedSixDigest,
+      sourceId: dbThreeTied,
+      sourceEventId: "evt_6",
+      authorityId: "evt_6"
+    });
+    await transport.insertNode(dbThreeTied, WATERMARK_NODE_LABEL, "watermark:6:copy2", {
+      revision: 6,
+      lastAuthorityId: "evt_6",
+      logDigest: agreedSixDigest,
+      sourceId: dbThreeTied,
+      sourceEventId: "evt_6",
+      authorityId: "evt_6"
+    });
+    await transport.insertNode(dbThreeTied, WATERMARK_NODE_LABEL, "watermark:6:conflict3", {
+      revision: 6,
+      lastAuthorityId: "evt_6_fork",
+      logDigest: conflictingSixDigest,
+      sourceId: dbThreeTied,
+      sourceEventId: "evt_6_fork",
+      authorityId: "evt_6_fork"
+    });
+    await expect(threeWriter.readLatestWatermark()).rejects.toThrow(HelixWatermarkReadError);
+    await expect(threeWriter.pruneSupersededWatermarks(6)).rejects.toThrow(HelixWatermarkReadError);
+    expect(await transport.findNodesByLabel(dbThreeTied, WATERMARK_NODE_LABEL)).toHaveLength(8);
+
     const telemetryBlockedTransport = new InMemoryHelixGraphTransport({ env: {} });
     const blockedWriter = createCestusHelixWriter(telemetryBlockedTransport, "ws_blocked");
     await expect(blockedWriter.pruneSupersededWatermarks(1)).rejects.toThrow(HelixTelemetryPreconditionError);

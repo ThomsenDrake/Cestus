@@ -160,6 +160,7 @@ export interface HelixGraphTransport {
     options?: FindNodesByPropertyOptions
   ): Promise<readonly StoredHelixNode[]>;
   findNodesByRange?(query: Omit<RangePaginationQuery, "kind">): Promise<readonly StoredHelixNode[]>;
+  findWatermarksAtRevision?(databaseName: string, revision: number): Promise<readonly StoredHelixNode[]>;
   insertNodeIfAbsent?(databaseName: string, entry: FreshReplayNode): Promise<{ inserted: boolean; record: StoredHelixNode }>;
   insertNode(
     databaseName: string,
@@ -1158,6 +1159,21 @@ export class HttpHelixGraphTransport implements HelixGraphTransport {
     return page.items;
   }
 
+  async findWatermarksAtRevision(databaseName: string, revision: number): Promise<readonly StoredHelixNode[]> {
+    const batch = readBatch()
+      .varAs(
+        "nodes",
+        g()
+          .nWithLabel("_AppendOnlyWatermark")
+          .has("_db", databaseName)
+          .where(Predicate.eq("revision", revision))
+          .valueMap()
+      )
+      .returning(["nodes"]);
+    const result = await this.client.executeRead<{ nodes?: unknown }>(batch);
+    return storedNodesFromReadRows(result.nodes, databaseName, "_AppendOnlyWatermark");
+  }
+
   async dropWatermarksBelowRevision(databaseName: string, exclusiveUpperRevision: number): Promise<void> {
     this.assertWritePreconditions();
     if (databaseName.trim().length === 0) {
@@ -1429,6 +1445,22 @@ export class InMemoryHelixGraphTransport implements HelixGraphTransport {
     const batch = buildRangePaginationBatch({ ...query, kind: "node", binding });
     const result = await this.executeRead<Record<string, unknown>>(batch);
     return storedNodesFromReadRows(result[binding], query.databaseName, query.label);
+  }
+
+  async findWatermarksAtRevision(databaseName: string, revision: number): Promise<readonly StoredHelixNode[]> {
+    this.assertHealthy();
+    const batch = readBatch()
+      .varAs(
+        "nodes",
+        g()
+          .nWithLabel("_AppendOnlyWatermark")
+          .has("_db", databaseName)
+          .where(Predicate.eq("revision", revision))
+          .valueMap()
+      )
+      .returning(["nodes"]);
+    const result = await this.executeRead<{ nodes?: unknown }>(batch);
+    return storedNodesFromReadRows(result.nodes, databaseName, "_AppendOnlyWatermark");
   }
 
   async dropWatermarksBelowRevision(databaseName: string, exclusiveUpperRevision: number): Promise<void> {

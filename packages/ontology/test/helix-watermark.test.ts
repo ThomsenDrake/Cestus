@@ -220,6 +220,66 @@ describe("helix watermark", () => {
     await expect(readHelixWatermark(transport, dbBadProv, { requireProvenance: true })).rejects.toThrow(
       /provenance does not match/
     );
+
+    const dbThreeConflict = "ws_three_tied_conflict";
+    const digestAgreed = sha256ContentHash("rev_12_agreed");
+    const digestThird = sha256ContentHash("rev_12_third_conflict");
+    await transport.insertNode(dbThreeConflict, WATERMARK_NODE_LABEL, "watermark:12:copy1", {
+      revision: 12,
+      lastAuthorityId: "evt_12",
+      logDigest: digestAgreed,
+      sourceId: dbThreeConflict,
+      sourceEventId: "evt_12",
+      authorityId: "evt_12"
+    });
+    await transport.insertNode(dbThreeConflict, WATERMARK_NODE_LABEL, "watermark:12:copy2", {
+      revision: 12,
+      lastAuthorityId: "evt_12",
+      logDigest: digestAgreed,
+      sourceId: dbThreeConflict,
+      sourceEventId: "evt_12",
+      authorityId: "evt_12"
+    });
+    await transport.insertNode(dbThreeConflict, WATERMARK_NODE_LABEL, "watermark:12:conflict3", {
+      revision: 12,
+      lastAuthorityId: "evt_12_fork",
+      logDigest: digestThird,
+      sourceId: dbThreeConflict,
+      sourceEventId: "evt_12_fork",
+      authorityId: "evt_12_fork"
+    });
+    await expect(readHelixWatermark(transport, dbThreeConflict, { requireProvenance: true })).rejects.toThrow(
+      HelixWatermarkReadError
+    );
+
+    const dbThreeBadProv = "ws_three_tied_bad_prov";
+    await transport.insertNode(dbThreeBadProv, WATERMARK_NODE_LABEL, "watermark:12:ok1", {
+      revision: 12,
+      lastAuthorityId: "evt_12",
+      logDigest: digestAgreed,
+      sourceId: dbThreeBadProv,
+      sourceEventId: "evt_12",
+      authorityId: "evt_12"
+    });
+    await transport.insertNode(dbThreeBadProv, WATERMARK_NODE_LABEL, "watermark:12:ok2", {
+      revision: 12,
+      lastAuthorityId: "evt_12",
+      logDigest: digestAgreed,
+      sourceId: dbThreeBadProv,
+      sourceEventId: "evt_12",
+      authorityId: "evt_12"
+    });
+    await transport.insertNode(dbThreeBadProv, WATERMARK_NODE_LABEL, "watermark:12:badprov3", {
+      revision: 12,
+      lastAuthorityId: "evt_12",
+      logDigest: digestAgreed,
+      sourceId: "ws_foreign",
+      sourceEventId: "evt_12",
+      authorityId: "evt_12"
+    });
+    await expect(readHelixWatermark(transport, dbThreeBadProv, { requireProvenance: true })).rejects.toThrow(
+      /provenance does not match/
+    );
   });
 
   it("falls back to label scan when a mock or pre-upgrade client rejects range queries, without masking network errors", async () => {

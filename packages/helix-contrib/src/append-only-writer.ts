@@ -1,7 +1,9 @@
+import { Predicate, g, readBatch } from "@helix-db/helix-db";
 import { EndpointAllowlist, type EndpointAllowlistRule } from "./allowlist.js";
 import {
   HelixClientError,
   helixNodeLookupKey,
+  storedNodesFromReadRows,
   type FreshReplayEdge,
   type FreshReplayNode,
   type HelixEdgeKeySelector,
@@ -32,9 +34,11 @@ import {
 import {
   isUnsupportedRangeQueryError,
   normalizeRangeIndexSpecs,
+  queryNodeRangePage,
   type NormalizedRangeIndexSpec,
   type RangeIndexSpec
 } from "./range-index.js";
+import { readNodesByLabel, type HelixReadClient } from "./read-query.js";
 import {
   normalizeNodeTextIndexSpecs,
   type NodeTextIndexSpec
@@ -347,7 +351,13 @@ export class AppendOnlyHelixWriter {
 
   async readLatestWatermark(): Promise<StoredWatermarkRecord | undefined> {
     const nodes = await this.readTopWatermarkNodes(2);
-    return latestStoredWatermark(nodes);
+    const initial = latestStoredWatermark(nodes);
+    const tiedRevision = tiedHeadRevision(nodes);
+    if (tiedRevision === undefined) {
+      return initial;
+    }
+    const expanded = await this.readWatermarksAtRevision(tiedRevision);
+    return latestStoredWatermark(expanded);
   }
 
   async pruneSupersededWatermarks(
@@ -371,6 +381,10 @@ export class AppendOnlyHelixWriter {
         `Refusing to prune watermarks before revision ${committedRevision} is durably committed.`
       );
     }
+    if (topNodes.length >= 2 && topNodes[0]?.properties.revision === topNodes[1]?.properties.revision) {
+      const expandedHead = await this.readWatermarksAtRevision(head.revision);
+      latestStoredWatermark(expandedHead);
+    }
     if (topNodes.length <= keepLatest) {
       return Object.freeze({ pruned: false });
     }
@@ -388,6 +402,19 @@ export class AppendOnlyHelixWriter {
     }
     await this.transport.dropWatermarksBelowRevision(this.databaseName, cutoffRevision);
     return Object.freeze({ pruned: true, cutoffRevision });
+  }
+
+  private async readWatermarksAtRevision(revision: number): Promise<readonly StoredHelixNode[]> {
+    if (this.transport.findWatermarksAtRevision) {
+      try {
+        return await this.transport.findWatermarksAtRevision(this.databaseName, revision);
+      } catch (error) {
+        if (!isUnsupportedRangeQueryError(error)) {
+          throw error;
+        }
+      }
+    }
+    return this.transport.findNodesByLabel(this.databaseName, WATERMARK_NODE_LABEL);
   }
 
   private async readTopWatermarkNodes(limit: number): Promise<readonly StoredHelixNode[]> {
@@ -885,6 +912,66 @@ function validateSupersedesAuthorityIds(
     normalized.push(id);
   }
   return normalized;
+}
+
+export async function readLatestWatermarkNodes(
+  client: HelixReadClient,
+  databaseName: string
+): Promise<readonly StoredHelixNode[]> {
+  let nodes: readonly StoredHelixNode[];
+  try {
+    const page = await queryNodeRangePage(client, {
+      label: WATERMARK_NODE_LABEL,
+      databaseName,
+      property: "revision",
+      gte: 0,
+      order: "desc",
+      limit: 2,
+      binding: "nodes"
+    });
+    nodes = page.items;
+  } catch (error) {
+    if (!isUnsupportedRangeQueryError(error)) {
+      throw error;
+    }
+    return readNodesByLabel(client, databaseName, WATERMARK_NODE_LABEL);
+  }
+  const tiedRevision = tiedHeadRevision(nodes);
+  if (tiedRevision === undefined) {
+    return nodes;
+  }
+  latestStoredWatermark(nodes);
+  try {
+    const batch = readBatch()
+      .varAs(
+        "nodes",
+        g()
+          .nWithLabel(WATERMARK_NODE_LABEL)
+          .has("_db", databaseName)
+          .where(Predicate.eq("revision", tiedRevision))
+          .valueMap()
+      )
+      .returning(["nodes"]);
+    const result = await client.executeRead<{ nodes?: unknown }>(batch);
+    return storedNodesFromReadRows(result.nodes, databaseName, WATERMARK_NODE_LABEL);
+  } catch (error) {
+    if (!isUnsupportedRangeQueryError(error)) {
+      throw error;
+    }
+    return readNodesByLabel(client, databaseName, WATERMARK_NODE_LABEL);
+  }
+}
+
+function tiedHeadRevision(nodes: readonly StoredHelixNode[]): number | undefined {
+  if (nodes.length !== 2) {
+    return undefined;
+  }
+  const first = nodes[0]?.properties.revision;
+  const second = nodes[1]?.properties.revision;
+  if (typeof first === "number" && Number.isFinite(first) && first === second) {
+    return first;
+  }
+  return undefined;
 }
 
 export function latestStoredWatermark(

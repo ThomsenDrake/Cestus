@@ -14,6 +14,7 @@ export {
   WATERMARK_NODE_LABEL,
   extractElementProvenance,
   latestStoredWatermark,
+  readLatestWatermarkNodes,
   type AppendEdgeInput,
   type AppendNodeInput,
   type AppendOnlyHelixWriterOptions,

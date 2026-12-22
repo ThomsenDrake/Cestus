@@ -1,14 +1,10 @@
 import { createHash, type Hash } from "node:crypto";
 import {
-  isUnsupportedRangeQueryError,
   latestStoredWatermark,
-  queryNodeRangePage,
-  readNodesByLabel,
+  readLatestWatermarkNodes,
   sha256ContentHash,
-  WATERMARK_NODE_LABEL,
   type ContentHash,
-  type HelixReadClient,
-  type StoredHelixNode
+  type HelixReadClient
 } from "../../helix-contrib/src/index.js";
 
 /**
@@ -370,24 +366,7 @@ export async function readHelixWatermark(
   if (databaseName.trim().length === 0) {
     throw new Error("databaseName must be a non-empty string.");
   }
-  let nodes: readonly StoredHelixNode[];
-  try {
-    const page = await queryNodeRangePage(client, {
-      label: WATERMARK_NODE_LABEL,
-      databaseName,
-      property: "revision",
-      gte: 0,
-      order: "desc",
-      limit: 2,
-      binding: "nodes"
-    });
-    nodes = page.items;
-  } catch (error) {
-    if (!isUnsupportedRangeQueryError(error)) {
-      throw error;
-    }
-    nodes = await readNodesByLabel(client, databaseName, WATERMARK_NODE_LABEL);
-  }
+  const nodes = await readLatestWatermarkNodes(client, databaseName);
   const latest = latestStoredWatermark(nodes);
   if (latest === undefined) {
     return undefined;
