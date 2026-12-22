@@ -38,6 +38,7 @@ import {
 } from "./mounted-artifact-authority-operation.js";
 import { hasExactSourcedTransferAdmission, readExactResidentGraphReclaim } from "./resident-graph-reclaim.js";
 import { exactMountedSourcedTurnAppendIds, mountedSourcedTurnAuthorization, mountedSourcedTurnClaimOrdinal, verifyMountedSourcedTurnBootstrap } from "./mounted-sourced-turn-currentness.js";
+import { serializeMountedLedgerWrite } from "./mounted-task-effect-coordination.js";
 
 interface PortableWorkspaceMountedFacts {
   readonly schemaVersion: "portable-workspace-mounted-facts.v1";
@@ -196,6 +197,19 @@ interface ResidentAuthoritySnapshot {
   readonly activeLockIds: readonly string[];
 }
 
+export interface MountedWakeLeaseRenewalNotification {
+  readonly leaseEventId: string;
+  readonly readbackEventId: string;
+  readonly expiresAt: string;
+}
+
+export interface MountedWakeLeaseRenewalResult {
+  readonly renewed: boolean;
+  readonly leaseEventId: string;
+  readonly expiresAt: string;
+  readonly remainingMs: number;
+}
+
 interface MountedResidentStoreState {
   readonly input: MountedWakeLifecycleStoreInput;
   readonly authority: FactoryAuthenticatedMountedWakeStoreAuthority;
@@ -204,6 +218,11 @@ interface MountedResidentStoreState {
   readonly readSnapshot: () => Promise<ResidentAuthoritySnapshot>;
   readonly requireCurrent: (expectedRevision: number) => void;
   readonly revision: () => number;
+  readonly isOwnedLeaseRenewalEvent: (event: KnowledgeEvent, baseline: PortableWorkspaceMountedFacts) => boolean;
+  readonly renewActiveSupervisorLease: (options: {
+    readonly renewBelowRemainingMs: number;
+  }) => Promise<MountedWakeLeaseRenewalResult>;
+  readonly subscribeLeaseRenewal: (listener: (renewal: MountedWakeLeaseRenewalNotification) => void) => () => void;
   bound: boolean;
 }
 
@@ -332,6 +351,9 @@ export function createMountedWakeLifecycleStore(rawInput: MountedWakeLifecycleSt
   let activeLeaseExpiresAt: string | undefined;
   let invalidated = false;
   let latestReconciliation: ClaimReconciliationReadback | undefined;
+  const renewedLeaseEventIds = new Set<string>();
+  const leaseRenewalListeners = new Set<(renewal: MountedWakeLeaseRenewalNotification) => void>();
+  let activeLeaseRenewal: Promise<MountedWakeLeaseRenewalResult> | undefined;
 
   const invalidateLocal = (): void => {
     if (invalidated) return;
@@ -377,7 +399,8 @@ export function createMountedWakeLifecycleStore(rawInput: MountedWakeLifecycleSt
 
   storeAuthority.bindCurrentness(Object.freeze({
     revalidate: assertLeaseCurrent,
-    invalidate: invalidateLocal
+    invalidate: invalidateLocal,
+    isOwnedLeaseRenewalEventId: (eventId: string) => !invalidated && renewedLeaseEventIds.has(eventId)
   }));
 
   const readResidentAuthoritySnapshot = async (): Promise<ResidentAuthoritySnapshot> => {
@@ -740,6 +763,183 @@ export function createMountedWakeLifecycleStore(rawInput: MountedWakeLifecycleSt
     }
   });
 
+  const isOwnedLeaseRenewalEvent = (
+    event: KnowledgeEvent,
+    baseline: PortableWorkspaceMountedFacts
+  ): boolean => {
+    if (invalidated || event.type !== "agent.wake.supervisor.lease.claimed.v1" || !renewedLeaseEventIds.has(event.id)) {
+      return false;
+    }
+    return event.streamId === `agent_wake_supervisor_${baseline.workspaceId}_${input.supervisorEpoch}` &&
+      event.payload.workspaceId === baseline.workspaceId &&
+      event.payload.residentId === "agent_default" &&
+      event.payload.supervisorEpoch === input.supervisorEpoch &&
+      event.payload.workspaceIdentityEventId === baseline.workspaceIdentityEventId &&
+      event.payload.mountInstanceId === baseline.mountInstanceId &&
+      event.payload.mountEvidenceId === baseline.mountEvidenceId &&
+      event.payload.authorityEvidenceId === baseline.authorityEvidenceId &&
+      event.payload.policyVersion === baseline.policyVersion &&
+      event.payload.policyDigest === baseline.policyDigest &&
+      event.payload.lockStateDigest === baseline.lockStateDigest;
+  };
+
+  const performLeaseRenewal = async (
+    renewBelowRemainingMs: number
+  ): Promise<MountedWakeLeaseRenewalResult> => {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const expectedRevision = revision;
+      requireCurrent(expectedRevision);
+      const admission = leaseAdmission;
+      const currentLeaseEventId = activeLeaseEventId;
+      const currentLeaseExpiresAt = activeLeaseExpiresAt;
+      if (admission === undefined || currentLeaseEventId === undefined || currentLeaseExpiresAt === undefined) {
+        throw new Error("mounted wake lifecycle lease renewal requires an active lease");
+      }
+      const renewedAt = normalizedWakeInstant(input.now(), "wake lease renewal");
+      const expiresAt = normalizedWakeInstant(currentLeaseExpiresAt, "durable wake lease expiry");
+      const remainingMs = expiresAt.milliseconds - renewedAt.milliseconds;
+      if (remainingMs <= 0) {
+        invalidateLocal();
+        throw new Error("mounted wake lifecycle lease is expired or no longer current");
+      }
+      if (remainingMs > renewBelowRemainingMs) {
+        return Object.freeze({
+          renewed: false,
+          leaseEventId: currentLeaseEventId,
+          expiresAt: expiresAt.iso,
+          remainingMs
+        });
+      }
+      try {
+        return await serializeMountedLedgerWrite(ledger, async () => {
+          requireCurrent(expectedRevision);
+          const guardedNow = normalizedWakeInstant(input.now(), "wake lease renewal");
+          const guardedExpiresAt = normalizedWakeInstant(activeLeaseExpiresAt, "durable wake lease expiry");
+          const guardedRemainingMs = guardedExpiresAt.milliseconds - guardedNow.milliseconds;
+          if (guardedRemainingMs <= 0) {
+            invalidateLocal();
+            throw new Error("mounted wake lifecycle lease is expired or no longer current");
+          }
+          if (guardedRemainingMs > renewBelowRemainingMs) {
+            return Object.freeze({
+              renewed: false,
+              leaseEventId: activeLeaseEventId!,
+              expiresAt: guardedExpiresAt.iso,
+              remainingMs: guardedRemainingMs
+            });
+          }
+          const snapshot = await readMountedSnapshot();
+          requireCurrent(expectedRevision);
+          const latestPause = snapshot.events.findLastIndex((event) =>
+            event.type === "agent.wake.supervisor.pause.requested.v1" ||
+            event.type === "agent.wake.supervisor.paused.v1"
+          );
+          const latestResume = snapshot.events.findLastIndex((event) =>
+            event.type === "agent.wake.supervisor.resume.requested.v1" ||
+            event.type === "agent.wake.supervisor.recovery.verified.v1"
+          );
+          if (latestPause > latestResume) {
+            invalidateLocal();
+            throw new Error("mounted wake lifecycle lease is expired or no longer current");
+          }
+          const liveLeases = liveMountedSupervisorLeases(snapshot.events, workspaceId, guardedNow.iso);
+          const hasForeignLiveLease = liveLeases.some(
+            (event) => event.payload.supervisorEpoch !== input.supervisorEpoch
+          );
+          const latestOwned = liveLeases.find(
+            (event) => event.payload.supervisorEpoch === input.supervisorEpoch
+          );
+          const baseline = admission.facts;
+          if (
+            hasForeignLiveLease ||
+            latestOwned === undefined ||
+            latestOwned.id !== activeLeaseEventId ||
+            snapshot.facts.workspaceId !== baseline.workspaceId ||
+            snapshot.facts.workspaceIdentityEventId !== baseline.workspaceIdentityEventId ||
+            snapshot.facts.mountInstanceId !== baseline.mountInstanceId ||
+            snapshot.facts.mountEvidenceId !== baseline.mountEvidenceId ||
+            snapshot.facts.authorityEvidenceId !== baseline.authorityEvidenceId ||
+            snapshot.facts.policyVersion !== baseline.policyVersion ||
+            snapshot.facts.policyDigest !== baseline.policyDigest ||
+            snapshot.facts.lockStateDigest !== baseline.lockStateDigest
+          ) {
+            invalidateLocal();
+            throw new Error("mounted wake lifecycle lease is expired or no longer current");
+          }
+          const leaseId = requiredText(input.createSafeId("lease"), "lease id");
+          const renewed = await appendAndReadBack({
+            type: "agent.wake.supervisor.lease.claimed.v1",
+            causation: admission.causation,
+            leaseId,
+            bindingHighWaterMark: snapshot.facts.highWaterMark,
+            expectedHighWaterMark: snapshot.facts.highWaterMark,
+            supervisorEpoch: input.supervisorEpoch,
+            workspaceIdentityEventId: snapshot.facts.workspaceIdentityEventId
+          }, guardedNow);
+          requireCurrent(expectedRevision);
+          if (renewed.event.type !== "agent.wake.supervisor.lease.claimed.v1") {
+            throw new Error("mounted wake lifecycle lease readback is not canonical");
+          }
+          const nextExpiresAt = normalizedWakeInstant(
+            renewed.event.payload.leaseExpiresAt,
+            "durable wake lease expiry"
+          ).iso;
+          activeLeaseEventId = renewed.event.id;
+          activeLeaseExpiresAt = nextExpiresAt;
+          renewedLeaseEventIds.add(renewed.event.id);
+          const notification: MountedWakeLeaseRenewalNotification = Object.freeze({
+            leaseEventId: renewed.event.id,
+            readbackEventId: renewed.event.id,
+            expiresAt: nextExpiresAt
+          });
+          for (const listener of leaseRenewalListeners) {
+            try {
+              listener(notification);
+            } catch {
+              continue;
+            }
+          }
+          return Object.freeze({
+            renewed: true,
+            leaseEventId: renewed.event.id,
+            expiresAt: nextExpiresAt,
+            remainingMs: maximumWakeSupervisorLeaseDurationMs
+          });
+        });
+      } catch (error) {
+        if (attempt === 0 && !invalidated && isConcurrencyConflict(error)) {
+          continue;
+        }
+        throw error;
+      }
+    }
+    throw new Error("mounted wake lifecycle lease is expired or no longer current");
+  };
+
+  const renewActiveSupervisorLease = async (options: {
+    readonly renewBelowRemainingMs: number;
+  }): Promise<MountedWakeLeaseRenewalResult> => {
+    if (activeLeaseRenewal !== undefined) {
+      await activeLeaseRenewal.catch(() => undefined);
+    }
+    const pending = performLeaseRenewal(options.renewBelowRemainingMs);
+    activeLeaseRenewal = pending;
+    try {
+      return await pending;
+    } finally {
+      if (activeLeaseRenewal === pending) activeLeaseRenewal = undefined;
+    }
+  };
+
+  const subscribeLeaseRenewal = (
+    listener: (renewal: MountedWakeLeaseRenewalNotification) => void
+  ): (() => void) => {
+    leaseRenewalListeners.add(listener);
+    return () => {
+      leaseRenewalListeners.delete(listener);
+    };
+  };
+
   const store: MountedWakeLifecycleStore = Object.freeze({
     readMountedFacts,
     appendAndReadBack,
@@ -762,9 +962,34 @@ export function createMountedWakeLifecycleStore(rawInput: MountedWakeLifecycleSt
     readSnapshot: readResidentAuthoritySnapshot,
     requireCurrent,
     revision: () => revision,
+    isOwnedLeaseRenewalEvent,
+    renewActiveSupervisorLease,
+    subscribeLeaseRenewal,
     bound: false
   });
   return store;
+}
+
+export async function renewMountedWakeLifecycleStoreLease(
+  store: MountedWakeLifecycleStore,
+  options: { readonly renewBelowRemainingMs: number }
+): Promise<MountedWakeLeaseRenewalResult> {
+  const mounted = mountedResidentStoreStates.get(store);
+  if (mounted === undefined) {
+    throw new Error("mounted wake lifecycle store is unavailable");
+  }
+  return await mounted.renewActiveSupervisorLease(options);
+}
+
+export function subscribeMountedWakeLifecycleLeaseRenewal(
+  store: MountedWakeLifecycleStore,
+  listener: (renewal: MountedWakeLeaseRenewalNotification) => void
+): () => void {
+  const mounted = mountedResidentStoreStates.get(store);
+  if (mounted === undefined) {
+    throw new Error("mounted wake lifecycle store is unavailable");
+  }
+  return mounted.subscribeLeaseRenewal(listener);
 }
 
 export async function bindMountedResidentLoopAuthorityForFactory(
@@ -977,7 +1202,8 @@ async function sameResidentCurrentness(
         } catch {
           return false;
         }
-      }
+      },
+      (event) => prior.owner.mounted.isOwnedLeaseRenewalEvent(event, before.facts)
     );
 }
 
@@ -1007,7 +1233,8 @@ async function isPermittedResidentLedgerAdvance(
   current: readonly KnowledgeEvent[],
   binding: ResidentLoopFactoryBinding,
   derivativeRoot: string,
-  snapshotIsStillCurrent: () => Promise<boolean>
+  snapshotIsStillCurrent: () => Promise<boolean>,
+  isOwnedLeaseRenewal: (event: KnowledgeEvent) => boolean
 ): Promise<boolean> {
   if (current.length < prior.length) return false;
   for (let index = 0; index < prior.length; index += 1) {
@@ -1051,7 +1278,12 @@ async function isPermittedResidentLedgerAdvance(
       !await snapshotIsStillCurrent()) return false;
   }
   return appended.every((event) => {
-    if (event === sourcedProposal || catalogMemberIds.has(event.id) || turnEventIds.has(event.id)) return true;
+    if (
+      event === sourcedProposal ||
+      catalogMemberIds.has(event.id) ||
+      turnEventIds.has(event.id) ||
+      isOwnedLeaseRenewal(event)
+    ) return true;
     const payload = event.payload as Record<string, unknown>;
     if (event.type === "agent.resident-loop.result.recorded.v2") {
       return isExactBoundResidentResult(event, current, binding);

@@ -46,6 +46,12 @@ export interface PortableWorkspaceMountedFactsPort {
   >;
 }
 
+export interface PortableWorkspaceLeaseRenewal {
+  readonly leaseEventId: string;
+  readonly readbackEventId: string;
+  readonly expiresAt: string;
+}
+
 export interface PortableWorkspaceLifecycleInput {
   readonly workspaceId: string;
   readonly residentId: "agent_default";
@@ -55,6 +61,7 @@ export interface PortableWorkspaceLifecycleInput {
   readonly activeClaimReconciliation: ActiveClaimReconciliationPort;
   readonly now: () => string;
   readonly createSafeOutageObservationId: () => string;
+  readonly subscribeLeaseRenewal?: ((listener: (renewal: PortableWorkspaceLeaseRenewal) => void) => () => void) | undefined;
 }
 
 export interface PortableWorkspaceLifecyclePorts {
@@ -112,6 +119,53 @@ export function createPortableWorkspaceLifecyclePorts(
   const issuedAdmissionIdentities = new WeakSet<object>();
   const issuedAdmissionGenerations = new WeakSet<object>();
   const invalidationListeners = new Set<(reason: "authority-loss" | "admission-mismatch") => void>();
+
+  input.subscribeLeaseRenewal?.((renewal) => {
+    const current = active;
+    if (current === undefined || current.revision !== revision || current.verifiedLease === undefined) return;
+    let observedAt: number;
+    let currentExpiresAt: number;
+    let nextExpiresAt: number;
+    let leaseEventId: string;
+    let readbackEventId: string;
+    try {
+      observedAt = Date.parse(requiredText(now()));
+      currentExpiresAt = Date.parse(requiredText(current.verifiedLease.expiresAt));
+      nextExpiresAt = Date.parse(requiredText(renewal.expiresAt));
+      leaseEventId = requiredText(renewal.leaseEventId);
+      readbackEventId = requiredText(renewal.readbackEventId);
+    } catch {
+      return;
+    }
+    if (
+      !Number.isFinite(observedAt)
+      || !Number.isFinite(currentExpiresAt)
+      || !Number.isFinite(nextExpiresAt)
+      || observedAt >= currentExpiresAt
+      || nextExpiresAt <= currentExpiresAt
+      || nextExpiresAt > observedAt + 300_000
+    ) {
+      return;
+    }
+    const expiresAt = new Date(nextExpiresAt).toISOString();
+    const updatedLease = Object.freeze({
+      ...current.verifiedLease,
+      leaseEventId,
+      readbackEventId,
+      expiresAt,
+      policyAndLock: Object.freeze({
+        ...current.verifiedLease.policyAndLock,
+        leaseEventId,
+        leaseReadbackEventId: readbackEventId
+      }),
+      highWater: Object.freeze({
+        ...current.verifiedLease.highWater,
+        leaseEventId,
+        leaseReadbackEventId: readbackEventId
+      })
+    });
+    active = Object.freeze({ ...current, verifiedLease: updatedLease });
+  });
 
   const authority: WorkspaceAvailabilityAuthority = Object.freeze({
     async revalidate(rawRequest: Parameters<WorkspaceAvailabilityAuthority["revalidate"]>[0]) {

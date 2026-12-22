@@ -7,6 +7,32 @@ interface MountedTaskEffectGate {
 }
 
 const mountedTaskEffectGates = new Map<string, MountedTaskEffectGate>();
+const mountedLedgerWriteGates = new WeakMap<object, MountedTaskEffectGate>();
+
+export async function serializeMountedLedgerWrite<T>(
+  ledger: object,
+  effect: () => Promise<T>
+): Promise<T> {
+  const gate = mountedLedgerWriteGates.get(ledger) ?? { tail: Promise.resolve(), queued: 0 };
+  if (!mountedLedgerWriteGates.has(ledger)) mountedLedgerWriteGates.set(ledger, gate);
+  const preceding = gate.tail;
+  let release!: () => void;
+  const current = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  gate.queued += 1;
+  gate.tail = preceding.then(() => current);
+  await preceding;
+  try {
+    return await effect();
+  } finally {
+    release();
+    gate.queued -= 1;
+    if (gate.queued === 0 && mountedLedgerWriteGates.get(ledger) === gate) {
+      mountedLedgerWriteGates.delete(ledger);
+    }
+  }
+}
 
 /**
  * Serializes mounted artifact writes and the durable cancellation event for one

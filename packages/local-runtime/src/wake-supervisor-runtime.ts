@@ -20,6 +20,7 @@ import {
   type MountedSpecialistHandoffAuthorityWitness
 } from "../../agent/src/specialist-handoff-authority.js";
 import { hashCanonicalSpecialistHandoffJson } from "../../agent/src/specialist-handoff-manifest.js";
+import { highReasoningChatTurnTimeoutMs } from "../../agent/src/byok-model-provider.js";
 import type { ActorRef, KnowledgeEvent } from "../../ontology/src/contracts.js";
 import { mountPortableWorkspace, type MountedPortableWorkspace } from "../../workspace/src/index.js";
 import {
@@ -28,6 +29,8 @@ import {
 import {
   bindMountedResidentLoopAuthorityForFactory,
   createMountedWakeLifecycleStore,
+  renewMountedWakeLifecycleStoreLease,
+  subscribeMountedWakeLifecycleLeaseRenewal,
   type MountedResidentLoopCapabilities,
   type MountedWakePolicySnapshot
 } from "./mounted-wake-lifecycle-store.js";
@@ -189,6 +192,110 @@ export class ResidentSourcedInvestigationLeaseUnavailableError extends Error {
  * Owns the resident wake lease for the lifetime of the local service. Browser
  * requests only observe this owner or append explicit human control commands.
  */
+const wakeLeaseRenewalThresholdMs = 150_000;
+const wakeLeaseHeartbeatIntervalMs = 30_000;
+const maximumActiveRunLeaseRenewalWindowMs = highReasoningChatTurnTimeoutMs + 300_000;
+
+export interface MountedWakeLeaseHeartbeat {
+  ensureFresh(): Promise<void>;
+  cancel(): void;
+  stop(): Promise<void>;
+}
+
+export function startMountedWakeLeaseHeartbeat(input: {
+  readonly wakeRuntime: WakeSupervisorRuntime;
+  readonly now: () => string;
+  readonly shouldContinue?: (() => boolean) | undefined;
+  readonly onRenewed?: (() => void) | undefined;
+  readonly maxActiveDurationMs?: number | undefined;
+}): MountedWakeLeaseHeartbeat {
+  const state = residentWakeRuntimeStates.get(input.wakeRuntime);
+  const startedAtMs = Date.parse(input.now());
+  const maxActiveDurationMs = input.maxActiveDurationMs ?? maximumActiveRunLeaseRenewalWindowMs;
+  let stopped = false;
+  let heartbeatTimer: ReturnType<typeof setTimeout> | undefined;
+  let inFlight: Promise<void> | undefined;
+
+  const withinActiveBudget = (): boolean => {
+    const observedAtMs = Date.parse(input.now());
+    return Number.isFinite(observedAtMs) &&
+      (!Number.isFinite(startedAtMs) || observedAtMs - startedAtMs <= maxActiveDurationMs);
+  };
+
+  const canContinue = (): boolean =>
+    !stopped &&
+    state !== undefined &&
+    !state.stopped &&
+    input.shouldContinue?.() !== false &&
+    withinActiveBudget();
+
+  const clearHeartbeatTimer = (): void => {
+    if (heartbeatTimer !== undefined) clearTimeout(heartbeatTimer);
+    heartbeatTimer = undefined;
+  };
+
+  const tick = async (): Promise<void> => {
+    if (!canContinue() || state === undefined) {
+      stopped = true;
+      clearHeartbeatTimer();
+      return;
+    }
+    const result = await renewMountedWakeLifecycleStoreLease(state.store, {
+      renewBelowRemainingMs: wakeLeaseRenewalThresholdMs
+    });
+    if (result.renewed) {
+      input.onRenewed?.();
+    }
+  };
+
+  const schedule = (): void => {
+    clearHeartbeatTimer();
+    if (!canContinue()) {
+      stopped = true;
+      return;
+    }
+    heartbeatTimer = setTimeout(() => {
+      heartbeatTimer = undefined;
+      if (!canContinue()) {
+        stopped = true;
+        return;
+      }
+      const pending = tick().then(
+        () => {
+          if (!stopped) schedule();
+        },
+        () => {
+          stopped = true;
+          clearHeartbeatTimer();
+        }
+      ).finally(() => {
+        if (inFlight === pending) inFlight = undefined;
+      });
+      inFlight = pending;
+    }, wakeLeaseHeartbeatIntervalMs);
+    heartbeatTimer.unref?.();
+  };
+
+  schedule();
+
+  return Object.freeze({
+    async ensureFresh() {
+      clearHeartbeatTimer();
+      await tick();
+      if (!stopped) schedule();
+    },
+    cancel() {
+      stopped = true;
+      clearHeartbeatTimer();
+    },
+    async stop() {
+      stopped = true;
+      clearHeartbeatTimer();
+      await inFlight?.catch(() => undefined);
+    }
+  });
+}
+
 export function createResidentSupervisionRuntime(
   input: ResidentSupervisionRuntimeInput
 ): ResidentSupervisionRuntime {
@@ -212,6 +319,7 @@ export function createResidentSupervisionRuntime(
     readonly taskId: string;
     readonly promise: Promise<unknown>;
   } | undefined;
+  let activeSourcedLeaseHeartbeat: MountedWakeLeaseHeartbeat | undefined;
   let sourcedHandoffWakeRuntime: WakeSupervisorRuntime | undefined;
   let pausePending = false;
   let pendingPauseControls = 0;
@@ -276,6 +384,7 @@ export function createResidentSupervisionRuntime(
       pendingPauseControls += 1;
       pausePending = true;
       deferredPollAfterSourcedCycle = false;
+      activeSourcedLeaseHeartbeat?.cancel();
       cancelTimer();
       cancelBackgroundRetry();
       backgroundRescanRequested = false;
@@ -432,7 +541,13 @@ export function createResidentSupervisionRuntime(
           }
           activeCycle = true;
           activeTaskId = task.taskId;
+          let cycleActive = true;
+          let leaseRenewedDuringCycle = false;
+          let cycleLeaseHeartbeat: MountedWakeLeaseHeartbeat | undefined;
           const cycle = execution.execute(task, async () => {
+            if (wakeRuntime !== undefined && sourcedHandoffWakeRuntime !== wakeRuntime) {
+              await retireExpiredWake(wakeRuntime);
+            }
             const issued = wakeRuntime ?? await issueWakeRuntime(`sourced_${task.runId}`);
             if (wakeStatus === undefined) {
               try {
@@ -454,19 +569,43 @@ export function createResidentSupervisionRuntime(
                 throw error;
               }
             }
-            const handoff = await issuer(issued, task);
-            sourcedHandoffWakeRuntime = issued;
-            return handoff;
+            cycleLeaseHeartbeat = startMountedWakeLeaseHeartbeat({
+              wakeRuntime: issued,
+              now: input.now,
+              shouldContinue: () => cycleActive && !stopped && !pausePending && !authorityLost,
+              onRenewed: () => {
+                leaseRenewedDuringCycle = true;
+              }
+            });
+            activeSourcedLeaseHeartbeat = cycleLeaseHeartbeat;
+            try {
+              await cycleLeaseHeartbeat.ensureFresh();
+              const handoff = await issuer(issued, task);
+              sourcedHandoffWakeRuntime = issued;
+              return handoff;
+            } catch (error) {
+              await cycleLeaseHeartbeat.stop().catch(() => undefined);
+              if (activeSourcedLeaseHeartbeat === cycleLeaseHeartbeat) {
+                activeSourcedLeaseHeartbeat = undefined;
+              }
+              cycleLeaseHeartbeat = undefined;
+              throw error;
+            }
           });
           const trackedCycle = Object.freeze({ taskId: task.taskId, promise: cycle });
           sourcedExecutionCycle = trackedCycle;
           try {
             return await cycle;
           } finally {
+            cycleActive = false;
+            await cycleLeaseHeartbeat?.stop().catch(() => undefined);
+            if (activeSourcedLeaseHeartbeat === cycleLeaseHeartbeat) {
+              activeSourcedLeaseHeartbeat = undefined;
+            }
             if (sourcedExecutionCycle === trackedCycle) sourcedExecutionCycle = undefined;
             activeCycle = false;
             activeTaskId = undefined;
-            if (deferredPollAfterSourcedCycle) {
+            if (deferredPollAfterSourcedCycle || leaseRenewedDuringCycle) {
               deferredPollAfterSourcedCycle = false;
               await rescheduleDeferredWakePoll().catch(() => undefined);
             }
@@ -494,10 +633,12 @@ export function createResidentSupervisionRuntime(
       stopped = true;
       pausePending = true;
       deferredPollAfterSourcedCycle = false;
+      activeSourcedLeaseHeartbeat?.cancel();
       cancelTimer();
       cancelBackgroundRetry();
       backgroundRescanRequested = false;
       stopPromise = (async () => {
+        await activeSourcedLeaseHeartbeat?.stop().catch(() => undefined);
         await pollCycle?.catch(() => undefined);
         await backgroundCycle?.catch(() => undefined);
         await supervisionControlTail;
@@ -1230,7 +1371,8 @@ export function createWakeSupervisorRuntime(rawInput: WakeSupervisorRuntimeInput
         supervisorLease: store.supervisorLease,
         activeClaimReconciliation: store.activeClaimReconciliation,
         now: input.now,
-        createSafeOutageObservationId: () => input.createSafeId("reconciliation")
+        createSafeOutageObservationId: () => input.createSafeId("reconciliation"),
+        subscribeLeaseRenewal: (listener) => subscribeMountedWakeLifecycleLeaseRenewal(store, listener)
       });
       const supervisorPorts = createSupervisorPorts(lifecyclePorts);
       const created = createWakeSupervisor({

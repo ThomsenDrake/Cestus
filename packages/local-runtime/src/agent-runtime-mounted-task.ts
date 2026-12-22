@@ -127,7 +127,9 @@ import {
   createWakeSupervisorRuntime,
   inspectPortableWorkspaceCurrentness,
   ResidentSourcedInvestigationLeaseUnavailableError,
+  startMountedWakeLeaseHeartbeat,
   type MountedEvidenceTriageHandoffAcquirer,
+  type MountedWakeLeaseHeartbeat,
   type ResidentAdmittedLocalTask,
   type ResidentBackgroundExecutionPort,
   type ResidentSourcedInvestigationExecutionPort,
@@ -149,7 +151,10 @@ import {
 } from "./agent-runtime-specialist-runners.js";
 import { createMountedCorpusPassagesSource, readMountedSpecialistGraph, type MountedSpecialistGraph, type MountedSpecialistGraphContext, type SpecialistGraphFindingSummary } from "./specialist-graph-context.js";
 import { registerLocalRuntimeSelectedPrrContextPacks } from "./agent-prr-context-packs.js";
-import { serializeMountedTaskArtifactEffect } from "./mounted-task-effect-coordination.js";
+import {
+  serializeMountedLedgerWrite,
+  serializeMountedTaskArtifactEffect
+} from "./mounted-task-effect-coordination.js";
 import { createLocalAgentProviderConfiguration } from "./agent-provider-readiness.js";
 import { liveMountedSupervisorLeases } from "./mounted-wake-lifecycle-store.js";
 import { readOrRecordMountedSourcedProviderAuthorization } from "./mounted-sourced-provider-authorization.js";
@@ -1261,11 +1266,16 @@ async function mountedAdvisoryLiveApproval(
       now: input.now,
       createSafeId: (kind) => `${kind}_${request.payload.runId}_advisory_live_${++safeIdSequence}`
     });
+    let advisoryLeaseHeartbeat: MountedWakeLeaseHeartbeat | undefined;
     try {
       const startedWake = await wakeRuntime.supervision.start();
       if (startedWake.outcome !== "accepted") {
         throw mountedConflict("Live advisory resume could not acquire a current wake lease.");
       }
+      advisoryLeaseHeartbeat = startMountedWakeLeaseHeartbeat({
+        wakeRuntime,
+        now: input.now
+      });
       const handoff = started.payload.runType === "investigation-planner"
         ? await bindMountedAdvisoryHandoffForLocalAgentRuntimeFactory({
             wakeRuntime,
@@ -1297,6 +1307,7 @@ async function mountedAdvisoryLiveApproval(
         resumeApproval: request
       });
     } finally {
+      await advisoryLeaseHeartbeat?.stop().catch(() => undefined);
       await wakeRuntime.stop().catch(() => undefined);
     }
   };
@@ -2030,7 +2041,16 @@ async function runMountedSourcedInvestigationTaskInternal(
         passages: readSourcedClaimPassages(authorized.approved.messages)
       });
       await assertModelInputStillAllowed(authorityReadback.provider.durableLedgerEventCount, authorized.approved.messages);
-      const result = await transfer.resume(toolRequestId, authorityReadback.provider.durableLedgerEventCount);
+      const turnLeaseHeartbeat = startMountedWakeLeaseHeartbeat({
+        wakeRuntime: composition.wakeRuntime,
+        now: input.now
+      });
+      let result: Awaited<ReturnType<typeof transfer.resume>>;
+      try {
+        result = await transfer.resume(toolRequestId, authorityReadback.provider.durableLedgerEventCount);
+      } finally {
+        await turnLeaseHeartbeat.stop().catch(() => undefined);
+      }
       if (result.status !== "completed") return result;
       const selection = result.turn.message.toolCalls.length === 0
         ? { status: "invalid" as const, reason: "The sourced model returned no action for graph review." }
@@ -6745,41 +6765,47 @@ function revalidatingMountedLedger(
     );
   return Object.freeze({
     async append(event: AppendableKnowledgeEvent, options?: AppendOptions) {
-      await authority.revalidate();
-      const fenceEvents = taskFence === undefined
-        ? undefined
-        : await assertMountedTaskEffectAllowed(
-            handle,
-            taskFence.taskId,
-            taskFence.runId,
-            taskFence.allowedTaskStatuses,
-            taskFence.allowedRunStates
+      const performAppend = async () => {
+        await authority.revalidate();
+        const fenceEvents = taskFence === undefined
+          ? undefined
+          : await assertMountedTaskEffectAllowed(
+              handle,
+              taskFence.taskId,
+              taskFence.runId,
+              taskFence.allowedTaskStatuses,
+              taskFence.allowedRunStates
+            );
+        if (modelInputFence !== undefined && preparedRestriction !== undefined &&
+          event.type === "agent.model-invocation.requested") {
+          const prepared = await preparedRestriction;
+          const current = await mountedModelInputRestriction(
+            handle, fenceEvents ?? await ledger.readAll(), modelInputFence.evidenceIds, modelInputFence.restrictionCache
           );
-      if (modelInputFence !== undefined && preparedRestriction !== undefined &&
-        event.type === "agent.model-invocation.requested") {
-        const prepared = await preparedRestriction;
-        const current = await mountedModelInputRestriction(
-          handle, fenceEvents ?? await ledger.readAll(), modelInputFence.evidenceIds, modelInputFence.restrictionCache
-        );
-        if (hasNewModelInputRestrictionConflict(prepared, current, modelInputFence.evidenceIds, modelInputFence.preparedPassages)) {
-          throw mountedConflict("Evidence governance changed after the model prompt was prepared; refresh the context and retry.");
+          if (hasNewModelInputRestrictionConflict(prepared, current, modelInputFence.evidenceIds, modelInputFence.preparedPassages)) {
+            throw mountedConflict("Evidence governance changed after the model prompt was prepared; refresh the context and retry.");
+          }
         }
-      }
-      if (!hasPrecommitGuardedAppend(ledger)) {
-        throw mountedConflict("Mounted execution write boundary is unavailable.");
-      }
-      const guardedOptions = {
-        ...(options ?? {}),
-        ...(fenceEvents === undefined || options?.expectedGlobalEventCount !== undefined
-          ? {}
-          : { expectedGlobalEventCount: fenceEvents.length })
+        if (!hasPrecommitGuardedAppend(ledger)) {
+          throw mountedConflict("Mounted execution write boundary is unavailable.");
+        }
+        const guardedOptions = {
+          ...(options ?? {}),
+          ...(fenceEvents === undefined || options?.expectedGlobalEventCount !== undefined
+            ? {}
+            : { expectedGlobalEventCount: fenceEvents.length })
+        };
+        const appended = await ledger.appendWithPrecommitGuard(event, guardedOptions, () => {
+          const currentness = inspectPortableWorkspaceCurrentness(handle);
+          if (!currentness.ok) throw new Error(currentness.category ?? "workspace-unavailable");
+        });
+        await authority.revalidate();
+        return appended;
       };
-      const appended = await ledger.appendWithPrecommitGuard(event, guardedOptions, () => {
-        const currentness = inspectPortableWorkspaceCurrentness(handle);
-        if (!currentness.ok) throw new Error(currentness.category ?? "workspace-unavailable");
-      });
-      await authority.revalidate();
-      return appended;
+      if (taskFence !== undefined && options?.expectedGlobalEventCount === undefined) {
+        return await serializeMountedLedgerWrite(ledger, performAppend);
+      }
+      return await performAppend();
     },
     async readStream(streamId: string) {
       await authority.revalidate();
