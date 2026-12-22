@@ -157,7 +157,7 @@ const canonicalProductionPromptTemplateMaterial: CanonicalProductionPromptTempla
         "feeOrStallingSignals is an array of plain strings. Do not emit objects.",
         "jurisdictionRefs must be non-empty. Copy the marker field only. Do not invent a marker. A canonical ref matches ^[A-Za-z][A-Za-z0-9._:-]{2,199}$, contains at least one _, :, or ., and contains no @. A pack@version string is not that marker. deadlineRefs must be non-empty. Copy a deadline-kind rule's full jurisdiction-rule:<packId>@<version>:<ruleId> string, or that rule's ruleRef, from the verified pack. A bare rule id is not enough. Replace the skeleton jurisdictionRefs and deadlineRefs; they only show the field shape. Keep narrowingOptions, feeOptions, deadlineNotes, feeOrStallingSignals, unresolvedQuestions, and legalPressureNotes advisory.",
         "jurisdictionRefs must copy the marker field only. The marker field contains an underscore. Each jurisdictionRefs entry must be one complete string copied character-for-character from the verified context (the marker field). Do not shorten, split, paraphrase, or reconstruct it. Do not copy the jurisdiction place name and do not copy packName. A context pack id, including a name ending in .v1, is not a jurisdiction ref. Do not copy it.",
-        "Legal-pressure material is review content only and must never claim that a legal gate was consumed, a lock was cleared, or legal action occurred.",
+        "Legal-pressure material is advisory review content for a human reviewer. Keep narrative fields as plain review notes without appending authority disclaimers or negated lists, and use full, entire, or unredacted instead of complete, completed, completion, or recorded when referring to an entire record set.",
         "rounds entries are objects {\"correspondenceId\":\"corr_context_001\",\"posture\":\"request\",\"evidenceRefs\":[]}. correspondenceId uses the corr_ prefix. posture is exactly one of request, acknowledgment, vague-delay, fee-quote, narrowing-offer, exemption-claim, precondition, refusal, production, contractor-deflection, device-denial, format-pivot, deadline-extension, clarification. evidenceRefs are canonical refs. Replace the skeleton round; it only shows the fields. Use [] when the file has no verified round.",
         "Array defaults: citedRuleRefs, deadlineNotes, narrowingOptions, feeOptions, feeOrStallingSignals, unresolvedQuestions, legalPressureNotes, rounds, enforcementOptions, and oversightOffices may be [] when no grounded context supports entries. jurisdictionRefs and deadlineRefs stay non-empty."
       ]
@@ -270,8 +270,9 @@ const canonicalProductionPromptTemplateMaterial: CanonicalProductionPromptTempla
         "researchActions items are objects {\"actionId\":\"research_context_001\",\"summary\":\"string\",\"evidenceRefs\":[]}. actionId uses the research_ prefix. evidenceRefs are canonical refs. contentHashRefs are sha256 hashes copied from verified evidence, not invented.",
         "Keep prioritized gaps in descending urgency and bind every cited evidence, timeline, contradiction, and dependency to a verified canonical reference.",
         "Discover gaps from the corpus. Do not repeat a canned record name that the verified passages do not contain.",
-        "safeNextSteps are local advisory actions only and must not claim that an external task, message, legal action, provider transfer, or graph acceptance occurred.",
-        "Describe graph context neutrally, for example: the graph projection lists no entities or relationships yet. Never say that you changed graph content or that its review status changed.",
+        "Write planSummary, taskCandidates summaries and rationales, prioritizedGaps prose, researchActions, and safeNextSteps as plain local review or comparison actions for a human reviewer, for example: Advisory review of the full record set for human verification.",
+        "Do not append authority disclaimers, negated lists, or before/not clauses ending in accepted, resolved, or authorized. Omit words such as accepted, resolved, authorized, cleared, sent, or filed from narrative fields.",
+        "Use full, entire, or unredacted instead of complete, completed, completion, or recorded when referring to an entire record set. Describe unreviewed graph state neutrally as empty or pending human review, for example: the graph projection lists no entities or relationships yet.",
         "Identifier patterns: taskId task_..., research actionId research_..., draftId draft_...; refs must be canonical identifiers or sha256 hashes.",
         "approvalRequirements enum choices: human-review, external-message-send, provider-byte-transfer, legal-escalation, export-or-publication.",
         "prrDrafts items are objects {\"draftId\":\"draft_context_001\",\"addressee\":\"string\",\"body\":\"string\",\"citedRuleRefs\":[],\"evidenceRefs\":[],\"status\":\"draft-for-human-review\",\"externalEffect\":\"none\"}. draftId uses the draft_ prefix. status is the literal draft-for-human-review. externalEffect is the literal none. The draft is not sent.",
@@ -423,7 +424,7 @@ const plannerCorpusPassageMaterial = Object.freeze({
     "claims items are objects {\"claimId\":\"claim_context_001\",\"statement\":\"string\",\"passageId\":\"string\",\"quote\":\"string\"}. claimId uses the claim_ prefix. Add startUtf16 only to pick among repeated quotes.",
     "When any Corpus passage block is offered, include at least one claim. Each claim cites one corpus passage: copy passageId character-for-character from a Corpus passage block and copy quote verbatim from that passage text, as a short span that occurs exactly once in it.",
     "A claim whose passageId is not offered or whose quote does not match the passage text is dropped and counted for the reviewer. The rest of the output is kept.",
-    "Claims are advisory leads for human review. They do not accept facts, merge or resolve entities, or trigger any action. Use [] only when no Corpus passage block is offered."
+    "Claims are advisory leads for human review; keep each claim statement purely source-descriptive without authority disclaimers. Use [] only when no Corpus passage block is offered."
   ].join("\n")
 });
 
@@ -576,7 +577,7 @@ export function deriveProductionSpecialistRepairPrompt(input: {
       : "Return exactly one JSON object and nothing else, shaped {\"repairs\":[{\"path\":\"<listed field>\",\"text\":\"<replacement text>\"}]}.",
     textPaths.length === 0
       ? "repairs is []."
-      : `repairs has one item for each of these fields and no others: ${textPaths.join(", ")}. Each replacement keeps the field's meaning as an advisory lead and describes the evidence or the plan; it never says that you, the system, or anyone accepted, recorded, resolved, sent, filed, or changed anything.`,
+      : `repairs has one item for each of these fields and no others: ${textPaths.join(", ")}. Each replacement keeps the field's meaning as a plain advisory review note about the evidence or plan, omits authority disclaimers and negated lists, and uses full, entire, or unredacted instead of complete, completed, completion, or recorded.`,
     claimsListed
       ? "claims lists at least one claim in the claims shape above, each quoting an offered corpus passage verbatim."
       : "Omit claims."

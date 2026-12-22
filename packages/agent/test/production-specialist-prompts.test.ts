@@ -366,6 +366,110 @@ describe("production specialist prompt registrations", () => {
     expect(prrInstruction).toContain("Do not claim that a follow-up, send, or legal escalation occurred");
   });
 
+  it("guides investigation-planner and prr-negotiation toward plain advisory phrasing without disclaimer priming", async () => {
+    const plannerArtifact = await renderedArtifactForRunType("investigation-planner");
+    const plannerInstruction = extractRenderedOutputInstruction(plannerArtifact.text);
+    expect(plannerInstruction).toContain("Write planSummary, taskCandidates summaries and rationales, prioritizedGaps prose, researchActions, and safeNextSteps as plain local review or comparison actions for a human reviewer, for example: Advisory review of the full record set for human verification.");
+    expect(plannerInstruction).toContain("Do not append authority disclaimers, negated lists, or before/not clauses ending in accepted, resolved, or authorized. Omit words such as accepted, resolved, authorized, cleared, sent, or filed from narrative fields.");
+    expect(plannerInstruction).toContain("Use full, entire, or unredacted instead of complete, completed, completion, or recorded when referring to an entire record set. Describe unreviewed graph state neutrally as empty or pending human review, for example: the graph projection lists no entities or relationships yet.");
+    expect(plannerInstruction).toContain("Claims are advisory leads for human review; keep each claim statement purely source-descriptive without authority disclaimers. Use [] only when no Corpus passage block is offered.");
+    expect(plannerInstruction).not.toContain("external task, message, legal action, provider transfer, or graph acceptance occurred");
+    expect(plannerInstruction).not.toContain("Never say that you changed graph content or that its review status changed.");
+    expect(plannerInstruction).not.toContain("They do not accept facts, merge or resolve entities, or trigger any action.");
+
+    const prrArtifact = await renderedArtifactForRunType("prr-negotiation");
+    const prrInstruction = extractRenderedOutputInstruction(prrArtifact.text);
+    expect(prrInstruction).toContain("Legal-pressure material is advisory review content for a human reviewer. Keep narrative fields as plain review notes without appending authority disclaimers or negated lists, and use full, entire, or unredacted instead of complete, completed, completion, or recorded when referring to an entire record set.");
+    expect(prrInstruction).not.toContain("must never claim that a legal gate was consumed, a lock was cleared, or legal action occurred");
+  });
+
+  it("validates representative pass-1 advisory planner outputs following the updated phrasing rules", () => {
+    const contentHash = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
+    const validPlan = {
+      planSummary: "Advisory review of the full record set for human verification. The graph projection lists no entities or relationships yet; every cross-agency lead stays pending human review.",
+      objectiveRefs: ["ev_invoice_001"],
+      gapIds: ["gap_unredacted_invoices_001"],
+      prioritizedGaps: [{
+        gapId: "gap_unredacted_invoices_001",
+        priority: "high",
+        linkedEvidenceRefs: ["ev_invoice_001"],
+        timelineRefs: ["timeline_contract_001"],
+        contradictionRefs: [],
+        rationale: "Compare the entire contract appendix against the PRR production log to inspect the unredacted billing schedule and vendor relationship terms.",
+        hypothesis: "The full invoice ledger and unredacted addendum explain the billing discrepancy between agencies.",
+        confirmingChanges: "Full monthly invoice sheets matching the unredacted contract rate table.",
+        falsifyingChanges: "An entire billing log showing zero per-diem adjustments during the review window.",
+        custodian: "County Finance Public Records Office",
+        recordSystem: "Accounts Payable Voucher Ledger",
+        dependencyRefs: []
+      }],
+      taskCandidates: [{
+        taskId: "task_review_full_ledger_001",
+        summary: "Advisory review of the full record set for human verification and PRR scope comparison.",
+        priorityRationale: "Checking the entire unredacted voucher series clarifies the cross-agency relationship before human follow-up planning.",
+        linkedRefs: ["ev_invoice_001"],
+        approvalRequirements: ["human-review", "external-message-send"]
+      }],
+      prrDrafts: [{
+        draftId: "draft_full_ledger_001",
+        addressee: "County Records Custodian",
+        body: "Advisory PRR draft requesting the full, unredacted invoice ledger and entire vendor correspondence set for human review.",
+        citedRuleRefs: ["rule_context_001"],
+        evidenceRefs: ["ev_invoice_001"],
+        status: "draft-for-human-review",
+        externalEffect: "none"
+      }],
+      safeNextSteps: [
+        "Review the full record set locally and compare line items against the PRR log.",
+        "Inspect the entire relationship matrix in the verified passages for human verification."
+      ],
+      researchActions: [{
+        actionId: "research_compare_vouchers_001",
+        summary: "Compare the unredacted contract schedule with the full monthly payment summaries for human review.",
+        evidenceRefs: ["ev_invoice_001"]
+      }],
+      contentHashRefs: [contentHash],
+      claims: [{
+        claimId: "claim_voucher_001",
+        statement: "The cited passage lists a monthly minimum fee schedule in the contract appendix.",
+        passageId: "passage:ev_invoice_001:parse_001:0",
+        quote: "monthly minimum fee schedule"
+      }]
+    };
+
+    expect(validateProductionSpecialistProviderOutput({
+      runType: "investigation-planner",
+      value: validPlan
+    }).runType).toBe("investigation-planner");
+
+    const plannerSummary = (summary: string) => validateProductionSpecialistProviderOutput({
+      runType: "investigation-planner",
+      value: {
+        ...validPlan,
+        taskCandidates: [{ ...validPlan.taskCandidates[0]!, summary }]
+      }
+    });
+
+    for (const guidedText of [
+      "Draft a PRR for the full vendor invoice ledger.",
+      "Review the entire relationship table between county agencies.",
+      "Advisory review of the unredacted record set for human verification.",
+      "Local review of invoice discrepancies pending human verification."
+    ]) {
+      expect(plannerSummary(guidedText).runType, guidedText).toBe("investigation-planner");
+    }
+
+    for (const pass1Trap of [
+      "Draft a PRR for the complete vendor invoice ledger.",
+      "Review the complete relationship table between county agencies.",
+      "Review the invoice gap before any claim, entity, or relationship is accepted.",
+      "Advisory lead only, not durable facts, resolved entities, or accepted relationships.",
+      "Local review only; no external send, or provider byte transfer is authorized."
+    ]) {
+      expect(() => plannerSummary(pass1Trap), pass1Trap).toThrow(/authority|external effect|ontology/i);
+    }
+  });
+
   it("binds renderer hash and rendered text to output instruction material", async () => {
     const registry = rendererContextPackRegistry();
     const resolvedContextPacks = await resolvedRendererPacks(registry, "evidence-triage", false);
