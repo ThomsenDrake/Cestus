@@ -31,6 +31,7 @@ const rejectedStatuses = new Set([400, 401, 403, 404, 405, 406, 410, 413, 415, 4
 
 /** Chat-completions output cap. Reasoning tokens count against this shared budget. */
 export const sharedChatOutputTokenBudget = 32_768;
+export const maxReasoningChatOutputTokenBudget = 65_536;
 /** Turn cap when the request does not ask for high or max reasoning. */
 export const standardChatTurnTimeoutMs = 120_000;
 /**
@@ -248,7 +249,7 @@ function chatOutputWire(provider: ByokModelProviderName, modelFamily: string): {
     return { max_tokens: sharedChatOutputTokenBudget, reasoning_effort: "high" };
   }
   if (modelFamily === "mistral-5-nano" || modelFamily === "mistral-5-flash") {
-    return { max_tokens: sharedChatOutputTokenBudget, reasoning_effort: "max" };
+    return { max_tokens: maxReasoningChatOutputTokenBudget, reasoning_effort: "max" };
   }
   return provider === "openai"
     ? { max_completion_tokens: sharedChatOutputTokenBudget }

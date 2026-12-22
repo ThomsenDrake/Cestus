@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { byokModelProviders, createByokModelProvider, highReasoningChatTurnTimeoutMs, sharedChatOutputTokenBudget, standardChatTurnTimeoutMs, type ByokModelProviderName } from "../src/byok-model-provider.js";
+import { byokModelProviders, createByokModelProvider, highReasoningChatTurnTimeoutMs, maxReasoningChatOutputTokenBudget, sharedChatOutputTokenBudget, standardChatTurnTimeoutMs, type ByokModelProviderName } from "../src/byok-model-provider.js";
 import type { ModelTurnRequest } from "../src/model-turn.js";
 import { SecretMaterial, StaticSecretStore } from "../src/secret-store.js";
 
@@ -200,8 +200,9 @@ describe("BYOK model providers", () => {
     }
   });
 
-  it("requests the shared chat-completions output budget", async () => {
+  it("requests the shared chat-completions output budget and raises max-reasoning Mistral 5 models to 65536", async () => {
     expect(sharedChatOutputTokenBudget).toBe(32_768);
+    expect(maxReasoningChatOutputTokenBudget).toBe(65_536);
     const wires = [
       ["mistral", "zai-glm-5-3"],
       ["mistral", "zai-glm-5-3-flash"],
@@ -216,17 +217,19 @@ describe("BYOK model providers", () => {
     ] as const;
     for (const [name, model] of wires) {
       const request = { ...requestFor(name), modelFamily: model };
+      const isMaxReasoning = model === "mistral-5-nano" || model === "mistral-5-flash";
+      const expectedBudget = isMaxReasoning ? maxReasoningChatOutputTokenBudget : sharedChatOutputTokenBudget;
       const fetch = vi.fn(async (_url: string, init: RequestInit) => {
         const body = JSON.parse(String(init.body)) as { max_tokens?: number; max_completion_tokens?: number; reasoning_effort?: string };
         if (name === "openai") {
-          expect(body.max_completion_tokens).toBe(sharedChatOutputTokenBudget);
+          expect(body.max_completion_tokens).toBe(expectedBudget);
           expect(body.max_tokens).toBeUndefined();
         } else {
-          expect(body.max_tokens).toBe(sharedChatOutputTokenBudget);
+          expect(body.max_tokens).toBe(expectedBudget);
           expect(body.max_completion_tokens).toBeUndefined();
         }
         const reasoning = model === "mistral-large-4" ? "high"
-          : model === "mistral-5-nano" || model === "mistral-5-flash" ? "max"
+          : isMaxReasoning ? "max"
             : undefined;
         expect(body.reasoning_effort).toBe(reasoning);
         return Response.json({ choices: [{ finish_reason: "stop", message: { content: summary } }], usage: chatUsage });
@@ -252,7 +255,7 @@ describe("BYOK model providers", () => {
           secretStore: new StaticSecretStore({ agent_credref_mistral: SecretMaterial.fromTestValue("fixture-value") }),
           fetch: async (_url, init) => {
             const body = JSON.parse(String(init.body)) as { max_tokens?: number; reasoning_effort?: string };
-            expect(body.max_tokens).toBe(sharedChatOutputTokenBudget);
+            expect(body.max_tokens).toBe(maxReasoningChatOutputTokenBudget);
             expect(body.reasoning_effort).toBe("max");
             expect(init.signal).toBeInstanceOf(AbortSignal);
             return Response.json({

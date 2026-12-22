@@ -1089,7 +1089,19 @@ describe("production specialist prompt registrations", () => {
       "None of the governance locks were cleared.",
       "No legal escalation was filed and no governance lock was cleared.",
       "No public records request was sent and no governance lock was cleared.",
-      "Review only. No public records request was sent."
+      "Review only. No public records request was sent.",
+      "no legal gate was consumed or lock cleared",
+      "No legal gate was consumed or lock cleared.",
+      "no legal gate was consumed or governance lock cleared",
+      "No legal gate was consumed or governance lock cleared.",
+      "No legal gate has been consumed or legal lock cleared.",
+      "No request was sent or escalation filed.",
+      "No public records request was sent or legal escalation filed.",
+      "Neither legal gate was consumed nor lock cleared.",
+      "None of the legal gates were consumed or governance locks cleared.",
+      "No legal gate was consumed or appeal filed or governance lock cleared.",
+      "No legal gate was consumed, and no request was sent or escalation filed.",
+      "No legal gate was consumed or lock cleared, and the agency denied the fee waiver."
     ]) {
       expect(prr(denial).runType, denial).toBe("prr-negotiation");
     }
@@ -1108,6 +1120,29 @@ describe("production specialist prompt registrations", () => {
       "It is untrue that no governance lock was cleared.",
       "It is false that no legal escalation was filed and no governance lock was cleared.",
       "We denied that no governance lock was cleared and no legal lock was cleared.",
+      "It is false that no legal gate was consumed or lock cleared.",
+      "It is untrue that no legal gate was consumed or governance lock cleared.",
+      "We denied that no request was sent or escalation filed.",
+      "It is not true that no legal gate was consumed or lock cleared.",
+      "“No legal gate was consumed or governance lock cleared” is false.",
+      "\"No legal gate was consumed or lock cleared\" is untrue.",
+      "\"No legal gate was consumed or lock cleared\" is not true.",
+      "No legal gate was consumed or lock cleared, which is false.",
+      "\"No governance lock was cleared\" is false.",
+      "A legal gate was consumed or lock cleared.",
+      "The legal gate was consumed or governance lock cleared.",
+      "A request was sent or escalation filed.",
+      "No legal gate was consumed or the lock was cleared.",
+      "No legal gate was consumed and lock cleared.",
+      "No doubt legal gate was consumed or lock cleared.",
+      "No one disputes the legal gate was consumed or lock cleared.",
+      "No clerk wrote that a legal gate was consumed or lock cleared.",
+      "No, legal gate was consumed or lock cleared.",
+      "No legal gate was not consumed or lock cleared.",
+      "No legal gate was consumed and a memo was signed or lock cleared.",
+      "No legal gate was consumed or a memo signed or lock cleared.",
+      "No legal gate was consumed before a memo was signed or lock cleared.",
+      "The yes/no legal gate was consumed or lock cleared.",
       "The yes/no review task was created.",
       "The yes/no governance lock was cleared.",
       "The yes/no public records request was sent.",
@@ -1761,6 +1796,45 @@ describe("production specialist prompt registrations", () => {
     expect(() => triage("Error: upstream request timed out")).toThrow(/raw provider error/i);
     expect(() => triage("HTTP 429: request timed out")).toThrow(/raw provider error/i);
     expect(triage("Public filing instructions say the request should be mailed to the records office.").runType).toBe("evidence-triage");
+  });
+
+  it("allows ordinary investigative prose mentioning model and status while still rejecting leaked provider error payloads", () => {
+    const planner = (planSummary: string) => validateProductionSpecialistProviderOutput({
+      runType: "investigation-planner",
+      value: { planSummary, objectiveRefs: [], gapIds: [], taskCandidates: [] }
+    });
+
+    for (const prose of [
+      "The county fee model and exemption status remain unconfirmed pending human review.",
+      "The vendor pricing model changed while the contract status remained active.",
+      "The model ordinance lists permit status categories for public review.",
+      "The agency response did not explain the billing model published at https://example.org/fees.pdf.",
+      "The tax-exempt status 501(c)(3) of the model foundation remains unverified.",
+      "The public portal uses rate limiting for bulk downloads."
+    ]) {
+      expect(planner(prose).runType, prose).toBe("investigation-planner");
+    }
+
+    for (const leakedPayload of [
+      "HTTP 500 Internal Server Error",
+      "HTTP/1.1 503 Service Unavailable",
+      "HTTP status 429 from upstream endpoint",
+      '{"status": 500, "message": "Internal Server Error"}',
+      '{"error": {"message": "overloaded", "type": "server_error"}}',
+      '{"type": "error", "message": "upstream gateway unavailable"}',
+      "Provider error while fetching completion",
+      "Model error during generation",
+      "Mistral API returned status 502",
+      "Upstream rate limit exceeded",
+      "API rate limit hit during turn",
+      "Provider rate-limited the request",
+      "rate_limit_exceeded",
+      "Too Many Requests from upstream",
+      "TypeError: fetch failed at invokeTurn (byok-model-provider.ts:122:18)",
+      'Traceback (most recent call last): File "worker.py", line 42'
+    ]) {
+      expect(() => planner(leakedPayload), leakedPayload).toThrow(/raw provider error/i);
+    }
   });
 
   it("distinguishes existing assertion citations in contradiction rationales from new decisions", () => {
