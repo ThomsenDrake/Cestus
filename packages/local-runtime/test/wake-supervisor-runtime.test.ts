@@ -475,6 +475,45 @@ describe("wake supervisor runtime", () => {
     await service.stop();
   });
 
+  it("still invalidates a sourced-created wake runtime when live time crosses its 5-minute lease TTL mid-flight", async () => {
+    let now = "2026-07-16T00:00:00.000Z";
+    const { handle } = await fixture({ now: () => now });
+    const runStarted = Promise.withResolvers<void>();
+    const releaseRun = Promise.withResolvers<void>();
+    let issuedOperation: ReturnType<typeof issueMountedArtifactAuthorityOperationForFactory> | undefined;
+    const service = wakeRuntimeApi.createResidentSupervisionRuntime({
+      runtimeHandle: handle,
+      actor: { id: "agent_sourced_live_ttl", kind: "agent", label: "Sourced live TTL" },
+      now: () => now,
+      createSupervisorOwnerId: () => "owner_sourced_live_ttl",
+      issueMountedSourcedInvestigationHandoff: async (wakeRuntime) => {
+        issuedOperation = issueMountedArtifactAuthorityOperationForFactory(wakeRuntime);
+        return {} as never;
+      },
+      sourcedInvestigationExecution: {
+        async execute(_task, acquireHandoff) {
+          await acquireHandoff();
+          runStarted.resolve();
+          await releaseRun.promise;
+          inspectMountedArtifactAuthorityOperation(issuedOperation!);
+          return { ok: true };
+        }
+      }
+    });
+
+    const inFlight = service.executeSourcedInvestigation({
+      taskId: "task_sourced_live_ttl",
+      runId: "run_sourced_live_ttl",
+      runType: "investigation-planner",
+      investigationId: "inv_sourced_live_ttl"
+    });
+    await runStarted.promise;
+    now = "2026-07-16T00:05:00.001Z";
+    releaseRun.resolve();
+    await expect(inFlight).rejects.toThrow(/expired|current|burned|lease/i);
+    await service.stop();
+  });
+
   it("exposes only supervision control and stop rather than authority internals", async () => {
     const { runtime } = await fixture();
     expect(Reflect.ownKeys(runtime).map(String).sort()).toEqual(["stop", "supervision"]);

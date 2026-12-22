@@ -5914,6 +5914,61 @@ describe("untrusted specialist runner", () => {
     }
   }, mountedSourcedMultiWorkflowTimeoutMs);
 
+  it("directs callers to inspect-existing-run when lease expiry occurs after a handoff was already recorded", async () => {
+    const operator = { id: "actor_sourced_operator", kind: "human" as const, label: "Sourced operator" };
+    const fixture = await mountedSourcedResidentFactoryFixture({
+      operator,
+      sourceBytes: Buffer.from("Synthetic vendor ledger note marker KAPPA for post-recording lease expiry.")
+    });
+    const originalGuardedAppend = SQLiteEventLedger.prototype.appendWithPrecommitGuard;
+    let expiredAfterRecord = false;
+    SQLiteEventLedger.prototype.appendWithPrecommitGuard = async function (event, options, precommitGuard) {
+      const appended = await originalGuardedAppend.call(this, event, options, precommitGuard);
+      if (!expiredAfterRecord && event.type === "agent.specialist-handoff.recorded" &&
+        event.payload.runId === fixture.plannerRunId) {
+        expiredAfterRecord = true;
+        fixture.advancePastLeaseExpiry();
+      }
+      return appended;
+    };
+    try {
+      const response = await handleAgentHttpRoute({
+        request: {
+          method: "POST",
+          url: `/api/agent/tasks/${fixture.plannerTaskId}/sourced-investigation`,
+          body: JSON.stringify({
+            runId: fixture.plannerRunId,
+            runType: "investigation-planner",
+            investigationId: "inv_sourced_factory_001"
+          })
+        },
+        handle: fixture.handle,
+        actor: operator,
+        now: fixture.now,
+        supervision: fixture.supervision
+      });
+      expect(expiredAfterRecord).toBe(true);
+      expect(response?.status, response?.body).toBe(409);
+      expect(JSON.parse(response!.body)).toEqual({
+        ok: false,
+        diagnostic: {
+          category: "stale-source",
+          message: "Mounted planner handoff was recorded, but final verification stopped because workspace or lease authority changed; inspect or recover the existing planner run before queuing another task.",
+          allowedRepairActions: ["inspect-existing-run"]
+        }
+      });
+      const events = await fixture.handle.ledger.readAll();
+      expect(events.some((event) =>
+        event.type === "agent.specialist-handoff.recorded" && event.payload.runId === fixture.plannerRunId
+      )).toBe(true);
+      expect(events.some((event) =>
+        event.type === "agent.task.orchestration.failed" && event.payload.runId === fixture.plannerRunId
+      )).toBe(false);
+    } finally {
+      SQLiteEventLedger.prototype.appendWithPrecommitGuard = originalGuardedAppend;
+    }
+  }, mountedSourcedMultiWorkflowTimeoutMs);
+
   it("dispatches through mounted authority and replays the handoff into the selected-run cockpit", async () => {
     expect(Reflect.get(specialistRunnerSurface, "consumeMountedSourcedInvestigationDispatch"))
       .toBeTypeOf("function");

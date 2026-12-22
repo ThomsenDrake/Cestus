@@ -605,6 +605,18 @@ function isStaleSourceAuthorityError(error: unknown): boolean {
     error.message.includes("does not match a safe canonical passage");
 }
 
+function hasRecordedSpecialistHandoff(
+  events: readonly KnowledgeEvent[],
+  taskId: string,
+  runId: string
+): boolean {
+  return events.some((event) =>
+    event.type === "agent.specialist-handoff.recorded" &&
+    event.payload.taskId === taskId &&
+    event.payload.runId === runId
+  );
+}
+
 type MountedTaskAdmissionEvent = KnowledgeEventOf<"agent.mounted-task.execution.admitted.v1">;
 
 export async function admitMountedEvidenceTriageTask(
@@ -2417,14 +2429,18 @@ async function runMountedSourcedInvestigationTaskInternal(
       cockpit
     });
   } catch (error) {
-    const currentTask = buildAgentProjection(await input.handle.ledger.readAll()).tasks.get(input.taskId);
+    const events = await input.handle.ledger.readAll();
+    const currentTask = buildAgentProjection(events).tasks.get(input.taskId);
+    const handoffRecorded = hasRecordedSpecialistHandoff(events, input.taskId, input.runId);
     primaryError = currentTask?.status === "canceled"
       ? mountedConflict("Mounted sourced investigation was canceled before its effects completed.")
       : isStaleSourceAuthorityError(error)
         ? new MountedResidentTaskError(
             409,
-            "Mounted sourced investigation stopped before recording a handoff; queue a new sourced investigation task.",
-            ["queue-a-new-sourced-investigation-task"],
+            handoffRecorded
+              ? "Mounted sourced investigation handoff was recorded, but final verification stopped because workspace or lease authority changed; inspect or recover the existing run before queuing another task."
+              : "Mounted sourced investigation stopped before recording a handoff; queue a new sourced investigation task.",
+            [handoffRecorded ? "inspect-existing-run" : "queue-a-new-sourced-investigation-task"],
             "stale-source",
             error instanceof Error && error.message.length > 0 ? error.message : undefined
           )
@@ -2847,6 +2863,8 @@ async function runMountedAdvisoryTaskInternal(
     const outputInvalid = !providerFailed && events.some((event) =>
       event.type === "agent.specialist-run.failed" && event.payload.runId === input.runId &&
       event.payload.category === "model-output-invalid");
+    const handoffRecorded = !providerFailed && !outputInvalid &&
+      hasRecordedSpecialistHandoff(events, input.taskId, input.runId);
     const repairAttempted = events.some((event) =>
       event.type === "agent.model-invocation.requested" && event.payload.runId === input.runId &&
       event.payload.invocationId.endsWith("_repair"));
@@ -2857,16 +2875,21 @@ async function runMountedAdvisoryTaskInternal(
       ? `The ${advisoryLabel} model call failed before a handoff was recorded; queue a new ${advisoryLabel} task to try again.`
       : outputInvalid
         ? `The ${advisoryLabel} model output failed validation${repairAttempted ? " after one repair turn" : ""}; inspect the model output and queue a new ${advisoryLabel} task.`
-        : `Mounted ${advisoryLabel} run stopped before recording a handoff; queue a new ${advisoryLabel} task.`;
-    await failMountedAdvisoryLiveAttempt({
-      handle: input.handle,
-      now: operationNow,
-      runId: input.runId,
-      category,
-      reason
-    }).catch(() => undefined);
+        : handoffRecorded
+          ? `Mounted ${advisoryLabel} handoff was recorded, but final verification stopped because workspace or lease authority changed; inspect or recover the existing ${advisoryLabel} run before queuing another task.`
+          : `Mounted ${advisoryLabel} run stopped before recording a handoff; queue a new ${advisoryLabel} task.`;
+    const repairAction = handoffRecorded ? "inspect-existing-run" : allowedFailureAction(category);
+    if (!handoffRecorded) {
+      await failMountedAdvisoryLiveAttempt({
+        handle: input.handle,
+        now: operationNow,
+        runId: input.runId,
+        category,
+        reason
+      }).catch(() => undefined);
+    }
     if (providerFailed || outputInvalid) {
-      throw new MountedResidentTaskError(409, reason, [allowedFailureAction(category)], category);
+      throw new MountedResidentTaskError(409, reason, [repairAction], category);
     }
     if (error instanceof ResidentSourcedInvestigationLeaseUnavailableError) {
       throw error;
@@ -2886,7 +2909,7 @@ async function runMountedAdvisoryTaskInternal(
     throw new MountedResidentTaskError(
       409,
       reason,
-      [allowedFailureAction(category)],
+      [repairAction],
       category,
       error instanceof Error && error.message.length > 0 ? error.message : undefined
     );

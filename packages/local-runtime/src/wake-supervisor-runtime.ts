@@ -430,12 +430,10 @@ export function createResidentSupervisionRuntime(
           if (pausePending || activeCycle || durable.mode === "paused") {
             throw new Error("Resident supervision is not available for sourced investigation.");
           }
-          const operationTimestamp = input.now();
-          const operationNow = () => operationTimestamp;
           activeCycle = true;
           activeTaskId = task.taskId;
           const cycle = execution.execute(task, async () => {
-            const issued = wakeRuntime ?? await issueWakeRuntime(`sourced_${task.runId}`, operationNow);
+            const issued = wakeRuntime ?? await issueWakeRuntime(`sourced_${task.runId}`);
             if (wakeStatus === undefined) {
               try {
                 const started = await issued.supervision.start();
