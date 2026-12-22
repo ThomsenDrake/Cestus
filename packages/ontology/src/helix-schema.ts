@@ -1,6 +1,8 @@
 import {
   EndpointAllowlist,
+  WATERMARK_NODE_LABEL,
   type EndpointAllowlistRule,
+  type RangeIndexSpec,
   type StableKeyEqualityIndexSpec
 } from "../../helix-contrib/src/index.js";
 import { investigativeProjectionLabel } from "./helix-bridge.js";
@@ -46,7 +48,7 @@ export const CESTUS_HELIX_ALLOWLIST = new EndpointAllowlist(rules);
 
 /**
  * Non-unique `stableKey` equality indexes installed by the default projection.
- * Sixteen node labels and eight edge labels. Unique edge indexes are omitted:
+ * Seventeen node labels and eight edge labels. Unique edge indexes are omitted:
  * the first one upgrades Helix storage. Lookups on any other label still scan
  * and return the same rows.
  */
@@ -59,7 +61,8 @@ const stableKeyNodeLabels = [
   "Passage",
   "Assertion",
   "Mention",
-  investigativeProjectionLabel
+  investigativeProjectionLabel,
+  WATERMARK_NODE_LABEL
 ] as const;
 
 const stableKeyEdgeLabels = [
@@ -76,4 +79,15 @@ const stableKeyEdgeLabels = [
 export const CESTUS_STABLE_KEY_EQUALITY_INDEXES: readonly StableKeyEqualityIndexSpec[] = Object.freeze([
   ...stableKeyNodeLabels.map((label) => Object.freeze({ kind: "node" as const, label })),
   ...stableKeyEdgeLabels.map((label) => Object.freeze({ kind: "edge" as const, label }))
+]);
+
+export const CESTUS_WATERMARK_REVISION_RANGE_INDEX: RangeIndexSpec = Object.freeze({
+  kind: "node",
+  label: WATERMARK_NODE_LABEL,
+  property: "revision",
+  direction: "desc"
+});
+
+export const CESTUS_RANGE_INDEXES: readonly RangeIndexSpec[] = Object.freeze([
+  CESTUS_WATERMARK_REVISION_RANGE_INDEX
 ]);

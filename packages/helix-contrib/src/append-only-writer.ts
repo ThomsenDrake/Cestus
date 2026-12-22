@@ -30,6 +30,12 @@ import {
   type StableKeyEqualityIndexSpec
 } from "./equality-index.js";
 import {
+  isUnsupportedRangeQueryError,
+  normalizeRangeIndexSpecs,
+  type NormalizedRangeIndexSpec,
+  type RangeIndexSpec
+} from "./range-index.js";
+import {
   normalizeNodeTextIndexSpecs,
   type NodeTextIndexSpec
 } from "./text-index.js";
@@ -45,12 +51,19 @@ export const PROVENANCE_PROPERTY_KEYS = Object.freeze([
 ] as const);
 
 export const WATERMARK_NODE_LABEL = "_AppendOnlyWatermark";
+export const DEFAULT_WATERMARK_AUDIT_TAIL = 5;
 export const REPLAY_CHUNK_MAX_ENTRIES = 1024;
 export const REPLAY_CHUNK_MAX_BYTES = 768 * 1024;
 const REPLAY_CHUNK_ENTRY_OVERHEAD_BYTES = 512;
 
 export interface RebuildOptions {
   readonly recreateEqualityIndexes?: boolean;
+  readonly recreateRangeIndexes?: boolean;
+}
+
+export interface PruneWatermarksResult {
+  readonly pruned: boolean;
+  readonly cutoffRevision?: number;
 }
 
 export interface DropDerivedElementsInput {
@@ -149,6 +162,7 @@ export interface AppendOnlyHelixWriterOptions {
   readonly allowlist: EndpointAllowlist | readonly EndpointAllowlistRule[];
   readonly textIndexes?: readonly NodeTextIndexSpec[];
   readonly equalityIndexes?: readonly StableKeyEqualityIndexSpec[];
+  readonly rangeIndexes?: readonly RangeIndexSpec[];
 }
 
 export class AppendOnlyHelixWriter {
@@ -158,6 +172,7 @@ export class AppendOnlyHelixWriter {
   private readonly allowlist: EndpointAllowlist;
   private readonly textIndexes: readonly NodeTextIndexSpec[];
   private readonly equalityIndexes: readonly StableKeyEqualityIndexSpec[];
+  private readonly rangeIndexes: readonly NormalizedRangeIndexSpec[];
 
   constructor(options: AppendOnlyHelixWriterOptions) {
     if (options.databaseName.trim().length === 0) {
@@ -172,6 +187,7 @@ export class AppendOnlyHelixWriter {
         : new EndpointAllowlist(options.allowlist);
     this.textIndexes = normalizeNodeTextIndexSpecs(options.textIndexes ?? []);
     this.equalityIndexes = normalizeStableKeyEqualityIndexSpecs(options.equalityIndexes ?? []);
+    this.rangeIndexes = normalizeRangeIndexSpecs(options.rangeIndexes ?? []);
   }
 
   healthCheck(): Promise<HelixHealthStatus> {
@@ -330,8 +346,69 @@ export class AppendOnlyHelixWriter {
   }
 
   async readLatestWatermark(): Promise<StoredWatermarkRecord | undefined> {
-    const nodes = await this.transport.findNodesByLabel(this.databaseName, WATERMARK_NODE_LABEL);
+    const nodes = await this.readTopWatermarkNodes(2);
     return latestStoredWatermark(nodes);
+  }
+
+  async pruneSupersededWatermarks(
+    committedRevision: number,
+    keepLatest = DEFAULT_WATERMARK_AUDIT_TAIL
+  ): Promise<PruneWatermarksResult> {
+    this.transport.assertWritePreconditions();
+    if (!Number.isSafeInteger(committedRevision) || committedRevision < 0) {
+      throw new HelixAppendOnlyError("Watermark prune committedRevision must be a non-negative safe integer.");
+    }
+    if (!Number.isSafeInteger(keepLatest) || keepLatest < 1) {
+      throw new HelixAppendOnlyError("Watermark prune keepLatest must be a positive safe integer.");
+    }
+    if (!this.transport.dropWatermarksBelowRevision) {
+      return Object.freeze({ pruned: false });
+    }
+    const topNodes = await this.readTopWatermarkNodes(keepLatest + 1);
+    const head = latestStoredWatermark(topNodes);
+    if (head === undefined || head.revision < committedRevision) {
+      throw new HelixAppendOnlyError(
+        `Refusing to prune watermarks before revision ${committedRevision} is durably committed.`
+      );
+    }
+    if (topNodes.length <= keepLatest) {
+      return Object.freeze({ pruned: false });
+    }
+    const distinctRevisions = [...new Set(
+      topNodes
+        .map((node) => acceptableWatermark(node)?.revision)
+        .filter((revision): revision is number => revision !== undefined && revision <= head.revision)
+    )].sort((left, right) => right - left);
+    if (distinctRevisions.length < keepLatest) {
+      return Object.freeze({ pruned: false });
+    }
+    const cutoffRevision = Math.min(distinctRevisions[keepLatest - 1]!, committedRevision);
+    if (cutoffRevision <= 0) {
+      return Object.freeze({ pruned: false });
+    }
+    await this.transport.dropWatermarksBelowRevision(this.databaseName, cutoffRevision);
+    return Object.freeze({ pruned: true, cutoffRevision });
+  }
+
+  private async readTopWatermarkNodes(limit: number): Promise<readonly StoredHelixNode[]> {
+    if (this.transport.findNodesByRange) {
+      try {
+        return await this.transport.findNodesByRange({
+          label: WATERMARK_NODE_LABEL,
+          databaseName: this.databaseName,
+          property: "revision",
+          gte: 0,
+          order: "desc",
+          limit,
+          binding: "nodes"
+        });
+      } catch (error) {
+        if (!isUnsupportedRangeQueryError(error)) {
+          throw error;
+        }
+      }
+    }
+    return this.transport.findNodesByLabel(this.databaseName, WATERMARK_NODE_LABEL);
   }
 
   drop(_label?: string, _stableKey?: string): never {
@@ -472,6 +549,11 @@ export class AppendOnlyHelixWriter {
       await this.recreateEqualityIndexes();
     } else {
       await this.ensureEqualityIndexes();
+    }
+    if (options?.recreateRangeIndexes) {
+      await this.recreateRangeIndexes();
+    } else {
+      await this.ensureRangeIndexes();
     }
     await this.recreateTextIndexes();
 
@@ -721,6 +803,18 @@ export class AppendOnlyHelixWriter {
     if (this.equalityIndexes.length === 0) return;
     this.transport.assertWritePreconditions();
     for (const spec of this.equalityIndexes) await this.transport.recreateStableKeyEqualityIndex(spec);
+  }
+
+  async ensureRangeIndexes(): Promise<void> {
+    if (this.rangeIndexes.length === 0 || !this.transport.ensureRangeIndex) return;
+    this.transport.assertWritePreconditions();
+    for (const spec of this.rangeIndexes) await this.transport.ensureRangeIndex(spec);
+  }
+
+  async recreateRangeIndexes(): Promise<void> {
+    if (this.rangeIndexes.length === 0 || !this.transport.recreateRangeIndex) return;
+    this.transport.assertWritePreconditions();
+    for (const spec of this.rangeIndexes) await this.transport.recreateRangeIndex(spec);
   }
 
   async ensureTextIndexes(): Promise<void> {

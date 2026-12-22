@@ -5,6 +5,7 @@ export {
 } from "./allowlist.js";
 export {
   AppendOnlyHelixWriter,
+  DEFAULT_WATERMARK_AUDIT_TAIL,
   HelixAppendOnlyError,
   HelixWatermarkReadError,
   PROVENANCE_PROPERTY_KEYS,
@@ -19,6 +20,7 @@ export {
   type AppendWriteResult,
   type DropDerivedElementsInput,
   type DropDerivedElementsResult,
+  type PruneWatermarksResult,
   type RebuildFingerprint,
   type RebuildOptions,
   type ReplayLogEntry,
@@ -81,6 +83,7 @@ export {
   buildRangePaginationBatch,
   createRangeIndex,
   dropRangeIndex,
+  isUnsupportedRangeQueryError,
   normalizeRangeIndexSpecs,
   queryEdgeRangePage,
   queryNodeRangePage,
