@@ -93,5 +93,22 @@ describe("FileBlobStore", () => {
     const store = new FileBlobStore(dir);
 
     await expect(store.get(contentHash as `sha256:${string}`)).rejects.toThrow("Invalid blob content hash");
+    await expect(store.verify(contentHash as `sha256:${string}`)).rejects.toThrow("Invalid blob content hash");
+  });
+
+  it("verifies small and multi-chunk blobs in place and fails closed on missing or tampered blobs", async () => {
+    const store = new FileBlobStore(dir);
+    const large = Buffer.alloc(1_500_000, 0x6b);
+    const saved = await store.put(large);
+
+    await expect(store.verify(saved.contentHash)).resolves.toEqual({
+      contentHash: saved.contentHash,
+      sizeBytes: large.byteLength
+    });
+
+    await expect(store.verify(`sha256:${"a".repeat(64)}`)).rejects.toMatchObject({ code: "ENOENT" });
+
+    writeFileSync(saved.path, Buffer.alloc(large.byteLength, 0x6c));
+    await expect(store.verify(saved.contentHash)).rejects.toThrow(/hash mismatch/i);
   });
 });

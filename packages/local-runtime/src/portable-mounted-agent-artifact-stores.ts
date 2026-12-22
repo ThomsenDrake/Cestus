@@ -232,6 +232,7 @@ interface CursorState {
   prelude: DispatchPreludeCursor;
   lastRelevantEventId: string | undefined;
   readonly handoffEventIds: string[];
+  readonly sourceBlobHashes: Set<string>;
   earlyWitnessPreflightState: "available" | "active" | "used";
   burned: boolean;
 }
@@ -283,6 +284,7 @@ export function createPortableMountedAgentArtifactStoreProducer(
           prelude: Object.freeze({}),
           lastRelevantEventId: undefined,
           handoffEventIds: [],
+          sourceBlobHashes: new Set(),
           earlyWitnessPreflightState: "available",
           burned: false
         };
@@ -290,14 +292,17 @@ export function createPortableMountedAgentArtifactStoreProducer(
         await inspectCursor(createdCursor);
 
         const remounted = remountCurrent(createdCursor.origin);
+        const sourceBlobStore = new FileBlobStore(remounted.paths.blobRoot);
         const materialStore = createCursorBoundStore(
           createdCursor,
           new FileBlobStore(join(remounted.paths.derivativeRoot, "specialist-handoff-material")),
+          sourceBlobStore,
           true
         );
         const manifestStore = createCursorBoundStore(
           createdCursor,
-          new FileBlobStore(join(remounted.paths.derivativeRoot, "specialist-handoff-manifest"))
+          new FileBlobStore(join(remounted.paths.derivativeRoot, "specialist-handoff-manifest")),
+          sourceBlobStore
         );
         if (materialStore === manifestStore) throw authorityError();
 
@@ -723,6 +728,8 @@ async function inspectCursor(cursor: CursorState): Promise<void> {
       cursor.prelude = initial.prelude;
       cursor.lastRelevantEventId = initial.lastRelevantEventId;
       cursor.handoffEventIds.push(...initial.handoffEventIds);
+      cursor.sourceBlobHashes.clear();
+      collectSourceBlobHashes(events, cursor.sourceBlobHashes);
       cursor.accepted = encoded;
       return;
     }
@@ -836,6 +843,7 @@ function remountCurrent(origin: CapturedOrigin) {
 function createCursorBoundStore(
   cursor: CursorState,
   store: FileBlobStore,
+  sourceBlobStore: FileBlobStore,
   requiresFinalOutputAuthority = false
 ): SpecialistHandoffManifestStore {
   return Object.freeze({
@@ -848,9 +856,62 @@ function createCursorBoundStore(
       return Object.freeze({ contentHash: stored.contentHash, sizeBytes: stored.sizeBytes });
     },
     async get(contentHash: `sha256:${string}`) {
-      return await inspectAround(cursor, async () => await store.get(contentHash));
+      return await inspectAround(cursor, async () => await getStoreOrSourceBlob(store, sourceBlobStore, cursor, contentHash));
+    },
+    async verifyArtifacts(contentHashes: readonly `sha256:${string}`[]) {
+      await inspectAround(cursor, async () => {
+        for (const contentHash of new Set(contentHashes)) {
+          await verifyStoreOrSourceBlob(store, sourceBlobStore, cursor, contentHash);
+        }
+      });
     }
   });
+}
+
+function collectSourceBlobHashes(events: readonly NormalizedJson[], target: Set<string>): void {
+  for (const event of events) {
+    const record = normalizedOwnDataRecord(event);
+    if (record.type !== "evidence.ingested") continue;
+    const payload = normalizedOwnDataRecord(record.payload);
+    if (isHash(payload.contentHash)) {
+      target.add(payload.contentHash);
+    }
+  }
+}
+
+async function getStoreOrSourceBlob(
+  primaryStore: FileBlobStore,
+  sourceBlobStore: FileBlobStore,
+  cursor: CursorState,
+  contentHash: `sha256:${string}`
+): Promise<Buffer> {
+  try {
+    return await primaryStore.get(contentHash);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException | undefined)?.code !== "ENOENT" ||
+      !cursor.sourceBlobHashes.has(contentHash)) {
+      throw error;
+    }
+  }
+  return await sourceBlobStore.get(contentHash);
+}
+
+async function verifyStoreOrSourceBlob(
+  primaryStore: FileBlobStore,
+  sourceBlobStore: FileBlobStore,
+  cursor: CursorState,
+  contentHash: `sha256:${string}`
+): Promise<void> {
+  try {
+    await primaryStore.verify(contentHash);
+    return;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException | undefined)?.code !== "ENOENT" ||
+      !cursor.sourceBlobHashes.has(contentHash)) {
+      throw error;
+    }
+  }
+  await sourceBlobStore.verify(contentHash);
 }
 
 async function inspectAround<T>(
@@ -889,6 +950,17 @@ function assertFinalOutputMaterialWriteAuthority(cursor: CursorState, content: B
 }
 
 function isCanonicalFinalOutputMaterial(content: Buffer): boolean {
+  let index = 0;
+  while (index < content.byteLength) {
+    const byte = content[index]!;
+    if (byte === 0x20 || byte === 0x09 || byte === 0x0a || byte === 0x0d) {
+      index += 1;
+      continue;
+    }
+    if (byte !== 0x7b) return false;
+    break;
+  }
+  if (index >= content.byteLength) return false;
   try {
     parseSpecialistHandoffMaterial(JSON.parse(content.toString("utf8")));
     return true;

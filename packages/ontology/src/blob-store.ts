@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
-import { closeSync, fstatSync, mkdirSync, openSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 const contentHashPattern = /^sha256:[a-f0-9]{64}$/;
+const verifyChunkBytes = 1024 * 1024;
 
 function writePrivateBlob(path: string, content: Buffer) {
   const fd = openSync(path, "wx", 0o600);
@@ -78,5 +79,35 @@ export class FileBlobStore {
     }
 
     return content;
+  }
+
+  async verify(contentHash: `sha256:${string}`): Promise<{ readonly contentHash: `sha256:${string}`; readonly sizeBytes: number }> {
+    if (!contentHashPattern.test(contentHash)) {
+      throw new Error("Invalid blob content hash");
+    }
+
+    const digest = contentHash.replace("sha256:", "");
+    const path = join(this.rootDir, "sha256", digest.slice(0, 2), digest);
+    const fd = openSync(path, "r");
+    const hash = createHash("sha256");
+    let sizeBytes = 0;
+    try {
+      const chunk = Buffer.allocUnsafe(verifyChunkBytes);
+      while (true) {
+        const bytesRead = readSync(fd, chunk, 0, chunk.byteLength, null);
+        if (bytesRead === 0) break;
+        sizeBytes += bytesRead;
+        hash.update(bytesRead === chunk.byteLength ? chunk : chunk.subarray(0, bytesRead));
+      }
+    } finally {
+      closeSync(fd);
+    }
+
+    const actual = hash.digest("hex");
+    if (actual !== digest) {
+      throw new Error(`Blob hash mismatch for ${contentHash}`);
+    }
+
+    return { contentHash, sizeBytes };
   }
 }

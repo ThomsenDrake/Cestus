@@ -387,6 +387,10 @@ async function copyMissingEvidenceTriageHandoffReference(
   label: string
 ): Promise<void> {
   try {
+    if (typeof target.verifyArtifacts === "function") {
+      await target.verifyArtifacts([contentHash]);
+      return;
+    }
     const existing = await target.get(contentHash);
     if (!Buffer.isBuffer(existing) || hashBytes(existing) !== contentHash) {
       throw new Error(`Evidence triage durable handoff ${label} readback failed.`);

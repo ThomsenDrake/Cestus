@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -891,6 +891,67 @@ describe("portable mounted agent artifact stores", () => {
       expect(observed.value).toBe(0);
       expect(storeIo).toBe(0);
     }
+  });
+
+  it("resolves ledger-bound source blobs read-only from canonical blobs without duplicating and fails closed on tamper or un-ingested hashes", async () => {
+    const fixture = authorityFixture();
+    const mounted = fixture.handle.mountedWorkspace!;
+    const sourceBlobs = new FileBlobStore(mounted.paths.blobRoot);
+    const ingestedBytes = Buffer.from("canonical-ingested-source-blob-bytes", "utf8");
+    const uningestedBytes = Buffer.from("un-ingested-blob-bytes", "utf8");
+    const ingestedStored = await sourceBlobs.put(ingestedBytes);
+    const uningestedStored = await sourceBlobs.put(uningestedBytes);
+
+    const events: KnowledgeEvent[] = [{
+      id: "evt_evidence_ingested_portable_handoff",
+      type: "evidence.ingested",
+      version: 1,
+      streamId: "evidence_ev_portable_source_001",
+      sequence: 1,
+      context: eventContext(),
+      payload: {
+        evidenceId: "ev_portable_source_001",
+        source: { kind: "file", label: "source.pdf" },
+        contentHash: ingestedStored.contentHash,
+        mediaType: "application/pdf",
+        sizeBytes: ingestedStored.sizeBytes
+      }
+    } as KnowledgeEvent];
+    Object.defineProperty(fixture.handle.ledger, "readAll", {
+      configurable: true,
+      value: async () => events.map((event) => structuredClone(event))
+    });
+
+    const { result } = await issuedBinding(fixture);
+    const materialDir = join(mounted.paths.derivativeRoot, "specialist-handoff-material");
+    const manifestDir = join(mounted.paths.derivativeRoot, "specialist-handoff-manifest");
+
+    expect(await result.binding.materialStore.get(ingestedStored.contentHash)).toEqual(ingestedBytes);
+    expect(await result.binding.manifestStore.get(ingestedStored.contentHash)).toEqual(ingestedBytes);
+    await expect(result.binding.materialStore.verifyArtifacts!([ingestedStored.contentHash])).resolves.toBeUndefined();
+    await expect(result.binding.manifestStore.verifyArtifacts!([ingestedStored.contentHash])).resolves.toBeUndefined();
+    expect(existsSync(materialDir)).toBe(false);
+    expect(existsSync(manifestDir)).toBe(false);
+
+    await expect(result.binding.materialStore.get(uningestedStored.contentHash)).rejects.toThrow("Mounted handoff artifact store operation failed.");
+    await expect(result.binding.manifestStore.verifyArtifacts!([uningestedStored.contentHash])).rejects.toThrow("Mounted handoff artifact store operation failed.");
+
+    const handoffOnlyBytes = Buffer.from("handoff-only-material-artifact", "utf8");
+    const handoffOnlyStored = await result.binding.materialStore.put(handoffOnlyBytes);
+    await expect(result.binding.materialStore.verifyArtifacts!([handoffOnlyStored.contentHash])).resolves.toBeUndefined();
+    await expect(result.binding.manifestStore.get(handoffOnlyStored.contentHash)).rejects.toThrow("Mounted handoff artifact store operation failed.");
+    await expect(result.binding.manifestStore.verifyArtifacts!([handoffOnlyStored.contentHash])).rejects.toThrow("Mounted handoff artifact store operation failed.");
+
+    const digest = ingestedStored.contentHash.slice("sha256:".length);
+    const tamperedMaterialDir = join(materialDir, "sha256", digest.slice(0, 2));
+    mkdirSync(tamperedMaterialDir, { recursive: true });
+    writeFileSync(join(tamperedMaterialDir, digest), Buffer.from("tampered-material-copy", "utf8"));
+    await expect(result.binding.materialStore.get(ingestedStored.contentHash)).rejects.toThrow("Mounted handoff artifact store operation failed.");
+    await expect(result.binding.materialStore.verifyArtifacts!([ingestedStored.contentHash])).rejects.toThrow("Mounted handoff artifact store operation failed.");
+
+    writeFileSync(ingestedStored.path, Buffer.from("tampered-canonical-source-blob-bytes", "utf8"));
+    await expect(result.binding.manifestStore.get(ingestedStored.contentHash)).rejects.toThrow("Mounted handoff artifact store operation failed.");
+    await expect(result.binding.manifestStore.verifyArtifacts!([ingestedStored.contentHash])).rejects.toThrow("Mounted handoff artifact store operation failed.");
   });
 });
 
