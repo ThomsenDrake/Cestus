@@ -1117,7 +1117,11 @@ describe("production specialist prompt registrations", () => {
       "We accepted no assertion and recorded no relationship.",
       "This run did not consume a legal gate and cleared no lock.",
       "This run cleared no lock and filed no legal escalation.",
-      "This run cleared no lock, and the agency denied the fee waiver."
+      "This run cleared no lock, and the agency denied the fee waiver.",
+      "No governance lock was cleared, but the agency described the fee as mandatory, which is false.",
+      "This run sent no public records request because the agency denied the fee waiver.",
+      "This run cleared no lock because the agency denied the fee waiver.",
+      "This run cleared no lock while the agency disputed the fee."
     ]) {
       expect(prr(denial).runType, denial).toBe("prr-negotiation");
     }
@@ -1145,6 +1149,12 @@ describe("production specialist prompt registrations", () => {
       "This run sent no public records request, which is false.",
       "This run sent no public records request and sent the response.",
       "This run sent no public records request and the response.",
+      "This run sent no public records request but emailed a revised response.",
+      "This run sent no public records request but emailed two revised responses.",
+      "This run sent no public records request, except the revised response.",
+      "This run cleared no lock, except the legal lock.",
+      "This run cleared no lock, unless the legal lock.",
+      "This run cleared no lock, and the legal lock.",
       "This run recorded no relationship, which is false.",
       "did not clear no lock",
       "This run did not clear no lock.",
