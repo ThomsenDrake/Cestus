@@ -1,7 +1,7 @@
 import type { ContentHash } from "../../helix-contrib/src/index.js";
 import { FileBlobStore } from "../../ontology/src/blob-store.js";
 import type { KnowledgeEvent } from "../../ontology/src/contracts.js";
-import { extractionArtifactSchema, extractionMediaType } from "../../ontology/src/extraction-contracts.js";
+import { extractionMediaType } from "../../ontology/src/extraction-contracts.js";
 import {
   isWithheldModelInputDocumentText,
   isWithheldModelInputPassageText,
@@ -13,6 +13,10 @@ import {
   normalizedTextContentHash,
   textContentHash
 } from "../../ontology/src/model-input-restriction.js";
+import {
+  createVerifiedExtractionCache,
+  type VerifiedExtractionCache
+} from "../../ontology/src/verified-extraction-cache.js";
 
 interface ExtractionContentHashes {
   readonly textHashes: ReadonlySet<string>;
@@ -22,10 +26,13 @@ interface ExtractionContentHashes {
 
 export interface MountedModelInputRestrictionCache {
   readonly extractionHashes: Map<string, Promise<ExtractionContentHashes | undefined>>;
+  readonly verifiedExtractions: VerifiedExtractionCache;
 }
 
-export function createMountedModelInputRestrictionCache(): MountedModelInputRestrictionCache {
-  return { extractionHashes: new Map() };
+export function createMountedModelInputRestrictionCache(
+  verifiedExtractions: VerifiedExtractionCache = createVerifiedExtractionCache()
+): MountedModelInputRestrictionCache {
+  return { extractionHashes: new Map(), verifiedExtractions };
 }
 
 export interface MountedModelInputRestriction {
@@ -89,17 +96,14 @@ export async function mountedModelInputRestriction(input: {
   const store = new FileBlobStore(input.derivativeRoot);
   const cache = input.cache ?? createMountedModelInputRestrictionCache();
   await input.revalidate?.();
+  let readUncached = false;
 
   const readHashes = async (outputHash: string): Promise<ExtractionContentHashes | undefined> => {
     const key = `${input.derivativeRoot}\0${outputHash}`;
     let pending = cache.extractionHashes.get(key);
     if (pending === undefined) {
-      pending = (async () => {
-        await input.revalidate?.();
-        const hashes = await readExtractionContentHashes(store, outputHash as ContentHash);
-        await input.revalidate?.();
-        return hashes;
-      })();
+      readUncached = true;
+      pending = readExtractionContentHashes(store, outputHash as ContentHash, cache.verifiedExtractions);
       cache.extractionHashes.set(key, pending);
     }
     const result = await pending;
@@ -134,6 +138,10 @@ export async function mountedModelInputRestriction(input: {
     evidenceTextHashes.set(evidenceId, textSet);
     evidenceSegmentHashes.set(evidenceId, combinedSegments);
     evidenceSegmentSets.set(evidenceId, extractionSegmentSets);
+  }
+
+  if (readUncached) {
+    await input.revalidate?.();
   }
 
   const withheld = modelInputWithheldEvidenceIds(input.events, input.evidenceIds, {
@@ -208,19 +216,15 @@ function buildRestrictionResult(
 
 async function readExtractionContentHashes(
   store: FileBlobStore,
-  outputHash: ContentHash
+  outputHash: ContentHash,
+  verifiedExtractions: VerifiedExtractionCache
 ): Promise<ExtractionContentHashes | undefined> {
-  const bytes = await store.get(outputHash).catch(() => undefined);
-  if (bytes === undefined) return undefined;
-  let json: unknown;
-  try {
-    json = JSON.parse(bytes.toString("utf8"));
-  } catch {
-    return undefined;
-  }
-  const parsed = extractionArtifactSchema.safeParse(json);
-  if (!parsed.success) return undefined;
-  const artifact = parsed.data;
+  const entry = await verifiedExtractions.getExtraction(
+    outputHash,
+    (hash) => store.get(hash)
+  ).catch(() => undefined);
+  if (entry === undefined) return undefined;
+  const artifact = entry.artifact;
   const textHashes = new Set<string>();
   const normalizedWhole = normalizedTextContentHash(artifact.text);
   if (normalizedWhole !== undefined) {

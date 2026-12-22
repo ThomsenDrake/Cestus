@@ -4,7 +4,12 @@ import {
   bindCorpusRead,
   bindDeterministicFeeAudit,
   corpusFromPacks,
-  withStatutoryAuditSignals
+  corpusMaxPerDocumentQueries,
+  corpusPassagesContextPackId,
+  parseCorpusPassagesPayload,
+  registerCorpusPassagesContextPack,
+  withStatutoryAuditSignals,
+  type CorpusPassageBatchQuery
 } from "../src/investigative-specialist-tools.js";
 import {
   createContextPackRegistry,
@@ -97,6 +102,216 @@ describe("resident corpus read and statutory audit prompt", () => {
     expect(corpus?.correspondence.map((round) => round.occurredOn).sort()).toEqual(["2026-06-01", "2026-06-20"]);
     expect(corpus?.asOf).toBe("2026-06-20");
     expect(corpus?.correspondence.every((round) => round.posture === undefined)).toBe(true);
+  });
+
+  it("keeps full per-doc recall at 42 docs and bounds per-doc query fan-out at 100+ docs", async () => {
+    const hashFor = (n: number) => `sha256:${String(n).padStart(64, "0")}` as `sha256:${string}`;
+    const makeItems = (count: number) =>
+      Array.from({ length: count }, (_, idx) => ({
+        evidenceId: `ev_doc_${String(idx).padStart(3, "0")}`,
+        ingestionEventId: `evt_doc_${idx}`,
+        sourceLabel: `synthetic-memo-${idx}.pdf`,
+        contentHash: hashFor(idx + 1),
+        safeNarrative: `Synthetic summary for memo ${idx}`
+      }));
+
+    const registerPack = (
+      registry: ReturnType<typeof createContextPackRegistry>,
+      contextPackId: string,
+      payload: AgentContextPackJsonValue,
+      sourceEventIds: readonly string[]
+    ) => {
+      const parser = (value: AgentContextPackJsonValue) => value;
+      Object.defineProperty(parser, "cestusContextPackParserId", { value: contextPackId });
+      registerContextPackPayloadParserAuthority(parser);
+      registry.register({
+        descriptor: {
+          contextPackId,
+          version: 1,
+          label: contextPackId,
+          maxBytes: 262_144,
+          requiredProvenanceKinds: ["event"],
+          redactionPolicy: "safe-summary-only",
+          sourceProjection: "synthetic-evidence"
+        },
+        parsePayload: parser,
+        build: () => ({
+          contextPackId,
+          version: 1,
+          generatedAt: now(),
+          payload,
+          safeSummary: contextPackId,
+          provenanceRefs: sourceEventIds.map((eventId) => `event:${eventId}`),
+          sourceEventIds: [...sourceEventIds],
+          sizeBudgetBytes: 262_144
+        })
+      });
+    };
+
+    const makeIngestEvents = (items: ReturnType<typeof makeItems>) =>
+      items.map((item, idx) => ({
+        id: item.ingestionEventId,
+        type: "evidence.ingested" as const,
+        version: 1 as const,
+        streamId: item.evidenceId,
+        sequence: idx + 1,
+        context: {
+          occurredAt: now(),
+          actor: { kind: "human" as const, id: "op_1", label: "Operator" },
+          correlationId: `corr_${idx}`,
+          coreVersion: "0.1.0",
+          packVersions: { core: "0.1.0" }
+        },
+        payload: {
+          evidenceId: item.evidenceId,
+          source: { kind: "file" as const, label: item.sourceLabel },
+          contentHash: item.contentHash,
+          mediaType: "application/pdf",
+          sizeBytes: 120
+        }
+      }));
+
+    const runWithDocCount = async (count: number) => {
+      const seenQueries: CorpusPassageBatchQuery[] = [];
+      const registry = createContextPackRegistry();
+      const items = makeItems(count);
+      const events = makeIngestEvents(items);
+      registerPack(registry, "evidence-summary.v1", { items } as unknown as AgentContextPackJsonValue, items.map((item) => item.ingestionEventId));
+      registerPack(registry, "accepted-graph-projection.v1", { entities: [], relationships: [], facts: [], occurrences: [] } as unknown as AgentContextPackJsonValue, [items[0]!.ingestionEventId]);
+      registerCorpusPassagesContextPack(registry, {
+        generatedAt: now(),
+        source: {
+          readEvents: async () => events,
+          searchPassagesBatch: async (queries) => {
+            seenQueries.push(...queries);
+            return queries.map((query, qIdx) => {
+              const target = query.evidenceId ?? items[qIdx % items.length]!.evidenceId;
+              const targetIndex = items.findIndex((item) => item.evidenceId === target);
+              return [{
+                passageId: `passage:${target}:parse:0`,
+                evidenceId: target,
+                contentHash: hashFor(targetIndex + 1),
+                locator: "page=1",
+                text: `Synthetic contract invoice record for ${target}`,
+                score: 2.5,
+                sourceEventIds: [`evt_doc_${targetIndex}`]
+              }];
+            });
+          }
+        }
+      });
+      const resolved = await registry.buildResolved(corpusPassagesContextPackId);
+      return { seenQueries, payload: parseCorpusPassagesPayload(resolved.payload) };
+    };
+
+    const run42 = await runWithDocCount(42);
+    const perDoc42 = run42.seenQueries.filter((q) => q.evidenceId !== undefined);
+    expect(perDoc42).toHaveLength(42);
+    expect(new Set(run42.payload.passages.map((p) => p.evidenceId)).size).toBeGreaterThanOrEqual(16);
+
+    const run100 = await runWithDocCount(100);
+    const perDoc100 = run100.seenQueries.filter((q) => q.evidenceId !== undefined);
+    const corpusWide100 = run100.seenQueries.filter((q) => q.evidenceId === undefined);
+    expect(perDoc100).toHaveLength(corpusMaxPerDocumentQueries);
+    expect(corpusWide100.length).toBeGreaterThan(0);
+    expect(run100.payload.passages.length).toBeGreaterThan(0);
+  });
+
+  it("batches direct text_search_nodes queries inside helixCorpusCandidates without full-label Passage scans", async () => {
+    const hash = `sha256:${"a".repeat(64)}` as `sha256:${string}`;
+    const items = Array.from({ length: 18 }, (_, idx) => ({
+      evidenceId: `ev_b_${String(idx).padStart(2, "0")}`,
+      ingestionEventId: `evt_b_${idx}`,
+      sourceLabel: `county-invoice-${idx}.pdf`,
+      contentHash: hash,
+      safeNarrative: `County invoice ${idx}`
+    }));
+    const events = items.map((item, idx) => ({
+      id: item.ingestionEventId,
+      type: "evidence.ingested" as const,
+      version: 1 as const,
+      streamId: item.evidenceId,
+      sequence: idx + 1,
+      context: {
+        occurredAt: now(),
+        actor: { kind: "human" as const, id: "op_1", label: "Operator" },
+        correlationId: `corr_b_${idx}`,
+        coreVersion: "0.1.0",
+        packVersions: { core: "0.1.0" }
+      },
+      payload: {
+        evidenceId: item.evidenceId,
+        source: { kind: "file" as const, label: item.sourceLabel },
+        contentHash: item.contentHash,
+        mediaType: "application/pdf",
+        sizeBytes: 120
+      }
+    }));
+    const client = createFixtureHelixReadClient(
+      items.map((item, idx) => ({
+        label: "Passage",
+        row: {
+          stableKey: `passage:${item.evidenceId}:parse:0`,
+          _db: "ws_batch_corpus",
+          text: `county invoice ${idx} detention agreement reconciliation`,
+          evidenceId: item.evidenceId,
+          extractionId: `parse_${idx}`,
+          contentHash: hash,
+          locator: "page=1"
+        }
+      }))
+    );
+    const registry = createContextPackRegistry();
+    for (const [contextPackId, payload] of [
+      ["evidence-summary.v1", { items } as unknown as AgentContextPackJsonValue],
+      ["accepted-graph-projection.v1", { entities: [], relationships: [], facts: [], occurrences: [] } as unknown as AgentContextPackJsonValue]
+    ] as const) {
+      const parser = (value: AgentContextPackJsonValue) => value;
+      Object.defineProperty(parser, "cestusContextPackParserId", { value: contextPackId });
+      registerContextPackPayloadParserAuthority(parser);
+      registry.register({
+        descriptor: {
+          contextPackId,
+          version: 1,
+          label: contextPackId,
+          maxBytes: 262_144,
+          requiredProvenanceKinds: ["event"],
+          redactionPolicy: "safe-summary-only",
+          sourceProjection: "synthetic-evidence"
+        },
+        parsePayload: parser,
+        build: () => ({
+          contextPackId,
+          version: 1,
+          generatedAt: now(),
+          payload,
+          safeSummary: contextPackId,
+          provenanceRefs: items.map((item) => `event:${item.ingestionEventId}`),
+          sourceEventIds: items.map((item) => item.ingestionEventId),
+          sizeBudgetBytes: 262_144
+        })
+      });
+    }
+    registerCorpusPassagesContextPack(registry, {
+      generatedAt: now(),
+      source: {
+        readEvents: async () => events,
+        databaseName: "ws_batch_corpus",
+        client
+      }
+    });
+    const resolved = await registry.buildResolved(corpusPassagesContextPackId);
+    const payload = parseCorpusPassagesPayload(resolved.payload);
+    expect(payload.passages.length).toBeGreaterThan(0);
+    const bm25Reads = client.reads.filter((read) => read.toQueryJson().includes("text_search_nodes"));
+    expect(bm25Reads.length).toBeGreaterThan(0);
+    expect(bm25Reads.length).toBeLessThanOrEqual(4);
+    for (const read of bm25Reads) {
+      const json = read.toQueryJson();
+      expect(json).toContain("text_search_nodes");
+      expect(json).not.toContain("nodes_where");
+      expect(json).not.toContain("is_in");
+    }
   });
 });
 

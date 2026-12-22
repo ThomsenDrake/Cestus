@@ -149,7 +149,7 @@ describe("untrusted specialist runner", () => {
         result0: "Passage", result1: "Date", snapshots: "ExtractionRecord" };
       const results = await Promise.all((query.read.returns as string[]).map(async binding => {
         calls.push(binding);
-        if (binding === "passages" || binding === "bridges") return [binding, []];
+        if (binding === "passages" || binding.startsWith("passages_") || binding === "bridges") return [binding, []];
         const label = labels[binding];
         if (!label) throw new Error(`Unexpected Helix binding: ${binding}`);
         const nodes = await transport.findNodesByLabel(databaseName, label);
@@ -663,21 +663,36 @@ describe("untrusted specialist runner", () => {
       client: {
         async executeRead<R>(batch: Parameters<HelixClient["executeRead"]>[0]): Promise<R> {
           const json = batch.toQueryJson();
-          const { query } = JSON.parse(json);
-          const binding = query.read.returns[0] as string;
+          const { query } = JSON.parse(json) as {
+            readonly query: {
+              readonly read: {
+                readonly returns: readonly string[];
+                readonly entries?: readonly { readonly query?: { readonly name?: string; readonly root?: unknown } }[];
+              };
+            };
+          };
+          const returns = query.read.returns;
+          const binding = returns[0]!;
           if (binding === "marker") markerReads += 1;
           if (binding === "documentaryGaps") return { documentaryGaps: [], producers: [] } as R;
-          if (binding === "passages" && json.includes("text_search_nodes")) {
-            passageSearchReads += 1;
-            const queryText = JSON.parse(`"${/"query_text":\{"value":\{"string":"((?:[^"\\]|\\.)*)"\}\}/.exec(json)?.[1] ?? ""}"`) as string;
-            const kMatch = /"k":\{"literal":(\d+)\}/.exec(json);
-            const k = kMatch === null ? 20 : Number(kMatch[1]);
-            const terms = queryText.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
-            const allowed = /"string_array":(\[[^\]]*\])/.exec(json);
-            const candidates = allowed === null ? undefined : JSON.parse(allowed[1]!) as string[];
+          if (returns.every(name => name === "passages" || name.startsWith("passages_")) && json.includes("text_search_nodes")) {
             const nodes = await transport.findNodesByLabel(databaseName, "Passage");
-            return {
-              passages: nodes
+            const entryByName = new Map(
+              (query.read.entries ?? []).flatMap((entry) =>
+                typeof entry.query?.name === "string" ? [[entry.query.name, entry.query.root] as const] : []
+              )
+            );
+            const output: Record<string, unknown> = {};
+            for (const name of returns) {
+              passageSearchReads += 1;
+              const entryJson = JSON.stringify(entryByName.get(name) ?? {});
+              const queryText = JSON.parse(`"${/"query_text":\{"value":\{"string":"((?:[^"\\]|\\.)*)"\}\}/.exec(entryJson)?.[1] ?? ""}"`) as string;
+              const kMatch = /"k":\{"literal":(\d+)\}/.exec(entryJson);
+              const k = kMatch === null ? 20 : Number(kMatch[1]);
+              const terms = queryText.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
+              const allowed = /"string_array":(\[[^\]]*\])/.exec(entryJson);
+              const candidates = allowed === null ? undefined : JSON.parse(allowed[1]!) as string[];
+              output[name] = nodes
                 .filter(node => candidates === undefined || candidates.includes(String(node.properties.extractionId)))
                 .map(node => ({
                   node,
@@ -693,8 +708,9 @@ describe("untrusted specialist runner", () => {
                   $score: score,
                   stableKey: node.stableKey,
                   ...node.properties
-                }))
-            } as R;
+                }));
+            }
+            return output as R;
           }
           const labels: Record<string, string> = { nodes: WATERMARK_NODE_LABEL, marker: "InvestigativeProjection", gaps: "Document" };
           if (labels[binding] === undefined) throw new Error(`Unexpected graph query ${binding}.`);
@@ -6849,25 +6865,46 @@ async function mountedPlannerCorpusFixture(options: {
   const searches: string[] = [];
   const graph: MountedSpecialistGraph = { databaseName, client: { async executeRead<R>(batch: Parameters<HelixClient["executeRead"]>[0]): Promise<R> {
     const json = batch.toQueryJson();
-    const { query } = JSON.parse(json);
-    const binding = query.read.returns[0] as string;
+    const { query } = JSON.parse(json) as {
+      readonly query: {
+        readonly read: {
+          readonly returns: readonly string[];
+          readonly entries?: readonly { readonly query?: { readonly name?: string; readonly root?: unknown } }[];
+        };
+      };
+    };
+    const returns = query.read.returns;
+    const binding = returns[0]!;
     if (binding === "documentaryGaps") return { documentaryGaps: [], producers: [] } as R;
-    if (binding === "passages" && json.includes("text_search_nodes")) {
-      const queryText = JSON.parse(`"${/"query_text":\{"value":\{"string":"((?:[^"\\]|\\.)*)"\}\}/.exec(json)?.[1] ?? ""}"`) as string;
-      searches.push(queryText);
-      if (options.titleSearchMisses === true && queryText === "Plan the mounted investigation") return { passages: [] } as R;
-      const terms = queryText.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
-      const allowed = /"string_array":(\[[^\]]*\])/.exec(json);
-      const candidates = allowed === null ? undefined : JSON.parse(allowed[1]!) as string[];
+    if (returns.every(name => name === "passages" || name.startsWith("passages_")) && json.includes("text_search_nodes")) {
       const nodes = change.current === "removed" ? [] : await transport.findNodesByLabel(databaseName, "Passage");
-      return { passages: nodes
-        .filter(node => candidates === undefined || candidates.includes(String(node.properties.extractionId)))
-        .map(node => ({ node, score: terms.filter(term => String(node.properties.text).toLowerCase().includes(term)).length }))
-        .filter(entry => entry.score > 0)
-        .map(({ node, score }) => ({
-          $id: node.stableKey, $label: node.label, $score: score, stableKey: node.stableKey, ...node.properties,
-          ...(change.current === "altered" ? { text: `${String(node.properties.text)} Amended.` } : {})
-        })) } as R;
+      const entryByName = new Map(
+        (query.read.entries ?? []).flatMap((entry) =>
+          typeof entry.query?.name === "string" ? [[entry.query.name, entry.query.root] as const] : []
+        )
+      );
+      const output: Record<string, unknown> = {};
+      for (const name of returns) {
+        const entryJson = JSON.stringify(entryByName.get(name) ?? {});
+        const queryText = JSON.parse(`"${/"query_text":\{"value":\{"string":"((?:[^"\\]|\\.)*)"\}\}/.exec(entryJson)?.[1] ?? ""}"`) as string;
+        searches.push(queryText);
+        if (options.titleSearchMisses === true && queryText === "Plan the mounted investigation") {
+          output[name] = [];
+          continue;
+        }
+        const terms = queryText.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
+        const allowed = /"string_array":(\[[^\]]*\])/.exec(entryJson);
+        const candidates = allowed === null ? undefined : JSON.parse(allowed[1]!) as string[];
+        output[name] = nodes
+          .filter(node => candidates === undefined || candidates.includes(String(node.properties.extractionId)))
+          .map(node => ({ node, score: terms.filter(term => String(node.properties.text).toLowerCase().includes(term)).length }))
+          .filter(entry => entry.score > 0)
+          .map(({ node, score }) => ({
+            $id: node.stableKey, $label: node.label, $score: score, stableKey: node.stableKey, ...node.properties,
+            ...(change.current === "altered" ? { text: `${String(node.properties.text)} Amended.` } : {})
+          }));
+      }
+      return output as R;
     }
     const labels: Record<string, string> = { nodes: WATERMARK_NODE_LABEL, marker: "InvestigativeProjection", gaps: "Document" };
     if (labels[binding] === undefined) throw new Error(`Unexpected graph query ${binding}.`);

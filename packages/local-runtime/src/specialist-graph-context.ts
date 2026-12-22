@@ -2,15 +2,17 @@ import type { ContentHash, HelixReadClient } from "../../helix-contrib/src/index
 import { FileBlobStore } from "../../ontology/src/blob-store.js";
 import type { KnowledgeEvent } from "../../ontology/src/contracts.js";
 import { containsCredentialShapedEvidenceText } from "../../ontology/src/credential-text.js";
-import { extractionArtifactSchema, extractionMediaType } from "../../ontology/src/extraction-contracts.js";
+import { extractionMediaType } from "../../ontology/src/extraction-contracts.js";
 import { buildGovernanceProjection } from "../../ontology/src/governance-projection.js";
 import { restrictedExportTags } from "../../ontology/src/governance-policy.js";
 import {
-  compareInvestigativeTabularSnapshots, findCrossAgencyBridges, findInvestigativeGaps,
-  readInvestigativeNeighborhood, searchInvestigativePassages, searchInvestigativePassagesBatch, type InvestigativeReadScope
+  beginInvestigativeReadSnapshot, compareInvestigativeTabularSnapshots, findCrossAgencyBridges, findInvestigativeGaps,
+  readInvestigativeNeighborhood, searchInvestigativePassages, searchInvestigativePassagesBatch,
+  verifyInvestigativeReadSnapshot, type InvestigativeReadScope, type InvestigativeReadSnapshot
 } from "../../ontology/src/helix-investigation.js";
 import { ledgerWatermarkFromEvents } from "../../ontology/src/helix-watermark.js";
 import { knowledgeTimeSchema } from "../../ontology/src/knowledge-dates.js";
+import type { VerifiedExtractionCache } from "../../ontology/src/verified-extraction-cache.js";
 import type { LocalRuntimeHandle } from "./runtime-factory.js";
 import type {
   CorpusPassageBatchSearch,
@@ -28,6 +30,14 @@ import { modelInputRestrictedEvidenceIds } from "../../ontology/src/model-input-
 
 const isSpecialistGraphTailEvent = (event: KnowledgeEvent) =>
   event.type.startsWith("agent.") || event.type === "assertion.proposed" || event.type === "assertion.accepted";
+
+export interface MountedContextBuildReadSnapshot {
+  readonly events: readonly KnowledgeEvent[];
+  readonly governance: ReturnType<typeof buildGovernanceProjection>;
+  readonly restrictionCache: MountedModelInputRestrictionCache;
+  readonly restriction?: MountedModelInputRestriction | undefined;
+  readonly readSourceArtifact: (contentHash: ContentHash) => Promise<Buffer>;
+}
 
 export interface MountedSpecialistGraph {
   readonly client: HelixReadClient;
@@ -87,17 +97,23 @@ async function eligibleSpecialistEvidence(
   evidence: readonly { evidenceId: string }[],
   policy: SpecialistEvidencePolicy,
   handle: { readonly mountedWorkspace?: { readonly paths: { readonly derivativeRoot: string } } },
-  revalidate: () => Promise<void>,
+  revalidate: (() => Promise<void>) | undefined,
   restrictionCache?: MountedModelInputRestrictionCache,
-  precomputedRestriction?: MountedModelInputRestriction
-): Promise<{ readonly evidenceIds: string[]; readonly restriction: MountedModelInputRestriction | undefined }> {
-  const governance = buildGovernanceProjection(snapshot);
+  precomputedRestriction?: MountedModelInputRestriction,
+  precomputedGovernance?: ReturnType<typeof buildGovernanceProjection>
+): Promise<{
+  readonly evidenceIds: string[];
+  readonly restriction: MountedModelInputRestriction | undefined;
+  readonly governance: ReturnType<typeof buildGovernanceProjection>;
+}> {
+  const governance = precomputedGovernance ?? buildGovernanceProjection(snapshot);
   const restriction = precomputedRestriction !== undefined
     ? precomputedRestriction
     : policy === modelInputPolicy
       ? await mountedModelInputRestriction({
         events: snapshot, evidenceIds: evidence.map(({ evidenceId }) => evidenceId),
-        derivativeRoot: handle.mountedWorkspace?.paths.derivativeRoot, revalidate,
+        derivativeRoot: handle.mountedWorkspace?.paths.derivativeRoot,
+        ...(revalidate === undefined ? {} : { revalidate }),
         ...(restrictionCache === undefined ? {} : { cache: restrictionCache })
       })
       : undefined;
@@ -114,7 +130,7 @@ async function eligibleSpecialistEvidence(
       !restrictedExportTags.some(tag => state?.currentTags.get(tag)?.status === "active");
   }).map(({ evidenceId }) => evidenceId);
   if (evidenceIds.length > 100) throw new Error("Specialist graph evidence scope exceeds its bound.");
-  return { evidenceIds, restriction };
+  return { evidenceIds, restriction, governance };
 }
 
 function mountedSpecialistReadScope(
@@ -122,22 +138,26 @@ function mountedSpecialistReadScope(
   workspace: { readonly workspaceId: string; readonly paths: { readonly derivativeRoot: string } },
   events: readonly KnowledgeEvent[],
   evidenceIds: readonly string[],
-  policy: SpecialistEvidencePolicy
+  policy: SpecialistEvidencePolicy,
+  options: {
+    readonly extractionCache: VerifiedExtractionCache;
+    readonly readSourceArtifact?: (contentHash: ContentHash) => Promise<Buffer>;
+    readonly readSnapshot?: InvestigativeReadSnapshot;
+  }
 ): InvestigativeReadScope {
+  const derivativeBlobStore = new FileBlobStore(workspace.paths.derivativeRoot);
   return {
     client: input.graph.client,
     databaseName: input.graph.databaseName ?? workspace.workspaceId,
     workspaceId: workspace.workspaceId,
     readEvents: () => input.handle.ledger.readAll(),
-    blobStore: { get: input.readSourceArtifact },
-    derivativeStore: { async get(contentHash) {
-      await input.revalidate();
-      const bytes = await new FileBlobStore(workspace.paths.derivativeRoot).get(contentHash);
-      await input.revalidate();
-      return bytes;
-    } },
+    blobStore: { get: options.readSourceArtifact ?? input.readSourceArtifact },
+    derivativeStore: { get: (contentHash) => derivativeBlobStore.get(contentHash) },
     evidenceIds: [...evidenceIds],
     allowAgentLedgerTail: true,
+    extractionCache: options.extractionCache,
+    ...(options.readSnapshot === undefined ? {} : { readSnapshot: options.readSnapshot }),
+    ...(policy === modelInputPolicy ? { skipCredentialShapedExtractions: true } : {}),
     ...(policy.includeRedactionRequired ? { includeRedactionRequiredEvidence: true } : {}),
     authorizeLocalRead: async current => {
       await input.revalidate();
@@ -147,32 +167,23 @@ function mountedSpecialistReadScope(
   };
 }
 
-function credentialFreeExtractionCheck(
-  handle: { readonly mountedWorkspace?: { readonly paths: { readonly derivativeRoot: string } } },
-  revalidate: () => Promise<void>
-): (events: readonly KnowledgeEvent[], evidenceId: string) => Promise<boolean> {
-  const credentialFree = new Map<string, boolean>();
-  return async (events, evidenceId) => {
-    const derivativeRoot = handle.mountedWorkspace?.paths.derivativeRoot;
-    if (derivativeRoot === undefined) throw new Error("Specialist graph requires a mounted workspace.");
-    const outputHashes = new Set(events.flatMap(event =>
-      event.type === "ingestion.parse.completed" && event.payload.evidenceId === evidenceId &&
-        event.payload.outputMediaType === extractionMediaType ? [event.payload.outputHash] : []));
-    for (const outputHash of outputHashes) {
-      let safe = credentialFree.get(outputHash);
-      if (safe === undefined) {
-        await revalidate();
-        const bytes = await new FileBlobStore(derivativeRoot).get(outputHash as ContentHash);
-        await revalidate();
-        const artifact = extractionArtifactSchema.parse(JSON.parse(bytes.toString("utf8")));
-        safe = !containsCredentialShapedEvidenceText(artifact.text) &&
-          !artifact.passages.some(passage => containsCredentialShapedEvidenceText(passage.text));
-        credentialFree.set(outputHash, safe);
-      }
-      if (!safe) return false;
+async function workbookEvidenceIsCredentialFree(
+  derivativeRoot: string,
+  events: readonly KnowledgeEvent[],
+  evidenceId: string,
+  extractionCache: VerifiedExtractionCache
+): Promise<boolean> {
+  const store = new FileBlobStore(derivativeRoot);
+  const outputHashes = new Set(events.flatMap(event =>
+    event.type === "ingestion.parse.completed" && event.payload.evidenceId === evidenceId &&
+      event.payload.outputMediaType === extractionMediaType ? [event.payload.outputHash] : []));
+  for (const outputHash of outputHashes) {
+    const entry = await extractionCache.getExtraction(outputHash as ContentHash, (hash) => store.get(hash));
+    if (entry.textHasCredential || entry.artifact.passages.some(passage => containsCredentialShapedEvidenceText(passage.text))) {
+      return false;
     }
-    return true;
-  };
+  }
+  return true;
 }
 
 type MountedCorpusPassageInput = MountedSpecialistReadInput & {
@@ -184,29 +195,55 @@ type MountedCorpusPassageInput = MountedSpecialistReadInput & {
   };
   readonly evidence: readonly { evidenceId: string; contentHash: ContentHash }[];
   readonly restrictionCache?: MountedModelInputRestrictionCache;
+  readonly contextBuildSnapshot?: MountedContextBuildReadSnapshot | undefined;
 };
 
 export function createMountedCorpusPassageBatchSearch(input: MountedCorpusPassageInput & {
-  readonly readSnapshot?: () => Promise<{ readonly events: readonly KnowledgeEvent[]; readonly restriction?: MountedModelInputRestriction }>;
+  readonly readSnapshot?: () => Promise<{
+    readonly events: readonly KnowledgeEvent[];
+    readonly restriction?: MountedModelInputRestriction;
+    readonly governance?: ReturnType<typeof buildGovernanceProjection>;
+    readonly readSourceArtifact?: (contentHash: ContentHash) => Promise<Buffer>;
+    readonly fromContextBuildSnapshot?: boolean;
+  }>;
 }): CorpusPassageBatchSearch {
-  const extractionsAreCredentialFree = credentialFreeExtractionCheck(input.handle, input.revalidate);
-  const restrictionCache = input.restrictionCache ?? createMountedModelInputRestrictionCache();
+  const restrictionCache = input.contextBuildSnapshot?.restrictionCache ?? input.restrictionCache ?? createMountedModelInputRestrictionCache();
   return async (queries) => {
     if (queries.length === 0) return [];
     const workspace = input.handle.mountedWorkspace;
     if (!workspace) throw new Error("Specialist graph requires a mounted workspace.");
-    await input.revalidate();
-    const snapshot = input.readSnapshot === undefined
-      ? { events: await input.handle.ledger.readAll() }
-      : await input.readSnapshot();
-    const events = snapshot.events;
-    const { evidenceIds: eligible, restriction } = await eligibleSpecialistEvidence(
-      events, input.evidence, modelInputPolicy, input.handle, input.revalidate, restrictionCache, snapshot.restriction
-    );
-    const evidenceIds: string[] = [];
-    for (const evidenceId of eligible) {
-      if (await extractionsAreCredentialFree(events, evidenceId)) evidenceIds.push(evidenceId);
+    let snapshot: {
+      readonly events: readonly KnowledgeEvent[];
+      readonly restriction?: MountedModelInputRestriction | undefined;
+      readonly governance?: ReturnType<typeof buildGovernanceProjection> | undefined;
+      readonly readSourceArtifact?: ((contentHash: ContentHash) => Promise<Buffer>) | undefined;
+      readonly fromContextBuildSnapshot?: boolean | undefined;
+    };
+    if (input.readSnapshot !== undefined) {
+      snapshot = await input.readSnapshot();
+    } else if (input.contextBuildSnapshot !== undefined) {
+      snapshot = {
+        events: input.contextBuildSnapshot.events,
+        restriction: input.contextBuildSnapshot.restriction,
+        governance: input.contextBuildSnapshot.governance,
+        readSourceArtifact: input.contextBuildSnapshot.readSourceArtifact,
+        fromContextBuildSnapshot: true
+      };
+    } else {
+      await input.revalidate();
+      snapshot = { events: await input.handle.ledger.readAll() };
     }
+    const events = snapshot.events;
+    const { evidenceIds, restriction, governance } = await eligibleSpecialistEvidence(
+      events,
+      input.evidence,
+      modelInputPolicy,
+      input.handle,
+      snapshot.fromContextBuildSnapshot === true ? undefined : input.revalidate,
+      restrictionCache,
+      snapshot.restriction,
+      snapshot.governance
+    );
     if (evidenceIds.length === 0) return queries.map(() => []);
     const evidenceIdSet = new Set(evidenceIds);
     const selected = new Map(input.evidence.map(binding => [binding.evidenceId, binding.contentHash]));
@@ -223,7 +260,16 @@ export function createMountedCorpusPassageBatchSearch(input: MountedCorpusPassag
       });
     }
     if (runnableQueries.length === 0) return queries.map(() => []);
-    const readScope = mountedSpecialistReadScope(input, workspace, events, evidenceIds, modelInputPolicy);
+    const baseScope = mountedSpecialistReadScope(input, workspace, events, evidenceIds, modelInputPolicy, {
+      extractionCache: restrictionCache.verifiedExtractions,
+      ...(snapshot.readSourceArtifact === undefined ? {} : { readSourceArtifact: snapshot.readSourceArtifact })
+    });
+    const readSnapshot = await beginInvestigativeReadSnapshot(baseScope, {
+      extractionCache: restrictionCache.verifiedExtractions,
+      precomputedEvents: events,
+      precomputedGovernance: governance
+    });
+    const readScope: InvestigativeReadScope = { ...baseScope, readSnapshot };
     const batchResults = await searchInvestigativePassagesBatch(readScope, runnableQueries);
     const mapHits = (hits: readonly Awaited<ReturnType<typeof searchInvestigativePassagesBatch>>[number]["hits"][number][], maxClean: number): readonly CorpusPassageSearchHit[] => {
       const mapped: CorpusPassageSearchHit[] = [];
@@ -283,19 +329,30 @@ export function createMountedCorpusPassageBatchSearch(input: MountedCorpusPassag
         output[queryIndex] = mapHits(topUpResults[index]!.hits, originalLimit);
       }
     }
+    await verifyInvestigativeReadSnapshot(baseScope, readSnapshot);
     return output;
   };
 }
 
 export function createMountedCorpusPassagesSource(input: MountedCorpusPassageInput): CorpusPassagesSource {
-  let activeBuild: { readonly events: readonly KnowledgeEvent[]; restriction?: MountedModelInputRestriction } | undefined;
-  const restrictionCache = input.restrictionCache ?? createMountedModelInputRestrictionCache();
+  let snapshotConsumed = false;
+  let activeBuild: {
+    readonly events: readonly KnowledgeEvent[];
+    restriction?: MountedModelInputRestriction;
+    governance?: ReturnType<typeof buildGovernanceProjection>;
+    readSourceArtifact?: (contentHash: ContentHash) => Promise<Buffer>;
+    fromContextBuildSnapshot?: boolean;
+  } | undefined;
+  const restrictionCache = input.contextBuildSnapshot?.restrictionCache ?? input.restrictionCache ?? createMountedModelInputRestrictionCache();
   const readRestriction = async (events: readonly KnowledgeEvent[], evidenceIds: readonly string[]) => {
+    if (activeBuild?.events === events && activeBuild.restriction !== undefined) {
+      return activeBuild.restriction;
+    }
     const restriction = await mountedModelInputRestriction({
       events,
       evidenceIds,
       derivativeRoot: input.handle.mountedWorkspace?.paths.derivativeRoot,
-      revalidate: input.revalidate,
+      ...(activeBuild?.events === events && activeBuild.fromContextBuildSnapshot === true ? {} : { revalidate: input.revalidate }),
       cache: restrictionCache
     });
     if (activeBuild?.events === events) activeBuild.restriction = restriction;
@@ -303,6 +360,17 @@ export function createMountedCorpusPassagesSource(input: MountedCorpusPassageInp
   };
   return {
     readEvents: async () => {
+      if (input.contextBuildSnapshot !== undefined && !snapshotConsumed) {
+        snapshotConsumed = true;
+        activeBuild = {
+          events: input.contextBuildSnapshot.events,
+          ...(input.contextBuildSnapshot.restriction === undefined ? {} : { restriction: input.contextBuildSnapshot.restriction }),
+          governance: input.contextBuildSnapshot.governance,
+          readSourceArtifact: input.contextBuildSnapshot.readSourceArtifact,
+          fromContextBuildSnapshot: true
+        };
+        return input.contextBuildSnapshot.events;
+      }
       await input.revalidate();
       const events = await input.handle.ledger.readAll();
       activeBuild = { events };
@@ -312,6 +380,7 @@ export function createMountedCorpusPassagesSource(input: MountedCorpusPassageInp
     readWithheldEvidenceIds: async (events, evidenceIds) => (await readRestriction(events, evidenceIds)).withheldEvidenceIds,
     searchPassagesBatch: createMountedCorpusPassageBatchSearch({
       ...input,
+      contextBuildSnapshot: undefined,
       restrictionCache,
       readSnapshot: async () => activeBuild ?? { events: await input.handle.ledger.readAll() }
     })
@@ -340,10 +409,12 @@ export async function readMountedSpecialistGraph(input: {
   readonly searchText: string;
   readonly runType?: string | undefined;
   readonly restrictionCache?: MountedModelInputRestrictionCache;
+  readonly contextBuildSnapshot?: MountedContextBuildReadSnapshot | undefined;
 }): Promise<MountedSpecialistGraphContext> {
   const workspace = input.handle.mountedWorkspace;
   if (!workspace) throw new Error("Specialist graph requires a mounted workspace.");
-  const events = await input.handle.ledger.readAll();
+  const restrictionCache = input.contextBuildSnapshot?.restrictionCache ?? input.restrictionCache ?? createMountedModelInputRestrictionCache();
+  const events = input.contextBuildSnapshot?.events ?? await input.handle.ledger.readAll();
   const source = ledgerWatermarkFromEvents(events);
   const assertCurrent = (current: readonly KnowledgeEvent[]) => {
     const prefix = ledgerWatermarkFromEvents(current.slice(0, source.revision));
@@ -355,20 +426,27 @@ export async function readMountedSpecialistGraph(input: {
   const policy: SpecialistEvidencePolicy = input.planner || input.modelInput === true
     ? modelInputPolicy
     : Object.freeze({ exportableOnly: input.exportableOnly, includeRedactionRequired: false });
-  const { evidenceIds: eligible, restriction } = await eligibleSpecialistEvidence(
-    events, input.evidence, policy, input.handle, input.revalidate, input.restrictionCache
+  const { evidenceIds, restriction, governance } = await eligibleSpecialistEvidence(
+    events,
+    input.evidence,
+    policy,
+    input.handle,
+    input.contextBuildSnapshot === undefined ? input.revalidate : undefined,
+    restrictionCache,
+    policy === modelInputPolicy ? input.contextBuildSnapshot?.restriction : undefined,
+    input.contextBuildSnapshot?.governance
   );
   const withheldPassage = (text: string | undefined) => text !== undefined && restriction?.isWithheldPassage(text) === true;
-  const evidenceIds: string[] = [];
-  if (policy === modelInputPolicy) {
-    const extractionsAreCredentialFree = credentialFreeExtractionCheck(input.handle, input.revalidate);
-    for (const evidenceId of eligible) {
-      if (await extractionsAreCredentialFree(events, evidenceId)) evidenceIds.push(evidenceId);
-    }
-  } else {
-    evidenceIds.push(...eligible);
-  }
-  const scope = mountedSpecialistReadScope(input, workspace, events, evidenceIds, policy);
+  const baseScope = mountedSpecialistReadScope(input, workspace, events, evidenceIds, policy, {
+    extractionCache: restrictionCache.verifiedExtractions,
+    ...(input.contextBuildSnapshot === undefined ? {} : { readSourceArtifact: input.contextBuildSnapshot.readSourceArtifact })
+  });
+  const readSnapshot = await beginInvestigativeReadSnapshot(baseScope, {
+    extractionCache: restrictionCache.verifiedExtractions,
+    precomputedEvents: events,
+    precomputedGovernance: governance
+  });
+  const scope: InvestigativeReadScope = { ...baseScope, readSnapshot };
   const tools = bindSpecialistReads(scope);
   const sourced = input.runType === "timeline-builder" || input.runType === "contradiction-finder" || input.runType === "report-builder";
   const neighborhoodEvidenceLimit = 8;
@@ -391,6 +469,13 @@ export async function readMountedSpecialistGraph(input: {
       const { prior, current, keyColumns } = event.payload;
       if (prior.evidenceId === current.evidenceId || !evidenceIds.includes(prior.evidenceId) ||
           !evidenceIds.includes(current.evidenceId) || !keyColumns || comparisonInputs.size >= 4) continue;
+      if (policy === modelInputPolicy) {
+        const [beforeSafe, afterSafe] = await Promise.all([
+          workbookEvidenceIsCredentialFree(workspace.paths.derivativeRoot, events, prior.evidenceId, restrictionCache.verifiedExtractions),
+          workbookEvidenceIsCredentialFree(workspace.paths.derivativeRoot, events, current.evidenceId, restrictionCache.verifiedExtractions)
+        ]);
+        if (!beforeSafe || !afterSafe) continue;
+      }
       const comparison = { beforeEvidenceId: prior.evidenceId, afterEvidenceId: current.evidenceId,
         beforeExtractionId: prior.extractionId, afterExtractionId: current.extractionId,
         sheet: current.sheet, headerRow: current.headerRow, priorSheet: prior.sheet, priorHeaderRow: prior.headerRow,
@@ -535,7 +620,7 @@ export async function readMountedSpecialistGraph(input: {
       record(source.evidenceId, source.contentHash, comparison.skippedReason ?? JSON.stringify(description),
         [...comparison.before.sourceEventIds, ...comparison.after.sourceEventIds]);
   }
-  await scope.authorizeLocalRead(await scope.readEvents());
+  await verifyInvestigativeReadSnapshot(baseScope, readSnapshot);
   return { assertCurrent, dates, incompleteDateEvidenceIds, boundedDateEvidenceIds, comparisons, passageHitCount: allowedPassages.length, findings: new Map([...findings].map(([id, finding]) => [id, Object.freeze({
     narrative: [...finding.messages].sort().join(" "),
     sourceEventIds: Object.freeze([...finding.sourceEventIds].sort()),

@@ -1,7 +1,6 @@
 import {
   HelixError,
   IndexSpec,
-  Predicate,
   g,
   parseIndexDdlReceipt,
   parseIndexOperationStatus,
@@ -213,16 +212,29 @@ export function buildCreateNodeTextIndexBatch(spec: NodeTextIndexSpec): WriteBat
 }
 
 export function buildNodeTextSearchBatch(query: NodeTextSearchQuery): ReadBatch {
-  const checked = checkedSearchQuery(query);
-  const properties = searchProperties(checked);
-  const ranked = checked.candidates === undefined
-    ? g().textSearchNodes(checked.label, checked.property, checked.queryText, checked.k, checked.tenantValue)
-    : g().nWithLabel(checked.label).has("_db", checked.tenantValue)
-      .where(Predicate.isIn(checked.candidates.property, [...checked.candidates.values]))
-      .textSearch(checked.label, checked.property, checked.queryText, checked.k, checked.tenantValue);
-  return readBatch()
-    .varAs(checked.binding, ranked.valueMap(properties))
-    .returning([checked.binding]);
+  return buildNodeTextSearchMultiBatch([query]);
+}
+
+export function buildNodeTextSearchMultiBatch(queries: readonly NodeTextSearchQuery[]): ReadBatch {
+  if (queries.length === 0) {
+    throw new HelixTextIndexError("invalid_search_input", "Text search batch must contain at least one query.");
+  }
+  const checkedQueries = checkSearchQueries(queries);
+  let batch = readBatch();
+  const bindings: string[] = [];
+  for (const checked of checkedQueries) {
+    const properties = searchProperties(checked);
+    const ranked = g().textSearchNodes(
+      checked.label,
+      checked.property,
+      checked.queryText,
+      checked.k,
+      checked.tenantValue
+    );
+    batch = batch.varAs(checked.binding, ranked.valueMap(properties));
+    bindings.push(checked.binding);
+  }
+  return batch.returning(bindings);
 }
 
 export function buildDropNodeTextIndexBatch(spec: NodeTextIndexSpec): WriteBatch {
@@ -287,25 +299,50 @@ export async function recreateNodeTextIndex(
   await createNodeTextIndex(client, spec, control);
 }
 
+export async function searchNodeTextIndexBatch(
+  client: HelixTextIndexReader,
+  queries: readonly NodeTextSearchQuery[]
+): Promise<readonly (readonly RankedTextHit[])[]> {
+  if (queries.length === 0) {
+    return Object.freeze([]);
+  }
+  const checkedQueries = checkSearchQueries(queries);
+  let result: Record<string, unknown>;
+  try {
+    result = await client.executeRead<Record<string, unknown>>(buildNodeTextSearchMultiBatch(checkedQueries));
+  } catch (error) {
+    throw visibleTextIndexFailure(error);
+  }
+  const batches: (readonly RankedTextHit[])[] = [];
+  for (const checked of checkedQueries) {
+    const rows = result[checked.binding];
+    if (!Array.isArray(rows)) {
+      throw new HelixTextIndexError(
+        "text_index_error",
+        "Helix text search did not return a hit list. Refusing to treat that as an empty result."
+      );
+    }
+    const hits = rows.map((row) => rankedHitFromRow(row, checked.label, checked.tenantValue));
+    if (checked.candidates === undefined) {
+      batches.push(Object.freeze(hits));
+      continue;
+    }
+    const allowed = new Set(checked.candidates.values);
+    const property = checked.candidates.property;
+    batches.push(Object.freeze(hits.filter((hit) => {
+      if (hit.node.databaseName !== checked.tenantValue) return false;
+      const value = hit.node.properties[property];
+      return typeof value === "string" && allowed.has(value);
+    })));
+  }
+  return Object.freeze(batches);
+}
+
 export async function searchNodeTextIndex(
   client: HelixTextIndexReader,
   query: NodeTextSearchQuery
 ): Promise<readonly RankedTextHit[]> {
-  const checked = checkedSearchQuery(query);
-  let result: Record<string, unknown>;
-  try {
-    result = await client.executeRead<Record<string, unknown>>(buildNodeTextSearchBatch(checked));
-  } catch (error) {
-    throw visibleTextIndexFailure(error);
-  }
-  const rows = result[checked.binding];
-  if (!Array.isArray(rows)) {
-    throw new HelixTextIndexError(
-      "text_index_error",
-      "Helix text search did not return a hit list. Refusing to treat that as an empty result."
-    );
-  }
-  return Object.freeze(rows.map((row) => rankedHitFromRow(row, checked.label, checked.tenantValue)));
+  return (await searchNodeTextIndexBatch(client, [query]))[0]!;
 }
 
 async function waitUntilIndexBuildSucceeded(
@@ -385,7 +422,28 @@ function delay(ms: number): Promise<void> {
   });
 }
 
-function checkedSearchQuery(query: NodeTextSearchQuery): NodeTextSearchQuery & { readonly binding: string } {
+function checkSearchQueries(
+  queries: readonly NodeTextSearchQuery[]
+): readonly (NodeTextSearchQuery & { readonly binding: string })[] {
+  const seenBindings = new Set<string>();
+  return queries.map((query, index) => {
+    const defaultBinding = queries.length === 1 ? "hits" : `hits_${index}`;
+    const checked = checkedSearchQuery(query, defaultBinding);
+    if (seenBindings.has(checked.binding)) {
+      throw new HelixTextIndexError(
+        "invalid_search_input",
+        `Duplicate text search binding "${checked.binding}" in batch.`
+      );
+    }
+    seenBindings.add(checked.binding);
+    return checked;
+  });
+}
+
+function checkedSearchQuery(
+  query: NodeTextSearchQuery,
+  defaultBinding = "hits"
+): NodeTextSearchQuery & { readonly binding: string } {
   assertToken("label", query.label);
   assertToken("property", query.property);
   assertToken("tenantValue", query.tenantValue);
@@ -398,7 +456,7 @@ function checkedSearchQuery(query: NodeTextSearchQuery): NodeTextSearchQuery & {
       `Text search k must be an integer from 1 through ${HELIX_TEXT_SEARCH_LIMIT}.`
     );
   }
-  const binding = query.binding ?? "hits";
+  const binding = query.binding ?? defaultBinding;
   assertToken("binding", binding);
   if (query.candidates !== undefined) assertToken("candidates.property", query.candidates.property);
   return Object.freeze({
@@ -420,6 +478,9 @@ function searchProperties(query: NodeTextSearchQuery & { readonly binding: strin
       assertToken("properties", property);
       properties.push(property);
     }
+  }
+  if (query.candidates !== undefined) {
+    properties.push(query.candidates.property);
   }
   return [...new Set(properties)];
 }

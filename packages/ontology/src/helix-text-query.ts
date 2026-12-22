@@ -5,6 +5,7 @@ import {
   readNodesContainingAny,
   searchNodeTextIndex,
   type HelixReadClient,
+  type RankedTextHit,
   type RankedTextNode,
   type ScalarPropertyValue,
   type StoredHelixNode
@@ -75,7 +76,7 @@ export interface HelixBm25PassageQueryInput {
   readonly minAgencies?: number;
 }
 
-const PASSAGE_BM25_PROPERTIES = ["locator", "evidenceId", "sourceId", "contentHash"] as const;
+const PASSAGE_BM25_PROPERTIES = ["locator", "evidenceId", "sourceId", "contentHash", "extractionId"] as const;
 
 const SNIPPET_CONTEXT = 80;
 
@@ -143,7 +144,7 @@ export async function queryHelixPassagesByBm25(
   ) {
     throw new Error("minAgencies must be an integer greater than or equal to 1.");
   }
-  const k = input.k ?? HELIX_TEXT_SEARCH_LIMIT;
+  const requestedK = input.k ?? HELIX_TEXT_SEARCH_LIMIT;
   const extractions = await readHelixExtractionRecords(client, input.databaseName);
   const latestByEvidence = new Map<string, string>();
   for (const extraction of extractions) {
@@ -151,25 +152,61 @@ export async function queryHelixPassagesByBm25(
       latestByEvidence.set(extraction.evidenceId, extraction.extractionId);
     }
   }
-  const [ranked, documents, agencies] = await Promise.all([
-    searchNodeTextIndex(client, {
-      label: "Passage",
-      property: "text",
-      tenantValue: input.databaseName,
-      queryText: input.query,
-      k,
-      binding: "passages",
-      properties: PASSAGE_BM25_PROPERTIES,
-      ...(extractions.length === 0 ? {} : {
-        candidates: { property: "extractionId", values: [...latestByEvidence.values()] }
-      })
-    }),
+  const staleCount = Math.max(0, extractions.length - latestByEvidence.size);
+  const validK = Number.isSafeInteger(requestedK) && requestedK >= 1 && requestedK <= HELIX_TEXT_SEARCH_LIMIT;
+  const oversampledK = !validK || extractions.length === 0 || staleCount === 0
+    ? requestedK
+    : Math.min(
+      HELIX_TEXT_SEARCH_LIMIT,
+      Math.max(
+        requestedK * Math.ceil((extractions.length + 1) / Math.max(1, latestByEvidence.size)),
+        requestedK + staleCount * 4
+      )
+    );
+  const runSearch = (searchK: number) => searchNodeTextIndex(client, {
+    label: "Passage",
+    property: "text",
+    tenantValue: input.databaseName,
+    queryText: input.query,
+    k: searchK,
+    binding: "passages",
+    properties: PASSAGE_BM25_PROPERTIES
+  });
+  const filterRanked = (rows: readonly RankedTextHit[]) => {
+    const kept = rows.filter((hit) => {
+      if (hit.node.databaseName !== input.databaseName) return false;
+      if (extractions.length === 0) return true;
+      const evidenceId = stringProp(hit.node.properties.evidenceId) ?? stringProp(hit.node.properties.sourceId);
+      const extractionId = stringProp(hit.node.properties.extractionId);
+      return evidenceId !== undefined && extractionId !== undefined && latestByEvidence.get(evidenceId) === extractionId;
+    });
+    kept.sort((left, right) => right.score - left.score || left.node.stableKey.localeCompare(right.node.stableKey));
+    return kept;
+  };
+  const [initialRanked, documents, agencies] = await Promise.all([
+    runSearch(oversampledK),
     readNodesByLabel(client, input.databaseName, "Document"),
     readNodesByLabel(client, input.databaseName, "Agency")
   ]);
+  let ranked = initialRanked;
+  let finalK = oversampledK;
+  let filtered = filterRanked(ranked);
+  if (
+    extractions.length > 0 &&
+    latestByEvidence.size > 0 &&
+    filtered.length <= requestedK &&
+    ranked.length >= oversampledK &&
+    oversampledK < HELIX_TEXT_SEARCH_LIMIT
+  ) {
+    finalK = HELIX_TEXT_SEARCH_LIMIT;
+    ranked = await runSearch(finalK);
+    filtered = filterRanked(ranked);
+  }
+  const truncated = filtered.length > requestedK || ranked.length >= finalK;
+  const topRanked = filtered.slice(0, requestedK);
   const snippetTerms = helixTextQueryTokens(input.query);
   const hits = shapePassageHits(
-    ranked.map((hit) => ({ node: hit.node, score: hit.score })),
+    topRanked.map((hit) => ({ node: hit.node, score: hit.score })),
     documents,
     agencies,
     await readEvidenceProducers(client, input.databaseName, agencies),
@@ -193,7 +230,7 @@ export async function queryHelixPassagesByBm25(
     input.minAgencies,
     hits,
     "bm25",
-    ranked.length >= k
+    truncated
   );
 }
 

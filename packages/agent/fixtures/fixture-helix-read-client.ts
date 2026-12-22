@@ -16,9 +16,13 @@ export function createFixtureHelixReadClient(nodes: readonly FixtureHelixRow[]):
     reads,
     async executeRead<R>(batch: ReadBatch): Promise<R> {
       reads.push(batch);
-      const search = parseTextSearch(batch.toQueryJson());
-      if (search !== undefined) {
-        return { [search.binding]: rankFixtureNodes(nodes, search) } as R;
+      const searches = parseTextSearches(batch.toQueryJson());
+      if (searches.length > 0) {
+        const result: Record<string, unknown> = {};
+        for (const search of searches) {
+          result[search.binding] = rankFixtureNodes(nodes, search);
+        }
+        return result as R;
       }
       const parsed = parseReadBatch(batch.toQueryJson());
       let matched = nodes.filter((node) => node.label === parsed.label);
@@ -46,26 +50,32 @@ interface ParsedTextSearch {
   readonly candidates?: { readonly property: string; readonly values: readonly string[] };
 }
 
-function parseTextSearch(json: string): ParsedTextSearch | undefined {
+function parseTextSearches(json: string): readonly ParsedTextSearch[] {
   const parsed: unknown = JSON.parse(json);
-  const search = findKey(parsed, "text_search_nodes") ?? findKey(parsed, "text_search_nodes_within");
-  if (search === undefined) {
-    return undefined;
+  const entries = (parsed as { query?: { read?: { entries?: unknown } } }).query?.read?.entries;
+  if (!Array.isArray(entries)) return [];
+  const results: ParsedTextSearch[] = [];
+  for (const entry of entries) {
+    const query = (entry as { query?: { name?: unknown; root?: unknown } }).query;
+    const binding = typeof query?.name === "string" && query.name.length > 0 ? query.name : returnBinding(parsed);
+    const search = findKey(query?.root, "text_search_nodes") ?? findKey(query?.root, "text_search_nodes_within");
+    if (search === undefined) continue;
+    const inIs = findKey(search, "is_in");
+    const candidateProperty = (inIs?.value as { property?: unknown } | undefined)?.property;
+    const candidateValues = ((inIs?.values as { constant?: { string_array?: unknown } } | undefined)?.constant)?.string_array;
+    results.push({
+      binding,
+      label: String(search.label),
+      property: String(search.property),
+      databaseName: String((search.tenant_value as { value: { string: unknown } }).value.string),
+      queryText: String((search.query_text as { value: { string: unknown } }).value.string),
+      k: Number((search.k as { literal: unknown }).literal),
+      ...(typeof candidateProperty === "string" && Array.isArray(candidateValues)
+        ? { candidates: { property: candidateProperty, values: candidateValues.map(String) } }
+        : {})
+    });
   }
-  const inIs = findKey(search, "is_in");
-  const candidateProperty = (inIs?.value as { property?: unknown } | undefined)?.property;
-  const candidateValues = ((inIs?.values as { constant?: { string_array?: unknown } } | undefined)?.constant)?.string_array;
-  return {
-    binding: returnBinding(parsed),
-    label: String(search.label),
-    property: String(search.property),
-    databaseName: String((search.tenant_value as { value: { string: unknown } }).value.string),
-    queryText: String((search.query_text as { value: { string: unknown } }).value.string),
-    k: Number((search.k as { literal: unknown }).literal),
-    ...(typeof candidateProperty === "string" && Array.isArray(candidateValues)
-      ? { candidates: { property: candidateProperty, values: candidateValues.map(String) } }
-      : {})
-  };
+  return results;
 }
 
 function findKey(value: unknown, key: string): Record<string, unknown> | undefined {

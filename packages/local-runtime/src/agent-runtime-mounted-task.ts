@@ -150,7 +150,11 @@ import {
   createSourcedInvestigationSpecialistRunner,
   type UntrustedSpecialistRunner
 } from "./agent-runtime-specialist-runners.js";
-import { createMountedCorpusPassagesSource, readMountedSpecialistGraph, type MountedSpecialistGraph, type MountedSpecialistGraphContext, type SpecialistGraphFindingSummary } from "./specialist-graph-context.js";
+import {
+  createMountedCorpusPassagesSource, readMountedSpecialistGraph,
+  type MountedContextBuildReadSnapshot, type MountedSpecialistGraph,
+  type MountedSpecialistGraphContext, type SpecialistGraphFindingSummary
+} from "./specialist-graph-context.js";
 import { registerLocalRuntimeSelectedPrrContextPacks } from "./agent-prr-context-packs.js";
 import {
   serializeMountedLedgerWrite,
@@ -788,9 +792,18 @@ interface MountedTaskAuthority {
   readonly policyHash: ContentHash;
   readonly allowedRunTypes: readonly string[];
   readonly activeLocksHash: ContentHash;
+  readonly initialSnapshot: {
+    readonly events: readonly KnowledgeEvent[];
+    readonly projection: ReturnType<typeof buildAgentProjection>;
+  };
   revalidate(): Promise<void>;
+  revalidateSnapshot(): Promise<{
+    readonly events: readonly KnowledgeEvent[];
+    readonly projection: ReturnType<typeof buildAgentProjection>;
+  }>;
   readWorkspaceManifestArtifact(): Promise<Buffer>;
   readSourceArtifact(contentHash: ContentHash): Promise<Buffer>;
+  readVerifiedSourceArtifact(contentHash: ContentHash): Promise<Buffer>;
   verifySourceArtifacts(bindings: readonly { readonly contentHash: ContentHash; readonly sizeBytes?: number }[]): Promise<void>;
   readSourceArtifactSize(contentHash: ContentHash): Promise<number>;
   readSourceArtifactUtf8Text(contentHash: ContentHash): Promise<string | undefined>;
@@ -1741,9 +1754,7 @@ async function runMountedSourcedInvestigationTaskInternal(
     now: operationNow
   });
   const authority = await captureMountedTaskAuthority(input.handle, runtime, input.runType);
-  await authority.revalidate();
-  const eventsBeforeRun = await input.handle.ledger.readAll();
-  const projectionBeforeRun = buildAgentProjection(eventsBeforeRun);
+  const { events: eventsBeforeRun, projection: projectionBeforeRun } = authority.initialSnapshot;
   const task = projectionBeforeRun.tasks.get(input.taskId);
   if (projectionBeforeRun.identity?.residentAgentId !== residentAgentId ||
     projectionBeforeRun.identity.workspaceId !== authority.workspaceId) {
@@ -1811,8 +1822,9 @@ async function runMountedSourcedInvestigationTaskInternal(
     attemptId,
     approvedRunId: input.runId
   });
+  const preRunSnapshot = buildContextReadSnapshot(authority, eventsBeforeRun, restrictionCache, modelInputRestriction);
   const graphContext = "request" in execution ? undefined : await mountedSpecialistFindings(
-    input, authority, evidence, task.title, execution.model !== undefined && !sourcedModelInput, sourcedModelInput, restrictionCache
+    input, authority, evidence, task.title, execution.model !== undefined && !sourcedModelInput, sourcedModelInput, restrictionCache, preRunSnapshot
   );
   const graphFindings = graphContext?.findings;
   if (execution.model !== undefined) {
@@ -2519,9 +2531,7 @@ async function runMountedAdvisoryTaskInternal(
     now: operationNow
   });
   const authority = await captureMountedTaskAuthority(input.handle, runtime, input.runType);
-  await authority.revalidate();
-  const eventsBeforeRun = await input.handle.ledger.readAll();
-  const projectionBeforeRun = buildAgentProjection(eventsBeforeRun);
+  const { events: eventsBeforeRun, projection: projectionBeforeRun } = authority.initialSnapshot;
   const task = projectionBeforeRun.tasks.get(input.taskId);
   if (projectionBeforeRun.identity?.residentAgentId !== residentAgentId ||
     projectionBeforeRun.identity.workspaceId !== authority.workspaceId) {
@@ -2567,7 +2577,8 @@ async function runMountedAdvisoryTaskInternal(
         restrictionCache
       )
     : undefined;
-  const graphContext = await mountedSpecialistFindings(input, authority, evidence, task.title, false, true, restrictionCache);
+  const preRunSnapshot = buildContextReadSnapshot(authority, eventsBeforeRun, restrictionCache, initialRestriction);
+  const graphContext = await mountedSpecialistFindings(input, authority, evidence, task.title, false, true, restrictionCache, preRunSnapshot);
   const graphFindings = graphContext?.findings;
   const [priorTimelineDraft, priorContradictionDraft] = input.runType === "investigation-planner"
     ? await Promise.all([
@@ -2626,7 +2637,7 @@ async function runMountedAdvisoryTaskInternal(
       });
     }
 
-  const currentEvents = Object.freeze(await input.handle.ledger.readAll());
+  const { events: currentEvents } = await authority.revalidateSnapshot();
   graphContext?.assertCurrent(currentEvents);
   const transferRequestIndex = currentEvents.findIndex((event) =>
     event.type === "agent.tool.requested" &&
@@ -2638,6 +2649,44 @@ async function runMountedAdvisoryTaskInternal(
   const prrRequestEvent = input.runType === "prr-negotiation"
     ? exactMountedPrrRequestEvent(contextEvents, input.prrRequestId!)
     : undefined;
+  const currentPlannerRestriction = input.runType === "investigation-planner"
+    ? (initialRestriction !== undefined && onlyAgentTailSince(eventsBeforeRun, contextEvents)
+      ? initialRestriction
+      : await mountedModelInputRestriction(
+          input.handle,
+          contextEvents,
+          evidence.map((binding) => binding.evidenceId),
+          restrictionCache
+        ))
+    : undefined;
+  const contextBuildSnapshot = buildContextReadSnapshot(
+    authority,
+    contextEvents,
+    restrictionCache,
+    currentPlannerRestriction,
+    onlyAgentTailSince(eventsBeforeRun, contextEvents) ? preRunSnapshot.governance : undefined
+  );
+  const corpusPlannerRestriction = contextEvents === currentEvents
+    ? currentPlannerRestriction
+    : (input.runType === "investigation-planner"
+      ? (initialRestriction !== undefined && onlyAgentTailSince(eventsBeforeRun, currentEvents)
+        ? initialRestriction
+        : await mountedModelInputRestriction(
+            input.handle,
+            currentEvents,
+            evidence.map((binding) => binding.evidenceId),
+            restrictionCache
+          ))
+      : undefined);
+  const corpusContextBuildSnapshot = contextEvents === currentEvents
+    ? contextBuildSnapshot
+    : buildContextReadSnapshot(
+        authority,
+        currentEvents,
+        restrictionCache,
+        corpusPlannerRestriction,
+        onlyAgentTailSince(eventsBeforeRun, currentEvents) ? preRunSnapshot.governance : undefined
+      );
   const preparedSourceSegments = new Set<string>();
   const contextRegistry = createMountedEvidenceTriageContextRegistry({
     authority,
@@ -2650,6 +2699,7 @@ async function runMountedAdvisoryTaskInternal(
     modelInput: true,
     handle: input.handle,
     restrictionCache,
+    contextBuildSnapshot,
     preparedSourceSegments
   });
   if (input.runType === "investigation-planner") {
@@ -2662,7 +2712,8 @@ async function runMountedAdvisoryTaskInternal(
         evidence,
         revalidate: authority.revalidate,
         readSourceArtifact: authority.readSourceArtifact,
-        restrictionCache
+        restrictionCache,
+        contextBuildSnapshot: corpusContextBuildSnapshot
       })
     });
     if (priorTimelineDraft === undefined) {
@@ -2693,17 +2744,11 @@ async function runMountedAdvisoryTaskInternal(
         } : {})
       });
     }
-    const currentPlannerRestriction = await mountedModelInputRestriction(
-      input.handle,
-      contextEvents,
-      evidence.map((binding) => binding.evidenceId),
-      restrictionCache
-    );
     const allowedContradictionItems = priorContradictionDraft === undefined
       ? []
       : priorContradictionDraft.items.filter((item) =>
-          !item.evidenceIds.some((evidenceId) => currentPlannerRestriction.isWithheldEvidence(evidenceId)) &&
-          !textOrEmbeddedQuotesWithheld(item.rationale, currentPlannerRestriction) &&
+          !item.evidenceIds.some((evidenceId) => currentPlannerRestriction!.isWithheldEvidence(evidenceId)) &&
+          !textOrEmbeddedQuotesWithheld(item.rationale, currentPlannerRestriction!) &&
           !containsCredentialShapedEvidenceText(item.rationale)
         );
     const totalWithheldContradictions = priorContradictionDraft === undefined
@@ -3094,9 +3139,7 @@ async function runMountedContradictionCloudTaskInternal(
     now: operationNow
   });
   const authority = await captureMountedTaskAuthority(input.handle, runtime, "contradiction-finder");
-  await authority.revalidate();
-  const eventsBeforeRun = await input.handle.ledger.readAll();
-  const projectionBeforeRun = buildAgentProjection(eventsBeforeRun);
+  const { events: eventsBeforeRun, projection: projectionBeforeRun } = authority.initialSnapshot;
   const task = projectionBeforeRun.tasks.get(input.taskId);
   if (
     projectionBeforeRun.identity?.residentAgentId !== residentAgentId ||
@@ -3133,6 +3176,7 @@ async function runMountedContradictionCloudTaskInternal(
     throw mountedConflict("The selected evidence is withheld from model input by governance.");
   }
   await verifyMountedEvidenceSourceBytes(authority, evidence);
+  const preRunSnapshot = buildContextReadSnapshot(authority, eventsBeforeRun, restrictionCache, initialRestriction);
   const graphContext = await mountedSpecialistFindings(
     { handle: input.handle, specialistGraph: input.specialistGraph, runType: "contradiction-finder" },
     authority,
@@ -3140,7 +3184,8 @@ async function runMountedContradictionCloudTaskInternal(
     task.title,
     false,
     true,
-    restrictionCache
+    restrictionCache,
+    preRunSnapshot
   );
   const graphFindings = graphContext?.findings;
   const priorTimelineDraft = await readOptionalMountedTimelineDraftContext(
@@ -3258,17 +3303,26 @@ async function runMountedContradictionCloudTaskInternal(
         ...(input.investigationId === undefined ? {} : { investigationId: input.investigationId })
       });
 
-      const contextEvents = Object.freeze(await input.handle.ledger.readAll());
+      const { events: contextEvents } = await authority.revalidateSnapshot();
       graphContext?.assertCurrent(contextEvents);
-      const currentRestriction = await mountedModelInputRestriction(
-        input.handle,
-        contextEvents,
-        evidence.map((binding) => binding.evidenceId),
-        restrictionCache
-      );
+      const currentRestriction = onlyAgentTailSince(eventsBeforeRun, contextEvents)
+        ? initialRestriction
+        : await mountedModelInputRestriction(
+            input.handle,
+            contextEvents,
+            evidence.map((binding) => binding.evidenceId),
+            restrictionCache
+          );
       if (evidence.every((binding) => currentRestriction.isWithheldEvidence(binding.evidenceId))) {
         throw mountedConflict("The selected evidence is withheld from model input by governance.");
       }
+      const contextBuildSnapshot = buildContextReadSnapshot(
+        authority,
+        contextEvents,
+        restrictionCache,
+        currentRestriction,
+        onlyAgentTailSince(eventsBeforeRun, contextEvents) ? preRunSnapshot.governance : undefined
+      );
       const associatedPrrRequestId = exactAssociatedPrrRequestId(contextEvents, evidence);
       const preparedSourceSegments = new Set<string>();
       const contextRegistry = createMountedEvidenceTriageContextRegistry({
@@ -3282,6 +3336,7 @@ async function runMountedContradictionCloudTaskInternal(
         modelInput: true,
         handle: input.handle,
         restrictionCache,
+        contextBuildSnapshot,
         preparedSourceSegments
       });
       if (associatedPrrRequestId !== undefined) {
@@ -3303,7 +3358,8 @@ async function runMountedContradictionCloudTaskInternal(
           evidence,
           revalidate: authority.revalidate,
           readSourceArtifact: authority.readSourceArtifact,
-          restrictionCache
+          restrictionCache,
+          contextBuildSnapshot
         })
       });
       if (priorTimelineDraft === undefined) {
@@ -3476,9 +3532,7 @@ export async function runMountedEvidenceTriageTask(
     "evidence-triage",
     input.verifiedSourceArtifactCacheBytesForTest
   );
-  await authority.revalidate();
-  const eventsBeforeRun = await input.handle.ledger.readAll();
-  const projectionBeforeRun = buildAgentProjection(eventsBeforeRun);
+  const { events: eventsBeforeRun, projection: projectionBeforeRun } = authority.initialSnapshot;
   const task = projectionBeforeRun.tasks.get(input.taskId);
   if (projectionBeforeRun.identity?.residentAgentId !== residentAgentId ||
     projectionBeforeRun.identity.workspaceId !== authority.workspaceId) {
@@ -3596,7 +3650,8 @@ export async function runMountedEvidenceTriageTask(
   }
   await verifyMountedEvidenceSourceBytes(authority, evidence);
   const restrictionCache = createMountedModelInputRestrictionCache();
-  const graphContext = await mountedSpecialistFindings(input, authority, evidence, task.title, false, true, restrictionCache);
+  const preRunSnapshot = buildContextReadSnapshot(authority, eventsBeforeRun, restrictionCache);
+  const graphContext = await mountedSpecialistFindings(input, authority, evidence, task.title, false, true, restrictionCache, preRunSnapshot);
   const handoffAuthority = input.providerMode === "local-fake"
     ? await acquireMountedTaskHandoffAuthority({
         handle: input.handle,
@@ -3637,11 +3692,18 @@ export async function runMountedEvidenceTriageTask(
       });
     }
 
-    const allContextEvents = Object.freeze(await input.handle.ledger.readAll());
+    const { events: allContextEvents } = await authority.revalidateSnapshot();
     const contextEvents = resumeLocalRun
       ? mountedRunInitialContextEvents(allContextEvents, input.taskId, input.runId)
       : allContextEvents;
     graphContext?.assertCurrent(allContextEvents);
+    const contextBuildSnapshot = buildContextReadSnapshot(
+      authority,
+      contextEvents,
+      restrictionCache,
+      undefined,
+      onlyAgentTailSince(eventsBeforeRun, contextEvents) ? preRunSnapshot.governance : undefined
+    );
     const contextRegistry = createMountedEvidenceTriageContextRegistry({
       authority,
       taskId: input.taskId,
@@ -3652,7 +3714,8 @@ export async function runMountedEvidenceTriageTask(
       now: operationNow,
       modelInput: true,
       handle: input.handle,
-      restrictionCache
+      restrictionCache,
+      contextBuildSnapshot
     });
     const scope = Object.freeze({ kind: "task", refs: Object.freeze([input.taskId]) });
     await authority.revalidate();
@@ -3911,6 +3974,34 @@ async function verifyMountedEvidenceSourceBytes(
   await authority.verifySourceArtifacts(evidence);
 }
 
+function onlyAgentTailSince(
+  earlier: readonly KnowledgeEvent[],
+  later: readonly KnowledgeEvent[]
+): boolean {
+  if (later.length < earlier.length) return false;
+  if (earlier.length > 0 && later[earlier.length - 1]?.id !== earlier[earlier.length - 1]?.id) return false;
+  for (let index = earlier.length; index < later.length; index += 1) {
+    if (!later[index]!.type.startsWith("agent.")) return false;
+  }
+  return true;
+}
+
+function buildContextReadSnapshot(
+  authority: MountedTaskAuthority,
+  events: readonly KnowledgeEvent[],
+  restrictionCache: MountedModelInputRestrictionCache,
+  restriction?: MountedModelInputRestriction,
+  precomputedGovernance?: ReturnType<typeof buildGovernanceProjection>
+): MountedContextBuildReadSnapshot {
+  return Object.freeze({
+    events,
+    governance: precomputedGovernance ?? buildGovernanceProjection(events),
+    restrictionCache,
+    ...(restriction === undefined ? {} : { restriction }),
+    readSourceArtifact: authority.readVerifiedSourceArtifact
+  });
+}
+
 async function mountedSpecialistFindings(
   input: { handle: LocalRuntimeHandle; specialistGraph?: MountedSpecialistGraph | undefined; runType?: string },
   authority: MountedTaskAuthority,
@@ -3918,16 +4009,18 @@ async function mountedSpecialistFindings(
   searchText: string,
   exportableOnly = false,
   modelInput = false,
-  restrictionCache?: MountedModelInputRestrictionCache
+  restrictionCache?: MountedModelInputRestrictionCache,
+  contextBuildSnapshot?: MountedContextBuildReadSnapshot
 ) {
   if (!input.specialistGraph) return undefined;
   try {
     return await readMountedSpecialistGraph({
       graph: input.specialistGraph, handle: input.handle, evidence, revalidate: authority.revalidate,
-      readSourceArtifact: authority.readSourceArtifact,
+      readSourceArtifact: contextBuildSnapshot?.readSourceArtifact ?? authority.readSourceArtifact,
       planner: input.runType === "investigation-planner", runType: input.runType, exportableOnly, modelInput,
       searchText: searchText.slice(0, 500),
-      ...(restrictionCache === undefined ? {} : { restrictionCache })
+      ...(restrictionCache === undefined ? {} : { restrictionCache }),
+      ...(contextBuildSnapshot === undefined ? {} : { contextBuildSnapshot })
     });
   } catch {
     throw mountedConflict("Mounted specialist graph is unavailable for the current evidence scope.");
@@ -4912,7 +5005,10 @@ async function captureMountedTaskAuthority(
   } catch {
     throw mountedConflict("A current authenticated portable workspace mount is required.");
   }
-  const revalidate = async (): Promise<void> => {
+  const revalidateSnapshot = async (): Promise<{
+    readonly events: readonly KnowledgeEvent[];
+    readonly projection: ReturnType<typeof buildAgentProjection>;
+  }> => {
     try {
       assertMountedResidentTaskRuntimeBinding({ handle, runtime });
     } catch {
@@ -4937,7 +5033,7 @@ async function captureMountedTaskAuthority(
     if (currentManifestHash !== capturedManifestHash) {
       throw mountedConflict("The authenticated portable workspace mount is stale.");
     }
-    const events = await handle.ledger.readAll();
+    const events = Object.freeze(await handle.ledger.readAll());
     const projection = buildAgentProjection(events);
     if (mountedResidentSupervisionIsPaused(events)) {
       throw mountedConflict("Resident supervision is paused for mounted task execution.");
@@ -4959,8 +5055,12 @@ async function captureMountedTaskAuthority(
       (projection.identity.residentAgentId !== residentAgentId || projection.identity.workspaceId !== capturedWorkspace.workspaceId)) {
       throw mountedConflict("Resident identity does not match the authenticated portable workspace.");
     }
+    return Object.freeze({ events, projection });
   };
-  await revalidate();
+  const revalidate = async (): Promise<void> => {
+    await revalidateSnapshot();
+  };
+  const initialSnapshot = await revalidateSnapshot();
   const verifiedSourceArtifacts = new Map<ContentHash, Buffer>();
   const verifiedSourceArtifactUtf8 = new Map<ContentHash, string | undefined>();
   let verifiedSourceArtifactBytes = 0;
@@ -4991,7 +5091,9 @@ async function captureMountedTaskAuthority(
     policyHash: capturedPolicy.policyHash,
     allowedRunTypes: capturedPolicy.allowedRunTypes,
     activeLocksHash: capturedActiveLocksHash,
+    initialSnapshot,
     revalidate,
+    revalidateSnapshot,
     async readWorkspaceManifestArtifact(): Promise<Buffer> {
       await revalidate();
       return Buffer.from(capturedManifestBytes);
@@ -5000,6 +5102,10 @@ async function captureMountedTaskAuthority(
       await revalidate();
       const verified = await loadVerifiedSourceArtifact(contentHash);
       await revalidate();
+      return Buffer.from(verified);
+    },
+    async readVerifiedSourceArtifact(contentHash: ContentHash): Promise<Buffer> {
+      const verified = await loadVerifiedSourceArtifact(contentHash);
       return Buffer.from(verified);
     },
     async verifySourceArtifacts(
@@ -6891,14 +6997,21 @@ function createMountedEvidenceTriageContextRegistry(input: {
   readonly modelInput?: boolean;
   readonly handle?: Pick<LocalRuntimeHandle, "mountedWorkspace">;
   readonly restrictionCache?: MountedModelInputRestrictionCache;
+  readonly contextBuildSnapshot?: MountedContextBuildReadSnapshot | undefined;
   readonly preparedSourceSegments?: Set<string>;
 }) {
   const registry = createContextPackRegistry();
   let modelInputRestrictionPromise: Promise<MountedModelInputRestriction | undefined> | undefined;
   const restriction = () => modelInputRestrictionPromise ??= input.modelInput === true
-    ? mountedModelInputRestriction(input.handle ?? {}, input.events, input.evidence.map((binding) => binding.evidenceId), input.restrictionCache)
+    ? (input.contextBuildSnapshot?.restriction !== undefined && input.contextBuildSnapshot.events === input.events
+      ? Promise.resolve(input.contextBuildSnapshot.restriction)
+      : mountedModelInputRestriction(input.handle ?? {}, input.events, input.evidence.map((binding) => binding.evidenceId), input.restrictionCache))
     : Promise.resolve(undefined);
-  const governance = buildGovernanceProjection(input.events);
+  const governance = input.contextBuildSnapshot?.events === input.events
+    ? input.contextBuildSnapshot.governance
+    : buildGovernanceProjection(input.events);
+  const evidenceById = new Map(input.evidence.map((binding) => [binding.evidenceId, binding]));
+  const eventsById = new Map(input.events.map((event) => [event.id, event]));
   const investigativeScope = Object.freeze({ kind: "task" as const, id: input.taskId });
   const acceptedAssertions = acceptedGraphAssertionRows(input.events, input.evidence);
   const governanceRestrictions = mountedGovernanceRestrictionRows(input.events, input.evidence);
@@ -6970,9 +7083,11 @@ function createMountedEvidenceTriageContextRegistry(input: {
     },
     evidenceReader: {
       readEvidenceByIds: async ({ evidenceIds, contentHashes }) => {
-        await input.authority.revalidate();
+        if (input.contextBuildSnapshot === undefined) {
+          await input.authority.revalidate();
+        }
         return Promise.all(evidenceIds.map(async (evidenceId, index): Promise<InvestigativeEvidenceRow> => {
-          const binding = input.evidence.find((candidate) => candidate.evidenceId === evidenceId);
+          const binding = evidenceById.get(evidenceId);
           if (binding === undefined || binding.contentHash !== contentHashes[index]) {
             throw mountedConflict("Evidence context no longer matches the mounted source binding.");
           }
@@ -7037,7 +7152,7 @@ function createMountedEvidenceTriageContextRegistry(input: {
     eventReader: {
       readEventsByIds: async ({ eventIds }) => {
         return eventIds.map((eventId) => {
-          const event = input.events.find((candidate) => candidate.id === eventId);
+          const event = eventsById.get(eventId);
           if (event === undefined) throw mountedConflict("Mounted evidence provenance event is unavailable.");
           return Object.freeze({
             eventId: event.id,

@@ -757,6 +757,128 @@ describe("helix:query cli runner", () => {
     expect(result.summary.hitCount).toBe(1);
   });
 
+  it("emits direct text_search_nodes without Passage label scans, post-filters superseded extractions, and retries at cap when starved", async () => {
+    const bm25Batches: string[] = [];
+    let bm25Call = 0;
+    const client: HelixReadClient = {
+      async executeRead<R>(batch: ReadBatch): Promise<R> {
+        const json = batch.toQueryJson();
+        if (json.includes("text_search_nodes")) {
+          bm25Call += 1;
+          bm25Batches.push(json);
+          expect(json).not.toContain("nodes_where");
+          expect(json).not.toContain("is_in");
+          if (bm25Call === 1) {
+            return {
+              passages: Array.from({ length: 16 }, (_, index) => ({
+                $id: String(index + 1),
+                $label: "Passage",
+                $score: 5 - index * 0.01,
+                stableKey: `passage:ev_sem:parse_old:${index}`,
+                _db: "ws_i4_corridor",
+                evidenceId: "ev_sem",
+                extractionId: "parse_old",
+                text: "task force superseded",
+                locator: `page=${index + 1}`
+              }))
+            } as R;
+          }
+          return {
+            passages: [
+              {
+                $id: "100",
+                $label: "Passage",
+                $score: 9.0,
+                stableKey: "passage:ev_sem:parse_old:0",
+                _db: "ws_i4_corridor",
+                evidenceId: "ev_sem",
+                extractionId: "parse_old",
+                text: "task force superseded",
+                locator: "page=1"
+              },
+              {
+                $id: "101",
+                $label: "Passage",
+                $score: 9.5,
+                stableKey: "passage:ev_foreign:0",
+                _db: "ws_foreign",
+                evidenceId: "ev_sem",
+                extractionId: "parse_latest",
+                text: "task force foreign tenant",
+                locator: "page=1"
+              },
+              {
+                $id: "102",
+                $label: "Passage",
+                $score: 4.0,
+                stableKey: "passage:ev_sem:parse_latest:b",
+                _db: "ws_i4_corridor",
+                evidenceId: "ev_sem",
+                extractionId: "parse_latest",
+                text: "task force latest b",
+                locator: "page=2"
+              },
+              {
+                $id: "103",
+                $label: "Passage",
+                $score: 4.0,
+                stableKey: "passage:ev_sem:parse_latest:a",
+                _db: "ws_i4_corridor",
+                evidenceId: "ev_sem",
+                extractionId: "parse_latest",
+                text: "task force latest a",
+                locator: "page=3"
+              }
+            ]
+          } as R;
+        }
+        if (json.includes('"string":"Document"')) {
+          return { nodes: documentRows() } as R;
+        }
+        if (json.includes('"string":"ExtractionRecord"')) {
+          return {
+            nodes: [
+              {
+                $id: "e1",
+                $label: "ExtractionRecord",
+                stableKey: "extraction:parse_old",
+                _db: "ws_i4_corridor",
+                evidenceId: "ev_sem",
+                extractionId: "parse_old",
+                ordinal: 1,
+                extractionStatus: "extracted"
+              },
+              {
+                $id: "e2",
+                $label: "ExtractionRecord",
+                stableKey: "extraction:parse_latest",
+                _db: "ws_i4_corridor",
+                evidenceId: "ev_sem",
+                extractionId: "parse_latest",
+                ordinal: 2,
+                extractionStatus: "extracted"
+              }
+            ]
+          } as R;
+        }
+        if (json.includes('"string":"Agency"')) {
+          return { nodes: agencyRows() } as R;
+        }
+        throw new Error(`unexpected read ${json}`);
+      }
+    };
+    const result = await queryHelixPassagesByBm25(client, {
+      databaseName: "ws_i4_corridor",
+      query: "task force",
+      k: 2
+    });
+    expect(bm25Batches).toHaveLength(2);
+    expect(result.hits.map((hit) => hit.passageId)).toEqual([
+      "passage:ev_sem:parse_latest:a",
+      "passage:ev_sem:parse_latest:b"
+    ]);
+  });
+
   it.runIf(Boolean(process.env.HELIX_LIVE_TEST_URL))("ranks only current passages before applying the BM25 limit", async () => {
     const env = { DO_NOT_TRACK: "1", HELIX_TELEMETRY_LEVEL: "off" };
     const client = new HelixClient({ url: process.env.HELIX_LIVE_TEST_URL!, env });
