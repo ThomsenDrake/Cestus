@@ -220,29 +220,39 @@ const canonicalProductionPromptTemplateMaterial: CanonicalProductionPromptTempla
       skeleton: {
         candidates: [{
           candidateId: "contradiction_context_001",
-          comparedSourceRefs: ["ev_context_001", "assertion_context_002"],
-          evidenceIds: ["ev_context_001"],
-          evidenceContentHashes: ["sha256:1111111111111111111111111111111111111111111111111111111111111111"],
+          comparedSourceRefs: ["ev_context_001", "ev_context_002"],
+          evidenceIds: ["ev_context_001", "ev_context_002"],
+          evidenceContentHashes: [
+            "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+            "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+          ],
           assertionIds: [],
           prrEventRefs: [],
           timelineItemIds: [],
           category: "direct-conflict",
           confidence: 0.5,
           confidenceCaveat: "Confidence is limited to the exact compared sources.",
-          rationale: "Sources require human contradiction review.",
-          uncertaintyRefs: ["ev_context_001"],
+          rationale: "Two cited sources state different values for the same item and need human review.",
+          uncertaintyRefs: ["ev_context_001", "ev_context_002"],
           alternativeExplanations: ["The sources may use different scope or date precision."],
-          requestedFollowupEvidence: ["Request a source that resolves the differing statements."],
-          requiredReviewerAction: "review"
+          requestedFollowupEvidence: ["Request the underlying source records covering the same reporting period."],
+          requiredReviewerAction: "review",
+          passageCitations: [
+            { passageId: "passage_context_001", quote: "Exact verbatim quote from the first offered passage." },
+            { passageId: "passage_context_002", quote: "Exact verbatim quote from the second offered passage." }
+          ]
         }]
       },
       guidance: [
-        "candidates object shape requires candidateId, comparedSourceRefs, evidenceIds, evidenceContentHashes, assertionIds, prrEventRefs, timelineItemIds, category, confidence, confidenceCaveat, rationale, uncertaintyRefs, alternativeExplanations, requestedFollowupEvidence, and requiredReviewerAction.",
+        "candidates object shape requires candidateId, comparedSourceRefs, evidenceIds, evidenceContentHashes, assertionIds, prrEventRefs, timelineItemIds, category, confidence, confidenceCaveat, rationale, uncertaintyRefs, alternativeExplanations, requestedFollowupEvidence, requiredReviewerAction, and passageCitations.",
         "Identifier patterns: candidateId contradiction_..., evidenceIds ev_..., timelineItemIds timeline_..., hashes sha256:<64 lowercase hex>.",
         "Category enum choices: direct-conflict, timeline-conflict, attribution-conflict, quantitative-conflict, scope-conflict.",
-        "Compare at least two distinct exact verified refs. comparedSourceRefs lists the evidence ids that disagree. Do not add assertion ids to that list. assertionIds, prrEventRefs, and timelineItemIds stay [] unless each value is one of comparedSourceRefs and is copied character-for-character. evidenceContentHashes must exactly match the contentHash of the cited evidence ids. Preserve uncertainty refs, confidence caveats, alternative explanations, and requested follow-up evidence.",
-        "Keep rationale, caveat, alternatives, and follow-up prose neutral and source-descriptive. Do not put authority decisions, questions, or advice in narrative fields; encode the human step only with requiredReviewerAction.",
-        "requiredReviewerAction enum choices: review, request-evidence, request-claim-link-review. Candidates are advisory only and may be [] when no grounded conflict is present."
+        "Compare at least two distinct exact verified refs across at least two distinct evidence items with distinct content hashes. comparedSourceRefs lists the evidence ids that disagree. Do not add assertion ids to that list. assertionIds, prrEventRefs, and timelineItemIds stay [] unless each value is one of comparedSourceRefs and is copied character-for-character. evidenceContentHashes must exactly match the contentHash of the cited evidence ids. Preserve uncertainty refs, confidence caveats, alternative explanations, and requested follow-up evidence.",
+        "passageCitations items are objects {\"passageId\":\"string\",\"quote\":\"string\"}. Add startUtf16 only to pick among repeated quotes. When Corpus passage blocks are offered, ground every candidate across at least two distinct evidence items with distinct content hashes: copy each cited passageId character-for-character from a Corpus passage block and copy quote verbatim from that passage text, as a short span that occurs exactly once in it.",
+        "Any citation whose passageId is not offered or whose quote does not match the passage text is dropped and counted for the reviewer. Every candidate must retain verified verbatim quotes from at least two distinct cited evidence items. Return {\"candidates\":[]} when no grounded cross-document conflict is present.",
+        "Keep rationale, confidenceCaveat, alternativeExplanations, and requestedFollowupEvidence as plain source-descriptive comparison notes for a human reviewer, without appending authority disclaimers, negated comma lists, or before/not clauses ending in accepted, resolved, or authorized.",
+        "Omit words such as accepted, rejected, contested, superseded, relinked, finalized, published, resolved, authorized, cleared, sent, or filed from narrative fields. Use full, entire, or unredacted instead of complete, completed, completion, or recorded when referring to an entire record set, and encode the human step only with requiredReviewerAction.",
+        "requiredReviewerAction enum choices: review, request-evidence, request-claim-link-review. Candidates are advisory leads for human review and may be [] when no grounded cross-document conflict is present."
       ]
     }),
     "investigation-planner": outputInstruction({
@@ -524,7 +534,7 @@ export function renderProductionSpecialistPrompt(
   return artifact;
 }
 
-export type ProductionSpecialistRepairRule = "authority-claim" | "claims-required";
+export type ProductionSpecialistRepairRule = "authority-claim" | "claims-required" | "sourced-narrative";
 
 export interface ProductionSpecialistRepairIssue {
   readonly path: string;
@@ -534,7 +544,8 @@ export interface ProductionSpecialistRepairIssue {
 
 const productionSpecialistRepairRules: Readonly<Record<ProductionSpecialistRepairRule, string>> = Object.freeze({
   "authority-claim": "must not claim authority, an external effect, or accepted ontology truth",
-  "claims-required": "must include at least one claim that quotes an offered corpus passage"
+  "claims-required": "must include at least one claim that quotes an offered corpus passage",
+  "sourced-narrative": "must remain source-descriptive and use typed reviewer action fields instead of governed authority morphology"
 });
 
 const repairIssuePath = /^[a-zA-Z]+(?:\.(?:0|[1-9][0-9]{0,2}|[a-zA-Z]+)){0,3}$/;
@@ -550,22 +561,25 @@ export function deriveProductionSpecialistRepairPrompt(input: {
   const source = input.source;
   const production = source.manifest.production;
   if (!isProductionSpecialistPromptArtifactRendererVerified(source) ||
-    source.manifest.runType !== "investigation-planner" ||
+    (source.manifest.runType !== "investigation-planner" && source.manifest.runType !== "contradiction-finder") ||
     production?.schemaVersion !== "agent-production-prompt-binding.v1" ||
     source.resolvedContextPacks === undefined) {
-    throw new Error("A repair turn requires a renderer-verified investigation planner prompt artifact");
+    throw new Error("A repair turn requires a renderer-verified investigation planner or contradiction finder prompt artifact");
   }
   if (input.issues.length === 0 || input.issues.length > 48 ||
     new Set(input.issues.map((issue) => issue.path)).size !== input.issues.length ||
     input.issues.some((issue) =>
       !repairIssuePath.test(issue.path) ||
       productionSpecialistRepairRules[issue.rule] === undefined ||
+      (issue.rule === "claims-required" && source.manifest.runType !== "investigation-planner") ||
+      (issue.rule === "sourced-narrative" && source.manifest.runType !== "contradiction-finder") ||
       (issue.rule === "claims-required") !== (issue.path === "claims") ||
       (issue.previousText !== undefined && issue.previousText.length > 10_000))) {
-    throw new Error("Repair turn issues must name bounded planner output fields and registered rules");
+    throw new Error("Repair turn issues must name bounded specialist output fields and registered rules");
   }
-  const textPaths = input.issues.filter((issue) => issue.rule === "authority-claim").map((issue) => issue.path);
+  const textPaths = input.issues.filter((issue) => issue.rule === "authority-claim" || issue.rule === "sourced-narrative").map((issue) => issue.path);
   const claimsListed = input.issues.some((issue) => issue.rule === "claims-required");
+  const isPlanner = source.manifest.runType === "investigation-planner";
   const section = [
     "Repair turn: your previous JSON output was checked and only the fields listed below failed. Every other field is kept exactly as you returned it.",
     ...input.issues.map((issue) => issue.rule === "claims-required"
@@ -576,10 +590,14 @@ export function deriveProductionSpecialistRepairPrompt(input: {
       : "Return exactly one JSON object and nothing else, shaped {\"repairs\":[{\"path\":\"<listed field>\",\"text\":\"<replacement text>\"}]}.",
     textPaths.length === 0
       ? "repairs is []."
-      : `repairs has one item for each of these fields and no others: ${textPaths.join(", ")}. Each replacement keeps the field's meaning as a plain advisory review note about the evidence or plan, omits authority disclaimers and negated lists, and uses full, entire, or unredacted instead of complete, completed, completion, or recorded.`,
-    claimsListed
-      ? "claims lists at least one claim in the claims shape above, each quoting an offered corpus passage verbatim."
-      : "Omit claims."
+      : isPlanner
+        ? `repairs has one item for each of these fields and no others: ${textPaths.join(", ")}. Each replacement keeps the field's meaning as a plain advisory review note about the evidence or plan, omits authority disclaimers and negated lists, and uses full, entire, or unredacted instead of complete, completed, completion, or recorded.`
+        : `repairs has one item for each of these fields and no others: ${textPaths.join(", ")}. Each replacement keeps the field's meaning as a plain source-descriptive comparison note for a human reviewer, omits authority disclaimers, negated lists, and words such as accepted, rejected, contested, superseded, relinked, finalized, published, resolved, or authorized, and uses full, entire, or unredacted instead of complete, completed, completion, or recorded.`,
+    ...(isPlanner
+      ? [claimsListed
+          ? "claims lists at least one claim in the claims shape above, each quoting an offered corpus passage verbatim."
+          : "Omit claims."]
+      : [])
   ].join("\n");
   const text = `${source.text}\n\n${section}`;
   assertAgentSecretSafeText(text, "rendered production repair prompt");
@@ -1244,6 +1262,13 @@ function withoutRendererHash(
 function canonicalRegisteredRendererMaterial(
   registration: Omit<ProductionSpecialistPromptRegistration, "rendererHash" | "historicalRendererHashes">
 ): ProductionSpecialistRendererMaterial {
+  const expandedPayloadLimits =
+    registration.runType === "investigation-planner" ||
+    registration.runType === "prr-negotiation" ||
+    registration.runType === "contradiction-finder";
+  const usesCorpusPassages =
+    registration.runType === "investigation-planner" ||
+    registration.runType === "contradiction-finder";
   return Object.freeze({
     version: 1,
     registration: Object.freeze({ ...registration }),
@@ -1252,20 +1277,20 @@ function canonicalRegisteredRendererMaterial(
     payloadRenderers: payloadRenderingPolicyMaterial.renderers,
     limits: Object.freeze({
       redactionBehavior: payloadRenderingPolicyMaterial.redactionBehavior,
-      maximumPayloadFieldTextCharacters: registration.runType === "investigation-planner" || registration.runType === "prr-negotiation"
+      maximumPayloadFieldTextCharacters: expandedPayloadLimits
         ? 10_000
         : payloadRenderingPolicyMaterial.maximumPayloadFieldTextCharacters,
-      maximumPayloadArrayItems: registration.runType === "investigation-planner" || registration.runType === "prr-negotiation"
+      maximumPayloadArrayItems: expandedPayloadLimits
         ? 64
         : payloadRenderingPolicyMaterial.maximumPayloadArrayItems,
-      maximumRenderedPayloadSectionBytes: registration.runType === "investigation-planner" || registration.runType === "prr-negotiation"
+      maximumRenderedPayloadSectionBytes: expandedPayloadLimits
         ? 262_144
         : payloadRenderingPolicyMaterial.maximumRenderedPayloadSectionBytes,
       truncationSuffix: payloadRenderingPolicyMaterial.truncationSuffix,
       fieldLineFormat: payloadRenderingPolicyMaterial.fieldLineFormat,
       promptControlLiteralEscapes: payloadRenderingPolicyMaterial.promptControlLiteralEscapes
     }),
-    ...(registration.runType === "investigation-planner" ? { corpusPassages: plannerCorpusPassageMaterial } : {})
+    ...(usesCorpusPassages ? { corpusPassages: plannerCorpusPassageMaterial } : {})
   });
 }
 

@@ -134,6 +134,118 @@ describe("mounted production prompt readback authority", () => {
       artifact: parsedHistorical
     })).toThrow(/renderer hash mismatch/i);
   });
+
+  it("allows readback for a pre-upgrade 8-pack contradiction-finder prompt without corpus-passages.v1 while rejecting active execution", async () => {
+    const registration = productionSpecialistPromptRegistrationFor("contradiction-finder");
+    const preUpgradeHash = "sha256:659d837936bd045290af9a13fe0f24c0451bb4e50aa83cd8c8dd318895c5ce37";
+    expect(registration.historicalRendererHashes).toContain(preUpgradeHash);
+
+    const registry = createContextPackRegistry();
+    for (const requirement of registration.contextRequirements) {
+      if (requirement.requirementMode !== "always") continue;
+      const parser = (payload: AgentContextPackJsonValue) => payload;
+      Object.defineProperty(parser, "cestusContextPackParserId", { value: requirement.contextPackId });
+      registerContextPackPayloadParserAuthority(parser);
+      registry.register({
+        descriptor: {
+          contextPackId: requirement.contextPackId,
+          version: 1,
+          label: `Readback ${requirement.contextPackId}`,
+          maxBytes: 65_536,
+          requiredProvenanceKinds: ["event-id"],
+          redactionPolicy: "safe-summary",
+          sourceProjection: "agent.test"
+        },
+        parsePayload: parser,
+        build: () => buildResolvedContextPack({
+          contextPackId: requirement.contextPackId,
+          version: 1,
+          generatedAt: "2026-07-15T21:00:00.000Z",
+          payload: fixturePayload(requirement.contextPackId),
+          safeSummary: `Readback ${requirement.contextPackId}.`,
+          provenanceRefs: ["evt_readback_fixture"]
+        })
+      });
+    }
+    const currentResolved = await Promise.all(registration.contextRequirements
+      .filter((requirement) => requirement.requirementMode === "always")
+      .map(async (requirement) => await registry.buildResolved(requirement.contextPackId)));
+    const currentPrompt = renderProductionSpecialistPrompt({
+      taskId: "task_readback_contradiction",
+      runId: "run_readback_contradiction",
+      runType: "contradiction-finder",
+      generatedAt: "2026-07-15T21:00:00.000Z",
+      scope: { kind: "task", refs: ["task_readback_contradiction"] },
+      resolvedContextPacks: currentResolved
+    });
+    const preUpgradePacks = currentResolved.filter((pack) => pack.ref.contextPackId !== "corpus-passages.v1");
+    const serialized = JSON.parse(Buffer.from(serializePromptArtifactEnvelope(currentPrompt)).toString("utf8")) as {
+      manifest: Record<string, unknown> & {
+        inputArtifactHash: string;
+        contextPackRefs: readonly { readonly contextPackId: string }[];
+        production: Record<string, unknown> & {
+          evaluatedContextRequirements: readonly { readonly contextPackId: string }[];
+          resolvedPayloadAudits: readonly { readonly contextPackId: string }[];
+        };
+      };
+      text: string;
+      resolvedContextPacks?: readonly { readonly ref: { readonly contextPackId: string } }[];
+    };
+    const preUpgradeRefs = serialized.manifest.contextPackRefs.filter((ref) => ref.contextPackId !== "corpus-passages.v1");
+    const preUpgradeEvaluated = serialized.manifest.production.evaluatedContextRequirements
+      .filter((req) => req.contextPackId !== "corpus-passages.v1");
+    const preUpgradeAudits = serialized.manifest.production.resolvedPayloadAudits
+      .filter((audit) => audit.contextPackId !== "corpus-passages.v1");
+    const preUpgradeSerializedPacks = serialized.resolvedContextPacks
+      ?.filter((pack) => pack.ref.contextPackId !== "corpus-passages.v1");
+    const { inputArtifactHash: _ignored, ...manifestWithoutHash } = serialized.manifest;
+    const preUpgradeManifestWithoutHash = {
+      ...manifestWithoutHash,
+      contextPackRefs: preUpgradeRefs,
+      production: {
+        ...serialized.manifest.production,
+        rendererHash: preUpgradeHash,
+        evaluatedContextRequirements: preUpgradeEvaluated,
+        resolvedPayloadAudits: preUpgradeAudits
+      }
+    };
+    const preUpgradeHashDigest = hashAgentContextPack({
+      manifest: preUpgradeManifestWithoutHash,
+      text: serialized.text
+    });
+    const preUpgradeBytes = Buffer.from(stableJson({
+      manifest: {
+        inputArtifactHash: preUpgradeHashDigest,
+        ...preUpgradeManifestWithoutHash
+      },
+      text: serialized.text,
+      ...(preUpgradeSerializedPacks === undefined ? {} : { resolvedContextPacks: preUpgradeSerializedPacks })
+    }), "utf8");
+
+    const parsedPreUpgrade = parsePromptArtifactEnvelope(preUpgradeBytes, {
+      authoritativeResolvedContextPacks: preUpgradePacks
+    });
+    expect(parsedPreUpgrade.manifest.runType).toBe("contradiction-finder");
+    expect(parsedPreUpgrade.manifest.contextPackRefs.map((ref) => ref.contextPackId)).not.toContain("corpus-passages.v1");
+
+    const authority = createMountedProductionPromptReadbackAuthority({
+      currentMount: () => ({ workspaceId: "ws_readback_test", rootDir: "/workspace", blobRoot: "/workspace/blobs" })
+    });
+    const witness = await issueMountedProductionPromptReadback({
+      serializedEnvelope: preUpgradeBytes,
+      authoritativeResolvedContextPacks: preUpgradePacks,
+      authority,
+      rereadCanonicalBytes: async () => preUpgradeBytes
+    });
+    await expect(consumeMountedProductionPromptReadbackWitness(witness, {
+      workspaceId: "ws_readback_test",
+      taskId: "task_readback_contradiction",
+      runId: "run_readback_contradiction",
+      runType: "contradiction-finder",
+      scopeApplicabilityHash: parsedPreUpgrade.manifest.production!.scopeApplicabilityHash,
+      contextPackRefs: parsedPreUpgrade.manifest.contextPackRefs
+    })).rejects.toThrow(/current registered specialist renderer/i);
+  });
 });
 
 function rewriteStoredPromptRendererHash(
@@ -248,6 +360,8 @@ function fixturePayload(contextPackId: string): AgentContextPackJsonValue {
   switch (contextPackId) {
     case "accepted-graph-projection.v1": return { items: { assertions: [{ assertionId: "assertion_001", evidenceId: "ev_001", safeStatement: "Evidence requires review." }], entities: [], relationships: [] } };
     case "evidence-summary.v1": return { items: [{ evidenceId: "ev_001", ingestionEventId: "evt_ingested_001", contentHash: "sha256:1111111111111111111111111111111111111111111111111111111111111111", safeNarrative: "Evidence is available." }] };
+    case "timeline-draft-summary.v1": return { items: [], omissions: ["No prior timeline draft is selected."] };
+    case "corpus-passages.v1": return { schemaVersion: "corpus-passages.v1", status: "unbound", trust: "untrusted-source-text", queryPlan: { exact: [], bm25: [] }, bm25: "not-run", passages: [], omitted: { outOfScope: 0, governance: 0, secretRisk: 0, overLength: 0, budget: 0 } };
     case "governance-locks.v1": return { items: { activeLocks: [{ lockId: "lock_001", lockKind: "review", safeReason: "Human review.", activatedBy: "agent_test", activatedAt: "2026-07-15T21:00:00.000Z", relatedEventIds: ["evt_lock_001"], projectionEventIds: ["evt_lock_001"] }], governanceRestrictions: [] } };
     case "agent-memory-summary.v1": return { memory: { activeMemory: ["Preserve review caveats."], aggregateCounts: { active: 1 }, sourceEventIds: ["evt_memory_001"], artifactHashes: [] } };
     case "task-run-history.v1": return { history: { projectionHighWaterMark: 1, projectionSourceRef: "agent.test", tasks: [{ taskId: "task_readback_test", status: "queued", statusReasonCode: "Awaiting review." }], runs: [], modelInvocations: [], toolRequests: [], aggregateCounts: { tasks: 1 }, sourceEventIds: ["evt_task_001"], artifactHashes: [] } };

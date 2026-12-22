@@ -17,6 +17,7 @@ import {
   productionSpecialistPromptRegistrations
 } from "./production-specialist-prompts.js";
 import {
+  historicalContextRequirementsForRendererHash,
   isRegisteredHistoricalOrCurrentRendererHash,
   type ProductionRunScope
 } from "./production-specialist-registration-metadata.js";
@@ -757,7 +758,13 @@ function normalizeProductionBindingV1(
     throw new Error("Production prompt binding does not match the registered specialist renderer");
   }
 
-  assertEvaluatedContextRequirements(production.evaluatedContextRequirements, registration.contextRequirements, manifest.contextPackRefs);
+  assertEvaluatedContextRequirementsForBinding(
+    production.evaluatedContextRequirements,
+    registration,
+    production.rendererHash,
+    manifest.contextPackRefs,
+    options.allowHistoricalRendererHash === true
+  );
   const expectedAudits = verifiedResolvedContextPacks === undefined
     ? auditsFromContextPackRefs(manifest.contextPackRefs)
     : auditsFromVerifiedResolvedContextPacks(verifiedResolvedContextPacks);
@@ -879,7 +886,13 @@ function normalizePersistedProductionBindingV2(
   ) {
     throw new Error("Production v2 binding derived hash mismatch");
   }
-  assertEvaluatedContextRequirements(persisted.evaluatedContextRequirements, registration.contextRequirements, manifest.contextPackRefs);
+  assertEvaluatedContextRequirementsForBinding(
+    persisted.evaluatedContextRequirements,
+    registration,
+    persisted.rendererHash,
+    manifest.contextPackRefs,
+    options.allowHistoricalRendererHash === true
+  );
   const expectedAudits = verifiedResolvedContextPacks === undefined
     ? auditsFromContextPackRefs(manifest.contextPackRefs)
     : auditsFromVerifiedResolvedContextPacks(verifiedResolvedContextPacks);
@@ -894,6 +907,28 @@ function normalizePersistedProductionBindingV2(
     exactRunBinding,
     resolvedPayloadAudits: expectedAudits
   }) as PromptArtifactProductionBindingV2;
+}
+
+function assertEvaluatedContextRequirementsForBinding(
+  evaluated: readonly PromptArtifactEvaluatedContextRequirement[],
+  registration: ReturnType<typeof productionSpecialistPromptRegistrationFor>,
+  rendererHash: string,
+  refs: readonly ContextPackRef[],
+  allowHistoricalRendererHash: boolean
+): void {
+  if (allowHistoricalRendererHash && rendererHash !== registration.rendererHash) {
+    const historical = historicalContextRequirementsForRendererHash(registration, rendererHash);
+    if (historical !== registration.contextRequirements) {
+      try {
+        assertEvaluatedContextRequirements(evaluated, historical, refs);
+        return;
+      } catch {
+        assertEvaluatedContextRequirements(evaluated, registration.contextRequirements, refs);
+        return;
+      }
+    }
+  }
+  assertEvaluatedContextRequirements(evaluated, registration.contextRequirements, refs);
 }
 
 function assertEvaluatedContextRequirements(

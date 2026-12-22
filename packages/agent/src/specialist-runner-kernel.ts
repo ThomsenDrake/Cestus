@@ -608,7 +608,8 @@ export async function assertSelectedSpecialistProviderByteTransferApproval(
 
 const auditedCloudRunTypes: ReadonlySet<Exclude<AgentSpecialistRunType, "ontology-bootstrap">> = new Set([
   "investigation-planner",
-  "prr-negotiation"
+  "prr-negotiation",
+  "contradiction-finder"
 ]);
 
 async function assertProviderReadinessAllowsInvocation(

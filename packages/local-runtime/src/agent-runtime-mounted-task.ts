@@ -143,6 +143,7 @@ import {
 } from "./portable-mounted-agent-artifact-stores.js";
 import {
   consumeMountedSourcedInvestigationDispatch,
+  createMountedContradictionFinderSpecialistRunner,
   createMountedInvestigationPlannerSpecialistRunner,
   createMountedPrrNegotiationSpecialistRunner,
   createReportBuilderSpecialistRunner,
@@ -984,6 +985,26 @@ export function createMountedSourcedInvestigationExecutionPort(input: {
         }, { acquireHandoff });
       }
       const model = configuredSourcedTurn(input.handle, input.now, input.operator);
+      if (
+        task.runType === "contradiction-finder" &&
+        input.specialistGraph !== undefined &&
+        model !== undefined &&
+        input.legacySourcedTurnApprovalForTest !== true
+      ) {
+        return await runMountedContradictionCloudTaskInternal({
+          handle: input.handle,
+          specialistGraph: input.specialistGraph,
+          now: input.now,
+          taskId: task.taskId,
+          runId: task.runId,
+          ...(task.investigationId === undefined ? {} : { investigationId: task.investigationId }),
+          evidenceIds: task.evidenceIds,
+          ...(input.operator === undefined ? {} : { operator: input.operator }),
+          ...(input.beforePromptArtifactWriteForTest === undefined ? {} : {
+            beforePromptArtifactWriteForTest: input.beforePromptArtifactWriteForTest
+          })
+        }, { acquireHandoff, model });
+      }
       return await runMountedSourcedInvestigation({
         handle: input.handle,
         specialistGraph: input.specialistGraph,
@@ -1402,7 +1423,8 @@ async function failMountedAdvisoryLiveAttempt(input: {
   const started = events.find((event): event is KnowledgeEventOf<"agent.specialist-run.started"> =>
     event.type === "agent.specialist-run.started" && event.payload.runId === input.runId
   );
-  if (started?.payload.taskId === undefined || !isMountedAdvisoryRunType(started.payload.runType)) return;
+  if (started?.payload.taskId === undefined ||
+    (!isMountedAdvisoryRunType(started.payload.runType) && started.payload.runType !== "contradiction-finder")) return;
   const projection = buildAgentProjection(events);
   const task = projection.tasks.get(started.payload.taskId);
   const run = projection.runs.get(input.runId);
@@ -2616,40 +2638,9 @@ async function runMountedAdvisoryTaskInternal(
     preparedSourceSegments
   });
   if (input.runType === "investigation-planner") {
-    const selectedEvidenceIds = new Set(evidence.map((binding) => binding.evidenceId));
-    const occurrenceNameById = new Map<string, string>();
-    const ingestedLabelByEvidenceId = new Map<string, string>();
-    for (const event of contextEvents) {
-      if (event.type === "ingestion.occurrence.observed") {
-        const rawPath = event.payload.internalPath ?? event.payload.sourcePath;
-        const base = rawPath.split(/[\\/]/).filter(Boolean).at(-1);
-        if (base !== undefined) occurrenceNameById.set(event.payload.occurrenceId, base);
-      } else if (event.type === "evidence.ingested" && selectedEvidenceIds.has(event.payload.evidenceId)) {
-        ingestedLabelByEvidenceId.set(event.payload.evidenceId, event.payload.source.label);
-      }
-    }
-    const evidenceLabels: Record<string, readonly string[]> = {};
-    for (const binding of evidence) {
-      const occurrenceNames = [...new Set(
-        [...binding.occurrenceIds]
-          .sort()
-          .map((occurrenceId) => occurrenceNameById.get(occurrenceId))
-          .filter((name): name is string => name !== undefined && name.trim().length > 0)
-      )];
-      if (occurrenceNames.length > 0) {
-        evidenceLabels[binding.evidenceId] = occurrenceNames;
-      } else {
-        const fallbackLabel = ingestedLabelByEvidenceId.get(binding.evidenceId);
-        if (fallbackLabel !== undefined) evidenceLabels[binding.evidenceId] = [fallbackLabel];
-      }
-    }
     registerCorpusPassagesContextPack(contextRegistry, {
       generatedAt: operationTimestamp,
-      querySeeds: {
-        taskTitle: task.title,
-        ...(task.description === undefined ? {} : { objective: task.description }),
-        evidenceLabels
-      },
+      querySeeds: mountedCorpusQuerySeeds(task, evidence, contextEvents),
       source: input.specialistGraph === undefined ? undefined : createMountedCorpusPassagesSource({
         graph: input.specialistGraph,
         handle: input.handle,
@@ -2983,6 +2974,450 @@ async function runMountedAdvisoryTaskInternal(
   });
   if (cockpit.selectedRun?.runId !== input.runId || cockpit.selectedRun.handoff === undefined) {
     throw mountedConflict("Mounted advisory handoff is unavailable in the selected run.");
+  }
+  return Object.freeze({
+    recorded: Object.freeze({ handoff: mounted.result.handoff }),
+    replay,
+    cockpit
+  });
+}
+
+function mountedCorpusQuerySeeds(
+  task: { readonly title: string; readonly description?: string | undefined },
+  evidence: readonly EvidenceBinding[],
+  events: readonly KnowledgeEvent[]
+) {
+  const selectedEvidenceIds = new Set(evidence.map((binding) => binding.evidenceId));
+  const occurrenceNameById = new Map<string, string>();
+  const ingestedLabelByEvidenceId = new Map<string, string>();
+  for (const event of events) {
+    if (event.type === "ingestion.occurrence.observed") {
+      const rawPath = event.payload.internalPath ?? event.payload.sourcePath;
+      const base = rawPath.split(/[\\/]/).filter(Boolean).at(-1);
+      if (base !== undefined) occurrenceNameById.set(event.payload.occurrenceId, base);
+    } else if (event.type === "evidence.ingested" && selectedEvidenceIds.has(event.payload.evidenceId)) {
+      ingestedLabelByEvidenceId.set(event.payload.evidenceId, event.payload.source.label);
+    }
+  }
+  const evidenceLabels: Record<string, readonly string[]> = {};
+  for (const binding of evidence) {
+    const occurrenceNames = [...new Set(
+      [...binding.occurrenceIds]
+        .sort()
+        .map((occurrenceId) => occurrenceNameById.get(occurrenceId))
+        .filter((name): name is string => name !== undefined && name.trim().length > 0)
+    )];
+    if (occurrenceNames.length > 0) {
+      evidenceLabels[binding.evidenceId] = occurrenceNames;
+    } else {
+      const fallbackLabel = ingestedLabelByEvidenceId.get(binding.evidenceId);
+      if (fallbackLabel !== undefined) evidenceLabels[binding.evidenceId] = [fallbackLabel];
+    }
+  }
+  return Object.freeze({
+    taskTitle: task.title,
+    ...(task.description === undefined ? {} : { objective: task.description }),
+    evidenceLabels
+  });
+}
+
+async function runMountedContradictionCloudTaskInternal(
+  input: {
+    readonly handle: LocalRuntimeHandle;
+    readonly specialistGraph: MountedSpecialistGraph;
+    readonly now: () => string;
+    readonly taskId: string;
+    readonly runId: string;
+    readonly investigationId?: string;
+    readonly evidenceIds: readonly string[];
+    readonly operator?: ActorRef;
+    readonly beforePromptArtifactWriteForTest?: (() => void | Promise<void>) | undefined;
+  },
+  factoryIssued: {
+    readonly acquireHandoff: () => Promise<FactoryPortableMountedAgentHandoffProducerResultV1>;
+    readonly model: NonNullable<ReturnType<typeof configuredSourcedTurn>>;
+  }
+) {
+  if (
+    !/^task_[a-zA-Z0-9_-]+$/.test(input.taskId) ||
+    !/^run_[a-zA-Z0-9_-]+$/.test(input.runId) ||
+    input.evidenceIds.length === 0 ||
+    (input.investigationId !== undefined && !/^[a-zA-Z][a-zA-Z0-9._:-]+$/.test(input.investigationId))
+  ) {
+    throw new MountedResidentTaskError(400, "Mounted contradiction identity is invalid.", [
+      "select one queued contradiction task with valid evidence identifiers"
+    ]);
+  }
+  const operationTimestamp = input.now();
+  const operationNow = () => operationTimestamp;
+  const runtime = mountedResidentTaskLocalAgentRuntimeFactory({
+    handle: input.handle,
+    actor: residentActor,
+    now: operationNow
+  });
+  const authority = await captureMountedTaskAuthority(input.handle, runtime, "contradiction-finder");
+  await authority.revalidate();
+  const eventsBeforeRun = await input.handle.ledger.readAll();
+  const projectionBeforeRun = buildAgentProjection(eventsBeforeRun);
+  const task = projectionBeforeRun.tasks.get(input.taskId);
+  if (
+    projectionBeforeRun.identity?.residentAgentId !== residentAgentId ||
+    projectionBeforeRun.identity.workspaceId !== authority.workspaceId
+  ) {
+    throw mountedConflict("Resident identity does not match the mounted workspace.");
+  }
+  if (task === undefined || task.residentAgentId !== residentAgentId) {
+    throw new MountedResidentTaskError(404, "Mounted resident contradiction task was not found.", [
+      "create the contradiction task under the mounted resident agent before running it"
+    ]);
+  }
+  const priorTaskRuns = [...projectionBeforeRun.runs.values()].filter((run) => run.taskId === input.taskId);
+  const priorTaskAttempts = [...projectionBeforeRun.taskOrchestrator.attempts.values()]
+    .filter((attempt) => attempt.taskId === input.taskId);
+  if (
+    task.status !== "queued" ||
+    task.runId !== undefined ||
+    priorTaskRuns.length !== 0 ||
+    priorTaskAttempts.length !== 0 ||
+    projectionBeforeRun.runs.has(input.runId)
+  ) {
+    throw mountedConflict("Mounted resident task is not an untouched queued contradiction task.");
+  }
+  const evidence = exactEvidenceBindings(eventsBeforeRun, input.evidenceIds);
+  const restrictionCache = createMountedModelInputRestrictionCache();
+  const initialRestriction = await mountedModelInputRestriction(
+    input.handle,
+    eventsBeforeRun,
+    evidence.map((binding) => binding.evidenceId),
+    restrictionCache
+  );
+  if (evidence.every((binding) => initialRestriction.isWithheldEvidence(binding.evidenceId))) {
+    throw mountedConflict("The selected evidence is withheld from model input by governance.");
+  }
+  await verifyMountedEvidenceSourceBytes(authority, evidence);
+  const graphContext = await mountedSpecialistFindings(
+    { handle: input.handle, specialistGraph: input.specialistGraph, runType: "contradiction-finder" },
+    authority,
+    evidence,
+    task.title,
+    false,
+    true,
+    restrictionCache
+  );
+  const graphFindings = graphContext?.findings;
+  const priorTimelineDraft = await readOptionalMountedTimelineDraftContext(
+    authority,
+    eventsBeforeRun,
+    evidence,
+    input.investigationId
+  );
+
+  const retryGeneration = 0;
+  const attemptId = buildTaskAttemptId({ taskId: input.taskId, runType: "contradiction-finder", retryGeneration });
+  const dispatch: TaskOrchestratorRunnerDispatchInput = Object.freeze({
+    taskId: input.taskId,
+    runType: "contradiction-finder",
+    attemptId,
+    approvedRunId: input.runId
+  });
+  const label = "contradiction review";
+  const issued = await factoryIssued.acquireHandoff().catch((error: unknown) => {
+    if (isStaleSourceAuthorityError(error)) {
+      throw new MountedResidentTaskError(
+        409,
+        `Mounted ${label} run stopped before recording a handoff; queue a new ${label} task.`,
+        [allowedFailureAction("stale-source")],
+        "stale-source",
+        error instanceof Error && error.message.length > 0 ? error.message : undefined
+      );
+    }
+    throw error;
+  });
+
+  const contradictionFailure = async (error: unknown): Promise<never> => {
+    const events = await input.handle.ledger.readAll();
+    const providerFailed = events.some((event) =>
+      event.type === "agent.model-invocation.failed" && event.payload.runId === input.runId);
+    const outputInvalid = !providerFailed && events.some((event) =>
+      event.type === "agent.specialist-run.failed" && event.payload.runId === input.runId &&
+      event.payload.category === "model-output-invalid");
+    const handoffRecorded = !providerFailed && !outputInvalid &&
+      hasRecordedSpecialistHandoff(events, input.taskId, input.runId);
+    const repairAttempted = events.some((event) =>
+      event.type === "agent.model-invocation.requested" && event.payload.runId === input.runId &&
+      event.payload.invocationId.endsWith("_repair"));
+    const category: MountedAdvisoryFailureCategory = providerFailed
+      ? "provider-unavailable"
+      : outputInvalid ? "model-output-invalid" : "stale-source";
+    const reason = providerFailed
+      ? `The ${label} model call failed before a handoff was recorded; queue a new ${label} task to try again.`
+      : outputInvalid
+        ? `The ${label} model output failed validation${repairAttempted ? " after one repair turn" : ""}; inspect the model output and queue a new ${label} task.`
+        : handoffRecorded
+          ? `Mounted ${label} handoff was recorded, but final verification stopped because workspace or lease authority changed; inspect or recover the existing ${label} run before queuing another task.`
+          : `Mounted ${label} run stopped before recording a handoff; queue a new ${label} task.`;
+    const repairAction = handoffRecorded ? "inspect-existing-run" : allowedFailureAction(category);
+    if (!handoffRecorded) {
+      await failMountedAdvisoryLiveAttempt({
+        handle: input.handle,
+        now: operationNow,
+        runId: input.runId,
+        category,
+        reason
+      }).catch(() => undefined);
+    }
+    if (providerFailed || outputInvalid) {
+      throw new MountedResidentTaskError(409, reason, [repairAction], category);
+    }
+    if (error instanceof ResidentSourcedInvestigationLeaseUnavailableError) {
+      throw error;
+    }
+    if (error instanceof MountedResidentTaskError) {
+      if (error.status === 409 && error.category === undefined) {
+        throw new MountedResidentTaskError(
+          error.status,
+          error.safeMessage,
+          error.allowedRepairActions,
+          category,
+          error.message
+        );
+      }
+      throw error;
+    }
+    throw new MountedResidentTaskError(
+      409,
+      reason,
+      [repairAction],
+      category,
+      error instanceof Error && error.message.length > 0 ? error.message : undefined
+    );
+  };
+
+  const mounted = await createMountedContradictionFinderSpecialistRunner({
+    resolve: async () => {
+      await authority.revalidate();
+      const claim = await appendMountedSourcedInvestigationClaim({
+        handle: input.handle,
+        authority,
+        now: operationNow,
+        dispatch
+      });
+      await appendMountedSourcedInvestigationDispatchCheckpoint({
+        handle: input.handle,
+        authority,
+        now: operationNow,
+        dispatch,
+        claim
+      });
+      await startMountedResidentSpecialistRun({
+        handle: input.handle,
+        now: operationNow,
+        taskId: input.taskId,
+        runId: input.runId,
+        runType: "contradiction-finder",
+        authority,
+        evidence,
+        ...(input.investigationId === undefined ? {} : { investigationId: input.investigationId })
+      });
+
+      const contextEvents = Object.freeze(await input.handle.ledger.readAll());
+      graphContext?.assertCurrent(contextEvents);
+      const currentRestriction = await mountedModelInputRestriction(
+        input.handle,
+        contextEvents,
+        evidence.map((binding) => binding.evidenceId),
+        restrictionCache
+      );
+      if (evidence.every((binding) => currentRestriction.isWithheldEvidence(binding.evidenceId))) {
+        throw mountedConflict("The selected evidence is withheld from model input by governance.");
+      }
+      const associatedPrrRequestId = exactAssociatedPrrRequestId(contextEvents, evidence);
+      const preparedSourceSegments = new Set<string>();
+      const contextRegistry = createMountedEvidenceTriageContextRegistry({
+        authority,
+        taskId: input.taskId,
+        evidence,
+        events: contextEvents,
+        now: operationNow,
+        graphConfigured: graphContext !== undefined,
+        graphFindings,
+        modelInput: true,
+        handle: input.handle,
+        restrictionCache,
+        preparedSourceSegments
+      });
+      if (associatedPrrRequestId !== undefined) {
+        registerLocalRuntimeSelectedPrrContextPacks({
+          registry: contextRegistry,
+          handle: input.handle,
+          prrRequestId: associatedPrrRequestId,
+          now: operationNow,
+          policyVersion: authority.policyVersion,
+          events: contextEvents
+        });
+      }
+      registerCorpusPassagesContextPack(contextRegistry, {
+        generatedAt: operationTimestamp,
+        querySeeds: mountedCorpusQuerySeeds(task, evidence, contextEvents),
+        source: createMountedCorpusPassagesSource({
+          graph: input.specialistGraph,
+          handle: input.handle,
+          evidence,
+          revalidate: authority.revalidate,
+          readSourceArtifact: authority.readSourceArtifact,
+          restrictionCache
+        })
+      });
+      if (priorTimelineDraft === undefined) {
+        registerMountedAdvisoryPlaceholderContextPack({
+          registry: contextRegistry,
+          contextPackId: "timeline-draft-summary.v1",
+          generatedAt: operationTimestamp,
+          taskId: input.taskId,
+          sourceEventIds: sourceEventIdsFor(evidence),
+          payload: { items: [], omissions: ["No prior timeline draft is selected for this contradiction review."] },
+          safeSummary: "No prior timeline draft is selected for this contradiction review."
+        });
+      } else {
+        registerTimelineDraftSummaryContextPack(contextRegistry, {
+          scope: { kind: "task", id: input.taskId },
+          generatedAt: operationTimestamp,
+          safeSummary: "A prior canonical timeline is bound to the selected contradiction evidence.",
+          sourceEventIds: priorTimelineDraft.sourceEventIds,
+          items: priorTimelineDraft.items,
+          omissions: priorTimelineDraft.items.length === 0
+            ? ["The prior sourced timeline contains no grounded timeline items."]
+            : [],
+          ...(priorTimelineDraft.items.length === 0 ? {
+            emptyProof: {
+              artifactHash: priorTimelineDraft.artifacts[0]!.contentHash,
+              sourceEventIds: priorTimelineDraft.sourceEventIds
+            }
+          } : {})
+        });
+      }
+
+      const scope = associatedPrrRequestId === undefined
+        ? Object.freeze({ kind: "task" as const, refs: Object.freeze([input.taskId]) })
+        : Object.freeze({
+            kind: "task" as const,
+            refs: Object.freeze([input.taskId, associatedPrrRequestId]),
+            associatedPrrRequestId
+          });
+      const contextPacks = await resolveSourcedInvestigationContextPacks(
+        contextRegistry,
+        "contradiction-finder",
+        associatedPrrRequestId !== undefined
+      );
+      const promptArtifact = renderProductionSpecialistPrompt({
+        runType: "contradiction-finder",
+        runId: input.runId,
+        taskId: input.taskId,
+        generatedAt: operationTimestamp,
+        scope,
+        resolvedContextPacks: contextPacks
+      });
+      const promptStore = await createMountedPromptArtifactStore({ handle: input.handle });
+      await authority.revalidate();
+      await input.beforePromptArtifactWriteForTest?.();
+      await serializeMountedTaskArtifactEffect({
+        handle: input.handle,
+        taskId: input.taskId,
+        effect: async () => {
+          await authority.revalidate();
+          await assertMountedTaskEffectAllowed(input.handle, input.taskId, input.runId, ["running"], ["running"]);
+          await promptStore.put(promptArtifact);
+        }
+      });
+      const promptReadback = await promptStore.read({
+        inputArtifactHash: promptArtifact.manifest.inputArtifactHash as ContentHash,
+        authoritativeResolvedContextPacks: contextPacks
+      });
+      if (
+        promptReadback.witness === undefined ||
+        promptReadback.envelope.manifest.inputArtifactHash !== promptArtifact.manifest.inputArtifactHash
+      ) {
+        throw mountedConflict("Mounted contradiction prompt readback did not match its exact context.");
+      }
+
+      const executionLedger = revalidatingMountedLedger(input.handle, authority, {
+        taskId: input.taskId,
+        runId: input.runId,
+        allowedTaskStatuses: ["running"],
+        allowedRunStates: ["running", "completed"]
+      }, {
+        evidenceIds: evidence.map((binding) => binding.evidenceId),
+        preparedEvents: contextEvents,
+        preparedPassages: [...preparedModelInputPassages(contextPacks), ...preparedSourceSegments],
+        restrictionCache
+      });
+      const materialStore = taskFencedManifestStore(issued.binding.materialStore, input.handle, input.taskId, input.runId);
+      const manifestStore = taskFencedManifestStore(issued.binding.manifestStore, input.handle, input.taskId, input.runId);
+      await seedContextProvenanceArtifacts(materialStore, contextPacks, contextEvents);
+      await seedContextProvenanceArtifacts(manifestStore, contextPacks, contextEvents);
+
+      const liveReadiness = await mountedAdvisoryLiveReadiness({
+        handle: input.handle,
+        now: operationNow,
+        providerId: factoryIssued.model.provider.describe().providerId
+      });
+      const modelRuntime = createAgentRuntime({
+        ledger: executionLedger,
+        actor: residentActor,
+        now: input.now,
+        providers: [factoryIssued.model.provider]
+      });
+      return Object.freeze({
+        ledger: executionLedger,
+        actor: residentActor,
+        now: operationNow,
+        contextPacks: contextRegistry,
+        scope,
+        runtime: modelRuntime,
+        providerReadiness: liveReadiness.dto,
+        providerId: factoryIssued.model.provider.describe().providerId,
+        modelFamily: factoryIssued.model.modelFamily,
+        credentialRef: {
+          credentialRefId: factoryIssued.model.credentialRef.credentialRefId,
+          providerId: factoryIssued.model.credentialRef.providerId,
+          kind: factoryIssued.model.credentialRef.kind
+        },
+        cloudModelTransfer: "audited" as const,
+        mountedPromptReadbackWitness: promptReadback.witness,
+        ...(input.investigationId === undefined ? {} : { investigationId: input.investigationId }),
+        withheldEvidenceIds: currentRestriction.withheldEvidenceIds,
+        retryableFailures: false
+      });
+    }
+  }).dispatch({ dispatch, retryGeneration, handoff: issued }).catch(contradictionFailure);
+
+  await authority.revalidate();
+  if (mounted.result.handoff.status !== "ready-for-review" || mounted.authorityConsumption === undefined) {
+    throw mountedConflict("Mounted contradiction review did not produce and consume an exact reviewable handoff.");
+  }
+  const replay = await authority.withHandoffReadSnapshot({}, async (reader) =>
+    await buildSpecialistHandoffProjection({
+      events: await input.handle.ledger.readAll(),
+      manifestReader: reader,
+      runId: input.runId,
+      taskId: input.taskId
+    })
+  );
+  if (
+    replay.state !== "task-completed" ||
+    replay.diagnostics.length !== 0 ||
+    replay.selectedHandoff?.runType !== "contradiction-finder"
+  ) {
+    throw mountedConflict("Mounted contradiction handoff did not replay exactly.");
+  }
+  const cockpit = buildAgentCockpit({
+    status: await runtime.status(),
+    generatedAt: operationTimestamp,
+    selectedRunId: input.runId,
+    specialistHandoffs: [replay.selectedHandoff]
+  });
+  if (cockpit.selectedRun?.runId !== input.runId || cockpit.selectedRun.handoff === undefined) {
+    throw mountedConflict("Mounted contradiction handoff is unavailable in the selected run.");
   }
   return Object.freeze({
     recorded: Object.freeze({ handoff: mounted.result.handoff }),
@@ -5486,6 +5921,7 @@ function createMountedSourcedInvestigationContextRegistry(input: {
         }
       } : {})
     });
+    registerCorpusPassagesContextPack(registry, { generatedAt: input.now() });
   }
   if (input.runType === "report-builder") {
     if (input.timelineDraft === undefined) {
@@ -5599,7 +6035,8 @@ function groundedMountedSourcedInvestigationOutput(input: {
         uncertaintyRefs: evidenceIds,
         alternativeExplanations: ["The snapshots may cover different reporting periods."],
         requestedFollowupEvidence: ["Review the cited workbook rows and their reporting periods."],
-        requiredReviewerAction: "review"
+        requiredReviewerAction: "review",
+        passageCitations: []
       });
     }
     return { candidates };
@@ -5957,7 +6394,8 @@ function groundedMountedContradictionCandidates(input: {
         uncertaintyRefs: [],
         alternativeExplanations: ["The records may refer to different dates, scopes, or definitions."],
         requestedFollowupEvidence: ["Review the exact cited sources for date, scope, and definition differences."],
-        requiredReviewerAction: "review"
+        requiredReviewerAction: "review",
+        passageCitations: []
       });
     }
   }

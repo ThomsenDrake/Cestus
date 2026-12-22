@@ -26,6 +26,11 @@ import {
   type RunInvestigationPlannerWorkflowResult
 } from "../../agent/src/investigation-planner-workflow.js";
 import {
+  runContradictionFinderWorkflow,
+  type RunContradictionFinderWorkflowInput,
+  type RunContradictionFinderWorkflowResult
+} from "../../agent/src/contradiction-finder-workflow.js";
+import {
   runPrrNegotiationWorkflow,
   type RunPrrNegotiationWorkflowInput,
   type RunPrrNegotiationWorkflowResult
@@ -118,6 +123,15 @@ export interface MountedInvestigationPlannerRunnerResolution extends Omit<
   readonly investigationId: string;
 }
 
+export interface MountedContradictionFinderRunnerResolution extends Omit<
+  RunContradictionFinderWorkflowInput,
+  | "runId"
+  | "taskId"
+  | "derivativeStore"
+  | "handoffStore"
+  | "handoffAuthorityWitness"
+> {}
+
 export interface MountedPrrNegotiationRunnerResolution extends Omit<
   RunPrrNegotiationWorkflowInput,
   | "runId"
@@ -135,6 +149,11 @@ export interface MountedAdvisoryDispatchInput {
 
 export interface MountedInvestigationPlannerDispatchResult {
   readonly result: RunInvestigationPlannerWorkflowResult;
+  readonly authorityConsumption?: MountedHandoffAuthorityConsumptionReceiptV1;
+}
+
+export interface MountedContradictionFinderDispatchResult {
+  readonly result: RunContradictionFinderWorkflowResult;
   readonly authorityConsumption?: MountedHandoffAuthorityConsumptionReceiptV1;
 }
 
@@ -164,6 +183,39 @@ export function createMountedInvestigationPlannerSpecialistRunner(input: {
         runId: mounted.dispatch.approvedRunId,
         taskId: mounted.dispatch.taskId,
         investigationId: resolved.investigationId,
+        derivativeStore: mounted.handoff.binding.materialStore,
+        handoffStore: mounted.handoff.binding.manifestStore,
+        handoffAuthorityWitness: mounted.handoff.binding.authorityWitness
+      });
+      assertAdvisoryResultIdentity(result.handoff, mounted.dispatch);
+      const authorityConsumption = await consumeCompletedMountedAdvisoryHandoff({
+        ledger: resolved.ledger,
+        handoff: mounted.handoff,
+        dispatch: mounted.dispatch
+      });
+      return Object.freeze({
+        result,
+        ...(authorityConsumption === undefined ? {} : { authorityConsumption })
+      });
+    }
+  });
+}
+
+export function createMountedContradictionFinderSpecialistRunner(input: {
+  readonly resolve: (
+    dispatch: TaskOrchestratorRunnerDispatchInput
+  ) => Promise<MountedContradictionFinderRunnerResolution> | MountedContradictionFinderRunnerResolution;
+}) {
+  const resolve = mountedAdvisoryResolver<MountedContradictionFinderRunnerResolution>(input);
+  return Object.freeze({
+    async dispatch(value: MountedAdvisoryDispatchInput): Promise<MountedContradictionFinderDispatchResult> {
+      const mounted = normalizeMountedAdvisoryDispatch(value, "contradiction-finder");
+      await preflightMountedAdvisoryDispatch(mounted);
+      const resolved = await resolve(mounted.dispatch);
+      const result = await runContradictionFinderWorkflow({
+        ...resolved,
+        runId: mounted.dispatch.approvedRunId,
+        taskId: mounted.dispatch.taskId,
         derivativeStore: mounted.handoff.binding.materialStore,
         handoffStore: mounted.handoff.binding.manifestStore,
         handoffAuthorityWitness: mounted.handoff.binding.authorityWitness
@@ -443,7 +495,7 @@ function mountedAdvisoryResolver<T>(value: unknown): (
 
 function normalizeMountedAdvisoryDispatch(
   value: unknown,
-  expectedRunType: "investigation-planner" | "prr-negotiation"
+  expectedRunType: "investigation-planner" | "contradiction-finder" | "prr-negotiation"
 ): MountedAdvisoryDispatchInput {
   const input = exactOwnDataObject(value, ["dispatch", "retryGeneration", "handoff"]);
   const dispatch = normalizePublicDispatch(input.dispatch);
@@ -476,7 +528,10 @@ async function preflightMountedAdvisoryDispatch(input: MountedAdvisoryDispatchIn
 }
 
 function assertAdvisoryResultIdentity(
-  handoff: RunInvestigationPlannerWorkflowResult["handoff"] | RunPrrNegotiationWorkflowResult["handoff"],
+  handoff:
+    | RunInvestigationPlannerWorkflowResult["handoff"]
+    | RunContradictionFinderWorkflowResult["handoff"]
+    | RunPrrNegotiationWorkflowResult["handoff"],
   dispatch: TaskOrchestratorRunnerDispatchInput
 ): void {
   if (handoff.taskId !== dispatch.taskId || handoff.runId !== dispatch.approvedRunId ||
