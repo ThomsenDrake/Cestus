@@ -47,6 +47,7 @@ export const PROVENANCE_PROPERTY_KEYS = Object.freeze([
 export const WATERMARK_NODE_LABEL = "_AppendOnlyWatermark";
 export const REPLAY_CHUNK_MAX_ENTRIES = 1024;
 export const REPLAY_CHUNK_MAX_BYTES = 768 * 1024;
+const REPLAY_CHUNK_ENTRY_OVERHEAD_BYTES = 512;
 
 export interface RebuildOptions {
   readonly recreateEqualityIndexes?: boolean;
@@ -576,11 +577,14 @@ export class AppendOnlyHelixWriter {
     const results: AppendWriteResult<StoredHelixNode | StoredHelixEdge>[] = [];
     const knownNodeEngineIds = new Map<string, string>();
     for (const chunk of replayChunks(nodes)) {
-      const written = await this.transport.insertNewDelta(
-        this.databaseName,
-        chunk.map(({ input }) => input),
-        []
-      );
+      const oversized = chunk.length === 1 && serializedEntriesBytes(chunk) > REPLAY_CHUNK_MAX_BYTES;
+      const written = oversized
+        ? undefined
+        : await this.transport.insertNewDelta(
+            this.databaseName,
+            chunk.map(({ input }) => input),
+            []
+          );
       if (written) {
         for (const [offset, { index, input }] of chunk.entries()) {
           const record = written.nodes[offset];
@@ -603,12 +607,15 @@ export class AppendOnlyHelixWriter {
       }
     }
     for (const chunk of replayChunks(edges)) {
-      const written = await this.transport.insertNewDelta(
-        this.databaseName,
-        [],
-        chunk.map(({ input }) => input),
-        { knownNodeEngineIds }
-      );
+      const oversized = chunk.length === 1 && serializedEntriesBytes(chunk) > REPLAY_CHUNK_MAX_BYTES;
+      const written = oversized
+        ? undefined
+        : await this.transport.insertNewDelta(
+            this.databaseName,
+            [],
+            chunk.map(({ input }) => input),
+            { knownNodeEngineIds }
+          );
       if (written) {
         for (const [offset, { index, input }] of chunk.entries()) {
           const record = written.edges[offset];
@@ -884,10 +891,14 @@ function assertReplayProperties(
   }
 }
 
+function serializedEntrySize(input: unknown): number {
+  return Buffer.byteLength(JSON.stringify(input)) + REPLAY_CHUNK_ENTRY_OVERHEAD_BYTES;
+}
+
 function serializedEntriesBytes<T extends { input: unknown }>(entries: readonly T[]): number {
   let bytes = 0;
   for (const entry of entries) {
-    bytes += Buffer.byteLength(JSON.stringify(entry.input));
+    bytes += serializedEntrySize(entry.input);
   }
   return bytes;
 }
@@ -896,7 +907,7 @@ function* replayChunks<T extends { input: unknown }>(entries: readonly T[]): Gen
   let chunk: T[] = [];
   let bytes = 0;
   for (const entry of entries) {
-    const size = Buffer.byteLength(JSON.stringify(entry.input));
+    const size = serializedEntrySize(entry.input);
     if (chunk.length === REPLAY_CHUNK_MAX_ENTRIES || (chunk.length && bytes + size > REPLAY_CHUNK_MAX_BYTES)) {
       yield chunk;
       chunk = [];

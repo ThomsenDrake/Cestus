@@ -495,6 +495,82 @@ describe("C4 chunked writeDelta and no-echo bulk writes", () => {
     expect(state.responseBytes).toBeLessThan(20 * 1024);
   });
 
+  it("routes individually oversized passages (> 768 KiB) through single-entry writeBatch while keeping result order and known engine IDs for edges", async () => {
+    const { client, state } = createMockHelixClient();
+    const transport = new HttpHelixGraphTransport(client);
+    const writer = new AppendOnlyHelixWriter({
+      transport,
+      databaseName: "ws_oversized_passage",
+      allowlist: ALLOWLIST
+    });
+
+    const oversizedText = "Z".repeat(REPLAY_CHUNK_MAX_BYTES + 16 * 1024);
+    const entries: ReplayLogEntry[] = [
+      {
+        kind: "node",
+        label: "Record",
+        stableKey: "rec:big:1",
+        provenance: PROVENANCE,
+        properties: { title: "Transcript with oversized block" }
+      },
+      {
+        kind: "text-span",
+        label: "TextSpan",
+        stableKey: "span:normal:0",
+        locator: "block:0",
+        text: "Normal opening block",
+        provenance: PROVENANCE
+      },
+      {
+        kind: "text-span",
+        label: "TextSpan",
+        stableKey: "span:oversized:1",
+        locator: "block:1",
+        text: oversizedText,
+        provenance: PROVENANCE
+      },
+      {
+        kind: "text-span",
+        label: "TextSpan",
+        stableKey: "span:normal:2",
+        locator: "block:2",
+        text: "Normal closing block",
+        provenance: PROVENANCE
+      },
+      {
+        kind: "edge",
+        edgeLabel: "HAS_SPAN",
+        stableKey: "has_span:oversized:1",
+        from: { label: "Record", stableKey: "rec:big:1" },
+        to: { label: "TextSpan", stableKey: "span:oversized:1" },
+        provenance: PROVENANCE
+      }
+    ];
+
+    const deltaSpy = vi.spyOn(transport, "insertNewDelta");
+    const insertNodeSpy = vi.spyOn(transport, "insertNode");
+
+    const results = await writer.writeDelta(entries);
+
+    expect(results).toHaveLength(entries.length);
+    expect(results.every((r) => r.inserted)).toBe(true);
+    expect(results[2]!.record.stableKey).toBe("span:oversized:1");
+    expect(results[4]!.record.stableKey).toBe("has_span:oversized:1");
+
+    expect(insertNodeSpy).toHaveBeenCalledTimes(1);
+    expect(insertNodeSpy.mock.calls[0]?.[2]).toBe("span:oversized:1");
+
+    for (const call of deltaSpy.mock.calls) {
+      const [, chunkNodes] = call;
+      expect(chunkNodes.some((n) => n.stableKey === "span:oversized:1")).toBe(false);
+    }
+
+    const lastRead = state.readRequests.at(-1);
+    expect(JSON.stringify(lastRead)).not.toContain("endpoint0");
+    expect(state.nodes).toHaveLength(4);
+    expect(state.edges).toHaveLength(1);
+  });
+
   it("falls back per chunk to writeBatch when one chunk already exists without aborting clean chunks", async () => {
     const { client, state } = createMockHelixClient();
     const transport = new HttpHelixGraphTransport(client);
