@@ -472,6 +472,73 @@ function firstBoundValue(result: unknown, binding: string): unknown {
   return Array.isArray(bound) ? bound[0] : bound;
 }
 
+export function isUnsupportedRangeQueryError(error: unknown): boolean {
+  const helixError = findHelixError(error);
+  if (helixError !== undefined) {
+    if (helixError.kind === "Network") {
+      return false;
+    }
+    if (helixError.kind === "Remote") {
+      if (
+        helixError.statusCode === 400 ||
+        helixError.statusCode === 404 ||
+        helixError.statusCode === 422 ||
+        helixError.statusCode === 501
+      ) {
+        return true;
+      }
+      if (helixError.statusCode !== undefined && helixError.statusCode >= 500) {
+        return false;
+      }
+    }
+  }
+  const code = readHelixErrorCode(error);
+  if (code === "index_not_found" || code === "unsupported") {
+    return true;
+  }
+  if (
+    code === "HELIX_WATERMARK_UNREADABLE" ||
+    code === "HELIX_PROJECTION_LAG" ||
+    code === "HELIX_TELEMETRY_NOT_DISABLED"
+  ) {
+    return false;
+  }
+  return errorMatchesPattern(
+    error,
+    /\b(?:index_not_found|unsupported|not supported|unknown step|unknown predicate|order_by_multiple|order_by|unexpected read|unexpected query|range query|range index)\b/i
+  );
+}
+
+function findHelixError(error: unknown): HelixError | undefined {
+  if (error instanceof HelixError) {
+    return error;
+  }
+  if (error instanceof Error && "causeError" in error) {
+    return findHelixError((error as { causeError?: unknown }).causeError);
+  }
+  if (error instanceof Error && "cause" in error) {
+    return findHelixError((error as { cause?: unknown }).cause);
+  }
+  return undefined;
+}
+
+function errorMatchesPattern(error: unknown, pattern: RegExp): boolean {
+  if (error instanceof Error && pattern.test(error.message)) {
+    return true;
+  }
+  if (error instanceof Error && "causeError" in error) {
+    if (errorMatchesPattern((error as { causeError?: unknown }).causeError, pattern)) {
+      return true;
+    }
+  }
+  if (error instanceof Error && "cause" in error) {
+    if (errorMatchesPattern((error as { cause?: unknown }).cause, pattern)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function visibleRangeIndexFailure(error: unknown): unknown {
   if (error instanceof HelixRangeIndexError) {
     return error;

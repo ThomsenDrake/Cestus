@@ -44,6 +44,7 @@ import {
 import { readHelixKnowledgePrefix } from "./helix-knowledge-tail.js";
 import {
   CESTUS_HELIX_ALLOWLIST,
+  CESTUS_RANGE_INDEXES,
   CESTUS_STABLE_KEY_EQUALITY_INDEXES,
   helixEntityLabel,
   helixEntityLabels
@@ -180,7 +181,8 @@ export function createCestusHelixWriter(
     databaseName,
     allowlist: CESTUS_HELIX_ALLOWLIST,
     textIndexes: [CESTUS_PASSAGE_TEXT_INDEX],
-    equalityIndexes: CESTUS_STABLE_KEY_EQUALITY_INDEXES
+    equalityIndexes: CESTUS_STABLE_KEY_EQUALITY_INDEXES,
+    rangeIndexes: CESTUS_RANGE_INDEXES
   });
 }
 
@@ -874,11 +876,13 @@ async function applyLedgerToHelix(input: SyncHelixInput): Promise<HelixSyncResul
     const tail = await input.ledger.readTail(current.revision, { lastEventId: current.lastAuthorityId, logDigest: current.logDigest });
     if (tail.events.every(event => event.type === "ingestion.source.label.updated" || event.type.startsWith("agent."))) {
       await writer.ensureEqualityIndexes();
+      await writer.ensureRangeIndexes();
       if (tail.events.length > 0) {
         await writer.appendWatermark({
           revision: tail.revision, lastAuthorityId: tail.lastEventId, logDigest: tail.logDigest,
           provenance: { sourceId: input.databaseName, sourceEventId: tail.lastEventId, authorityId: tail.lastEventId }
         });
+        await writer.pruneSupersededWatermarks(tail.revision);
       }
       return Object.freeze({
         databaseName: input.databaseName, endpoint: input.transport.endpoint, ledgerEventCount: tail.revision,
@@ -902,6 +906,7 @@ async function applyLedgerToHelix(input: SyncHelixInput): Promise<HelixSyncResul
   }
   if (current?.revision === events.length) {
     await writer.ensureEqualityIndexes();
+    await writer.ensureRangeIndexes();
     return Object.freeze({
       databaseName: input.databaseName, endpoint: input.transport.endpoint, ledgerEventCount: events.length,
       lastEventId: events.at(-1)?.id ?? null, nodesInserted: 0, nodesSuperseded: 0, edgesInserted: 0, documents: []
@@ -1204,6 +1209,7 @@ async function applyTargetedVisibilityDrop(
   }
 
   await writer.ensureEqualityIndexes();
+  await writer.ensureRangeIndexes();
   const dropResult = await writer.dropDerivedElements({
     databaseName: input.databaseName,
     nodeFilters,
@@ -1221,6 +1227,7 @@ async function applyTargetedVisibilityDrop(
     await writer.ensureTextIndexes();
   }
   await writer.appendWatermark(plan.watermark);
+  await writer.pruneSupersededWatermarks(plan.watermark.revision);
 
   const nodesInserted =
     updated.filter((write, i) => write.inserted && supersededNodes[i]?.kind !== "edge").length +
@@ -1249,6 +1256,7 @@ async function writeReplayDelta(
   previous: HelixReplayPlan | undefined, hasWatermark: boolean
 ): Promise<HelixSyncResult> {
   await writer.ensureEqualityIndexes();
+  await writer.ensureRangeIndexes();
   const priorEntries = new Map(previous?.entries.map(entry => [replayKey(entry), JSON.stringify(entry)]));
   const delta = plan.entries.filter(entry => priorEntries.get(replayKey(entry)) !== JSON.stringify(entry));
   const needsIndex = !hasWatermark || delta.some(entry => entry.kind === "text-span");
@@ -1265,6 +1273,7 @@ async function writeReplayDelta(
   const edgesInserted = writes.filter((write, i) => write.inserted && delta[i]?.kind === "edge").length;
   if (needsIndex) await writer.ensureTextIndexes();
   await writer.appendWatermark(plan.watermark);
+  await writer.pruneSupersededWatermarks(plan.watermark.revision);
 
   return Object.freeze({
     databaseName: input.databaseName,

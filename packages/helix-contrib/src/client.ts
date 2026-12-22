@@ -20,6 +20,17 @@ import {
   type StableKeyEqualityIndexSpec
 } from "./equality-index.js";
 import {
+  assertRangeIndexSpec,
+  buildRangePaginationBatch,
+  createRangeIndex,
+  dropRangeIndex as dropRangeIndexOnServer,
+  queryNodeRangePage,
+  rangeIndexKey,
+  type NormalizedRangeIndexSpec,
+  type RangeIndexSpec,
+  type RangePaginationQuery
+} from "./range-index.js";
+import {
   InMemoryTextIndexRegistry,
   createNodeTextIndex,
   dropNodeTextIndex as dropNodeTextIndexOnServer,
@@ -148,6 +159,8 @@ export interface HelixGraphTransport {
     filters: readonly HelixPropertyFilter[],
     options?: FindNodesByPropertyOptions
   ): Promise<readonly StoredHelixNode[]>;
+  findNodesByRange?(query: Omit<RangePaginationQuery, "kind">): Promise<readonly StoredHelixNode[]>;
+  findWatermarksAtRevision?(databaseName: string, revision: number): Promise<readonly StoredHelixNode[]>;
   insertNodeIfAbsent?(databaseName: string, entry: FreshReplayNode): Promise<{ inserted: boolean; record: StoredHelixNode }>;
   insertNode(
     databaseName: string,
@@ -180,6 +193,7 @@ export interface HelixGraphTransport {
   dropDatabase(databaseName: string): Promise<void>;
   dropNodesByProperty?(databaseName: string, filters: readonly HelixPropertyFilter[]): Promise<void>;
   dropEdgesByStableKeys?(databaseName: string, selectors: readonly HelixEdgeKeySelector[]): Promise<void>;
+  dropWatermarksBelowRevision?(databaseName: string, exclusiveUpperRevision: number): Promise<void>;
   dropSyntheticNode(databaseName: string, label: string, stableKey: string): Promise<void>;
   ensureNodeTextIndex(spec: NodeTextIndexSpec): Promise<void>;
   dropNodeTextIndex(spec: NodeTextIndexSpec): Promise<void>;
@@ -187,6 +201,9 @@ export interface HelixGraphTransport {
   ensureStableKeyEqualityIndex(spec: StableKeyEqualityIndexSpec): Promise<void>;
   dropStableKeyEqualityIndex(spec: StableKeyEqualityIndexSpec): Promise<void>;
   recreateStableKeyEqualityIndex(spec: StableKeyEqualityIndexSpec): Promise<void>;
+  ensureRangeIndex?(spec: RangeIndexSpec): Promise<void>;
+  dropRangeIndex?(spec: RangeIndexSpec): Promise<void>;
+  recreateRangeIndex?(spec: RangeIndexSpec): Promise<void>;
 }
 
 export class HelixTelemetryPreconditionError extends Error {
@@ -270,6 +287,7 @@ export class HelixClient implements HelixRawReadClient {
   private readonly retry: NormalizedRetryPolicy;
   readonly textIndexActivation: TextIndexActivationControl;
   private readonly readyEqualityIndexes = new Set<string>();
+  private readonly readyRangeIndexes = new Set<string>();
 
   constructor(options: HelixClientOptions) {
     const parsed = parseBaseUrl(options.url);
@@ -398,6 +416,18 @@ export class HelixClient implements HelixRawReadClient {
 
   forgetEqualityIndex(spec: StableKeyEqualityIndexSpec): void {
     this.readyEqualityIndexes.delete(stableKeyEqualityIndexKey(spec));
+  }
+
+  hasReadyRangeIndex(spec: RangeIndexSpec): boolean {
+    return this.readyRangeIndexes.has(rangeIndexKey(spec));
+  }
+
+  rememberRangeIndex(spec: RangeIndexSpec): void {
+    this.readyRangeIndexes.add(rangeIndexKey(spec));
+  }
+
+  forgetRangeIndex(spec: RangeIndexSpec): void {
+    this.readyRangeIndexes.delete(rangeIndexKey(spec));
   }
 
   async close(): Promise<void> {}
@@ -1101,6 +1131,75 @@ export class HttpHelixGraphTransport implements HelixGraphTransport {
     await this.ensureStableKeyEqualityIndex(spec);
   }
 
+  async ensureRangeIndex(spec: RangeIndexSpec): Promise<void> {
+    this.assertWritePreconditions();
+    const checked = assertRangeIndexSpec(spec);
+    if (this.client.hasReadyRangeIndex(checked)) return;
+    await createRangeIndex(this.client, checked, this.client.textIndexActivation);
+    this.client.rememberRangeIndex(checked);
+  }
+
+  async dropRangeIndex(spec: RangeIndexSpec): Promise<void> {
+    this.assertWritePreconditions();
+    const checked = assertRangeIndexSpec(spec);
+    this.client.forgetRangeIndex(checked);
+    await dropRangeIndexOnServer(this.client, checked, this.client.textIndexActivation);
+  }
+
+  async recreateRangeIndex(spec: RangeIndexSpec): Promise<void> {
+    await this.dropRangeIndex(spec);
+    await this.ensureRangeIndex(spec);
+  }
+
+  async findNodesByRange(query: Omit<RangePaginationQuery, "kind">): Promise<readonly StoredHelixNode[]> {
+    const page = await queryNodeRangePage(this.client, {
+      ...query,
+      binding: query.binding ?? "nodes"
+    });
+    return page.items;
+  }
+
+  async findWatermarksAtRevision(databaseName: string, revision: number): Promise<readonly StoredHelixNode[]> {
+    const batch = readBatch()
+      .varAs(
+        "nodes",
+        g()
+          .nWithLabel("_AppendOnlyWatermark")
+          .has("_db", databaseName)
+          .where(Predicate.eq("revision", revision))
+          .valueMap()
+      )
+      .returning(["nodes"]);
+    const result = await this.client.executeRead<{ nodes?: unknown }>(batch);
+    return storedNodesFromReadRows(result.nodes, databaseName, "_AppendOnlyWatermark");
+  }
+
+  async dropWatermarksBelowRevision(databaseName: string, exclusiveUpperRevision: number): Promise<void> {
+    this.assertWritePreconditions();
+    if (databaseName.trim().length === 0) {
+      throw new HelixClientError("databaseName must be a non-empty string.");
+    }
+    if (!Number.isSafeInteger(exclusiveUpperRevision) || exclusiveUpperRevision < 1) {
+      throw new HelixClientError("Watermark prune exclusiveUpperRevision must be a positive safe integer.");
+    }
+    const batch = writeBatch()
+      .varAs(
+        "pruned",
+        g()
+          .nWithLabel("_AppendOnlyWatermark")
+          .has("_db", databaseName)
+          .where(
+            Predicate.and([
+              Predicate.gte("revision", 0),
+              Predicate.lt("revision", exclusiveUpperRevision)
+            ])
+          )
+          .drop()
+      )
+      .returning(["pruned"]);
+    await this.client.executeWrite(batch);
+  }
+
   close(): Promise<void> {
     return this.client.close();
   }
@@ -1115,6 +1214,7 @@ export class InMemoryHelixGraphTransport implements HelixGraphTransport {
   private readonly edges: StoredHelixEdge[] = [];
   private readonly textIndexes = new InMemoryTextIndexRegistry();
   private readonly equalityIndexes: StableKeyEqualityIndexSpec[] = [];
+  private readonly rangeIndexes: NormalizedRangeIndexSpec[] = [];
 
   constructor(options: { readonly endpoint?: string; readonly env?: HelixEnv } = {}) {
     this.endpoint = options.endpoint ?? "memory://helix-test";
@@ -1311,6 +1411,81 @@ export class InMemoryHelixGraphTransport implements HelixGraphTransport {
 
   installedStableKeyEqualityIndexes(): readonly StableKeyEqualityIndexSpec[] {
     return Object.freeze([...this.equalityIndexes]);
+  }
+
+  async ensureRangeIndex(spec: RangeIndexSpec): Promise<void> {
+    this.assertWritePreconditions();
+    this.assertHealthy();
+    const checked = assertRangeIndexSpec(spec);
+    const key = rangeIndexKey(checked);
+    if (this.rangeIndexes.some((existing) => rangeIndexKey(existing) === key)) return;
+    this.rangeIndexes.push(checked);
+  }
+
+  async dropRangeIndex(spec: RangeIndexSpec): Promise<void> {
+    this.assertWritePreconditions();
+    this.assertHealthy();
+    const key = rangeIndexKey(assertRangeIndexSpec(spec));
+    const index = this.rangeIndexes.findIndex((existing) => rangeIndexKey(existing) === key);
+    if (index >= 0) this.rangeIndexes.splice(index, 1);
+  }
+
+  async recreateRangeIndex(spec: RangeIndexSpec): Promise<void> {
+    await this.dropRangeIndex(spec);
+    await this.ensureRangeIndex(spec);
+  }
+
+  installedRangeIndexes(): readonly NormalizedRangeIndexSpec[] {
+    return Object.freeze([...this.rangeIndexes]);
+  }
+
+  async findNodesByRange(query: Omit<RangePaginationQuery, "kind">): Promise<readonly StoredHelixNode[]> {
+    this.assertHealthy();
+    const binding = query.binding ?? "nodes";
+    const batch = buildRangePaginationBatch({ ...query, kind: "node", binding });
+    const result = await this.executeRead<Record<string, unknown>>(batch);
+    return storedNodesFromReadRows(result[binding], query.databaseName, query.label);
+  }
+
+  async findWatermarksAtRevision(databaseName: string, revision: number): Promise<readonly StoredHelixNode[]> {
+    this.assertHealthy();
+    const batch = readBatch()
+      .varAs(
+        "nodes",
+        g()
+          .nWithLabel("_AppendOnlyWatermark")
+          .has("_db", databaseName)
+          .where(Predicate.eq("revision", revision))
+          .valueMap()
+      )
+      .returning(["nodes"]);
+    const result = await this.executeRead<{ nodes?: unknown }>(batch);
+    return storedNodesFromReadRows(result.nodes, databaseName, "_AppendOnlyWatermark");
+  }
+
+  async dropWatermarksBelowRevision(databaseName: string, exclusiveUpperRevision: number): Promise<void> {
+    this.assertWritePreconditions();
+    this.assertHealthy();
+    if (databaseName.trim().length === 0) {
+      throw new HelixClientError("databaseName must be a non-empty string.");
+    }
+    if (!Number.isSafeInteger(exclusiveUpperRevision) || exclusiveUpperRevision < 1) {
+      throw new HelixClientError("Watermark prune exclusiveUpperRevision must be a positive safe integer.");
+    }
+    for (let i = this.nodes.length - 1; i >= 0; i -= 1) {
+      const candidate = this.nodes[i];
+      if (
+        candidate === undefined ||
+        candidate.databaseName !== databaseName ||
+        candidate.label !== "_AppendOnlyWatermark"
+      ) {
+        continue;
+      }
+      const revision = candidate.properties.revision;
+      if (typeof revision === "number" && Number.isFinite(revision) && revision >= 0 && revision < exclusiveUpperRevision) {
+        this.nodes.splice(i, 1);
+      }
+    }
   }
 
   hasActiveNodeTextIndex(label: string, property: string): boolean {

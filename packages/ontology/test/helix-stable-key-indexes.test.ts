@@ -11,10 +11,12 @@ import {
   HttpHelixGraphTransport,
   InMemoryHelixGraphTransport,
   WATERMARK_NODE_LABEL,
+  buildCreateRangeIndexBatch,
   buildCreateStableKeyEqualityIndexBatch,
   helixTextQueryTokens,
   helixTextTokens,
   type HelixReadClient,
+  type RangeIndexSpec,
   type StableKeyEqualityIndexSpec
 } from "../../helix-contrib/src/index.js";
 import { FileBlobStore } from "../src/blob-store.js";
@@ -24,7 +26,13 @@ import { extractionMediaType, localExtractorIdentity } from "../src/extraction-c
 import { rebuildHelixFromLedger, syncLedgerToHelix } from "../src/helix-adapter.js";
 import { investigativeProjectionKey, investigativeProjectionLabel } from "../src/helix-bridge.js";
 import { ledgerWatermarkFromEvents } from "../src/helix-watermark.js";
-import { CESTUS_HELIX_ALLOWLIST, CESTUS_STABLE_KEY_EQUALITY_INDEXES, helixEntityLabels } from "../src/helix-schema.js";
+import {
+  CESTUS_HELIX_ALLOWLIST,
+  CESTUS_RANGE_INDEXES,
+  CESTUS_STABLE_KEY_EQUALITY_INDEXES,
+  CESTUS_WATERMARK_REVISION_RANGE_INDEX,
+  helixEntityLabels
+} from "../src/helix-schema.js";
 import { queryHelixPassages, queryHelixPassagesByBm25 } from "../src/helix-text-query.js";
 
 const actor = { id: "actor_test", kind: "human" as const, label: "Test Investigator" };
@@ -37,7 +45,7 @@ afterEach(() => {
 });
 
 describe("default stableKey equality indexes", () => {
-  it("declares 16 node and 8 edge non-unique stableKey indexes", () => {
+  it("declares 17 node and 8 edge non-unique stableKey indexes plus the watermark revision range index", () => {
     const nodes = CESTUS_STABLE_KEY_EQUALITY_INDEXES.filter((index) => index.kind === "node").map((index) => index.label);
     const edges = CESTUS_STABLE_KEY_EQUALITY_INDEXES.filter((index) => index.kind === "edge").map((index) => index.label);
     expect(nodes).toEqual([
@@ -49,7 +57,8 @@ describe("default stableKey equality indexes", () => {
       "Passage",
       "Assertion",
       "Mention",
-      investigativeProjectionLabel
+      investigativeProjectionLabel,
+      WATERMARK_NODE_LABEL
     ]);
     expect(edges).toEqual([
       "PRODUCED",
@@ -61,9 +70,22 @@ describe("default stableKey equality indexes", () => {
       "CITES",
       "HAS_DATE"
     ]);
-    expect(nodes).toHaveLength(16);
+    expect(nodes).toHaveLength(17);
     expect(edges).toHaveLength(8);
-    expect(new Set(CESTUS_STABLE_KEY_EQUALITY_INDEXES.map((index) => `${index.kind}:${index.label}`)).size).toBe(24);
+    expect(new Set(CESTUS_STABLE_KEY_EQUALITY_INDEXES.map((index) => `${index.kind}:${index.label}`)).size).toBe(25);
+    expect(CESTUS_RANGE_INDEXES).toEqual([CESTUS_WATERMARK_REVISION_RANGE_INDEX]);
+    expect(CESTUS_WATERMARK_REVISION_RANGE_INDEX).toEqual({
+      kind: "node",
+      label: WATERMARK_NODE_LABEL,
+      property: "revision",
+      direction: "desc"
+    });
+    const rangeJson = buildCreateRangeIndexBatch(CESTUS_WATERMARK_REVISION_RANGE_INDEX).toQueryJson();
+    expect(rangeJson).toContain(`"node_range"`);
+    expect(rangeJson).toContain(`"label":"${WATERMARK_NODE_LABEL}"`);
+    expect(rangeJson).toContain(`"property":"revision"`);
+    expect(rangeJson).toContain(`"direction":"desc"`);
+    expect(rangeJson).toContain(`"if_not_exists":true`);
   });
 
   it("serializes non-unique equality specs and never a unique edge index", () => {
@@ -88,13 +110,16 @@ describe("default stableKey equality indexes", () => {
     const transport = new RecordingTransport();
     const { events, projection } = await projectPassage(transport, "ws_stable_key");
     const syncEvents = transport.events.splice(0);
-    expect(syncEvents.filter((event) => event === "equality-ensure")).toHaveLength(24);
+    expect(syncEvents.filter((event) => event === "equality-ensure")).toHaveLength(25);
+    expect(syncEvents.filter((event) => event === "range-ensure")).toHaveLength(1);
     expect(syncEvents.indexOf("row")).toBeGreaterThan(syncEvents.lastIndexOf("equality-ensure"));
+    expect(syncEvents.indexOf("row")).toBeGreaterThan(syncEvents.lastIndexOf("range-ensure"));
     expect(syncEvents.indexOf("text")).toBeGreaterThan(syncEvents.lastIndexOf("row"));
     expect(syncEvents.indexOf("watermark")).toBeGreaterThan(syncEvents.indexOf("text"));
     expect(transport.installedStableKeyEqualityIndexes().map(indexKey)).toEqual(
       CESTUS_STABLE_KEY_EQUALITY_INDEXES.map(indexKey)
     );
+    expect(transport.installedRangeIndexes()).toEqual(CESTUS_RANGE_INDEXES);
 
     const before = await retrieval(transport, "ws_stable_key");
     const graphBefore = await graphSnapshot(transport, "ws_stable_key");
@@ -102,9 +127,12 @@ describe("default stableKey equality indexes", () => {
     const rebuildEvents = transport.events.splice(0);
     expect(rebuildEvents.indexOf("row")).toBeGreaterThanOrEqual(0);
     expect(rebuildEvents.indexOf("equality-ensure")).toBeGreaterThan(rebuildEvents.lastIndexOf("row"));
-    expect(rebuildEvents.filter((event) => event === "equality-ensure")).toHaveLength(24);
+    expect(rebuildEvents.filter((event) => event === "equality-ensure")).toHaveLength(25);
     expect(rebuildEvents.filter((event) => event === "equality-recreate")).toHaveLength(0);
+    expect(rebuildEvents.filter((event) => event === "range-ensure")).toHaveLength(1);
+    expect(rebuildEvents.filter((event) => event === "range-recreate")).toHaveLength(0);
     expect(rebuildEvents.indexOf("text")).toBeGreaterThan(rebuildEvents.lastIndexOf("equality-ensure"));
+    expect(rebuildEvents.indexOf("text")).toBeGreaterThan(rebuildEvents.lastIndexOf("range-ensure"));
     expect(rebuildEvents.indexOf("watermark")).toBeGreaterThan(rebuildEvents.indexOf("text"));
     expect(await retrieval(transport, "ws_stable_key")).toEqual(before);
     expect(await graphSnapshot(transport, "ws_stable_key")).toEqual(graphBefore);
@@ -166,6 +194,7 @@ describe("default stableKey equality indexes", () => {
     expect(transport.installedStableKeyEqualityIndexes().map(indexKey)).toEqual(
       CESTUS_STABLE_KEY_EQUALITY_INDEXES.map(indexKey)
     );
+    expect(transport.installedRangeIndexes()).toEqual(CESTUS_RANGE_INDEXES);
   });
 });
 
@@ -217,6 +246,16 @@ class RecordingTransport extends InMemoryHelixGraphTransport {
   override async recreateStableKeyEqualityIndex(spec: StableKeyEqualityIndexSpec): Promise<void> {
     this.events.push("equality-recreate");
     await super.recreateStableKeyEqualityIndex(spec);
+  }
+
+  override async ensureRangeIndex(spec: RangeIndexSpec): Promise<void> {
+    this.events.push("range-ensure");
+    await super.ensureRangeIndex(spec);
+  }
+
+  override async recreateRangeIndex(spec: RangeIndexSpec): Promise<void> {
+    this.events.push("range-recreate");
+    await super.recreateRangeIndex(spec);
   }
 
   override async ensureNodeTextIndex(spec: Parameters<InMemoryHelixGraphTransport["ensureNodeTextIndex"]>[0]): Promise<void> {
@@ -289,9 +328,6 @@ async function graphSnapshot(transport: InMemoryHelixGraphTransport | HttpHelixG
     for (const node of await transport.findNodesByLabel(databaseName, spec.label)) {
       nodes.push({ label: node.label, stableKey: node.stableKey, properties: node.properties });
     }
-  }
-  for (const node of await transport.findNodesByLabel(databaseName, WATERMARK_NODE_LABEL)) {
-    nodes.push({ label: node.label, stableKey: node.stableKey, properties: node.properties });
   }
   const edges = [];
   for (const spec of CESTUS_STABLE_KEY_EQUALITY_INDEXES) {

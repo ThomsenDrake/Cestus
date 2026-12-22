@@ -1,7 +1,9 @@
+import { Predicate, g, readBatch } from "@helix-db/helix-db";
 import { EndpointAllowlist, type EndpointAllowlistRule } from "./allowlist.js";
 import {
   HelixClientError,
   helixNodeLookupKey,
+  storedNodesFromReadRows,
   type FreshReplayEdge,
   type FreshReplayNode,
   type HelixEdgeKeySelector,
@@ -30,6 +32,14 @@ import {
   type StableKeyEqualityIndexSpec
 } from "./equality-index.js";
 import {
+  isUnsupportedRangeQueryError,
+  normalizeRangeIndexSpecs,
+  queryNodeRangePage,
+  type NormalizedRangeIndexSpec,
+  type RangeIndexSpec
+} from "./range-index.js";
+import { readNodesByLabel, type HelixReadClient } from "./read-query.js";
+import {
   normalizeNodeTextIndexSpecs,
   type NodeTextIndexSpec
 } from "./text-index.js";
@@ -45,12 +55,19 @@ export const PROVENANCE_PROPERTY_KEYS = Object.freeze([
 ] as const);
 
 export const WATERMARK_NODE_LABEL = "_AppendOnlyWatermark";
+export const DEFAULT_WATERMARK_AUDIT_TAIL = 5;
 export const REPLAY_CHUNK_MAX_ENTRIES = 1024;
 export const REPLAY_CHUNK_MAX_BYTES = 768 * 1024;
 const REPLAY_CHUNK_ENTRY_OVERHEAD_BYTES = 512;
 
 export interface RebuildOptions {
   readonly recreateEqualityIndexes?: boolean;
+  readonly recreateRangeIndexes?: boolean;
+}
+
+export interface PruneWatermarksResult {
+  readonly pruned: boolean;
+  readonly cutoffRevision?: number;
 }
 
 export interface DropDerivedElementsInput {
@@ -149,6 +166,7 @@ export interface AppendOnlyHelixWriterOptions {
   readonly allowlist: EndpointAllowlist | readonly EndpointAllowlistRule[];
   readonly textIndexes?: readonly NodeTextIndexSpec[];
   readonly equalityIndexes?: readonly StableKeyEqualityIndexSpec[];
+  readonly rangeIndexes?: readonly RangeIndexSpec[];
 }
 
 export class AppendOnlyHelixWriter {
@@ -158,6 +176,7 @@ export class AppendOnlyHelixWriter {
   private readonly allowlist: EndpointAllowlist;
   private readonly textIndexes: readonly NodeTextIndexSpec[];
   private readonly equalityIndexes: readonly StableKeyEqualityIndexSpec[];
+  private readonly rangeIndexes: readonly NormalizedRangeIndexSpec[];
 
   constructor(options: AppendOnlyHelixWriterOptions) {
     if (options.databaseName.trim().length === 0) {
@@ -172,6 +191,7 @@ export class AppendOnlyHelixWriter {
         : new EndpointAllowlist(options.allowlist);
     this.textIndexes = normalizeNodeTextIndexSpecs(options.textIndexes ?? []);
     this.equalityIndexes = normalizeStableKeyEqualityIndexSpecs(options.equalityIndexes ?? []);
+    this.rangeIndexes = normalizeRangeIndexSpecs(options.rangeIndexes ?? []);
   }
 
   healthCheck(): Promise<HelixHealthStatus> {
@@ -330,8 +350,92 @@ export class AppendOnlyHelixWriter {
   }
 
   async readLatestWatermark(): Promise<StoredWatermarkRecord | undefined> {
-    const nodes = await this.transport.findNodesByLabel(this.databaseName, WATERMARK_NODE_LABEL);
-    return latestStoredWatermark(nodes);
+    const nodes = await this.readTopWatermarkNodes(2);
+    const initial = latestStoredWatermark(nodes);
+    const tiedRevision = tiedHeadRevision(nodes);
+    if (tiedRevision === undefined) {
+      return initial;
+    }
+    const expanded = await this.readWatermarksAtRevision(tiedRevision);
+    return latestStoredWatermark(expanded);
+  }
+
+  async pruneSupersededWatermarks(
+    committedRevision: number,
+    keepLatest = DEFAULT_WATERMARK_AUDIT_TAIL
+  ): Promise<PruneWatermarksResult> {
+    this.transport.assertWritePreconditions();
+    if (!Number.isSafeInteger(committedRevision) || committedRevision < 0) {
+      throw new HelixAppendOnlyError("Watermark prune committedRevision must be a non-negative safe integer.");
+    }
+    if (!Number.isSafeInteger(keepLatest) || keepLatest < 1) {
+      throw new HelixAppendOnlyError("Watermark prune keepLatest must be a positive safe integer.");
+    }
+    if (!this.transport.dropWatermarksBelowRevision) {
+      return Object.freeze({ pruned: false });
+    }
+    const topNodes = await this.readTopWatermarkNodes(keepLatest + 1);
+    const head = latestStoredWatermark(topNodes);
+    if (head === undefined || head.revision < committedRevision) {
+      throw new HelixAppendOnlyError(
+        `Refusing to prune watermarks before revision ${committedRevision} is durably committed.`
+      );
+    }
+    if (topNodes.length >= 2 && topNodes[0]?.properties.revision === topNodes[1]?.properties.revision) {
+      const expandedHead = await this.readWatermarksAtRevision(head.revision);
+      latestStoredWatermark(expandedHead);
+    }
+    if (topNodes.length <= keepLatest) {
+      return Object.freeze({ pruned: false });
+    }
+    const distinctRevisions = [...new Set(
+      topNodes
+        .map((node) => acceptableWatermark(node)?.revision)
+        .filter((revision): revision is number => revision !== undefined && revision <= head.revision)
+    )].sort((left, right) => right - left);
+    if (distinctRevisions.length < keepLatest) {
+      return Object.freeze({ pruned: false });
+    }
+    const cutoffRevision = Math.min(distinctRevisions[keepLatest - 1]!, committedRevision);
+    if (cutoffRevision <= 0) {
+      return Object.freeze({ pruned: false });
+    }
+    await this.transport.dropWatermarksBelowRevision(this.databaseName, cutoffRevision);
+    return Object.freeze({ pruned: true, cutoffRevision });
+  }
+
+  private async readWatermarksAtRevision(revision: number): Promise<readonly StoredHelixNode[]> {
+    if (this.transport.findWatermarksAtRevision) {
+      try {
+        return await this.transport.findWatermarksAtRevision(this.databaseName, revision);
+      } catch (error) {
+        if (!isUnsupportedRangeQueryError(error)) {
+          throw error;
+        }
+      }
+    }
+    return this.transport.findNodesByLabel(this.databaseName, WATERMARK_NODE_LABEL);
+  }
+
+  private async readTopWatermarkNodes(limit: number): Promise<readonly StoredHelixNode[]> {
+    if (this.transport.findNodesByRange) {
+      try {
+        return await this.transport.findNodesByRange({
+          label: WATERMARK_NODE_LABEL,
+          databaseName: this.databaseName,
+          property: "revision",
+          gte: 0,
+          order: "desc",
+          limit,
+          binding: "nodes"
+        });
+      } catch (error) {
+        if (!isUnsupportedRangeQueryError(error)) {
+          throw error;
+        }
+      }
+    }
+    return this.transport.findNodesByLabel(this.databaseName, WATERMARK_NODE_LABEL);
   }
 
   drop(_label?: string, _stableKey?: string): never {
@@ -472,6 +576,11 @@ export class AppendOnlyHelixWriter {
       await this.recreateEqualityIndexes();
     } else {
       await this.ensureEqualityIndexes();
+    }
+    if (options?.recreateRangeIndexes) {
+      await this.recreateRangeIndexes();
+    } else {
+      await this.ensureRangeIndexes();
     }
     await this.recreateTextIndexes();
 
@@ -723,6 +832,18 @@ export class AppendOnlyHelixWriter {
     for (const spec of this.equalityIndexes) await this.transport.recreateStableKeyEqualityIndex(spec);
   }
 
+  async ensureRangeIndexes(): Promise<void> {
+    if (this.rangeIndexes.length === 0 || !this.transport.ensureRangeIndex) return;
+    this.transport.assertWritePreconditions();
+    for (const spec of this.rangeIndexes) await this.transport.ensureRangeIndex(spec);
+  }
+
+  async recreateRangeIndexes(): Promise<void> {
+    if (this.rangeIndexes.length === 0 || !this.transport.recreateRangeIndex) return;
+    this.transport.assertWritePreconditions();
+    for (const spec of this.rangeIndexes) await this.transport.recreateRangeIndex(spec);
+  }
+
   async ensureTextIndexes(): Promise<void> {
     for (const spec of this.textIndexes) {
       await this.transport.ensureNodeTextIndex(spec);
@@ -791,6 +912,66 @@ function validateSupersedesAuthorityIds(
     normalized.push(id);
   }
   return normalized;
+}
+
+export async function readLatestWatermarkNodes(
+  client: HelixReadClient,
+  databaseName: string
+): Promise<readonly StoredHelixNode[]> {
+  let nodes: readonly StoredHelixNode[];
+  try {
+    const page = await queryNodeRangePage(client, {
+      label: WATERMARK_NODE_LABEL,
+      databaseName,
+      property: "revision",
+      gte: 0,
+      order: "desc",
+      limit: 2,
+      binding: "nodes"
+    });
+    nodes = page.items;
+  } catch (error) {
+    if (!isUnsupportedRangeQueryError(error)) {
+      throw error;
+    }
+    return readNodesByLabel(client, databaseName, WATERMARK_NODE_LABEL);
+  }
+  const tiedRevision = tiedHeadRevision(nodes);
+  if (tiedRevision === undefined) {
+    return nodes;
+  }
+  latestStoredWatermark(nodes);
+  try {
+    const batch = readBatch()
+      .varAs(
+        "nodes",
+        g()
+          .nWithLabel(WATERMARK_NODE_LABEL)
+          .has("_db", databaseName)
+          .where(Predicate.eq("revision", tiedRevision))
+          .valueMap()
+      )
+      .returning(["nodes"]);
+    const result = await client.executeRead<{ nodes?: unknown }>(batch);
+    return storedNodesFromReadRows(result.nodes, databaseName, WATERMARK_NODE_LABEL);
+  } catch (error) {
+    if (!isUnsupportedRangeQueryError(error)) {
+      throw error;
+    }
+    return readNodesByLabel(client, databaseName, WATERMARK_NODE_LABEL);
+  }
+}
+
+function tiedHeadRevision(nodes: readonly StoredHelixNode[]): number | undefined {
+  if (nodes.length !== 2) {
+    return undefined;
+  }
+  const first = nodes[0]?.properties.revision;
+  const second = nodes[1]?.properties.revision;
+  if (typeof first === "number" && Number.isFinite(first) && first === second) {
+    return first;
+  }
+  return undefined;
 }
 
 export function latestStoredWatermark(

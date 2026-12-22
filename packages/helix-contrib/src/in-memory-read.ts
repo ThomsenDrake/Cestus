@@ -89,6 +89,35 @@ function rowsForRoot(root: unknown, nodes: readonly InMemoryReadableNode[]): unk
 
 function filterNodes(step: unknown, nodes: readonly InMemoryReadableNode[]): InMemoryReadableNode[] {
   const record = asRecord(step);
+  if (record.limit !== undefined) {
+    const limit = asRecord(record.limit);
+    const count = asRecord(limit.count).literal;
+    if (typeof count !== "number" || !Number.isSafeInteger(count) || count < 0) {
+      throw new HelixTextIndexError("text_index_error", "In-memory limit step is missing a literal count.");
+    }
+    return filterNodes(limit.input, nodes).slice(0, count);
+  }
+  if (record.order_by_multiple !== undefined) {
+    const orderStep = asRecord(record.order_by_multiple);
+    const orderings = orderStep.orderings;
+    if (!Array.isArray(orderings)) {
+      throw new HelixTextIndexError("text_index_error", "In-memory order_by_multiple step is missing orderings.");
+    }
+    const items = [...filterNodes(orderStep.input, nodes)];
+    items.sort((left, right) => compareByOrderings(left, right, orderings));
+    return items;
+  }
+  if (record.order_by !== undefined) {
+    const orderStep = asRecord(record.order_by);
+    const property = orderStep.property;
+    const direction = orderStep.order ?? orderStep.direction ?? "asc";
+    if (typeof property !== "string") {
+      throw new HelixTextIndexError("text_index_error", "In-memory order_by step is missing a property.");
+    }
+    const items = [...filterNodes(orderStep.input, nodes)];
+    items.sort((left, right) => compareByOrderings(left, right, [[property, direction]]));
+    return items;
+  }
   if (record.where !== undefined) {
     const where = asRecord(record.where);
     return filterNodes(where.input, nodes).filter((node) => matchPredicate(where.predicate, node));
@@ -96,7 +125,7 @@ function filterNodes(step: unknown, nodes: readonly InMemoryReadableNode[]): InM
   if (record.has !== undefined) {
     const has = asRecord(record.has);
     const property = has.property;
-    const expected = literalString(has.value);
+    const expected = literalScalar(has.value);
     if (typeof property !== "string" || expected === undefined) {
       throw new HelixTextIndexError("text_index_error", "In-memory has step is missing a property or value.");
     }
@@ -138,16 +167,132 @@ function matchPredicate(predicate: unknown, node: InMemoryReadableNode): boolean
   if (record.eq !== undefined) {
     const eq = asRecord(record.eq);
     const left = asRecord(eq.left).property;
-    const right = constantString(eq.right);
+    const right = constantScalar(eq.right);
     if (typeof left !== "string" || right === undefined) {
       throw new HelixTextIndexError("text_index_error", "In-memory eq predicate is incomplete.");
     }
     if (left === "$label") {
       return node.label === right;
     }
-    return node.properties[left] === right;
+    return readNodeField(node, left) === right;
+  }
+  if (record.gte !== undefined) {
+    return matchComparison(record.gte, node, (cmp) => cmp >= 0);
+  }
+  if (record.gt !== undefined) {
+    return matchComparison(record.gt, node, (cmp) => cmp > 0);
+  }
+  if (record.lte !== undefined) {
+    return matchComparison(record.lte, node, (cmp) => cmp <= 0);
+  }
+  if (record.lt !== undefined) {
+    return matchComparison(record.lt, node, (cmp) => cmp < 0);
+  }
+  if (record.is_not_null !== undefined) {
+    const property = asRecord(record.is_not_null).property;
+    if (typeof property !== "string") {
+      throw new HelixTextIndexError("text_index_error", "In-memory is_not_null predicate is incomplete.");
+    }
+    return readNodeField(node, property) !== undefined;
   }
   throw new HelixTextIndexError("text_index_error", "Unsupported in-memory predicate.");
+}
+
+function matchComparison(
+  raw: unknown,
+  node: InMemoryReadableNode,
+  accept: (comparison: number) => boolean
+): boolean {
+  const comparison = asRecord(raw);
+  const left = asRecord(comparison.left).property;
+  const right = constantScalar(comparison.right);
+  if (typeof left !== "string" || right === undefined) {
+    throw new HelixTextIndexError("text_index_error", "In-memory comparison predicate is incomplete.");
+  }
+  const actual = readNodeField(node, left);
+  if (actual === undefined) {
+    return false;
+  }
+  const compared = compareScalars(actual, right);
+  return compared !== undefined && accept(compared);
+}
+
+function compareByOrderings(
+  left: InMemoryReadableNode,
+  right: InMemoryReadableNode,
+  orderings: readonly unknown[]
+): number {
+  for (const entry of orderings) {
+    if (!Array.isArray(entry) || typeof entry[0] !== "string") {
+      continue;
+    }
+    const property = entry[0];
+    const desc = entry[1] === "desc";
+    const lv = readNodeField(left, property);
+    const rv = readNodeField(right, property);
+    if (lv === undefined && rv === undefined) {
+      continue;
+    }
+    if (lv === undefined) {
+      return 1;
+    }
+    if (rv === undefined) {
+      return -1;
+    }
+    const cmp = compareScalars(lv, rv);
+    if (cmp !== undefined && cmp !== 0) {
+      return desc ? -cmp : cmp;
+    }
+  }
+  return 0;
+}
+
+function readNodeField(node: InMemoryReadableNode, property: string): ScalarPropertyValue | bigint | undefined {
+  if (property === "$id") {
+    const raw = node.engineId ?? node.stableKey;
+    return /^\d+$/.test(raw) ? BigInt(raw) : raw;
+  }
+  if (property === "$label") {
+    return node.label;
+  }
+  return node.properties[property];
+}
+
+function compareScalars(
+  left: ScalarPropertyValue | bigint,
+  right: ScalarPropertyValue | bigint
+): number | undefined {
+  if (typeof left === "bigint" || typeof right === "bigint") {
+    const lb = toComparableBigInt(left);
+    const rb = toComparableBigInt(right);
+    if (lb === undefined || rb === undefined) {
+      return undefined;
+    }
+    return lb < rb ? -1 : lb > rb ? 1 : 0;
+  }
+  if (typeof left === "number" && typeof right === "number") {
+    return left < right ? -1 : left > right ? 1 : 0;
+  }
+  if (typeof left === "string" && typeof right === "string") {
+    return left < right ? -1 : left > right ? 1 : 0;
+  }
+  if (typeof left === "boolean" && typeof right === "boolean") {
+    return left === right ? 0 : left ? 1 : -1;
+  }
+  return undefined;
+}
+
+function toComparableBigInt(value: ScalarPropertyValue | bigint): bigint | undefined {
+  if (typeof value === "bigint") {
+    return value;
+  }
+  if (typeof value === "number" && Number.isSafeInteger(value)) {
+    return BigInt(value);
+  }
+  if (typeof value === "string" && /^\d+$/.test(value)) {
+    return BigInt(value);
+  }
+  return undefined;
 }
 
 function projectNode(node: InMemoryReadableNode, properties: readonly string[] | null): Record<string, unknown> {
@@ -168,32 +313,51 @@ function projectNode(node: InMemoryReadableNode, properties: readonly string[] |
   return projected;
 }
 
-function propertyInputString(value: unknown): string | undefined {
-  const record = asRecord(value);
-  if (typeof record.string === "string") {
-    return record.string;
-  }
-  const inner = asRecord(record.value);
-  if (typeof inner.string === "string") {
-    return inner.string;
-  }
+function extractTaggedScalar(record: Record<string, unknown>): ScalarPropertyValue | bigint | undefined {
+  if (typeof record.string === "string") return record.string;
+  if (typeof record.i64 === "number") return record.i64;
+  if (typeof record.i64 === "string" && /^-?\d+$/.test(record.i64)) return BigInt(record.i64);
+  if (typeof record.u64 === "number") return record.u64;
+  if (typeof record.u64 === "string" && /^\d+$/.test(record.u64)) return BigInt(record.u64);
+  if (typeof record.u128 === "number") return record.u128;
+  if (typeof record.u128 === "string" && /^\d+$/.test(record.u128)) return BigInt(record.u128);
+  if (typeof record.f64 === "number") return record.f64;
+  if (typeof record.bool === "boolean") return record.bool;
+  if (typeof record.boolean === "boolean") return record.boolean;
+  if (typeof record.integer === "number") return record.integer;
+  if (typeof record.float === "number") return record.float;
+  if (typeof record.id === "number") return record.id;
+  if (typeof record.id === "string" && /^\d+$/.test(record.id)) return BigInt(record.id);
   return undefined;
 }
 
-function literalString(value: unknown): string | undefined {
-  if (typeof value === "string") {
+function literalScalar(value: unknown): ScalarPropertyValue | bigint | undefined {
+  if (typeof value === "string" || typeof value === "number" || typeof value === "boolean" || typeof value === "bigint") {
     return value;
   }
-  return propertyInputString(value);
+  const record = asRecord(value);
+  const direct = extractTaggedScalar(record);
+  if (direct !== undefined) {
+    return direct;
+  }
+  const inner = asRecord(record.value);
+  return extractTaggedScalar(inner);
+}
+
+function constantScalar(value: unknown): ScalarPropertyValue | bigint | undefined {
+  const record = asRecord(value);
+  if (record.constant !== undefined) {
+    const fromConstant = literalScalar(record.constant);
+    if (fromConstant !== undefined) {
+      return fromConstant;
+    }
+  }
+  return literalScalar(value);
 }
 
 function constantString(value: unknown): string | undefined {
-  const record = asRecord(value);
-  const constant = asRecord(record.constant);
-  if (typeof constant.string === "string") {
-    return constant.string;
-  }
-  return literalString(value);
+  const scalar = constantScalar(value);
+  return typeof scalar === "string" ? scalar : undefined;
 }
 
 function asRecord(value: unknown): Record<string, unknown> {

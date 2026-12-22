@@ -8,6 +8,7 @@ import {
   HelixHybridSearchError,
   HelixPointReadError,
   HelixRangeIndexError,
+  InMemoryHelixGraphTransport,
   buildChunkedPointIdsReadBatches,
   buildCreateRangeIndexBatch,
   buildDropRangeIndexBatch,
@@ -564,5 +565,46 @@ describe("v0.0.23 $id point-read chunking and bidirectional shortest_path wrappe
       direction: "out"
     });
     expect(path).toEqual({ found: true, hopCount: 2, nodeEngineIds: ["10", "17", "42"] });
+  });
+
+  it("executes descending and keyset-paginated node range queries natively in InMemoryHelixGraphTransport", async () => {
+    const transport = new InMemoryHelixGraphTransport();
+    await transport.insertNode("ws_range", "Checkpoint", "cp:1", { seq: 1 });
+    await transport.insertNode("ws_range", "Checkpoint", "cp:4a", { seq: 4 });
+    await transport.insertNode("ws_range", "Checkpoint", "cp:4b", { seq: 4 });
+    await transport.insertNode("ws_range", "Checkpoint", "cp:2", { seq: 2 });
+    await transport.insertNode("ws_other", "Checkpoint", "cp:99", { seq: 99 });
+
+    const topTwo = await transport.findNodesByRange({
+      label: "Checkpoint",
+      databaseName: "ws_range",
+      property: "seq",
+      gte: 0,
+      order: "desc",
+      limit: 2
+    });
+    expect(topTwo.map((node) => node.stableKey)).toEqual(["cp:4a", "cp:4b"]);
+
+    const page1 = await queryNodeRangePage(transport, {
+      label: "Checkpoint",
+      databaseName: "ws_range",
+      property: "seq",
+      gte: 1,
+      order: "desc",
+      limit: 2
+    });
+    expect(page1.items.map((node) => node.stableKey)).toEqual(["cp:4a", "cp:4b"]);
+    expect(page1.nextCursor).toBeDefined();
+
+    const page2 = await queryNodeRangePage(transport, {
+      label: "Checkpoint",
+      databaseName: "ws_range",
+      property: "seq",
+      gte: 1,
+      order: "desc",
+      after: page1.nextCursor!,
+      limit: 2
+    });
+    expect(page2.items.map((node) => node.stableKey)).toEqual(["cp:2", "cp:1"]);
   });
 });
