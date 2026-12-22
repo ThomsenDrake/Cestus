@@ -16,7 +16,10 @@ import {
   productionSpecialistPromptRegistrationFor,
   productionSpecialistPromptRegistrations
 } from "./production-specialist-prompts.js";
-import type { ProductionRunScope } from "./production-specialist-registration-metadata.js";
+import {
+  isRegisteredHistoricalOrCurrentRendererHash,
+  type ProductionRunScope
+} from "./production-specialist-registration-metadata.js";
 import { assertAgentSecretSafeText } from "./secret-safety.js";
 import { approvedAgentSpecialistRunTypes, type AgentSpecialistRunType } from "./specialists.js";
 import { specialistWorkflowDescriptorFor, type SpecialistWorkflowDescriptor } from "./specialist-workflows.js";
@@ -471,15 +474,25 @@ export function buildPromptArtifact(input: BuildPromptArtifactInput): PromptArti
   });
 }
 
+const historicalReadbackPromptArtifacts = new WeakSet<object>();
+
 export function serializePromptArtifactEnvelope(envelope: PromptArtifactEnvelope): Uint8Array {
-  const parsed = normalizePromptArtifactEnvelope(envelope);
+  const allowHistoricalRendererHash =
+    typeof envelope === "object" && envelope !== null && historicalReadbackPromptArtifacts.has(envelope);
+  const parsed = normalizePromptArtifactEnvelope(envelope, { allowHistoricalRendererHash });
   const resolvedContextPacks = resolveAuthoritativeContextPacks(envelope, parsed.manifest.contextPackRefs);
   if (parsed.manifest.production !== undefined && resolvedContextPacks === undefined) {
     throw new Error("Production prompt artifacts require resolved context packs");
   }
   const production = parsed.manifest.production === undefined
     ? undefined
-    : normalizeProductionBinding(parsed.manifest.production, parsed.manifest, parsed.text, resolvedContextPacks);
+    : normalizeProductionBinding(
+      parsed.manifest.production,
+      parsed.manifest,
+      parsed.text,
+      resolvedContextPacks,
+      { allowHistoricalRendererHash }
+    );
   const serializable = freezePromptArtifactEnvelope({
     manifest: {
       ...parsed.manifest,
@@ -503,8 +516,9 @@ export function parsePromptArtifactEnvelope(
     throw new Error("Prompt artifact envelope must be valid JSON");
   }
 
-  const parsed = normalizePromptArtifactEnvelope(parsedJson);
+  const parsed = normalizePromptArtifactEnvelope(parsedJson, { allowHistoricalRendererHash: true });
   if (options.authoritativeResolvedContextPacks === undefined || parsed.manifest.production === undefined) {
+    markHistoricalReadbackPromptArtifact(parsed);
     return parsed;
   }
 
@@ -517,13 +531,27 @@ export function parsePromptArtifactEnvelope(
     parsed.manifest.production,
     parsed.manifest,
     parsed.text,
-    resolvedContextPacks
+    resolvedContextPacks,
+    { allowHistoricalRendererHash: true }
   );
-  return freezePromptArtifactEnvelope({
+  const envelope = freezePromptArtifactEnvelope({
     manifest: { ...parsed.manifest, production },
     text: parsed.text,
     resolvedContextPacks
   });
+  markHistoricalReadbackPromptArtifact(envelope);
+  return envelope;
+}
+
+function markHistoricalReadbackPromptArtifact(envelope: PromptArtifactEnvelope): void {
+  const production = envelope.manifest.production;
+  if (production === undefined || !isProductionRunType(envelope.manifest.runType)) {
+    return;
+  }
+  const registration = productionSpecialistPromptRegistrationFor(envelope.manifest.runType);
+  if (production.rendererHash !== registration.rendererHash) {
+    historicalReadbackPromptArtifacts.add(envelope);
+  }
 }
 
 export function assertPromptArtifactCanTransferToRemoteProvider(envelope: PromptArtifactEnvelope): void {
@@ -636,11 +664,14 @@ export function parsePromptArtifactAuditMetadata(value: unknown): PromptArtifact
   });
 }
 
-function normalizePromptArtifactEnvelope(envelope: unknown): PromptArtifactEnvelope {
+function normalizePromptArtifactEnvelope(
+  envelope: unknown,
+  options: { readonly allowHistoricalRendererHash?: boolean } = {}
+): PromptArtifactEnvelope {
   const parsed = parseNormalizedDtoOrThrow(envelope, promptArtifactEnvelopeObjectSchema, "$");
   const production = parsed.manifest.production === undefined
     ? undefined
-    : normalizeProductionBinding(parsed.manifest.production, parsed.manifest, parsed.text);
+    : normalizeProductionBinding(parsed.manifest.production, parsed.manifest, parsed.text, undefined, options);
   const expectedHash = computePromptArtifactHash({
     manifest: {
       promptTemplateId: parsed.manifest.promptTemplateId,
@@ -685,14 +716,14 @@ function normalizeProductionBinding(
   manifest: Pick<PromptArtifactManifest, "runType" | "promptTemplateId" | "promptTemplateVersion" | "contextPackRefs">,
   text: string,
   verifiedResolvedContextPacks?: readonly VerifiedResolvedContextPack[],
-  options: { readonly deriveHashes?: boolean } = {}
+  options: { readonly deriveHashes?: boolean; readonly allowHistoricalRendererHash?: boolean } = {}
 ): PromptArtifactProductionBinding {
   if (production.schemaVersion === "agent-production-prompt-binding.v2" && "sourceApprovedPromptArtifact" in production) {
     return bindProductionBindingV2(production, manifest, text, verifiedResolvedContextPacks);
   }
 
   if (production.schemaVersion === "agent-production-prompt-binding.v2") {
-    return normalizePersistedProductionBindingV2(production, manifest, text, verifiedResolvedContextPacks);
+    return normalizePersistedProductionBindingV2(production, manifest, text, verifiedResolvedContextPacks, options);
   }
 
   return normalizeProductionBindingV1(production, manifest, text, verifiedResolvedContextPacks, options);
@@ -703,18 +734,21 @@ function normalizeProductionBindingV1(
   manifest: Pick<PromptArtifactManifest, "runType" | "promptTemplateId" | "promptTemplateVersion" | "contextPackRefs">,
   text: string,
   verifiedResolvedContextPacks?: readonly VerifiedResolvedContextPack[],
-  options: { readonly deriveHashes?: boolean } = {}
+  options: { readonly deriveHashes?: boolean; readonly allowHistoricalRendererHash?: boolean } = {}
 ): PromptArtifactProductionBindingV1 {
   if (!isProductionRunType(manifest.runType)) {
     throw new Error("Production prompt binding is not supported for this run type");
   }
   const registration = productionSpecialistPromptRegistrationFor(manifest.runType);
+  const rendererHashMatches = options.allowHistoricalRendererHash === true
+    ? isRegisteredHistoricalOrCurrentRendererHash(registration, production.rendererHash)
+    : production.rendererHash === registration.rendererHash;
   if (
     manifest.promptTemplateId !== registration.promptTemplateId ||
     manifest.promptTemplateVersion !== registration.promptTemplateVersion ||
     production.rendererId !== registration.rendererId ||
     production.rendererVersion !== registration.rendererVersion ||
-    production.rendererHash !== registration.rendererHash ||
+    !rendererHashMatches ||
     production.providerOutputSchemaId !== registration.providerOutputSchemaId ||
     production.providerOutputSchemaVersion !== registration.providerOutputSchemaVersion ||
     production.handoffSchemaId !== registration.handoffSchemaId ||
@@ -809,7 +843,8 @@ function normalizePersistedProductionBindingV2(
   production: PromptArtifactProductionBindingV2 | z.infer<typeof promptArtifactProductionBindingV2ObjectSchema>,
   manifest: Pick<PromptArtifactManifest, "runType" | "promptTemplateId" | "promptTemplateVersion" | "contextPackRefs">,
   text: string,
-  verifiedResolvedContextPacks?: readonly VerifiedResolvedContextPack[]
+  verifiedResolvedContextPacks?: readonly VerifiedResolvedContextPack[],
+  options: { readonly allowHistoricalRendererHash?: boolean } = {}
 ): PromptArtifactProductionBindingV2 {
   // Both callers have already parsed this DTO against the strict durable-v2
   // schema. Keep build-v2 input fields out of the persisted branch.
@@ -818,12 +853,15 @@ function normalizePersistedProductionBindingV2(
     throw new Error("Production prompt binding is not supported for this run type");
   }
   const registration = productionSpecialistPromptRegistrationFor(manifest.runType);
+  const rendererHashMatches = options.allowHistoricalRendererHash === true
+    ? isRegisteredHistoricalOrCurrentRendererHash(registration, persisted.rendererHash)
+    : persisted.rendererHash === registration.rendererHash;
   if (
     manifest.promptTemplateId !== registration.promptTemplateId ||
     manifest.promptTemplateVersion !== registration.promptTemplateVersion ||
     persisted.rendererId !== registration.rendererId ||
     persisted.rendererVersion !== registration.rendererVersion ||
-    persisted.rendererHash !== registration.rendererHash ||
+    !rendererHashMatches ||
     persisted.providerOutputSchemaId !== registration.providerOutputSchemaId ||
     persisted.providerOutputSchemaVersion !== registration.providerOutputSchemaVersion ||
     persisted.handoffSchemaId !== registration.handoffSchemaId ||
