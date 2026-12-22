@@ -66,6 +66,12 @@ describe("production specialist prompt registrations", () => {
       expect(registration.safetyClass).toBe("provider-approved");
       expect(registration.transferApprovalClass).toBe("provider-byte-transfer");
       expect(registration.rendererHash).toMatch(/^sha256:[a-f0-9]{64}$/);
+      expect(Object.isFrozen(registration.historicalRendererHashes)).toBe(true);
+      expect(registration.historicalRendererHashes.length).toBeGreaterThan(0);
+      for (const historicalHash of registration.historicalRendererHashes) {
+        expect(historicalHash).toMatch(/^sha256:[a-f0-9]{64}$/);
+        expect(historicalHash).not.toBe(registration.rendererHash);
+      }
     }
   });
 

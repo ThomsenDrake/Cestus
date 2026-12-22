@@ -430,7 +430,7 @@ const plannerCorpusPassageMaterial = Object.freeze({
 
 export interface ProductionSpecialistRendererMaterial {
   readonly version: 1;
-  readonly registration: Omit<ProductionSpecialistPromptRegistration, "rendererHash">;
+  readonly registration: Omit<ProductionSpecialistPromptRegistration, "rendererHash" | "historicalRendererHashes">;
   readonly template: CanonicalProductionPromptTemplateMaterial;
   readonly fieldRules: typeof payloadRenderingPolicyMaterial.fieldRules;
   readonly payloadRenderers: typeof payloadRenderingPolicyMaterial.renderers;
@@ -441,8 +441,7 @@ export interface ProductionSpecialistRendererMaterial {
 export function productionSpecialistRendererMaterialFor(
   runType: ProductionRunType
 ): ProductionSpecialistRendererMaterial {
-  const { rendererHash: _rendererHash, ...registration } = productionSpecialistPromptRegistrationFor(runType);
-  return canonicalRegisteredRendererMaterial(registration);
+  return canonicalRegisteredRendererMaterial(withoutRendererHash(productionSpecialistPromptRegistrationFor(runType)));
 }
 
 export function hashProductionSpecialistRendererMaterial(
@@ -1235,13 +1234,15 @@ function sameCanonicalJson(left: unknown, right: unknown): boolean {
   return stableJson(left) === stableJson(right);
 }
 
-function withoutRendererHash(registration: ProductionSpecialistPromptRegistration): Omit<ProductionSpecialistPromptRegistration, "rendererHash"> {
-  const { rendererHash: _rendererHash, ...withoutHash } = registration;
+function withoutRendererHash(
+  registration: ProductionSpecialistPromptRegistration
+): Omit<ProductionSpecialistPromptRegistration, "rendererHash" | "historicalRendererHashes"> {
+  const { rendererHash: _rendererHash, historicalRendererHashes: _historicalRendererHashes, ...withoutHash } = registration;
   return withoutHash;
 }
 
 function canonicalRegisteredRendererMaterial(
-  registration: Omit<ProductionSpecialistPromptRegistration, "rendererHash">
+  registration: Omit<ProductionSpecialistPromptRegistration, "rendererHash" | "historicalRendererHashes">
 ): ProductionSpecialistRendererMaterial {
   return Object.freeze({
     version: 1,

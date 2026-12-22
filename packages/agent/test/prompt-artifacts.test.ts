@@ -4,6 +4,7 @@ import {
   assertResolvedContextPacksForExecution,
   buildContextPackRef,
   createContextPackRegistry,
+  hashAgentContextPack,
   registerContextPackPayloadParserAuthority
 } from "../src/context-packs.js";
 import type { AgentContextPackJsonValue, ContextPackRef } from "../src/context-packs.js";
@@ -17,7 +18,10 @@ import {
   promptArtifactAuditMetadata,
   serializePromptArtifactEnvelope
 } from "../src/prompt-artifacts.js";
-import { productionSpecialistPromptRegistrationFor } from "../src/production-specialist-prompts.js";
+import {
+  bindApprovedProductionSpecialistPromptV2,
+  productionSpecialistPromptRegistrationFor
+} from "../src/production-specialist-prompts.js";
 import {
   assembleTaskOrchestratorContext,
   assertTaskOrchestratorContextHasNoPayloadBytes
@@ -653,7 +657,200 @@ describe("resident agent prompt artifacts", () => {
       })
     ).toThrow(/run type/i);
   });
+
+  it("parses and round-trips stored pre-upgrade v1 and v2 prompt artifacts bound to historical renderer hashes while rejecting unknown or tampered hashes", async () => {
+    for (const [runType, expectedHistoricalHash] of [
+      ["evidence-triage", "sha256:677e218882f28b3a2d4ee5b71fdabf0f2bb8655a02e5392aedfd922ccd75df89"],
+      ["investigation-planner", "sha256:192afe35662a256d6b837d449cfc09f3bdd06973aea87ef96706ced352875aa6"]
+    ] as const) {
+      const registration = productionSpecialistPromptRegistrationFor(runType);
+      expect(registration.historicalRendererHashes).toContain(expectedHistoricalHash);
+
+      const currentV1 = await genericProductionShapedArtifact(runType);
+      const historicalV1Bytes = rewriteStoredRendererHash(currentV1, expectedHistoricalHash);
+      const preliminary = parsePromptArtifactEnvelope(historicalV1Bytes);
+      expect(preliminary.manifest.production?.rendererHash).toBe(expectedHistoricalHash);
+
+      const rehydrated = parsePromptArtifactEnvelope(historicalV1Bytes, {
+        authoritativeResolvedContextPacks: currentV1.resolvedContextPacks!
+      });
+      expect(rehydrated.manifest.production?.rendererHash).toBe(expectedHistoricalHash);
+      expect(rehydrated.manifest.inputArtifactHash).toBe(preliminary.manifest.inputArtifactHash);
+      expect(Buffer.from(serializePromptArtifactEnvelope(rehydrated)).equals(historicalV1Bytes)).toBe(true);
+
+      const currentV2 = buildPromptArtifact({
+        promptTemplateId: currentV1.manifest.promptTemplateId,
+        promptTemplateVersion: currentV1.manifest.promptTemplateVersion,
+        generatedAt: "2026-07-10T12:05:00.000Z",
+        runType,
+        safetyClass: currentV1.manifest.safetyClass,
+        transferApprovalClass: currentV1.manifest.transferApprovalClass,
+        contextPackRefs: currentV1.manifest.contextPackRefs,
+        text: currentV1.text,
+        safeSummary: currentV1.manifest.safeSummary,
+        omissions: currentV1.manifest.omissions,
+        production: {
+          schemaVersion: "agent-production-prompt-binding.v2",
+          sourceApprovedPromptArtifact: currentV1,
+          scope: { kind: "workspace", refs: ["ws_case_001"] },
+          exactRun: {
+            taskId: `task_${runType}_upgrade_001`,
+            attemptId: "attempt_upgrade_001",
+            approvedRunId: `run_${runType}_upgrade_001`,
+            runId: `run_${runType}_upgrade_001`,
+            runType,
+            residentAgentId: "agent_default",
+            workspaceId: "ws_case_001",
+            mountInstanceId: "mount_upgrade_001",
+            workflowDescriptor: specialistWorkflowDescriptorFor(runType),
+            policyVersion: "agent-policy-v1",
+            providerPosture: {
+              providerId: "local-ollama",
+              modelId: "qwen2.5:14b",
+              capabilityIds: ["provider.structured-json"],
+              selectionPolicyVersion: "provider-selection.v1",
+              readinessState: "ready",
+              approvalRequirementId: "approval_req_upgrade_001"
+            }
+          }
+        },
+        resolvedContextPacks: currentV1.resolvedContextPacks!
+      });
+      const historicalV2Bytes = rewriteStoredRendererHash(currentV2, expectedHistoricalHash);
+      const parsedV2 = parsePromptArtifactEnvelope(historicalV2Bytes, {
+        authoritativeResolvedContextPacks: currentV1.resolvedContextPacks!
+      });
+      expect(parsedV2.manifest.production?.schemaVersion).toBe("agent-production-prompt-binding.v2");
+      expect(parsedV2.manifest.production?.rendererHash).toBe(expectedHistoricalHash);
+      expect(Buffer.from(serializePromptArtifactEnvelope(parsedV2)).equals(historicalV2Bytes)).toBe(true);
+
+      const unknownHashBytes = rewriteStoredRendererHash(
+        currentV1,
+        "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      );
+      expect(() => parsePromptArtifactEnvelope(unknownHashBytes)).toThrow(/registered specialist renderer/i);
+
+      const crossRunTypeHash = runType === "evidence-triage"
+        ? "sha256:192afe35662a256d6b837d449cfc09f3bdd06973aea87ef96706ced352875aa6"
+        : "sha256:677e218882f28b3a2d4ee5b71fdabf0f2bb8655a02e5392aedfd922ccd75df89";
+      const crossRunTypeBytes = rewriteStoredRendererHash(currentV1, crossRunTypeHash);
+      expect(() => parsePromptArtifactEnvelope(crossRunTypeBytes)).toThrow(/registered specialist renderer/i);
+
+      const tamperedJson = JSON.parse(historicalV1Bytes.toString("utf8")) as { text: string };
+      tamperedJson.text = `${tamperedJson.text} tampered`;
+      expect(() => parsePromptArtifactEnvelope(JSON.stringify(tamperedJson))).toThrow(/hash mismatch/i);
+    }
+  });
+
+  it("fails closed on historical renderer hashes for new artifact builds, execution verification, v2 binding, audit metadata, resolver, and provider transfer", async () => {
+    const registration = productionSpecialistPromptRegistrationFor("evidence-triage");
+    const historicalHash = "sha256:677e218882f28b3a2d4ee5b71fdabf0f2bb8655a02e5392aedfd922ccd75df89";
+    const resolvedContextPacks = await resolvedEvidenceTriageContextPacks();
+    const contextPackRefs = resolvedContextPacks.map((resolved) => resolved.ref);
+    const current = buildProductionEvidenceTriageArtifact({
+      contextPackRefs,
+      resolvedContextPacks,
+      evaluatedContextRequirements: evaluatedEvidenceTriageRequirements(contextPackRefs)
+    });
+    const historicalBytes = rewriteStoredRendererHash(current, historicalHash);
+    const parsedHistorical = parsePromptArtifactEnvelope(historicalBytes, {
+      authoritativeResolvedContextPacks: resolvedContextPacks
+    });
+
+    expect(() => buildPromptArtifact({
+      promptTemplateId: registration.promptTemplateId,
+      promptTemplateVersion: registration.promptTemplateVersion,
+      generatedAt: "2026-07-10T12:00:00.000Z",
+      runType: "evidence-triage",
+      safetyClass: "provider-approved",
+      transferApprovalClass: "provider-byte-transfer",
+      contextPackRefs,
+      text: current.text,
+      safeSummary: current.manifest.safeSummary,
+      production: {
+        ...productionBinding(contextPackRefs),
+        rendererHash: historicalHash
+      },
+      resolvedContextPacks
+    })).toThrow(/registered specialist renderer/i);
+
+    expect(() => assertPromptArtifactCanTransferToRemoteProvider(parsedHistorical))
+      .toThrow(/registered specialist renderer/i);
+    expect(() => promptArtifactAuditMetadata(parsedHistorical))
+      .toThrow(/registered specialist renderer/i);
+    expect(() => createPromptArtifactResolver([parsedHistorical]))
+      .toThrow(/registered specialist renderer/i);
+    expect(() => serializePromptArtifactEnvelope({ ...parsedHistorical }))
+      .toThrow(/registered specialist renderer/i);
+    expect(() => bindApprovedProductionSpecialistPromptV2({
+      approvedPromptArtifact: parsedHistorical,
+      generatedAt: "2026-07-10T12:05:00.000Z",
+      scope: { kind: "workspace", refs: ["ws_case_001"] },
+      resolvedContextPacks,
+      exactRun: {
+        taskId: "task_hist_001",
+        attemptId: "attempt_hist_001",
+        approvedRunId: "run_hist_001",
+        runId: "run_hist_001",
+        runType: "evidence-triage",
+        residentAgentId: "agent_default",
+        workspaceId: "ws_case_001",
+        mountInstanceId: "mount_hist_001",
+        workflowDescriptor: specialistWorkflowDescriptorFor("evidence-triage"),
+        policyVersion: "agent-policy-v1",
+        providerPosture: {
+          providerId: "local-ollama",
+          modelId: "qwen2.5:14b",
+          capabilityIds: ["provider.structured-json"],
+          selectionPolicyVersion: "provider-selection.v1",
+          readinessState: "ready",
+          approvalRequirementId: "approval_req_hist_001"
+        }
+      }
+    })).toThrow(/registered specialist renderer|current scope/i);
+  });
 });
+
+function rewriteStoredRendererHash(
+  envelope: ReturnType<typeof buildPromptArtifact>,
+  rendererHash: `sha256:${string}`
+): Buffer {
+  const serialized = JSON.parse(Buffer.from(serializePromptArtifactEnvelope(envelope)).toString("utf8")) as {
+    manifest: Record<string, unknown> & { inputArtifactHash: string; production: Record<string, unknown> };
+    text: string;
+    resolvedContextPacks?: unknown;
+  };
+  const { inputArtifactHash: _ignored, ...manifestWithoutHash } = serialized.manifest;
+  const updatedManifestWithoutHash = {
+    ...manifestWithoutHash,
+    production: {
+      ...serialized.manifest.production,
+      rendererHash
+    }
+  };
+  const inputArtifactHash = hashAgentContextPack({
+    manifest: updatedManifestWithoutHash,
+    text: serialized.text
+  });
+  const rewritten = {
+    manifest: {
+      inputArtifactHash,
+      ...updatedManifestWithoutHash
+    },
+    text: serialized.text,
+    ...(serialized.resolvedContextPacks === undefined ? {} : { resolvedContextPacks: serialized.resolvedContextPacks })
+  };
+  return Buffer.from(stableJson(rewritten), "utf8");
+}
+
+function stableJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(stableJson).join(",")}]`;
+  if (value !== null && typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    return `{${Object.keys(record).sort().map((key) => `${JSON.stringify(key)}:${stableJson(record[key])}`).join(",")}}`;
+  }
+  return JSON.stringify(value);
+}
 
 async function resolvedEvidenceTriageContextPacks() {
   const registration = productionSpecialistPromptRegistrationFor("evidence-triage");

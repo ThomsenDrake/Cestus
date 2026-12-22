@@ -6,6 +6,7 @@ import {
   type PromptArtifactEnvelope
 } from "./prompt-artifacts.js";
 import { isProductionSpecialistPromptArtifactRendererVerified } from "./production-specialist-prompts.js";
+import { productionSpecialistPromptRegistrationFor } from "./production-specialist-registration-metadata.js";
 import type { VerifiedResolvedContextPack } from "./context-packs.js";
 import type { ContextPackRef } from "./context-packs.js";
 import type { AgentSpecialistRunType } from "./specialists.js";
@@ -224,6 +225,10 @@ export async function consumeMountedProductionPromptReadbackWitness(
       !sameCanonicalJson(expected.contextPackRefs, binding.contextPackRefs)
     ) {
       throw new Error("Mounted production prompt readback does not match the current task, run, scope, context, or checkpoint tuple.");
+    }
+    const expectedRegistration = productionSpecialistPromptRegistrationFor(binding.runType);
+    if (binding.envelope.manifest.production?.rendererHash !== expectedRegistration.rendererHash) {
+      throw new Error("Mounted production prompt readback witness requires the current registered specialist renderer.");
     }
     return Object.freeze({
       envelope: binding.envelope,

@@ -4,16 +4,21 @@ import {
   createMountedProductionPromptReadbackAuthority,
   issueMountedProductionPromptReadback
 } from "../src/production-prompt-readback.js";
-import { serializePromptArtifactEnvelope } from "../src/prompt-artifacts.js";
+import {
+  parsePromptArtifactEnvelope,
+  serializePromptArtifactEnvelope
+} from "../src/prompt-artifacts.js";
 import {
   buildResolvedContextPack,
   createContextPackRegistry,
+  hashAgentContextPack,
   registerContextPackPayloadParserAuthority,
   type AgentContextPackJsonValue
 } from "../src/context-packs.js";
 import {
   productionSpecialistPromptRegistrationFor,
-  renderProductionSpecialistPrompt
+  renderProductionSpecialistPrompt,
+  verifyProductionSpecialistPromptArtifact
 } from "../src/production-specialist-prompts.js";
 
 describe("mounted production prompt readback authority", () => {
@@ -98,7 +103,79 @@ describe("mounted production prompt readback authority", () => {
     await expect(consumeMountedProductionPromptReadbackWitness(witness, expected))
       .rejects.toThrow(/already consumed|mounted.*readback/i);
   });
+
+  it("allows issuing readback for a stored pre-upgrade historical renderer hash while refusing witness consumption for active execution", async () => {
+    const prompt = await productionPrompt();
+    const registration = productionSpecialistPromptRegistrationFor("evidence-triage");
+    const historicalHash = registration.historicalRendererHashes[0]!;
+    const historicalBytes = rewriteStoredPromptRendererHash(prompt, historicalHash);
+    const authority = createMountedProductionPromptReadbackAuthority({
+      currentMount: () => ({ workspaceId: "ws_readback_test", rootDir: "/workspace", blobRoot: "/workspace/blobs" })
+    });
+    const witness = await issueMountedProductionPromptReadback({
+      serializedEnvelope: historicalBytes,
+      authoritativeResolvedContextPacks: prompt.resolvedContextPacks,
+      authority,
+      rereadCanonicalBytes: async () => historicalBytes
+    });
+    const parsedHistorical = parsePromptArtifactEnvelope(historicalBytes, {
+      authoritativeResolvedContextPacks: prompt.resolvedContextPacks!
+    });
+
+    await expect(consumeMountedProductionPromptReadbackWitness(witness, expectedReadback(prompt)))
+      .rejects.toThrow(/current registered specialist renderer/i);
+    expect(() => verifyProductionSpecialistPromptArtifact({
+      taskId: "task_readback_test",
+      runId: "run_readback_test",
+      runType: "evidence-triage",
+      generatedAt: "2026-07-15T21:00:00.000Z",
+      scope: { kind: "workspace", refs: ["ws_readback_test"] },
+      resolvedContextPacks: prompt.resolvedContextPacks!,
+      artifact: parsedHistorical
+    })).toThrow(/renderer hash mismatch/i);
+  });
 });
+
+function rewriteStoredPromptRendererHash(
+  prompt: Awaited<ReturnType<typeof productionPrompt>>,
+  rendererHash: `sha256:${string}`
+): Buffer {
+  const serialized = JSON.parse(Buffer.from(serializePromptArtifactEnvelope(prompt)).toString("utf8")) as {
+    manifest: Record<string, unknown> & { inputArtifactHash: string; production: Record<string, unknown> };
+    text: string;
+    resolvedContextPacks?: unknown;
+  };
+  const { inputArtifactHash: _ignored, ...manifestWithoutHash } = serialized.manifest;
+  const updatedManifestWithoutHash = {
+    ...manifestWithoutHash,
+    production: {
+      ...serialized.manifest.production,
+      rendererHash
+    }
+  };
+  const inputArtifactHash = hashAgentContextPack({
+    manifest: updatedManifestWithoutHash,
+    text: serialized.text
+  });
+  const rewritten = {
+    manifest: {
+      inputArtifactHash,
+      ...updatedManifestWithoutHash
+    },
+    text: serialized.text,
+    ...(serialized.resolvedContextPacks === undefined ? {} : { resolvedContextPacks: serialized.resolvedContextPacks })
+  };
+  return Buffer.from(stableJson(rewritten), "utf8");
+}
+
+function stableJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(stableJson).join(",")}]`;
+  if (value !== null && typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    return `{${Object.keys(record).sort().map((key) => `${JSON.stringify(key)}:${stableJson(record[key])}`).join(",")}}`;
+  }
+  return JSON.stringify(value);
+}
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
