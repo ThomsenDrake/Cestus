@@ -246,6 +246,86 @@ describe("mounted production prompt readback authority", () => {
       contextPackRefs: parsedPreUpgrade.manifest.contextPackRefs
     })).rejects.toThrow(/current registered specialist renderer/i);
   });
+
+  it("allows readback for the prior main investigation-planner renderer hash while rejecting live execution", async () => {
+    const registration = productionSpecialistPromptRegistrationFor("investigation-planner");
+    const priorMainHash = "sha256:86a417ae6b70da61006b112810eaa655d02b268c75f3202715e89f6f372b1a93";
+    expect(registration.historicalRendererHashes).toContain(priorMainHash);
+    expect(registration.rendererHash).not.toBe(priorMainHash);
+
+    const registry = createContextPackRegistry();
+    for (const requirement of registration.contextRequirements) {
+      if (requirement.requirementMode !== "always") continue;
+      const parser = (payload: AgentContextPackJsonValue) => payload;
+      Object.defineProperty(parser, "cestusContextPackParserId", { value: requirement.contextPackId });
+      registerContextPackPayloadParserAuthority(parser);
+      registry.register({
+        descriptor: {
+          contextPackId: requirement.contextPackId,
+          version: 1,
+          label: `Readback ${requirement.contextPackId}`,
+          maxBytes: 65_536,
+          requiredProvenanceKinds: ["event-id"],
+          redactionPolicy: "safe-summary",
+          sourceProjection: "agent.test"
+        },
+        parsePayload: parser,
+        build: () => buildResolvedContextPack({
+          contextPackId: requirement.contextPackId,
+          version: 1,
+          generatedAt: "2026-07-15T21:00:00.000Z",
+          payload: fixturePayload(requirement.contextPackId),
+          safeSummary: `Readback ${requirement.contextPackId}.`,
+          provenanceRefs: ["evt_readback_fixture"]
+        })
+      });
+    }
+    const resolvedContextPacks = await Promise.all(registration.contextRequirements
+      .filter((requirement) => requirement.requirementMode === "always")
+      .map(async (requirement) => await registry.buildResolved(requirement.contextPackId)));
+    const currentPrompt = renderProductionSpecialistPrompt({
+      taskId: "task_readback_planner",
+      runId: "run_readback_planner",
+      runType: "investigation-planner",
+      generatedAt: "2026-07-15T21:00:00.000Z",
+      scope: { kind: "task", refs: ["task_readback_planner"] },
+      resolvedContextPacks
+    });
+    const historicalBytes = rewriteStoredPromptRendererHash(currentPrompt, priorMainHash);
+    const parsedHistorical = parsePromptArtifactEnvelope(historicalBytes, {
+      authoritativeResolvedContextPacks: resolvedContextPacks
+    });
+    expect(parsedHistorical.manifest.runType).toBe("investigation-planner");
+    expect(parsedHistorical.manifest.production?.rendererHash).toBe(priorMainHash);
+
+    const authority = createMountedProductionPromptReadbackAuthority({
+      currentMount: () => ({ workspaceId: "ws_readback_test", rootDir: "/workspace", blobRoot: "/workspace/blobs" })
+    });
+    const witness = await issueMountedProductionPromptReadback({
+      serializedEnvelope: historicalBytes,
+      authoritativeResolvedContextPacks: resolvedContextPacks,
+      authority,
+      rereadCanonicalBytes: async () => historicalBytes
+    });
+    await expect(consumeMountedProductionPromptReadbackWitness(witness, {
+      workspaceId: "ws_readback_test",
+      taskId: "task_readback_planner",
+      runId: "run_readback_planner",
+      runType: "investigation-planner",
+      scopeApplicabilityHash: parsedHistorical.manifest.production!.scopeApplicabilityHash,
+      contextPackRefs: parsedHistorical.manifest.contextPackRefs
+    })).rejects.toThrow(/current registered specialist renderer/i);
+
+    expect(() => verifyProductionSpecialistPromptArtifact({
+      taskId: "task_readback_planner",
+      runId: "run_readback_planner",
+      runType: "investigation-planner",
+      generatedAt: "2026-07-15T21:00:00.000Z",
+      scope: { kind: "task", refs: ["task_readback_planner"] },
+      resolvedContextPacks,
+      artifact: parsedHistorical
+    })).toThrow(/renderer hash mismatch/i);
+  });
 });
 
 function rewriteStoredPromptRendererHash(
@@ -361,6 +441,7 @@ function fixturePayload(contextPackId: string): AgentContextPackJsonValue {
     case "accepted-graph-projection.v1": return { items: { assertions: [{ assertionId: "assertion_001", evidenceId: "ev_001", safeStatement: "Evidence requires review." }], entities: [], relationships: [] } };
     case "evidence-summary.v1": return { items: [{ evidenceId: "ev_001", ingestionEventId: "evt_ingested_001", contentHash: "sha256:1111111111111111111111111111111111111111111111111111111111111111", safeNarrative: "Evidence is available." }] };
     case "timeline-draft-summary.v1": return { items: [], omissions: ["No prior timeline draft is selected."] };
+    case "contradiction-candidate-summary.v1": return { items: [], omissions: ["No prior contradiction candidate summary is selected."] };
     case "corpus-passages.v1": return { schemaVersion: "corpus-passages.v1", status: "unbound", trust: "untrusted-source-text", queryPlan: { exact: [], bm25: [] }, bm25: "not-run", passages: [], omitted: { outOfScope: 0, governance: 0, secretRisk: 0, overLength: 0, budget: 0 } };
     case "governance-locks.v1": return { items: { activeLocks: [{ lockId: "lock_001", lockKind: "review", safeReason: "Human review.", activatedBy: "agent_test", activatedAt: "2026-07-15T21:00:00.000Z", relatedEventIds: ["evt_lock_001"], projectionEventIds: ["evt_lock_001"] }], governanceRestrictions: [] } };
     case "agent-memory-summary.v1": return { memory: { activeMemory: ["Preserve review caveats."], aggregateCounts: { active: 1 }, sourceEventIds: ["evt_memory_001"], artifactHashes: [] } };

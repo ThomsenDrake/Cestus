@@ -210,7 +210,7 @@ describe("production specialist prompt registrations", () => {
   });
 
   it("keeps exact-copy guidance on the planner and contradiction prompts only", async () => {
-    const plannerSentence = "objectiveRefs, gapIds, linkedEvidenceRefs, timelineRefs, contradictionRefs, and dependencyRefs must be copied character-for-character from verified context. Do not invent a gap identifier.";
+    const plannerSentence = "objectiveRefs, linkedEvidenceRefs, timelineRefs, contradictionRefs, and dependencyRefs must be copied character-for-character from verified context (dependencyRefs may also reference a gapId from gapIds).";
     const contradictionSentence = "assertionIds, prrEventRefs, and timelineItemIds stay [] unless each value is one of comparedSourceRefs and is copied character-for-character. evidenceContentHashes must exactly match the contentHash of the cited evidence ids.";
     const sharedSentence = "Copy every identifier and content hash character-for-character from verified context. Do not invent an identifier or hash.";
     const scoped = new Set(["investigation-planner", "contradiction-finder"]);
@@ -224,7 +224,7 @@ describe("production specialist prompt registrations", () => {
       if (registration.runType === "contradiction-finder") expect(instruction).toContain(contradictionSentence);
       else expect(instruction).not.toContain(contradictionSentence);
       if (!scoped.has(registration.runType)) {
-        expect(instruction).not.toContain("Do not invent a gap identifier.");
+        expect(instruction).not.toContain("Every gapId in gapIds and prioritizedGaps[].gapId");
         expect(instruction).not.toContain("evidenceContentHashes must exactly match the contentHash");
       }
     }
@@ -389,6 +389,56 @@ describe("production specialist prompt registrations", () => {
     const prrInstruction = extractRenderedOutputInstruction(prrArtifact.text);
     expect(prrInstruction).toContain("Legal-pressure material is advisory review content for a human reviewer. Keep narrative fields as plain review notes without appending authority disclaimers or negated lists, and use full, entire, or unredacted instead of complete, completed, completion, or recorded when referring to an entire record set.");
     expect(prrInstruction).not.toContain("must never claim that a legal gate was consumed, a lock was cleared, or legal action occurred");
+  });
+
+  it("guides investigation-planner toward canonical gapId identifiers and forbids hyphen-only prose codes", async () => {
+    const plannerArtifact = await renderedArtifactForRunType("investigation-planner");
+    const plannerInstruction = extractRenderedOutputInstruction(plannerArtifact.text);
+    expect(plannerInstruction).toContain("Every gapId in gapIds and prioritizedGaps[].gapId must match 1-to-1 and must be a canonical identifier containing '_', ':', or '.' (copy an existing verified gap_... or ev_... identifier, or mint a stable gap_<short_snake_case> slug).");
+    expect(plannerInstruction).toContain("Never put hyphen-only tracking/request numbers or prose codes (like PRR-123 or FOIA-2025-01) in gapIds, prioritizedGaps[].gapId, or other identifier arrays.");
+    expect(plannerInstruction).toContain("Identifier patterns: gapId gap_... (or verified ev_... canonical ref), taskId task_..., research actionId research_..., draftId draft_...; every canonical ref must contain '_', ':', or '.' (or be a sha256:<64 lowercase hex> hash) and never a hyphen-only tracking/request number or prose code.");
+    expect(plannerInstruction).not.toContain("Do not invent a gap identifier.");
+
+    const planWithGapId = (gapId: string) => ({
+      planSummary: "Advisory review of the full record set for human verification.",
+      objectiveRefs: ["ev_invoice_001"],
+      gapIds: [gapId],
+      prioritizedGaps: [{
+        gapId,
+        priority: "high" as const,
+        linkedEvidenceRefs: ["ev_invoice_001"],
+        timelineRefs: [],
+        contradictionRefs: [],
+        rationale: "Compare the full invoice ledger against the verified correspondence.",
+        hypothesis: "The unredacted invoice ledger clarifies the payment discrepancy.",
+        dependencyRefs: []
+      }],
+      taskCandidates: [{
+        taskId: "task_review_gap_001",
+        summary: "Advisory review of the full record set for human verification.",
+        priorityRationale: "Inspecting the unredacted ledger supports next-step planning.",
+        linkedRefs: ["ev_invoice_001", gapId],
+        approvalRequirements: ["human-review" as const]
+      }],
+      prrDrafts: [],
+      safeNextSteps: [],
+      researchActions: [],
+      contentHashRefs: []
+    });
+
+    for (const validGapId of ["gap_missing_invoices_001", "ev_invoice_001", "gap:billing.001"]) {
+      expect(validateProductionSpecialistProviderOutput({
+        runType: "investigation-planner",
+        value: planWithGapId(validGapId)
+      }).runType, validGapId).toBe("investigation-planner");
+    }
+
+    for (const hyphenOnlyProseCode of ["PRR-123", "FOIA-2025-01", "W-0", "W-0-0-W-0"]) {
+      expect(() => validateProductionSpecialistProviderOutput({
+        runType: "investigation-planner",
+        value: planWithGapId(hyphenOnlyProseCode)
+      }), hyphenOnlyProseCode).toThrow(/canonical identifier or sha256 hash/i);
+    }
   });
 
   it("validates representative pass-1 advisory planner outputs following the updated phrasing rules", () => {
