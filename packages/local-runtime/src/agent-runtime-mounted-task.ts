@@ -126,6 +126,7 @@ import {
 import {
   createWakeSupervisorRuntime,
   inspectPortableWorkspaceCurrentness,
+  ResidentSourcedInvestigationLeaseUnavailableError,
   type MountedEvidenceTriageHandoffAcquirer,
   type ResidentAdmittedLocalTask,
   type ResidentBackgroundExecutionPort,
@@ -578,15 +579,30 @@ export class MountedResidentTaskError extends Error {
     status: 400 | 404 | 409 | 503,
     safeMessage: string,
     allowedRepairActions: readonly string[],
-    category?: MountedAdvisoryFailureCategory
+    category?: MountedAdvisoryFailureCategory,
+    message?: string
   ) {
-    super("mounted-resident-task-failed");
+    super(message ?? "mounted-resident-task-failed");
     this.name = "MountedResidentTaskError";
     this.status = status;
     this.safeMessage = safeMessage;
     this.allowedRepairActions = Object.freeze([...allowedRepairActions]);
     this.category = category;
   }
+}
+
+function isStaleSourceAuthorityError(error: unknown): boolean {
+  if (!(error instanceof Error) ||
+    error instanceof MountedResidentTaskError ||
+    error instanceof ResidentSourcedInvestigationLeaseUnavailableError) {
+    return false;
+  }
+  return error.message === "portable-mounted-handoff-authority-invalid" ||
+    error.message === "mounted wake lifecycle lease is expired or no longer current" ||
+    error.message === "mounted wake lifecycle store is no longer current" ||
+    error.message.includes("Concurrency conflict") ||
+    error.message.includes("prompt readback does not match") ||
+    error.message.includes("does not match a safe canonical passage");
 }
 
 type MountedTaskAdmissionEvent = KnowledgeEventOf<"agent.mounted-task.execution.admitted.v1">;
@@ -2404,7 +2420,15 @@ async function runMountedSourcedInvestigationTaskInternal(
     const currentTask = buildAgentProjection(await input.handle.ledger.readAll()).tasks.get(input.taskId);
     primaryError = currentTask?.status === "canceled"
       ? mountedConflict("Mounted sourced investigation was canceled before its effects completed.")
-      : error;
+      : isStaleSourceAuthorityError(error)
+        ? new MountedResidentTaskError(
+            409,
+            "Mounted sourced investigation stopped before recording a handoff; queue a new sourced investigation task.",
+            ["queue-a-new-sourced-investigation-task"],
+            "stale-source",
+            error instanceof Error && error.message.length > 0 ? error.message : undefined
+          )
+        : error;
     throw primaryError;
   } finally {
     try {
@@ -2803,8 +2827,19 @@ async function runMountedAdvisoryTaskInternal(
   });
     return Object.freeze({ commonResolution, prrRequestEvent, contextEvents, promptArtifact, evidence });
   };
-  const issued = await factoryIssued.acquireHandoff();
   const advisoryLabel = input.runType === "investigation-planner" ? "planner" : "PRR advice";
+  const issued = await factoryIssued.acquireHandoff().catch((error: unknown) => {
+    if (isStaleSourceAuthorityError(error)) {
+      throw new MountedResidentTaskError(
+        409,
+        `Mounted ${advisoryLabel} run stopped before recording a handoff; queue a new ${advisoryLabel} task.`,
+        [allowedFailureAction("stale-source")],
+        "stale-source",
+        error instanceof Error && error.message.length > 0 ? error.message : undefined
+      );
+    }
+    throw error;
+  });
   const advisoryFailure = async (error: unknown): Promise<never> => {
     const events = await input.handle.ledger.readAll();
     const providerFailed = events.some((event) =>
@@ -2833,7 +2868,28 @@ async function runMountedAdvisoryTaskInternal(
     if (providerFailed || outputInvalid) {
       throw new MountedResidentTaskError(409, reason, [allowedFailureAction(category)], category);
     }
-    throw error;
+    if (error instanceof ResidentSourcedInvestigationLeaseUnavailableError) {
+      throw error;
+    }
+    if (error instanceof MountedResidentTaskError) {
+      if (error.status === 409 && error.category === undefined) {
+        throw new MountedResidentTaskError(
+          error.status,
+          error.safeMessage,
+          error.allowedRepairActions,
+          category,
+          error.message
+        );
+      }
+      throw error;
+    }
+    throw new MountedResidentTaskError(
+      409,
+      reason,
+      [allowedFailureAction(category)],
+      category,
+      error instanceof Error && error.message.length > 0 ? error.message : undefined
+    );
   };
   const mounted = input.runType === "investigation-planner"
     ? await createMountedInvestigationPlannerSpecialistRunner({

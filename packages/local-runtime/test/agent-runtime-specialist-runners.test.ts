@@ -5675,6 +5675,245 @@ describe("untrusted specialist runner", () => {
     expect(contradiction?.status).toBe(200);
   }, mountedSourcedMultiWorkflowTimeoutMs);
 
+  it("defers background lease polling during an in-flight cloud planner run and resumes polling after completion", async () => {
+    vi.useFakeTimers();
+    const operator = { id: "actor_sourced_operator", kind: "human" as const, label: "Sourced operator" };
+    vi.stubEnv("CESTUS_AGENT_MISTRAL_MODEL", "approved-model");
+    vi.stubEnv("CESTUS_AGENT_MISTRAL_API_KEY", "disposable-source-model-key");
+    let pollAttempts = 0;
+    const pollFired = Promise.withResolvers<void>();
+    const modelEntered = Promise.withResolvers<void>();
+    const releaseModel = Promise.withResolvers<void>();
+    const fixture = await mountedSourcedResidentFactoryFixture({
+      operator,
+      sourceBytes: Buffer.from("Synthetic vendor ledger note marker DELTA for poll deferral."),
+      beforeLeaseExpiryPollForTest: () => {
+        pollAttempts += 1;
+        if (pollAttempts === 1) pollFired.resolve();
+      }
+    });
+    const modelFetch = vi.fn(async () => {
+      modelEntered.resolve();
+      await releaseModel.promise;
+      return new Response(JSON.stringify({
+        choices: [{ message: { role: "assistant", content: JSON.stringify(cloudPlannerOutput(fixture.evidenceId)) } }],
+        usage: { prompt_tokens: 12, completion_tokens: 34 }
+      }), { status: 200 });
+    });
+    vi.stubGlobal("fetch", modelFetch);
+    try {
+      await fixture.supervision.snapshot();
+      expect((await fixture.handle.ledger.readAll()).filter((event) =>
+        event.type === "agent.wake.supervisor.lease.claimed.v1"
+      )).toHaveLength(1);
+
+      const plannerPromise = handleAgentHttpRoute({
+        request: {
+          method: "POST",
+          url: `/api/agent/tasks/${fixture.plannerTaskId}/sourced-investigation`,
+          body: JSON.stringify({
+            runId: fixture.plannerRunId,
+            runType: "investigation-planner",
+            investigationId: "inv_sourced_factory_001"
+          })
+        },
+        handle: fixture.handle,
+        actor: operator,
+        now: fixture.now,
+        supervision: fixture.supervision
+      });
+
+      await modelEntered.promise;
+      await vi.advanceTimersByTimeAsync(300_001);
+      await pollFired.promise;
+      expect(pollAttempts).toBe(1);
+      expect((await fixture.handle.ledger.readAll()).filter((event) =>
+        event.type === "agent.wake.supervisor.lease.claimed.v1"
+      )).toHaveLength(1);
+
+      releaseModel.resolve();
+      const planner = await plannerPromise;
+      expect(planner?.status, planner?.body).toBe(200);
+      expect(JSON.parse(planner!.body)).toMatchObject({
+        recorded: { handoff: { status: "ready-for-review" } }
+      });
+
+      fixture.advancePastLeaseExpiry();
+      await vi.advanceTimersByTimeAsync(300_001);
+      expect(pollAttempts).toBeGreaterThanOrEqual(2);
+      expect((await fixture.handle.ledger.readAll()).filter((event) =>
+        event.type === "agent.wake.supervisor.lease.claimed.v1"
+      )).toHaveLength(2);
+
+      vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
+      const followUp = await handleAgentHttpRoute({
+        request: {
+          method: "POST",
+          url: `/api/agent/tasks/${fixture.timelineTaskId}/sourced-investigation`,
+          body: JSON.stringify({
+            runId: fixture.timelineRunId,
+            runType: "timeline-builder",
+            evidenceIds: [fixture.evidenceId]
+          })
+        },
+        handle: fixture.handle,
+        actor: operator,
+        now: fixture.now,
+        supervision: fixture.supervision
+      });
+      expect(followUp?.status, followUp?.body).toBe(200);
+    } finally {
+      releaseModel.resolve();
+      vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
+    }
+  }, mountedSourcedMultiWorkflowTimeoutMs);
+
+  it("returns HTTP 409 stale-source with a safe diagnostic when a poll-owned lease TTL genuinely expires mid-flight", async () => {
+    vi.useFakeTimers();
+    const operator = { id: "actor_sourced_operator", kind: "human" as const, label: "Sourced operator" };
+    vi.stubEnv("CESTUS_AGENT_MISTRAL_MODEL", "approved-model");
+    vi.stubEnv("CESTUS_AGENT_MISTRAL_API_KEY", "disposable-source-model-key");
+    let pollAttempts = 0;
+    const pollFired = Promise.withResolvers<void>();
+    const modelEntered = Promise.withResolvers<void>();
+    const releaseModel = Promise.withResolvers<void>();
+    const fixture = await mountedSourcedResidentFactoryFixture({
+      operator,
+      sourceBytes: Buffer.from("Synthetic vendor ledger note marker SIGMA for real lease expiry."),
+      beforeLeaseExpiryPollForTest: () => {
+        pollAttempts += 1;
+        if (pollAttempts === 1) pollFired.resolve();
+      }
+    });
+    const modelFetch = vi.fn(async () => {
+      modelEntered.resolve();
+      await releaseModel.promise;
+      return new Response(JSON.stringify({
+        choices: [{ message: { role: "assistant", content: JSON.stringify(cloudPlannerOutput(fixture.evidenceId)) } }],
+        usage: { prompt_tokens: 12, completion_tokens: 34 }
+      }), { status: 200 });
+    });
+    vi.stubGlobal("fetch", modelFetch);
+    try {
+      await fixture.supervision.snapshot();
+      const plannerPromise = handleAgentHttpRoute({
+        request: {
+          method: "POST",
+          url: `/api/agent/tasks/${fixture.plannerTaskId}/sourced-investigation`,
+          body: JSON.stringify({
+            runId: fixture.plannerRunId,
+            runType: "investigation-planner",
+            investigationId: "inv_sourced_factory_001"
+          })
+        },
+        handle: fixture.handle,
+        actor: operator,
+        now: fixture.now,
+        supervision: fixture.supervision
+      });
+
+      await modelEntered.promise;
+      fixture.advancePastLeaseExpiry();
+      await vi.advanceTimersByTimeAsync(300_001);
+      await pollFired.promise;
+      expect((await fixture.handle.ledger.readAll()).filter((event) =>
+        event.type === "agent.wake.supervisor.lease.claimed.v1"
+      )).toHaveLength(1);
+
+      releaseModel.resolve();
+      const planner = await plannerPromise;
+      expect(planner?.status, planner?.body).toBe(409);
+      expect(JSON.parse(planner!.body)).toEqual({
+        ok: false,
+        diagnostic: {
+          category: "stale-source",
+          message: "Mounted planner run stopped before recording a handoff; queue a new planner task.",
+          allowedRepairActions: ["queue-a-new-advisory-task"]
+        }
+      });
+      expect(planner!.body).not.toContain("portable-mounted-handoff-authority-invalid");
+      expect(planner!.body).not.toContain("Agent runtime route failed.");
+      const events = await fixture.handle.ledger.readAll();
+      expect(events.map((event) => event.type)).not.toContain("agent.specialist-handoff.recorded");
+      expect(events.find((event) =>
+        event.type === "agent.task.orchestration.failed" && event.payload.runId === fixture.plannerRunId
+      )?.payload).toMatchObject({
+        runId: fixture.plannerRunId,
+        category: "stale-source",
+        retryable: false
+      });
+      expect(events.filter((event) =>
+        event.type === "agent.task.status.changed" && event.payload.taskId === fixture.plannerTaskId
+      ).at(-1)?.payload).toMatchObject({ status: "failed" });
+
+      await vi.advanceTimersByTimeAsync(1);
+      expect(pollAttempts).toBeGreaterThanOrEqual(2);
+      expect((await fixture.handle.ledger.readAll()).filter((event) =>
+        event.type === "agent.wake.supervisor.lease.claimed.v1"
+      )).toHaveLength(2);
+    } finally {
+      releaseModel.resolve();
+      vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
+    }
+  }, mountedSourcedMultiWorkflowTimeoutMs);
+
+  it("returns HTTP 409 stale-source with a safe diagnostic on external ledger mutation mid-run", async () => {
+    const operator = { id: "actor_sourced_operator", kind: "human" as const, label: "Sourced operator" };
+    vi.stubEnv("CESTUS_AGENT_MISTRAL_MODEL", "approved-model");
+    vi.stubEnv("CESTUS_AGENT_MISTRAL_API_KEY", "disposable-source-model-key");
+    const fixture = await mountedSourcedResidentFactoryFixture({
+      operator,
+      sourceBytes: Buffer.from("Synthetic vendor ledger note marker OMEGA for HTTP stale-source."),
+      beforePromptArtifactWriteForTest: async () => {
+        await new GovernanceService({ ledger: fixture.handle.ledger, actor: operator }).classifyEvidence({
+          evidenceId: fixture.evidenceId,
+          policy: activeGovernancePolicyRef(await fixture.handle.ledger.readAll()),
+          classifier: { actorId: operator.id, kind: "human", label: operator.label },
+          tags: [{ tag: "credential_risk", confidence: 1, rationale: "Synthetic late credential-risk marker." }]
+        });
+      }
+    });
+    const modelFetch = vi.fn(async () => new Response(JSON.stringify({
+      choices: [{ message: { role: "assistant", content: JSON.stringify(cloudPlannerOutput(fixture.evidenceId)) } }],
+      usage: { prompt_tokens: 12, completion_tokens: 34 }
+    }), { status: 200 }));
+    vi.stubGlobal("fetch", modelFetch);
+    try {
+      const response = await handleAgentHttpRoute({
+        request: {
+          method: "POST",
+          url: `/api/agent/tasks/${fixture.plannerTaskId}/sourced-investigation`,
+          body: JSON.stringify({
+            runId: fixture.plannerRunId,
+            runType: "investigation-planner",
+            investigationId: "inv_sourced_factory_001"
+          })
+        },
+        handle: fixture.handle,
+        actor: operator,
+        now: fixture.now,
+        supervision: fixture.supervision
+      });
+      expect(modelFetch).not.toHaveBeenCalled();
+      expect(response?.status, response?.body).toBe(409);
+      expect(JSON.parse(response!.body)).toEqual({
+        ok: false,
+        diagnostic: {
+          category: "stale-source",
+          message: "Mounted planner run stopped before recording a handoff; queue a new planner task.",
+          allowedRepairActions: ["queue-a-new-advisory-task"]
+        }
+      });
+      expect(response!.body).not.toContain("Agent runtime route failed.");
+    } finally {
+      vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
+    }
+  }, mountedSourcedMultiWorkflowTimeoutMs);
+
   it("dispatches through mounted authority and replays the handoff into the selected-run cockpit", async () => {
     expect(Reflect.get(specialistRunnerSurface, "consumeMountedSourcedInvestigationDispatch"))
       .toBeTypeOf("function");
@@ -6391,6 +6630,7 @@ async function mountedSourcedResidentFactoryFixture(options: {
   readonly contradictionIncludesSecondEvidence?: boolean;
   readonly unrelatedTimelineIncludesFirstEvidence?: boolean;
   readonly backgroundExecution?: ResidentBackgroundExecutionPort;
+  readonly beforeLeaseExpiryPollForTest?: (() => void | Promise<void>) | undefined;
   readonly beforePromptArtifactWriteForTest?: (() => void | Promise<void>) | undefined;
   readonly evidenceOnlyPrrTask?: boolean;
   readonly operator?: { readonly id: string; readonly kind: "human"; readonly label: string };
@@ -6860,6 +7100,9 @@ async function mountedSourcedResidentFactoryFixture(options: {
     actor,
     now,
     ...(options.backgroundExecution === undefined ? {} : { backgroundExecution: options.backgroundExecution }),
+    ...(options.beforeLeaseExpiryPollForTest === undefined
+      ? {}
+      : { beforeLeaseExpiryPollForTest: options.beforeLeaseExpiryPollForTest }),
     issueMountedSourcedInvestigationHandoff: async (wakeRuntime, task) => {
       const advisory = task as unknown as {
         readonly taskId: string;

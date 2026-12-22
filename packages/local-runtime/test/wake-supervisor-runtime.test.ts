@@ -408,6 +408,73 @@ describe("wake supervisor runtime", () => {
     expect(await handle.ledger.readAll()).toEqual(beforePoll);
   });
 
+  it("defers lease-expiry polling while a sourced investigation is in flight and reschedules after completion", async () => {
+    vi.useFakeTimers();
+    let now = "2026-07-16T00:00:00.000Z";
+    const { handle } = await fixture({ now: () => now });
+    let pollAttempts = 0;
+    const pollDeferred = Promise.withResolvers<void>();
+    const runStarted = Promise.withResolvers<void>();
+    const releaseRun = Promise.withResolvers<void>();
+    let issuedOperation: ReturnType<typeof issueMountedArtifactAuthorityOperationForFactory> | undefined;
+    const service = wakeRuntimeApi.createResidentSupervisionRuntime({
+      runtimeHandle: handle,
+      actor: { id: "agent_poll_defer_sourced", kind: "agent", label: "Poll defer sourced" },
+      now: () => now,
+      createSupervisorOwnerId: () => "owner_poll_defer_sourced",
+      beforeLeaseExpiryPollForTest: () => {
+        pollAttempts += 1;
+        if (pollAttempts === 1) pollDeferred.resolve();
+      },
+      issueMountedSourcedInvestigationHandoff: async (wakeRuntime) => {
+        issuedOperation = issueMountedArtifactAuthorityOperationForFactory(wakeRuntime);
+        return {} as never;
+      },
+      sourcedInvestigationExecution: {
+        async execute(_task, acquireHandoff) {
+          await acquireHandoff();
+          runStarted.resolve();
+          await releaseRun.promise;
+          inspectMountedArtifactAuthorityOperation(issuedOperation!);
+          return { ok: true };
+        }
+      }
+    });
+
+    await service.snapshot();
+    const initialClaims = (await handle.ledger.readAll()).filter((event) =>
+      event.type === "agent.wake.supervisor.lease.claimed.v1"
+    );
+    expect(initialClaims).toHaveLength(1);
+
+    const inFlight = service.executeSourcedInvestigation({
+      taskId: "task_poll_defer_sourced",
+      runId: "run_poll_defer_sourced",
+      runType: "investigation-planner",
+      investigationId: "inv_poll_defer_sourced"
+    });
+    await runStarted.promise;
+
+    await vi.advanceTimersByTimeAsync(300_001);
+    await pollDeferred.promise;
+    expect(pollAttempts).toBe(1);
+    expect((await handle.ledger.readAll()).filter((event) =>
+      event.type === "agent.wake.supervisor.lease.claimed.v1"
+    )).toHaveLength(1);
+    expect(() => inspectMountedArtifactAuthorityOperation(issuedOperation!)).not.toThrow();
+
+    releaseRun.resolve();
+    await expect(inFlight).resolves.toEqual({ ok: true });
+
+    now = "2026-07-16T00:05:00.001Z";
+    await vi.advanceTimersByTimeAsync(300_001);
+    expect(pollAttempts).toBeGreaterThanOrEqual(2);
+    expect((await handle.ledger.readAll()).filter((event) =>
+      event.type === "agent.wake.supervisor.lease.claimed.v1"
+    )).toHaveLength(2);
+    await service.stop();
+  });
+
   it("exposes only supervision control and stop rather than authority internals", async () => {
     const { runtime } = await fixture();
     expect(Reflect.ownKeys(runtime).map(String).sort()).toEqual(["stop", "supervision"]);
