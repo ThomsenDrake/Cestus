@@ -157,7 +157,7 @@ export async function runContradictionFinderWorkflow(
   }
   const invocation = { eventIds: Object.freeze([...invocationEventIds]) };
   if (checked.kind !== "valid") {
-    return await failedModelOutputResult(input, prepared, handoffStore, sourceEventIds, invocation.eventIds);
+    return await failedModelOutputResult(input, prepared, invocation.eventIds);
   }
 
   let dossier: ContradictionCandidateDossier;
@@ -168,7 +168,7 @@ export async function runContradictionFinderWorkflow(
       ...(input.investigationId === undefined ? {} : { investigationId: input.investigationId }),
       contextPacks: resolvedPacks,
       rawOutput: checked.output,
-      requirePassageCitations: corpus.status === "bound" && corpus.passages.length > 0,
+      requirePassageCitations: corpus.status === "bound",
       ...(input.withheldEvidenceIds === undefined ? {} : { withheldEvidenceIds: input.withheldEvidenceIds })
     });
   } catch {
@@ -895,16 +895,30 @@ async function failedGroundingResult(
 async function failedModelOutputResult(
   input: RunContradictionFinderWorkflowInput,
   prepared: PreparedSpecialistRun,
-  handoffStore: SpecialistHandoffManifestStore,
-  sourceEventIds: readonly string[],
   invocationEventIds: readonly string[]
 ): Promise<RunContradictionFinderWorkflowResult> {
-  const material = buildSpecialistHandoffMaterial({
+  const failed = await appendSpecialistFailure({
+    ledger: input.ledger,
+    actor: input.actor,
+    now: input.now,
+    runId: input.runId,
+    category: "model-output-invalid",
+    message: "Contradiction review could not produce valid structured candidates.",
+    retryable: input.retryableFailures !== false,
+    allowedActions: [input.retryableFailures === false ? "inspect-model-output" : "retry contradiction finder model output"],
+    ...(invocationEventIds.at(-1) === undefined ? {} : { causationId: invocationEventIds.at(-1) })
+  });
+  const handoff = parseLegacySpecialistWorkflowHandoff({
+    schemaVersion: "agent-specialist-handoff.v1",
+    runType: "contradiction-finder",
+    runId: input.runId,
+    taskId: input.taskId,
+    residentAgentId: "agent_default",
+    generatedAt: input.now(),
     status: "failed",
     safeSummary: "Contradiction review could not produce valid structured candidates.",
-    ...(input.investigationId === undefined ? {} : { investigationId: input.investigationId }),
     contextPackRefs: prepared.contextPackRefs,
-    promptArtifactHash: prepared.promptArtifact.manifest.inputArtifactHash as `sha256:${string}`,
+    promptArtifactHash: prepared.promptArtifact.manifest.inputArtifactHash,
     outputArtifacts: [],
     toolRequestIds: [],
     approvalRequirements: [],
@@ -914,16 +928,9 @@ async function failedModelOutputResult(
       code: "contradiction-finder-model-output-invalid",
       safeSummary: "Model output failed contradiction finder schema validation.",
       retryable: input.retryableFailures !== false
-    },
-    sourceEventIds,
-    relatedEventIds: uniqueStrings(invocationEventIds)
+    }
   });
-  return await recordDurableHandoff({
-    input,
-    handoffStore,
-    material,
-    eventIds: invocationEventIds
-  });
+  return resultWithLegacyHandoff(handoff, [...invocationEventIds, failed.id]);
 }
 
 function failureNextAction(

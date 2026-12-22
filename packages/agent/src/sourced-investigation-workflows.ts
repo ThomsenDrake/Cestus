@@ -726,7 +726,7 @@ export function buildContradictionDossierFromContext(
       requiredReviewerAction: candidate.requiredReviewerAction
     }) as ContradictionCandidateArtifact;
   });
-  const citationAudit = offeredPassageCount === 0 && droppedCitationCount === 0
+  const citationAudit = corpus?.status !== "bound" && offeredPassageCount === 0 && droppedCitationCount === 0
     ? undefined
     : Object.freeze({
         offeredPassageCount,

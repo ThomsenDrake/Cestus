@@ -19,6 +19,7 @@ import { createPortableWorkspace } from "../../workspace/src/index.js";
 import { handleAgentHttpRoute } from "../src/agent-http-routes.js";
 import { createAgentRuntime } from "../../agent/src/runtime.js";
 import {
+  bindMountedAdvisoryHandoffForLocalAgentRuntimeFactory,
   bindMountedSourcedInvestigationHandoffForLocalAgentRuntimeFactory
 } from "../src/agent-runtime-factory.js";
 import { createMountedSourcedInvestigationExecutionPort } from "../src/agent-runtime-mounted-task.js";
@@ -63,6 +64,9 @@ async function readManifestArtifact(
 
 async function createColdStartContradictionFixture(options?: {
   readonly includeWithheldDocs?: boolean;
+  readonly emptyCorpusPassages?: boolean;
+  readonly contractText?: string;
+  readonly auditMemoText?: string;
 }) {
   const root = mkdtempSync(join(tmpdir(), "cestus-cf-multidoc-"));
   tempDirs.push(root);
@@ -96,7 +100,7 @@ async function createColdStartContradictionFixture(options?: {
   const setupRuntime = createAgentRuntime({ ledger: handle.ledger, actor, now, providers: [] });
   await setupRuntime.initializeDefaultIdentity({
     workspaceId: "ws_cf_multidoc_001",
-    allowedRunTypes: ["contradiction-finder"]
+    allowedRunTypes: ["contradiction-finder", "investigation-planner"]
   });
 
   const mount = handle.mountedWorkspace!;
@@ -212,8 +216,10 @@ async function createColdStartContradictionFixture(options?: {
     passages: rosterRows
   });
 
-  const contractText = "Agreement IGSA-24-0991 establishes a guaranteed daily base rate of $82.50 per bed starting 2025-03-01 for up to 450 beds.";
-  const auditMemoText = "County Audit Memo 2025-Q2 reports Harbor Transport billed $114.00 per bed effective 2025-03-01 with zero signed contract amendment.";
+  const contractText = options?.contractText ??
+    "Agreement IGSA-24-0991 establishes a guaranteed daily base rate of $82.50 per bed starting 2025-03-01 for up to 450 beds.";
+  const auditMemoText = options?.auditMemoText ??
+    "County Audit Memo 2025-Q2 reports Harbor Transport billed $114.00 per bed effective 2025-03-01 with zero signed contract amendment.";
   const billingSummaryText = "Harbor Billing Summary 2025 lists routine transport mileage invoices for March 2025 with no base rate change.";
 
   await ingestDoc({
@@ -333,7 +339,7 @@ async function createColdStartContradictionFixture(options?: {
     selectedEvidenceIds.push("ev_keylog_08");
   }
 
-  const transport = new InMemoryHelixGraphTransport();
+  let transport = new InMemoryHelixGraphTransport();
   await rebuildHelixFromLedger({
     databaseName,
     transport,
@@ -366,6 +372,7 @@ async function createColdStartContradictionFixture(options?: {
           }
           if (binding === "passages" && json.includes("text_search_nodes")) {
             batchSearchQueries += 1;
+            if (options?.emptyCorpusPassages === true) return [binding, []];
             const queryText = JSON.parse(`"${/"query_text":\{"value":\{"string":"((?:[^"\\]|\\.)*)"\}\}/.exec(json)?.[1] ?? ""}"`) as string;
             const kMatch = /"k":\{"literal":(\d+)\}/.exec(json);
             const k = kMatch === null ? 20 : Number(kMatch[1]);
@@ -394,9 +401,16 @@ async function createColdStartContradictionFixture(options?: {
           const label = labels[binding];
           if (label === undefined) return [binding, []];
           const nodes = await transport.findNodesByLabel(databaseName, label);
+          const allowedMatch = /"string_array":(\[[^\]]*\])/.exec(json);
+          const allowedIds = allowedMatch === null ? undefined : JSON.parse(allowedMatch[1]!) as string[];
           const selected = binding === "result0"
             ? nodes.filter((node) => json.includes(`doc:${String(node.properties.evidenceId)}`)).slice(0, 9)
-            : nodes;
+            : binding === "gaps" && allowedIds !== undefined
+              ? nodes.filter((node) =>
+                  allowedIds.includes(String(node.properties.evidenceId)) ||
+                  allowedIds.includes(node.stableKey)
+                )
+              : nodes;
           return [binding, selected.map((node) => ({ $label: node.label, stableKey: node.stableKey, ...node.properties }))];
         }));
         return Object.fromEntries(entries) as R;
@@ -429,6 +443,15 @@ async function createColdStartContradictionFixture(options?: {
     actor,
     now,
     issueMountedSourcedInvestigationHandoff: async (wakeRuntime, task) => {
+      if (task.runType === "investigation-planner") {
+        return await bindMountedAdvisoryHandoffForLocalAgentRuntimeFactory({
+          wakeRuntime,
+          taskId: task.taskId,
+          runId: task.runId,
+          runType: "investigation-planner",
+          investigationId: task.investigationId!
+        });
+      }
       if (task.runType !== "contradiction-finder") {
         throw new Error(`unexpected run type ${task.runType}`);
       }
@@ -449,10 +472,25 @@ async function createColdStartContradictionFixture(options?: {
   });
   supervisions.push(supervision);
 
+  const rebuildGraph = async () => {
+    transport = new InMemoryHelixGraphTransport();
+    await rebuildHelixFromLedger({
+      databaseName,
+      transport,
+      events: await handle.ledger.readAll(),
+      blobStore,
+      derivativeStore
+    });
+  };
+
   return {
     handle,
     operator,
     supervision,
+    setupRuntime,
+    sourceEventIds,
+    inputArtifactHashes,
+    rebuildGraph,
     taskId,
     selectedEvidenceIds,
     evidenceHashes,
@@ -905,5 +943,329 @@ describe("mounted multi-doc contradiction-finder HTTP workflow", () => {
       event.type === "agent.wake.supervisor.lease.claimed.v1"
     );
     expect(leases.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it("leaves later unrelated planner tasks runnable after a contradiction run returns invalid JSON", async () => {
+    vi.stubEnv("CESTUS_AGENT_MISTRAL_MODEL", "mistral-5-flash");
+    vi.stubEnv("CESTUS_AGENT_MISTRAL_API_KEY", "disposable-cf-test-key");
+    const fixture = await createColdStartContradictionFixture({ includeWithheldDocs: false });
+
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({
+      choices: [{ message: { role: "assistant", content: "{not valid json" } }],
+      usage: { prompt_tokens: 180, completion_tokens: 20 }
+    }), { status: 200 })));
+
+    const failedCf = await handleAgentHttpRoute({
+      request: {
+        method: "POST",
+        url: `/api/agent/tasks/${fixture.taskId}/sourced-investigation`,
+        body: JSON.stringify({
+          runId: "run_cf_bad_json_001",
+          runType: "contradiction-finder",
+          investigationId: "inv_cf_bad_json",
+          evidenceIds: fixture.selectedEvidenceIds
+        })
+      },
+      handle: fixture.handle,
+      actor: fixture.operator,
+      now: fixture.now,
+      supervision: fixture.supervision
+    });
+    expect(failedCf?.status, failedCf?.body).toBe(409);
+    expect(JSON.parse(failedCf!.body)).toMatchObject({
+      ok: false,
+      diagnostic: {
+        category: "model-output-invalid",
+        allowedRepairActions: ["inspect-model-output"]
+      }
+    });
+    const failedJsonEvents = (await fixture.handle.ledger.readAll()).filter(
+      (event): event is KnowledgeEventOf<"agent.specialist-run.failed"> =>
+        event.type === "agent.specialist-run.failed" && event.payload.runId === "run_cf_bad_json_001"
+    );
+    expect(failedJsonEvents).toHaveLength(1);
+    expect(failedJsonEvents[0]!.payload.retryable).toBe(false);
+    fixture.advanceClock(360_000);
+
+    const plannerTaskId = "task_planner_after_cf_fail";
+    const plannerTask = await fixture.setupRuntime.createTask({
+      taskId: plannerTaskId,
+      title: "Plan follow-up review of county audit memo",
+      requestedBy: fixture.operator.id,
+      priority: "normal",
+      sourceEventIds: fixture.sourceEventIds,
+      inputArtifactHashes: [
+        fixture.evidenceHashes.get("ev_audit_02")!,
+        fixture.evidenceHashes.get("ev_billing_03")!
+      ]
+    });
+    expect(plannerTask.ok).toBe(true);
+    await fixture.rebuildGraph();
+
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({
+      choices: [{
+        message: {
+          role: "assistant",
+          content: JSON.stringify({
+            planSummary: "Review County Audit Memo 2025-Q2 for billing variance against monthly summaries.",
+            objectiveRefs: ["ev_audit_02"],
+            gapIds: ["gap_audit_rate_01"],
+            prioritizedGaps: [{
+              gapId: "gap_audit_rate_01",
+              priority: "high",
+              linkedEvidenceRefs: ["ev_audit_02"],
+              timelineRefs: [],
+              contradictionRefs: [],
+              rationale: "County Audit Memo 2025-Q2 lists $114.00 per bed without a signed amendment.",
+              dependencyRefs: []
+            }],
+            taskCandidates: [],
+            prrDrafts: [],
+            safeNextSteps: ["Review County Audit Memo 2025-Q2 for billing variance."],
+            researchActions: [],
+            contentHashRefs: [fixture.evidenceHashes.get("ev_audit_02")!],
+            claims: [{
+              claimId: "claim_audit_001",
+              statement: "County Audit Memo 2025-Q2 states Harbor Transport billed $114.00 per bed.",
+              passageId: fixture.passageIdByEvidence.get("ev_audit_02")!,
+              quote: "billed $114.00 per bed effective 2025-03-01"
+            }]
+          })
+        }
+      }],
+      usage: { prompt_tokens: 240, completion_tokens: 140 }
+    }), { status: 200 })));
+
+    const plannerResponse = await handleAgentHttpRoute({
+      request: {
+        method: "POST",
+        url: `/api/agent/tasks/${plannerTaskId}/sourced-investigation`,
+        body: JSON.stringify({
+          runId: "run_planner_after_cf_fail",
+          runType: "investigation-planner",
+          investigationId: "inv_unrelated_planner"
+        })
+      },
+      handle: fixture.handle,
+      actor: fixture.operator,
+      now: fixture.now,
+      supervision: fixture.supervision
+    });
+    expect(plannerResponse?.status, plannerResponse?.body).toBe(200);
+    expect(JSON.parse(plannerResponse!.body)).toMatchObject({
+      recorded: { handoff: { status: "ready-for-review" } }
+    });
+  });
+
+  it("fails closed with HTTP 409 model-output-invalid when a bound corpus returns zero passages and the model emits an unquoted candidate", async () => {
+    vi.stubEnv("CESTUS_AGENT_MISTRAL_MODEL", "mistral-5-flash");
+    vi.stubEnv("CESTUS_AGENT_MISTRAL_API_KEY", "disposable-cf-test-key");
+    const fixture = await createColdStartContradictionFixture({
+      includeWithheldDocs: false,
+      emptyCorpusPassages: true
+    });
+
+    const unquotedReply = validContradictionReply(fixture.evidenceHashes, fixture.passageIdByEvidence, {
+      passageCitations: []
+    });
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({
+      choices: [{ message: { role: "assistant", content: JSON.stringify(unquotedReply) } }],
+      usage: { prompt_tokens: 200, completion_tokens: 120 }
+    }), { status: 200 })));
+
+    const response = await handleAgentHttpRoute({
+      request: {
+        method: "POST",
+        url: `/api/agent/tasks/${fixture.taskId}/sourced-investigation`,
+        body: JSON.stringify({
+          runId: "run_cf_empty_bound_corpus_001",
+          runType: "contradiction-finder",
+          evidenceIds: fixture.selectedEvidenceIds
+        })
+      },
+      handle: fixture.handle,
+      actor: fixture.operator,
+      now: fixture.now,
+      supervision: fixture.supervision
+    });
+    expect(response?.status, response?.body).toBe(409);
+    expect(JSON.parse(response!.body)).toMatchObject({
+      ok: false,
+      diagnostic: {
+        category: "model-output-invalid",
+        allowedRepairActions: ["inspect-model-output"]
+      }
+    });
+    const failedEmptyEvents = (await fixture.handle.ledger.readAll()).filter(
+      (event): event is KnowledgeEventOf<"agent.specialist-run.failed"> =>
+        event.type === "agent.specialist-run.failed" && event.payload.runId === "run_cf_empty_bound_corpus_001"
+    );
+    expect(failedEmptyEvents).toHaveLength(1);
+    expect(failedEmptyEvents[0]!.payload.retryable).toBe(false);
+  });
+
+  it("accepts verbatim source quotes describing external requests sent on conflicting dates on pass 1", async () => {
+    vi.stubEnv("CESTUS_AGENT_MISTRAL_MODEL", "mistral-5-flash");
+    vi.stubEnv("CESTUS_AGENT_MISTRAL_API_KEY", "disposable-cf-test-key");
+    const quoteA = "The public records request was sent on March 2 by the county clerk.";
+    const quoteB = "The public records request was sent on March 18 according to the dispatch log.";
+    const fixture = await createColdStartContradictionFixture({
+      includeWithheldDocs: false,
+      contractText: `Detention contract filing note: ${quoteA}`,
+      auditMemoText: `County audit reconciliation memo: ${quoteB}`
+    });
+
+    const reply = validContradictionReply(fixture.evidenceHashes, fixture.passageIdByEvidence, {
+      category: "timeline-conflict",
+      rationale: "The contract filing note states a March 2 date whereas the audit memo states a March 18 date.",
+      passageCitations: [
+        { passageId: fixture.passageIdByEvidence.get("ev_contract_01")!, quote: quoteA },
+        { passageId: fixture.passageIdByEvidence.get("ev_audit_02")!, quote: quoteB }
+      ]
+    });
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({
+      choices: [{ message: { role: "assistant", content: JSON.stringify(reply) } }],
+      usage: { prompt_tokens: 240, completion_tokens: 180 }
+    }), { status: 200 }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const response = await handleAgentHttpRoute({
+      request: {
+        method: "POST",
+        url: `/api/agent/tasks/${fixture.taskId}/sourced-investigation`,
+        body: JSON.stringify({
+          runId: "run_cf_verbatim_sent_quote_001",
+          runType: "contradiction-finder",
+          evidenceIds: fixture.selectedEvidenceIds
+        })
+      },
+      handle: fixture.handle,
+      actor: fixture.operator,
+      now: fixture.now,
+      supervision: fixture.supervision
+    });
+    expect(response?.status, response?.body).toBe(200);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(response!.body)).toMatchObject({
+      recorded: { handoff: { status: "ready-for-review" } }
+    });
+  });
+
+  it("withholds a previously stored contradiction rationale from a later cloud planner prompt after a cited document is quarantined", async () => {
+    vi.stubEnv("CESTUS_AGENT_MISTRAL_MODEL", "mistral-5-flash");
+    vi.stubEnv("CESTUS_AGENT_MISTRAL_API_KEY", "disposable-cf-test-key");
+    const fixture = await createColdStartContradictionFixture({ includeWithheldDocs: false });
+    const investigationId = "inv_cf_post_quarantine_001";
+    const rationaleSentinel = "RATIONALE_SENTINEL_CONTRACT_RATE_8250_VS_11400";
+
+    const cfReply = validContradictionReply(fixture.evidenceHashes, fixture.passageIdByEvidence, {
+      rationale: `${rationaleSentinel}: IGSA-24-0991 lists $82.50 per bed while County Audit Memo 2025-Q2 lists $114.00 per bed.`
+    });
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({
+      choices: [{ message: { role: "assistant", content: JSON.stringify(cfReply) } }],
+      usage: { prompt_tokens: 240, completion_tokens: 180 }
+    }), { status: 200 })));
+
+    const cfResponse = await handleAgentHttpRoute({
+      request: {
+        method: "POST",
+        url: `/api/agent/tasks/${fixture.taskId}/sourced-investigation`,
+        body: JSON.stringify({
+          runId: "run_cf_before_quarantine_001",
+          runType: "contradiction-finder",
+          investigationId,
+          evidenceIds: ["ev_contract_01", "ev_audit_02"]
+        })
+      },
+      handle: fixture.handle,
+      actor: fixture.operator,
+      now: fixture.now,
+      supervision: fixture.supervision
+    });
+    expect(cfResponse?.status, cfResponse?.body).toBe(200);
+
+    const governance = new GovernanceService({ ledger: fixture.handle.ledger, actor: fixture.operator });
+    await governance.quarantineEvidence({
+      evidenceId: "ev_contract_01",
+      quarantineId: "quarantine_post_cf_01",
+      quarantinedBy: fixture.operator.id,
+      reason: "Post-review quarantine of contract document.",
+      lockLevel: "workflow"
+    });
+    await fixture.rebuildGraph();
+    fixture.advanceClock(360_000);
+
+    const plannerTaskId = "task_planner_after_quarantine";
+    const plannerTask = await fixture.setupRuntime.createTask({
+      taskId: plannerTaskId,
+      title: "Plan follow-up review after contract quarantine",
+      requestedBy: fixture.operator.id,
+      priority: "normal",
+      sourceEventIds: fixture.sourceEventIds,
+      inputArtifactHashes: [
+        fixture.evidenceHashes.get("ev_contract_01")!,
+        fixture.evidenceHashes.get("ev_audit_02")!
+      ]
+    });
+    expect(plannerTask.ok).toBe(true);
+    await fixture.rebuildGraph();
+
+    let plannerWireBody = "";
+    vi.stubGlobal("fetch", vi.fn(async (_url?: unknown, init?: { body?: unknown }) => {
+      plannerWireBody = String(init?.body ?? "");
+      return new Response(JSON.stringify({
+        choices: [{
+          message: {
+            role: "assistant",
+            content: JSON.stringify({
+              planSummary: "Review unquarantined County Audit Memo 2025-Q2 for billing variance.",
+              objectiveRefs: ["ev_audit_02"],
+              gapIds: ["gap_post_quarantine_01"],
+              prioritizedGaps: [{
+                gapId: "gap_post_quarantine_01",
+                priority: "high",
+                linkedEvidenceRefs: ["ev_audit_02"],
+                timelineRefs: [],
+                contradictionRefs: [],
+                rationale: "County Audit Memo 2025-Q2 lists $114.00 per bed effective 2025-03-01.",
+                dependencyRefs: []
+              }],
+              taskCandidates: [],
+              prrDrafts: [],
+              safeNextSteps: ["Review unquarantined County Audit Memo 2025-Q2."],
+              researchActions: [],
+              contentHashRefs: [fixture.evidenceHashes.get("ev_audit_02")!],
+              claims: [{
+                claimId: "claim_post_quarantine_001",
+                statement: "County Audit Memo 2025-Q2 states Harbor Transport billed $114.00 per bed.",
+                passageId: fixture.passageIdByEvidence.get("ev_audit_02")!,
+                quote: "billed $114.00 per bed effective 2025-03-01"
+              }]
+            })
+          }
+        }],
+        usage: { prompt_tokens: 240, completion_tokens: 140 }
+      }), { status: 200 });
+    }));
+
+    const plannerResponse = await handleAgentHttpRoute({
+      request: {
+        method: "POST",
+        url: `/api/agent/tasks/${plannerTaskId}/sourced-investigation`,
+        body: JSON.stringify({
+          runId: "run_planner_after_quarantine_001",
+          runType: "investigation-planner",
+          investigationId
+        })
+      },
+      handle: fixture.handle,
+      actor: fixture.operator,
+      now: fixture.now,
+      supervision: fixture.supervision
+    });
+    expect(plannerResponse?.status, plannerResponse?.body).toBe(200);
+    expect(plannerWireBody).not.toContain(rationaleSentinel);
+    expect(plannerWireBody).not.toContain("guaranteed daily base rate of $82.50");
+    expect(plannerWireBody).toContain("withheld from model input by governance");
   });
 });

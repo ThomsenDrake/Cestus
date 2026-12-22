@@ -84,6 +84,7 @@ function boundCorpusPayload(): CorpusPassagesPayload {
 
 async function buildContradictionContextPacks(options?: {
   readonly boundCorpus?: boolean;
+  readonly emptyBoundCorpus?: boolean;
   readonly promptControlPassageText?: string;
 }) {
   const registry = createContextPackRegistry();
@@ -332,7 +333,7 @@ async function buildContradictionContextPacks(options?: {
       },
       source: {
         readEvents: async () => events,
-        searchPassagesBatch: async (queries) => queries.map(() => [
+        searchPassagesBatch: async (queries) => queries.map(() => options?.emptyBoundCorpus === true ? [] : [
           {
             passageId: "passage_contract_01",
             evidenceId: "ev_contract_01",
@@ -598,5 +599,68 @@ describe("multi-doc contradiction-finder grounding and prompt hygiene", () => {
     expect(repair.text).toContain("Repair turn:");
     expect(repair.text).toContain("candidates.0.rationale");
     expect(repair.text).toContain("plain source-descriptive comparison note");
+  });
+
+  it("accepts verbatim source quotes describing external actions while still rejecting secret-shaped quotes", () => {
+    const validated = validateProductionSpecialistProviderOutput({
+      runType: "contradiction-finder",
+      value: {
+        candidates: [validCandidate({
+          passageCitations: [
+            {
+              passageId: "passage_contract_01",
+              quote: "The public records request was sent on March 2 and the agency completed the review."
+            },
+            {
+              passageId: "passage_audit_02",
+              quote: "The public records request was sent on March 18 according to the clerk log."
+            }
+          ]
+        })]
+      } as unknown as AgentContextPackJsonValue
+    });
+    expect(validated.runType).toBe("contradiction-finder");
+
+    expect(() => validateProductionSpecialistProviderOutput({
+      runType: "contradiction-finder",
+      value: {
+        candidates: [validCandidate({
+          passageCitations: [
+            {
+              passageId: "passage_contract_01",
+              quote: "Authorization: Bearer <SECRET>"
+            }
+          ]
+        })]
+      } as unknown as AgentContextPackJsonValue
+    })).toThrow();
+  });
+
+  it("rejects unquoted candidates when a bound corpus returns zero passages while accepting empty candidates", async () => {
+    const contextPacks = await buildContradictionContextPacks({ emptyBoundCorpus: true });
+
+    expect(() => buildContradictionDossierFromContext({
+      runId: "run_cf_empty_corpus_reject",
+      taskId: "task_cf_unit_01",
+      contextPacks,
+      rawOutput: {
+        candidates: [validCandidate({ passageCitations: [] })]
+      },
+      requirePassageCitations: true
+    })).toThrow(/at least two distinct documents/i);
+
+    const emptyDossier = buildContradictionDossierFromContext({
+      runId: "run_cf_empty_corpus_ok",
+      taskId: "task_cf_unit_01",
+      contextPacks,
+      rawOutput: { candidates: [] },
+      requirePassageCitations: true
+    });
+    expect(emptyDossier.candidates).toEqual([]);
+    expect(emptyDossier.citationAudit).toEqual({
+      offeredPassageCount: 0,
+      citedPassageCount: 0,
+      droppedCitationCount: 0
+    });
   });
 });

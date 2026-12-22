@@ -884,8 +884,20 @@ const contradictionFinderCandidatesOutputSchema = z.object({
     requestedFollowupEvidence: z.array(shortSafeText("requested follow-up evidence")).min(1).max(24),
     requiredReviewerAction: z.enum(["review", "request-evidence", "request-claim-link-review"]),
     passageCitations: z.array(z.object({
-      passageId: safeText("contradiction passage identifier", 200),
-      quote: safeText("contradiction passage quote", 2_000),
+      passageId: z.string().min(1).max(200).superRefine((value, ctx) => {
+        try {
+          assertAgentSecretSafeText(value, "contradiction passage identifier");
+        } catch {
+          ctx.addIssue({ code: "custom", message: "contradiction passage identifier must be secret-safe" });
+        }
+      }),
+      quote: z.string().min(1).max(2_000).superRefine((value, ctx) => {
+        try {
+          assertAgentSecretSafeText(value, "contradiction passage quote");
+        } catch {
+          ctx.addIssue({ code: "custom", message: "contradiction passage quote must be secret-safe" });
+        }
+      }),
       startUtf16: z.number().int().nonnegative().optional()
     }).strict()).max(16).default([])
   }).strict().superRefine((value, ctx) => {

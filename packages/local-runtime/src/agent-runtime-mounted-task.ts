@@ -873,6 +873,7 @@ interface MountedTimelineDraftContext {
 
 interface MountedContradictionDraftContext {
   readonly sourceEventIds: readonly string[];
+  readonly withheldCount?: number;
   readonly artifacts: readonly {
     readonly contentHash: ContentHash;
     readonly bytes: Buffer;
@@ -2558,12 +2559,26 @@ async function runMountedAdvisoryTaskInternal(
   }
   await verifyMountedEvidenceSourceBytes(authority, evidence);
   const restrictionCache = createMountedModelInputRestrictionCache();
+  const initialRestriction = input.runType === "investigation-planner"
+    ? await mountedModelInputRestriction(
+        input.handle,
+        eventsBeforeRun,
+        evidence.map((binding) => binding.evidenceId),
+        restrictionCache
+      )
+    : undefined;
   const graphContext = await mountedSpecialistFindings(input, authority, evidence, task.title, false, true, restrictionCache);
   const graphFindings = graphContext?.findings;
   const [priorTimelineDraft, priorContradictionDraft] = input.runType === "investigation-planner"
     ? await Promise.all([
         readOptionalMountedTimelineDraftContext(authority, eventsBeforeRun, evidence, input.investigationId),
-        readOptionalMountedContradictionDraftContext(authority, eventsBeforeRun, evidence, input.investigationId)
+        readOptionalMountedContradictionDraftContext(
+          authority,
+          eventsBeforeRun,
+          evidence,
+          input.investigationId,
+          initialRestriction
+        )
       ])
     : [undefined, undefined] as const;
 
@@ -2678,6 +2693,31 @@ async function runMountedAdvisoryTaskInternal(
         } : {})
       });
     }
+    const currentPlannerRestriction = await mountedModelInputRestriction(
+      input.handle,
+      contextEvents,
+      evidence.map((binding) => binding.evidenceId),
+      restrictionCache
+    );
+    const allowedContradictionItems = priorContradictionDraft === undefined
+      ? []
+      : priorContradictionDraft.items.filter((item) =>
+          !item.evidenceIds.some((evidenceId) => currentPlannerRestriction.isWithheldEvidence(evidenceId)) &&
+          !textOrEmbeddedQuotesWithheld(item.rationale, currentPlannerRestriction) &&
+          !containsCredentialShapedEvidenceText(item.rationale)
+        );
+    const totalWithheldContradictions = priorContradictionDraft === undefined
+      ? 0
+      : (priorContradictionDraft.withheldCount ?? 0) +
+        (priorContradictionDraft.items.length - allowedContradictionItems.length);
+    const contradictionOmissions: string[] = [];
+    if (totalWithheldContradictions > 0) {
+      contradictionOmissions.push(
+        `${totalWithheldContradictions} prior contradiction candidate${totalWithheldContradictions === 1 ? " was" : "s were"} withheld from model input by governance.`
+      );
+    } else if (priorContradictionDraft !== undefined && allowedContradictionItems.length === 0) {
+      contradictionOmissions.push("The prior canonical contradiction dossier contains no candidates.");
+    }
     registerMountedAdvisoryPlaceholderContextPack({
       registry: contextRegistry,
       contextPackId: "contradiction-candidate-summary.v1",
@@ -2693,10 +2733,8 @@ async function runMountedAdvisoryTaskInternal(
               acceptedGraphMutationAllowed: false,
               publicationAllowed: false
             },
-            items: priorContradictionDraft.items,
-            omissions: priorContradictionDraft.items.length === 0
-              ? ["The prior canonical contradiction dossier contains no candidates."]
-              : []
+            items: allowedContradictionItems,
+            omissions: contradictionOmissions
           },
       safeSummary: priorContradictionDraft === undefined
         ? "No prior contradiction candidates are selected for this planning pass."
@@ -5327,7 +5365,8 @@ async function readOptionalMountedContradictionDraftContext(
   authority: MountedTaskAuthority,
   events: readonly KnowledgeEvent[],
   evidence: readonly EvidenceBinding[],
-  investigationId?: string
+  investigationId?: string,
+  modelInputRestriction?: MountedModelInputRestriction
 ): Promise<MountedContradictionDraftContext | undefined> {
   const recordedHandoffs = events.filter((event): event is KnowledgeEventOf<"agent.specialist-handoff.recorded"> =>
     event.type === "agent.specialist-handoff.recorded" && event.payload.runType === "contradiction-finder"
@@ -5341,7 +5380,8 @@ async function readOptionalMountedContradictionDraftContext(
         events,
         evidence,
         recorded,
-        ...(investigationId === undefined ? {} : { investigationId })
+        ...(investigationId === undefined ? {} : { investigationId }),
+        ...(modelInputRestriction === undefined ? {} : { modelInputRestriction })
       });
       if (candidate !== undefined) relevant.push(candidate);
     }
@@ -5369,6 +5409,7 @@ async function replayMountedContradictionDraftCandidate(input: {
   readonly evidence: readonly EvidenceBinding[];
   readonly recorded: KnowledgeEventOf<"agent.specialist-handoff.recorded">;
   readonly investigationId?: string;
+  readonly modelInputRestriction?: MountedModelInputRestriction;
 }): Promise<MountedContradictionDraftContext | undefined> {
   const replay = await buildSpecialistHandoffProjection({
     events: input.events,
@@ -5377,6 +5418,15 @@ async function replayMountedContradictionDraftCandidate(input: {
     ...(input.recorded.payload.taskId === undefined ? {} : { taskId: input.recorded.payload.taskId })
   });
   if (isVerifiedSourcedGraphDraft(replay, input.recorded)) return undefined;
+  if (
+    (replay.state === "handoff-recorded" || replay.state === "task-completed") &&
+    replay.diagnostics.length === 0 &&
+    replay.selectedHandoff?.runType === "contradiction-finder" &&
+    replay.selectedHandoff.status === "failed" &&
+    replay.selectedHandoff.outputArtifacts.length === 0
+  ) {
+    return undefined;
+  }
   const outputArtifacts = replay.selectedHandoff?.outputArtifacts.filter((artifact) =>
     artifact.artifactKind === "contradiction-candidate-dossier" &&
     artifact.schemaId === "contradiction-finder-handoff.v1"
@@ -5421,6 +5471,7 @@ async function replayMountedContradictionDraftCandidate(input: {
   const selectedById = new Map(input.evidence.map((binding) => [binding.evidenceId, binding] as const));
   const candidateIds = new Set<string>();
   const items: MountedContradictionDraftContext["items"][number][] = [];
+  let withheldCount = 0;
   for (const value of artifact.candidates) {
     const candidate = plainRecord(value);
     const candidateId = candidate?.candidateId;
@@ -5465,6 +5516,24 @@ async function replayMountedContradictionDraftCandidate(input: {
       throw mountedConflict("Prior contradiction candidate evidence bindings do not replay exactly.");
     }
     candidateIds.add(candidateId);
+    if (input.modelInputRestriction !== undefined) {
+      const passageCitations = Array.isArray(candidate?.passageCitations) ? candidate.passageCitations : [];
+      const withheldByRestriction =
+        (evidenceIds as string[]).some((evidenceId) => input.modelInputRestriction!.isWithheldEvidence(evidenceId)) ||
+        textOrEmbeddedQuotesWithheld(rationale, input.modelInputRestriction) ||
+        containsCredentialShapedEvidenceText(rationale) ||
+        passageCitations.some((entry) => {
+          const record = plainRecord(entry);
+          const citedEvidenceId = typeof record?.evidenceId === "string" ? record.evidenceId : undefined;
+          const citedQuote = typeof record?.quote === "string" ? record.quote : undefined;
+          return (citedEvidenceId !== undefined && input.modelInputRestriction!.isWithheldEvidence(citedEvidenceId)) ||
+            (citedQuote !== undefined && input.modelInputRestriction!.isWithheldPassage(citedQuote));
+        });
+      if (withheldByRestriction) {
+        withheldCount += 1;
+        continue;
+      }
+    }
     items.push(Object.freeze({
       candidateId,
       artifactHash,
@@ -5481,6 +5550,7 @@ async function replayMountedContradictionDraftCandidate(input: {
   }
   return Object.freeze({
     sourceEventIds: Object.freeze([...aggregateEventIds].sort()),
+    ...(withheldCount > 0 ? { withheldCount } : {}),
     artifacts: Object.freeze([{ contentHash: artifactHash, bytes: Buffer.from(bytes) }]),
     items: Object.freeze(items.sort((left, right) => left.candidateId.localeCompare(right.candidateId)))
   });
@@ -6726,6 +6796,26 @@ function preparedModelInputPassages(contextPacks: readonly VerifiedResolvedConte
           if (item === null || typeof item !== "object") continue;
           const text = Reflect.get(item, "text");
           if (typeof text === "string") passages.push(text);
+        }
+      }
+    }
+    if (pack.ref.contextPackId === "contradiction-candidate-summary.v1" && pack.payload !== null && typeof pack.payload === "object") {
+      const items = Reflect.get(pack.payload, "items");
+      if (Array.isArray(items)) {
+        for (const item of items) {
+          if (item === null || typeof item !== "object") continue;
+          const rationale = Reflect.get(item, "rationale");
+          if (typeof rationale === "string") passages.push(rationale, ...embeddedJsonQuotes(rationale));
+        }
+      }
+    }
+    if (pack.ref.contextPackId === "timeline-draft-summary.v1" && pack.payload !== null && typeof pack.payload === "object") {
+      const items = Reflect.get(pack.payload, "items");
+      if (Array.isArray(items)) {
+        for (const item of items) {
+          if (item === null || typeof item !== "object") continue;
+          const summary = Reflect.get(item, "summary");
+          if (typeof summary === "string") passages.push(summary, ...embeddedJsonQuotes(summary));
         }
       }
     }
