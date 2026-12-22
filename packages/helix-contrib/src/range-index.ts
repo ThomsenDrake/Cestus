@@ -87,7 +87,8 @@ export interface RangeEdgePageResult {
   readonly nextCursor?: RangePaginationCursor;
 }
 
-const DEFAULT_INDEX_POLL_INTERVAL_MS = 200;
+const DEFAULT_INDEX_POLL_INTERVAL_MS = 25;
+const DEFAULT_INDEX_MAX_POLL_INTERVAL_MS = 100;
 const DEFAULT_INDEX_TIMEOUT_MS = 15 * 60 * 1_000;
 
 export function rangeIndexKey(spec: RangeIndexSpec): string {
@@ -392,7 +393,16 @@ async function waitUntilIndexBuildSucceeded(
   control: TextIndexActivationControl
 ): Promise<void> {
   const sleep = control.sleep ?? delay;
-  const interval = control.pollIntervalMs ?? DEFAULT_INDEX_POLL_INTERVAL_MS;
+  const initialInterval = control.pollIntervalMs ?? DEFAULT_INDEX_POLL_INTERVAL_MS;
+  if (typeof initialInterval !== "number" || !Number.isFinite(initialInterval) || initialInterval < 0) {
+    throw new HelixRangeIndexError("invalid_range_input", "Range index readiness pollIntervalMs must be a non-negative finite number.");
+  }
+  const maxInterval =
+    control.maxPollIntervalMs ??
+    (control.pollIntervalMs !== undefined ? control.pollIntervalMs : DEFAULT_INDEX_MAX_POLL_INTERVAL_MS);
+  if (typeof maxInterval !== "number" || !Number.isFinite(maxInterval) || maxInterval < initialInterval) {
+    throw new HelixRangeIndexError("invalid_range_input", "Range index readiness maxPollIntervalMs must be a finite number >= pollIntervalMs.");
+  }
   const maxPolls = control.maxPolls ?? Number.MAX_SAFE_INTEGER;
   if (!Number.isSafeInteger(maxPolls) || maxPolls < 1) {
     throw new HelixRangeIndexError("invalid_range_input", "Range index readiness maxPolls must be a positive integer.");
@@ -419,7 +429,8 @@ async function waitUntilIndexBuildSucceeded(
       throw new HelixRangeIndexError("range_index_error", "Helix range index build was aborted. The projection is not ready.");
     }
     if (attempt + 1 < maxPolls) {
-      await sleep(Math.max(0, Math.min(interval, deadline - performance.now())));
+      const nextInterval = Math.min(maxInterval, Math.round(initialInterval * 2 ** Math.min(attempt, 30)));
+      await sleep(Math.max(0, Math.min(nextInterval, deadline - performance.now())));
     }
   }
   throw new HelixRangeIndexError(

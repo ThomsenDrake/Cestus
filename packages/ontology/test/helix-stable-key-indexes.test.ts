@@ -101,9 +101,10 @@ describe("default stableKey equality indexes", () => {
     await rebuildHelixFromLedger({ ...projection, events });
     const rebuildEvents = transport.events.splice(0);
     expect(rebuildEvents.indexOf("row")).toBeGreaterThanOrEqual(0);
-    expect(rebuildEvents.indexOf("equality-recreate")).toBeGreaterThan(rebuildEvents.lastIndexOf("row"));
-    expect(rebuildEvents.filter((event) => event === "equality-recreate")).toHaveLength(24);
-    expect(rebuildEvents.indexOf("text")).toBeGreaterThan(rebuildEvents.lastIndexOf("equality-recreate"));
+    expect(rebuildEvents.indexOf("equality-ensure")).toBeGreaterThan(rebuildEvents.lastIndexOf("row"));
+    expect(rebuildEvents.filter((event) => event === "equality-ensure")).toHaveLength(24);
+    expect(rebuildEvents.filter((event) => event === "equality-recreate")).toHaveLength(0);
+    expect(rebuildEvents.indexOf("text")).toBeGreaterThan(rebuildEvents.lastIndexOf("equality-ensure"));
     expect(rebuildEvents.indexOf("watermark")).toBeGreaterThan(rebuildEvents.indexOf("text"));
     expect(await retrieval(transport, "ws_stable_key")).toEqual(before);
     expect(await graphSnapshot(transport, "ws_stable_key")).toEqual(graphBefore);

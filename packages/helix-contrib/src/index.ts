@@ -8,6 +8,8 @@ export {
   HelixAppendOnlyError,
   HelixWatermarkReadError,
   PROVENANCE_PROPERTY_KEYS,
+  REPLAY_CHUNK_MAX_BYTES,
+  REPLAY_CHUNK_MAX_ENTRIES,
   WATERMARK_NODE_LABEL,
   extractElementProvenance,
   latestStoredWatermark,
@@ -15,7 +17,10 @@ export {
   type AppendNodeInput,
   type AppendOnlyHelixWriterOptions,
   type AppendWriteResult,
+  type DropDerivedElementsInput,
+  type DropDerivedElementsResult,
   type RebuildFingerprint,
+  type RebuildOptions,
   type ReplayLogEntry,
   type StoredWatermarkRecord,
   type WatermarkRecordInput
@@ -27,16 +32,22 @@ export {
   HttpHelixGraphTransport,
   InMemoryHelixGraphTransport,
   assertTelemetryDisabled,
+  helixNodeLookupKey,
   isTelemetryDisabledEnv,
   storedNodesFromReadRows,
+  type BulkWriteOptions,
+  type FindNodesByPropertyOptions,
   type HelixClientOptions,
   type HelixDiagnosticCheck,
   type HelixDiagnosticsReport,
+  type HelixEdgeKeySelector,
   type HelixEnv,
   type HelixGraphTransport,
   type HelixHealthStatus,
+  type HelixPropertyFilter,
   type HelixRawReadClient,
   type HelixRetryOptions,
+  type InsertDeltaOptions,
   type InsertHelixEdgeInput,
   type StoredHelixEdge,
   type StoredHelixNode
@@ -147,7 +158,8 @@ export {
   type NodeTextIndexSpec,
   type NodeTextSearchQuery,
   type RankedTextHit,
-  type RankedTextNode
+  type RankedTextNode,
+  type TextIndexActivationControl
 } from "./text-index.js";
 export {
   HelixProvenanceError,
