@@ -10,7 +10,9 @@ import {
   readInvestigativeNeighborhood, searchInvestigativePassages, searchInvestigativePassagesBatch,
   verifyInvestigativeReadSnapshot, type InvestigativeReadScope, type InvestigativeReadSnapshot
 } from "../../ontology/src/helix-investigation.js";
-import { ledgerWatermarkFromEvents } from "../../ontology/src/helix-watermark.js";
+import {
+  assertHelixWatermarkCurrent, ledgerWatermarkFromEvents, readHelixWatermark
+} from "../../ontology/src/helix-watermark.js";
 import { knowledgeTimeSchema } from "../../ontology/src/knowledge-dates.js";
 import type { VerifiedExtractionCache } from "../../ontology/src/verified-extraction-cache.js";
 import type { LocalRuntimeHandle } from "./runtime-factory.js";
@@ -30,6 +32,31 @@ import { modelInputRestrictedEvidenceIds } from "../../ontology/src/model-input-
 
 const isSpecialistGraphTailEvent = (event: KnowledgeEvent) =>
   event.type.startsWith("agent.") || event.type === "assertion.proposed" || event.type === "assertion.accepted";
+
+export async function assertMountedCorpusSnapshotCurrent(input: {
+  readonly graph: MountedSpecialistGraph;
+  readonly workspaceId: string;
+  readonly preparedEvents: readonly KnowledgeEvent[];
+  readonly currentEvents: readonly KnowledgeEvent[];
+}): Promise<void> {
+  const source = ledgerWatermarkFromEvents(input.preparedEvents);
+  const prefix = ledgerWatermarkFromEvents(input.currentEvents.slice(0, source.revision));
+  if (
+    prefix.revision !== source.revision ||
+    prefix.logDigest !== source.logDigest ||
+    input.currentEvents.slice(source.revision).some((event) => !isSpecialistGraphTailEvent(event))
+  ) {
+    throw new Error("Specialist graph source revision changed.");
+  }
+  const databaseName = input.graph.databaseName ?? input.workspaceId;
+  const watermark = await readHelixWatermark(input.graph.client, databaseName, { requireProvenance: true });
+  const projectionEvents = watermark && watermark.revision > 0 &&
+    watermark.revision < input.currentEvents.length &&
+    input.currentEvents.slice(watermark.revision).every(isSpecialistGraphTailEvent)
+    ? input.currentEvents.slice(0, watermark.revision)
+    : input.currentEvents;
+  assertHelixWatermarkCurrent(databaseName, ledgerWatermarkFromEvents(projectionEvents), watermark);
+}
 
 export interface MountedContextBuildReadSnapshot {
   readonly events: readonly KnowledgeEvent[];

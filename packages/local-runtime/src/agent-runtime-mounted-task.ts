@@ -151,6 +151,7 @@ import {
   type UntrustedSpecialistRunner
 } from "./agent-runtime-specialist-runners.js";
 import {
+  assertMountedCorpusSnapshotCurrent,
   createMountedCorpusPassagesSource, readMountedSpecialistGraph,
   type MountedContextBuildReadSnapshot, type MountedSpecialistGraph,
   type MountedSpecialistGraphContext, type SpecialistGraphFindingSummary
@@ -2842,7 +2843,19 @@ async function runMountedAdvisoryTaskInternal(
     evidenceIds: evidence.map((binding) => binding.evidenceId),
     preparedEvents: contextEvents,
     preparedPassages: [...preparedModelInputPassages(contextPacks), ...preparedSourceSegments],
-    restrictionCache
+    restrictionCache,
+    ...(input.runType === "investigation-planner" && input.specialistGraph !== undefined && input.handle.mountedWorkspace !== undefined
+      ? {
+          assertContextCurrent: async (liveEvents: readonly KnowledgeEvent[]) => {
+            await assertMountedCorpusSnapshotCurrent({
+              graph: input.specialistGraph!,
+              workspaceId: input.handle.mountedWorkspace!.workspaceId,
+              preparedEvents: currentEvents,
+              currentEvents: liveEvents
+            });
+          }
+        }
+      : {})
   });
   if (issued !== undefined) {
     const materialStore = taskFencedManifestStore(issued.binding.materialStore, input.handle, input.taskId, input.runId);
@@ -3443,7 +3456,19 @@ async function runMountedContradictionCloudTaskInternal(
         evidenceIds: evidence.map((binding) => binding.evidenceId),
         preparedEvents: contextEvents,
         preparedPassages: [...preparedModelInputPassages(contextPacks), ...preparedSourceSegments],
-        restrictionCache
+        restrictionCache,
+        ...(input.handle.mountedWorkspace !== undefined
+          ? {
+              assertContextCurrent: async (liveEvents: readonly KnowledgeEvent[]) => {
+                await assertMountedCorpusSnapshotCurrent({
+                  graph: input.specialistGraph,
+                  workspaceId: input.handle.mountedWorkspace!.workspaceId,
+                  preparedEvents: contextEvents,
+                  currentEvents: liveEvents
+                });
+              }
+            }
+          : {})
       });
       const materialStore = taskFencedManifestStore(issued.binding.materialStore, input.handle, input.taskId, input.runId);
       const manifestStore = taskFencedManifestStore(issued.binding.manifestStore, input.handle, input.taskId, input.runId);
@@ -7488,6 +7513,7 @@ function revalidatingMountedLedger(
     readonly preparedEvents: readonly KnowledgeEvent[];
     readonly preparedPassages?: readonly string[];
     readonly restrictionCache?: MountedModelInputRestrictionCache;
+    readonly assertContextCurrent?: (currentEvents: readonly KnowledgeEvent[]) => void | Promise<void>;
   }
 ): EventLedger {
   const ledger = handle.ledger;
@@ -7512,11 +7538,15 @@ function revalidatingMountedLedger(
         if (modelInputFence !== undefined && preparedRestriction !== undefined &&
           event.type === "agent.model-invocation.requested") {
           const prepared = await preparedRestriction;
+          const currentEvents = fenceEvents ?? await ledger.readAll();
           const current = await mountedModelInputRestriction(
-            handle, fenceEvents ?? await ledger.readAll(), modelInputFence.evidenceIds, modelInputFence.restrictionCache
+            handle, currentEvents, modelInputFence.evidenceIds, modelInputFence.restrictionCache
           );
           if (hasNewModelInputRestrictionConflict(prepared, current, modelInputFence.evidenceIds, modelInputFence.preparedPassages)) {
             throw mountedConflict("Evidence governance changed after the model prompt was prepared; refresh the context and retry.");
+          }
+          if (modelInputFence.assertContextCurrent !== undefined) {
+            await modelInputFence.assertContextCurrent(currentEvents);
           }
         }
         if (!hasPrecommitGuardedAppend(ledger)) {
