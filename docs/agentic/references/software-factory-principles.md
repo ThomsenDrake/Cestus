@@ -4,7 +4,7 @@ Status: retired historical reference material.
 
 This document preserves the design thinking behind Cestus's retired Software
 Factory. It has no operating authority and must not be used as development
-instructions. Current development follows `AGENTS.md` and Compound Engineering.
+instructions. Current development follows `AGENTS.md` and `SECURITY.md`.
 
 ## Durable Principles
 

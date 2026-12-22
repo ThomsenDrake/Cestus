@@ -6,6 +6,5 @@ historical decisions. Status labels and sections about execution order, roles,
 risk lanes, repair limits, reviews, integration, or verification describe the
 workflow in effect when a document was written; they do not govern current work.
 
-Current development follows `AGENTS.md`, Compound Engineering plans and
-solutions under the configured CE artifact root, and the product-safety
-authority in `SECURITY.md`.
+Current development follows `AGENTS.md` and the product-safety authority in
+`SECURITY.md`.

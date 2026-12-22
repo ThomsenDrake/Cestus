@@ -2,7 +2,7 @@
 
 Status: retired historical Factory V1 design. It is preserved as evidence and
 has no operating authority. Current development follows `AGENTS.md` and
-Compound Engineering.
+`SECURITY.md`.
 
 Date: 2026-07-20
 
