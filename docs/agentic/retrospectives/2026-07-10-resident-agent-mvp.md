@@ -4,7 +4,7 @@ Date: 2026-07-10
 
 Status: historical product and methodology retrospective. Its product-safety
 lessons remain useful; its Factory workflow, roles, records, and coordination
-guidance were retired by the Compound Engineering cutover.
+guidance were retired.
 
 ## Purpose
 
@@ -93,7 +93,7 @@ Fresh reviewers repeatedly found issues the implementing context missed: self-ap
 
 At the time, reviewer loops were bounded and task-scoped. Test totals in this
 document are historical snapshots, not durable contracts. Current review and
-artifact handling follows `AGENTS.md` and Compound Engineering.
+artifact handling follows `AGENTS.md` and `SECURITY.md`.
 
 ### Worktrees And Deployment Are Separate Verification Boundaries
 

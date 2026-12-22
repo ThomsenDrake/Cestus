@@ -6,7 +6,7 @@ Specifications in this directory preserve product behavior, safety requirements,
 and historical decisions for maintenance and regression analysis. They do not
 authorize work, select a development workflow, or impose their historical role,
 risk-lane, repair, review, integration, or verification instructions. New work
-follows `AGENTS.md` and the applicable Compound Engineering workflow.
+follows `AGENTS.md` and `SECURITY.md`.
 
 1. `01-ontology-provenance-workspace.md`
 2. `02-portable-ingestion-evidence-corpus.md`
