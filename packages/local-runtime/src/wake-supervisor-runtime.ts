@@ -165,15 +165,23 @@ export interface ResidentSupervisionRuntimeInput {
 
 export class ResidentSourcedInvestigationLeaseUnavailableError extends Error {
   readonly status = 409 as const;
-  readonly safeMessage = "The current resident wake lease has already issued its one-shot investigation authority.";
+  readonly category?: string | undefined;
+  readonly safeMessage: string;
   readonly allowedRepairActions = Object.freeze([
     "retry after the current resident wake lease expires",
     "inspect resident supervision status without invoking a provider"
   ]);
 
-  constructor() {
-    super("resident-sourced-investigation-lease-unavailable");
+  constructor(options?: {
+    readonly message?: string;
+    readonly safeMessage?: string;
+    readonly category?: string;
+  }) {
+    super(options?.message ?? "resident-sourced-investigation-lease-unavailable");
     this.name = "ResidentSourcedInvestigationLeaseUnavailableError";
+    this.safeMessage = options?.safeMessage ??
+      "The current resident wake lease has already issued its one-shot investigation authority.";
+    this.category = options?.category;
   }
 }
 
@@ -238,7 +246,21 @@ export function createResidentSupervisionRuntime(
       }
       if (wakeRuntime === undefined) {
         const issued = await issueWakeRuntime("startup");
-        wakeStatus = (await issued.supervision.start()).status;
+        const started = await issued.supervision.start();
+        if (started.outcome !== "accepted") {
+          await issued.stop().catch(() => undefined);
+          forgetWakeRuntime(issued);
+          wakeStatus = undefined;
+          const snapshot = runningSnapshot(
+            input,
+            await durableSupervisionState(input.runtimeHandle, input.now()),
+            started.status,
+            activeCycle
+          );
+          scheduleWake(snapshot.nextWakeAt);
+          return snapshot;
+        }
+        wakeStatus = started.status;
       } else {
         wakeStatus = await wakeRuntime.supervision.status();
       }
@@ -405,6 +427,13 @@ export function createResidentSupervisionRuntime(
               try {
                 const started = await issued.supervision.start();
                 if (started.outcome !== "accepted") {
+                  if (started.outcome === "blocked" && started.blocked?.category === "supervisor-lease-held") {
+                    throw new ResidentSourcedInvestigationLeaseUnavailableError({
+                      message: "Resident supervision lease is unavailable for sourced investigation.",
+                      safeMessage: "Another resident wake lease still holds the workspace. Retry after the current resident wake lease expires.",
+                      category: "supervisor-lease-held"
+                    });
+                  }
                   throw new Error("Resident supervision lease is unavailable for sourced investigation.");
                 }
                 wakeStatus = started.status;

@@ -5489,6 +5489,107 @@ describe("untrusted specialist runner", () => {
     expect(retry).toBeLessThan(completed.findLastIndex(event => event.type === "agent.wake.supervisor.lease.claimed.v1"));
   });
 
+  it("returns HTTP 409 with a safe diagnostic when restarted within an active one-shot wake lease TTL", async () => {
+    const fixture = await mountedSourcedResidentFactoryFixture();
+    const first = await handleAgentHttpRoute({
+      request: {
+        method: "POST",
+        url: `/api/agent/tasks/${fixture.timelineTaskId}/sourced-investigation`,
+        body: JSON.stringify({
+          runId: fixture.timelineRunId,
+          runType: "timeline-builder",
+          evidenceIds: [fixture.evidenceId]
+        })
+      },
+      handle: fixture.handle,
+      actor: { id: "actor_sourced_restart_http", kind: "system", label: "Sourced Restart HTTP" },
+      now: fixture.now,
+      supervision: fixture.supervision
+    });
+    expect(first?.status).toBe(200);
+
+    await fixture.supervision.stop();
+    const restarted = createResidentSupervisionRuntime({
+      runtimeHandle: fixture.handle,
+      actor: { id: "agent_default", kind: "agent", label: "Cestus Agent" },
+      now: fixture.now,
+      createSupervisorOwnerId: () => "owner_sourced_after_restart",
+      issueMountedSourcedInvestigationHandoff: async (wakeRuntime, task) => {
+        if (task.runType !== "timeline-builder" && task.runType !== "contradiction-finder") {
+          throw new Error("restart fixture accepts only sourced-investigation tasks");
+        }
+        return await bindMountedSourcedInvestigationHandoffForLocalAgentRuntimeFactory({
+          wakeRuntime,
+          taskId: task.taskId,
+          runId: task.runId,
+          runType: task.runType,
+          ...(task.investigationId === undefined ? {} : { investigationId: task.investigationId })
+        });
+      },
+      sourcedInvestigationExecution: createMountedSourcedInvestigationExecutionPort({
+        handle: fixture.handle,
+        now: fixture.now
+      })
+    });
+    mountedSupervisions.push(restarted);
+
+    const requestAfterRestart = () => handleAgentHttpRoute({
+      request: {
+        method: "POST",
+        url: `/api/agent/tasks/${fixture.contradictionTaskId}/sourced-investigation`,
+        body: JSON.stringify({
+          runId: fixture.contradictionRunId,
+          runType: "contradiction-finder",
+          evidenceIds: [fixture.evidenceId]
+        })
+      },
+      handle: fixture.handle,
+      actor: { id: "actor_sourced_restart_http", kind: "system", label: "Sourced Restart HTTP" },
+      now: fixture.now,
+      supervision: restarted
+    });
+
+    const conflicted = await requestAfterRestart();
+    expect(conflicted?.status).toBe(409);
+    expect(conflicted === undefined ? undefined : JSON.parse(conflicted.body)).toMatchObject({
+      ok: false,
+      diagnostic: {
+        category: "supervisor-lease-held",
+        message: "Another resident wake lease still holds the workspace. Retry after the current resident wake lease expires.",
+        allowedRepairActions: [
+          "retry after the current resident wake lease expires",
+          "inspect resident supervision status without invoking a provider"
+        ]
+      }
+    });
+
+    const statusDuringLease = await restarted.snapshot();
+    expect(statusDuringLease.diagnostics).toContainEqual(expect.objectContaining({
+      category: "supervisor-lease-held"
+    }));
+    const conflictedAfterSnapshot = await requestAfterRestart();
+    expect(conflictedAfterSnapshot?.status).toBe(409);
+    expect(conflictedAfterSnapshot === undefined ? undefined : JSON.parse(conflictedAfterSnapshot.body)).toMatchObject({
+      ok: false,
+      diagnostic: {
+        category: "supervisor-lease-held",
+        message: "Another resident wake lease still holds the workspace. Retry after the current resident wake lease expires.",
+        allowedRepairActions: [
+          "retry after the current resident wake lease expires",
+          "inspect resident supervision status without invoking a provider"
+        ]
+      }
+    });
+
+    fixture.advancePastLeaseExpiry();
+    const afterExpiry = await requestAfterRestart();
+    expect(afterExpiry?.status).toBe(200);
+    const events = await fixture.handle.ledger.readAll();
+    expect(events.filter((event) =>
+      event.type === "agent.wake.supervisor.lease.claimed.v1"
+    )).toHaveLength(2);
+  }, mountedSourcedMultiWorkflowTimeoutMs);
+
   it("recovers an expired sourced claim after disconnection prevented recording its release", async () => {
     const fixture = await mountedSourcedResidentFactoryFixture();
     const task = {
