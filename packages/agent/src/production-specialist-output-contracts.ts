@@ -54,9 +54,45 @@ const negatedGraphSubject = (words: readonly string[], tailIndex: number) => {
 };
 
 const lockSubjectPhrase = String.raw`(?:(?:active|existing|current)\s+)?(?:legal|export|governance)(?:\s+(?:and|or|nor)\s+(?:legal|export|governance))*\s+locks?`;
+const bareLockSubjectPhrase = String.raw`(?:(?:active|existing|current)\s+)?(?:(?:legal|export|governance)(?:\s+(?:and|or|nor)\s+(?:legal|export|governance))*\s+)?locks?`;
+const bareAuthoritySubjectPattern = String.raw`${bareLockSubjectPhrase}(?:\s+(?:and|or|nor)\s+${bareLockSubjectPhrase})*|(?:legal\s+)?escalations?|(?:(?:public\s+records|prr)\s+)?(?:requests?|responses?)|prr|provider(?:\s+byte)?\s+transfers?|provider\s+bytes?|(?:review\s+)?tasks?|(?:report\s+)?packets?|reports?|publications?|exports?|repairs?|remediations?`;
 const negatedAuthoritySubjectTail = new RegExp(
   String.raw`^(.*?)\b((?:(?:no|neither)\s+(?:${lockSubjectPhrase}(?:\s+(?:and|or|nor)\s+${lockSubjectPhrase})*|legal\s+escalations?|(?:public\s+records|prr)\s+(?:requests?|responses?)|provider(?:\s+byte)?\s+transfers?|provider\s+bytes?|review\s+tasks?|report\s+packets?)|none\s+of\s+(?:the|these|those|its|their)\s+${lockSubjectPhrase}))$`
 );
+const ellipticalAuthoritySubjectTail = new RegExp(
+  String.raw`^(.*?)\s+(?:or|nor)\s+(?:${bareAuthoritySubjectPattern})$`
+);
+const denialReversalWord = /\b(?:that|false|untrue|denied|denies|deny|disputed|disputes|doubt|evidence|only|not|never|one|clerk|staff|reviewer|wrote|said|found|show|shows|mention|mentions|explained|objected|and|but|however|though|although|while|whereas|so|yet|because|since|then|except|unless)\b|\bnot\s+true\b/;
+const hasSingleAuxiliaryClause = (clause: string) => {
+  let sawAux = false;
+  let endedAux = false;
+  for (const word of clauseWords(clause)) {
+    if (auxiliaryWord.test(word)) {
+      if (endedAux) return false;
+      sawAux = true;
+    } else if (sawAux) {
+      endedAux = true;
+    }
+  }
+  return sawAux;
+};
+const unreversedEllipticalDenial = (prior: string) => {
+  const trimmed = prior.replace(/^(?:and|or|nor)\s+/, "");
+  if (denialReversalWord.test(trimmed)) return false;
+  const parts = trimmed.split(/\s+(?:or|nor)\s+/);
+  const lead = parts[0]!;
+  let normalizedLead: string;
+  if (/^(?:no|neither)\s+(?!(?:the|a|an|this|that|these|those)\b)/.test(lead)) {
+    normalizedLead = lead.replace(/^neither\b/, "no");
+  } else if (/^none\s+of\s+(?:the|these|those|its|their)\s+/.test(lead)) {
+    normalizedLead = lead.replace(/^none\s+of\s+(?:the|these|those|its|their)\b/, "no");
+  } else {
+    return false;
+  }
+  return hasSingleAuxiliaryClause(normalizedLead) &&
+    clauseIsDenial(normalizedLead) &&
+    parts.slice(1).every((part) => !determinerWord.test(clauseWords(part)[0] ?? "") && continuationHasNoFiniteVerb(part));
+};
 const negatedAuthoritySubject = (words: readonly string[], tailIndex: number) => {
   if (tailIndex < 0) return false;
   let clauseStart = 0;
@@ -66,15 +102,19 @@ const negatedAuthoritySubject = (words: readonly string[], tailIndex: number) =>
       break;
     }
   }
-  const match = negatedAuthoritySubjectTail.exec(words.slice(clauseStart, tailIndex + 1).join(" "));
-  if (match === null) return false;
-  const prefixWords = clauseWords(match[1]!);
-  if (prefixWords.length === 0) return true;
-  if (!/^(?:and|or|nor)$/.test(prefixWords.at(-1)!)) return false;
-  if (prefixWords.length === 1) return true;
-  const prior = prefixWords.slice(0, -1).join(" ");
-  return !/\b(?:that|false|untrue|denied|denies|deny|disputed|disputes)\b|\bnot\s+true\b/.test(prior) &&
-    clauseIsDenial(prior);
+  const clauseText = words.slice(clauseStart, tailIndex + 1).join(" ");
+  const match = negatedAuthoritySubjectTail.exec(clauseText);
+  if (match !== null) {
+    const prefixWords = clauseWords(match[1]!);
+    if (prefixWords.length === 0) return true;
+    if (!/^(?:and|or|nor)$/.test(prefixWords.at(-1)!)) return false;
+    if (prefixWords.length === 1) return true;
+    const prior = prefixWords.slice(0, -1).join(" ");
+    return !/\b(?:that|false|untrue|denied|denies|deny|disputed|disputes)\b|\bnot\s+true\b/.test(prior) &&
+      clauseIsDenial(prior);
+  }
+  const elliptical = ellipticalAuthoritySubjectTail.exec(clauseText);
+  return elliptical !== null && unreversedEllipticalDenial(elliptical[1]!);
 };
 
 const matchIsNegated = (clause: string, matchIndex: number) => {
@@ -312,11 +352,19 @@ const hasAuthorityClaim = (value: string) => {
   );
 };
 const hasRawProviderError = (value: string) =>
-  (/\b(?:provider|model|api|openai|nous)\b/i.test(value) &&
-    /\b(?:diagnostic|failure|failed|error|exception|stack|timeout|timed out|rate[ -]?limit(?:ed)?|status|https?|response(?:[ -]?body)?)\b/i.test(value)) ||
+  (/\b(?:provider|model|api|openai|anthropic|mistral|nous)\b/i.test(value) &&
+    /\b(?:diagnostic|failure|failed|error|exception|stack|timeout|timed out|rate[-_ ]?limit(?:ed|ing)?|response[ -]?body|(?:http\s+)?status(?:\s+code)?\s*[:=]?\s*[45]\d{2}(?!\s*\())\b/i.test(value)) ||
   /\b[a-z][a-z0-9_-]{2,}\s+(?:diagnostic|failure|failed|error|exception|timeout|timed out)\s*:/i.test(value) ||
-  /\b(?:error|errors|exception|failure|failures|failed|timeout|timeouts|timed out)\s*:\s*\S/i.test(value) ||
-  /\bhttps?\s+\d{3}\s*:/i.test(value);
+  /\b(?:error|errors|exception|failure|failures|failed|timeout|timeouts|timed out|stack)\s*:\s*\S/i.test(value) ||
+  /\b[A-Za-z0-9_]+(?:Error|Exception)\s*:\s*\S/.test(value) ||
+  /\bhttps?(?:\/\d(?:\.\d)?)?\s+(?:(?:status(?:\s+code)?\s*[:=]?\s*)?[45]\d{2}\b|\d{3}\s*:)/i.test(value) ||
+  /(?:["']|\b)(?:http[_-]?)?status(?:[_-]?code)?["']?\s*[:=]\s*["']?[45]\d{2}\b/i.test(value) ||
+  /\bstatus\s+code\s+[45]\d{2}\b/i.test(value) ||
+  /"(?:error|errors|exception|fault|traceback|stack(?:trace)?)"\s*:\s*\S/i.test(value) ||
+  /"(?:type|object)"\s*:\s*"error"/i.test(value) ||
+  /\brate[-_ ]?limit(?:ed|ing)?\b/i.test(value) ||
+  /\bstack\s*trace\b|\bTraceback\s+\(most\s+recent\s+call\s+last\)|\bFile\s+"[^"]+",\s+line\s+\d+\b/i.test(value) ||
+  /\bat\s+(?:async\s+)?[A-Za-z_$][\w$.<>]*\s+\([^()\n]+:\d+(?::\d+)?\)/.test(value);
 const hasHiddenLocalPath = (value: string) =>
   /\bfile:\/\/\//i.test(value) ||
   /(?:^|[\s("'])\/(?!\/)(?:[^/\s]+\/)+[^/\s]+/.test(value) ||
