@@ -337,10 +337,12 @@ describe("production specialist prompt registrations", () => {
       const artifact = await renderedArtifactForRunType(registration.runType);
       const material = productionSpecialistRendererMaterialFor(registration.runType);
       const baseInstruction = material.template.providerOutputInstructions[registration.runType];
-      const instruction = material.corpusPassages === undefined
-        ? baseInstruction
-        : `${baseInstruction}\n${material.corpusPassages.claimGuidance}`;
-      expect(material.corpusPassages === undefined).toBe(registration.runType !== "investigation-planner");
+      const instruction = registration.runType === "investigation-planner" && material.corpusPassages !== undefined
+        ? `${baseInstruction}\n${material.corpusPassages.claimGuidance}`
+        : baseInstruction;
+      expect(material.corpusPassages === undefined).toBe(
+        registration.runType !== "investigation-planner" && registration.runType !== "contradiction-finder"
+      );
       expect(extractRenderedOutputInstruction(artifact.text)).toBe(instruction);
       expect(artifact.text.trimEnd().endsWith(instruction)).toBe(true);
     }

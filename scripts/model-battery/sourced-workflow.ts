@@ -15,6 +15,7 @@ import {
   type OperationalContextPackProvider
 } from "../../packages/agent/src/operational-context-packs.js";
 import { registerTimelineDraftSummaryContextPack } from "../../packages/agent/src/sourced-investigation-context-packs.js";
+import { registerCorpusPassagesContextPack } from "../../packages/agent/src/investigative-specialist-tools.js";
 import {
   executeSourcedInvestigationWorkflow,
   type SourcedInvestigationArtifactStore
@@ -97,6 +98,7 @@ export async function prepareSourcedWorkflow(input: {
       omissions: ["No prior timeline item is in this review set."],
       emptyProof: { artifactHash: sha256(`empty-timeline:${slug}`), sourceEventIds: [emptyEvent] }
     });
+    registerCorpusPassagesContextPack(registry, { generatedAt });
   }
   const requirements = productionSpecialistPromptRegistrationFor(input.runType).contextRequirements
     .filter((requirement) => requirement.requirementMode === "always");

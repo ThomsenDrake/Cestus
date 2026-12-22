@@ -31,6 +31,7 @@ import {
   registerOperationalContextPackBuilders,
   type OperationalContextPackProvider
 } from "../src/operational-context-packs.js";
+import { registerCorpusPassagesContextPack } from "../src/investigative-specialist-tools.js";
 import {
   buildJurisdictionPackSummaryContextPack,
   buildPrrReadModelContextPack,
@@ -1633,6 +1634,7 @@ async function sourcedWorkflowAuthority(input: {
       }],
       omissions: []
     });
+    registerCorpusPassagesContextPack(registry, { generatedAt: sourcedGeneratedAt });
   }
 
   const scope: ProductionRunScope = includePrr

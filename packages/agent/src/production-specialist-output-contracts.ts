@@ -882,7 +882,24 @@ const contradictionFinderCandidatesOutputSchema = z.object({
     confidence: z.number().min(0).max(1), confidenceCaveat: shortSafeText("contradiction confidence caveat"), rationale: shortSafeText("contradiction rationale"),
     uncertaintyRefs: z.array(ref).max(24), alternativeExplanations: z.array(shortSafeText("alternative explanation")).min(1).max(12),
     requestedFollowupEvidence: z.array(shortSafeText("requested follow-up evidence")).min(1).max(24),
-    requiredReviewerAction: z.enum(["review", "request-evidence", "request-claim-link-review"])
+    requiredReviewerAction: z.enum(["review", "request-evidence", "request-claim-link-review"]),
+    passageCitations: z.array(z.object({
+      passageId: z.string().min(1).max(200).superRefine((value, ctx) => {
+        try {
+          assertAgentSecretSafeText(value, "contradiction passage identifier");
+        } catch {
+          ctx.addIssue({ code: "custom", message: "contradiction passage identifier must be secret-safe" });
+        }
+      }),
+      quote: z.string().min(1).max(2_000).superRefine((value, ctx) => {
+        try {
+          assertAgentSecretSafeText(value, "contradiction passage quote");
+        } catch {
+          ctx.addIssue({ code: "custom", message: "contradiction passage quote must be secret-safe" });
+        }
+      }),
+      startUtf16: z.number().int().nonnegative().optional()
+    }).strict()).max(16).default([])
   }).strict().superRefine((value, ctx) => {
     checkSourcedNarrative(value.rationale, "contradiction rationale", ctx, ["rationale"], value.assertionIds);
     checkSourcedNarrative(value.confidenceCaveat, "contradiction confidence caveat", ctx, ["confidenceCaveat"], value.assertionIds);

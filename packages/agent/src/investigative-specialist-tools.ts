@@ -11,7 +11,7 @@ import type { KnowledgeEvent } from "../../ontology/src/contracts.js";
 import { containsCredentialShapedEvidenceText } from "../../ontology/src/credential-text.js";
 import { modelInputWithheldEvidenceIds } from "../../ontology/src/model-input-restriction.js";
 import { matchSourceQuote } from "../../ontology/src/knowledge-grounding.js";
-import { registerContextPackPayloadParserAuthority, type AgentContextPackJsonValue, type ContextPackRef, type ContextPackRegistry } from "./context-packs.js";
+import { hashAgentContextPack, registerContextPackPayloadParserAuthority, type AgentContextPackJsonValue, type ContextPackDescriptor, type ContextPackRef, type ContextPackRegistry } from "./context-packs.js";
 import { assertAgentSecretSafeText, isAgentSecretSafeText } from "./secret-safety.js";
 import { investigationHarnessReadRequest } from "./investigation-harness.js";
 import { queryHelixPassages, readHelixExtractionRecords, toHelixQueryReport, type HelixPassageHit } from "../../ontology/src/helix-text-query.js";
@@ -692,6 +692,44 @@ export function planCorpusQueries(
   return Object.freeze({ exact, bm25 });
 }
 
+export interface CorpusPassagesContextPackRegistrarEvidence {
+  readonly descriptorHash: string;
+  readonly parserIdentity: "corpus-passages.v1";
+  readonly producerIdentity: "packages/agent/src/investigative-specialist-tools";
+  readonly registrationIdentity: string;
+}
+
+export const corpusPassagesContextPackDescriptor = Object.freeze({
+  contextPackId: corpusPassagesContextPackId,
+  version: 1,
+  label: "Corpus passages",
+  maxBytes: corpusPassagesPayloadBudgetBytes,
+  requiredProvenanceKinds: Object.freeze(["corpus"]),
+  redactionPolicy: "governance-filtered-untrusted-source-text",
+  sourceProjection: "helix-passages"
+} satisfies ContextPackDescriptor);
+
+const corpusPassagesRegisteredRegistries = new WeakMap<object, string>();
+
+export function lookupCorpusPassagesContextPackRegistrarEvidence(
+  registry: ContextPackRegistry,
+  contextPackId: string
+): CorpusPassagesContextPackRegistrarEvidence | undefined {
+  if (contextPackId !== corpusPassagesContextPackId) return undefined;
+  const registrationIdentity = corpusPassagesRegisteredRegistries.get(registry);
+  if (registrationIdentity === undefined) return undefined;
+  const descriptor = registry.getDescriptor(contextPackId);
+  if (descriptor === undefined) return undefined;
+  const expectedDescriptorHash = hashAgentContextPack(corpusPassagesContextPackDescriptor);
+  if (hashAgentContextPack(descriptor) !== expectedDescriptorHash) return undefined;
+  return Object.freeze({
+    descriptorHash: expectedDescriptorHash,
+    parserIdentity: "corpus-passages.v1",
+    producerIdentity: "packages/agent/src/investigative-specialist-tools",
+    registrationIdentity
+  });
+}
+
 export function registerCorpusPassagesContextPack(
   registry: ContextPackRegistry,
   input: {
@@ -715,15 +753,7 @@ export function registerCorpusPassagesContextPack(
   });
   registerContextPackPayloadParserAuthority(parser);
   registry.register({
-    descriptor: {
-      contextPackId: corpusPassagesContextPackId,
-      version: 1,
-      label: "Corpus passages",
-      maxBytes: corpusPassagesPayloadBudgetBytes,
-      requiredProvenanceKinds: ["corpus"],
-      redactionPolicy: "governance-filtered-untrusted-source-text",
-      sourceProjection: "helix-passages"
-    },
+    descriptor: corpusPassagesContextPackDescriptor,
     parsePayload: parser,
     build: async () => {
       const read = input.source === undefined
@@ -743,6 +773,11 @@ export function registerCorpusPassagesContextPack(
       };
     }
   });
+  corpusPassagesRegisteredRegistries.set(registry, hashAgentContextPack({
+    descriptorHash: hashAgentContextPack(corpusPassagesContextPackDescriptor),
+    generatedAt: input.generatedAt,
+    bound: input.source !== undefined
+  }));
 }
 
 export interface VerifiedCorpusClaim {
@@ -794,6 +829,67 @@ export function verifyCorpusClaims(
     }));
   }
   return Object.freeze({ claims: Object.freeze(verified), droppedClaimCount: claims.length - verified.length });
+}
+
+export interface VerifiedContradictionPassageCitation {
+  readonly passageId: string;
+  readonly evidenceId: string;
+  readonly contentHash: `sha256:${string}`;
+  readonly quote: string;
+  readonly startUtf16: number;
+  readonly endUtf16: number;
+}
+
+export interface VerifiedContradictionPassageCitations {
+  readonly citations: readonly VerifiedContradictionPassageCitation[];
+  readonly droppedCitationCount: number;
+}
+
+export function verifyContradictionPassageCitations(
+  citations: readonly {
+    readonly passageId: string;
+    readonly quote: string;
+    readonly startUtf16?: number | undefined;
+  }[],
+  corpus: CorpusPassagesPayload | undefined,
+  allowedEvidence?: ReadonlyMap<string, `sha256:${string}`>
+): VerifiedContradictionPassageCitations {
+  const verified: VerifiedContradictionPassageCitation[] = [];
+  const seen = new Set<string>();
+  for (const citation of citations) {
+    const passage = corpus?.status === "bound"
+      ? corpus.passages.find((candidate) => candidate.passageId === citation.passageId)
+      : undefined;
+    if (passage === undefined || sha256Text(passage.text) !== passage.textSha256) continue;
+    if (allowedEvidence !== undefined && allowedEvidence.get(passage.evidenceId) !== passage.contentHash) continue;
+    const matched = matchSourceQuote(
+      passage.text,
+      citation.quote,
+      citation.startUtf16 === undefined ? undefined : { startUtf16: citation.startUtf16, exactStart: true }
+    );
+    if (
+      matched === undefined ||
+      matched.quote !== citation.quote ||
+      passage.text.slice(matched.startUtf16, matched.endUtf16) !== citation.quote
+    ) {
+      continue;
+    }
+    const dedupeKey = `${passage.passageId}:${matched.startUtf16}:${matched.endUtf16}`;
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+    verified.push(Object.freeze({
+      passageId: passage.passageId,
+      evidenceId: passage.evidenceId,
+      contentHash: passage.contentHash as `sha256:${string}`,
+      quote: matched.quote,
+      startUtf16: matched.startUtf16,
+      endUtf16: matched.endUtf16
+    }));
+  }
+  return Object.freeze({
+    citations: Object.freeze(verified),
+    droppedCitationCount: citations.length - verified.length
+  });
 }
 
 function unboundCorpusPayload(): CorpusPassagesPayload {

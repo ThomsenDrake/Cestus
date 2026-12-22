@@ -7,6 +7,12 @@ import {
   type VerifiedResolvedContextPack
 } from "./context-packs.js";
 import { lookupInvestigativeContextPackRegistrarEvidence } from "./investigative-context-packs.js";
+import {
+  corpusPassagesFromPacks,
+  lookupCorpusPassagesContextPackRegistrarEvidence,
+  verifyContradictionPassageCitations,
+  type VerifiedContradictionPassageCitation
+} from "./investigative-specialist-tools.js";
 import { lookupOperationalContextPackRegistrarEvidence } from "./operational-context-packs.js";
 import { lookupPrrContextPackRegistrarEvidence } from "./prr-context-packs.js";
 import { lookupSourcedInvestigationContextPackRegistrarEvidence } from "./sourced-investigation-context-packs.js";
@@ -106,6 +112,12 @@ export interface SourcedTimelineArtifactItem {
   };
 }
 
+export interface ContradictionCitationAudit {
+  readonly offeredPassageCount: number;
+  readonly citedPassageCount: number;
+  readonly droppedCitationCount: number;
+}
+
 export interface ContradictionCandidateDossier {
   readonly schemaVersion: "contradiction-candidate-dossier.v1";
   readonly runId: string;
@@ -121,6 +133,7 @@ export interface ContradictionCandidateDossier {
     readonly publicationAllowed: false;
   };
   readonly candidates: readonly ContradictionCandidateArtifact[];
+  readonly citationAudit?: ContradictionCitationAudit;
   readonly contextPackRefs: readonly ContextPackRef[];
 }
 
@@ -134,6 +147,7 @@ export interface ContradictionCandidateArtifact {
   readonly timelineItems: readonly TimelineCitation[];
   readonly evidenceContentHashes: readonly ContentHash[];
   readonly contentHashRefs: readonly ContentHash[];
+  readonly passageCitations?: readonly VerifiedContradictionPassageCitation[];
   readonly category: string;
   readonly rationale: string;
   readonly confidence: number;
@@ -227,7 +241,14 @@ export async function executeSourcedInvestigationWorkflow(
   const rawOutput = await input.execution.invoke();
   const artifact = input.runType === "timeline-builder"
     ? buildTimelineArtifact(input, contextPackRefs, catalog, rawOutput)
-    : buildContradictionDossier(input, contextPackRefs, catalog, rawOutput);
+    : buildContradictionDossierFromContext({
+        runId: input.runId,
+        taskId: input.taskId,
+        ...(input.investigationId === undefined ? {} : { investigationId: input.investigationId }),
+        contextPacks,
+        rawOutput,
+        requirePassageCitations: false
+      });
   const artifactBytes = serializeSpecialistLocalArtifact(artifact);
   const artifactHash = hashBytes(artifactBytes);
   for (const pack of contextPacks) {
@@ -255,11 +276,17 @@ export async function executeSourcedInvestigationWorkflow(
         artifactHash,
         safeSummary: "Local contradiction candidates are advisory and ready for human review."
       });
+  const contradictionCitationAudit = artifact.schemaVersion === "contradiction-candidate-dossier.v1"
+    ? artifact.citationAudit
+    : undefined;
+  const contradictionSummary = contradictionCitationAudit === undefined
+    ? "A local contradiction-candidate dossier is ready for human review."
+    : `A local contradiction-candidate dossier is ready for human review. Passage citations: ${contradictionCitationAudit.citedPassageCount} cited, ${contradictionCitationAudit.droppedCitationCount} dropped because the quote or passage did not match.`;
   const handoffMaterial = buildSpecialistHandoffMaterial({
     status: "ready-for-review",
     safeSummary: input.runType === "timeline-builder"
       ? "A sourced local timeline is ready for human review."
-      : "A local contradiction-candidate dossier is ready for human review.",
+      : contradictionSummary,
     ...(input.investigationId === undefined ? {} : { investigationId: input.investigationId }),
     contextPackRefs,
     promptArtifactHash,
@@ -356,7 +383,8 @@ async function resolveAuthorityBoundContextPacks(
       lookupInvestigativeContextPackRegistrarEvidence(input.contextRegistry, contextPackId),
       lookupOperationalContextPackRegistrarEvidence(input.contextRegistry, contextPackId),
       lookupPrrContextPackRegistrarEvidence(input.contextRegistry, contextPackId),
-      lookupSourcedInvestigationContextPackRegistrarEvidence(input.contextRegistry, contextPackId)
+      lookupSourcedInvestigationContextPackRegistrarEvidence(input.contextRegistry, contextPackId),
+      lookupCorpusPassagesContextPackRegistrarEvidence(input.contextRegistry, contextPackId)
     ].filter((candidate) => candidate !== undefined);
     if (evidence.length !== 1) {
       throw new Error(`Sourced investigation context ${contextPackId} has no unique package-owned registrar authority.`);
@@ -580,16 +608,29 @@ function buildTimelineArtifact(
   }) as SourcedTimelineArtifact;
 }
 
-function buildContradictionDossier(
-  input: ExecuteSourcedInvestigationWorkflowInput,
-  contextPackRefs: readonly ContextPackRef[],
-  catalog: SourceCatalog,
-  rawOutput: unknown
+export interface BuildContradictionDossierFromContextInput {
+  readonly runId: string;
+  readonly taskId: string;
+  readonly investigationId?: string;
+  readonly contextPacks: readonly VerifiedResolvedContextPack[];
+  readonly rawOutput: unknown;
+  readonly requirePassageCitations?: boolean;
+  readonly withheldEvidenceIds?: ReadonlySet<string>;
+}
+
+export function buildContradictionDossierFromContext(
+  input: BuildContradictionDossierFromContextInput
 ): ContradictionCandidateDossier {
-  const envelope = validateProductionSpecialistProviderOutput({ runType: "contradiction-finder", value: rawOutput });
+  const contextPackRefs = Object.freeze(input.contextPacks.map((pack) => pack.ref));
+  const catalog = buildSourceCatalog(input.contextPacks);
+  const corpus = corpusPassagesFromPacks(input.contextPacks);
+  const envelope = validateProductionSpecialistProviderOutput({ runType: "contradiction-finder", value: input.rawOutput });
   if (envelope.runType !== "contradiction-finder") throw new Error("Contradiction output type is invalid.");
   const output: ContradictionFinderCandidatesOutput = envelope.value;
   const candidateIds = new Set<string>();
+  const offeredPassageCount = corpus?.status === "bound" ? corpus.passages.length : 0;
+  let citedPassageCount = 0;
+  let droppedCitationCount = 0;
   const candidates = output.candidates.map((candidate): ContradictionCandidateArtifact => {
     if (candidateIds.has(candidate.candidateId)) throw new Error("Contradiction candidate IDs must be stable and unique.");
     candidateIds.add(candidate.candidateId);
@@ -621,6 +662,15 @@ function buildContradictionDossier(
     ) {
       throw new Error("Every contradiction compared source requires exactly one matching typed citation binding.");
     }
+    if (
+      input.withheldEvidenceIds !== undefined &&
+      (
+        evidence.some((citation) => input.withheldEvidenceIds!.has(citation.evidenceId)) ||
+        assertions.some((citation) => input.withheldEvidenceIds!.has(citation.evidenceId))
+      )
+    ) {
+      throw new Error("Contradiction candidate cannot cite governance-withheld evidence.");
+    }
     const expectedEvidenceHashes = uniqueSorted(evidence.map((citation) => citation.contentHash));
     if (!sameStringSet(candidate.evidenceContentHashes, expectedEvidenceHashes)) {
       throw new Error("Contradiction evidence content hashes must exactly match cited evidence.");
@@ -630,6 +680,22 @@ function buildContradictionDossier(
     }
     if (candidate.alternativeExplanations.length === 0 || candidate.requestedFollowupEvidence.length === 0) {
       throw new Error("Contradiction candidates require alternative explanations and requested follow-up evidence.");
+    }
+    const allowedEvidence = new Map(evidence.map((citation) => [citation.evidenceId, citation.contentHash]));
+    const verifiedCitations = verifyContradictionPassageCitations(candidate.passageCitations, corpus, allowedEvidence);
+    citedPassageCount += verifiedCitations.citations.length;
+    droppedCitationCount += verifiedCitations.droppedCitationCount;
+    const enforceMultiDocQuotes = input.requirePassageCitations === true ||
+      (offeredPassageCount > 0 && candidate.passageCitations.length > 0);
+    if (enforceMultiDocQuotes) {
+      if (evidence.length < 2 || expectedEvidenceHashes.length < 2) {
+        throw new Error("Multi-document contradiction candidates require at least two distinct evidence items with distinct content hashes.");
+      }
+      const quotedEvidenceIds = new Set(verifiedCitations.citations.map((citation) => citation.evidenceId));
+      const quotedContentHashes = new Set(verifiedCitations.citations.map((citation) => citation.contentHash));
+      if (quotedEvidenceIds.size < 2 || quotedContentHashes.size < 2) {
+        throw new Error("Contradiction candidates require verified verbatim passage quotes from at least two distinct documents.");
+      }
     }
     return deepFreeze({
       candidateId: candidate.candidateId,
@@ -649,6 +715,7 @@ function buildContradictionDossier(
         ...prrEvents.flatMap((citation) => citation.contentHashes),
         ...timelineItems.flatMap((citation) => citation.artifactHashes)
       ]),
+      ...(verifiedCitations.citations.length === 0 ? {} : { passageCitations: verifiedCitations.citations }),
       category: candidate.category,
       rationale: candidate.rationale,
       confidence: candidate.confidence,
@@ -659,6 +726,13 @@ function buildContradictionDossier(
       requiredReviewerAction: candidate.requiredReviewerAction
     }) as ContradictionCandidateArtifact;
   });
+  const citationAudit = corpus?.status !== "bound" && offeredPassageCount === 0 && droppedCitationCount === 0
+    ? undefined
+    : Object.freeze({
+        offeredPassageCount,
+        citedPassageCount,
+        droppedCitationCount
+      });
   return deepFreeze({
     schemaVersion: "contradiction-candidate-dossier.v1",
     runId: input.runId,
@@ -674,6 +748,7 @@ function buildContradictionDossier(
       publicationAllowed: false
     },
     candidates,
+    ...(citationAudit === undefined ? {} : { citationAudit }),
     contextPackRefs
   }) as ContradictionCandidateDossier;
 }
