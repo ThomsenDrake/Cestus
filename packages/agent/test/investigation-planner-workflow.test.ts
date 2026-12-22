@@ -1670,6 +1670,37 @@ describe("investigation planner evidence engine", () => {
     }
   });
 
+  it("withholds individual embedded passages matching restricted segments in corpus-passages.v1 while keeping unrelated passages", async () => {
+    const ledger = new InMemoryEventLedger();
+    await appendPlannerEvidence(ledger, "ev_bundle", distinctEvidenceHash("ev_bundle"));
+    const withheldPassageA = "Northgate Annex confidential schedule note EMBED-ALPHA-01 covering restricted quarterly audit controls.";
+    const withheldPassageB = "Northgate Annex   confidential   schedule note EMBED-BRAVO-02\ncovering restricted quarterly audit controls.";
+    const allowedPassage = "Northgate Annex public municipal budget note CLEAN-CHARLIE-03 covering facility maintenance hours.";
+    const rows = [
+      passageRow("passage:ev_bundle:parse_001:0", "ev_bundle", withheldPassageA, distinctEvidenceHash("ev_bundle")),
+      passageRow("passage:ev_bundle:parse_001:1", "ev_bundle", withheldPassageB, distinctEvidenceHash("ev_bundle")),
+      passageRow("passage:ev_bundle:parse_001:2", "ev_bundle", allowedPassage, distinctEvidenceHash("ev_bundle"))
+    ];
+    const overrides = {
+      "evidence-summary.v1": { items: [{ evidenceId: "ev_bundle", ingestionEventId: "evt_planner_context_001", contentHash: distinctEvidenceHash("ev_bundle"), occurrenceIds: ["occurrence_ev_bundle"], safeNarrative: "Verified planning evidence." }] },
+      "accepted-graph-projection.v1": { items: { assertions: [], entities: [{ entityId: "objective_procurement_001" }, { entityId: "entity_facility_001", safeLabel: "Northgate Annex" }], relationships: [] } }
+    };
+    const registry = createPlannerContextPacks(false, false, (await ledger.readAll()).map((event) => event.id), {
+      client: createFixtureHelixReadClient(rows),
+      databaseName: "ws_local_corpus",
+      readEvents: async () => await ledger.readAll(),
+      readModelInputRestriction: async () => ({
+        withheldEvidenceIds: new Set<string>(),
+        isWithheldPassage: (text) => text.includes("EMBED-ALPHA-01") || text.includes("EMBED-BRAVO-02")
+      })
+    }, overrides);
+    const pack = await registry.buildResolved("corpus-passages.v1");
+    const payload = pack.payload as { passages: { evidenceId: string; text: string }[]; omitted: Record<string, number> };
+
+    expect(payload.passages.map((passage) => passage.text)).toEqual([allowedPassage]);
+    expect(payload.omitted.governance).toBe(2);
+  });
+
   it("drops credential-shaped passages before the pack and escapes prompt-control text inside passages", async () => {
     const ledger = new InMemoryEventLedger();
     await appendPlannerEvidence(ledger, "ev_planner_001");

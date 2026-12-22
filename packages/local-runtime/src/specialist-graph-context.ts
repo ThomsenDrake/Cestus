@@ -18,7 +18,12 @@ import type {
   CorpusPassageSearchHit,
   CorpusPassagesSource
 } from "../../agent/src/investigative-specialist-tools.js";
-import { mountedModelInputWithheldEvidence } from "./mounted-model-input-restriction.js";
+import {
+  createMountedModelInputRestrictionCache,
+  mountedModelInputRestriction,
+  type MountedModelInputRestriction,
+  type MountedModelInputRestrictionCache
+} from "./mounted-model-input-restriction.js";
 import { modelInputRestrictedEvidenceIds } from "../../ontology/src/model-input-restriction.js";
 
 const isSpecialistGraphTailEvent = (event: KnowledgeEvent) =>
@@ -83,17 +88,20 @@ async function eligibleSpecialistEvidence(
   policy: SpecialistEvidencePolicy,
   handle: { readonly mountedWorkspace?: { readonly paths: { readonly derivativeRoot: string } } },
   revalidate: () => Promise<void>,
-  precomputedWithheld?: ReadonlySet<string>
-): Promise<string[]> {
+  restrictionCache?: MountedModelInputRestrictionCache,
+  precomputedRestriction?: MountedModelInputRestriction
+): Promise<{ readonly evidenceIds: string[]; readonly restriction: MountedModelInputRestriction | undefined }> {
   const governance = buildGovernanceProjection(snapshot);
-  const withheld = precomputedWithheld !== undefined
-    ? precomputedWithheld
+  const restriction = precomputedRestriction !== undefined
+    ? precomputedRestriction
     : policy === modelInputPolicy
-      ? await mountedModelInputWithheldEvidence({
+      ? await mountedModelInputRestriction({
         events: snapshot, evidenceIds: evidence.map(({ evidenceId }) => evidenceId),
-        derivativeRoot: handle.mountedWorkspace?.paths.derivativeRoot, revalidate
+        derivativeRoot: handle.mountedWorkspace?.paths.derivativeRoot, revalidate,
+        ...(restrictionCache === undefined ? {} : { cache: restrictionCache })
       })
-      : modelInputRestrictedEvidenceIds(snapshot);
+      : undefined;
+  const withheld = restriction?.withheldEvidenceIds ?? modelInputRestrictedEvidenceIds(snapshot);
   const evidenceIds = evidence.filter(({ evidenceId }) => {
     const state = governance.evidenceGovernance.get(evidenceId);
     if (withheld.has(evidenceId) ||
@@ -106,7 +114,7 @@ async function eligibleSpecialistEvidence(
       !restrictedExportTags.some(tag => state?.currentTags.get(tag)?.status === "active");
   }).map(({ evidenceId }) => evidenceId);
   if (evidenceIds.length > 100) throw new Error("Specialist graph evidence scope exceeds its bound.");
-  return evidenceIds;
+  return { evidenceIds, restriction };
 }
 
 function mountedSpecialistReadScope(
@@ -175,12 +183,14 @@ type MountedCorpusPassageInput = MountedSpecialistReadInput & {
     };
   };
   readonly evidence: readonly { evidenceId: string; contentHash: ContentHash }[];
+  readonly restrictionCache?: MountedModelInputRestrictionCache;
 };
 
 export function createMountedCorpusPassageBatchSearch(input: MountedCorpusPassageInput & {
-  readonly readSnapshot?: () => Promise<{ readonly events: readonly KnowledgeEvent[]; readonly withheld?: ReadonlySet<string> }>;
+  readonly readSnapshot?: () => Promise<{ readonly events: readonly KnowledgeEvent[]; readonly restriction?: MountedModelInputRestriction }>;
 }): CorpusPassageBatchSearch {
   const extractionsAreCredentialFree = credentialFreeExtractionCheck(input.handle, input.revalidate);
+  const restrictionCache = input.restrictionCache ?? createMountedModelInputRestrictionCache();
   return async (queries) => {
     if (queries.length === 0) return [];
     const workspace = input.handle.mountedWorkspace;
@@ -190,8 +200,8 @@ export function createMountedCorpusPassageBatchSearch(input: MountedCorpusPassag
       ? { events: await input.handle.ledger.readAll() }
       : await input.readSnapshot();
     const events = snapshot.events;
-    const eligible = await eligibleSpecialistEvidence(
-      events, input.evidence, modelInputPolicy, input.handle, input.revalidate, snapshot.withheld
+    const { evidenceIds: eligible, restriction } = await eligibleSpecialistEvidence(
+      events, input.evidence, modelInputPolicy, input.handle, input.revalidate, restrictionCache, snapshot.restriction
     );
     const evidenceIds: string[] = [];
     for (const evidenceId of eligible) {
@@ -213,33 +223,84 @@ export function createMountedCorpusPassageBatchSearch(input: MountedCorpusPassag
       });
     }
     if (runnableQueries.length === 0) return queries.map(() => []);
-    const batchResults = await searchInvestigativePassagesBatch(
-      mountedSpecialistReadScope(input, workspace, events, evidenceIds, modelInputPolicy),
-      runnableQueries
-    );
-    const output: (readonly CorpusPassageSearchHit[])[] = queries.map(() => []);
-    for (let resultIndex = 0; resultIndex < batchResults.length; resultIndex += 1) {
-      const queryIndex = runnableIndices[resultIndex]!;
-      output[queryIndex] = batchResults[resultIndex]!.hits.map(hit => {
+    const readScope = mountedSpecialistReadScope(input, workspace, events, evidenceIds, modelInputPolicy);
+    const batchResults = await searchInvestigativePassagesBatch(readScope, runnableQueries);
+    const mapHits = (hits: readonly Awaited<ReturnType<typeof searchInvestigativePassagesBatch>>[number]["hits"][number][], maxClean: number): readonly CorpusPassageSearchHit[] => {
+      const mapped: CorpusPassageSearchHit[] = [];
+      let cleanCount = 0;
+      for (const hit of hits) {
         if (!evidenceIdSet.has(hit.evidenceId) || selected.get(hit.evidenceId) !== hit.contentHash)
           throw new Error("Specialist graph result is outside its exact evidence scope.");
+        if (restriction?.isWithheldPassage(hit.quote) === true) {
+          mapped.push({
+            passageId: hit.passageId,
+            evidenceId: hit.evidenceId,
+            contentHash: hit.contentHash,
+            text: "",
+            score: hit.score,
+            governanceWithheld: true
+          });
+          continue;
+        }
+        if (cleanCount >= maxClean) continue;
+        cleanCount += 1;
         const locator = JSON.stringify(hit.locator);
-        return {
+        mapped.push({
           passageId: hit.passageId,
           evidenceId: hit.evidenceId,
           contentHash: hit.contentHash,
           text: hit.quote,
           ...(locator.length <= 500 ? { locator } : {}),
           score: hit.score
-        };
-      });
+        });
+      }
+      return mapped;
+    };
+    const output: (readonly CorpusPassageSearchHit[])[] = queries.map(() => []);
+    const topUpResultIndices: number[] = [];
+    const topUpQueries: { readonly text: string; readonly evidenceId?: string; readonly limit: number }[] = [];
+    for (let resultIndex = 0; resultIndex < batchResults.length; resultIndex += 1) {
+      const queryIndex = runnableIndices[resultIndex]!;
+      const query = runnableQueries[resultIndex]!;
+      const result = batchResults[resultIndex]!;
+      const mapped = mapHits(result.hits, query.limit);
+      output[queryIndex] = mapped;
+      const withheldCount = mapped.filter(hit => hit.governanceWithheld === true).length;
+      if (withheldCount > 0 && result.truncated && query.limit < 50) {
+        topUpResultIndices.push(resultIndex);
+        topUpQueries.push({
+          ...query,
+          limit: Math.min(50, query.limit + withheldCount * 2)
+        });
+      }
+    }
+    if (topUpQueries.length > 0) {
+      const topUpResults = await searchInvestigativePassagesBatch(readScope, topUpQueries);
+      for (let index = 0; index < topUpResults.length; index += 1) {
+        const resultIndex = topUpResultIndices[index]!;
+        const queryIndex = runnableIndices[resultIndex]!;
+        const originalLimit = runnableQueries[resultIndex]!.limit;
+        output[queryIndex] = mapHits(topUpResults[index]!.hits, originalLimit);
+      }
     }
     return output;
   };
 }
 
 export function createMountedCorpusPassagesSource(input: MountedCorpusPassageInput): CorpusPassagesSource {
-  let activeBuild: { readonly events: readonly KnowledgeEvent[]; withheld?: ReadonlySet<string> } | undefined;
+  let activeBuild: { readonly events: readonly KnowledgeEvent[]; restriction?: MountedModelInputRestriction } | undefined;
+  const restrictionCache = input.restrictionCache ?? createMountedModelInputRestrictionCache();
+  const readRestriction = async (events: readonly KnowledgeEvent[], evidenceIds: readonly string[]) => {
+    const restriction = await mountedModelInputRestriction({
+      events,
+      evidenceIds,
+      derivativeRoot: input.handle.mountedWorkspace?.paths.derivativeRoot,
+      revalidate: input.revalidate,
+      cache: restrictionCache
+    });
+    if (activeBuild?.events === events) activeBuild.restriction = restriction;
+    return restriction;
+  };
   return {
     readEvents: async () => {
       await input.revalidate();
@@ -247,18 +308,11 @@ export function createMountedCorpusPassagesSource(input: MountedCorpusPassageInp
       activeBuild = { events };
       return events;
     },
-    readWithheldEvidenceIds: async (events, evidenceIds) => {
-      const withheld = await mountedModelInputWithheldEvidence({
-        events,
-        evidenceIds,
-        derivativeRoot: input.handle.mountedWorkspace?.paths.derivativeRoot,
-        revalidate: input.revalidate
-      });
-      if (activeBuild?.events === events) activeBuild.withheld = withheld;
-      return withheld;
-    },
+    readModelInputRestriction: readRestriction,
+    readWithheldEvidenceIds: async (events, evidenceIds) => (await readRestriction(events, evidenceIds)).withheldEvidenceIds,
     searchPassagesBatch: createMountedCorpusPassageBatchSearch({
       ...input,
+      restrictionCache,
       readSnapshot: async () => activeBuild ?? { events: await input.handle.ledger.readAll() }
     })
   };
@@ -285,6 +339,7 @@ export async function readMountedSpecialistGraph(input: {
   readonly modelInput?: boolean;
   readonly searchText: string;
   readonly runType?: string | undefined;
+  readonly restrictionCache?: MountedModelInputRestrictionCache;
 }): Promise<MountedSpecialistGraphContext> {
   const workspace = input.handle.mountedWorkspace;
   if (!workspace) throw new Error("Specialist graph requires a mounted workspace.");
@@ -300,7 +355,10 @@ export async function readMountedSpecialistGraph(input: {
   const policy: SpecialistEvidencePolicy = input.planner || input.modelInput === true
     ? modelInputPolicy
     : Object.freeze({ exportableOnly: input.exportableOnly, includeRedactionRequired: false });
-  const eligible = await eligibleSpecialistEvidence(events, input.evidence, policy, input.handle, input.revalidate);
+  const { evidenceIds: eligible, restriction } = await eligibleSpecialistEvidence(
+    events, input.evidence, policy, input.handle, input.revalidate, input.restrictionCache
+  );
+  const withheldPassage = (text: string | undefined) => text !== undefined && restriction?.isWithheldPassage(text) === true;
   const evidenceIds: string[] = [];
   if (policy === modelInputPolicy) {
     const extractionsAreCredentialFree = credentialFreeExtractionCheck(input.handle, input.revalidate);
@@ -365,6 +423,7 @@ export async function readMountedSpecialistGraph(input: {
     const sources = hit.sources;
     const sourceEventIds = sources.flatMap(source => source.sourceEventIds);
     for (const source of sources) {
+      if (withheldPassage(source.quote)) continue;
       record(source.evidenceId, source.contentHash, JSON.stringify({
         kind: hit.kind, value: source.value, agency: source.agency, locator: source.locator,
         quote: source.quote, evidenceId: source.evidenceId, contentHash: source.contentHash,
@@ -373,6 +432,7 @@ export async function readMountedSpecialistGraph(input: {
     }
   }
   for (const review of bridges.reviews) {
+    if (withheldPassage(review.left.quote) || withheldPassage(review.right.quote)) continue;
     const sourceEventIds = [...review.left.sourceEventIds, ...review.right.sourceEventIds];
     const cited = (source: typeof review.left) => ({
       agency: source.agency, evidenceId: source.evidenceId, contentHash: source.contentHash,
@@ -389,7 +449,16 @@ export async function readMountedSpecialistGraph(input: {
     await scope.blobStore.get(gap.contentHash);
     record(gap.evidenceId, gap.contentHash, "The graph has no grounded date for this document; review the source before drawing conclusions.", [gap.sourceEventId], true);
   }
-  for (const passage of passages.hits)
+  let allowedPassages = passages.hits.filter(passage => !withheldPassage(passage.quote));
+  if (restriction !== undefined && passages.truncated && allowedPassages.length < passages.hits.length) {
+    const withheldCount = passages.hits.length - allowedPassages.length;
+    const expanded = await tools.helix_search_passages({
+      text: input.searchText,
+      limit: Math.min(50, 8 + withheldCount * 2)
+    });
+    allowedPassages = expanded.hits.filter(passage => !withheldPassage(passage.quote)).slice(0, 8);
+  }
+  for (const passage of allowedPassages)
     record(passage.evidenceId, passage.contentHash, JSON.stringify(passage), passage.sourceEventIds);
   const dateRows = neighborhood.flatMap(({ result }) => result.layers[1] ?? []);
   const dates: MountedSpecialistGraphContext["dates"][number][] = [];
@@ -409,7 +478,7 @@ export async function readMountedSpecialistGraph(input: {
     const { date, role } = row.properties;
     const proposal = sourceEventIds.map(id => eventsById.get(id)).find(event => event?.type === "knowledge.proposed");
     if (!evidenceId || !contentHash || typeof date !== "string" || typeof role !== "string" || !row.quote ||
-        proposal?.type !== "knowledge.proposed") continue;
+        withheldPassage(row.quote) || proposal?.type !== "knowledge.proposed") continue;
     const { assertionId, occurredTime, publicationTime } = proposal.payload;
     record(evidenceId, contentHash, JSON.stringify(row), sourceEventIds);
     const source = { evidenceId, contentHash };
@@ -451,6 +520,7 @@ export async function readMountedSpecialistGraph(input: {
   }
   for (const { kind, result } of documentary) {
     for (const gap of result.gaps) {
+      if ("quote" in gap && typeof gap.quote === "string" && withheldPassage(gap.quote)) continue;
       record(gap.evidenceId, gap.contentHash, JSON.stringify({ kind, ...gap }),
         "sourceEventIds" in gap ? gap.sourceEventIds as readonly string[] : [gap.sourceEventId]);
       findings.get(gap.evidenceId)!.documentaryGaps.add(kind);
@@ -466,7 +536,7 @@ export async function readMountedSpecialistGraph(input: {
         [...comparison.before.sourceEventIds, ...comparison.after.sourceEventIds]);
   }
   await scope.authorizeLocalRead(await scope.readEvents());
-  return { assertCurrent, dates, incompleteDateEvidenceIds, boundedDateEvidenceIds, comparisons, passageHitCount: passages.hits.length, findings: new Map([...findings].map(([id, finding]) => [id, Object.freeze({
+  return { assertCurrent, dates, incompleteDateEvidenceIds, boundedDateEvidenceIds, comparisons, passageHitCount: allowedPassages.length, findings: new Map([...findings].map(([id, finding]) => [id, Object.freeze({
     narrative: [...finding.messages].sort().join(" "),
     sourceEventIds: Object.freeze([...finding.sourceEventIds].sort()),
     missingGroundedDate: finding.missingGroundedDate,

@@ -35,10 +35,16 @@ and contradiction runs.
 - Specialist model inputs never include tombstoned or quarantined evidence,
   evidence tagged `credential_risk`, or credential-shaped text. This is decided
   by content as well as by evidence ID: any other evidence whose source bytes,
-  or whose extracted text, exactly match such evidence is withheld too. Such
-  evidence is dropped, or its source text is replaced with a withheld marker,
-  and the run carries on. The secret scan stays on every rendered production
-  prompt.
+  or whose whitespace-normalized full extracted text, match such evidence, or
+  whose distinct non-trivial whitespace-normalized passages/segments (at least
+  40 normalized characters) overlap at least 50% with restricted extractions,
+  is withheld too. Individual passages matching a restricted non-trivial
+  segment (at least 40 normalized characters) or restricted full extracted text
+  are also withheld even when embedded in a larger unrestricted document. If a
+  restricted evidence extraction is unreadable or unparseable, model input
+  fails closed. Such evidence or passages are dropped, or their source text is
+  replaced with a withheld marker, and the run carries on. The secret scan
+  stays on every rendered production prompt.
 - Cloud planner and PRR advice sends need no per-send human approval. This
   standing decision is the authorization for those sends. Each send is first
   recorded in the append-only ledger as `agent.model-invocation.requested`, with
