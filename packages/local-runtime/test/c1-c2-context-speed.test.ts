@@ -20,6 +20,7 @@ import {
   registerCorpusPassagesContextPack
 } from "../../agent/src/investigative-specialist-tools.js";
 import { FileBlobStore } from "../../ontology/src/blob-store.js";
+import type { KnowledgeEvent } from "../../ontology/src/contracts.js";
 import { InMemoryEventLedger } from "../../ontology/src/event-ledger.js";
 import { extractionMediaType, localExtractorIdentity } from "../../ontology/src/extraction-contracts.js";
 import { buildGovernanceProjection } from "../../ontology/src/governance-projection.js";
@@ -758,5 +759,192 @@ describe("C1 + C2 specialist context-build speed and security invariants", () =>
     expect(afterRestriction.withheldEvidenceIds.has("ev_fence_01")).toBe(true);
     expect(hasNewModelInputRestrictionConflict(beforeRestriction, afterRestriction, ["ev_fence_01"])).toBe(true);
     expect(revalidateCalls).toBeLessThanOrEqual(4);
+  });
+
+  it("keeps live-anchored corpus search passing during approval resume while a historical prefix snapshot fails closed", async () => {
+    const rootDir = mkdtempSync(join(tmpdir(), "cestus-c2-resume-"));
+    tempDirs.push(rootDir);
+    const workspaceId = "ws_synth_c2_resume";
+    const created = createPortableWorkspace({
+      rootDir,
+      workspaceId,
+      label: "Synthetic C2 Resume",
+      createdBy: operator.id
+    });
+    const blobStore = new FileBlobStore(created.paths.blobRoot);
+    const derivativeStore = new FileBlobStore(created.paths.derivativeRoot);
+    const ledger = new InMemoryEventLedger();
+
+    const memoText = "Synthetic planner resume memo covering county contract reconciliation.";
+    const storedSource = await blobStore.put(Buffer.from(memoText));
+    const ingestEvent = await ledger.append({
+      type: "evidence.ingested",
+      version: 1,
+      streamId: "evidence_ev_resume_01",
+      context: {
+        actor: { id: "actor_ingest", kind: "system", label: "Ingestion" },
+        occurredAt,
+        correlationId: "corr_resume_ing",
+        coreVersion: "0.1.0",
+        packVersions: { core: "0.1.0" }
+      },
+      payload: {
+        evidenceId: "ev_resume_01",
+        source: { kind: "file", label: "resume-memo.txt" },
+        contentHash: storedSource.contentHash,
+        mediaType: "text/plain",
+        sizeBytes: Buffer.byteLength(memoText)
+      }
+    });
+    const storedExtraction = await derivativeStore.put(Buffer.from(JSON.stringify({
+      schemaVersion: "evidence-extraction.v1",
+      extractionId: "parse_resume_01",
+      evidenceId: "ev_resume_01",
+      sourceContentHash: storedSource.contentHash,
+      extractor: localExtractorIdentity,
+      format: "text",
+      text: memoText,
+      passages: [{ locator: { kind: "text", block: 1, start: 0, end: memoText.length }, text: memoText }]
+    })));
+    const parseEvent = await ledger.append({
+      type: "ingestion.parse.completed",
+      version: 1,
+      streamId: "parse_resume_01",
+      context: {
+        actor: { id: "actor_ingest", kind: "system", label: "Ingestion" },
+        occurredAt,
+        correlationId: "corr_resume_parse",
+        coreVersion: "0.1.0",
+        packVersions: { core: "0.1.0" }
+      },
+      payload: {
+        sourceCollectionId: "src_resume",
+        importBatchId: "imp_resume",
+        evidenceId: "ev_resume_01",
+        parseJobId: "parse_resume_01",
+        lane: "local",
+        parser: localExtractorIdentity,
+        outputHash: storedExtraction.contentHash,
+        outputMediaType: extractionMediaType,
+        completedAt: occurredAt
+      }
+    });
+
+    const historicalPrefix = await ledger.readAll();
+    const { revision, lastEventId, logDigest } = ledgerWatermarkFromEvents(historicalPrefix);
+
+    await ledger.append({
+      type: "agent.tool.requested",
+      version: 1,
+      streamId: "agent_tool_request_toolreq_advisory_transfer_run_resume_01",
+      context: {
+        actor: { id: "agent_default", kind: "agent", label: "Cestus Agent" },
+        occurredAt,
+        correlationId: "corr_resume_req",
+        coreVersion: "0.1.0",
+        packVersions: { core: "0.1.0" }
+      },
+      payload: {
+        runId: "run_resume_01",
+        toolRequestId: "toolreq_advisory_transfer_run_resume_01",
+        toolId: "cestus.provider.byte-transfer",
+        toolVersion: "1.0.0",
+        requestedBy: "agent_default",
+        sideEffectClass: "external-byte-transfer",
+        requiredApprovalClass: "provider-byte-transfer",
+        previewHash: storedSource.contentHash,
+        scope: "ev_resume_01",
+        estimatedEffect: "Synthetic pending transfer approval"
+      }
+    });
+
+    const liveEvents = await ledger.readAll();
+    const watermarkResponse = {
+      nodes: [{
+        $label: WATERMARK_NODE_LABEL,
+        _db: workspaceId,
+        stableKey: "watermark:resume",
+        revision,
+        lastAuthorityId: lastEventId,
+        logDigest,
+        sourceId: workspaceId,
+        sourceEventId: lastEventId,
+        authorityId: lastEventId
+      }]
+    };
+    const markerResponse = {
+      marker: [{
+        $label: investigativeProjectionLabel,
+        _db: workspaceId,
+        stableKey: investigativeProjectionKey,
+        sourceId: workspaceId,
+        sourceEventId: historicalPrefix[0]!.id,
+        authorityId: historicalPrefix[0]!.id
+      }]
+    };
+    const passageRow = {
+      $id: "1",
+      $label: "Passage",
+      $score: 4.5,
+      _db: workspaceId,
+      stableKey: "passage:ev_resume_01:parse_resume_01:0",
+      sourceId: "ev_resume_01",
+      evidenceId: "ev_resume_01",
+      extractionId: "parse_resume_01",
+      extractionContentHash: storedExtraction.contentHash,
+      authorityId: parseEvent.id,
+      passageIndex: 0,
+      contentHash: storedSource.contentHash,
+      locator: JSON.stringify({ kind: "text", block: 1, start: 0, end: memoText.length }),
+      text: memoText
+    };
+    const client: HelixReadClient = {
+      async executeRead<R>(batch: ReadBatch): Promise<R> {
+        const json = batch.toQueryJson();
+        if (json.includes(WATERMARK_NODE_LABEL)) return watermarkResponse as R;
+        if (json.includes(investigativeProjectionLabel)) return markerResponse as R;
+        const parsed = JSON.parse(json) as {
+          query?: { read?: { entries?: Array<{ query?: { name?: string; root?: unknown } }> } };
+        };
+        const out: Record<string, unknown[]> = {};
+        for (const entry of parsed.query?.read?.entries ?? []) {
+          const name = entry.query?.name ?? "passages";
+          out[name] = findTextSearch(entry.query?.root) ? [passageRow] : [];
+        }
+        return out as R;
+      }
+    };
+
+    const runWithSnapshot = async (snapshotEvents: readonly KnowledgeEvent[]) => {
+      const snapshot: MountedContextBuildReadSnapshot = {
+        events: snapshotEvents,
+        governance: buildGovernanceProjection(snapshotEvents),
+        restrictionCache: createMountedModelInputRestrictionCache(),
+        readSourceArtifact: async (hash) => blobStore.get(hash)
+      };
+      const source = createMountedCorpusPassagesSource({
+        graph: { client, databaseName: workspaceId },
+        handle: {
+          ledger,
+          mountedWorkspace: { workspaceId, paths: { derivativeRoot: created.paths.derivativeRoot } }
+        },
+        evidence: [{ evidenceId: "ev_resume_01", contentHash: storedSource.contentHash }],
+        revalidate: async () => undefined,
+        readSourceArtifact: snapshot.readSourceArtifact,
+        contextBuildSnapshot: snapshot
+      });
+      await source.readEvents();
+      if (!("searchPassagesBatch" in source)) throw new Error("expected searchPassagesBatch");
+      return await source.searchPassagesBatch([{ text: "contract reconciliation", evidenceId: "ev_resume_01", limit: 2 }]);
+    };
+
+    await expect(runWithSnapshot(historicalPrefix)).rejects.toThrow("Specialist graph source revision changed.");
+    const resumedHits = await runWithSnapshot(liveEvents);
+    expect(resumedHits[0]).toMatchObject([{
+      passageId: "passage:ev_resume_01:parse_resume_01:0",
+      evidenceId: "ev_resume_01",
+      text: memoText
+    }]);
+    expect(ingestEvent.id).toBeTruthy();
   });
 });

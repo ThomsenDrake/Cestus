@@ -2666,6 +2666,27 @@ async function runMountedAdvisoryTaskInternal(
     currentPlannerRestriction,
     onlyAgentTailSince(eventsBeforeRun, contextEvents) ? preRunSnapshot.governance : undefined
   );
+  const corpusPlannerRestriction = contextEvents === currentEvents
+    ? currentPlannerRestriction
+    : (input.runType === "investigation-planner"
+      ? (initialRestriction !== undefined && onlyAgentTailSince(eventsBeforeRun, currentEvents)
+        ? initialRestriction
+        : await mountedModelInputRestriction(
+            input.handle,
+            currentEvents,
+            evidence.map((binding) => binding.evidenceId),
+            restrictionCache
+          ))
+      : undefined);
+  const corpusContextBuildSnapshot = contextEvents === currentEvents
+    ? contextBuildSnapshot
+    : buildContextReadSnapshot(
+        authority,
+        currentEvents,
+        restrictionCache,
+        corpusPlannerRestriction,
+        onlyAgentTailSince(eventsBeforeRun, currentEvents) ? preRunSnapshot.governance : undefined
+      );
   const preparedSourceSegments = new Set<string>();
   const contextRegistry = createMountedEvidenceTriageContextRegistry({
     authority,
@@ -2692,7 +2713,7 @@ async function runMountedAdvisoryTaskInternal(
         revalidate: authority.revalidate,
         readSourceArtifact: authority.readSourceArtifact,
         restrictionCache,
-        contextBuildSnapshot
+        contextBuildSnapshot: corpusContextBuildSnapshot
       })
     });
     if (priorTimelineDraft === undefined) {

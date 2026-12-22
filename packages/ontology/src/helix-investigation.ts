@@ -1,8 +1,9 @@
 import { g, NodeRef, Order, Predicate, readBatch, sub, type ReadBatch, type Traversal } from "@helix-db/helix-db";
 import { isDeepStrictEqual } from "node:util";
 import {
-  HELIX_TEXT_SEARCH_LIMIT, isValidContentHash, searchNodeTextIndexBatch, sha256ContentHash, storedNodesFromReadRows,
-  type ContentHash, type HelixReadClient, type NodeTextSearchQuery, type RankedTextHit, type StoredHelixNode
+  HELIX_TEXT_SEARCH_LIMIT, helixTextQueryTokens, helixTextTokens, isValidContentHash, searchNodeTextIndexBatch,
+  sha256ContentHash, storedNodesFromReadRows, type ContentHash, type HelixReadClient, type NodeTextSearchQuery,
+  type RankedTextHit, type StoredHelixNode
 } from "../../helix-contrib/src/index.js";
 import type { KnowledgeEvent } from "./contracts.js";
 import { containsCredentialShapedEvidenceText } from "./evidence-service.js";
@@ -472,49 +473,11 @@ export async function searchInvestigativePassagesBatch(
       return kept;
     };
 
-    const initialBatches = await runChunkedTextSearchBatches(
-      scope.client,
-      scope.databaseName,
-      planned.map((entry) => ({ text: entry.query.text, k: entry.initialK }))
-    );
-
-    const rawByPlannedIndex: (readonly RankedTextHit[])[] = [...initialBatches];
-    const finalKByPlannedIndex: number[] = planned.map((entry) => entry.initialK);
-    const inScopeByPlannedIndex: RankedTextHit[][] = planned.map((entry, plannedIndex) =>
-      filterInScope(rawByPlannedIndex[plannedIndex]!, entry.initialK, entry.candidateExtractionSet)
-    );
-
-    const retryPlannedIndices: number[] = [];
-    for (let plannedIndex = 0; plannedIndex < planned.length; plannedIndex += 1) {
-      const entry = planned[plannedIndex]!;
-      const raw = rawByPlannedIndex[plannedIndex]!;
-      const inScope = inScopeByPlannedIndex[plannedIndex]!;
-      if (inScope.length <= entry.query.limit && raw.length >= entry.initialK && entry.initialK < HELIX_TEXT_SEARCH_LIMIT) {
-        retryPlannedIndices.push(plannedIndex);
-      }
-    }
-    if (retryPlannedIndices.length > 0) {
-      const retryBatches = await runChunkedTextSearchBatches(
-        scope.client,
-        scope.databaseName,
-        retryPlannedIndices.map((plannedIndex) => ({ text: planned[plannedIndex]!.query.text, k: HELIX_TEXT_SEARCH_LIMIT }))
-      );
-      for (let retryOffset = 0; retryOffset < retryPlannedIndices.length; retryOffset += 1) {
-        const plannedIndex = retryPlannedIndices[retryOffset]!;
-        const entry = planned[plannedIndex]!;
-        const retryRaw = retryBatches[retryOffset]!;
-        rawByPlannedIndex[plannedIndex] = retryRaw;
-        finalKByPlannedIndex[plannedIndex] = HELIX_TEXT_SEARCH_LIMIT;
-        inScopeByPlannedIndex[plannedIndex] = filterInScope(retryRaw, HELIX_TEXT_SEARCH_LIMIT, entry.candidateExtractionSet);
-      }
-    }
-
     const skipCredential = scope.skipCredentialShapedExtractions === true;
-    for (let plannedIndex = 0; plannedIndex < planned.length; plannedIndex += 1) {
-      const { index, query } = planned[plannedIndex]!;
-      const inScope = inScopeByPlannedIndex[plannedIndex]!;
-      const raw = rawByPlannedIndex[plannedIndex]!;
-      const finalK = finalKByPlannedIndex[plannedIndex]!;
+    const verifyRankedHits = async (
+      query: typeof normalized[number],
+      inScope: readonly RankedTextHit[]
+    ): Promise<{ readonly hits: InvestigativePassageHit[]; readonly omitted: boolean }> => {
       const hits: InvestigativePassageHit[] = [];
       let omitted = false;
       for (const { node, score } of inScope) {
@@ -558,9 +521,162 @@ export async function searchInvestigativePassagesBatch(
           quote: passage.text, locator: structuredClone(passage.locator), sourceEventIds: [original.id, extraction.id]
         });
       }
+      return { hits, omitted };
+    };
+
+    const recoverSaturatedCanonicalHits = async (
+      query: typeof normalized[number],
+      candidateEvidenceIds: readonly string[],
+      existingHits: readonly InvestigativePassageHit[]
+    ): Promise<{ readonly hits: InvestigativePassageHit[]; readonly omitted: boolean }> => {
+      const queryTokens = helixTextQueryTokens(query.text);
+      if (queryTokens.length === 0) return { hits: [...existingHits], omitted: false };
+      const queryTokenSet = new Set(queryTokens);
+      const seenPassageIds = new Set(existingHits.map((hit) => hit.passageId));
+      const fallbackCandidates: Array<{ readonly hit: InvestigativePassageHit; readonly fallbackScore: number }> = [];
+      let omitted = false;
+      for (const evidenceId of candidateEvidenceIds) {
+        const original = originals.get(evidenceId);
+        const extraction = latest.get(evidenceId);
+        if (!original || !extraction || extraction.payload.outputMediaType !== extractionMediaType) continue;
+        const contentHash = original.payload.contentHash;
+        const extractionContentHash = extraction.payload.outputHash;
+        if (!isValidContentHash(contentHash) || !isValidContentHash(extractionContentHash)) continue;
+        const [sourceOk, canonical] = await Promise.all([
+          reads.sourceMatches(contentHash), reads.extraction(extractionContentHash)
+        ]);
+        if (!sourceOk) throw new Error("Helix passage bytes do not match canonical hashes.");
+        const { artifact, textHasCredential } = canonical;
+        const extractionId = extraction.payload.parseJobId;
+        if (artifact.evidenceId !== evidenceId || artifact.extractionId !== extractionId ||
+            artifact.sourceContentHash !== contentHash)
+          throw new Error("Helix passage does not match a safe canonical passage.");
+        if (textHasCredential && skipCredential) continue;
+        for (let passageIndex = 0; passageIndex < artifact.passages.length; passageIndex += 1) {
+          const passage = artifact.passages[passageIndex]!;
+          const passageId = helixPassageStableKey(evidenceId, extractionId, passageIndex);
+          if (seenPassageIds.has(passageId)) continue;
+          const passageTokens = helixTextTokens(passage.text);
+          if (passageTokens.length === 0) continue;
+          const matchedDistinct = new Set<string>();
+          let matchedTotal = 0;
+          for (const token of passageTokens) {
+            if (queryTokenSet.has(token)) {
+              matchedDistinct.add(token);
+              matchedTotal += 1;
+            }
+          }
+          if (matchedDistinct.size === 0) continue;
+          if (textHasCredential || containsCredentialShapedEvidenceText(passage.text)) {
+            if (skipCredential) continue;
+            throw new Error("Helix passage does not match a safe canonical passage.");
+          }
+          if (passage.text.length > 2_000) {
+            omitted = true;
+            continue;
+          }
+          const fallbackScore = matchedDistinct.size + matchedTotal / (passageTokens.length + 10);
+          fallbackCandidates.push({
+            fallbackScore,
+            hit: {
+              passageId,
+              score: fallbackScore,
+              evidenceId,
+              contentHash,
+              extractionId,
+              quote: passage.text,
+              locator: structuredClone(passage.locator),
+              sourceEventIds: [original.id, extraction.id]
+            }
+          });
+        }
+      }
+      fallbackCandidates.sort((left, right) =>
+        right.fallbackScore - left.fallbackScore || left.hit.passageId.localeCompare(right.hit.passageId)
+      );
+      const minExistingScore = existingHits.length > 0
+        ? Math.min(...existingHits.map((hit) => hit.score))
+        : undefined;
+      const maxFallbackScore = fallbackCandidates.length > 0 ? fallbackCandidates[0]!.fallbackScore : 1;
+      const merged = [...existingHits];
+      for (const candidate of fallbackCandidates) {
+        if (merged.length === query.limit) {
+          omitted = true;
+          break;
+        }
+        const scaledScore = minExistingScore !== undefined && minExistingScore > 0
+          ? (minExistingScore * 0.5) * (candidate.fallbackScore / Math.max(maxFallbackScore, 1))
+          : candidate.fallbackScore;
+        merged.push({ ...candidate.hit, score: scaledScore > 0 ? scaledScore : 1e-6 });
+      }
+      return { hits: merged, omitted };
+    };
+
+    const initialBatches = await runChunkedTextSearchBatches(
+      scope.client,
+      scope.databaseName,
+      planned.map((entry) => ({ text: entry.query.text, k: entry.initialK }))
+    );
+
+    const rawByPlannedIndex: (readonly RankedTextHit[])[] = [...initialBatches];
+    const finalKByPlannedIndex: number[] = planned.map((entry) => entry.initialK);
+    const verifiedByPlannedIndex: Array<{ readonly hits: InvestigativePassageHit[]; readonly omitted: boolean }> = [];
+    for (let plannedIndex = 0; plannedIndex < planned.length; plannedIndex += 1) {
+      const entry = planned[plannedIndex]!;
+      const inScope = filterInScope(rawByPlannedIndex[plannedIndex]!, entry.initialK, entry.candidateExtractionSet);
+      verifiedByPlannedIndex.push(await verifyRankedHits(entry.query, inScope));
+    }
+
+    const retryPlannedIndices: number[] = [];
+    for (let plannedIndex = 0; plannedIndex < planned.length; plannedIndex += 1) {
+      const entry = planned[plannedIndex]!;
+      const raw = rawByPlannedIndex[plannedIndex]!;
+      const verified = verifiedByPlannedIndex[plannedIndex]!;
+      if (
+        (verified.hits.length < entry.query.limit || (!verified.omitted && verified.hits.length === entry.query.limit)) &&
+        raw.length >= entry.initialK &&
+        entry.initialK < HELIX_TEXT_SEARCH_LIMIT
+      ) {
+        retryPlannedIndices.push(plannedIndex);
+      }
+    }
+    if (retryPlannedIndices.length > 0) {
+      const retryBatches = await runChunkedTextSearchBatches(
+        scope.client,
+        scope.databaseName,
+        retryPlannedIndices.map((plannedIndex) => ({ text: planned[plannedIndex]!.query.text, k: HELIX_TEXT_SEARCH_LIMIT }))
+      );
+      for (let retryOffset = 0; retryOffset < retryPlannedIndices.length; retryOffset += 1) {
+        const plannedIndex = retryPlannedIndices[retryOffset]!;
+        const entry = planned[plannedIndex]!;
+        const retryRaw = retryBatches[retryOffset]!;
+        rawByPlannedIndex[plannedIndex] = retryRaw;
+        finalKByPlannedIndex[plannedIndex] = HELIX_TEXT_SEARCH_LIMIT;
+        const inScope = filterInScope(retryRaw, HELIX_TEXT_SEARCH_LIMIT, entry.candidateExtractionSet);
+        verifiedByPlannedIndex[plannedIndex] = await verifyRankedHits(entry.query, inScope);
+      }
+    }
+
+    const canonicalFallbackMaxDocs = 16;
+    for (let plannedIndex = 0; plannedIndex < planned.length; plannedIndex += 1) {
+      const { index, query } = planned[plannedIndex]!;
+      let verified = verifiedByPlannedIndex[plannedIndex]!;
+      const raw = rawByPlannedIndex[plannedIndex]!;
+      const finalK = finalKByPlannedIndex[plannedIndex]!;
+      let recoveredExhaustively = false;
+      if (finalK === HELIX_TEXT_SEARCH_LIMIT && raw.length >= HELIX_TEXT_SEARCH_LIMIT && verified.hits.length < query.limit) {
+        const candidateEvidenceIds = query.evidenceId !== undefined
+          ? [query.evidenceId]
+          : (latest.size <= canonicalFallbackMaxDocs ? [...latest.keys()] : []);
+        if (candidateEvidenceIds.length > 0) {
+          const recovered = await recoverSaturatedCanonicalHits(query, candidateEvidenceIds, verified.hits);
+          verified = { hits: recovered.hits, omitted: verified.omitted || recovered.omitted };
+          recoveredExhaustively = true;
+        }
+      }
       results[index] = {
-        hits,
-        truncated: omitted || (raw.length >= finalK && finalK === HELIX_TEXT_SEARCH_LIMIT)
+        hits: verified.hits,
+        truncated: verified.omitted || (!recoveredExhaustively && raw.length >= finalK && finalK === HELIX_TEXT_SEARCH_LIMIT)
       };
     }
     return results;

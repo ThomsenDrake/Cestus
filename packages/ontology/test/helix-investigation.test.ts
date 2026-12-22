@@ -1169,6 +1169,365 @@ it("memoizes bridgeVerifier extraction reads across multiple bridge rows citing 
   }
 });
 
+it("recovers selected passages when 800 higher-ranked out-of-scope rows saturate the BM25 cap without a Passage label scan", async () => {
+  const ledger = new InMemoryEventLedger();
+  const records = new Map<ContentHash, Buffer>();
+  const store = (buf: Buffer) => {
+    const hash = sha256ContentHash(buf);
+    records.set(hash, buf);
+    return hash;
+  };
+  const memoText = "County detention renewal addendum requires quarterly reconciliation.";
+  const memoSourceHash = store(Buffer.from(memoText));
+  const memoExtractionHash = store(Buffer.from(JSON.stringify(extractionArtifactSchema.parse({
+    schemaVersion: "evidence-extraction.v1",
+    extractionId: "parse_memo_sat",
+    evidenceId: "ev_memo_sat",
+    sourceContentHash: memoSourceHash,
+    extractor: localExtractorIdentity,
+    format: "text",
+    text: memoText,
+    passages: [{ text: memoText, locator: { kind: "text", block: 1, start: 0, end: memoText.length } }]
+  }))));
+  const memoIngested = await ledger.append({
+    type: "evidence.ingested",
+    version: 1,
+    streamId: "ev_memo_sat",
+    context,
+    payload: {
+      evidenceId: "ev_memo_sat",
+      source: { kind: "file", label: "renewal-memo.txt" },
+      contentHash: memoSourceHash,
+      mediaType: "text/plain",
+      sizeBytes: Buffer.byteLength(memoText)
+    }
+  });
+  const memoParsed = await ledger.append({
+    type: "ingestion.parse.completed",
+    version: 1,
+    streamId: "parse_memo_sat",
+    context,
+    payload: {
+      sourceCollectionId: "src_sat",
+      importBatchId: "imp_sat",
+      evidenceId: "ev_memo_sat",
+      parseJobId: "parse_memo_sat",
+      lane: "local",
+      parser: localExtractorIdentity,
+      outputHash: memoExtractionHash,
+      outputMediaType: extractionMediaType,
+      completedAt: context.occurredAt
+    }
+  });
+  const events = await ledger.readAll();
+  const db = workspaceId;
+  const { revision, lastEventId, logDigest } = ledgerWatermarkFromEvents(events);
+  const watermark = {
+    nodes: [{
+      $label: WATERMARK_NODE_LABEL,
+      _db: db,
+      stableKey: "watermark:sat",
+      revision,
+      lastAuthorityId: lastEventId,
+      logDigest,
+      sourceId: db,
+      sourceEventId: lastEventId,
+      authorityId: lastEventId
+    }]
+  };
+  const marker = {
+    marker: [{
+      $label: investigativeProjectionLabel,
+      _db: db,
+      stableKey: investigativeProjectionKey,
+      sourceId: db,
+      authorityId: events[0]!.id,
+      sourceEventId: events[0]!.id
+    }]
+  };
+  const outOfScopeRow = (idx: number) => ({
+    $id: String(idx + 1),
+    $label: "Passage",
+    $score: 10 - idx * 0.001,
+    _db: db,
+    stableKey: `passage:ev_unselected_roster:parse_roster_big:${idx}`,
+    sourceId: "ev_unselected_roster",
+    evidenceId: "ev_unselected_roster",
+    extractionId: "parse_roster_big",
+    extractionContentHash: memoExtractionHash,
+    authorityId: memoParsed.id,
+    passageIndex: idx,
+    contentHash: memoSourceHash,
+    locator: JSON.stringify({ kind: "text", block: idx + 1, start: 0, end: 20 }),
+    text: `Roster row ${idx} detention`
+  });
+  const client = {
+    async executeRead<R>(batch: Parameters<HelixClient["executeRead"]>[0]): Promise<R> {
+      const json = batch.toQueryJson();
+      if (json.includes(WATERMARK_NODE_LABEL)) return watermark as R;
+      if (json.includes(investigativeProjectionLabel)) return marker as R;
+      expect(json).toContain("text_search_nodes");
+      expect(json).not.toContain("nodes_where");
+      expect(json).not.toContain("is_in");
+      const parsed = JSON.parse(json) as {
+        query?: { read?: { entries?: Array<{ query?: { name?: string; root?: unknown } }> } };
+      };
+      const findSearch = (node: unknown): Record<string, unknown> | undefined => {
+        if (!node || typeof node !== "object") return undefined;
+        if (Array.isArray(node)) {
+          for (const item of node) {
+            const found = findSearch(item);
+            if (found) return found;
+          }
+          return undefined;
+        }
+        const rec = node as Record<string, unknown>;
+        if (rec.text_search_nodes && typeof rec.text_search_nodes === "object") {
+          return rec.text_search_nodes as Record<string, unknown>;
+        }
+        for (const value of Object.values(rec)) {
+          const found = findSearch(value);
+          if (found) return found;
+        }
+        return undefined;
+      };
+      const out: Record<string, unknown[]> = {};
+      for (const entry of parsed.query?.read?.entries ?? []) {
+        const search = findSearch(entry.query?.root);
+        if (!search) continue;
+        const name = entry.query?.name ?? "passages";
+        const k = Number((search.k as { literal: unknown }).literal);
+        out[name] = Array.from({ length: k }, (_, idx) => outOfScopeRow(idx));
+      }
+      return out as R;
+    }
+  };
+  const results = await searchInvestigativePassagesBatch({
+    client,
+    databaseName: db,
+    workspaceId: db,
+    evidenceIds: ["ev_memo_sat"],
+    readEvents: async () => events,
+    blobStore: { get: async (hash: ContentHash) => records.get(hash)! },
+    derivativeStore: { get: async (hash: ContentHash) => records.get(hash)! },
+    authorizeLocalRead: vi.fn(),
+    extractionCache: createVerifiedExtractionCache()
+  }, [
+    { text: "detention renewal", evidenceId: "ev_memo_sat", limit: 2 },
+    { text: "detention renewal", limit: 2 }
+  ]);
+  expect(results[0]!.hits).toMatchObject([{
+    passageId: "passage:ev_memo_sat:parse_memo_sat:0",
+    evidenceId: "ev_memo_sat",
+    quote: memoText,
+    sourceEventIds: [memoIngested.id, memoParsed.id]
+  }]);
+  expect(results[1]!.hits).toMatchObject([{
+    passageId: "passage:ev_memo_sat:parse_memo_sat:0",
+    evidenceId: "ev_memo_sat",
+    quote: memoText,
+    sourceEventIds: [memoIngested.id, memoParsed.id]
+  }]);
+});
+
+it("retries after credential screening drops saturated initial BM25 hits and recovers clean matches without duplicate extraction reads", async () => {
+  const ledger = new InMemoryEventLedger();
+  const records = new Map<ContentHash, Buffer>();
+  const store = (buf: Buffer) => {
+    const hash = sha256ContentHash(buf);
+    records.set(hash, buf);
+    return hash;
+  };
+  const credPassages = Array.from({ length: 16 }, (_, idx) => ({
+    text: `Vendor configuration line ${idx} GITHUB_TOKEN=synthetic-fixture-secret-${idx}`,
+    locator: { kind: "text" as const, block: idx + 1, start: 0, end: 64 }
+  }));
+  const credSourceHash = store(Buffer.from(credPassages.map((p) => p.text).join("\n")));
+  const credExtractionHash = store(Buffer.from(JSON.stringify(extractionArtifactSchema.parse({
+    schemaVersion: "evidence-extraction.v1",
+    extractionId: "parse_cred_doc",
+    evidenceId: "ev_cred_doc",
+    sourceContentHash: credSourceHash,
+    extractor: localExtractorIdentity,
+    format: "text",
+    text: credPassages.map((p) => p.text).join("\n\n"),
+    passages: credPassages
+  }))));
+  const cleanText = "Clean vendor configuration audit memo approved for model review.";
+  const cleanSourceHash = store(Buffer.from(cleanText));
+  const cleanExtractionHash = store(Buffer.from(JSON.stringify(extractionArtifactSchema.parse({
+    schemaVersion: "evidence-extraction.v1",
+    extractionId: "parse_clean_doc",
+    evidenceId: "ev_clean_doc",
+    sourceContentHash: cleanSourceHash,
+    extractor: localExtractorIdentity,
+    format: "text",
+    text: cleanText,
+    passages: [{ text: cleanText, locator: { kind: "text", block: 1, start: 0, end: cleanText.length } }]
+  }))));
+
+  await ledger.append({
+    type: "evidence.ingested",
+    version: 1,
+    streamId: "ev_cred_doc",
+    context,
+    payload: {
+      evidenceId: "ev_cred_doc",
+      source: { kind: "file", label: "cred-config.txt" },
+      contentHash: credSourceHash,
+      mediaType: "text/plain",
+      sizeBytes: 200
+    }
+  });
+  await ledger.append({
+    type: "evidence.ingested",
+    version: 1,
+    streamId: "ev_clean_doc",
+    context,
+    payload: {
+      evidenceId: "ev_clean_doc",
+      source: { kind: "file", label: "clean-memo.txt" },
+      contentHash: cleanSourceHash,
+      mediaType: "text/plain",
+      sizeBytes: Buffer.byteLength(cleanText)
+    }
+  });
+  const credParsed = await ledger.append({
+    type: "ingestion.parse.completed",
+    version: 1,
+    streamId: "parse_cred_doc",
+    context,
+    payload: {
+      sourceCollectionId: "src_cred",
+      importBatchId: "imp_cred",
+      evidenceId: "ev_cred_doc",
+      parseJobId: "parse_cred_doc",
+      lane: "local",
+      parser: localExtractorIdentity,
+      outputHash: credExtractionHash,
+      outputMediaType: extractionMediaType,
+      completedAt: context.occurredAt
+    }
+  });
+  const cleanParsed = await ledger.append({
+    type: "ingestion.parse.completed",
+    version: 1,
+    streamId: "parse_clean_doc",
+    context,
+    payload: {
+      sourceCollectionId: "src_cred",
+      importBatchId: "imp_cred",
+      evidenceId: "ev_clean_doc",
+      parseJobId: "parse_clean_doc",
+      lane: "local",
+      parser: localExtractorIdentity,
+      outputHash: cleanExtractionHash,
+      outputMediaType: extractionMediaType,
+      completedAt: context.occurredAt
+    }
+  });
+
+  const events = await ledger.readAll();
+  const db = workspaceId;
+  const { revision, lastEventId, logDigest } = ledgerWatermarkFromEvents(events);
+  const watermark = {
+    nodes: [{
+      $label: WATERMARK_NODE_LABEL,
+      _db: db,
+      stableKey: "watermark:cred",
+      revision,
+      lastAuthorityId: lastEventId,
+      logDigest,
+      sourceId: db,
+      sourceEventId: lastEventId,
+      authorityId: lastEventId
+    }]
+  };
+  const marker = {
+    marker: [{
+      $label: investigativeProjectionLabel,
+      _db: db,
+      stableKey: investigativeProjectionKey,
+      sourceId: db,
+      authorityId: events[0]!.id,
+      sourceEventId: events[0]!.id
+    }]
+  };
+  const credRow = (idx: number) => ({
+    $id: String(idx + 1),
+    $label: "Passage",
+    $score: 9 - idx * 0.01,
+    _db: db,
+    stableKey: `passage:ev_cred_doc:parse_cred_doc:${idx}`,
+    sourceId: "ev_cred_doc",
+    evidenceId: "ev_cred_doc",
+    extractionId: "parse_cred_doc",
+    extractionContentHash: credExtractionHash,
+    authorityId: credParsed.id,
+    passageIndex: idx,
+    contentHash: credSourceHash,
+    locator: JSON.stringify(credPassages[idx]!.locator),
+    text: credPassages[idx]!.text
+  });
+  const cleanRow = {
+    $id: "500",
+    $label: "Passage",
+    $score: 3.1,
+    _db: db,
+    stableKey: "passage:ev_clean_doc:parse_clean_doc:0",
+    sourceId: "ev_clean_doc",
+    evidenceId: "ev_clean_doc",
+    extractionId: "parse_clean_doc",
+    extractionContentHash: cleanExtractionHash,
+    authorityId: cleanParsed.id,
+    passageIndex: 0,
+    contentHash: cleanSourceHash,
+    locator: JSON.stringify({ kind: "text", block: 1, start: 0, end: cleanText.length }),
+    text: cleanText
+  };
+
+  let bm25Rpcs = 0;
+  const derivativeReads = new Map<string, number>();
+  const client = {
+    async executeRead<R>(batch: Parameters<HelixClient["executeRead"]>[0]): Promise<R> {
+      const json = batch.toQueryJson();
+      if (json.includes(WATERMARK_NODE_LABEL)) return watermark as R;
+      if (json.includes(investigativeProjectionLabel)) return marker as R;
+      bm25Rpcs += 1;
+      const allRanked = [...Array.from({ length: 16 }, (_, idx) => credRow(idx)), cleanRow];
+      const match = json.match(/"literal":(\d+)/);
+      const k = match ? Number(match[1]) : 16;
+      return { passages: allRanked.slice(0, k) } as R;
+    }
+  };
+  const results = await searchInvestigativePassagesBatch({
+    client,
+    databaseName: db,
+    workspaceId: db,
+    evidenceIds: ["ev_cred_doc", "ev_clean_doc"],
+    readEvents: async () => events,
+    blobStore: { get: async (hash: ContentHash) => records.get(hash)! },
+    derivativeStore: {
+      get: async (hash: ContentHash) => {
+        derivativeReads.set(hash, (derivativeReads.get(hash) ?? 0) + 1);
+        return records.get(hash)!;
+      }
+    },
+    authorizeLocalRead: vi.fn(),
+    extractionCache: createVerifiedExtractionCache(),
+    skipCredentialShapedExtractions: true
+  }, [{ text: "vendor configuration", limit: 2 }]);
+
+  expect(bm25Rpcs).toBe(2);
+  expect(results[0]!.hits).toMatchObject([{
+    passageId: "passage:ev_clean_doc:parse_clean_doc:0",
+    evidenceId: "ev_clean_doc",
+    quote: cleanText
+  }]);
+  expect(derivativeReads.get(credExtractionHash)).toBe(1);
+  expect(derivativeReads.get(cleanExtractionHash)).toBe(1);
+});
+
 describe.runIf(Boolean(url))("Milestone 3 on pinned Helix", () => {
   const databaseName = `ws_m3_queries_${Date.now()}`;
   const foreignDatabase = `${databaseName}_foreign`;
