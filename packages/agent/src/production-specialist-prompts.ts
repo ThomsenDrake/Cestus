@@ -569,10 +569,12 @@ export function deriveProductionSpecialistRepairPrompt(input: {
   if (!isProductionSpecialistPromptArtifactRendererVerified(source) ||
     (source.manifest.runType !== "investigation-planner" &&
       source.manifest.runType !== "contradiction-finder" &&
-      source.manifest.runType !== "prr-negotiation") ||
+      source.manifest.runType !== "prr-negotiation" &&
+      source.manifest.runType !== "timeline-builder" &&
+      source.manifest.runType !== "report-builder") ||
     production?.schemaVersion !== "agent-production-prompt-binding.v1" ||
     source.resolvedContextPacks === undefined) {
-    throw new Error("A repair turn requires a renderer-verified investigation planner, contradiction finder, or PRR negotiation prompt artifact");
+    throw new Error("A repair turn requires a renderer-verified specialist prompt artifact");
   }
   if (input.issues.length === 0 || input.issues.length > 48 ||
     new Set(input.issues.map((issue) => issue.path)).size !== input.issues.length ||
@@ -580,7 +582,9 @@ export function deriveProductionSpecialistRepairPrompt(input: {
       !repairIssuePath.test(issue.path) ||
       productionSpecialistRepairRules[issue.rule] === undefined ||
       (issue.rule === "claims-required" && source.manifest.runType !== "investigation-planner") ||
-      (issue.rule === "sourced-narrative" && source.manifest.runType !== "contradiction-finder") ||
+      (issue.rule === "sourced-narrative" &&
+        source.manifest.runType !== "contradiction-finder" &&
+        source.manifest.runType !== "timeline-builder") ||
       (issue.rule === "claims-required") !== (issue.path === "claims") ||
       (issue.previousText !== undefined && issue.previousText.length > 10_000))) {
     throw new Error("Repair turn issues must name bounded specialist output fields and registered rules");

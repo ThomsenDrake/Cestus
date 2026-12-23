@@ -31,6 +31,16 @@ import {
   type RunContradictionFinderWorkflowResult
 } from "../../agent/src/contradiction-finder-workflow.js";
 import {
+  runTimelineBuilderWorkflow,
+  type RunTimelineBuilderWorkflowInput,
+  type RunTimelineBuilderWorkflowResult
+} from "../../agent/src/timeline-builder-workflow.js";
+import {
+  runReportBuilderWorkflow,
+  type RunReportBuilderWorkflowInput,
+  type RunReportBuilderWorkflowResult
+} from "../../agent/src/report-builder-cloud-workflow.js";
+import {
   runPrrNegotiationWorkflow,
   type RunPrrNegotiationWorkflowInput,
   type RunPrrNegotiationWorkflowResult
@@ -132,6 +142,24 @@ export interface MountedContradictionFinderRunnerResolution extends Omit<
   | "handoffAuthorityWitness"
 > {}
 
+export interface MountedTimelineBuilderRunnerResolution extends Omit<
+  RunTimelineBuilderWorkflowInput,
+  | "runId"
+  | "taskId"
+  | "derivativeStore"
+  | "handoffStore"
+  | "handoffAuthorityWitness"
+> {}
+
+export interface MountedReportBuilderRunnerResolution extends Omit<
+  RunReportBuilderWorkflowInput,
+  | "runId"
+  | "taskId"
+  | "derivativeStore"
+  | "handoffStore"
+  | "handoffAuthorityWitness"
+> {}
+
 export interface MountedPrrNegotiationRunnerResolution extends Omit<
   RunPrrNegotiationWorkflowInput,
   | "runId"
@@ -154,6 +182,16 @@ export interface MountedInvestigationPlannerDispatchResult {
 
 export interface MountedContradictionFinderDispatchResult {
   readonly result: RunContradictionFinderWorkflowResult;
+  readonly authorityConsumption?: MountedHandoffAuthorityConsumptionReceiptV1;
+}
+
+export interface MountedTimelineBuilderDispatchResult {
+  readonly result: RunTimelineBuilderWorkflowResult;
+  readonly authorityConsumption?: MountedHandoffAuthorityConsumptionReceiptV1;
+}
+
+export interface MountedReportBuilderDispatchResult {
+  readonly result: RunReportBuilderWorkflowResult;
   readonly authorityConsumption?: MountedHandoffAuthorityConsumptionReceiptV1;
 }
 
@@ -213,6 +251,72 @@ export function createMountedContradictionFinderSpecialistRunner(input: {
       await preflightMountedAdvisoryDispatch(mounted);
       const resolved = await resolve(mounted.dispatch);
       const result = await runContradictionFinderWorkflow({
+        ...resolved,
+        runId: mounted.dispatch.approvedRunId,
+        taskId: mounted.dispatch.taskId,
+        derivativeStore: mounted.handoff.binding.materialStore,
+        handoffStore: mounted.handoff.binding.manifestStore,
+        handoffAuthorityWitness: mounted.handoff.binding.authorityWitness
+      });
+      assertAdvisoryResultIdentity(result.handoff, mounted.dispatch);
+      const authorityConsumption = await consumeCompletedMountedAdvisoryHandoff({
+        ledger: resolved.ledger,
+        handoff: mounted.handoff,
+        dispatch: mounted.dispatch
+      });
+      return Object.freeze({
+        result,
+        ...(authorityConsumption === undefined ? {} : { authorityConsumption })
+      });
+    }
+  });
+}
+
+export function createMountedTimelineBuilderSpecialistRunner(input: {
+  readonly resolve: (
+    dispatch: TaskOrchestratorRunnerDispatchInput
+  ) => Promise<MountedTimelineBuilderRunnerResolution> | MountedTimelineBuilderRunnerResolution;
+}) {
+  const resolve = mountedAdvisoryResolver<MountedTimelineBuilderRunnerResolution>(input);
+  return Object.freeze({
+    async dispatch(value: MountedAdvisoryDispatchInput): Promise<MountedTimelineBuilderDispatchResult> {
+      const mounted = normalizeMountedAdvisoryDispatch(value, "timeline-builder");
+      await preflightMountedAdvisoryDispatch(mounted);
+      const resolved = await resolve(mounted.dispatch);
+      const result = await runTimelineBuilderWorkflow({
+        ...resolved,
+        runId: mounted.dispatch.approvedRunId,
+        taskId: mounted.dispatch.taskId,
+        derivativeStore: mounted.handoff.binding.materialStore,
+        handoffStore: mounted.handoff.binding.manifestStore,
+        handoffAuthorityWitness: mounted.handoff.binding.authorityWitness
+      });
+      assertAdvisoryResultIdentity(result.handoff, mounted.dispatch);
+      const authorityConsumption = await consumeCompletedMountedAdvisoryHandoff({
+        ledger: resolved.ledger,
+        handoff: mounted.handoff,
+        dispatch: mounted.dispatch
+      });
+      return Object.freeze({
+        result,
+        ...(authorityConsumption === undefined ? {} : { authorityConsumption })
+      });
+    }
+  });
+}
+
+export function createMountedReportBuilderSpecialistRunner(input: {
+  readonly resolve: (
+    dispatch: TaskOrchestratorRunnerDispatchInput
+  ) => Promise<MountedReportBuilderRunnerResolution> | MountedReportBuilderRunnerResolution;
+}) {
+  const resolve = mountedAdvisoryResolver<MountedReportBuilderRunnerResolution>(input);
+  return Object.freeze({
+    async dispatch(value: MountedAdvisoryDispatchInput): Promise<MountedReportBuilderDispatchResult> {
+      const mounted = normalizeMountedAdvisoryDispatch(value, "report-builder");
+      await preflightMountedAdvisoryDispatch(mounted);
+      const resolved = await resolve(mounted.dispatch);
+      const result = await runReportBuilderWorkflow({
         ...resolved,
         runId: mounted.dispatch.approvedRunId,
         taskId: mounted.dispatch.taskId,
@@ -495,7 +599,12 @@ function mountedAdvisoryResolver<T>(value: unknown): (
 
 function normalizeMountedAdvisoryDispatch(
   value: unknown,
-  expectedRunType: "investigation-planner" | "contradiction-finder" | "prr-negotiation"
+  expectedRunType:
+    | "investigation-planner"
+    | "contradiction-finder"
+    | "timeline-builder"
+    | "report-builder"
+    | "prr-negotiation"
 ): MountedAdvisoryDispatchInput {
   const input = exactOwnDataObject(value, ["dispatch", "retryGeneration", "handoff"]);
   const dispatch = normalizePublicDispatch(input.dispatch);
@@ -531,6 +640,8 @@ function assertAdvisoryResultIdentity(
   handoff:
     | RunInvestigationPlannerWorkflowResult["handoff"]
     | RunContradictionFinderWorkflowResult["handoff"]
+    | RunTimelineBuilderWorkflowResult["handoff"]
+    | RunReportBuilderWorkflowResult["handoff"]
     | RunPrrNegotiationWorkflowResult["handoff"],
   dispatch: TaskOrchestratorRunnerDispatchInput
 ): void {

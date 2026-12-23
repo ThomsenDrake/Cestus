@@ -171,6 +171,10 @@ import {
 } from "./specialist-graph-context.js";
 import { registerLocalRuntimeSelectedPrrContextPacks } from "./agent-prr-context-packs.js";
 import {
+  runMountedReportCloudTask,
+  runMountedTimelineCloudTask
+} from "./mounted-timeline-report-runners.js";
+import {
   serializeMountedLedgerWrite,
   serializeMountedTaskArtifactEffect
 } from "./mounted-task-effect-coordination.js";
@@ -1032,6 +1036,30 @@ export function createMountedSourcedInvestigationExecutionPort(input: {
             beforePromptArtifactWriteForTest: input.beforePromptArtifactWriteForTest
           })
         }, { acquireHandoff, model });
+      }
+      if (
+        (task.runType === "timeline-builder" || task.runType === "report-builder") &&
+        input.specialistGraph !== undefined &&
+        model !== undefined &&
+        input.legacySourcedTurnApprovalForTest !== true
+      ) {
+        const runnerInput = {
+          handle: input.handle,
+          specialistGraph: input.specialistGraph,
+          now: input.now,
+          taskId: task.taskId,
+          runId: task.runId,
+          ...(task.investigationId === undefined ? {} : { investigationId: task.investigationId }),
+          evidenceIds: task.evidenceIds,
+          ...(input.operator === undefined ? {} : { operator: input.operator }),
+          ...(input.beforePromptArtifactWriteForTest === undefined ? {} : {
+            beforePromptArtifactWriteForTest: input.beforePromptArtifactWriteForTest
+          })
+        };
+        const deps = mountedTimelineReportCloudDeps();
+        return task.runType === "timeline-builder"
+          ? await runMountedTimelineCloudTask(runnerInput, { acquireHandoff, model }, deps)
+          : await runMountedReportCloudTask(runnerInput, { acquireHandoff, model }, deps);
       }
       return await runMountedSourcedInvestigation({
         handle: input.handle,
@@ -2453,6 +2481,7 @@ async function runMountedSourcedInvestigationTaskInternal(
             const { runId: _runId, taskId: _taskId, ...packetInput } = reportPacketInput;
             return {
               ...packetInput,
+              ...(input.investigationId === undefined ? {} : { investigationId: input.investigationId }),
               contextPackRefs: contextPacks.map((pack) => pack.ref),
               promptArtifactHash: promptArtifact.manifest.inputArtifactHash as ContentHash,
               artifactStore: materialStore
@@ -3610,6 +3639,54 @@ async function runMountedContradictionCloudTaskInternal(
     recorded: Object.freeze({ handoff: mounted.result.handoff }),
     replay,
     cockpit
+  });
+}
+
+function mountedTimelineReportCloudDeps() {
+  return Object.freeze({
+    residentAgentId,
+    residentActor,
+    createLocalRuntime: mountedResidentTaskLocalAgentRuntimeFactory,
+    captureAuthority: captureMountedTaskAuthority,
+    exactEvidenceBindings,
+    createRestrictionCache: createMountedModelInputRestrictionCache,
+    mountedModelInputRestriction,
+    verifyMountedEvidenceSourceBytes,
+    buildContextReadSnapshot,
+    mountedSpecialistFindings,
+    readOptionalTimelineDraft: readOptionalMountedTimelineDraftContext,
+    readOptionalContradictionDraft: readOptionalMountedContradictionDraftContext,
+    appendClaim: appendMountedSourcedInvestigationClaim,
+    appendCheckpoint: appendMountedSourcedInvestigationDispatchCheckpoint,
+    startSpecialistRun: startMountedResidentSpecialistRun,
+    onlyAgentTailSince,
+    exactAssociatedPrrRequestId,
+    mountedCorpusQuerySeeds,
+    createContextRegistry: createMountedSourcedInvestigationContextRegistry,
+    resolveContextPacks: resolveSourcedInvestigationContextPacks,
+    assertTaskEffectAllowed: assertMountedTaskEffectAllowed,
+    revalidatingLedger: revalidatingMountedLedger,
+    preparedModelInputPassages,
+    taskFencedManifestStore,
+    seedContextProvenanceArtifacts,
+    putDependencyExact: putMountedSourcedDependencyExact,
+    mountedAdvisoryLiveReadiness,
+    groundedReportPacketInput: groundedMountedReportPacketInput,
+    projectReportPreviews: projectCanonicalMountedReportPreviews,
+    hasRecordedHandoff: hasRecordedSpecialistHandoff,
+    failLiveAttempt: failMountedAdvisoryLiveAttempt,
+    isStaleSourceAuthorityError,
+    allowedFailureAction,
+    mountedConflict,
+    createMountedError: (
+      status: 400 | 404 | 409,
+      safeMessage: string,
+      allowedRepairActions: readonly string[],
+      category?: MountedAdvisoryFailureCategory,
+      message?: string
+    ) => new MountedResidentTaskError(status, safeMessage, allowedRepairActions, category, message),
+    isMountedError: (error: unknown): error is MountedResidentTaskError =>
+      error instanceof MountedResidentTaskError
   });
 }
 

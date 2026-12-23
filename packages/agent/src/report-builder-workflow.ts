@@ -161,6 +161,7 @@ export interface AgentReportPublicSafePreviewDto {
 }
 
 export interface ExecuteLocalReportBuilderWorkflowInput extends AssembleLocalReportPacketInput {
+  readonly investigationId?: string | undefined;
   readonly contextPackRefs: readonly ContextPackRef[];
   readonly promptArtifactHash?: ContentHash;
   readonly artifactStore: SpecialistHandoffManifestStore;
@@ -544,6 +545,7 @@ export async function executeLocalReportBuilderWorkflow(
   const handoffMaterial = buildSpecialistHandoffMaterial({
     status: "ready-for-review",
     safeSummary: reportSummary,
+    ...(input.investigationId === undefined ? {} : { investigationId: input.investigationId }),
     contextPackRefs: input.contextPackRefs,
     ...(input.promptArtifactHash === undefined ? {} : { promptArtifactHash: input.promptArtifactHash }),
     outputArtifacts,
