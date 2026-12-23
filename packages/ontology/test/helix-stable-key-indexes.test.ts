@@ -246,6 +246,32 @@ describe("WAL flush default", () => {
   });
 });
 
+describe("HelixDB fork image pin", () => {
+  const pinnedForkRef =
+    "ghcr.io/thomsendrake/helix-db@sha256:f66d89b7e09b759fe308ec38f7597a9a2272394134ab0def963be1f37982bf8c";
+  const officialRollbackRef =
+    "ghcr.io/helixdb/helixdb:v0.0.23@sha256:9c1678ad89746689eac5da74927476267737a26345a08313db27c674afe553ac";
+
+  it("pins the verified ThomsenDrake/helix-db fork digest in Compose and documents upstream PRs and rollback", () => {
+    const compose = readFileSync(join(repoRoot, "ops/helix/docker-compose.yml"), "utf8");
+    expect(compose).toContain(`image: ${pinnedForkRef}`);
+    expect(compose).toContain('HELIX_SST_COMPRESSION: "zstd"');
+    expect(compose).toContain('127.0.0.1:${HELIX_HOST_PORT:-6969}:8080');
+    expect(compose).toContain('DO_NOT_TRACK: "1"');
+    expect(compose).toContain('HELIX_TELEMETRY_LEVEL: "off"');
+
+    const runbook = readFileSync(join(repoRoot, "docs/ops/helix-t5600.md"), "utf8");
+    expect(runbook).toContain(pinnedForkRef);
+    expect(runbook).toContain("ThomsenDrake/helix-db@cestus-deploy");
+    expect(runbook).toContain("507434d2");
+    for (const pr of ["#1401", "#1402", "#1479", "#1482", "#1483"]) {
+      expect(runbook).toContain(pr);
+    }
+    expect(runbook).toContain("ghcr.io/helixdb/helixdb");
+    expect(runbook).toContain(officialRollbackRef);
+  });
+});
+
 const liveUrl = process.env.HELIX_LIVE_TEST_URL;
 
 describe.runIf(Boolean(liveUrl))("live stableKey index parity", () => {
