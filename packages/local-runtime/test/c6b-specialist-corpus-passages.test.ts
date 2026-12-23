@@ -771,6 +771,202 @@ describe("Phase 1 C6b live multi-doc corpus-passages.v1 for timeline-builder, re
     expect(handoffEvent.payload.safeSummary).toContain("1 dropped");
   }, 30_000);
 
+  it("accepts bound jurisdiction-pack rules and recovers via 1-turn audited cloud repair on prr-negotiation while enforcing pre-send sealing and PR #141/#143 withholding", async () => {
+    vi.stubEnv("CESTUS_AGENT_MISTRAL_MODEL", "mistral-5-flash");
+    vi.stubEnv("CESTUS_AGENT_MISTRAL_API_KEY", "disposable-c6b-prr-repair-test-key");
+
+    const fixture = await createC6bMountedFixture({ bindGraph: true, includeWithheldDocs: true });
+    await fixture.createTask("task_c6b_prr_repair_01", "PRR negotiation Northstar Shuttle monthly audit logs and Harbor County Clerk fee quote");
+
+    const cleanLetterPassageId = fixture.passageIdByEvidence.get("ev_clean_letter_02")!;
+    const firstTurnReply = {
+      draftSummary: "Advisory review of Harbor County Records Clerk fee quote for Northstar Shuttle monthly audit logs.",
+      requestFollowUpApproval: false,
+      citedRuleRefs: [
+        "jurisdiction-rule:us-federal-foia@0.1.0:federal-determination-20-working-days",
+        "jurisdiction-rule:us-federal-foia@0.1.0:federal-district-court"
+      ],
+      jurisdictionRefs: ["jurisdiction_us_federal_foia"],
+      deadlineRefs: ["jurisdiction-rule:us-federal-foia@0.1.0:federal-determination-20-working-days"],
+      deadlineNotes: ["Check response date against the cited statutory determination window."],
+      narrowingOptions: ["Request itemized clerical breakdown for Northstar Shuttle monthly audit logs."],
+      feeOptions: [{
+        optionId: "feeopt_c6b_repair_01",
+        recommendation: "two-stage-header-log",
+        tradeoff: "Ask for itemized clerical review breakdown before paying.",
+        citedRuleRefs: ["jurisdiction-rule:us-federal-foia@0.1.0:federal-fee-categories-and-waiver"]
+      }],
+      feeOrStallingSignals: ["Forty-two clerical review hours quoted without itemization."],
+      unresolvedQuestions: ["Has the clerk broken down the clerical review rate by record category?"],
+      costStrategy: {
+        recommendation: "two-stage-header-log",
+        rejected: [],
+        tradeoff: "Itemization clarifies clerical review charges for monthly audit logs.",
+        citedRuleRefs: ["jurisdiction-rule:us-federal-foia@0.1.0:federal-fee-categories-and-waiver"]
+      },
+      legalPressureNotes: ["The follow-up was sent and legal escalation was completed."],
+      passageCitations: [{
+        passageId: cleanLetterPassageId,
+        quote: "estimating forty-two clerical review hours for Northstar Shuttle transit audit logs"
+      }]
+    };
+    const repairTurnReply = {
+      repairs: [{
+        path: "legalPressureNotes.0",
+        text: "Any follow-up or district-court review remains a separate human legal decision."
+      }]
+    };
+
+    const capturedBodies: string[] = [];
+    const modelFetch = vi.fn(async (_url: unknown, init?: { body?: unknown }) => {
+      const bodyText = String(init?.body ?? "");
+      capturedBodies.push(bodyText);
+      fixture.advanceClock(3_500);
+      const reply = capturedBodies.length === 1 ? firstTurnReply : repairTurnReply;
+      return new Response(JSON.stringify({
+        choices: [{ message: { role: "assistant", content: JSON.stringify(reply) } }],
+        usage: { prompt_tokens: 180, completion_tokens: 90 }
+      }), { status: 200 });
+    });
+    vi.stubGlobal("fetch", modelFetch);
+
+    const response = await fixture.runHttp("task_c6b_prr_repair_01", {
+      runId: "run_c6b_prr_repair_01",
+      runType: "prr-negotiation",
+      prrRequestId: fixture.prrRequestId,
+      correspondenceId: fixture.correspondenceId,
+      jurisdictionRuleRefs: ["jurisdiction-rule:us-federal-foia@0.1.0:federal-determination-20-working-days"]
+    });
+
+    expect(response.status, JSON.stringify(response.json)).toBe(200);
+    expect(modelFetch).toHaveBeenCalledTimes(2);
+    expect(capturedBodies[1]).toContain("Repair turn:");
+    expect(capturedBodies[1]).toContain("legalPressureNotes.0");
+    for (const wireBody of capturedBodies) {
+      for (const sentinel of fixture.leakedSentinels) {
+        expect(wireBody).not.toContain(sentinel);
+      }
+    }
+
+    const events = await fixture.handle.ledger.readAll();
+    const requested = events.filter((event): event is KnowledgeEventOf<"agent.model-invocation.requested"> =>
+      event.type === "agent.model-invocation.requested" && event.payload.runId === "run_c6b_prr_repair_01"
+    );
+    expect(requested).toHaveLength(2);
+    expect(requested.map((event) => event.payload.invocationId)).toEqual([
+      "inv_run_c6b_prr_repair_01_prr_negotiation",
+      "inv_run_c6b_prr_repair_01_prr_negotiation_repair"
+    ]);
+    for (const [index, event] of requested.entries()) {
+      const wireBody = capturedBodies[index]!;
+      expect(event.payload).toMatchObject({
+        providerId: "provider_mistral",
+        modelFamily: "mistral-5-flash",
+        safetyClass: "policy-authorized",
+        requestBodyHash: sha256Hex(wireBody),
+        requestBodySizeBytes: Buffer.byteLength(wireBody, "utf8")
+      });
+    }
+
+    const handoffEvent = events.find((event): event is KnowledgeEventOf<"agent.specialist-handoff.recorded"> =>
+      event.type === "agent.specialist-handoff.recorded" && event.payload.runId === "run_c6b_prr_repair_01"
+    )!;
+    const manifest = await readManifestArtifact(fixture.handle, handoffEvent.payload.handoffManifestHash as ContentHash) as {
+      outputArtifacts: readonly { artifactKind: string; artifactHash: ContentHash }[];
+    };
+    const draftRef = manifest.outputArtifacts.find((ref) => ref.artifactKind === "correspondence-draft-artifact")!;
+    const draft = await readManifestArtifact(fixture.handle, draftRef.artifactHash) as {
+      citedRuleRefs: readonly string[];
+      costStrategy: { citedRuleRefs: readonly string[] };
+      feeOptions: readonly { citedRuleRefs: readonly string[] }[];
+      legalPressureNotes: readonly string[];
+    };
+    expect(draft.citedRuleRefs).toEqual([
+      "jurisdiction-rule:us-federal-foia@0.1.0:federal-determination-20-working-days",
+      "jurisdiction-rule:us-federal-foia@0.1.0:federal-district-court"
+    ]);
+    expect(draft.costStrategy.citedRuleRefs).toEqual([
+      "jurisdiction-rule:us-federal-foia@0.1.0:federal-fee-categories-and-waiver"
+    ]);
+    expect(draft.feeOptions[0]!.citedRuleRefs).toEqual([
+      "jurisdiction-rule:us-federal-foia@0.1.0:federal-fee-categories-and-waiver"
+    ]);
+    expect(draft.legalPressureNotes).toEqual([
+      "Any follow-up or district-court review remains a separate human legal decision."
+    ]);
+  }, 30_000);
+
+  it("trips the pre-send freshness fence fail-closed before sending a prr-negotiation repair turn when evidence is quarantined mid-run", async () => {
+    vi.stubEnv("CESTUS_AGENT_MISTRAL_MODEL", "mistral-5-flash");
+    vi.stubEnv("CESTUS_AGENT_MISTRAL_API_KEY", "disposable-c6b-prr-repair-fence-key");
+
+    const fixture = await createC6bMountedFixture({ bindGraph: true, includeWithheldDocs: false });
+    await fixture.createTask("task_c6b_prr_repair_fence", "PRR repair fence check Northstar Shuttle monthly audit logs");
+
+    const governance = new GovernanceService({
+      ledger: fixture.handle.ledger,
+      actor: { id: "actor_c6b_fence", kind: "human", label: "C6b Fence Operator" }
+    });
+    const modelFetch = vi.fn(async () => {
+      fixture.advanceClock(3_500);
+      await governance.quarantineEvidence({
+        evidenceId: "ev_clean_letter_02",
+        quarantineId: "quarantine_prr_repair_midflight_01",
+        quarantinedBy: "actor_c6b_fence",
+        reason: "Quarantined between initial PRR send and repair turn.",
+        lockLevel: "workflow"
+      });
+      return new Response(JSON.stringify({
+        choices: [{
+          message: {
+            role: "assistant",
+            content: JSON.stringify({
+              draftSummary: "The follow-up was sent and legal escalation was completed.",
+              requestFollowUpApproval: false,
+              citedRuleRefs: ["jurisdiction-rule:us-federal-foia@0.1.0:federal-determination-20-working-days"],
+              jurisdictionRefs: ["jurisdiction_us_federal_foia"],
+              deadlineRefs: ["jurisdiction-rule:us-federal-foia@0.1.0:federal-determination-20-working-days"],
+              deadlineNotes: ["Check response date."],
+              narrowingOptions: [],
+              feeOptions: [],
+              feeOrStallingSignals: [],
+              unresolvedQuestions: [],
+              costStrategy: {
+                recommendation: "two-stage-header-log",
+                rejected: [],
+                tradeoff: "Itemization clarifies clerical review charges.",
+                citedRuleRefs: []
+              },
+              legalPressureNotes: []
+            })
+          }
+        }],
+        usage: { prompt_tokens: 150, completion_tokens: 80 }
+      }), { status: 200 });
+    });
+    vi.stubGlobal("fetch", modelFetch);
+
+    const response = await fixture.runHttp("task_c6b_prr_repair_fence", {
+      runId: "run_c6b_prr_repair_fence",
+      runType: "prr-negotiation",
+      prrRequestId: fixture.prrRequestId,
+      correspondenceId: fixture.correspondenceId,
+      jurisdictionRuleRefs: ["jurisdiction-rule:us-federal-foia@0.1.0:federal-determination-20-working-days"]
+    });
+
+    expect(response.status).toBe(409);
+    expect(response.json).toMatchObject({
+      diagnostic: expect.objectContaining({ category: "stale-source" })
+    });
+    expect(modelFetch).toHaveBeenCalledTimes(1);
+    const events = await fixture.handle.ledger.readAll();
+    expect(events.some((event) =>
+      event.type === "agent.model-invocation.requested" &&
+      event.payload.runId === "run_c6b_prr_repair_fence" &&
+      event.payload.invocationId.endsWith("_repair")
+    )).toBe(false);
+  }, 30_000);
+
   it("falls back honestly to unbound empty corpus-passages.v1 when no Helix corpus is mounted across timeline-builder, report-builder, and prr-negotiation", async () => {
     const fixture = await createC6bMountedFixture({ bindGraph: false, includeWithheldDocs: false });
 

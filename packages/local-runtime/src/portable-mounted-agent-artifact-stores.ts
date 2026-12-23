@@ -1672,7 +1672,9 @@ function isPlannerRepairInvocationRequest(
   binding: RunBinding,
   value: ModelInvocationCursor | undefined
 ): value is ModelInvocationCursor & { readonly invocationId: string; readonly terminalEventId: string } {
-  return (binding.runType === "investigation-planner" || binding.runType === "contradiction-finder") &&
+  return (binding.runType === "investigation-planner" ||
+    binding.runType === "contradiction-finder" ||
+    binding.runType === "prr-negotiation") &&
     value?.requestedEventId !== undefined &&
     value.invocationId !== undefined &&
     value.terminalEventId !== undefined &&
