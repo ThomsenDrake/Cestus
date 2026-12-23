@@ -275,6 +275,217 @@ describe("Phase 3 C10: post-withholding boilerplate dedup, contradiction safety,
     );
     expect(preserved.kept.map((item) => item.passageId)).not.toContain("p_same_facts_alt_date");
     expect(preserved.duplicateBoilerplate).toBe(1);
+
+    const sharedBoilerplate = [
+      "Intergovernmental Detention Services Agreement between Harbor County and Northstar Corrections Group.",
+      "Standard billing invoices must be submitted monthly to the County Finance Office for verification and payment.",
+      "All records remain subject to statutory public records review and county audit inspection schedules."
+    ].join("\n\n");
+    const swappedA = `${sharedBoilerplate}\n\nSchedule sets transport at $100 and detention at $200.`;
+    const swappedB = `${sharedBoilerplate}\n\nSchedule sets transport at $200 and detention at $100.`;
+    const swappedResult = deduplicateCleanPassages([
+      makeCandidate({ passageId: "p_swap_a", documentId: "ev_swap_a", text: swappedA, score: 5 }),
+      makeCandidate({ passageId: "p_swap_b", documentId: "ev_swap_b", text: swappedB, score: 4 })
+    ]);
+    expect(swappedResult.kept.map((item) => item.passageId)).toEqual(["p_swap_a", "p_swap_b"]);
+    expect(swappedResult.duplicateBoilerplate).toBe(0);
+
+    const chargePassage = `${sharedBoilerplate}\n\nInvoice summary reports a net adjustment of $1,200.00.`;
+    const parenCreditPassage = `${sharedBoilerplate}\n\nInvoice summary reports a net adjustment of ($1,200.00).`;
+    const unicodeMinusCreditPassage = `${sharedBoilerplate}\n\nInvoice summary reports a net adjustment of \u2212$1,200.00.`;
+    expect(extractPassageFactsSignature(chargePassage).amounts.has("usd:1200")).toBe(true);
+    expect(extractPassageFactsSignature(parenCreditPassage).amounts.has("usd:-1200")).toBe(true);
+    expect(extractPassageFactsSignature(unicodeMinusCreditPassage).amounts.has("usd:-1200")).toBe(true);
+    const creditResult = deduplicateCleanPassages([
+      makeCandidate({ passageId: "p_charge", documentId: "ev_chg", text: chargePassage, score: 5 }),
+      makeCandidate({ passageId: "p_paren_credit", documentId: "ev_crd1", text: parenCreditPassage, score: 4 }),
+      makeCandidate({ passageId: "p_unicode_credit", documentId: "ev_crd2", text: unicodeMinusCreditPassage, score: 3 })
+    ]);
+    expect(creditResult.kept.map((item) => item.passageId)).toEqual(["p_charge", "p_paren_credit"]);
+    expect(creditResult.duplicateBoilerplate).toBe(1);
+  });
+
+  it("falls back to an eligible duplicate copy when the preferred copy's document hits its per-document quota", () => {
+    const clause = (idx: number, amount: number) =>
+      `Payment clause ${idx} under Harbor County schedule obligates $${amount} for monthly compliance verification.`;
+    const fifthClause = clause(5, 5000);
+    const candidates: CorpusSelectionCandidate<{ readonly id: string }>[] = [
+      makeCandidate({ passageId: "p_a_1", documentId: "ev_doc_a", text: clause(1, 1000), score: 10 }),
+      makeCandidate({ passageId: "p_a_2", documentId: "ev_doc_a", text: clause(2, 2000), score: 9 }),
+      makeCandidate({ passageId: "p_a_3", documentId: "ev_doc_a", text: clause(3, 3000), score: 8 }),
+      makeCandidate({ passageId: "p_a_4", documentId: "ev_doc_a", text: clause(4, 4000), score: 7 }),
+      makeCandidate({ passageId: "p_a_5", documentId: "ev_doc_a", text: fifthClause, score: 6 }),
+      makeCandidate({ passageId: "p_b_5_copy", documentId: "ev_doc_b", text: fifthClause, score: 2 }),
+      makeCandidate({ passageId: "p_c_1", documentId: "ev_doc_c", text: "Unrelated inspector memo covering regional warehouse review.", score: 5 })
+    ];
+    const result = selectCorpusPassages(candidates, {
+      maxPassages: 10,
+      perDocumentQuota: 4,
+      textBudgetBytes: 32_768,
+      payloadBudgetBytes: 65_536,
+      initialPayloadBytes: 1_024
+    });
+    expect(result.selected.map((item) => item.passageId)).toContain("p_b_5_copy");
+    expect(result.selected.map((item) => item.passageId)).not.toContain("p_a_5");
+    expect(result.selected.filter((item) => item.documentId === "ev_doc_a")).toHaveLength(4);
+    expect(result.duplicateBoilerplate).toBe(1);
+    expect(result.budgetOmitted).toBe(0);
+    expect(result.selected.length + result.duplicateBoilerplate + result.budgetOmitted).toBe(candidates.length);
+  });
+
+  it("ignores withdrawn or superseded assertion dates when deriving fallback yearMonth buckets for undated passages", async () => {
+    const marchDocs = Array.from({ length: 32 }, (_, idx) => ({
+      evidenceId: `ev_m_${String(idx).padStart(2, "0")}`,
+      ingestionEventId: `evt_ingest_ev_m_${String(idx).padStart(2, "0")}`,
+      sourceLabel: `march-memo-${idx}.pdf`,
+      contentHash: hashFor(`march_${idx}`),
+      safeNarrative: `March memo ${idx}`
+    }));
+    const targetDoc = {
+      evidenceId: "ev_superseded_target",
+      ingestionEventId: "evt_ingest_ev_superseded_target",
+      sourceLabel: "undated-addendum.pdf",
+      contentHash: hashFor("superseded_target"),
+      safeNarrative: "Addendum without inline date"
+    };
+    const allDocs = [...marchDocs, targetDoc];
+    const baseCitation = {
+      workspaceId: "ws_c10",
+      evidenceId: targetDoc.evidenceId,
+      sourceContentHash: targetDoc.contentHash,
+      extractionId: "parse_target",
+      extractionContentHash: hashFor("parse_target_out"),
+      locator: { kind: "text" as const, block: 1, start: 0, end: 25 },
+      provenanceEventIds: [targetDoc.ingestionEventId],
+      quote: "Undated addendum excerpt.",
+      passageIndex: 0
+    };
+    const events: KnowledgeEvent[] = [
+      ...allDocs.map((doc, idx) => makeIngestedEvent(doc.evidenceId, doc.sourceLabel, doc.contentHash, idx + 1)),
+      {
+        id: "evt_prop_march",
+        type: "knowledge.proposed",
+        version: 1,
+        streamId: "ws_c10",
+        sequence: 100,
+        context: makeContext(100),
+        payload: {
+          assertionId: "as_old_march",
+          workspaceId: "ws_c10",
+          kind: "occurrence",
+          predicate: "occurred",
+          subjectMentionId: "m_addendum",
+          value: { type: "string", value: "Addendum executed" },
+          occurredTime: { start: "2024-03-05", uncertain: false },
+          evidence: [baseCitation],
+          schemaId: "investigation.v1",
+          provenance: { kind: "manual" }
+        }
+      } as unknown as KnowledgeEvent,
+      {
+        id: "evt_accept_march",
+        type: "knowledge.reviewed",
+        version: 1,
+        streamId: "ws_c10",
+        sequence: 101,
+        context: makeContext(101),
+        payload: {
+          workspaceId: "ws_c10",
+          assertionId: "as_old_march",
+          proposalEventId: "evt_prop_march",
+          action: "accept",
+          rationale: "Initial date"
+        }
+      } as unknown as KnowledgeEvent,
+      {
+        id: "evt_prop_june",
+        type: "knowledge.proposed",
+        version: 1,
+        streamId: "ws_c10",
+        sequence: 102,
+        context: makeContext(102),
+        payload: {
+          assertionId: "as_new_june",
+          workspaceId: "ws_c10",
+          kind: "occurrence",
+          predicate: "occurred",
+          subjectMentionId: "m_addendum",
+          value: { type: "string", value: "Addendum executed" },
+          occurredTime: { start: "2024-06-18", uncertain: false },
+          evidence: [baseCitation],
+          schemaId: "investigation.v1",
+          provenance: { kind: "manual" }
+        }
+      } as unknown as KnowledgeEvent,
+      {
+        id: "evt_supersede_march",
+        type: "knowledge.reviewed",
+        version: 1,
+        streamId: "ws_c10",
+        sequence: 103,
+        context: makeContext(103),
+        payload: {
+          workspaceId: "ws_c10",
+          assertionId: "as_old_march",
+          proposalEventId: "evt_prop_march",
+          action: "supersede",
+          replacementId: "as_new_june",
+          rationale: "Corrected to June"
+        }
+      } as unknown as KnowledgeEvent,
+      {
+        id: "evt_accept_june",
+        type: "knowledge.reviewed",
+        version: 1,
+        streamId: "ws_c10",
+        sequence: 104,
+        context: makeContext(104),
+        payload: {
+          workspaceId: "ws_c10",
+          assertionId: "as_new_june",
+          proposalEventId: "evt_prop_june",
+          action: "accept",
+          rationale: "Verified June date"
+        }
+      } as unknown as KnowledgeEvent
+    ];
+
+    const registry = createContextPackRegistry();
+    registerSeedPacks(registry, allDocs);
+    registerCorpusPassagesContextPack(registry, {
+      generatedAt: now(),
+      querySeeds: { taskTitle: "addendum review" },
+      source: {
+        readEvents: async () => events,
+        searchPassagesBatch: async (queries) =>
+          queries.map((_, idx) =>
+            idx === 0
+              ? [
+                  ...marchDocs.map((doc, docIdx) => ({
+                    passageId: `passage:${doc.evidenceId}`,
+                    evidenceId: doc.evidenceId,
+                    contentHash: doc.contentHash,
+                    text: `March review note ${docIdx} recorded on 2024-03-${String((docIdx % 28) + 1).padStart(2, "0")}.`,
+                    score: 10 - docIdx * 0.01
+                  })),
+                  {
+                    passageId: `passage:${targetDoc.evidenceId}`,
+                    evidenceId: targetDoc.evidenceId,
+                    contentHash: targetDoc.contentHash,
+                    text: "Undated addendum excerpt covering county oversight responsibilities.",
+                    score: 1.0
+                  }
+                ]
+              : []
+          )
+      }
+    });
+
+    const resolved = await registry.buildResolved(corpusPassagesContextPackId);
+    const payload = parseCorpusPassagesPayload(resolved.payload);
+    expect(payload.passages).toHaveLength(32);
+    expect(payload.passages.map((p) => p.evidenceId)).toContain(targetDoc.evidenceId);
+    expect(payload.passages[1]!.evidenceId).toBe(targetDoc.evidenceId);
   });
 
   it("enforces all SECURITY.md withholding strictly before boilerplate dedup and records exact omitted.duplicateBoilerplate", async () => {

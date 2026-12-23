@@ -36,6 +36,7 @@ export interface PassageFactsSignature {
   readonly amounts: ReadonlySet<string>;
   readonly numbers: ReadonlySet<string>;
   readonly dates: ReadonlySet<string>;
+  readonly factClauses: readonly string[];
   readonly earliestYearMonth?: string | undefined;
 }
 
@@ -69,9 +70,13 @@ const slashDatePattern = /\b(0?[1-9]|1[0-2])[/-](0?[1-9]|[12]\d|3[01])[/-]((?:19
 const monthDayDatePattern = new RegExp(`\\b(${monthNamesPattern})\\.?\\s+(0?[1-9]|[12]\\d|3[01])(?:st|nd|rd|th)?(?:,?\\s+((?:19|20)\\d{2}))?\\b`, "gi");
 const dayMonthDatePattern = new RegExp(`\\b(0?[1-9]|[12]\\d|3[01])(?:st|nd|rd|th)?\\s+(?:of\\s+)?(${monthNamesPattern})\\.?(?:,?\\s+((?:19|20)\\d{2}))?\\b`, "gi");
 const monthYearDatePattern = new RegExp(`\\b(${monthNamesPattern})\\.?\\s+((?:19|20)\\d{2})\\b`, "gi");
+const parenPrefixCurrencyPattern = /\(\s*(?:(\$|€|£)|\b(usd|eur|gbp)\b)\s*(\d[\d,]*(?:\.\d+)?)(?:(?:\s*(thousand|million|billion))|([kmb]))?\s*\)/gi;
+const parenSuffixCurrencyPattern = /\(\s*(\d[\d,]*(?:\.\d+)?)(?:\s*(thousand|million|billion))?\s*(dollars|usd|cents|euros|eur|pounds|gbp)\s*\)/gi;
 const prefixCurrencyPattern = /(-?)(?:(\$|€|£)|\b(usd|eur|gbp)\b)\s*(-?\d[\d,]*(?:\.\d+)?)(?:(?:\s*(thousand|million|billion))|([kmb]))?\b/gi;
 const suffixCurrencyPattern = /(?<![A-Za-z0-9])(-?\d[\d,]*(?:\.\d+)?)(?:\s*(thousand|million|billion))?\s*(dollars|usd|cents|euros|eur|pounds|gbp)\b/gi;
-const plainNumberPattern = /(?:^|[\s(])(-?\d[\d,]*(?:\.\d+)?)(?:\s*(thousand|million|billion)\b)?(%?)|\b(\d[\d,]*(?:\.\d+)?)(?:\s*(thousand|million|billion)\b)?(%?)/gi;
+const parenAccountingNumberPattern = /\(\s*(\d{1,3}(?:,\d{3})+|\d+\.\d+)(?:\s*(thousand|million|billion)\b)?(%?)\s*\)/gi;
+const plainNumberPattern = /(^|[\s(])(-?\d[\d,]*(?:\.\d+)?)(?:\s*(thousand|million|billion)\b)?(%?)|\b(\d[\d,]*(?:\.\d+)?)(?:\s*(thousand|million|billion)\b)?(%?)/gi;
+const placeholderSplitPattern = /(<(?:date|amt):[^>]+>)/g;
 const validYearMonthPattern = /^((?:19|20)\d{2})-(0[1-9]|1[0-2])$/;
 
 export function normalizeBoilerplateText(text: string): string {
@@ -86,11 +91,18 @@ export function extractPassageFactsSignature(text: string): PassageFactsSignatur
   const recordDate = (token: string, ym?: string): string => {
     dates.add(token);
     if (ym !== undefined) yearMonths.push(ym);
-    return " ";
+    return ` <date:${token}> `;
   };
-  let remaining = text.normalize("NFKC");
-  remaining = remaining.replace(isoDatePattern, (_, y: string, m: string, d: string) => recordDate(`${y}-${m}-${d}`, `${y}-${m}`));
-  remaining = remaining.replace(slashDatePattern, (_, m: string, d: string, y: string) => {
+  const recordAmount = (currency: string, value: string | undefined): string => {
+    if (value === undefined) return " ";
+    const token = `${currency}:${value}`;
+    amounts.add(token);
+    return ` <amt:${token}> `;
+  };
+
+  let canonical = text.normalize("NFKC").replace(/[\u2212\u2013\u2010\u2011](?=[$€£\d])/g, "-");
+  canonical = canonical.replace(isoDatePattern, (_, y: string, m: string, d: string) => recordDate(`${y}-${m}-${d}`, `${y}-${m}`));
+  canonical = canonical.replace(slashDatePattern, (_, m: string, d: string, y: string) => {
     const mm = m.padStart(2, "0");
     const dd = d.padStart(2, "0");
     return y.length === 4 ? recordDate(`${y}-${mm}-${dd}`, `${y}-${mm}`) : recordDate(`yy${y}-${mm}-${dd}`);
@@ -101,35 +113,80 @@ export function extractPassageFactsSignature(text: string): PassageFactsSignatur
     const dd = dayRaw.padStart(2, "0");
     return yearRaw !== undefined ? recordDate(`${yearRaw}-${mm}-${dd}`, `${yearRaw}-${mm}`) : recordDate(`${mm}-${dd}`);
   };
-  remaining = remaining.replace(monthDayDatePattern, (_, m: string, d: string, y?: string) => recordMonthDay(m, d, y));
-  remaining = remaining.replace(dayMonthDatePattern, (_, d: string, m: string, y?: string) => recordMonthDay(m, d, y));
-  remaining = remaining.replace(monthYearDatePattern, (_, m: string, y: string) => {
+  canonical = canonical.replace(monthDayDatePattern, (_, m: string, d: string, y?: string) => recordMonthDay(m, d, y));
+  canonical = canonical.replace(dayMonthDatePattern, (_, d: string, m: string, y?: string) => recordMonthDay(m, d, y));
+  canonical = canonical.replace(monthYearDatePattern, (_, m: string, y: string) => {
     const mm = monthIndexByName[m.toLowerCase()];
     return mm === undefined ? " " : recordDate(`${y}-${mm}`, `${y}-${mm}`);
   });
-  remaining = remaining.replace(isoYearMonthPattern, (_, y: string, m: string) => recordDate(`${y}-${m}`, `${y}-${m}`));
-  remaining = remaining.replace(
-    prefixCurrencyPattern,
-    (_, leadSign: string, symbol: string | undefined, code: string | undefined, rawNum: string, wordMult?: string, shortMult?: string) => {
-      const value = canonicalNumericValue(`${leadSign}${rawNum}`, wordMult ?? shortMult);
-      if (value !== undefined) amounts.add(`${canonicalCurrency(symbol ?? code ?? "$")}:${value}`);
-      return " ";
+  canonical = canonical.replace(isoYearMonthPattern, (_, y: string, m: string) => recordDate(`${y}-${m}`, `${y}-${m}`));
+
+  canonical = canonical.replace(
+    parenPrefixCurrencyPattern,
+    (_, symbol: string | undefined, code: string | undefined, rawNum: string, wordMult?: string, shortMult?: string) =>
+      recordAmount(canonicalCurrency(symbol ?? code ?? "$"), canonicalNumericValue(`-${rawNum}`, wordMult ?? shortMult))
+  );
+  canonical = canonical.replace(
+    parenSuffixCurrencyPattern,
+    (_, rawNum: string, wordMult: string | undefined, unit: string) => {
+      const lowered = unit.toLowerCase();
+      return recordAmount(canonicalCurrency(lowered), canonicalNumericValue(`-${rawNum}`, wordMult, lowered === "cents" ? 0.01 : 1));
     }
   );
-  remaining = remaining.replace(suffixCurrencyPattern, (_, rawNum: string, wordMult: string | undefined, unit: string) => {
-    const lowered = unit.toLowerCase();
-    const value = canonicalNumericValue(rawNum, wordMult, lowered === "cents" ? 0.01 : 1);
-    if (value !== undefined) amounts.add(`${canonicalCurrency(lowered)}:${value}`);
-    return " ";
-  });
-  for (const match of remaining.matchAll(plainNumberPattern)) {
-    const rawNum = match[1] ?? match[4];
-    if (rawNum === undefined) continue;
-    const value = canonicalNumericValue(rawNum, match[2] ?? match[5]);
-    if (value !== undefined) numbers.add(`${value}${match[3] ?? match[6] ?? ""}`);
+  canonical = canonical.replace(
+    prefixCurrencyPattern,
+    (_, leadSign: string, symbol: string | undefined, code: string | undefined, rawNum: string, wordMult?: string, shortMult?: string) =>
+      recordAmount(canonicalCurrency(symbol ?? code ?? "$"), canonicalNumericValue(`${leadSign}${rawNum}`, wordMult ?? shortMult))
+  );
+  canonical = canonical.replace(
+    suffixCurrencyPattern,
+    (_, rawNum: string, wordMult: string | undefined, unit: string) => {
+      const lowered = unit.toLowerCase();
+      return recordAmount(canonicalCurrency(lowered), canonicalNumericValue(rawNum, wordMult, lowered === "cents" ? 0.01 : 1));
+    }
+  );
+
+  canonical = canonical.split(placeholderSplitPattern).map((part) => {
+    if (part.startsWith("<date:") || part.startsWith("<amt:")) return part;
+    const withParenNegatives = part.replace(
+      parenAccountingNumberPattern,
+      (_, rawNum: string, mult?: string, pct?: string) => {
+        const value = canonicalNumericValue(`-${rawNum}`, mult);
+        if (value === undefined) return " ";
+        const token = `${value}${pct ?? ""}`;
+        numbers.add(token);
+        return ` <num:${token}> `;
+      }
+    );
+    return withParenNegatives.replace(
+      plainNumberPattern,
+      (full, lead: string | undefined, n1: string | undefined, m1: string | undefined, p1: string | undefined, n2: string | undefined, m2: string | undefined, p2: string | undefined) => {
+        const rawNum = n1 ?? n2;
+        if (rawNum === undefined) return full;
+        const value = canonicalNumericValue(rawNum, m1 ?? m2);
+        if (value === undefined) return full;
+        const token = `${value}${p1 ?? p2 ?? ""}`;
+        numbers.add(token);
+        return `${n1 !== undefined ? (lead ?? "") : ""} <num:${token}> `;
+      }
+    );
+  }).join("");
+
+  const factClauseSet = new Set<string>();
+  for (const rawClause of canonical.split(/[\r\n]+|[.!?;]+/)) {
+    if (!rawClause.includes("<date:") && !rawClause.includes("<amt:") && !rawClause.includes("<num:")) continue;
+    const normalizedClause = normalizeBoilerplateText(rawClause);
+    if (normalizedClause.length > 0) factClauseSet.add(normalizedClause);
   }
+  const factClauses = Object.freeze([...factClauseSet].sort());
   yearMonths.sort();
-  return Object.freeze({ amounts, numbers, dates, ...(yearMonths[0] === undefined ? {} : { earliestYearMonth: yearMonths[0] }) });
+  return Object.freeze({
+    amounts,
+    numbers,
+    dates,
+    factClauses,
+    ...(yearMonths[0] === undefined ? {} : { earliestYearMonth: yearMonths[0] })
+  });
 }
 
 export function extractYearMonthFromText(text: string): string | undefined {
@@ -139,41 +196,50 @@ export function extractYearMonthFromText(text: string): string | undefined {
 export function deduplicateCleanPassages<T>(
   candidates: readonly CorpusSelectionCandidate<T>[]
 ): { readonly kept: readonly CorpusSelectionCandidate<T>[]; readonly duplicateBoilerplate: number } {
-  const { kept, duplicateBoilerplate } = deduplicatePrepared(candidates.map(prepareCandidate).sort(comparePreparedCanonical));
-  return { kept: kept.map((entry) => entry.candidate), duplicateBoilerplate };
+  const clusters = clusterPrepared(candidates.map(prepareCandidate).sort(comparePreparedCanonical));
+  return {
+    kept: clusters.map((cluster) => cluster[0]!.candidate),
+    duplicateBoilerplate: clusters.reduce((sum, cluster) => sum + cluster.length - 1, 0)
+  };
 }
 
 export function selectCorpusPassages<T>(
   candidates: readonly CorpusSelectionCandidate<T>[],
   options: CorpusPassageSelectionOptions
 ): CorpusPassageSelectionResult<T> {
-  const { kept, duplicateBoilerplate } = deduplicatePrepared(candidates.map(prepareCandidate).sort(comparePreparedCanonical));
-  const distinctDocuments = new Set(kept.map((entry) => entry.candidate.documentId)).size;
+  const prepared = candidates.map(prepareCandidate).sort(comparePreparedCanonical);
+  const clusters = clusterPrepared(prepared);
+  const distinctDocuments = new Set(prepared.map((entry) => entry.candidate.documentId)).size;
   const perDocCap = distinctDocuments > 1 ? options.perDocumentQuota : options.maxPassages;
   const selected: CorpusSelectionCandidate<T>[] = [];
-  const remaining = [...kept];
+  const remainingClusters = [...clusters];
   const agencyCounts = new Map<string, number>();
   const timeBucketCounts = new Map<string, number>();
   const agencyTimeCounts = new Map<string, number>();
   const docCounts = new Map<string, number>();
   let textBytes = 0;
   let payloadBytes = options.initialPayloadBytes;
+  let duplicateBoilerplate = 0;
 
-  while (selected.length < options.maxPassages && remaining.length > 0) {
-    let bestIndex = -1;
+  while (selected.length < options.maxPassages && remainingClusters.length > 0) {
+    let bestClusterIndex = -1;
     let bestEntry: PreparedCandidate<T> | undefined;
-    for (let index = 0; index < remaining.length; index += 1) {
-      const entry = remaining[index]!;
-      if ((docCounts.get(entry.candidate.documentId) ?? 0) >= perDocCap) continue;
-      if (textBytes + entry.candidate.textBytes > options.textBudgetBytes ||
-        payloadBytes + entry.candidate.entryBytes > options.payloadBudgetBytes) continue;
-      if (bestEntry === undefined || compareDiversityStep(entry, bestEntry, agencyCounts, timeBucketCounts, docCounts, agencyTimeCounts) < 0) {
-        bestEntry = entry;
-        bestIndex = index;
+    for (let clusterIndex = 0; clusterIndex < remainingClusters.length; clusterIndex += 1) {
+      const cluster = remainingClusters[clusterIndex]!;
+      const rep = cluster.find((entry) =>
+        (docCounts.get(entry.candidate.documentId) ?? 0) < perDocCap &&
+        textBytes + entry.candidate.textBytes <= options.textBudgetBytes &&
+        payloadBytes + entry.candidate.entryBytes <= options.payloadBudgetBytes
+      );
+      if (rep === undefined) continue;
+      if (bestEntry === undefined || compareDiversityStep(rep, bestEntry, agencyCounts, timeBucketCounts, docCounts, agencyTimeCounts) < 0) {
+        bestEntry = rep;
+        bestClusterIndex = clusterIndex;
       }
     }
-    if (bestIndex === -1 || bestEntry === undefined) break;
-    remaining.splice(bestIndex, 1);
+    if (bestClusterIndex === -1 || bestEntry === undefined) break;
+    const [chosenCluster] = remainingClusters.splice(bestClusterIndex, 1);
+    duplicateBoilerplate += chosenCluster!.length - 1;
     selected.push(bestEntry.candidate);
     textBytes += bestEntry.candidate.textBytes;
     payloadBytes += bestEntry.candidate.entryBytes;
@@ -182,26 +248,29 @@ export function selectCorpusPassages<T>(
     agencyTimeCounts.set(bestEntry.agencyTimeKey, (agencyTimeCounts.get(bestEntry.agencyTimeKey) ?? 0) + 1);
     docCounts.set(bestEntry.candidate.documentId, (docCounts.get(bestEntry.candidate.documentId) ?? 0) + 1);
   }
-  return { selected, duplicateBoilerplate, budgetOmitted: remaining.length };
+
+  const budgetOmitted = remainingClusters.reduce((sum, cluster) => sum + cluster.length, 0);
+  return { selected, duplicateBoilerplate, budgetOmitted };
 }
 
-function deduplicatePrepared<T>(
-  prepared: readonly PreparedCandidate<T>[]
-): { readonly kept: PreparedCandidate<T>[]; readonly duplicateBoilerplate: number } {
-  const kept: PreparedCandidate<T>[] = [];
-  const byFactKey = new Map<string, PreparedCandidate<T>[]>();
-  let duplicateBoilerplate = 0;
+function clusterPrepared<T>(prepared: readonly PreparedCandidate<T>[]): PreparedCandidate<T>[][] {
+  const clusters: PreparedCandidate<T>[][] = [];
+  const byFactKey = new Map<string, PreparedCandidate<T>[][]>();
   for (const entry of prepared) {
     const bucket = byFactKey.get(entry.factKey);
-    if (bucket !== undefined && bucket.some((canonical) => isNearDuplicateBoilerplate(entry.fingerprint, canonical.fingerprint))) {
-      duplicateBoilerplate += 1;
+    const matchedCluster = bucket?.find((cluster) =>
+      isNearDuplicateBoilerplate(entry.fingerprint, cluster[0]!.fingerprint)
+    );
+    if (matchedCluster !== undefined) {
+      matchedCluster.push(entry);
       continue;
     }
-    kept.push(entry);
-    if (bucket === undefined) byFactKey.set(entry.factKey, [entry]);
-    else bucket.push(entry);
+    const created = [entry];
+    clusters.push(created);
+    if (bucket === undefined) byFactKey.set(entry.factKey, [created]);
+    else bucket.push(created);
   }
-  return { kept, duplicateBoilerplate };
+  return clusters;
 }
 
 function prepareCandidate<T>(candidate: CorpusSelectionCandidate<T>): PreparedCandidate<T> {
@@ -222,7 +291,12 @@ function prepareCandidate<T>(candidate: CorpusSelectionCandidate<T>): PreparedCa
     timeBucket,
     agencyTimeKey: `${agency}\0${timeBucket}`,
     earliestSortKey,
-    factKey: JSON.stringify([[...facts.amounts].sort(), [...facts.numbers].sort(), [...facts.dates].sort()]),
+    factKey: JSON.stringify([
+      [...facts.amounts].sort(),
+      [...facts.numbers].sort(),
+      [...facts.dates].sort(),
+      facts.factClauses
+    ]),
     fingerprint: extractBoilerplateFingerprint(candidate.text)
   };
 }

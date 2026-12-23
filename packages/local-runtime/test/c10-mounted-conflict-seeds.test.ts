@@ -377,7 +377,7 @@ describe("Phase 3 C10 mounted C8 conflict-seed query threading", () => {
           return await fixture.executeWithTextSearch<R>(batch);
         }
       };
-      const snapshot: MountedContextBuildReadSnapshot = Object.freeze({
+      const preRunSnapshot: MountedContextBuildReadSnapshot = Object.freeze({
         events,
         governance: buildGovernanceProjection(events),
         restrictionCache: createMountedModelInputRestrictionCache(),
@@ -389,24 +389,29 @@ describe("Phase 3 C10 mounted C8 conflict-seed query threading", () => {
         handle,
         evidence,
         revalidate: async () => {},
-        readSourceArtifact: snapshot.readSourceArtifact,
+        readSourceArtifact: preRunSnapshot.readSourceArtifact,
         exportableOnly: false,
         planner: runType === "investigation-planner",
         modelInput: true,
         searchText: "contract reimbursement audit",
         runType,
-        contextBuildSnapshot: snapshot
+        contextBuildSnapshot: preRunSnapshot
       });
 
       phase = "corpus";
+      const corpusSnapshot: MountedContextBuildReadSnapshot = Object.freeze({
+        events,
+        governance: buildGovernanceProjection(events),
+        restrictionCache: createMountedModelInputRestrictionCache(),
+        readSourceArtifact: (hash: ContentHash) => fixture.blobStore.get(hash)
+      });
       const corpusSource = createMountedCorpusPassagesSource({
         graph: { client, databaseName: fixture.workspaceId },
         handle,
         evidence,
         revalidate: async () => {},
-        readSourceArtifact: snapshot.readSourceArtifact,
-        contextBuildSnapshot: snapshot,
-        runType
+        readSourceArtifact: corpusSnapshot.readSourceArtifact,
+        contextBuildSnapshot: corpusSnapshot
       });
       const registry = createContextPackRegistry();
       registerMountedSeedPacks(registry, fixture.ingested);
@@ -439,6 +444,81 @@ describe("Phase 3 C10 mounted C8 conflict-seed query threading", () => {
     const planner = await runScenario("investigation-planner");
     expect(planner.graphContext.conflictSeedQueries).toEqual([]);
     expect(planner.graphQueries.some((q) => q.includes(identifierHubLabel))).toBe(false);
+    expect(planner.payload.queryPlan.bm25.some((q) => q.includes("150000"))).toBe(false);
+  });
+
+  it("invalidates cached conflict-seed queries fail-closed when a non-tail ledger event lands before corpus assembly", async () => {
+    const fixture = await setupMountedConflictFixture(true);
+    const eventsBefore = await fixture.ledger.readAll();
+    const evidence = fixture.ingested.map((doc) => ({ evidenceId: doc.evidenceId, contentHash: doc.contentHash }));
+    const handle = {
+      ledger: fixture.ledger,
+      mountedWorkspace: {
+        workspaceId: fixture.workspaceId,
+        paths: { derivativeRoot: fixture.created.paths.derivativeRoot }
+      }
+    };
+    const client: HelixReadClient = { executeRead: fixture.executeWithTextSearch };
+    const preRunSnapshot: MountedContextBuildReadSnapshot = Object.freeze({
+      events: eventsBefore,
+      governance: buildGovernanceProjection(eventsBefore),
+      restrictionCache: createMountedModelInputRestrictionCache(),
+      readSourceArtifact: (hash: ContentHash) => fixture.blobStore.get(hash)
+    });
+    const graphContext = await readMountedSpecialistGraph({
+      graph: { client, databaseName: fixture.workspaceId },
+      handle,
+      evidence,
+      revalidate: async () => {},
+      readSourceArtifact: preRunSnapshot.readSourceArtifact,
+      exportableOnly: false,
+      planner: false,
+      modelInput: true,
+      searchText: "contract reimbursement audit",
+      runType: "contradiction-finder",
+      contextBuildSnapshot: preRunSnapshot
+    });
+    expect(graphContext.conflictSeedQueries!.length).toBeGreaterThanOrEqual(2);
+
+    const extraBytes = Buffer.from("Unrelated third document.", "utf8");
+    const extraHash = sha256ContentHash(extraBytes);
+    await fixture.blobStore.put(extraBytes);
+    await fixture.ledger.append({
+      type: "evidence.ingested",
+      version: 1,
+      streamId: "ev_c10_doc3",
+      context: {
+        occurredAt,
+        actor,
+        correlationId: "corr_c10_mut",
+        coreVersion: "0.1.0",
+        packVersions: { core: "0.1.0" }
+      },
+      payload: {
+        evidenceId: "ev_c10_doc3",
+        source: { kind: "file", label: "extra.txt" },
+        contentHash: extraHash,
+        mediaType: "text/plain",
+        sizeBytes: extraBytes.byteLength
+      }
+    });
+    const eventsAfter = await fixture.ledger.readAll();
+    const corpusSnapshot: MountedContextBuildReadSnapshot = Object.freeze({
+      events: eventsAfter,
+      governance: buildGovernanceProjection(eventsAfter),
+      restrictionCache: createMountedModelInputRestrictionCache(),
+      readSourceArtifact: (hash: ContentHash) => fixture.blobStore.get(hash)
+    });
+    const corpusSource = createMountedCorpusPassagesSource({
+      graph: { client, databaseName: fixture.workspaceId },
+      handle,
+      evidence,
+      revalidate: async () => {},
+      readSourceArtifact: corpusSnapshot.readSourceArtifact,
+      contextBuildSnapshot: corpusSnapshot
+    });
+    const queriesAfterMutation = await corpusSource.readConflictSeedQueries!(eventsAfter, evidence.map((e) => e.evidenceId));
+    expect(queriesAfterMutation).toEqual([]);
   });
 
   it("gracefully produces empty conflict-seed queries when 0 advisory conflict seeds exist", async () => {

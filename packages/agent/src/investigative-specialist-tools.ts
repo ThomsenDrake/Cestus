@@ -12,7 +12,9 @@ import {
 } from "../../helix-contrib/src/index.js";
 import type { KnowledgeEvent } from "../../ontology/src/contracts.js";
 import { containsCredentialShapedEvidenceText } from "../../ontology/src/credential-text.js";
+import { buildGraphProjection } from "../../ontology/src/graph-projection.js";
 import { projectIngestionProducers } from "../../ontology/src/ingestion-producer.js";
+import { applyKnowledgeEvents } from "../../ontology/src/knowledge-projection.js";
 import { modelInputWithheldEvidenceIds } from "../../ontology/src/model-input-restriction.js";
 import { matchSourceQuote } from "../../ontology/src/knowledge-grounding.js";
 import { hashAgentContextPack, registerContextPackPayloadParserAuthority, type AgentContextPackJsonValue, type ContextPackDescriptor, type ContextPackRef, type ContextPackRegistry } from "./context-packs.js";
@@ -1417,10 +1419,27 @@ function eligibleCorpusEvidence(
   } catch {
     projectedProducers = undefined;
   }
-  const acceptedProposalIds = new Set<string>();
-  for (const event of events) {
-    if (event.type === "knowledge.reviewed" && event.context.actor.kind === "human" && event.payload.action === "accept") {
-      acceptedProposalIds.add(event.payload.proposalEventId);
+  if (events.some((event) => event.type === "knowledge.proposed")) {
+    try {
+      const knowledge = applyKnowledgeEvents(buildGraphProjection(events), events);
+      for (const proposal of knowledge.proposals) {
+        if (proposal.reviewState !== "accepted") continue;
+        const rawStart =
+          proposal.occurredTime?.start ??
+          proposal.publicationTime?.start ??
+          (proposal.value.type === "date" ? proposal.value.value : undefined);
+        const ym = typeof rawStart === "string" ? /^((?:19|20)\d{2}-(?:0[1-9]|1[0-2]))/.exec(rawStart)?.[1] : undefined;
+        if (ym === undefined) continue;
+        for (const citation of proposal.evidence) {
+          if (!scope.has(citation.evidenceId)) continue;
+          const existingYm = acceptedYearMonthByEvidence.get(citation.evidenceId);
+          if (existingYm === undefined || ym.localeCompare(existingYm) < 0) {
+            acceptedYearMonthByEvidence.set(citation.evidenceId, ym);
+          }
+        }
+      }
+    } catch {
+      acceptedYearMonthByEvidence.clear();
     }
   }
   const occurrenceNameById = new Map<string, string>();
@@ -1440,19 +1459,6 @@ function eligibleCorpusEvidence(
         const existingAgency = producerAgencyByEvidence.get(event.payload.evidenceId);
         if (existingAgency === undefined || agencyKey.localeCompare(existingAgency) < 0) {
           producerAgencyByEvidence.set(event.payload.evidenceId, agencyKey);
-        }
-      }
-    } else if (event.type === "knowledge.proposed" && acceptedProposalIds.has(event.id)) {
-      const rawStart = event.payload.occurredTime?.start ?? event.payload.publicationTime?.start;
-      const ymMatch = typeof rawStart === "string" ? /^((?:19|20)\d{2}-(?:0[1-9]|1[0-2]))/.exec(rawStart) : null;
-      const ym = ymMatch?.[1];
-      if (ym !== undefined) {
-        for (const citation of event.payload.evidence) {
-          if (!scope.has(citation.evidenceId)) continue;
-          const existingYm = acceptedYearMonthByEvidence.get(citation.evidenceId);
-          if (existingYm === undefined || ym.localeCompare(existingYm) < 0) {
-            acceptedYearMonthByEvidence.set(citation.evidenceId, ym);
-          }
         }
       }
     }
