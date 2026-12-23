@@ -35,7 +35,9 @@ import {
   investigativeProjectionLabel,
   linkedToHubEdgeLabel,
   normalizeIdentifierHubValue,
-  normalizeMetricUnit
+  normalizeMetricUnit,
+  quantitativeFieldGroupForLabel,
+  quoteMentionsIdentifierHub
 } from "../src/helix-bridge.js";
 import {
   findAdvisoryConflictSeeds,
@@ -2542,5 +2544,256 @@ describe("C8 Devin Review regression coverage", () => {
     expect(result.paths.every((path) => path.evidenceRefs.every((ref) => ref.evidenceId !== "ev_hop_withheld"))).toBe(
       true
     );
+  });
+
+  it("handles PR #168 Devin Review edge cases: multi-citation metric grounding, complete-token identifier matching, periodic count units, hyphenated Tax-ID, and trailing # contract headers", async () => {
+    expect(quoteMentionsIdentifierHub("contract", "po-123", "See PO-123-45 for details.")).toBe(false);
+    expect(quoteMentionsIdentifierHub("contract", "po-123", "See PO-123/45 for details.")).toBe(false);
+    expect(quoteMentionsIdentifierHub("contract", "po-123", "See PO-123_45 for details.")).toBe(false);
+    expect(quoteMentionsIdentifierHub("contract", "po-123", "See X-PO-123 for details.")).toBe(false);
+    expect(quoteMentionsIdentifierHub("contract", "po-123", "See PO-123.")).toBe(true);
+
+    expect(
+      extractIdentifierHubsFromTableCells([
+        { header: "Vendor Tax-ID", value: "12-3456789" },
+        { header: "Vendor Tax", value: "$400" },
+        { header: "Contract Tax Amount", value: "$900" },
+        { header: "Vendor Contract #", value: "CTR-HASH-55" },
+        { header: "Agency PO #", value: "PO-HASH-66" }
+      ]).map((hub) => hub.stableKey)
+    ).toEqual([
+      "hub:contract:ctr-hash-55",
+      "hub:contract:po-hash-66",
+      "hub:vendor:ein:12-3456789"
+    ]);
+    expect(extractIdentifierHubsFromText("Vendor Tax-ID: 12-3456789").map((hub) => hub.stableKey)).toEqual([
+      "hub:vendor:ein:12-3456789"
+    ]);
+
+    expect(normalizeMetricUnit(undefined, "Annual Bed Count")).toBe("beds");
+    expect(quantitativeFieldGroupForLabel("Annual Bed Count", "beds")).toBe("count");
+    expect(normalizeMetricUnit(undefined, "Annual Inmate Count")).toBe("people");
+    expect(quantitativeFieldGroupForLabel("Annual Inmate Count", "people")).toBe("count");
+
+    const ledger = new InMemoryEventLedger();
+    const { blobStore, derivativeStore } = makeStores("cestus-c8-devin-168-");
+    const transport = new InMemoryHelixGraphTransport();
+
+    await seedSchemaAndAgency(ledger, "src_d168_1", "agency_d168_1", "Devin Audit One", true);
+    await seedSchemaAndAgency(ledger, "src_d168_2", "agency_d168_2", "Devin Audit Two");
+
+    await ingestCsvDoc({
+      ledger,
+      blobStore,
+      derivativeStore,
+      sourceCollectionId: "src_d168_1",
+      evidenceId: "ev_d168_beds",
+      headers: ["Facility ID", "Annual Bed Count"],
+      rows: [["FAC-SNAP-1", "100"]]
+    });
+    await ingestCsvDoc({
+      ledger,
+      blobStore,
+      derivativeStore,
+      sourceCollectionId: "src_d168_2",
+      evidenceId: "ev_d168_inmates",
+      headers: ["Facility ID", "Annual Inmate Count"],
+      rows: [["FAC-SNAP-1", "80"]]
+    });
+
+    const docLedgerAmt = await ingestTextDoc({
+      ledger,
+      blobStore,
+      derivativeStore,
+      sourceCollectionId: "src_d168_1",
+      evidenceId: "ev_d168_ledger",
+      passages: ["Disbursement ledger records USD 75000 paid on 2025-06-15."]
+    });
+    const docSchedAddr = await ingestTextDoc({
+      ledger,
+      blobStore,
+      derivativeStore,
+      sourceCollectionId: "src_d168_1",
+      evidenceId: "ev_d168_sched",
+      passages: ["Harbor Operator LLC facility schedule lists 900 Harbor Boulevard as the operating site."]
+    });
+    const docOtherAmt = await ingestTextDoc({
+      ledger,
+      blobStore,
+      derivativeStore,
+      sourceCollectionId: "src_d168_2",
+      evidenceId: "ev_d168_other",
+      passages: ["External audit of Harbor Operator LLC at 900 Harbor Boulevard reports USD 95000 paid on 2025-06-15."]
+    });
+    const docPoLong = await ingestTextDoc({
+      ledger,
+      blobStore,
+      derivativeStore,
+      sourceCollectionId: "src_d168_1",
+      evidenceId: "ev_d168_po_long",
+      passages: ["Sub-order PO-123-45 references parent agreement."]
+    });
+    const docPoExact = await ingestTextDoc({
+      ledger,
+      blobStore,
+      derivativeStore,
+      sourceCollectionId: "src_d168_1",
+      evidenceId: "ev_d168_po_exact",
+      passages: ["Primary purchase order PO-123 approved by comptroller."]
+    });
+
+    const knowledgeService = new KnowledgeService({
+      ledger,
+      workspaceId,
+      authorizeEvidence: async () => {},
+      resolveCitation: async () => {}
+    });
+    const decide = async (payload: Record<string, unknown>) =>
+      knowledgeService.execute(
+        {
+          decisionId: `dec_${Math.random().toString(36).slice(2)}`,
+          expectedRevision: (await knowledgeService.read()).revision,
+          ...payload
+        },
+        actor
+      );
+
+    await decide({
+      action: "propose",
+      proposals: [
+        {
+          assertionId: "as_d168_org",
+          workspaceId,
+          kind: "entity",
+          predicate: "name",
+          mentionId: "m_d168_org",
+          entityType: "organization",
+          value: { type: "string", value: "Harbor Operator LLC" },
+          evidence: [docSchedAddr.citationFor(0, "Harbor Operator LLC")],
+          schemaId: "investigation.v1",
+          provenance: { kind: "manual" }
+        },
+        {
+          assertionId: "as_d168_ctr",
+          workspaceId,
+          kind: "entity",
+          predicate: "name",
+          mentionId: "m_d168_ctr",
+          entityType: "contract",
+          value: { type: "string", value: "Primary purchase order" },
+          evidence: [docPoExact.citationFor(0, "Primary purchase order")],
+          schemaId: "investigation.v1",
+          provenance: { kind: "manual" }
+        },
+        {
+          assertionId: "as_d168_po_id",
+          workspaceId,
+          kind: "fact",
+          subjectMentionId: "m_d168_ctr",
+          predicate: "identifier",
+          value: { type: "string", value: "PO-123" },
+          evidence: [
+            docPoLong.citationFor(0, "Sub-order PO-123-45 references parent agreement."),
+            docPoExact.citationFor(0, "Primary purchase order PO-123 approved by comptroller.")
+          ],
+          schemaId: "investigation.v1",
+          provenance: { kind: "manual" }
+        },
+        {
+          assertionId: "as_d168_occ_1",
+          workspaceId,
+          kind: "occurrence",
+          predicate: "payment",
+          occurrenceId: "occ_d168_1",
+          participants: [{ mentionId: "m_d168_org", role: "payee" }],
+          occurredTime: { start: "2025-06-15", uncertain: false },
+          value: { type: "string", value: "Disbursement ledger records" },
+          attributes: [
+            { predicate: "amount", value: { type: "number", value: 75000, unit: "USD" } },
+            { predicate: "address", value: { type: "string", value: "900 Harbor Boulevard" } }
+          ],
+          evidence: [
+            docLedgerAmt.citationFor(0, "Disbursement ledger records USD 75000 paid on 2025-06-15."),
+            docSchedAddr.citationFor(0, "Harbor Operator LLC facility schedule lists 900 Harbor Boulevard as the operating site.")
+          ],
+          schemaId: "investigation.v1",
+          provenance: { kind: "manual" }
+        },
+        {
+          assertionId: "as_d168_occ_2",
+          workspaceId,
+          kind: "occurrence",
+          predicate: "payment",
+          occurrenceId: "occ_d168_2",
+          participants: [{ mentionId: "m_d168_org", role: "payee" }],
+          occurredTime: { start: "2025-06-15", uncertain: false },
+          value: { type: "string", value: "External audit" },
+          attributes: [
+            { predicate: "amount", value: { type: "number", value: 95000, unit: "USD" } },
+            { predicate: "address", value: { type: "string", value: "900 Harbor Boulevard" } }
+          ],
+          evidence: [docOtherAmt.citationFor(0, "External audit of Harbor Operator LLC at 900 Harbor Boulevard reports USD 95000 paid on 2025-06-15.")],
+          schemaId: "investigation.v1",
+          provenance: { kind: "manual" }
+        }
+      ]
+    });
+
+    const proposals = (await knowledgeService.read()).proposals;
+    await decide({
+      action: "review",
+      reviews: proposals.map((proposal) => ({
+        assertionId: proposal.assertionId,
+        proposalEventId: proposal.proposalEventId,
+        action: "accept",
+        rationale: "Verified PR #168 Devin findings."
+      }))
+    });
+
+    await syncLedgerToHelix({ transport, databaseName: workspaceId, ledger, blobStore, derivativeStore });
+
+    const hubLinks = await transport.findEdgesByLabel(workspaceId, linkedToHubEdgeLabel);
+    const po123Link = hubLinks.find(
+      (edge) =>
+        edge.properties.sourceKind === "entity-fact" &&
+        edge.properties.assertionId === "as_d168_po_id" &&
+        edge.toStableKey === "hub:contract:po-123"
+    );
+    expect(po123Link).toBeDefined();
+    expect(po123Link?.properties.sourceId).toBe("ev_d168_po_exact");
+
+    const occAddrLink = hubLinks.find(
+      (edge) =>
+        edge.properties.sourceKind === "occurrence" &&
+        edge.properties.assertionId === "as_d168_occ_1" &&
+        edge.toStableKey === "hub:address:900 harbor blvd"
+    );
+    expect(occAddrLink).toBeDefined();
+    expect(occAddrLink?.properties.sourceId).toBe("ev_d168_sched");
+
+    const scope = makeScope({
+      client: transport,
+      databaseName: workspaceId,
+      ledger,
+      blobStore,
+      derivativeStore
+    });
+
+    const facSnapSeeds = await findAdvisoryConflictSeeds(scope, {
+      hubKeys: [identifierHubStableKey("facility", "fac-snap-1")]
+    });
+    expect(facSnapSeeds.seeds).toEqual([]);
+
+    const harborSeeds = await findAdvisoryConflictSeeds(scope, {
+      hubKeys: [identifierHubStableKey("address", "900 harbor blvd")]
+    });
+    expect(harborSeeds.seeds).toHaveLength(1);
+    expect(harborSeeds.seeds[0]!.values).toEqual([75000, 95000]);
+    const ref75k = harborSeeds.seeds[0]!.evidenceRefs.find((ref) => ref.value === 75000);
+    expect(ref75k).toBeDefined();
+    expect(ref75k?.evidenceId).toBe("ev_d168_ledger");
+    expect(ref75k?.contentHash).toBe(docLedgerAmt.contentHash);
+    expect(ref75k?.quote).toContain("USD 75000");
+    expect(harborSeeds.seeds[0]!.evidenceRefs.every((ref) => ref.evidenceId !== "ev_d168_sched")).toBe(true);
   });
 });

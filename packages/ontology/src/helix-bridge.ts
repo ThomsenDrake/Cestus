@@ -139,17 +139,17 @@ const FACILITY_LABEL_PREFIX_PATTERN =
 const TEXT_CONTRACT_LABELED_PATTERN =
   /\b(?:contract|agreement|purchase\s+order|solicitation|amendment)\b\s*(?:(?:number|num|no|id)\b(?:\.\s*|\s*[:#=-]\s*|\s+)|#\s*[:=-]?\s*|[:#]\s*|\s+)([A-Z0-9][A-Z0-9/_-]{2,31})\b/gi;
 const TEXT_CONTRACT_PREFIXED_PATTERN =
-  /\b((?:CTR|CNT|CON|PO|RFP|RFQ|SOL|IGSA|MOA|MOU|AMD|AGR)[-_][A-Z0-9][A-Z0-9_-]{1,28})\b/g;
+  /(?<![A-Za-z0-9/_-])((?:CTR|CNT|CON|PO|RFP|RFQ|SOL|IGSA|MOA|MOU|AMD|AGR)[-_][A-Z0-9][A-Z0-9/_-]{1,28})(?![A-Za-z0-9/_-])/g;
 const TEXT_EIN_PATTERN =
-  /\b(?:EIN|FEIN|Tax\s*ID)\b\s*[:#-]?\s*(\d{2}[-\s]?\d{7})\b/gi;
+  /\b(?:EIN|FEIN|Tax[\s_-]*ID)\b\s*[:#-]?\s*(\d{2}[-\s]?\d{7})\b/gi;
 const TEXT_VENDOR_LABELED_PATTERN =
   /\b(?:vendor|payee)\b\s*(?:(?:number|num|no|id)\b(?:\.\s*|\s*[:#=-]\s*|\s+)|#\s*[:=-]?\s*)([A-Z0-9][A-Z0-9_-]{2,28})\b/gi;
 const TEXT_VENDOR_PREFIXED_PATTERN =
-  /\b((?:VND|VEN|VID|VDR)[-_][A-Z0-9][A-Z0-9_-]{1,24})\b/g;
+  /(?<![A-Za-z0-9/_-])((?:VND|VEN|VID|VDR)[-_][A-Z0-9][A-Z0-9_-]{1,24})(?![A-Za-z0-9/_-])/g;
 const TEXT_FACILITY_LABELED_PATTERN =
   /\bfacility\b\s*(?:(?:number|num|no|id|code)\b(?:\.\s*|\s*[:#=-]\s*|\s+)|#\s*[:=-]?\s*)([A-Z0-9][A-Z0-9_-]{2,28})\b/gi;
 const TEXT_FACILITY_PREFIXED_PATTERN =
-  /\b((?:FAC|DET|SITE)[-_][A-Z0-9][A-Z0-9_-]{1,24})\b/g;
+  /(?<![A-Za-z0-9/_-])((?:FAC|DET|SITE)[-_][A-Z0-9][A-Z0-9_-]{1,24})(?![A-Za-z0-9/_-])/g;
 const TEXT_PRR_PREFIXED_PATTERN =
   /\b((?:PRR|FOIA|ORR|CPRA|OPRA)[-\s/#]?\d{2,4}[-\s/#][A-Z0-9_-]{1,20})\b/gi;
 const TEXT_PRR_LABELED_PATTERN =
@@ -178,11 +178,11 @@ const AMOUNT_HEADER_PATTERN =
 const DATE_HEADER_PATTERN =
   /\b(?:date|effective|expiration|expires|start[\s_-]*date|end[\s_-]*date|signed|executed|awarded[\s_-]*on|paid[\s_-]*on|invoice[\s_-]*date|service[\s_-]*date)\b/i;
 const NON_IDENTIFIER_HEADER_PATTERN =
-  /\b(?:status|type|kind|category|class|classification|tier|level|description|desc|notes?|comments?|remarks?|summary|title|purpose|scope|details?|reason|exemption|disposition|outcome|result|stage|phase|priority|flags?|tags?|contact|email|e-mail|phone|telephone|tel|fax|url|website|city|zip|zipcode|postal|country|region|district|officer|manager|director|coordinator|representative|owner|operator|line|item|index|row|page|version|revision|year|fy|fiscal|period|duration|term|months?|days?|weeks?|quarter|ceiling|cap|limit|balance|charges?|tax|taxes|discount|billing|revenue|percent|percentage|pct|ratio|score|hours?|annual|annually|yearly|weekly|monthly)\b/i;
+  /\b(?:status|type|kind|category|class|classification|tier|level|description|desc|notes?|comments?|remarks?|summary|title|purpose|scope|details?|reason|exemption|disposition|outcome|result|stage|phase|priority|flags?|tags?|contact|email|e-mail|phone|telephone|tel|fax|url|website|city|zip|zipcode|postal|country|region|district|officer|manager|director|coordinator|representative|owner|operator|line|item|index|row|page|version|revision|year|fy|fiscal|period|duration|term|months?|days?|weeks?|quarter|ceiling|cap|limit|balance|charges?|tax(?![\s_-]*id\b)|taxes|discount|billing|revenue|percent|percentage|pct|ratio|score|hours?|annual|annually|yearly|weekly|monthly)\b/i;
 const ATTRIBUTE_GEO_HEADER_PATTERN =
   /\b(?:contract|agreement|po|purchase[\s_-]*order|solicitation|rfp|rfq|amendment|award|grant|igsa|moa|mou|vendor|contractor|payee|supplier|provider|agency|department|bureau|office|sheriff|municipality|facility|detention[\s_-]*center|jail|prison|site|location|address|prr|foia)[\s_-]+(?:state|county)\b/i;
 const EXPLICIT_CONTRACT_ID_HEADER_PATTERN =
-  /\b(?:contract|agreement|po|purchase[\s_-]*order|solicitation|rfp|rfq|amendment|award|grant|igsa|moa|mou)[\s_-]*(?:number|num|no\.?|id|code|#)\b/i;
+  /\b(?:contract|agreement|po|purchase[\s_-]*order|solicitation|rfp|rfq|amendment|award|grant|igsa|moa|mou)[\s_-]*(?:(?:number|num|no\.?|id|code)\b|#)/i;
 
 const NUMERIC_CELL_PATTERN =
   /^\s*(?:(?<sign1>-)\s*)?(?<currency>[$€£]|USD\s+|EUR\s+|GBP\s+)?(?<sign2>-)?\s*(?<digits>(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)\s*(?<suffix>USD|EUR|GBP)?\s*$/i;
@@ -529,7 +529,7 @@ export function quoteMentionsIdentifierHub(
       .map((token) => token.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&"));
     if (escapedTokens.length === 0) return false;
     const pattern = new RegExp(
-      `(?<![a-z0-9])${escapedTokens.join("[\\s/_-]+")}(?![a-z0-9])`,
+      `(?<![a-z0-9])(?<![a-z0-9][/_-])${escapedTokens.join("[\\s/_-]+")}(?![a-z0-9])(?![/_-][a-z0-9])`,
       "u"
     );
     return pattern.test(foldedQuote);
@@ -551,7 +551,7 @@ export function quoteMentionsIdentifierHub(
       .map((token) => token.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&"));
     if (escapedTokens.length === 0) return false;
     const pattern = new RegExp(
-      `(?<![a-z0-9])${escapedTokens.join("[\\s_-]+")}(?![a-z0-9])`,
+      `(?<![a-z0-9])(?<![a-z0-9][/_-])${escapedTokens.join("[\\s_-]+")}(?![a-z0-9])(?![/_-][a-z0-9])`,
       "u"
     );
     return pattern.test(foldedQuote);
@@ -678,8 +678,20 @@ export function normalizeMetricUnit(
         : /\bper[\s_-]*unit\b|\/\s*unit\b/i.test(label)
           ? "unit"
           : undefined;
-  const labelComposed = formatComposedRate(currency, labelDenomUnit, labelTimePeriod);
-  if (labelComposed !== undefined) return labelComposed;
+  const hasExplicitTimeDenominator =
+    /\bper[\s_-]*(?:diem|day|hour|hr|week|wk|month|mo|year|yr)\b|\/\s*(?:day|hr|hour|wk|week|mo|month|yr|year)\b/i.test(
+      label
+    );
+  const isPeriodicCountSnapshot =
+    COUNT_HEADER_PATTERN.test(label) &&
+    currency === undefined &&
+    !RATE_HEADER_PATTERN.test(label) &&
+    labelDenomUnit === undefined &&
+    !hasExplicitTimeDenominator;
+  if (!isPeriodicCountSnapshot) {
+    const labelComposed = formatComposedRate(currency, labelDenomUnit, labelTimePeriod);
+    if (labelComposed !== undefined) return labelComposed;
+  }
   if (currency !== undefined) {
     return currency;
   }
@@ -690,22 +702,22 @@ export function normalizeMetricUnit(
 }
 
 export function quantitativeFieldGroupForLabel(label: string, normalizedUnit?: string): string {
-  if (
-    RATE_HEADER_PATTERN.test(label) ||
-    PERIODIC_OR_UNIT_RATE_LABEL_PATTERN.test(label) ||
-    (normalizedUnit !== undefined &&
-      /(?:per_diem|per_hour|per_week|per_month|per_year|per_bed|per_person|per_unit|\/day|\/hour|\/week|\/month|\/year|\/bed|\/person|\/unit)/i.test(
-        normalizedUnit
-      ))
-  ) {
+  const isRateUnit =
+    normalizedUnit !== undefined &&
+    /(?:per_diem|per_hour|per_week|per_month|per_year|per_bed|per_person|per_unit|\/day|\/hour|\/week|\/month|\/year|\/bed|\/person|\/unit)/i.test(
+      normalizedUnit
+    );
+  const isCountUnit =
+    normalizedUnit !== undefined &&
+    /^(?:beds?|units?|people|inmates?|detainees?|days?|hours?|months?|years?)$/i.test(normalizedUnit);
+  if (RATE_HEADER_PATTERN.test(label) || isRateUnit) {
     return "rate";
   }
-  if (
-    COUNT_HEADER_PATTERN.test(label) ||
-    (normalizedUnit !== undefined &&
-      /^(?:beds?|units?|people|inmates?|detainees?|days?|hours?|months?|years?)$/i.test(normalizedUnit))
-  ) {
+  if (COUNT_HEADER_PATTERN.test(label) || isCountUnit) {
     return "count";
+  }
+  if (PERIODIC_OR_UNIT_RATE_LABEL_PATTERN.test(label)) {
+    return "rate";
   }
   return "amount";
 }

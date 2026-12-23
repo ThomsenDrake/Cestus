@@ -27,6 +27,7 @@ import {
   quoteNamesBridge,
   type IdentifierHubKind
 } from "./helix-bridge.js";
+import type { KnowledgeValue } from "./knowledge-contracts.js";
 import { partialDateSchema } from "./knowledge-dates.js";
 import { matchGroundedValue, usesUSDateOrder } from "./knowledge-grounding.js";
 import type { ReviewedKnowledgeProposal } from "./knowledge-projection.js";
@@ -83,30 +84,56 @@ export function passageBlindspotKind(
   return hasCountyNa ? COUNTY_NA_BLINDSPOT_KIND : undefined;
 }
 
-export function extractProposalIsoDate(proposal: ReviewedKnowledgeProposal): string | undefined {
+export interface ProposalDateMetric {
+  readonly isoDate: string;
+  readonly predicate: string;
+  readonly groundedValue: Extract<KnowledgeValue, { type: "date" }>;
+}
+
+export function extractProposalDateMetric(proposal: ReviewedKnowledgeProposal): ProposalDateMetric | undefined {
   if (proposal.value.type === "date") {
-    return canonicalIsoDate(proposal.value.value);
+    const isoDate = canonicalIsoDate(proposal.value.value);
+    if (isoDate !== undefined) {
+      return { isoDate, predicate: proposal.predicate, groundedValue: proposal.value };
+    }
   }
   if (proposal.kind === "occurrence") {
-    return proposal.occurredTime !== undefined
-      ? canonicalIsoDate(proposal.occurredTime.start)
-      : canonicalIsoDate(proposal.publicationTime?.start);
+    const time = proposal.occurredTime ?? proposal.publicationTime;
+    const isoDate = canonicalIsoDate(time?.start);
+    if (isoDate !== undefined && time !== undefined) {
+      return {
+        isoDate,
+        predicate: proposal.predicate,
+        groundedValue: {
+          type: "date",
+          value: time.start,
+          ...(time.startNormalization === undefined ? {} : { normalization: time.startNormalization })
+        }
+      };
+    }
   }
   if (proposal.attributes !== undefined) {
     for (const attribute of proposal.attributes) {
       if (attribute.value.type === "date") {
-        const parsed = canonicalIsoDate(attribute.value.value);
-        if (parsed !== undefined) return parsed;
+        const isoDate = canonicalIsoDate(attribute.value.value);
+        if (isoDate !== undefined) {
+          return { isoDate, predicate: attribute.predicate, groundedValue: attribute.value };
+        }
       }
     }
   }
   return undefined;
 }
 
+export function extractProposalIsoDate(proposal: ReviewedKnowledgeProposal): string | undefined {
+  return extractProposalDateMetric(proposal)?.isoDate;
+}
+
 export interface ProposalNumericMetric {
   readonly numericAmount: number;
   readonly predicate: string;
   readonly unit?: string | undefined;
+  readonly groundedValue: Exclude<KnowledgeValue, { type: "entity" }>;
 }
 
 function currencyFromNumericString(value: string): string | undefined {
@@ -119,14 +146,24 @@ export function extractProposalNumericMetric(proposal: ReviewedKnowledgeProposal
     const numericAmount = canonicalNumericAmount(proposal.value.value, proposal.predicate);
     if (numericAmount !== undefined) {
       const unit = normalizeMetricUnit(proposal.value.unit, proposal.predicate);
-      return { numericAmount, predicate: proposal.predicate, ...(unit === undefined ? {} : { unit }) };
+      return {
+        numericAmount,
+        predicate: proposal.predicate,
+        ...(unit === undefined ? {} : { unit }),
+        groundedValue: proposal.value
+      };
     }
   }
   if (proposal.value.type === "string") {
     const numericAmount = canonicalNumericAmount(proposal.value.value, proposal.predicate);
     if (numericAmount !== undefined) {
       const unit = normalizeMetricUnit(undefined, proposal.predicate, currencyFromNumericString(proposal.value.value));
-      return { numericAmount, predicate: proposal.predicate, ...(unit === undefined ? {} : { unit }) };
+      return {
+        numericAmount,
+        predicate: proposal.predicate,
+        ...(unit === undefined ? {} : { unit }),
+        groundedValue: proposal.value
+      };
     }
   }
   if (proposal.attributes !== undefined) {
@@ -135,7 +172,12 @@ export function extractProposalNumericMetric(proposal: ReviewedKnowledgeProposal
         const numericAmount = canonicalNumericAmount(attribute.value.value, attribute.predicate);
         if (numericAmount !== undefined) {
           const unit = normalizeMetricUnit(attribute.value.unit, attribute.predicate);
-          return { numericAmount, predicate: attribute.predicate, ...(unit === undefined ? {} : { unit }) };
+          return {
+            numericAmount,
+            predicate: attribute.predicate,
+            ...(unit === undefined ? {} : { unit }),
+            groundedValue: attribute.value
+          };
         }
       }
     }
@@ -144,7 +186,12 @@ export function extractProposalNumericMetric(proposal: ReviewedKnowledgeProposal
         const numericAmount = canonicalNumericAmount(attribute.value.value, attribute.predicate);
         if (numericAmount !== undefined) {
           const unit = normalizeMetricUnit(attribute.value.unit, attribute.predicate);
-          return { numericAmount, predicate: attribute.predicate, ...(unit === undefined ? {} : { unit }) };
+          return {
+            numericAmount,
+            predicate: attribute.predicate,
+            ...(unit === undefined ? {} : { unit }),
+            groundedValue: attribute.value
+          };
         }
       }
       if (attribute.value.type === "string") {
@@ -155,7 +202,12 @@ export function extractProposalNumericMetric(proposal: ReviewedKnowledgeProposal
             attribute.predicate,
             currencyFromNumericString(attribute.value.value)
           );
-          return { numericAmount, predicate: attribute.predicate, ...(unit === undefined ? {} : { unit }) };
+          return {
+            numericAmount,
+            predicate: attribute.predicate,
+            ...(unit === undefined ? {} : { unit }),
+            groundedValue: attribute.value
+          };
         }
       }
     }
@@ -470,14 +522,16 @@ function appendVersion2HubLinks(
     normalizedValue: string
   ) => {
     const targetHubKey = identifierHubStableKey(hubKind, normalizedValue);
-    return citations.find((citation) => {
+    const exactMatch = citations.find((citation) => {
       if ((citation.locator.kind === "csv" || citation.locator.kind === "xlsx") && "cells" in citation.locator) {
         if (extractIdentifierHubsFromTableCells(citation.locator.cells).some((item) => item.stableKey === targetHubKey)) {
           return true;
         }
       }
-      return quoteMentionsIdentifierHub(hubKind, normalizedValue, citation.quote);
+      return extractIdentifierHubsFromText(citation.quote).some((item) => item.stableKey === targetHubKey);
     });
+    if (exactMatch !== undefined) return exactMatch;
+    return citations.find((citation) => quoteMentionsIdentifierHub(hubKind, normalizedValue, citation.quote));
   };
 
   for (const { proposal, acceptEventId, citations } of acceptedProposals) {

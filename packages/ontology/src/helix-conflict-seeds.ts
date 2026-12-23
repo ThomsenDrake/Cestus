@@ -42,13 +42,14 @@ import {
 import {
   canonicalIsoDate,
   canonicalNumericAmount,
-  extractProposalIsoDate,
+  extractProposalDateMetric,
   extractProposalNumericMetric,
   helixPassageStableKey
 } from "./helix-knowledge-replay.js";
 import { assertHelixWatermarkCurrent, ledgerWatermarkFromEvents } from "./helix-watermark.js";
 import { projectIngestionProducers } from "./ingestion-producer.js";
-import type { KnowledgeCitation } from "./knowledge-contracts.js";
+import type { KnowledgeCitation, KnowledgeValue } from "./knowledge-contracts.js";
+import { matchGroundedValue } from "./knowledge-grounding.js";
 import type { ReviewedKnowledgeProposal } from "./knowledge-projection.js";
 import { createVerifiedExtractionCache } from "./verified-extraction-cache.js";
 
@@ -413,52 +414,116 @@ export async function findAdvisoryConflictSeeds(
         let verifiedExtractionId: string | undefined;
         let verifiedQuote: string | undefined;
         let sourceEventIds: string[] = [...new Set([original.id, authority.id])];
+        let verifiedEdgeCitation:
+          | {
+              readonly citation: ReviewedKnowledgeProposal["evidence"][number];
+              readonly citationIndex: number;
+              readonly passage: { readonly locator: KnowledgeCitation["locator"]; readonly text: string };
+              readonly evidenceId: string;
+              readonly contentHash: ContentHash;
+              readonly extractionId: string;
+              readonly locator: KnowledgeCitation["locator"];
+              readonly quote?: string | undefined;
+              readonly producer?: { readonly agencyId: string; readonly agency: string } | undefined;
+              readonly sourceEventIds: readonly string[];
+            }
+          | undefined;
+
+        const verifyProposalCitation = async (
+          targetProposal: ReviewedKnowledgeProposal,
+          citation: ReviewedKnowledgeProposal["evidence"][number],
+          citationIndex: number
+        ) => {
+          if (graph.hidden.has(citation.evidenceId)) return undefined;
+          if (selectedEvidenceSet !== undefined && !selectedEvidenceSet.has(citation.evidenceId)) return undefined;
+          if (
+            !isValidContentHash(citation.sourceContentHash) ||
+            !isValidContentHash(citation.extractionContentHash)
+          ) {
+            return undefined;
+          }
+          const citationOriginal = eventIndex.ingestedByEvidenceAndHash.get(
+            `${citation.evidenceId}\0${citation.sourceContentHash}`
+          );
+          if (citationOriginal === undefined) return undefined;
+          const citationSourceOk = await cache.sourceMatches(citation.sourceContentHash, (hash) =>
+            scope.blobStore.get(hash)
+          );
+          if (!citationSourceOk) return undefined;
+          let entry;
+          try {
+            entry = await cache.getExtraction(
+              citation.extractionContentHash,
+              (hash) => scope.derivativeStore.get(hash),
+              "Conflict seed citation hash changed."
+            );
+          } catch {
+            return undefined;
+          }
+          const passage = entry.artifact.passages[citation.passageIndex];
+          if (
+            entry.textHasCredential ||
+            passage === undefined ||
+            entry.artifact.evidenceId !== citation.evidenceId ||
+            entry.artifact.sourceContentHash !== citation.sourceContentHash ||
+            entry.artifact.extractionId !== citation.extractionId ||
+            !passage.text.includes(citation.quote) ||
+            containsCredentialShapedEvidenceText(passage.text) ||
+            containsCredentialShapedEvidenceText(citation.quote)
+          ) {
+            return undefined;
+          }
+          const citationProducer = producerByEvidence.get(citation.evidenceId);
+          return {
+            citation,
+            citationIndex,
+            passage,
+            evidenceId: citation.evidenceId,
+            contentHash: citation.sourceContentHash,
+            extractionId: citation.extractionId,
+            locator: structuredClone(citation.locator),
+            ...(citation.quote.length <= 2_000 ? { quote: citation.quote } : {}),
+            ...(citationProducer === undefined ? {} : { producer: citationProducer }),
+            sourceEventIds: [
+              ...new Set([
+                citationOriginal.id,
+                authority.id,
+                targetProposal.proposalEventId,
+                ...citation.provenanceEventIds
+              ])
+            ].sort()
+          };
+        };
 
         if (proposal !== undefined) {
           const edgeLocatorRaw = stringProp(edge.properties.locator);
-          const supporting =
+          const supportingIndex =
             edgeLocatorRaw !== undefined
-              ? proposal.evidence.find(
+              ? proposal.evidence.findIndex(
                   (item) =>
                     item.evidenceId === sourceId &&
                     item.sourceContentHash === contentHash &&
                     JSON.stringify(item.locator) === edgeLocatorRaw
                 )
-              : proposal.evidence.find(
+              : proposal.evidence.findIndex(
                   (item) => item.evidenceId === sourceId && item.sourceContentHash === contentHash
                 );
-          if (supporting === undefined || !isValidContentHash(supporting.extractionContentHash)) {
+          if (supportingIndex < 0) {
             continue;
           }
-          let entry;
-          try {
-            entry = await cache.getExtraction(
-              supporting.extractionContentHash,
-              (hash) => scope.derivativeStore.get(hash),
-              "Conflict seed citation hash changed."
-            );
-          } catch {
+          const verified = await verifyProposalCitation(
+            proposal,
+            proposal.evidence[supportingIndex]!,
+            supportingIndex
+          );
+          if (verified === undefined) {
             continue;
           }
-          const passage = entry.artifact.passages[supporting.passageIndex];
-          if (
-            entry.textHasCredential ||
-            passage === undefined ||
-            entry.artifact.evidenceId !== supporting.evidenceId ||
-            entry.artifact.sourceContentHash !== supporting.sourceContentHash ||
-            entry.artifact.extractionId !== supporting.extractionId ||
-            !passage.text.includes(supporting.quote) ||
-            containsCredentialShapedEvidenceText(passage.text) ||
-            containsCredentialShapedEvidenceText(supporting.quote)
-          ) {
-            continue;
-          }
-          verifiedLocator = structuredClone(supporting.locator);
-          verifiedExtractionId = supporting.extractionId;
-          if (supporting.quote.length <= 2_000) {
-            verifiedQuote = supporting.quote;
-          }
-          sourceEventIds = [...new Set([...sourceEventIds, proposal.proposalEventId, ...supporting.provenanceEventIds])];
+          verifiedEdgeCitation = verified;
+          verifiedLocator = verified.locator;
+          verifiedExtractionId = verified.extractionId;
+          verifiedQuote = verified.quote;
+          sourceEventIds = [...verified.sourceEventIds];
         } else {
           const packVersionsRaw = stringProp(endpoint.properties.packVersionsJson);
           if (packVersionsRaw?.includes('"knowledge"')) {
@@ -471,6 +536,47 @@ export async function findAdvisoryConflictSeeds(
           verifiedLocator = parseLocatorJson(stringProp(edge.properties.locator));
         }
 
+        const resolveProposalMetricCitation = async (
+          targetProposal: ReviewedKnowledgeProposal,
+          groundedValue: Exclude<KnowledgeValue, { type: "entity" }>
+        ) => {
+          const usDateOrder = eventIndex.usesUSDateOrder(scope.workspaceId, authorityId);
+          const dateIndex =
+            groundedValue.type === "date" ? groundedValue.normalization?.citationIndex : undefined;
+          const matchesCitation = (
+            citationIndex: number,
+            quote: string,
+            passageText: string
+          ): boolean =>
+            (dateIndex === undefined || dateIndex === citationIndex) &&
+            matchGroundedValue(groundedValue, quote, usDateOrder, passageText) !== undefined;
+
+          if (
+            verifiedEdgeCitation !== undefined &&
+            matchesCitation(
+              verifiedEdgeCitation.citationIndex,
+              verifiedEdgeCitation.citation.quote,
+              verifiedEdgeCitation.passage.text
+            )
+          ) {
+            return verifiedEdgeCitation;
+          }
+          for (const [citationIndex, candidate] of targetProposal.evidence.entries()) {
+            if (verifiedEdgeCitation !== undefined && citationIndex === verifiedEdgeCitation.citationIndex) {
+              continue;
+            }
+            if (dateIndex !== undefined && dateIndex !== citationIndex) continue;
+            const verified = await verifyProposalCitation(targetProposal, candidate, citationIndex);
+            if (
+              verified !== undefined &&
+              matchesCitation(citationIndex, verified.citation.quote, verified.passage.text)
+            ) {
+              return verified;
+            }
+          }
+          return undefined;
+        };
+
         const proposalNumericMetric =
           proposal === undefined ? undefined : extractProposalNumericMetric(proposal);
         const numericAmount =
@@ -482,73 +588,105 @@ export async function findAdvisoryConflictSeeds(
           proposal !== undefined
             ? proposalNumericMetric?.unit
             : normalizeMetricUnit(stringProp(edge.properties.numericUnit), predicate);
+        const proposalDateMetric =
+          proposal === undefined ? undefined : extractProposalDateMetric(proposal);
         const isoDate =
           proposal !== undefined
-            ? extractProposalIsoDate(proposal)
+            ? proposalDateMetric?.isoDate
             : (canonicalIsoDate(endpoint.properties.isoDate) ?? canonicalIsoDate(edge.properties.isoDate));
 
         const sortedEventIds = [...new Set(sourceEventIds)].sort();
         const sourceKind: "assertion" | "occurrence" = endpoint.label === "Occurrence" ? "occurrence" : "assertion";
 
         if (numericAmount !== undefined && conflictKindSet.has("quantitative-divergence")) {
-          const fieldGroup =
-            proposalNumericMetric !== undefined
-              ? quantitativeFieldGroupForLabel(proposalNumericMetric.predicate, numericUnit)
-              : (stringProp(edge.properties.numericFieldGroup) ??
-                  quantitativeFieldGroupForLabel(predicate, numericUnit));
-          recordObservation({
-            hub,
-            conflictKind: "quantitative-divergence",
-            fieldGroup,
-            ...(numericUnit === undefined ? {} : { unit: numericUnit }),
-            value: numericAmount,
-            evidenceRef: {
-              evidenceId: sourceId,
-              documentId: `doc:${sourceId}`,
-              contentHash,
-              ...(verifiedExtractionId === undefined ? {} : { extractionId: verifiedExtractionId }),
-              sourceKind,
-              nodeStableKey: endpoint.stableKey,
-              ...(assertionId === undefined ? {} : { assertionId }),
-              ...(occurrenceId === undefined ? {} : { occurrenceId }),
-              predicate,
-              value: numericAmount,
+          const metricCitation =
+            proposal !== undefined && proposalNumericMetric !== undefined
+              ? await resolveProposalMetricCitation(proposal, proposalNumericMetric.groundedValue)
+              : undefined;
+          if (proposal === undefined || metricCitation !== undefined) {
+            const metricEvidenceId = metricCitation?.evidenceId ?? sourceId;
+            const metricContentHash = metricCitation?.contentHash ?? contentHash;
+            const metricExtractionId = metricCitation?.extractionId ?? verifiedExtractionId;
+            const metricLocator = metricCitation?.locator ?? verifiedLocator;
+            const metricQuote = metricCitation?.quote ?? verifiedQuote;
+            const metricProducer = metricCitation !== undefined ? metricCitation.producer : producer;
+            const metricEventIds = metricCitation?.sourceEventIds ?? sortedEventIds;
+            const fieldGroup =
+              proposalNumericMetric !== undefined
+                ? quantitativeFieldGroupForLabel(proposalNumericMetric.predicate, numericUnit)
+                : (stringProp(edge.properties.numericFieldGroup) ??
+                    quantitativeFieldGroupForLabel(predicate, numericUnit));
+            recordObservation({
+              hub,
+              conflictKind: "quantitative-divergence",
+              fieldGroup,
               ...(numericUnit === undefined ? {} : { unit: numericUnit }),
-              ...(verifiedLocator === undefined ? {} : { locator: verifiedLocator }),
-              ...(verifiedQuote === undefined ? {} : { quote: verifiedQuote }),
-              ...(producer === undefined ? {} : { agencyId: producer.agencyId, agency: producer.agency }),
-              sourceEventIds: sortedEventIds
-            }
-          });
+              value: numericAmount,
+              evidenceRef: {
+                evidenceId: metricEvidenceId,
+                documentId: `doc:${metricEvidenceId}`,
+                contentHash: metricContentHash,
+                ...(metricExtractionId === undefined ? {} : { extractionId: metricExtractionId }),
+                sourceKind,
+                nodeStableKey: endpoint.stableKey,
+                ...(assertionId === undefined ? {} : { assertionId }),
+                ...(occurrenceId === undefined ? {} : { occurrenceId }),
+                predicate,
+                value: numericAmount,
+                ...(numericUnit === undefined ? {} : { unit: numericUnit }),
+                ...(metricLocator === undefined ? {} : { locator: metricLocator }),
+                ...(metricQuote === undefined ? {} : { quote: metricQuote }),
+                ...(metricProducer === undefined
+                  ? {}
+                  : { agencyId: metricProducer.agencyId, agency: metricProducer.agency }),
+                sourceEventIds: metricEventIds
+              }
+            });
+          }
         }
 
         if (isoDate !== undefined && conflictKindSet.has("date-divergence")) {
-          const fieldGroup =
-            proposal !== undefined
-              ? dateFieldGroupForLabel(proposal.predicate)
-              : (stringProp(edge.properties.dateFieldGroup) ?? dateFieldGroupForLabel(predicate));
-          recordObservation({
-            hub,
-            conflictKind: "date-divergence",
-            fieldGroup,
-            value: isoDate,
-            evidenceRef: {
-              evidenceId: sourceId,
-              documentId: `doc:${sourceId}`,
-              contentHash,
-              ...(verifiedExtractionId === undefined ? {} : { extractionId: verifiedExtractionId }),
-              sourceKind,
-              nodeStableKey: endpoint.stableKey,
-              ...(assertionId === undefined ? {} : { assertionId }),
-              ...(occurrenceId === undefined ? {} : { occurrenceId }),
-              predicate,
+          const dateCitation =
+            proposal !== undefined && proposalDateMetric !== undefined
+              ? await resolveProposalMetricCitation(proposal, proposalDateMetric.groundedValue)
+              : undefined;
+          if (proposal === undefined || dateCitation !== undefined) {
+            const dateEvidenceId = dateCitation?.evidenceId ?? sourceId;
+            const dateContentHash = dateCitation?.contentHash ?? contentHash;
+            const dateExtractionId = dateCitation?.extractionId ?? verifiedExtractionId;
+            const dateLocator = dateCitation?.locator ?? verifiedLocator;
+            const dateQuote = dateCitation?.quote ?? verifiedQuote;
+            const dateProducer = dateCitation !== undefined ? dateCitation.producer : producer;
+            const dateEventIds = dateCitation?.sourceEventIds ?? sortedEventIds;
+            const fieldGroup =
+              proposal !== undefined
+                ? dateFieldGroupForLabel(proposal.predicate)
+                : (stringProp(edge.properties.dateFieldGroup) ?? dateFieldGroupForLabel(predicate));
+            recordObservation({
+              hub,
+              conflictKind: "date-divergence",
+              fieldGroup,
               value: isoDate,
-              ...(verifiedLocator === undefined ? {} : { locator: verifiedLocator }),
-              ...(verifiedQuote === undefined ? {} : { quote: verifiedQuote }),
-              ...(producer === undefined ? {} : { agencyId: producer.agencyId, agency: producer.agency }),
-              sourceEventIds: sortedEventIds
-            }
-          });
+              evidenceRef: {
+                evidenceId: dateEvidenceId,
+                documentId: `doc:${dateEvidenceId}`,
+                contentHash: dateContentHash,
+                ...(dateExtractionId === undefined ? {} : { extractionId: dateExtractionId }),
+                sourceKind,
+                nodeStableKey: endpoint.stableKey,
+                ...(assertionId === undefined ? {} : { assertionId }),
+                ...(occurrenceId === undefined ? {} : { occurrenceId }),
+                predicate,
+                value: isoDate,
+                ...(dateLocator === undefined ? {} : { locator: dateLocator }),
+                ...(dateQuote === undefined ? {} : { quote: dateQuote }),
+                ...(dateProducer === undefined
+                  ? {}
+                  : { agencyId: dateProducer.agencyId, agency: dateProducer.agency }),
+                sourceEventIds: dateEventIds
+              }
+            });
+          }
         }
       }
     }
