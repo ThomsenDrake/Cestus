@@ -30,7 +30,7 @@ Justification:
 ### Pinned Versions & Digests
 
 - **Server image (pinned fork):** `ghcr.io/thomsendrake/helix-db@sha256:f66d89b7e09b759fe308ec38f7597a9a2272394134ab0def963be1f37982bf8c`
-- **Tags:** `ghcr.io/thomsendrake/helix-db:cestus-deploy`, `ghcr.io/thomsendrake/helix-db:sha-507434d2` (`linux/amd64`, entrypoint `["/bin/helix-server"]`, `8080/tcp`)
+- **Tags & architecture:** `ghcr.io/thomsendrake/helix-db:cestus-deploy`, `ghcr.io/thomsendrake/helix-db:sha-507434d2` (`linux/amd64`-only for the T5600, entrypoint `["/bin/helix-server"]`, `8080/tcp`)
 - **Source commit:** `ThomsenDrake/helix-db@cestus-deploy` (`507434d23544c9bff40c3720c8d8f0cb0a1826de`), stacked on `HelixDB/helix-db@main` (`a32e6920`)
 - **Stacked upstream PRs (`HelixDB/helix-db`):**
   - `#1401` (U6): Document and diagnose indexed stable-key lookups in the traversal DSL
@@ -39,7 +39,7 @@ Justification:
   - `#1482` (U4): Use node/edge range indexes for unfiltered `orderBy(p, Asc|Desc).limit(K)`
   - `#1483` (U3): Parameterized tenant index-wide text search rewrite and `TextAnalyzerKind` DDL exposure
 - **Return to official releases:** Cestus returns to official `ghcr.io/helixdb/helixdb` releases once all five upstream PRs (`#1401`, `#1402`, `#1479`, `#1482`, `#1483`) merge upstream.
-- **Official upstream rollback image:** `ghcr.io/helixdb/helixdb:v0.0.23@sha256:9c1678ad89746689eac5da74927476267737a26345a08313db27c674afe553ac` (`linux/amd64` manifest digest `sha256:ccdf7db73d737c92b1d0c6811196a31a4941b170efb4d5435a0dbbed26438669`, `/bin/helix-server` binary SHA-256 `a0a4381cbead77e70760d3d4b27c5fa6ec763c32fbefe0fa2fd9e2a83148967a`)
+- **Official upstream rollback / ARM64 multi-arch image:** `ghcr.io/helixdb/helixdb:v0.0.23@sha256:9c1678ad89746689eac5da74927476267737a26345a08313db27c674afe553ac` (multi-arch `linux/amd64` + `linux/arm64` manifest index; `linux/amd64` manifest digest `sha256:ccdf7db73d737c92b1d0c6811196a31a4941b170efb4d5435a0dbbed26438669`, `/bin/helix-server` binary SHA-256 `a0a4381cbead77e70760d3d4b27c5fa6ec763c32fbefe0fa2fd9e2a83148967a`; native ARM64 override file: `ops/helix/docker-compose.arm64.yml`)
 - **TypeScript client pin:** `@helix-db/helix-db@4.1.0` (`POST /v2/query`),
   wrapped inside `packages/helix-contrib` (which adds typed v0.0.23 AST
   wrappers for native RRF hybrid search, range-index pagination, chunked `$id`
@@ -72,6 +72,12 @@ ghcr.io/helixdb/helixdb:v0.0.23@sha256:9c1678ad89746689eac5da74927476267737a2634
 ```
 
 Then pull and restart with `docker compose -f ops/helix/docker-compose.yml pull && docker compose -f ops/helix/docker-compose.yml up -d`.
+On native ARM64 hosts without amd64 emulation (or to run the official multi-arch `v0.0.23` image without editing `ops/helix/docker-compose.yml`), layer the pinned override:
+
+```bash
+docker compose -f ops/helix/docker-compose.yml -f ops/helix/docker-compose.arm64.yml up -d
+```
+
 Because `v0.0.23` keeps the same storage and index format versions as `v0.0.22`,
 pinning back to official `v0.0.23` (or `v0.0.22`) opens compatible volumes
 directly. If you want to discard compressed SSTs or return to a clean

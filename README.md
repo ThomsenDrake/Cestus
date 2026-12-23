@@ -126,6 +126,8 @@ npm run local:workspace:create -- --workspace ./my-workspace --workspace-id ws_d
 npm run local:runtime:configure -- --storage portable-workspace --workspace ./my-workspace && npm run local:runtime
 ```
 
+The default HelixDB compose pin is `linux/amd64`-only (for the T5600) while upstream PRs are pending; on native ARM64 hosts without amd64 emulation, add `-f ops/helix/docker-compose.arm64.yml` to run the digest-pinned multi-arch official `v0.0.23` image (see [`docs/ops/helix-t5600.md`](docs/ops/helix-t5600.md)).
+
 Read next: [`SECURITY.md`](SECURITY.md) · [`docs/helix-primary-plan.md`](docs/helix-primary-plan.md) · [`CONCEPTS.md`](CONCEPTS.md)
 
 ## License

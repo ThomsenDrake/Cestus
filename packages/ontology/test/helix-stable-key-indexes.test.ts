@@ -269,6 +269,13 @@ describe("HelixDB fork image pin", () => {
     }
     expect(runbook).toContain("ghcr.io/helixdb/helixdb");
     expect(runbook).toContain(officialRollbackRef);
+    expect(runbook).toContain("ops/helix/docker-compose.arm64.yml");
+
+    const arm64Override = readFileSync(join(repoRoot, "ops/helix/docker-compose.arm64.yml"), "utf8");
+    expect(arm64Override).toContain(`image: ${officialRollbackRef}`);
+
+    const readme = readFileSync(join(repoRoot, "README.md"), "utf8");
+    expect(readme).toContain("ops/helix/docker-compose.arm64.yml");
   });
 });
 
