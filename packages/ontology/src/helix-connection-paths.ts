@@ -209,6 +209,9 @@ export async function findInvestigativeConnectionPaths(
   }
 
   return await withReadSnapshot(scope, async (snapshot) => {
+    if (!snapshot.hasIdentifierHubs) {
+      throw new Error("Investigative projection identifier hubs require an explicit ledger rebuild.");
+    }
     const { events, graph, eventIndex } = snapshot;
     const cursorScope = sha256ContentHash(
       JSON.stringify([
@@ -752,7 +755,10 @@ export async function findInvestigativeConnectionPaths(
             }
           }
 
-          if (depth + 1 < maxHops && (!isTarget || verifiedTargets.size > 1 || hopCount < minHops)) {
+          const hasUnvisitedTarget =
+            !isTarget ||
+            [...verifiedTargets.keys()].some((targetId) => !nextNodeIds.includes(targetId));
+          if (depth + 1 < maxHops && hasUnvisitedTarget) {
             if (nextActive.length < MAX_ACTIVE_PATHS) {
               nextActive.push({ nodeIds: nextNodeIds, edges: nextEdges });
             } else {

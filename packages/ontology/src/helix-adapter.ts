@@ -265,8 +265,11 @@ export function computeLedgerLogDigest(events: readonly KnowledgeEvent[]): Conte
 }
 
 export async function assertHelixProjectionVersion(writer: AppendOnlyHelixWriter, revision: number): Promise<void> {
-  if (revision > 0 && !await writer.findNodeByStableKey(investigativeProjectionLabel, investigativeProjectionKey)) {
-    throw new HelixAppendOnlyError("Helix investigative projection schema requires an explicit ledger rebuild.");
+  if (revision > 0) {
+    const marker = await writer.findNodeByStableKey(investigativeProjectionLabel, investigativeProjectionKey);
+    if (marker === undefined || marker.properties.identifierHubsVersion !== HELIX_IDENTIFIER_HUBS_VERSION) {
+      throw new HelixAppendOnlyError("Helix investigative projection schema requires an explicit ledger rebuild.");
+    }
   }
 }
 
@@ -739,7 +742,8 @@ export async function planHelixReplayFromLedger(
                 ? {}
                 : {
                     numericAmount: firstNumeric.numericAmount,
-                    numericFieldGroup: firstNumeric.fieldGroup
+                    numericFieldGroup: firstNumeric.fieldGroup,
+                    ...(firstNumeric.unit === undefined ? {} : { numericUnit: firstNumeric.unit })
                   }),
               ...(firstDate?.isoDate === undefined
                 ? {}
@@ -887,15 +891,54 @@ export async function planHelixReplayFromLedger(
     const entityLabels = new Map<string, string>();
     const entityTypes = new Map<string, string>();
     const eventOrder = new Map(events.map((event, index) => [event.id, index]));
+    const knowledgeProjection = buildGraphProjection(events).knowledge;
     const knowledgeProposalsByAssertionId = new Map(
-      buildGraphProjection(events).knowledge.proposals.map((proposal) => [proposal.assertionId, proposal])
+      knowledgeProjection.proposals.map((proposal) => [proposal.assertionId, proposal])
     );
+    const bindingAssertionIdsByEntityId = new Map<string, Set<string>>();
+    for (const binding of knowledgeProjection.bindings) {
+      let set = bindingAssertionIdsByEntityId.get(binding.entityId);
+      if (set === undefined) {
+        set = new Set();
+        bindingAssertionIdsByEntityId.set(binding.entityId, set);
+      }
+      set.add(binding.assertionId);
+    }
+    const proposalEstablishOrder = (proposal: {
+      readonly proposalEventId: string;
+      readonly history: readonly { readonly action: string; readonly eventId: string }[];
+    }): number => {
+      const acceptEventId = proposal.history.find((entry) => entry.action === "accept")?.eventId;
+      return (
+        eventOrder.get(acceptEventId ?? proposal.proposalEventId) ??
+        eventOrder.get(proposal.proposalEventId) ??
+        Number.MAX_SAFE_INTEGER
+      );
+    };
     for (const entity of pureDto.entities) {
       if (entity.evidenceIds.some((id) => hiddenEvidenceIds.has(id)) ||
           entity.supportingAssertionIds.some((id) => hiddenAssertions.has(id))) {
         continue;
       }
-      const primaryEvidenceId = entity.evidenceIds[0];
+      const bindingIds = bindingAssertionIdsByEntityId.get(entity.entityId);
+      const supportingProposals = entity.supportingAssertionIds
+        .map((id) => knowledgeProposalsByAssertionId.get(id))
+        .filter((proposal): proposal is NonNullable<typeof proposal> => proposal !== undefined);
+      const bindingProposals = supportingProposals.filter(
+        (proposal) => bindingIds?.has(proposal.assertionId) || proposal.kind === "entity"
+      );
+      const establishingCandidates = bindingProposals.length > 0 ? bindingProposals : supportingProposals;
+      const establishingProposal = [...establishingCandidates].sort(
+        (left, right) =>
+          proposalEstablishOrder(left) - proposalEstablishOrder(right) ||
+          left.assertionId.localeCompare(right.assertionId)
+      )[0];
+      const earliestEvidenceId = [...entity.evidenceIds].sort((left, right) => {
+        const leftOrder = eventOrder.get(ingestedByEvidenceId.get(left)?.id ?? "") ?? Number.MAX_SAFE_INTEGER;
+        const rightOrder = eventOrder.get(ingestedByEvidenceId.get(right)?.id ?? "") ?? Number.MAX_SAFE_INTEGER;
+        return leftOrder - rightOrder || left.localeCompare(right);
+      })[0];
+      const primaryEvidenceId = establishingProposal?.evidence[0]?.evidenceId ?? earliestEvidenceId;
       const evidenceEvent =
         primaryEvidenceId === undefined ? undefined : ingestedByEvidenceId.get(primaryEvidenceId);
       if (evidenceEvent === undefined || primaryEvidenceId === undefined) {
@@ -906,6 +949,7 @@ export async function planHelixReplayFromLedger(
       entityTypes.set(entity.entityId, entity.entityType);
       const authorityHistory = entity.eventIds.filter((id) => eventOrder.has(id))
         .sort((left, right) => eventOrder.get(left)! - eventOrder.get(right)!);
+      const earliestAuthorityId = authorityHistory[0] ?? evidenceEvent.id;
       const authorityId = authorityHistory.pop() ?? evidenceEvent.id;
       const entityStableKey = `entity:${entity.entityId}`;
       const entityProvenance = {
@@ -930,16 +974,11 @@ export async function planHelixReplayFromLedger(
           packVersionsJson: JSON.stringify(entity.packVersions)
         }
       });
-      const establishingAssertionId = entity.supportingAssertionIds[0];
-      const establishingProposal =
-        establishingAssertionId === undefined
-          ? undefined
-          : knowledgeProposalsByAssertionId.get(establishingAssertionId);
       const linkEvidenceId = establishingProposal?.evidence[0]?.evidenceId ?? primaryEvidenceId;
       const linkEvidenceEvent = ingestedByEvidenceId.get(linkEvidenceId) ?? evidenceEvent;
       const linkAuthorityId =
         establishingProposal === undefined
-          ? authorityId
+          ? earliestAuthorityId
           : (establishingProposal.history.find((entry) => entry.action === "accept")?.eventId ??
               establishingProposal.proposalEventId);
       const linkProvenance = {
@@ -1251,7 +1290,10 @@ async function applyLedgerToHelix(input: SyncHelixInput): Promise<HelixSyncResul
     })) {
       throw new HelixAppendOnlyError("Stored Helix watermark provenance does not match its ledger authority.");
     }
-    if (current.revision > 0 && !marker?.length) {
+    if (
+      current.revision > 0 &&
+      (marker?.length !== 1 || marker[0]!.properties.identifierHubsVersion !== HELIX_IDENTIFIER_HUBS_VERSION)
+    ) {
       throw new HelixAppendOnlyError("Helix investigative projection schema requires an explicit ledger rebuild.");
     }
     if (current.revision > 0 && input.embeddingProvider !== undefined && marker?.[0] !== undefined) {

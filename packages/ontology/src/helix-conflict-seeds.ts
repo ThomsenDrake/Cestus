@@ -123,6 +123,9 @@ export async function findAdvisoryConflictSeeds(
   const conflictKindSet = new Set(conflictKinds);
 
   return await withReadSnapshot(scope, async (snapshot) => {
+    if (!snapshot.hasIdentifierHubs) {
+      throw new Error("Investigative projection identifier hubs require an explicit ledger rebuild.");
+    }
     const { events, graph, eventIndex } = snapshot;
     const cursorScope = sha256ContentHash(
       JSON.stringify([
@@ -414,15 +417,16 @@ export async function findAdvisoryConflictSeeds(
         if (proposal !== undefined) {
           const edgeLocatorRaw = stringProp(edge.properties.locator);
           const supporting =
-            proposal.evidence.find(
-              (item) =>
-                item.evidenceId === sourceId &&
-                item.sourceContentHash === contentHash &&
-                (edgeLocatorRaw === undefined || JSON.stringify(item.locator) === edgeLocatorRaw)
-            ) ??
-            proposal.evidence.find(
-              (item) => item.evidenceId === sourceId && item.sourceContentHash === contentHash
-            );
+            edgeLocatorRaw !== undefined
+              ? proposal.evidence.find(
+                  (item) =>
+                    item.evidenceId === sourceId &&
+                    item.sourceContentHash === contentHash &&
+                    JSON.stringify(item.locator) === edgeLocatorRaw
+                )
+              : proposal.evidence.find(
+                  (item) => item.evidenceId === sourceId && item.sourceContentHash === contentHash
+                );
           if (supporting === undefined || !isValidContentHash(supporting.extractionContentHash)) {
             continue;
           }
