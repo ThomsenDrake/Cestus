@@ -251,58 +251,180 @@ export class LoopbackHttpEmbeddingProvider implements LocalEmbeddingProvider {
       controller.abort();
     }, this.timeoutMs);
 
-    let response: Response;
     try {
-      response = await this.fetchImpl(this.endpointUrl, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Accept: "application/json"
-        },
-        body: JSON.stringify({
-          model: this.modelId,
-          input: chunk
-        }),
-        redirect: "error",
-        signal: controller.signal
-      });
-    } catch (error) {
-      if (timedOut) {
+      let response: Response;
+      try {
+        response = await this.fetchImpl(this.endpointUrl, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Accept: "application/json"
+          },
+          body: JSON.stringify({
+            model: this.modelId,
+            input: chunk
+          }),
+          redirect: "error",
+          signal: controller.signal
+        });
+      } catch (error) {
+        if (timedOut || controller.signal.aborted) {
+          throw new HelixEmbeddingError(
+            "embedding_timeout",
+            `Local embedding request timed out after ${this.timeoutMs}ms.`,
+            error
+          );
+        }
         throw new HelixEmbeddingError(
-          "embedding_timeout",
-          `Local embedding request timed out after ${this.timeoutMs}ms.`,
+          "embedding_endpoint_error",
+          `Local embedding request failed: ${error instanceof Error ? error.message : String(error)}`,
           error
         );
       }
-      throw new HelixEmbeddingError(
-        "embedding_endpoint_error",
-        `Local embedding request failed: ${error instanceof Error ? error.message : String(error)}`,
-        error
-      );
+
+      if (!response.ok) {
+        await cancelResponseBodyQuietly(response);
+        throw new HelixEmbeddingError(
+          "embedding_endpoint_error",
+          `Local embedding endpoint returned HTTP ${response.status}.`
+        );
+      }
+
+      let payload: unknown;
+      try {
+        payload = await readJsonWithAbortSignal(response, controller.signal, this.timeoutMs);
+      } catch (error) {
+        if (error instanceof HelixEmbeddingError) {
+          throw error;
+        }
+        if (timedOut || controller.signal.aborted) {
+          throw new HelixEmbeddingError(
+            "embedding_timeout",
+            `Local embedding response body timed out after ${this.timeoutMs}ms.`,
+            error
+          );
+        }
+        throw new HelixEmbeddingError(
+          "embedding_endpoint_error",
+          "Local embedding endpoint returned invalid JSON.",
+          error
+        );
+      }
+
+      return parseOpenAiEmbeddingsPayload(payload, chunk.length, this.dimensions);
     } finally {
       clearTimeout(timer);
     }
-
-    if (!response.ok) {
-      throw new HelixEmbeddingError(
-        "embedding_endpoint_error",
-        `Local embedding endpoint returned HTTP ${response.status}.`
-      );
-    }
-
-    let payload: unknown;
-    try {
-      payload = await response.json();
-    } catch (error) {
-      throw new HelixEmbeddingError(
-        "embedding_endpoint_error",
-        "Local embedding endpoint returned invalid JSON.",
-        error
-      );
-    }
-
-    return parseOpenAiEmbeddingsPayload(payload, chunk.length, this.dimensions);
   }
+}
+
+async function cancelResponseBodyQuietly(response: Response): Promise<void> {
+  try {
+    await response.body?.cancel();
+  } catch {
+    return;
+  }
+}
+
+async function readJsonWithAbortSignal(
+  response: Response,
+  signal: AbortSignal,
+  timeoutMs: number
+): Promise<unknown> {
+  if (signal.aborted) {
+    await cancelResponseBodyQuietly(response);
+    throw new HelixEmbeddingError(
+      "embedding_timeout",
+      `Local embedding response body timed out after ${timeoutMs}ms.`
+    );
+  }
+  let onAbort: (() => void) | undefined;
+  const abortPromise = new Promise<never>((_resolve, reject) => {
+    onAbort = () => {
+      void cancelResponseBodyQuietly(response);
+      reject(
+        new HelixEmbeddingError(
+          "embedding_timeout",
+          `Local embedding response body timed out after ${timeoutMs}ms.`
+        )
+      );
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+  const jsonPromise = response.json();
+  void jsonPromise.catch(() => undefined);
+  try {
+    return await Promise.race([jsonPromise, abortPromise]);
+  } finally {
+    if (onAbort !== undefined) {
+      signal.removeEventListener("abort", onAbort);
+    }
+  }
+}
+
+export const DEFAULT_LOCAL_EMBEDDING_MODEL = "BAAI/bge-small-en-v1.5";
+export const DEFAULT_LOCAL_EMBEDDING_DIMENSIONS = 384;
+
+function parseOptionalPositiveIntEnv(
+  env: Readonly<Record<string, string | undefined>>,
+  name: string
+): number | undefined {
+  const raw = env[name]?.trim();
+  if (raw === undefined || raw.length === 0) {
+    return undefined;
+  }
+  if (!/^\d+$/.test(raw)) {
+    throw new HelixEmbeddingError(
+      "invalid_embedding_config",
+      `Environment variable ${name} must be a positive integer.`
+    );
+  }
+  const parsed = Number(raw);
+  if (!Number.isSafeInteger(parsed) || parsed < 1) {
+    throw new HelixEmbeddingError(
+      "invalid_embedding_config",
+      `Environment variable ${name} must be a positive safe integer.`
+    );
+  }
+  return parsed;
+}
+
+export function resolveLocalEmbeddingProviderFromEnv(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+  fetchImpl?: typeof fetch
+): LoopbackHttpEmbeddingProvider | undefined {
+  const baseUrl = env.CESTUS_EMBEDDINGS_BASE_URL?.trim();
+  if (baseUrl === undefined || baseUrl.length === 0) {
+    return undefined;
+  }
+  const modelId = env.CESTUS_EMBEDDINGS_MODEL?.trim() || DEFAULT_LOCAL_EMBEDDING_MODEL;
+  const dimensions =
+    parseOptionalPositiveIntEnv(env, "CESTUS_EMBEDDINGS_DIMENSIONS") ??
+    DEFAULT_LOCAL_EMBEDDING_DIMENSIONS;
+  const timeoutMs = parseOptionalPositiveIntEnv(env, "CESTUS_EMBEDDINGS_TIMEOUT_MS");
+  const maxBatchSize = parseOptionalPositiveIntEnv(env, "CESTUS_EMBEDDINGS_BATCH_SIZE");
+  return createLoopbackEmbeddingProvider({
+    baseUrl,
+    modelId,
+    dimensions,
+    ...(timeoutMs === undefined ? {} : { timeoutMs }),
+    ...(maxBatchSize === undefined ? {} : { maxBatchSize }),
+    ...(fetchImpl === undefined ? {} : { fetchImpl })
+  });
+}
+
+export function resolveEmbeddingCacheFromEnv(
+  projectionRoot?: string,
+  env: Readonly<Record<string, string | undefined>> = process.env
+): ContentAddressedEmbeddingCache | undefined {
+  const explicitDir = env.CESTUS_EMBEDDINGS_CACHE_DIR?.trim();
+  if (explicitDir !== undefined && explicitDir.length > 0) {
+    return new ContentAddressedEmbeddingCache(explicitDir);
+  }
+  if (projectionRoot !== undefined && projectionRoot.trim().length > 0) {
+    return new ContentAddressedEmbeddingCache(path.join(projectionRoot, "embeddings-cache"));
+  }
+  return undefined;
 }
 
 export function createLoopbackEmbeddingProvider(

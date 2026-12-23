@@ -187,6 +187,8 @@ export interface HelixRebuildResult {
   readonly fingerprint: RebuildFingerprint;
   readonly documents: readonly HelixDocumentSummary[];
   readonly hiddenEvidenceIds: readonly string[];
+  readonly embeddingModelId?: string;
+  readonly embeddingDimensions?: number;
 }
 
 export interface PlanHelixReplayInput {
@@ -277,6 +279,7 @@ export async function planHelixReplayFromLedger(
     readonly scoped?: boolean;
     readonly ordinals?: ReadonlyMap<string, number>;
     readonly checkpointLag?: boolean;
+    readonly extraRestrictionEvents?: readonly KnowledgeEvent[];
   }
 ): Promise<HelixReplayPlan> {
   const events: KnowledgeEvent[] = [];
@@ -359,7 +362,12 @@ export async function planHelixReplayFromLedger(
   const embeddingRestrictions =
     embeddingProvider === undefined
       ? undefined
-      : await buildEmbeddingRestrictionSet(events, hiddenEvidenceIds, input.derivativeStore);
+      : await buildEmbeddingRestrictionSet(
+          events,
+          hiddenEvidenceIds,
+          input.derivativeStore,
+          checkpoint?.extraRestrictionEvents
+        );
   const pendingPassageEmbeddings: Array<{
     readonly entryIndex: number;
     readonly cacheKey: string;
@@ -1249,9 +1257,14 @@ async function applyLedgerToHelix(input: SyncHelixInput): Promise<HelixSyncResul
     if (current.revision > 0 && input.embeddingProvider !== undefined && marker?.[0] !== undefined) {
       const storedModelId = stringProp(marker[0].properties.embeddingModelId);
       const storedDimensions = numberProp(marker[0].properties.embeddingDimensions);
+      if (storedModelId === undefined || storedDimensions === undefined) {
+        throw new HelixAppendOnlyError(
+          "Helix embedding activation on an existing projection requires an explicit ledger rebuild."
+        );
+      }
       if (
-        (storedModelId !== undefined && storedModelId !== input.embeddingProvider.modelId) ||
-        (storedDimensions !== undefined && storedDimensions !== input.embeddingProvider.dimensions)
+        storedModelId !== input.embeddingProvider.modelId ||
+        storedDimensions !== input.embeddingProvider.dimensions
       ) {
         throw new HelixAppendOnlyError("Helix embedding model or dimensions changed; run an explicit ledger rebuild.");
       }
@@ -1277,7 +1290,16 @@ async function applyLedgerToHelix(input: SyncHelixInput): Promise<HelixSyncResul
       });
     }
     if (current.revision > 0) {
-      const prefix = await readHelixKnowledgePrefix(input.ledger, current.lastAuthorityId, tail.events, current.revision);
+      const needsWorkspaceRestrictions =
+        input.embeddingProvider !== undefined &&
+        tail.events.some(event => event.type === "ingestion.parse.completed");
+      const prefix = await readHelixKnowledgePrefix(
+        input.ledger,
+        current.lastAuthorityId,
+        tail.events,
+        current.revision,
+        needsWorkspaceRestrictions ? { includeAllRestrictedEvidence: true } : undefined
+      );
       if (prefix) {
         const scoped = await applyScopedTail(input, writer, prefix, tail);
         if (scoped !== undefined) return scoped;
@@ -1353,7 +1375,8 @@ async function rebuildSyncResult(
   writer: AppendOnlyHelixWriter,
   plan: HelixReplayPlan
 ): Promise<HelixSyncResult> {
-  const rebuilt = await writer.rebuild(input.databaseName, plan.entries, plan.watermark);
+  const rebuildOptions = await resolveVectorIndexRebuildOptions(writer, input.embeddingProvider);
+  const rebuilt = await writer.rebuild(input.databaseName, plan.entries, plan.watermark, rebuildOptions);
   return Object.freeze({
     databaseName: input.databaseName,
     endpoint: input.transport.endpoint,
@@ -1432,7 +1455,15 @@ async function applyScopedTail(
   const revision = tail.revision - tail.events.length;
   const ordinals = new Map(prefix.records.map(({ event, ordinal }) => [event.id, ordinal]));
   for (const [index, event] of tail.events.entries()) ordinals.set(event.id, revision + index);
-  const checkpoint = { revision, extractions, ordinals, verifyOriginals: false, scoped: true, checkpointLag: prefix.nextLag };
+  const checkpoint = {
+    revision,
+    extractions,
+    ordinals,
+    verifyOriginals: false,
+    scoped: true,
+    checkpointLag: prefix.nextLag,
+    ...(prefix.restrictionEvents === undefined ? {} : { extraRestrictionEvents: prefix.restrictionEvents })
+  };
   let previous: HelixReplayPlan;
   let next: HelixReplayPlan;
   try {
@@ -1942,7 +1973,13 @@ async function rebuildProjection(input: HelixReplayInput): Promise<HelixRebuildR
     lastEventId: plan.lastEventId,
     fingerprint,
     documents: plan.documents,
-    hiddenEvidenceIds: plan.hiddenEvidenceIds
+    hiddenEvidenceIds: plan.hiddenEvidenceIds,
+    ...(input.embeddingProvider === undefined
+      ? {}
+      : {
+          embeddingModelId: input.embeddingProvider.modelId,
+          embeddingDimensions: input.embeddingProvider.dimensions
+        })
   });
 }
 
@@ -1958,12 +1995,16 @@ async function resolveVectorIndexRebuildOptions(
   writer: AppendOnlyHelixWriter,
   provider: LocalEmbeddingProvider | undefined
 ): Promise<RebuildOptions | undefined> {
-  if (provider === undefined) return undefined;
   const priorMarker = await writer.findNodeByStableKey(investigativeProjectionLabel, investigativeProjectionKey);
   if (priorMarker === undefined) return undefined;
   const priorModelId = stringProp(priorMarker.properties.embeddingModelId);
   const priorDimensions = numberProp(priorMarker.properties.embeddingDimensions);
   if (priorDimensions === undefined) return undefined;
+  if (provider === undefined) {
+    return {
+      dropUnusedVectorIndexes: [cestusPassageVectorIndexSpec(priorDimensions)]
+    };
+  }
   const modelChanged = priorModelId !== undefined && priorModelId !== provider.modelId;
   const dimensionsChanged = priorDimensions !== provider.dimensions;
   if (!modelChanged && !dimensionsChanged) return undefined;
@@ -1983,15 +2024,38 @@ interface EmbeddingRestrictionSet {
 async function buildEmbeddingRestrictionSet(
   events: readonly KnowledgeEvent[],
   hiddenEvidenceIds: ReadonlySet<string>,
-  derivativeStore: ReadOnlyBlobStore | undefined
+  derivativeStore: ReadOnlyBlobStore | undefined,
+  extraRestrictionEvents?: readonly KnowledgeEvent[]
 ): Promise<EmbeddingRestrictionSet> {
+  let restrictionEvents: readonly KnowledgeEvent[] = events;
+  if (extraRestrictionEvents !== undefined && extraRestrictionEvents.length > 0) {
+    const merged: KnowledgeEvent[] = [];
+    const seenIds = new Set<string>();
+    for (const event of extraRestrictionEvents) {
+      if (seenIds.has(event.id)) continue;
+      seenIds.add(event.id);
+      merged.push(event);
+    }
+    for (const event of events) {
+      if (seenIds.has(event.id)) continue;
+      seenIds.add(event.id);
+      merged.push(event);
+    }
+    restrictionEvents = merged;
+  }
   const restrictedEvidenceIds = new Set<string>([
-    ...modelInputRestrictedEvidenceIds(events),
+    ...modelInputRestrictedEvidenceIds(restrictionEvents),
     ...hiddenEvidenceIds
   ]);
+  const restrictionGovernance = buildGovernanceProjection(restrictionEvents);
+  for (const [evidenceId, state] of restrictionGovernance.evidenceGovernance.entries()) {
+    if (state.tombstoned || state.quarantined || state.currentTags.get("credential_risk")?.status === "active") {
+      restrictedEvidenceIds.add(evidenceId);
+    }
+  }
   const restrictedSourceContentHashes = new Set<string>();
   const restrictedExtractionHashes = new Set<ContentHash>();
-  for (const event of events) {
+  for (const event of restrictionEvents) {
     if (event.type === "evidence.ingested" && restrictedEvidenceIds.has(event.payload.evidenceId)) {
       restrictedSourceContentHashes.add(event.payload.contentHash);
     } else if (

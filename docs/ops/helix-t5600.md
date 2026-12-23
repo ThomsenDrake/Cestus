@@ -757,10 +757,47 @@ curl -sf http://127.0.0.1:8082/v1/embeddings \
 ```
 
 Expected: `127.0.0.1:8082` only (never `0.0.0.0:8082`), returning a 384-d
-finite float array. When the sidecar is stopped or no `embeddingProvider` is
-configured, `searchInvestigativePassagesBatch` falls back cleanly to BM25-only
-retrieval while keeping all watermark, provenance, and withholding checks
-fail-closed.
+finite float array.
+
+### 3. Enable opt-in hybrid embeddings in Cestus
+
+Starting the Compose profile runs the sidecar only; Cestus stays BM25-only until
+you explicitly export the loopback embedding endpoint:
+
+```bash
+export CESTUS_EMBEDDINGS_BASE_URL="http://127.0.0.1:8082"
+export CESTUS_EMBEDDINGS_MODEL="BAAI/bge-small-en-v1.5"
+export CESTUS_EMBEDDINGS_DIMENSIONS="384"
+# Optional: override derived cache path (defaults to <workspace>/projections/embeddings-cache)
+# export CESTUS_EMBEDDINGS_CACHE_DIR="/var/lib/cestus-embeddings-cache"
+```
+
+Any non-loopback host in `CESTUS_EMBEDDINGS_BASE_URL` fails closed before any
+network call.
+
+Activating embeddings on an existing BM25-only projection (or changing model or
+dimensions) requires an explicit projection rebuild so every clean passage is
+embedded and the `Passage.embedding` vector index matches the active model:
+
+```bash
+npm run workspace:ops -- projection rebuild \
+  --workspace "$CESTUS_WORKSPACE_ROOT" \
+  --projection helix-graph \
+  --helix-url http://127.0.0.1:6969
+```
+
+End-to-end verification (distinguishing hybrid from BM25-only):
+
+1. Check `<workspace>/projections/helix-graph/projection.json` contains
+   `"embeddingModelId": "BAAI/bge-small-en-v1.5"` and `"embeddingDimensions": 384`.
+2. Start `local-runtime` with the same `CESTUS_EMBEDDINGS_*` environment variables
+   so specialist passage search (`searchInvestigativePassagesBatch`) and
+   incremental sync (`syncLedgerToHelix`) use the matching provider; confirmed
+   hybrid queries return `retrievalMode: "hybrid"` with `stats.hybrid.queries > 0`,
+   whereas BM25-only queries (when `CESTUS_EMBEDDINGS_BASE_URL` is unset, the
+   sidecar is stopped, or the model/dimension does not match the projection)
+   return `retrievalMode: "bm25"` with `stats.bm25.queries > 0` while keeping
+   all watermark, provenance, and withholding checks fail-closed.
 
 ## Fronting With Tailscale Later
 

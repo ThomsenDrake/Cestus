@@ -3,12 +3,15 @@ import os from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import {
+  HelixVectorIndexError,
   InMemoryHelixGraphTransport,
   sha256ContentHash,
   type ContentHash
 } from "../../helix-contrib/src/index.js";
+import { createHelixProjectionBuilder } from "../../workspace-ops/src/projection-rebuild.js";
 import type { KnowledgeEvent } from "../src/contracts.js";
-import { InMemoryEventLedger } from "../src/event-ledger.js";
+import { InMemoryEventLedger, type EventLedger } from "../src/event-ledger.js";
+import { SQLiteEventLedger } from "../src/sqlite-event-ledger.js";
 import {
   extractionArtifactSchema,
   extractionMediaType,
@@ -26,6 +29,7 @@ import {
   computePassageEmbeddingCacheKey,
   createLoopbackEmbeddingProvider,
   embedBatchValidated,
+  resolveLocalEmbeddingProviderFromEnv,
   validateEmbeddingVector,
   type LocalEmbeddingProvider
 } from "../src/helix-embeddings.js";
@@ -67,7 +71,7 @@ class MemoryBlobStore implements ReadOnlyBlobStore {
 }
 
 async function appendParsedDocument(input: {
-  readonly ledger: InMemoryEventLedger;
+  readonly ledger: EventLedger;
   readonly blobStore: MemoryBlobStore;
   readonly derivativeStore: MemoryBlobStore;
   readonly evidenceId: string;
@@ -943,5 +947,479 @@ describe("Native v0.0.23 RRF hybrid search, BM25 fallback, and C4 quarantine dro
     expect(runbook).toContain("BAAI/bge-small-en-v1.5");
     expect(runbook).toContain("HF_HUB_OFFLINE=1");
     expect(runbook).toContain("127.0.0.1:8082");
+    expect(runbook).toContain("CESTUS_EMBEDDINGS_BASE_URL");
+  });
+
+  it("enforces timeout deadline across stalled response body consumption", async () => {
+    const stalledFetch: typeof fetch = async (_input, init) => {
+      const signal = init?.signal;
+      return {
+        ok: true,
+        status: 200,
+        body: { cancel: async () => {} },
+        json: () =>
+          new Promise((resolve, reject) => {
+            const onAbort = () => reject(new DOMException("Aborted", "AbortError"));
+            if (signal?.aborted) {
+              onAbort();
+              return;
+            }
+            signal?.addEventListener("abort", onAbort, { once: true });
+            setTimeout(() => {
+              resolve({ data: [{ index: 0, embedding: [1, 0, 0, 0] }] });
+            }, 500);
+          })
+      } as unknown as Response;
+    };
+
+    const provider = createLoopbackEmbeddingProvider({
+      baseUrl: "http://127.0.0.1:8082",
+      modelId: "local-stall-test",
+      dimensions: 4,
+      timeoutMs: 40,
+      fetchImpl: stalledFetch
+    });
+
+    await expect(provider.embedBatch(["slow response body"])).rejects.toMatchObject({
+      name: "HelixEmbeddingError",
+      code: "embedding_timeout"
+    });
+  });
+
+  it("resolves opt-in loopback embedding provider from env and wires it into workspace-ops rebuild", async () => {
+    expect(resolveLocalEmbeddingProviderFromEnv({})).toBeUndefined();
+    expect(() =>
+      resolveLocalEmbeddingProviderFromEnv({
+        CESTUS_EMBEDDINGS_BASE_URL: "https://api.openai.com"
+      })
+    ).toThrow(HelixEmbeddingError);
+    expect(() =>
+      resolveLocalEmbeddingProviderFromEnv({
+        CESTUS_EMBEDDINGS_BASE_URL: "http://127.0.0.1:8082",
+        CESTUS_EMBEDDINGS_DIMENSIONS: "not-a-number"
+      })
+    ).toThrow(HelixEmbeddingError);
+
+    const resolved = resolveLocalEmbeddingProviderFromEnv({
+      CESTUS_EMBEDDINGS_BASE_URL: "http://127.0.0.1:8082",
+      CESTUS_EMBEDDINGS_MODEL: "BAAI/bge-small-en-v1.5",
+      CESTUS_EMBEDDINGS_DIMENSIONS: "384"
+    });
+    expect(resolved?.modelId).toBe("BAAI/bge-small-en-v1.5");
+    expect(resolved?.dimensions).toBe(384);
+
+    const ledger = new InMemoryEventLedger();
+    const blobStore = new MemoryBlobStore();
+    const derivativeStore = new MemoryBlobStore();
+    await appendParsedDocument({
+      ledger,
+      blobStore,
+      derivativeStore,
+      evidenceId: "ev_ops_rebuild",
+      label: "ops.txt",
+      parseJobId: "parse_ops",
+      passages: ["Uncompeted vendor arrangement for county fleet support."]
+    });
+    const transport = new InMemoryHelixGraphTransport({ env: helixEnv });
+    const { provider } = createSemanticConceptProvider();
+    const builder = createHelixProjectionBuilder({
+      projectionName: "helix-graph",
+      databaseName: workspaceId,
+      transport,
+      blobStore,
+      derivativeStore,
+      embeddingProvider: provider
+    });
+    const artifacts = await builder.build(await ledger.readAll());
+    const manifest = JSON.parse(artifacts["projection.json"]!) as {
+      embeddingModelId?: string;
+      embeddingDimensions?: number;
+    };
+    expect(manifest.embeddingModelId).toBe(provider.modelId);
+    expect(manifest.embeddingDimensions).toBe(provider.dimensions);
+    expect(transport.installedVectorIndexes()).toHaveLength(1);
+  });
+
+  it("handles 384d -> BM25-only -> 768d reactivation on single tenant and fails closed pre-drop on shared tenant conflict", async () => {
+    const ledger = new InMemoryEventLedger();
+    const blobStore = new MemoryBlobStore();
+    const derivativeStore = new MemoryBlobStore();
+    await appendParsedDocument({
+      ledger,
+      blobStore,
+      derivativeStore,
+      evidenceId: "ev_reactivate",
+      label: "reactivate.txt",
+      parseJobId: "parse_reactivate",
+      passages: ["Detention contract amendment and vendor notice."]
+    });
+    const events = await ledger.readAll();
+
+    const makeProvider = (modelId: string, dimensions: number): LocalEmbeddingProvider => ({
+      modelId,
+      dimensions,
+      async embedBatch(texts) {
+        return texts.map(() => {
+          const vec = new Float32Array(dimensions);
+          vec[0] = 1;
+          return vec;
+        });
+      }
+    });
+
+    const singleTransport = new InMemoryHelixGraphTransport({ env: helixEnv });
+    await rebuildHelixFromLedger({
+      transport: singleTransport,
+      databaseName: workspaceId,
+      events,
+      blobStore,
+      derivativeStore,
+      embeddingProvider: makeProvider("local-model-4d", 4)
+    });
+    expect(singleTransport.installedVectorIndexes()[0]?.dimension).toBe(4);
+
+    await rebuildHelixFromLedger({
+      transport: singleTransport,
+      databaseName: workspaceId,
+      events,
+      blobStore,
+      derivativeStore
+    });
+    expect(singleTransport.installedVectorIndexes()).toHaveLength(0);
+
+    await rebuildHelixFromLedger({
+      transport: singleTransport,
+      databaseName: workspaceId,
+      events,
+      blobStore,
+      derivativeStore,
+      embeddingProvider: makeProvider("local-model-8d", 8)
+    });
+    expect(singleTransport.installedVectorIndexes()[0]?.dimension).toBe(8);
+    const passages8d = await singleTransport.findNodesByLabel(workspaceId, "Passage");
+    expect(passages8d[0]?.vectors?.[CESTUS_PASSAGE_VECTOR_PROPERTY]).toHaveLength(8);
+
+    const sharedTransport = new InMemoryHelixGraphTransport({ env: helixEnv });
+    const tenantA = "ws_tenant_a";
+    const tenantB = "ws_tenant_b";
+    await rebuildHelixFromLedger({
+      transport: sharedTransport,
+      databaseName: tenantA,
+      events,
+      blobStore,
+      derivativeStore,
+      embeddingProvider: makeProvider("local-model-4d", 4)
+    });
+    await rebuildHelixFromLedger({
+      transport: sharedTransport,
+      databaseName: tenantB,
+      events,
+      blobStore,
+      derivativeStore,
+      embeddingProvider: makeProvider("local-model-4d", 4)
+    });
+    await rebuildHelixFromLedger({
+      transport: sharedTransport,
+      databaseName: tenantB,
+      events,
+      blobStore,
+      derivativeStore
+    });
+    expect(sharedTransport.installedVectorIndexes()[0]?.dimension).toBe(4);
+
+    await expect(
+      rebuildHelixFromLedger({
+        transport: sharedTransport,
+        databaseName: tenantB,
+        events,
+        blobStore,
+        derivativeStore,
+        embeddingProvider: makeProvider("local-model-8d", 8)
+      })
+    ).rejects.toThrow(HelixVectorIndexError);
+
+    expect(sharedTransport.installedVectorIndexes()[0]?.dimension).toBe(4);
+    expect((await sharedTransport.findNodesByLabel(tenantB, "_AppendOnlyWatermark")).length).toBeGreaterThan(0);
+    expect((await sharedTransport.findNodesByLabel(tenantA, "Passage"))[0]?.vectors?.[CESTUS_PASSAGE_VECTOR_PROPERTY]).toHaveLength(4);
+  });
+
+  it("requires explicit ledger rebuild when activating embeddings on an existing BM25-only projection", async () => {
+    const ledger = new InMemoryEventLedger();
+    const blobStore = new MemoryBlobStore();
+    const derivativeStore = new MemoryBlobStore();
+    await appendParsedDocument({
+      ledger,
+      blobStore,
+      derivativeStore,
+      evidenceId: "ev_bm25_existing",
+      label: "existing.txt",
+      parseJobId: "parse_existing",
+      passages: ["Uncompeted vendor arrangement for county transport."]
+    });
+    const transport = new InMemoryHelixGraphTransport({ env: helixEnv });
+    await syncLedgerToHelix({
+      transport,
+      databaseName: workspaceId,
+      ledger,
+      blobStore,
+      derivativeStore
+    });
+    expect(transport.installedVectorIndexes()).toHaveLength(0);
+
+    const { provider } = createSemanticConceptProvider();
+    await expect(
+      syncLedgerToHelix({
+        transport,
+        databaseName: workspaceId,
+        ledger,
+        blobStore,
+        derivativeStore,
+        embeddingProvider: provider
+      })
+    ).rejects.toThrow("Helix embedding activation on an existing projection requires an explicit ledger rebuild.");
+    expect(transport.installedVectorIndexes()).toHaveLength(0);
+  });
+
+  it("falls back to BM25 instead of mixing vectors when query model differs from projection model at same dimension", async () => {
+    const ledger = new InMemoryEventLedger();
+    const blobStore = new MemoryBlobStore();
+    const derivativeStore = new MemoryBlobStore();
+    const { contentHash, extractionHash } = await appendParsedDocument({
+      ledger,
+      blobStore,
+      derivativeStore,
+      evidenceId: "ev_model_mismatch",
+      label: "mismatch.txt",
+      parseJobId: "parse_mismatch",
+      passages: ["IGSA-25-9901 detention agreement renewal notice."]
+    });
+    const events = await ledger.readAll();
+    const parseEvent = events.find((e) => e.type === "ingestion.parse.completed")!;
+    const transport = new InMemoryHelixGraphTransport({ env: helixEnv });
+    const { provider: corpusProvider } = createSemanticConceptProvider();
+
+    await rebuildHelixFromLedger({
+      transport,
+      databaseName: workspaceId,
+      events,
+      blobStore,
+      derivativeStore,
+      embeddingProvider: corpusProvider
+    });
+
+    const mismatchedCalls: string[][] = [];
+    const mismatchedProvider: LocalEmbeddingProvider = {
+      modelId: "different-local-model-same-dim",
+      dimensions: corpusProvider.dimensions,
+      async embedBatch(texts) {
+        mismatchedCalls.push([...texts]);
+        return texts.map(() => new Float32Array([0, 0, 0, 1]));
+      }
+    };
+
+    const bm25AwareClient = {
+      async executeRead<R>(batch: Parameters<InMemoryHelixGraphTransport["executeRead"]>[0]): Promise<R> {
+        const json = batch.toQueryJson();
+        if (json.includes("text_search_nodes")) {
+          return {
+            passages: [
+              {
+                $id: 77,
+                $label: "Passage",
+                $score: 2.5,
+                _db: workspaceId,
+                stableKey: "passage:ev_model_mismatch:parse_mismatch:0",
+                evidenceId: "ev_model_mismatch",
+                sourceId: "ev_model_mismatch",
+                contentHash,
+                extractionId: "parse_mismatch",
+                extractionContentHash: extractionHash,
+                authorityId: parseEvent.id,
+                passageIndex: 0,
+                locator: JSON.stringify({
+                  kind: "text",
+                  block: 1,
+                  start: 0,
+                  end: "IGSA-25-9901 detention agreement renewal notice.".length
+                }),
+                text: "IGSA-25-9901 detention agreement renewal notice."
+              }
+            ]
+          } as R;
+        }
+        return transport.executeRead<R>(batch);
+      },
+      executeRawRead: transport.executeRawRead.bind(transport)
+    };
+
+    const results = await searchInvestigativePassagesBatch(
+      {
+        client: bm25AwareClient,
+        databaseName: workspaceId,
+        workspaceId,
+        readEvents: () => ledger.readAll(),
+        blobStore,
+        derivativeStore,
+        evidenceIds: ["ev_model_mismatch"],
+        authorizeLocalRead: () => {},
+        embeddingProvider: mismatchedProvider
+      },
+      [{ text: "IGSA-25-9901", limit: 2 }]
+    );
+
+    expect(mismatchedCalls).toHaveLength(0);
+    expect(results[0]?.retrievalMode).toBe("bm25");
+    expect(results[0]?.stats?.hybrid.queries).toBe(0);
+    expect(results[0]?.stats?.bm25.queries).toBe(1);
+    expect(results[0]?.hits).toHaveLength(1);
+  });
+
+  it("keeps truncated=true when capped hybrid search filters to a selected document and runs lexical recovery", async () => {
+    const ledger = new InMemoryEventLedger();
+    const blobStore = new MemoryBlobStore();
+    const derivativeStore = new MemoryBlobStore();
+
+    const fillerPassages: string[] = [];
+    for (let i = 0; i < 70; i += 1) {
+      fillerPassages.push(`Sole source procurement dossier entry number ${i}.`);
+    }
+    await appendParsedDocument({
+      ledger,
+      blobStore,
+      derivativeStore,
+      evidenceId: "ev_other_docs",
+      label: "other.txt",
+      parseJobId: "parse_other",
+      passages: fillerPassages
+    });
+    await appendParsedDocument({
+      ledger,
+      blobStore,
+      derivativeStore,
+      evidenceId: "ev_target_doc",
+      label: "target.txt",
+      parseJobId: "parse_target",
+      passages: ["Uncompeted vendor arrangement for county lodging with no exact terms."]
+    });
+
+    const transport = new InMemoryHelixGraphTransport({ env: helixEnv });
+    const { provider } = createSemanticConceptProvider();
+    await rebuildHelixFromLedger({
+      transport,
+      databaseName: workspaceId,
+      events: await ledger.readAll(),
+      blobStore,
+      derivativeStore,
+      embeddingProvider: provider
+    });
+
+    const results = await searchInvestigativePassagesBatch(
+      {
+        client: transport,
+        databaseName: workspaceId,
+        workspaceId,
+        readEvents: () => ledger.readAll(),
+        blobStore,
+        derivativeStore,
+        evidenceIds: ["ev_target_doc"],
+        authorizeLocalRead: () => {},
+        embeddingProvider: provider
+      },
+      [{ text: "sole source", evidenceId: "ev_target_doc", limit: 2 }]
+    );
+
+    expect(results[0]?.retrievalMode).toBe("hybrid");
+    expect(results[0]?.truncated).toBe(true);
+  });
+
+  it("blocks newly ingested copies of previously quarantined text during scoped incremental sync without readAll", async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "cestus-c5-scoped-sync-"));
+    const ledger = new SQLiteEventLedger(path.join(tmpDir, "ledger.sqlite"));
+    try {
+      const blobStore = new MemoryBlobStore();
+      const derivativeStore = new MemoryBlobStore();
+      const quarantinedSentence =
+        "Confidential informant operational roster for special district review board.";
+
+      await appendParsedDocument({
+        ledger,
+        blobStore,
+        derivativeStore,
+        evidenceId: "ev_orig_quarantined",
+        label: "orig.txt",
+        parseJobId: "parse_orig",
+        passages: [quarantinedSentence]
+      });
+      await ledger.append({
+        type: "evidence.quarantined",
+        version: 1,
+        streamId: "governance_ev_orig_quarantined",
+        context: baseContext,
+        payload: {
+          evidenceId: "ev_orig_quarantined",
+          quarantineId: "quarantine_prior_scoped",
+          quarantinedBy: baseContext.actor.id,
+          reason: "withheld source",
+          lockLevel: "all"
+        }
+      });
+
+      const transport = new InMemoryHelixGraphTransport({ env: helixEnv });
+      const { provider, embeddedTexts } = createSemanticConceptProvider();
+      await syncLedgerToHelix({
+        transport,
+        databaseName: workspaceId,
+        ledger,
+        blobStore,
+        derivativeStore,
+        embeddingProvider: provider
+      });
+      embeddedTexts.length = 0;
+
+      await appendParsedDocument({
+        ledger,
+        blobStore,
+        derivativeStore,
+        evidenceId: "ev_new_copy",
+        label: "new-copy.txt",
+        parseJobId: "parse_new_copy",
+        passages: [quarantinedSentence]
+      });
+      await appendParsedDocument({
+        ledger,
+        blobStore,
+        derivativeStore,
+        evidenceId: "ev_new_clean",
+        label: "new-clean.txt",
+        parseJobId: "parse_new_clean",
+        passages: ["Routine public county board agenda for August procurement hearing."]
+      });
+
+      const readAllSpy = vi
+        .spyOn(ledger, "readAll")
+        .mockRejectedValue(new Error("Scoped sync must not read full ledger history."));
+      await syncLedgerToHelix({
+        transport,
+        databaseName: workspaceId,
+        ledger,
+        blobStore,
+        derivativeStore,
+        embeddingProvider: provider
+      }).finally(() => readAllSpy.mockRestore());
+
+      expect(embeddedTexts).toEqual([
+        "Routine public county board agenda for August procurement hearing."
+      ]);
+      expect(embeddedTexts.some((t: string) => t.includes("Confidential informant"))).toBe(false);
+
+      const passages = await transport.findNodesByLabel(workspaceId, "Passage");
+      const copiedNode = passages.find((n) => n.stableKey === "passage:ev_new_copy:parse_new_copy:0");
+      const cleanNode = passages.find((n) => n.stableKey === "passage:ev_new_clean:parse_new_clean:0");
+      expect(copiedNode?.vectors).toBeUndefined();
+      expect(cleanNode?.vectors?.[CESTUS_PASSAGE_VECTOR_PROPERTY]).toHaveLength(4);
+    } finally {
+      ledger.close();
+      await rm(tmpDir, { recursive: true, force: true });
+    }
   });
 });

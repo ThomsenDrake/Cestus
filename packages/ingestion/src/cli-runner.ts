@@ -1,6 +1,10 @@
 import { HttpHelixGraphTransport } from "../../helix-contrib/src/index.js";
 import { syncLedgerToHelix } from "../../ontology/src/helix-adapter.js";
 import {
+  resolveEmbeddingCacheFromEnv,
+  resolveLocalEmbeddingProviderFromEnv
+} from "../../ontology/src/helix-embeddings.js";
+import {
   formatIngestionCliUsage,
   handleIngestionCommand,
   normalizeIngestionCliArgs
@@ -60,6 +64,10 @@ export async function runIngestionCli(argv: readonly string[] = process.argv.sli
             afterLedgerCommit: async (workspace) => {
               const databaseName = helixDatabaseOverride || workspace.workspaceId;
               const transport = new HttpHelixGraphTransport({ url: helixUrl, env: process.env });
+              const embeddingProvider = resolveLocalEmbeddingProviderFromEnv(process.env);
+              const embeddingCache = embeddingProvider === undefined
+                ? undefined
+                : resolveEmbeddingCacheFromEnv(workspace.projectionCacheRoot, process.env);
               try {
                 const synced = await syncLedgerToHelix({
                   transport,
@@ -67,7 +75,9 @@ export async function runIngestionCli(argv: readonly string[] = process.argv.sli
                   ledger: workspace.ledger,
                   ...(workspace.projectionCacheRoot === undefined ? {} : { projectionRoot: workspace.projectionCacheRoot }),
                   blobStore: workspace.blobStore,
-                  derivativeStore: workspace.derivativeStore
+                  derivativeStore: workspace.derivativeStore,
+                  ...(embeddingProvider === undefined ? {} : { embeddingProvider }),
+                  ...(embeddingCache === undefined ? {} : { embeddingCache })
                 });
                 return {
                   ok: true,

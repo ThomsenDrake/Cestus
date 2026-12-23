@@ -254,6 +254,7 @@ export interface HelixGraphTransport {
   ensureNodeVectorIndex?(spec: NodeVectorIndexSpec): Promise<void>;
   dropNodeVectorIndex?(spec: NodeVectorIndexSpec): Promise<void>;
   recreateNodeVectorIndex?(spec: NodeVectorIndexSpec, previousSpec?: NodeVectorIndexSpec): Promise<void>;
+  hasOtherTenantNodes?(databaseName: string, label: string, tenantProperty?: string): Promise<boolean>;
 }
 
 export class HelixTelemetryPreconditionError extends Error {
@@ -1297,6 +1298,17 @@ export class HttpHelixGraphTransport implements HelixGraphTransport {
     await this.ensureNodeVectorIndex(spec);
   }
 
+  async hasOtherTenantNodes(databaseName: string, label: string, tenantProperty = "_db"): Promise<boolean> {
+    const batch = readBatch()
+      .varAs(
+        "other",
+        g().nWithLabel(label).where(Predicate.neq(tenantProperty, databaseName)).limit(1).valueMap([tenantProperty])
+      )
+      .returning(["other"]);
+    const result = await this.client.executeRead<Record<string, unknown>>(batch);
+    return Array.isArray(result.other) && result.other.length > 0;
+  }
+
   async findNodesByRange(query: Omit<RangePaginationQuery, "kind">): Promise<readonly StoredHelixNode[]> {
     const page = await queryNodeRangePage(this.client, {
       ...query,
@@ -1693,6 +1705,11 @@ export class InMemoryHelixGraphTransport implements HelixGraphTransport, HelixRa
 
   installedVectorIndexes(): readonly NodeVectorIndexSpec[] {
     return this.vectorIndexes.listActive();
+  }
+
+  async hasOtherTenantNodes(databaseName: string, label: string, _tenantProperty = "_db"): Promise<boolean> {
+    this.assertHealthy();
+    return this.nodes.some((node) => node.databaseName !== databaseName && node.label === label);
   }
 
   async findNodesByRange(query: Omit<RangePaginationQuery, "kind">): Promise<readonly StoredHelixNode[]> {

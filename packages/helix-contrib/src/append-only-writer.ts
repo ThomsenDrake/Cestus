@@ -29,6 +29,7 @@ import {
   type VectorPropertyValue
 } from "./text-span.js";
 import {
+  HelixVectorIndexError,
   f32ArraysEqual,
   normalizeNodeVectorIndexSpecs,
   type NodeVectorIndexSpec
@@ -71,6 +72,7 @@ export interface RebuildOptions {
   readonly recreateRangeIndexes?: boolean;
   readonly recreateVectorIndexes?: boolean;
   readonly previousVectorIndexes?: readonly NodeVectorIndexSpec[];
+  readonly dropUnusedVectorIndexes?: readonly NodeVectorIndexSpec[];
 }
 
 export interface PruneWatermarksResult {
@@ -531,6 +533,32 @@ export class AppendOnlyHelixWriter {
         `Rebuild target "${targetDatabaseName}" does not match configured database "${this.databaseName}".`
       );
     }
+
+    let shouldRecreateVectorIndexes = options?.recreateVectorIndexes === true;
+    let vectorIndexesEnsured = false;
+    if (this.vectorIndexes.length > 0) {
+      if (shouldRecreateVectorIndexes) {
+        await this.assertVectorIndexesSafeToReplace(targetDatabaseName);
+      } else {
+        try {
+          await this.ensureVectorIndexes();
+          vectorIndexesEnsured = true;
+        } catch (error) {
+          if (
+            error instanceof HelixVectorIndexError &&
+            error.code === "index_definition_conflict" &&
+            options?.previousVectorIndexes !== undefined &&
+            options.previousVectorIndexes.length > 0
+          ) {
+            await this.assertVectorIndexesSafeToReplace(targetDatabaseName);
+            shouldRecreateVectorIndexes = true;
+          } else {
+            throw error;
+          }
+        }
+      }
+    }
+
     await this.transport.dropDatabase(targetDatabaseName);
 
     const nodeCounts: Record<string, number> = {};
@@ -604,10 +632,13 @@ export class AppendOnlyHelixWriter {
     } else {
       await this.ensureRangeIndexes();
     }
-    if (options?.recreateVectorIndexes) {
-      await this.recreateVectorIndexes(options.previousVectorIndexes);
-    } else {
+    if (shouldRecreateVectorIndexes) {
+      await this.recreateVectorIndexes(options?.previousVectorIndexes);
+    } else if (this.vectorIndexes.length > 0 && !vectorIndexesEnsured) {
       await this.ensureVectorIndexes();
+    }
+    if (options?.dropUnusedVectorIndexes !== undefined && options.dropUnusedVectorIndexes.length > 0) {
+      await this.dropUnusedVectorIndexesIfUnshared(targetDatabaseName, options.dropUnusedVectorIndexes);
     }
     await this.recreateTextIndexes();
 
@@ -918,6 +949,46 @@ export class AppendOnlyHelixWriter {
       } else if (this.transport.dropNodeVectorIndex && this.transport.ensureNodeVectorIndex) {
         await this.transport.dropNodeVectorIndex(previous ?? spec);
         await this.transport.ensureNodeVectorIndex(spec);
+      }
+    }
+  }
+
+  private async assertVectorIndexesSafeToReplace(targetDatabaseName: string): Promise<void> {
+    if (!this.transport.hasOtherTenantNodes) return;
+    for (const spec of this.vectorIndexes) {
+      const shared = await this.transport.hasOtherTenantNodes(
+        targetDatabaseName,
+        spec.label,
+        spec.tenantProperty
+      );
+      if (shared) {
+        throw new HelixVectorIndexError(
+          "index_definition_conflict",
+          `Cannot replace vector index ${spec.label}.${spec.property} because another tenant on this Helix server still has ${spec.label} nodes.`
+        );
+      }
+    }
+  }
+
+  private async dropUnusedVectorIndexesIfUnshared(
+    targetDatabaseName: string,
+    specs: readonly NodeVectorIndexSpec[]
+  ): Promise<void> {
+    if (!this.transport.dropNodeVectorIndex) return;
+    for (const spec of normalizeNodeVectorIndexSpecs(specs)) {
+      if (
+        this.transport.hasOtherTenantNodes &&
+        await this.transport.hasOtherTenantNodes(targetDatabaseName, spec.label, spec.tenantProperty)
+      ) {
+        continue;
+      }
+      try {
+        await this.transport.dropNodeVectorIndex(spec);
+      } catch (error) {
+        if (error instanceof HelixVectorIndexError && error.code === "index_not_found") {
+          continue;
+        }
+        throw error;
       }
     }
   }

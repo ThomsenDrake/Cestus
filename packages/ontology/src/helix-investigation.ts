@@ -30,6 +30,7 @@ import { CESTUS_HELIX_ALLOWLIST, CESTUS_PASSAGE_VECTOR_PROPERTY } from "./helix-
 import {
   HelixEmbeddingError,
   embedBatchValidated,
+  validateEmbeddingProviderIdentity,
   type LocalEmbeddingProvider
 } from "./helix-embeddings.js";
 import {
@@ -63,6 +64,8 @@ export interface InvestigativeReadSnapshot {
   readonly workspaceId: string;
   readonly includeRedactionRequiredEvidence: boolean;
   readonly hasStructuredProperties: boolean;
+  readonly embeddingModelId?: string;
+  readonly embeddingDimensions?: number;
   readonly events: readonly KnowledgeEvent[];
   readonly head: LedgerWatermarkView;
   readonly projectionHead: LedgerWatermarkView;
@@ -281,6 +284,18 @@ export async function beginInvestigativeReadSnapshot(
     throw new Error("Investigative projection is not initialized; sync the ledger before querying.");
   const hasStructuredProperties =
     markers[0]!.properties.structuredPropertiesVersion === HELIX_STRUCTURED_PROPERTIES_VERSION;
+  const rawEmbeddingModelId = markers[0]!.properties.embeddingModelId;
+  const embeddingModelId =
+    typeof rawEmbeddingModelId === "string" && rawEmbeddingModelId.trim().length > 0
+      ? rawEmbeddingModelId
+      : undefined;
+  const rawEmbeddingDimensions = markers[0]!.properties.embeddingDimensions;
+  const embeddingDimensions =
+    typeof rawEmbeddingDimensions === "number" &&
+    Number.isSafeInteger(rawEmbeddingDimensions) &&
+    rawEmbeddingDimensions > 0
+      ? rawEmbeddingDimensions
+      : undefined;
   const graph = scopedGraph(
     scope.databaseName,
     events,
@@ -293,6 +308,8 @@ export async function beginInvestigativeReadSnapshot(
     workspaceId: scope.workspaceId,
     includeRedactionRequiredEvidence,
     hasStructuredProperties,
+    ...(embeddingModelId === undefined ? {} : { embeddingModelId }),
+    ...(embeddingDimensions === undefined ? {} : { embeddingDimensions }),
     events,
     head,
     projectionHead,
@@ -324,7 +341,12 @@ export async function verifyInvestigativeReadSnapshot(
 
 async function currentRead<T>(
   scope: InvestigativeReadScope,
-  run: (events: readonly KnowledgeEvent[], graph: ScopedGraph, eventIndex: InvestigativeEventIndex) => Promise<T>,
+  run: (
+    events: readonly KnowledgeEvent[],
+    graph: ScopedGraph,
+    eventIndex: InvestigativeEventIndex,
+    snapshot: InvestigativeReadSnapshot
+  ) => Promise<T>,
   options: { readonly readsAssertionNodes?: boolean } = {}
 ): Promise<T> {
   const snapshot = scope.readSnapshot;
@@ -342,10 +364,10 @@ async function currentRead<T>(
       );
       assertHelixWatermarkCurrent(scope.databaseName, strictHead, snapshot.watermark);
     }
-    return await run(snapshot.events, snapshot.graph, snapshot.eventIndex);
+    return await run(snapshot.events, snapshot.graph, snapshot.eventIndex, snapshot);
   }
   const fresh = await beginInvestigativeReadSnapshot(scope, options);
-  const result = await run(fresh.events, fresh.graph, fresh.eventIndex);
+  const result = await run(fresh.events, fresh.graph, fresh.eventIndex, fresh);
   await verifyInvestigativeReadSnapshot(scope, fresh);
   return result;
 }
@@ -598,7 +620,7 @@ export async function searchInvestigativePassagesBatch(
       normalized.some(query => query.evidenceId !== undefined && !preselected.has(query.evidenceId)))
     throw new Error("Passage search requires a bounded selected evidence scope.");
   if (normalized.length === 0) return [];
-  return currentRead(scope, async (events, graph) => {
+  return currentRead(scope, async (events, graph, _eventIndex, snapshot) => {
     const selected = new Set(scope.evidenceIds);
     if (scope.evidenceIds === undefined ||
         normalized.some(query => query.evidenceId !== undefined && !selected.has(query.evidenceId)))
@@ -854,21 +876,27 @@ export async function searchInvestigativePassagesBatch(
     const queryVectorsByText = new Map<string, readonly number[]>();
     let activeRetrievalMode: "hybrid" | "bm25" = "bm25";
     if (scope.embeddingProvider !== undefined && rawClient !== undefined) {
-      const distinctTexts = [...new Set(planned.map((entry) => entry.query.text))];
-      try {
-        const embedded = await embedBatchValidated(scope.embeddingProvider, distinctTexts);
-        for (let i = 0; i < distinctTexts.length; i += 1) {
-          queryVectorsByText.set(distinctTexts[i]!, Array.from(embedded[i]!));
-        }
-        activeRetrievalMode = "hybrid";
-      } catch (error) {
-        if (
-          error instanceof HelixEmbeddingError &&
-          (error.code === "embedding_endpoint_error" || error.code === "embedding_timeout")
-        ) {
-          activeRetrievalMode = "bm25";
-        } else {
-          throw error;
+      validateEmbeddingProviderIdentity(scope.embeddingProvider);
+      const embeddingIdentityMatches =
+        snapshot.embeddingModelId === scope.embeddingProvider.modelId &&
+        snapshot.embeddingDimensions === scope.embeddingProvider.dimensions;
+      if (embeddingIdentityMatches) {
+        const distinctTexts = [...new Set(planned.map((entry) => entry.query.text))];
+        try {
+          const embedded = await embedBatchValidated(scope.embeddingProvider, distinctTexts);
+          for (let i = 0; i < distinctTexts.length; i += 1) {
+            queryVectorsByText.set(distinctTexts[i]!, Array.from(embedded[i]!));
+          }
+          activeRetrievalMode = "hybrid";
+        } catch (error) {
+          if (
+            error instanceof HelixEmbeddingError &&
+            (error.code === "embedding_endpoint_error" || error.code === "embedding_timeout")
+          ) {
+            activeRetrievalMode = "bm25";
+          } else {
+            throw error;
+          }
         }
       }
     }
@@ -948,6 +976,11 @@ export async function searchInvestigativePassagesBatch(
       const initialHitsCount = verified.hits.length;
       const raw = rawByPlannedIndex[plannedIndex]!;
       const finalK = finalKByPlannedIndex[plannedIndex]!;
+      const modeForQuery: "hybrid" | "bm25" =
+        raw.some((candidate) => candidate.retrieval === "hybrid") || activeRetrievalMode === "hybrid"
+          ? "hybrid"
+          : "bm25";
+      let ranCanonicalRecovery = false;
       let recoveredExhaustively = false;
       let exactRecoveredHits = 0;
       const shouldRecoverCanonical = isNarrowScope
@@ -961,15 +994,12 @@ export async function searchInvestigativePassagesBatch(
           const recovered = await recoverSaturatedCanonicalHits(query, candidateEvidenceIds, verified.hits);
           exactRecoveredHits = Math.max(0, recovered.hits.length - initialHitsCount);
           verified = { hits: recovered.hits, omitted: verified.omitted || recovered.omitted };
-          recoveredExhaustively = true;
+          ranCanonicalRecovery = true;
+          recoveredExhaustively = modeForQuery === "bm25";
         }
       }
-      const modeForQuery: "hybrid" | "bm25" =
-        raw.some((candidate) => candidate.retrieval === "hybrid") || activeRetrievalMode === "hybrid"
-          ? "hybrid"
-          : "bm25";
       const stats: InvestigativePassageSearchStats = {
-        exact: { queries: recoveredExhaustively ? 1 : 0, hits: exactRecoveredHits },
+        exact: { queries: ranCanonicalRecovery ? 1 : 0, hits: exactRecoveredHits },
         bm25: { queries: modeForQuery === "bm25" ? 1 : 0, hits: modeForQuery === "bm25" ? initialHitsCount : 0 },
         hybrid: { queries: modeForQuery === "hybrid" ? 1 : 0, hits: modeForQuery === "hybrid" ? initialHitsCount : 0 }
       };

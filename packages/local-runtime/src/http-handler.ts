@@ -7,6 +7,10 @@ import {
   readOntologyWorkspaceFromHelix,
   syncLedgerToHelix
 } from "../../ontology/src/helix-adapter.js";
+import {
+  resolveEmbeddingCacheFromEnv,
+  resolveLocalEmbeddingProviderFromEnv
+} from "../../ontology/src/helix-embeddings.js";
 import type { OntologyWorkspaceReadDto } from "../../ontology/src/ontology-workspace-read.js";
 import type { EventLedger } from "../../ontology/src/event-ledger.js";
 import { createIngestionRuntime, runAfterLedgerCommit, type CreateIngestionRuntimeInput } from "../../ingestion/src/runtime.js";
@@ -216,6 +220,10 @@ export function createLocalRuntimeHttpHandler(
     ? createKnowledgeGraphGateway(helixTransport, resolveHelixDatabaseName) : undefined;
   const syncProjection = helixTransport === undefined ? undefined :
     async (workspace: MountedWorkspace, incrementalOnly: boolean) => {
+      const embeddingProvider = resolveLocalEmbeddingProviderFromEnv(process.env);
+      const embeddingCache = embeddingProvider === undefined
+        ? undefined
+        : resolveEmbeddingCacheFromEnv(workspace.projectionCacheRoot, process.env);
       const synced = await syncLedgerToHelix({
         transport: helixTransport,
         databaseName: resolveHelixDatabaseName(workspace),
@@ -223,7 +231,9 @@ export function createLocalRuntimeHttpHandler(
         ...(workspace.projectionCacheRoot === undefined ? {} : { projectionRoot: workspace.projectionCacheRoot }),
         blobStore: workspace.blobStore,
         derivativeStore: workspace.derivativeStore,
-        incrementalOnly
+        incrementalOnly,
+        ...(embeddingProvider === undefined ? {} : { embeddingProvider }),
+        ...(embeddingCache === undefined ? {} : { embeddingCache })
       });
       return {
         ok: true as const, stale: false as const, databaseName: synced.databaseName,
