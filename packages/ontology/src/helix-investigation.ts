@@ -2588,3 +2588,26 @@ export async function queryInvestigativeTopAmounts(
     }
   }, { readsAssertionNodes: true });
 }
+
+export {
+  findInvestigativeConnectionPaths,
+  type ConnectionPathEvidenceRef,
+  type ConnectionPathHop,
+  type ConnectionPathNode,
+  type ConnectionSeedRef,
+  type ConnectionTargetHubFilter,
+  type InvestigativeConnectionPath,
+  type InvestigativeConnectionPathsQuery,
+  type InvestigativeConnectionPathsResult
+} from "./helix-connection-paths.js";
+export {
+  buildConflictSeedQueries,
+  findAdvisoryConflictSeeds,
+  type AdvisoryConflictKind,
+  type AdvisoryConflictSeed,
+  type AdvisoryConflictSeedsQuery,
+  type AdvisoryConflictSeedsResult,
+  type BuildConflictSeedQueriesOptions,
+  type ConflictSeedEvidenceRef,
+  type ConflictSeedRetrievalQuery
+} from "./helix-conflict-seeds.js";

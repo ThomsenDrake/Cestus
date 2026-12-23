@@ -292,7 +292,7 @@ describe("version-2 knowledge projection", () => {
     expect(await projectionSignature(transport, storedBlob.contentHash)).toEqual(secondSignature);
     expect(await writer.findNodesByLabel("Occurrence")).toHaveLength(1);
     expect(await writer.findNodesByLabel("Date")).toHaveLength(2);
-    expect(ocrSync).toMatchObject({ nodesInserted: 2, edgesInserted: 2 });
+    expect(ocrSync).toMatchObject({ nodesInserted: 2, edgesInserted: 3 });
     expect((await readOntologyWorkspaceFromHelix({ transport, databaseName: "ws_fixture", ledger })).documents?.[0]?.passages)
       .toMatchObject([{ extractionId }]);
     const afterOcr = await graphSnapshot(transport);

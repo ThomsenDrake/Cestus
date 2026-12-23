@@ -2,13 +2,30 @@ import {
   buildCitationEdge,
   sha256ContentHash,
   type ContentHash,
+  type ElementProvenance,
   type ReplayLogEntry,
   type ScalarPropertyValue
 } from "../../helix-contrib/src/index.js";
 import type { KnowledgeEvent } from "./contracts.js";
+import { containsCredentialShapedEvidenceText } from "./credential-text.js";
 import type { ExtractionArtifact } from "./extraction-contracts.js";
 import { buildGraphProjection } from "./graph-projection.js";
-import { bridgeEntry, mentionBridgeKind, quoteNamesBridge } from "./helix-bridge.js";
+import {
+  bridgeEntry,
+  dateFieldGroupForLabel,
+  extractIdentifierHubsFromTableCells,
+  extractIdentifierHubsFromText,
+  hubKindForPredicate,
+  identifierHubNodeEntry,
+  identifierHubStableKey,
+  linkedToHubEdgeEntry,
+  mentionBridgeKind,
+  normalizeIdentifierHubValue,
+  normalizeMetricUnit,
+  quantitativeFieldGroupForLabel,
+  quoteNamesBridge,
+  type IdentifierHubKind
+} from "./helix-bridge.js";
 import { partialDateSchema } from "./knowledge-dates.js";
 import { matchGroundedValue, usesUSDateOrder } from "./knowledge-grounding.js";
 import type { ReviewedKnowledgeProposal } from "./knowledge-projection.js";
@@ -85,37 +102,154 @@ export function extractProposalIsoDate(proposal: ReviewedKnowledgeProposal): str
   return undefined;
 }
 
-export function extractProposalNumericAmount(proposal: ReviewedKnowledgeProposal): number | undefined {
+export interface ProposalNumericMetric {
+  readonly numericAmount: number;
+  readonly predicate: string;
+  readonly unit?: string | undefined;
+}
+
+function currencyFromNumericString(value: string): string | undefined {
+  const match = CURRENCY_AMOUNT_PATTERN.exec(value.trim());
+  return match?.groups?.currency ?? match?.groups?.suffix;
+}
+
+export function extractProposalNumericMetric(proposal: ReviewedKnowledgeProposal): ProposalNumericMetric | undefined {
   if (proposal.value.type === "number") {
-    return canonicalNumericAmount(proposal.value.value, proposal.predicate);
+    const numericAmount = canonicalNumericAmount(proposal.value.value, proposal.predicate);
+    if (numericAmount !== undefined) {
+      const unit = normalizeMetricUnit(proposal.value.unit, proposal.predicate);
+      return { numericAmount, predicate: proposal.predicate, ...(unit === undefined ? {} : { unit }) };
+    }
   }
   if (proposal.value.type === "string") {
-    const fromValue = canonicalNumericAmount(proposal.value.value, proposal.predicate);
-    if (fromValue !== undefined) return fromValue;
+    const numericAmount = canonicalNumericAmount(proposal.value.value, proposal.predicate);
+    if (numericAmount !== undefined) {
+      const unit = normalizeMetricUnit(undefined, proposal.predicate, currencyFromNumericString(proposal.value.value));
+      return { numericAmount, predicate: proposal.predicate, ...(unit === undefined ? {} : { unit }) };
+    }
   }
   if (proposal.attributes !== undefined) {
     for (const attribute of proposal.attributes) {
       if (attribute.value.type === "number" && AMOUNT_PREDICATE_PATTERN.test(attribute.predicate)) {
-        const parsed = canonicalNumericAmount(attribute.value.value, attribute.predicate);
-        if (parsed !== undefined) return parsed;
+        const numericAmount = canonicalNumericAmount(attribute.value.value, attribute.predicate);
+        if (numericAmount !== undefined) {
+          const unit = normalizeMetricUnit(attribute.value.unit, attribute.predicate);
+          return { numericAmount, predicate: attribute.predicate, ...(unit === undefined ? {} : { unit }) };
+        }
       }
     }
     for (const attribute of proposal.attributes) {
       if (attribute.value.type === "number") {
-        const parsed = canonicalNumericAmount(attribute.value.value, attribute.predicate);
-        if (parsed !== undefined) return parsed;
+        const numericAmount = canonicalNumericAmount(attribute.value.value, attribute.predicate);
+        if (numericAmount !== undefined) {
+          const unit = normalizeMetricUnit(attribute.value.unit, attribute.predicate);
+          return { numericAmount, predicate: attribute.predicate, ...(unit === undefined ? {} : { unit }) };
+        }
       }
       if (attribute.value.type === "string") {
-        const parsed = canonicalNumericAmount(attribute.value.value, attribute.predicate);
-        if (parsed !== undefined) return parsed;
+        const numericAmount = canonicalNumericAmount(attribute.value.value, attribute.predicate);
+        if (numericAmount !== undefined) {
+          const unit = normalizeMetricUnit(
+            undefined,
+            attribute.predicate,
+            currencyFromNumericString(attribute.value.value)
+          );
+          return { numericAmount, predicate: attribute.predicate, ...(unit === undefined ? {} : { unit }) };
+        }
       }
     }
   }
   return undefined;
 }
 
+export function extractProposalNumericAmount(proposal: ReviewedKnowledgeProposal): number | undefined {
+  return extractProposalNumericMetric(proposal)?.numericAmount;
+}
+
 export function helixPassageStableKey(evidenceId: string, extractionId: string, passageIndex: number): string {
   return `passage:${evidenceId}:${extractionId}:${passageIndex}`;
+}
+
+export interface HubIdentityRef {
+  readonly hubKind: IdentifierHubKind;
+  readonly normalizedValue: string;
+  readonly stableKey: string;
+}
+
+export class HubReplayCollector {
+  private readonly hubs = new Map<string, ReplayLogEntry>();
+  private readonly links = new Map<string, ReplayLogEntry>();
+  private readonly entityHubs = new Map<string, Map<string, HubIdentityRef>>();
+
+  constructor(private readonly excludedEvidenceIds: ReadonlySet<string>) {}
+
+  registerHub(hubKind: IdentifierHubKind, rawValue: string): HubIdentityRef | undefined {
+    const normalizedValue = normalizeIdentifierHubValue(hubKind, rawValue);
+    if (normalizedValue.length === 0) return undefined;
+    const stableKey = identifierHubStableKey(hubKind, normalizedValue);
+    if (!this.hubs.has(stableKey)) {
+      this.hubs.set(stableKey, identifierHubNodeEntry(hubKind, normalizedValue));
+    }
+    return { hubKind, normalizedValue, stableKey };
+  }
+
+  linkNodeToHub(input: {
+    readonly edgeStableKey: string;
+    readonly from: { readonly label: string; readonly stableKey: string };
+    readonly hubKind: IdentifierHubKind;
+    readonly rawValue: string;
+    readonly provenance: ElementProvenance;
+    readonly evidenceId?: string | undefined;
+    readonly properties?: Readonly<Record<string, ScalarPropertyValue>> | undefined;
+  }): HubIdentityRef | undefined {
+    if (input.evidenceId !== undefined && this.excludedEvidenceIds.has(input.evidenceId)) {
+      return undefined;
+    }
+    if (input.provenance.contentHash !== undefined && this.excludedEvidenceIds.has(input.provenance.sourceId)) {
+      return undefined;
+    }
+    const hub = this.registerHub(input.hubKind, input.rawValue);
+    if (hub === undefined) return undefined;
+    if (!this.links.has(input.edgeStableKey)) {
+      this.links.set(
+        input.edgeStableKey,
+        linkedToHubEdgeEntry({
+          stableKey: input.edgeStableKey,
+          from: input.from,
+          hubKind: hub.hubKind,
+          normalizedValue: hub.normalizedValue,
+          provenance: input.provenance,
+          properties: input.properties
+        })
+      );
+    }
+    return hub;
+  }
+
+  recordEntityHub(entityId: string, hub: HubIdentityRef): void {
+    let map = this.entityHubs.get(entityId);
+    if (map === undefined) {
+      map = new Map();
+      this.entityHubs.set(entityId, map);
+    }
+    map.set(hub.stableKey, hub);
+  }
+
+  getEntityHubs(entityId: string): readonly HubIdentityRef[] {
+    const map = this.entityHubs.get(entityId);
+    if (map === undefined) return [];
+    return [...map.values()].sort((left, right) => left.stableKey.localeCompare(right.stableKey));
+  }
+
+  flush(entries: ReplayLogEntry[]): void {
+    const sortedHubs = [...this.hubs.entries()]
+      .sort(([left], [right]) => left.localeCompare(right))
+      .map(([, entry]) => entry);
+    const sortedLinks = [...this.links.entries()]
+      .sort(([left], [right]) => left.localeCompare(right))
+      .map(([, entry]) => entry);
+    entries.push(...sortedHubs, ...sortedLinks);
+  }
 }
 
 export interface Version2KnowledgeReplayInput {
@@ -124,6 +258,9 @@ export interface Version2KnowledgeReplayInput {
   readonly passageExists: (evidenceId: string, extractionId: string, passageIndex: number) => boolean;
   readonly contentHashByEvidenceId: ReadonlyMap<string, ContentHash>;
   readonly entityLabels: ReadonlyMap<string, string>;
+  readonly entityTypes?: ReadonlyMap<string, string> | undefined;
+  readonly hubExcludedEvidenceIds?: ReadonlySet<string> | undefined;
+  readonly hubCollector?: HubReplayCollector | undefined;
 }
 
 /**
@@ -297,7 +434,238 @@ export function applyVersion2KnowledgeProjection(input: Version2KnowledgeReplayI
   }
 
   appendInvestigativeStructure(input, knowledge, edges);
+  appendVersion2HubLinks(input, knowledge);
   input.entries.push(...edges);
+}
+
+function appendVersion2HubLinks(
+  input: Version2KnowledgeReplayInput,
+  knowledge: ReturnType<typeof buildGraphProjection>["knowledge"]
+): void {
+  const collector = input.hubCollector;
+  if (collector === undefined) return;
+  const excluded = input.hubExcludedEvidenceIds ?? new Set<string>();
+  const acceptedProposals: Array<{
+    readonly proposal: ReviewedKnowledgeProposal;
+    readonly acceptEventId: string;
+    readonly citations: ReturnType<typeof groundedCitations>;
+  }> = [];
+
+  for (const proposal of knowledge.proposals) {
+    if (proposal.reviewState !== "accepted") continue;
+    if (proposal.evidence.some((citation) => excluded.has(citation.evidenceId))) continue;
+    const citations = groundedCitations(proposal, input);
+    if (citations.length === 0) continue;
+    if (citations.some((citation) => containsCredentialShapedEvidenceText(citation.quote))) continue;
+    if (proposal.value.type === "string" && containsCredentialShapedEvidenceText(proposal.value.value)) continue;
+    const acceptEventId = proposal.history.findLast((item) => item.action === "accept")?.eventId;
+    if (acceptEventId === undefined) continue;
+    acceptedProposals.push({ proposal, acceptEventId, citations });
+  }
+
+  for (const { proposal, acceptEventId, citations } of acceptedProposals) {
+    if (proposal.kind !== "fact" || proposal.value.type !== "string" || !proposal.subjectEntityId) continue;
+    const subjectLabel = input.entityLabels.get(proposal.subjectEntityId);
+    if (subjectLabel === undefined) continue;
+    const subjectEntityType = input.entityTypes?.get(proposal.subjectEntityId);
+    const kind = hubKindForPredicate(proposal.predicate, subjectEntityType);
+    if (kind === undefined) continue;
+    const targetNormalized = normalizeIdentifierHubValue(kind, proposal.value.value);
+    if (targetNormalized.length === 0) continue;
+    const targetHubKey = identifierHubStableKey(kind, targetNormalized);
+    const matchingCitation =
+      citations.find((citation) => {
+        if ((citation.locator.kind === "csv" || citation.locator.kind === "xlsx") && "cells" in citation.locator) {
+          if (extractIdentifierHubsFromTableCells(citation.locator.cells).some((item) => item.stableKey === targetHubKey)) {
+            return true;
+          }
+        }
+        return extractIdentifierHubsFromText(citation.quote).some((item) => item.stableKey === targetHubKey);
+      }) ?? citations[0]!;
+    const hub = collector.linkNodeToHub({
+      edgeStableKey: `link:hub:entity:${proposal.subjectEntityId}:${proposal.assertionId}:${targetHubKey}`,
+      from: { label: subjectLabel, stableKey: `entity:${proposal.subjectEntityId}` },
+      hubKind: kind,
+      rawValue: proposal.value.value,
+      evidenceId: matchingCitation.evidenceId,
+      provenance: {
+        sourceId: matchingCitation.evidenceId,
+        contentHash: matchingCitation.contentHash,
+        authorityId: acceptEventId,
+        locator: JSON.stringify(matchingCitation.locator)
+      },
+      properties: {
+        sourceKind: "entity-fact",
+        assertionId: proposal.assertionId,
+        predicate: proposal.predicate
+      }
+    });
+    if (hub !== undefined) {
+      collector.recordEntityHub(proposal.subjectEntityId, hub);
+    }
+  }
+
+  for (const { proposal, acceptEventId, citations } of acceptedProposals) {
+    const assertionKey = assertionStableKey(input.entries, proposal.assertionId);
+    const primary = citations[0]!;
+    const hubs = new Map<
+      string,
+      {
+        readonly hub: HubIdentityRef;
+        readonly citation: typeof primary;
+        readonly origin: "citation" | "entity" | "proposal";
+      }
+    >();
+    const addHub = (
+      hubKind: IdentifierHubKind,
+      rawValue: string,
+      citation: typeof primary,
+      origin: "citation" | "entity" | "proposal"
+    ) => {
+      const normalized = normalizeIdentifierHubValue(hubKind, rawValue);
+      if (normalized.length === 0) return;
+      const stableKey = identifierHubStableKey(hubKind, normalized);
+      if (!hubs.has(stableKey)) {
+        hubs.set(stableKey, {
+          hub: { hubKind, normalizedValue: normalized, stableKey },
+          citation,
+          origin
+        });
+      }
+    };
+
+    for (const citation of citations) {
+      if ((citation.locator.kind === "csv" || citation.locator.kind === "xlsx") && "cells" in citation.locator) {
+        for (const extracted of extractIdentifierHubsFromTableCells(citation.locator.cells)) {
+          if (!hubs.has(extracted.stableKey)) {
+            hubs.set(extracted.stableKey, {
+              hub: {
+                hubKind: extracted.hubKind,
+                normalizedValue: extracted.normalizedValue,
+                stableKey: extracted.stableKey
+              },
+              citation,
+              origin: "citation"
+            });
+          }
+        }
+      }
+      for (const extracted of extractIdentifierHubsFromText(citation.quote)) {
+        if (!hubs.has(extracted.stableKey)) {
+          hubs.set(extracted.stableKey, {
+            hub: {
+              hubKind: extracted.hubKind,
+              normalizedValue: extracted.normalizedValue,
+              stableKey: extracted.stableKey
+            },
+            citation,
+            origin: "citation"
+          });
+        }
+      }
+    }
+
+    if (proposal.kind === "fact" && proposal.value.type === "string") {
+      const subjectEntityType = proposal.subjectEntityId ? input.entityTypes?.get(proposal.subjectEntityId) : undefined;
+      const kind = hubKindForPredicate(proposal.predicate, subjectEntityType);
+      if (kind !== undefined) {
+        addHub(kind, proposal.value.value, primary, "proposal");
+      }
+    }
+    if (proposal.attributes !== undefined) {
+      for (const attribute of proposal.attributes) {
+        if (attribute.value.type === "string") {
+          const kind = hubKindForPredicate(attribute.predicate);
+          if (kind !== undefined) addHub(kind, attribute.value.value, primary, "proposal");
+        }
+      }
+    }
+    if (proposal.subjectEntityId) {
+      for (const hub of collector.getEntityHubs(proposal.subjectEntityId)) {
+        if (!hubs.has(hub.stableKey)) {
+          hubs.set(hub.stableKey, { hub, citation: primary, origin: "entity" });
+        }
+      }
+    }
+    if (proposal.kind === "occurrence" && proposal.participants !== undefined) {
+      for (const participant of proposal.participants) {
+        const binding = knowledge.bindings.find((item) => item.mentionId === participant.mentionId);
+        if (binding !== undefined) {
+          for (const hub of collector.getEntityHubs(binding.entityId)) {
+            if (!hubs.has(hub.stableKey)) {
+              hubs.set(hub.stableKey, { hub, citation: primary, origin: "entity" });
+            }
+          }
+        }
+      }
+    }
+
+    if (hubs.size === 0) continue;
+
+    const isoDate = extractProposalIsoDate(proposal);
+    const numericMetric = extractProposalNumericMetric(proposal);
+    const metricProps: Record<string, ScalarPropertyValue> = {
+      predicate: proposal.predicate,
+      ...(numericMetric === undefined
+        ? {}
+        : {
+            numericAmount: numericMetric.numericAmount,
+            numericFieldGroup: quantitativeFieldGroupForLabel(numericMetric.predicate, numericMetric.unit),
+            ...(numericMetric.unit === undefined ? {} : { numericUnit: numericMetric.unit })
+          }),
+      ...(isoDate === undefined
+        ? {}
+        : {
+            isoDate,
+            dateFieldGroup: dateFieldGroupForLabel(proposal.predicate)
+          })
+    };
+
+    for (const { hub, citation, origin } of hubs.values()) {
+      const hubProvenance: ElementProvenance = {
+        sourceId: citation.evidenceId,
+        contentHash: citation.contentHash,
+        authorityId: acceptEventId,
+        locator: JSON.stringify(citation.locator)
+      };
+      if (assertionKey !== undefined) {
+        collector.linkNodeToHub({
+          edgeStableKey: `link:hub:assertion:${proposal.assertionId}:${hub.stableKey}`,
+          from: { label: "Assertion", stableKey: assertionKey },
+          hubKind: hub.hubKind,
+          rawValue: hub.normalizedValue,
+          evidenceId: citation.evidenceId,
+          provenance: hubProvenance,
+          properties: {
+            sourceKind: "assertion",
+            hubOrigin: origin,
+            assertionId: proposal.assertionId,
+            ...metricProps
+          }
+        });
+      }
+      if (proposal.kind === "occurrence" && proposal.occurrenceId) {
+        const occurrenceKey = `occurrence:${proposal.occurrenceId}`;
+        if (input.entries.some((entry) => entry.kind === "node" && entry.label === "Occurrence" && entry.stableKey === occurrenceKey)) {
+          collector.linkNodeToHub({
+            edgeStableKey: `link:hub:occurrence:${proposal.occurrenceId}:${proposal.assertionId}:${hub.stableKey}`,
+            from: { label: "Occurrence", stableKey: occurrenceKey },
+            hubKind: hub.hubKind,
+            rawValue: hub.normalizedValue,
+            evidenceId: citation.evidenceId,
+            provenance: hubProvenance,
+            properties: {
+              sourceKind: "occurrence",
+              hubOrigin: origin,
+              occurrenceId: proposal.occurrenceId,
+              assertionId: proposal.assertionId,
+              ...metricProps
+            }
+          });
+        }
+      }
+    }
+  }
 }
 
 interface MentionWrite {

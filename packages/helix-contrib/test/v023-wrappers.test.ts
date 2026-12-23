@@ -13,6 +13,7 @@ import {
   buildCreateRangeIndexBatch,
   buildDropRangeIndexBatch,
   buildHybridSearchRequest,
+  buildIncidentEdgesReadBatches,
   buildPointIdsReadBatch,
   buildRangePaginationBatch,
   buildShortestPathBatch,
@@ -25,6 +26,7 @@ import {
   queryEdgeRangePage,
   queryNodeRangePage,
   readEdgesByPointIds,
+  readIncidentEdgesByPointIds,
   readNodesByPointIds,
   readShortestPath,
   type HelixReadClient
@@ -606,5 +608,95 @@ describe("v0.0.23 $id point-read chunking and bidirectional shortest_path wrappe
       limit: 2
     });
     expect(page2.items.map((node) => node.stableKey)).toEqual(["cp:2", "cp:1"]);
+  });
+
+  it("executes bidirectional shortest_path, chunked $id point reads, and incident edge hydration in InMemoryHelixGraphTransport", async () => {
+    const transport = new InMemoryHelixGraphTransport();
+    const n1 = await transport.insertNode("ws_sp", "Document", "doc:1", { title: "A" });
+    const n2 = await transport.insertNode("ws_sp", "IdentifierHub", "hub:contract:c1", { hubKind: "contract" });
+    const n3 = await transport.insertNode("ws_sp", "Document", "doc:2", { title: "B" });
+    const n4 = await transport.insertNode("ws_sp", "IdentifierHub", "hub:vendor:v1", { hubKind: "vendor" });
+    const n5 = await transport.insertNode("ws_sp", "Document", "doc:3", { title: "C" });
+    await transport.insertEdge({
+      databaseName: "ws_sp",
+      fromLabel: "Document",
+      fromStableKey: "doc:1",
+      edgeLabel: "LINKED_TO_HUB",
+      stableKey: "e:1",
+      toLabel: "IdentifierHub",
+      toStableKey: "hub:contract:c1",
+      properties: {}
+    });
+    await transport.insertEdge({
+      databaseName: "ws_sp",
+      fromLabel: "Document",
+      fromStableKey: "doc:2",
+      edgeLabel: "LINKED_TO_HUB",
+      stableKey: "e:2",
+      toLabel: "IdentifierHub",
+      toStableKey: "hub:contract:c1",
+      properties: {}
+    });
+    await transport.insertEdge({
+      databaseName: "ws_sp",
+      fromLabel: "Document",
+      fromStableKey: "doc:2",
+      edgeLabel: "LINKED_TO_HUB",
+      stableKey: "e:3",
+      toLabel: "IdentifierHub",
+      toStableKey: "hub:vendor:v1",
+      properties: {}
+    });
+    await transport.insertEdge({
+      databaseName: "ws_sp",
+      fromLabel: "Document",
+      fromStableKey: "doc:3",
+      edgeLabel: "LINKED_TO_HUB",
+      stableKey: "e:4",
+      toLabel: "IdentifierHub",
+      toStableKey: "hub:vendor:v1",
+      properties: {}
+    });
+
+    const sp = await readShortestPath(transport, {
+      sourceEngineId: n1.engineId!,
+      targetEngineId: n5.engineId!,
+      maxDepth: 4,
+      direction: "both"
+    });
+    expect(sp).toEqual({
+      found: true,
+      hopCount: 4,
+      nodeEngineIds: [n1.engineId!, n2.engineId!, n3.engineId!, n4.engineId!, n5.engineId!]
+    });
+
+    const hydrated = await readNodesByPointIds(transport, {
+      databaseName: "ws_sp",
+      engineIds: sp.nodeEngineIds
+    });
+    expect(hydrated.map((node) => node.stableKey)).toEqual([
+      "doc:1",
+      "hub:contract:c1",
+      "doc:2",
+      "hub:vendor:v1",
+      "doc:3"
+    ]);
+
+    const inEdges = await readIncidentEdgesByPointIds(transport, {
+      databaseName: "ws_sp",
+      nodeEngineIds: [n2.engineId!, n4.engineId!],
+      direction: "in",
+      edgeLabel: "LINKED_TO_HUB"
+    });
+    expect(inEdges.map((edge) => edge.stableKey).sort()).toEqual(["e:1", "e:2", "e:3", "e:4"]);
+
+    const ids300 = Array.from({ length: 300 }, (_, i) => i + 1);
+    expect(
+      buildIncidentEdgesReadBatches({
+        databaseName: "ws_sp",
+        nodeEngineIds: ids300,
+        direction: "both"
+      })
+    ).toHaveLength(2);
   });
 });

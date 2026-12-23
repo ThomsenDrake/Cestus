@@ -24,7 +24,13 @@ import type { AppendableKnowledgeEvent } from "../src/contracts.js";
 import { InMemoryEventLedger } from "../src/event-ledger.js";
 import { extractionMediaType, localExtractorIdentity } from "../src/extraction-contracts.js";
 import { rebuildHelixFromLedger, syncLedgerToHelix } from "../src/helix-adapter.js";
-import { investigativeBridgeLabel, investigativeProjectionKey, investigativeProjectionLabel } from "../src/helix-bridge.js";
+import {
+  identifierHubLabel,
+  investigativeBridgeLabel,
+  investigativeProjectionKey,
+  investigativeProjectionLabel,
+  linkedToHubEdgeLabel
+} from "../src/helix-bridge.js";
 import { ledgerWatermarkFromEvents } from "../src/helix-watermark.js";
 import {
   CESTUS_ASSERTION_ISO_DATE_RANGE_INDEX,
@@ -51,7 +57,7 @@ afterEach(() => {
 });
 
 describe("default stableKey equality indexes", () => {
-  it("declares 22 node and 8 edge non-unique stableKey indexes, Passage property equality indexes, and v0.0.23 range indexes", () => {
+  it("declares 23 node and 9 edge non-unique stableKey indexes, Passage and IdentifierHub property equality indexes, and v0.0.23 range indexes", () => {
     const nodes = CESTUS_STABLE_KEY_EQUALITY_INDEXES.filter((index) => index.kind === "node").map((index) => index.label);
     const edges = CESTUS_STABLE_KEY_EQUALITY_INDEXES.filter((index) => index.kind === "edge").map((index) => index.label);
     expect(nodes).toEqual([
@@ -69,6 +75,7 @@ describe("default stableKey equality indexes", () => {
       "Hypothesis",
       investigativeBridgeLabel,
       investigativeProjectionLabel,
+      identifierHubLabel,
       WATERMARK_NODE_LABEL
     ]);
     expect(edges).toEqual([
@@ -79,17 +86,20 @@ describe("default stableKey equality indexes", () => {
       "RELATES_TO",
       "BOUND_TO",
       "CITES",
-      "HAS_DATE"
+      "HAS_DATE",
+      linkedToHubEdgeLabel
     ]);
-    expect(nodes).toHaveLength(22);
-    expect(edges).toHaveLength(8);
-    expect(new Set(CESTUS_STABLE_KEY_EQUALITY_INDEXES.map(indexKey)).size).toBe(30);
+    expect(nodes).toHaveLength(23);
+    expect(edges).toHaveLength(9);
+    expect(new Set(CESTUS_STABLE_KEY_EQUALITY_INDEXES.map(indexKey)).size).toBe(32);
     expect(CESTUS_PROPERTY_EQUALITY_INDEXES).toEqual([
       { kind: "node", label: "Passage", property: "extractionId" },
       { kind: "node", label: "Passage", property: "evidenceId" },
-      { kind: "node", label: "Passage", property: "blindspotKind" }
+      { kind: "node", label: "Passage", property: "blindspotKind" },
+      { kind: "node", label: identifierHubLabel, property: "hubKind" },
+      { kind: "node", label: identifierHubLabel, property: "normalizedValue" }
     ]);
-    expect(new Set(CESTUS_EQUALITY_INDEXES.map(indexKey)).size).toBe(33);
+    expect(new Set(CESTUS_EQUALITY_INDEXES.map(indexKey)).size).toBe(37);
     expect(CESTUS_RANGE_INDEXES).toEqual([
       CESTUS_WATERMARK_REVISION_RANGE_INDEX,
       CESTUS_DATE_ISO_DATE_RANGE_INDEX,

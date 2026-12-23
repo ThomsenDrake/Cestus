@@ -1662,7 +1662,7 @@ export class InMemoryHelixGraphTransport implements HelixGraphTransport {
 
   async executeRead<R = Record<string, unknown>>(batch: ReadBatch): Promise<R> {
     this.assertHealthy();
-    return executeInMemoryRead(this.nodes, batch) as R;
+    return executeInMemoryRead(this.nodes, batch, this.edges) as R;
   }
 
   async executeWrite<R = Record<string, unknown>>(batch: WriteBatch): Promise<R> {

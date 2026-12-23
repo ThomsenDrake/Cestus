@@ -58,6 +58,14 @@ export interface ShortestPathResult {
   readonly nodeEngineIds: readonly string[];
 }
 
+export interface IncidentEdgesByPointIdsQuery {
+  readonly databaseName: string;
+  readonly nodeEngineIds: readonly PointIdInput[];
+  readonly direction?: ShortestPathDirectionValue;
+  readonly edgeLabel?: string;
+  readonly chunkSize?: number;
+}
+
 export function normalizePointId(raw: PointIdInput, field = "engineId"): bigint {
   if (typeof raw === "bigint") {
     if (raw < 0n) {
@@ -262,6 +270,83 @@ export async function readShortestPath(
   const binding = query.binding ?? "path";
   const result = await client.executeRead<Record<string, unknown>>(buildShortestPathBatch(query));
   return parseShortestPathResult(result[binding]);
+}
+
+export function buildIncidentEdgesReadBatches(query: IncidentEdgesByPointIdsQuery): readonly ReadBatch[] {
+  assertNonEmptyToken("databaseName", query.databaseName);
+  if (query.edgeLabel !== undefined) {
+    assertNonEmptyToken("edgeLabel", query.edgeLabel);
+  }
+  const direction = query.direction ?? "both";
+  if (direction !== "out" && direction !== "in" && direction !== "both") {
+    throw new HelixPointReadError(
+      "invalid_point_read_input",
+      'incident edge direction must be "out", "in", or "both".'
+    );
+  }
+  const chunks = chunkPointIds(query.nodeEngineIds, {
+    chunkSize: query.chunkSize ?? HELIX_MAX_FILTER_POINT_READS,
+    deduplicate: true
+  });
+  return Object.freeze(
+    chunks.map((chunk) => {
+      const start = g().n(chunk.length === 1 ? NodeRef.id(chunk[0]!) : NodeRef.ids([...chunk]));
+      let batch = readBatch();
+      const bindings: string[] = [];
+      if (direction === "out" || direction === "both") {
+        const outStep = query.edgeLabel === undefined ? start.outE() : start.outE(query.edgeLabel);
+        batch = batch.varAs("outEdges", outStep.edgeHas("_db", query.databaseName).edgeProperties());
+        bindings.push("outEdges");
+      }
+      if (direction === "in" || direction === "both") {
+        const inStep = query.edgeLabel === undefined ? start.inE() : start.inE(query.edgeLabel);
+        batch = batch.varAs("inEdges", inStep.edgeHas("_db", query.databaseName).edgeProperties());
+        bindings.push("inEdges");
+      }
+      return batch.returning(bindings);
+    })
+  );
+}
+
+export async function readIncidentEdgesByPointIds(
+  client: HelixReadClient,
+  query: IncidentEdgesByPointIdsQuery
+): Promise<readonly StoredHelixEdge[]> {
+  const batches = buildIncidentEdgesReadBatches(query);
+  if (batches.length === 0) {
+    return Object.freeze([]);
+  }
+  const direction = query.direction ?? "both";
+  const bindings = direction === "out" ? ["outEdges"] : direction === "in" ? ["inEdges"] : ["outEdges", "inEdges"];
+  const collected: StoredHelixEdge[] = [];
+  const seen = new Set<string>();
+  for (const batch of batches) {
+    const result = await client.executeRead<Record<string, unknown>>(batch);
+    for (const binding of bindings) {
+      const rawRows = result[binding];
+      if (!Array.isArray(rawRows)) continue;
+      for (const row of rawRows) {
+        const decoded = decodeStoredEdge(row, query.databaseName, query.edgeLabel ?? "");
+        if (decoded.databaseName !== query.databaseName) continue;
+        const dedupeKey = `${decoded.label}\0${decoded.engineId ?? decoded.stableKey}\0${decoded.fromEngineId ?? ""}\0${decoded.toEngineId ?? ""}`;
+        if (seen.has(dedupeKey)) continue;
+        seen.add(dedupeKey);
+        collected.push(decoded);
+      }
+    }
+  }
+  return Object.freeze(collected);
+}
+
+export function isUnsupportedShortestPathError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  const message = error.message.toLowerCase();
+  return (
+    message.includes("shortest_path") ||
+    message.includes("shortestpath") ||
+    message.includes("unsupported in-memory read step") ||
+    message.includes("unknown variant")
+  );
 }
 
 function buildSingleChunkPointReadBatch(
