@@ -452,6 +452,73 @@ describe("portable mounted agent artifact stores", () => {
     await expect(beforeMountedHandoffAuthorityEffect(result.controller, "final-output")).resolves.toBeUndefined();
   });
 
+  it("accepts one exact PRR repair invocation before the draft derivative and burns a second repair", async () => {
+    const repairRequested = plannerRepairRequestedEvent({
+      payload: {
+        ...plannerRepairRequestedEvent().payload,
+        runId: prrDispatch.approvedRunId,
+        runType: prrDispatch.runType
+      }
+    });
+    const repairCompleted = plannerRepairCompletedEvent({
+      payload: {
+        ...plannerRepairCompletedEvent().payload,
+        runId: prrDispatch.approvedRunId
+      }
+    });
+    const repairDraft = prrDraftDerivativeEvent({
+      payload: {
+        ...prrDraftDerivativeEvent().payload,
+        invocationId: "inv_portable_handoff_repair",
+        inputArtifactHashes: [hash("3"), hash("4")],
+        outputArtifactHashes: [hash("5")]
+      }
+    });
+    const fixture = authorityFixture();
+    const events = [
+      prrStartedEvent(),
+      prrModelInvocationRequestedEvent(),
+      prrModelInvocationCompletedEvent(),
+      repairRequested,
+      repairCompleted,
+      repairDraft
+    ];
+    Object.defineProperty(fixture.handle.ledger, "readAll", {
+      configurable: true,
+      value: async () => events.map((event) => structuredClone(event))
+    });
+    const { result } = await issuedBinding(fixture, prrDispatch);
+    await expect(beforeMountedHandoffAuthorityEffect(result.controller, "final-output")).resolves.toBeUndefined();
+
+    const repeatedFixture = authorityFixture();
+    const repeatedEvents: KnowledgeEvent[] = [
+      prrStartedEvent(),
+      prrModelInvocationRequestedEvent(),
+      prrModelInvocationCompletedEvent(),
+      repairRequested,
+      repairCompleted,
+      plannerRepairRequestedEvent({
+        id: "evt_prr_repair_requested_again",
+        streamId: "agent_model_invocation_inv_portable_handoff_repair_repair",
+        context: eventContext({
+          causationId: "evt_repair_completed_portable_handoff",
+          correlationId: "corr_inv_portable_handoff_repair_repair"
+        }),
+        payload: {
+          ...plannerRepairRequestedEvent().payload,
+          runId: prrDispatch.approvedRunId,
+          runType: prrDispatch.runType,
+          invocationId: "inv_portable_handoff_repair_repair"
+        }
+      })
+    ];
+    Object.defineProperty(repeatedFixture.handle.ledger, "readAll", {
+      configurable: true,
+      value: async () => repeatedEvents.map((event) => structuredClone(event))
+    });
+    await expect(issuedBinding(repeatedFixture, prrDispatch)).rejects.toThrow(/authority/i);
+  });
+
   it("burns PRR authority when final output names a hash other than the exact draft derivative", async () => {
     const fixture = authorityFixture();
     const events = [

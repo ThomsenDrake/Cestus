@@ -567,10 +567,12 @@ export function deriveProductionSpecialistRepairPrompt(input: {
   const source = input.source;
   const production = source.manifest.production;
   if (!isProductionSpecialistPromptArtifactRendererVerified(source) ||
-    (source.manifest.runType !== "investigation-planner" && source.manifest.runType !== "contradiction-finder") ||
+    (source.manifest.runType !== "investigation-planner" &&
+      source.manifest.runType !== "contradiction-finder" &&
+      source.manifest.runType !== "prr-negotiation") ||
     production?.schemaVersion !== "agent-production-prompt-binding.v1" ||
     source.resolvedContextPacks === undefined) {
-    throw new Error("A repair turn requires a renderer-verified investigation planner or contradiction finder prompt artifact");
+    throw new Error("A repair turn requires a renderer-verified investigation planner, contradiction finder, or PRR negotiation prompt artifact");
   }
   if (input.issues.length === 0 || input.issues.length > 48 ||
     new Set(input.issues.map((issue) => issue.path)).size !== input.issues.length ||
@@ -586,6 +588,7 @@ export function deriveProductionSpecialistRepairPrompt(input: {
   const textPaths = input.issues.filter((issue) => issue.rule === "authority-claim" || issue.rule === "sourced-narrative").map((issue) => issue.path);
   const claimsListed = input.issues.some((issue) => issue.rule === "claims-required");
   const isPlanner = source.manifest.runType === "investigation-planner";
+  const isPrrNegotiation = source.manifest.runType === "prr-negotiation";
   const section = [
     "Repair turn: your previous JSON output was checked and only the fields listed below failed. Every other field is kept exactly as you returned it.",
     ...input.issues.map((issue) => issue.rule === "claims-required"
@@ -598,7 +601,9 @@ export function deriveProductionSpecialistRepairPrompt(input: {
       ? "repairs is []."
       : isPlanner
         ? `repairs has one item for each of these fields and no others: ${textPaths.join(", ")}. Each replacement keeps the field's meaning as a plain advisory review note about the evidence or plan, omits authority disclaimers and negated lists, and uses full, entire, or unredacted instead of complete, completed, completion, or recorded.`
-        : `repairs has one item for each of these fields and no others: ${textPaths.join(", ")}. Each replacement keeps the field's meaning as a plain source-descriptive comparison note for a human reviewer, omits authority disclaimers, negated lists, and words such as accepted, rejected, contested, superseded, relinked, finalized, published, resolved, or authorized, and uses full, entire, or unredacted instead of complete, completed, completion, or recorded.`,
+        : isPrrNegotiation
+          ? `repairs has one item for each of these fields and no others: ${textPaths.join(", ")}. Each replacement keeps the field's meaning as a plain advisory PRR review note for a human reviewer, omits authority disclaimers and negated lists, and uses full, entire, or unredacted instead of complete, completed, completion, or recorded.`
+          : `repairs has one item for each of these fields and no others: ${textPaths.join(", ")}. Each replacement keeps the field's meaning as a plain source-descriptive comparison note for a human reviewer, omits authority disclaimers, negated lists, and words such as accepted, rejected, contested, superseded, relinked, finalized, published, resolved, or authorized, and uses full, entire, or unredacted instead of complete, completed, completion, or recorded.`,
     ...(isPlanner
       ? [claimsListed
           ? "claims lists at least one claim in the claims shape above, each quoting an offered corpus passage verbatim."

@@ -33,6 +33,11 @@ import {
   type SpecialistOutputArtifactRef,
   type SpecialistWorkflowHandoffDto
 } from "./specialist-handoffs.js";
+import type { PromptArtifactEnvelope } from "./prompt-artifacts.js";
+import {
+  isProductionSpecialistPromptArtifactRendererVerified,
+  type ProductionSpecialistRepairIssue
+} from "./production-specialist-prompts.js";
 import type { MountedSpecialistHandoffAuthorityWitness } from "./specialist-handoff-authority.js";
 import {
   appendSpecialistFinalOutputStep,
@@ -42,6 +47,7 @@ import {
   assertSpecialistStepNotRecorded,
   governanceLockIsActive,
   invokeSpecialistModel,
+  invokeSpecialistModelRepairTurn,
   normalizeSpecialistJsonValue,
   prepareSpecialistRun,
   recordAuthorityBoundSpecialistHandoff,
@@ -141,15 +147,46 @@ export async function runPrrNegotiationWorkflow(
       terms: corpusTerms,
       client: input.corpusClient
     });
-  const invocation = await invokeSpecialistModel(runnerInput, prepared, invocationId);
-  const output = parseModelOutput(invocation.outputText);
-  if (output === undefined) {
+  const resolvedPacks = prepared.promptArtifact.resolvedContextPacks ?? [];
+  const firstInvocation = await invokeSpecialistModel(runnerInput, prepared, invocationId);
+  const first = checkPrrNegotiationModelOutput(firstInvocation.outputText);
+  let checked = first;
+  const invocationEventIds = [...firstInvocation.eventIds];
+  let activeInvocationId = invocationId;
+  let activeInputArtifactHash = prepared.promptArtifact.manifest.inputArtifactHash;
+  let activeOutputArtifactHash = firstInvocation.outputArtifactHash;
+  if (
+    first.kind === "repairable" &&
+    input.providerTransferApproval === undefined &&
+    isProductionSpecialistPromptArtifactRendererVerified(prepared.promptArtifact) &&
+    prrRawOutputAllowsRepair(input, prepared, resolvedPacks, first.json)
+  ) {
+    const repairInvocationId = `${invocationId}_repair`;
+    const repair = await invokeSpecialistModelRepairTurn(
+      runnerInput,
+      prepared,
+      repairInvocationId,
+      first.issues,
+      async (promptArtifact) => {
+        const materialStore = requirePrrNegotiationMaterialStore(input);
+        if (materialStore !== handoffStore) await persistPrrRepairPrompt(materialStore, promptArtifact);
+        await persistPrrRepairPrompt(handoffStore, promptArtifact);
+      }
+    );
+    invocationEventIds.push(...repair.eventIds);
+    activeInvocationId = repairInvocationId;
+    activeInputArtifactHash = repair.promptArtifact.manifest.inputArtifactHash;
+    activeOutputArtifactHash = repair.outputArtifactHash;
+    checked = applyPrrNegotiationRepair(first, repair.outputText);
+  }
+  const invocation = { eventIds: Object.freeze([...invocationEventIds]) };
+  if (checked.kind !== "valid") {
     return await failedModelOutputResult(input, prepared, invocation.eventIds);
   }
+  const output = checked.output;
   if (!prrNegotiationReferencesAreExact(input, prepared, output)) {
     return await failedModelOutputResult(input, prepared, invocation.eventIds);
   }
-  const resolvedPacks = prepared.promptArtifact.resolvedContextPacks ?? [];
   const { passageCitations: _passageCitations, ...advisoryOutput } = output;
   if (specialistOutputCrossContaminated(jurisdictionPackName(resolvedPacks), advisoryOutput)) {
     return await failedModelOutputResult(input, prepared, invocation.eventIds);
@@ -214,7 +251,7 @@ export async function runPrrNegotiationWorkflow(
   const draftStep = await appendSpecialistDerivativeStep({
     ledger: input.ledger, actor: input.actor, now: input.now, runId: input.runId,
     stepId: "step_prr_negotiation_draft", summary: "Created a local PRR negotiation advisory artifact for human review; the sendable message remains domain supplied.",
-    invocationId, inputArtifactHashes: [prepared.promptArtifact.manifest.inputArtifactHash, invocation.outputArtifactHash],
+    invocationId: activeInvocationId, inputArtifactHashes: [activeInputArtifactHash, activeOutputArtifactHash],
     outputArtifactHashes: [draftHash]
   });
   try {
@@ -746,16 +783,160 @@ function hashBytes(bytes: Buffer): `sha256:${string}` {
   return `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
 }
 
-function parseModelOutput(outputText: string) {
+type PrrNegotiationModelOutput = Extract<
+  ReturnType<typeof validateProductionSpecialistProviderOutput>,
+  { readonly runType: "prr-negotiation" }
+>["value"];
+
+type PrrNegotiationOutputCheck =
+  | { readonly kind: "valid"; readonly output: PrrNegotiationModelOutput }
+  | { readonly kind: "repairable"; readonly json: Record<string, unknown>; readonly issues: readonly ProductionSpecialistRepairIssue[] }
+  | { readonly kind: "invalid" };
+
+const prrAuthorityClaimIssue = /must not claim authority, an external effect, or accepted ontology truth$/;
+
+function checkPrrNegotiationModelOutput(outputText: string): PrrNegotiationOutputCheck {
+  let json: unknown;
   try {
-    const output = validateProductionSpecialistProviderOutput({
-      runType: "prr-negotiation",
-      value: JSON.parse(boundedJsonObject(outputText))
-    });
-    return output.runType === "prr-negotiation" ? output.value : undefined;
+    json = JSON.parse(boundedJsonObject(outputText));
   } catch {
-    return undefined;
+    return { kind: "invalid" };
   }
+  return checkPrrNegotiationOutputValue(json);
+}
+
+function checkPrrNegotiationOutputValue(json: unknown): PrrNegotiationOutputCheck {
+  if (json === null || typeof json !== "object" || Array.isArray(json)) return { kind: "invalid" };
+  const record = json as Record<string, unknown>;
+  try {
+    const validated = validateProductionSpecialistProviderOutput({ runType: "prr-negotiation", value: json });
+    if (validated.runType !== "prr-negotiation") return { kind: "invalid" };
+    return { kind: "valid", output: validated.value };
+  } catch (error) {
+    const issues = prrNegotiationRepairIssues(record, error);
+    return issues === undefined ? { kind: "invalid" } : { kind: "repairable", json: record, issues };
+  }
+}
+
+function isPrrRepairableNarrativePath(segments: readonly (string | number)[]): boolean {
+  if (segments.length === 1) return segments[0] === "draftSummary";
+  if (segments.length === 2) {
+    const [head, second] = segments;
+    if (head === "costStrategy") return second === "tradeoff";
+    return typeof second === "number" && (
+      head === "deadlineNotes" ||
+      head === "narrowingOptions" ||
+      head === "feeOrStallingSignals" ||
+      head === "unresolvedQuestions" ||
+      head === "legalPressureNotes"
+    );
+  }
+  if (segments.length === 3) {
+    const [head, second, third] = segments;
+    if (head === "costStrategy") return second === "rejected" && typeof third === "number";
+    if (typeof second !== "number") return false;
+    return (head === "feeOptions" && third === "tradeoff") ||
+      (head === "enforcementOptions" && third === "label") ||
+      (head === "oversightOffices" && third === "name");
+  }
+  return false;
+}
+
+function prrNegotiationRepairIssues(
+  json: Record<string, unknown>,
+  error: unknown
+): readonly ProductionSpecialistRepairIssue[] | undefined {
+  const zodIssues = (error as { readonly issues?: unknown } | null)?.issues;
+  if (!Array.isArray(zodIssues) || zodIssues.length === 0) return undefined;
+  const issues = new Map<string, ProductionSpecialistRepairIssue>();
+  for (const issue of zodIssues as readonly { readonly code?: unknown; readonly message?: unknown; readonly path?: unknown }[]) {
+    if (issue.code !== "custom" || typeof issue.message !== "string" || !prrAuthorityClaimIssue.test(issue.message) ||
+      !Array.isArray(issue.path) || issue.path.length === 0 ||
+      !issue.path.every((segment) => typeof segment === "string" || typeof segment === "number")) {
+      return undefined;
+    }
+    const segments = issue.path as readonly (string | number)[];
+    if (!isPrrRepairableNarrativePath(segments)) return undefined;
+    const previousText = prrRepairableText(prrValueAtPath(json, segments));
+    if (previousText === undefined) return undefined;
+    const path = segments.join(".");
+    issues.set(path, { path, rule: "authority-claim", previousText });
+  }
+  return issues.size === 0 ? undefined : [...issues.values()];
+}
+
+function applyPrrNegotiationRepair(
+  first: Extract<PrrNegotiationOutputCheck, { readonly kind: "repairable" }>,
+  outputText: string
+): PrrNegotiationOutputCheck {
+  let reply: unknown;
+  try {
+    reply = JSON.parse(boundedJsonObject(outputText));
+  } catch {
+    return { kind: "invalid" };
+  }
+  if (reply === null || typeof reply !== "object" || Array.isArray(reply)) return { kind: "invalid" };
+  const { repairs, ...unknownFields } = reply as Record<string, unknown>;
+  if (Object.keys(unknownFields).length > 0 || !Array.isArray(repairs)) return { kind: "invalid" };
+  const textPaths = new Set(first.issues.map((issue) => issue.path));
+  const merged = structuredClone(first.json);
+  const repaired = new Set<string>();
+  for (const item of repairs as readonly unknown[]) {
+    if (item === null || typeof item !== "object" || Array.isArray(item)) return { kind: "invalid" };
+    const { path, text, ...extra } = item as Record<string, unknown>;
+    if (Object.keys(extra).length > 0 || typeof path !== "string" || typeof text !== "string" ||
+      !textPaths.has(path) || repaired.has(path)) {
+      return { kind: "invalid" };
+    }
+    if (!setPrrValueAtPath(merged, path.split("."), text)) return { kind: "invalid" };
+    repaired.add(path);
+  }
+  if (repaired.size !== textPaths.size) return { kind: "invalid" };
+  const checked = checkPrrNegotiationOutputValue(merged);
+  return checked.kind === "valid" ? checked : { kind: "invalid" };
+}
+
+function prrRepairableText(value: unknown): string | undefined {
+  return typeof value === "string" ? value : undefined;
+}
+
+function prrValueAtPath(value: unknown, path: readonly (string | number)[]): unknown {
+  let current = value;
+  for (const segment of path) {
+    if (current === null || typeof current !== "object") return undefined;
+    if (Array.isArray(current) !== (typeof segment === "number")) return undefined;
+    if (!Object.prototype.hasOwnProperty.call(current, segment)) return undefined;
+    current = (current as Record<string | number, unknown>)[segment];
+  }
+  return current;
+}
+
+function setPrrValueAtPath(target: Record<string, unknown>, path: readonly string[], text: string): boolean {
+  let current: unknown = target;
+  for (const [index, raw] of path.entries()) {
+    const segment: string | number = Array.isArray(current) && /^(?:0|[1-9][0-9]*)$/.test(raw) ? Number(raw) : raw;
+    if (current === null || typeof current !== "object" || !Object.prototype.hasOwnProperty.call(current, segment)) return false;
+    const container = current as Record<string | number, unknown>;
+    if (index === path.length - 1) {
+      if (prrRepairableText(container[segment]) === undefined) return false;
+      container[segment] = text;
+      return true;
+    }
+    current = container[segment];
+  }
+  return false;
+}
+
+async function persistPrrRepairPrompt(
+  store: SpecialistHandoffManifestStore,
+  promptArtifact: PromptArtifactEnvelope
+): Promise<void> {
+  await assertStoreBindsHash(
+    store,
+    promptArtifact.manifest.inputArtifactHash as `sha256:${string}`,
+    promptArtifactReferenceBytes(promptArtifact),
+    "repair prompt artifact"
+  );
 }
 
 function trustedPrrReferencesAreCurrent(
@@ -768,17 +949,164 @@ function trustedPrrReferencesAreCurrent(
   return trusted.every((ref) => context.has(ref));
 }
 
+function prrRequestJurisdictionPack(
+  input: RunPrrNegotiationWorkflowInput,
+  prepared: Awaited<ReturnType<typeof prepareSpecialistRun>>
+): { readonly name: string; readonly version: string } | undefined {
+  let fromReadModel: { readonly name: string; readonly version: string } | undefined;
+  for (const pack of prepared.promptArtifact.resolvedContextPacks ?? []) {
+    if (pack.ref.contextPackId !== "prr-read-model.v1") continue;
+    const payload = prrContextRecord(pack.payload);
+    if (payload === undefined) return undefined;
+    if (payload.schemaVersion !== undefined && payload.schemaVersion !== "prr-read-model-context.v1") {
+      return undefined;
+    }
+    const scope = prrContextRecord(payload.scope);
+    if (scope !== undefined && (scope.kind !== "prr-request" || scope.id !== input.prrRequestId)) {
+      return undefined;
+    }
+    const lifecycle = prrContextRecord(payload.lifecycle);
+    const jurisdictionPack = prrContextRecord(lifecycle?.jurisdictionPack);
+    if (payload.schemaVersion === "prr-read-model-context.v1" || jurisdictionPack !== undefined) {
+      if (
+        typeof jurisdictionPack?.name !== "string" || jurisdictionPack.name.length === 0 ||
+        typeof jurisdictionPack?.version !== "string" || jurisdictionPack.version.length === 0
+      ) {
+        return undefined;
+      }
+      if (
+        fromReadModel !== undefined &&
+        (fromReadModel.name !== jurisdictionPack.name || fromReadModel.version !== jurisdictionPack.version)
+      ) {
+        return undefined;
+      }
+      fromReadModel = { name: jurisdictionPack.name, version: jurisdictionPack.version };
+    }
+  }
+  const fromPreview = input.followUpApprovalPreview?.requestState?.jurisdictionPack;
+  if (fromReadModel !== undefined && fromPreview !== undefined) {
+    if (fromReadModel.name !== fromPreview.name || fromReadModel.version !== fromPreview.version) {
+      return undefined;
+    }
+    return fromReadModel;
+  }
+  if (fromReadModel !== undefined) return fromReadModel;
+  if (
+    fromPreview !== undefined &&
+    typeof fromPreview.name === "string" && fromPreview.name.length > 0 &&
+    typeof fromPreview.version === "string" && fromPreview.version.length > 0
+  ) {
+    return { name: fromPreview.name, version: fromPreview.version };
+  }
+  return undefined;
+}
+
+function prrBoundJurisdictionRuleRefs(
+  input: RunPrrNegotiationWorkflowInput,
+  prepared: Awaited<ReturnType<typeof prepareSpecialistRun>>
+): ReadonlySet<string> {
+  const requestJurisdiction = prrRequestJurisdictionPack(input, prepared);
+  if (requestJurisdiction === undefined) return new Set();
+  const refs = new Set<string>();
+  let matchedPackCount = 0;
+  for (const pack of prepared.promptArtifact.resolvedContextPacks ?? []) {
+    if (pack.ref.contextPackId !== "jurisdiction-pack-summary.v1") continue;
+    const payload = prrContextRecord(pack.payload);
+    if (
+      payload?.schemaVersion !== "jurisdiction-pack-summary-context.v1" ||
+      payload.packName !== requestJurisdiction.name ||
+      payload.packVersion !== requestJurisdiction.version
+    ) {
+      return new Set();
+    }
+    const scope = prrContextRecord(payload.scope);
+    if (scope !== undefined && (scope.kind !== "prr-request" || scope.id !== input.prrRequestId)) {
+      return new Set();
+    }
+    const citedRules = Array.isArray(payload.citedRules) ? payload.citedRules : [];
+    matchedPackCount += 1;
+    for (const value of citedRules) {
+      const rule = prrContextRecord(value);
+      if (typeof rule?.id !== "string" || rule.id.length === 0) continue;
+      const canonicalRef = `jurisdiction-rule:${requestJurisdiction.name}@${requestJurisdiction.version}:${rule.id}`;
+      if (rule.ruleRef !== undefined && rule.ruleRef !== canonicalRef) continue;
+      refs.add(canonicalRef);
+    }
+  }
+  return matchedPackCount > 0 ? refs : new Set();
+}
+
+function prrCitedRuleRefsAreExact(
+  refs: readonly string[],
+  allowedRules: ReadonlySet<string>,
+  requireNonEmpty: boolean
+): boolean {
+  return (!requireNonEmpty || refs.length > 0) &&
+    new Set(refs).size === refs.length &&
+    refs.every((ref) => allowedRules.has(ref));
+}
+
+function prrStringArrayField(value: unknown): readonly string[] | undefined {
+  return Array.isArray(value) && value.every((item) => typeof item === "string") ? value : undefined;
+}
+
+function prrRawOutputAllowsRepair(
+  input: RunPrrNegotiationWorkflowInput,
+  prepared: Awaited<ReturnType<typeof prepareSpecialistRun>>,
+  resolvedPacks: NonNullable<Awaited<ReturnType<typeof prepareSpecialistRun>>["promptArtifact"]["resolvedContextPacks"]>,
+  raw: Record<string, unknown>
+): boolean {
+  const citedRuleRefs = prrStringArrayField(raw.citedRuleRefs);
+  const jurisdictionRefs = prrStringArrayField(raw.jurisdictionRefs);
+  const deadlineRefs = prrStringArrayField(raw.deadlineRefs);
+  const costStrategy = prrContextRecord(raw.costStrategy);
+  const costStrategyCitedRuleRefs = prrStringArrayField(costStrategy?.citedRuleRefs);
+  const rawFeeOptions = raw.feeOptions === undefined ? [] : raw.feeOptions;
+  if (
+    citedRuleRefs === undefined ||
+    jurisdictionRefs === undefined ||
+    deadlineRefs === undefined ||
+    costStrategyCitedRuleRefs === undefined ||
+    !Array.isArray(rawFeeOptions)
+  ) {
+    return false;
+  }
+  const feeOptionCitedRuleRefs: (readonly string[])[] = [];
+  for (const item of rawFeeOptions) {
+    const option = prrContextRecord(item);
+    const optionRefs = prrStringArrayField(option?.citedRuleRefs);
+    if (optionRefs === undefined) return false;
+    feeOptionCitedRuleRefs.push(optionRefs);
+  }
+  const referencesValid = prrNegotiationReferencesAreExact(input, prepared, {
+    citedRuleRefs,
+    jurisdictionRefs,
+    deadlineRefs,
+    costStrategy: { citedRuleRefs: costStrategyCitedRuleRefs },
+    feeOptions: feeOptionCitedRuleRefs.map((refs) => ({ citedRuleRefs: refs }))
+  });
+  if (!referencesValid) return false;
+  const { passageCitations: _passageCitations, ...advisoryOutput } = raw;
+  return !specialistOutputCrossContaminated(jurisdictionPackName(resolvedPacks), advisoryOutput);
+}
+
 function prrNegotiationReferencesAreExact(
   input: RunPrrNegotiationWorkflowInput,
   prepared: Awaited<ReturnType<typeof prepareSpecialistRun>>,
-  output: NonNullable<ReturnType<typeof parseModelOutput>>
+  output: {
+    readonly citedRuleRefs: readonly string[];
+    readonly jurisdictionRefs: readonly string[];
+    readonly deadlineRefs: readonly string[];
+    readonly costStrategy: { readonly citedRuleRefs: readonly string[] };
+    readonly feeOptions: readonly { readonly citedRuleRefs: readonly string[] }[];
+  }
 ): boolean {
   const context = prrResolvedContextStrings(prepared);
-  const trustedRules = new Set(input.jurisdictionRuleRefs);
-  const typedDeadlineRefs = prrTypedDeadlineRefs(prepared);
-  return output.citedRuleRefs.length > 0 &&
-    new Set(output.citedRuleRefs).size === output.citedRuleRefs.length &&
-    output.citedRuleRefs.every((ref) => trustedRules.has(ref) && context.has(ref)) &&
+  const allowedRules = prrBoundJurisdictionRuleRefs(input, prepared);
+  const typedDeadlineRefs = prrTypedDeadlineRefs(input, prepared);
+  return prrCitedRuleRefsAreExact(output.citedRuleRefs, allowedRules, true) &&
+    prrCitedRuleRefsAreExact(output.costStrategy.citedRuleRefs, allowedRules, false) &&
+    output.feeOptions.every((option) => prrCitedRuleRefsAreExact(option.citedRuleRefs, allowedRules, false)) &&
     output.jurisdictionRefs.length > 0 &&
     new Set(output.jurisdictionRefs).size === output.jurisdictionRefs.length &&
     output.jurisdictionRefs.every((ref) => context.has(ref)) &&
@@ -788,8 +1116,10 @@ function prrNegotiationReferencesAreExact(
 }
 
 function prrTypedDeadlineRefs(
+  input: RunPrrNegotiationWorkflowInput,
   prepared: Awaited<ReturnType<typeof prepareSpecialistRun>>
 ): ReadonlySet<string> {
+  const requestJurisdiction = prrRequestJurisdictionPack(input, prepared);
   const refs = new Set<string>();
   for (const pack of prepared.promptArtifact.resolvedContextPacks ?? []) {
     const payload = prrContextRecord(pack.payload);
@@ -798,12 +1128,23 @@ function prrTypedDeadlineRefs(
       const packName = payload.packName;
       const packVersion = payload.packVersion;
       const citedRules = Array.isArray(payload.citedRules) ? payload.citedRules : [];
-      if (typeof packName !== "string" || typeof packVersion !== "string") continue;
+      if (
+        requestJurisdiction === undefined ||
+        packName !== requestJurisdiction.name ||
+        packVersion !== requestJurisdiction.version
+      ) {
+        continue;
+      }
+      const scope = prrContextRecord(payload.scope);
+      if (scope !== undefined && (scope.kind !== "prr-request" || scope.id !== input.prrRequestId)) {
+        continue;
+      }
       for (const value of citedRules) {
         const rule = prrContextRecord(value);
-        if (rule?.kind !== "deadline" || typeof rule.id !== "string") continue;
-        refs.add(`jurisdiction-rule:${packName}@${packVersion}:${rule.id}`);
-        if (typeof rule.ruleRef === "string") refs.add(rule.ruleRef);
+        if (rule?.kind !== "deadline" || typeof rule.id !== "string" || rule.id.length === 0) continue;
+        const canonicalRef = `jurisdiction-rule:${packName}@${packVersion}:${rule.id}`;
+        if (rule.ruleRef !== undefined && rule.ruleRef !== canonicalRef) continue;
+        refs.add(canonicalRef);
       }
       continue;
     }
