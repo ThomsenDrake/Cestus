@@ -178,6 +178,25 @@ describe("ontology workspace", () => {
         repairActions: ["retry"]
       }]
     })).toThrow(/credential-shaped/i);
+
+    const capped = ontologyWorkspaceDtoFromJson({
+      ...ontologyWorkspace(),
+      passagesTruncated: true,
+      documents: [{
+        evidenceId: "ev_large_csv",
+        contentHash: "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        mediaType: "text/csv",
+        extractionStatus: "extracted",
+        unextracted: false,
+        passageCount: 2500,
+        passages: [],
+        passagesTruncated: true,
+        authorityEventId: "evt_ingest_large_csv"
+      }]
+    });
+    expect(capped.passagesTruncated).toBe(true);
+    expect(capped.documents?.[0]?.passagesTruncated).toBe(true);
+    expect(capped.documents?.[0]?.passageCount).toBe(2500);
   });
 });
 

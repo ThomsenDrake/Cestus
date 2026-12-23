@@ -78,6 +78,7 @@ const documentSchema = z.object({
   unextracted: z.boolean(),
   passageCount: z.number().int().nonnegative(),
   passages: z.array(passageSchema),
+  passagesTruncated: z.boolean().optional(),
   authorityEventId: z.string().regex(/^evt_[a-zA-Z0-9_-]+$/),
   sourceCollectionId: z.string().min(1).optional(),
   importBatchId: z.string().min(1).optional(),
@@ -92,6 +93,7 @@ const ontologyWorkspaceSchema = z.object({
   relationships: z.array(relationshipSchema),
   assertions: z.array(assertionSchema),
   documents: z.array(documentSchema).optional(),
+  passagesTruncated: z.boolean().optional(),
   diagnostics: z.array(diagnosticSchema)
 }).strict();
 

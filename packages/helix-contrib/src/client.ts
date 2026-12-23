@@ -152,6 +152,13 @@ export interface LabelPageOptions {
   readonly limit: number;
 }
 
+export interface PropertyPageOptions {
+  readonly property: string;
+  readonly value: ScalarPropertyValue;
+  readonly afterStableKey?: string | undefined;
+  readonly limit: number;
+}
+
 export interface HelixGraphTransport {
   readonly endpoint: string;
   healthCheck(): Promise<HelixHealthStatus>;
@@ -163,6 +170,11 @@ export interface HelixGraphTransport {
     databaseName: string,
     label: string,
     options: LabelPageOptions
+  ): Promise<readonly StoredHelixNode[]>;
+  findNodesByPropertyPage?(
+    databaseName: string,
+    label: string,
+    options: PropertyPageOptions
   ): Promise<readonly StoredHelixNode[]>;
   findNodeGroups?(databaseName: string, selectors: readonly HelixNodeSelector[]): Promise<readonly (readonly StoredHelixNode[])[]>;
   findNodesByProperty?(
@@ -615,6 +627,31 @@ export class HttpHelixGraphTransport implements HelixGraphTransport {
       throw new HelixClientError("findNodesByLabelPage limit must be a positive safe integer.");
     }
     let query = g().nWithLabel(label).has("_db", databaseName);
+    if (options.afterStableKey !== undefined) {
+      query = query.where(Predicate.gt("stableKey", options.afterStableKey));
+    }
+    const batch = readBatch()
+      .varAs("nodes", query.orderBy("stableKey", Order.Asc).limit(options.limit).valueMap())
+      .returning(["nodes"]);
+    const result = await this.client.executeRead<{ nodes?: unknown[] }>(batch);
+    if (!Array.isArray(result.nodes)) {
+      return [];
+    }
+    return result.nodes.map((row) => decodeStoredNode(row, databaseName, label));
+  }
+
+  async findNodesByPropertyPage(
+    databaseName: string,
+    label: string,
+    options: PropertyPageOptions
+  ): Promise<readonly StoredHelixNode[]> {
+    if (options.property.trim().length === 0) {
+      throw new HelixClientError("findNodesByPropertyPage property must be a non-empty string.");
+    }
+    if (!Number.isSafeInteger(options.limit) || options.limit < 1) {
+      throw new HelixClientError("findNodesByPropertyPage limit must be a positive safe integer.");
+    }
+    let query = g().nWithLabel(label).has(options.property, options.value).has("_db", databaseName);
     if (options.afterStableKey !== undefined) {
       query = query.where(Predicate.gt("stableKey", options.afterStableKey));
     }
@@ -1340,6 +1377,30 @@ export class InMemoryHelixGraphTransport implements HelixGraphTransport {
     const nodes = await this.findNodesByLabel(databaseName, label);
     return nodes
       .filter((node) => options.afterStableKey === undefined || node.stableKey > options.afterStableKey)
+      .sort((left, right) => left.stableKey < right.stableKey ? -1 : left.stableKey > right.stableKey ? 1 : 0)
+      .slice(0, options.limit);
+  }
+
+  async findNodesByPropertyPage(
+    databaseName: string,
+    label: string,
+    options: PropertyPageOptions
+  ): Promise<readonly StoredHelixNode[]> {
+    this.assertHealthy();
+    if (options.property.trim().length === 0) {
+      throw new HelixClientError("findNodesByPropertyPage property must be a non-empty string.");
+    }
+    if (!Number.isSafeInteger(options.limit) || options.limit < 1) {
+      throw new HelixClientError("findNodesByPropertyPage limit must be a positive safe integer.");
+    }
+    return this.nodes
+      .filter(
+        (node) =>
+          node.databaseName === databaseName &&
+          node.label === label &&
+          node.properties[options.property] === options.value &&
+          (options.afterStableKey === undefined || node.stableKey > options.afterStableKey)
+      )
       .sort((left, right) => left.stableKey < right.stableKey ? -1 : left.stableKey > right.stableKey ? 1 : 0)
       .slice(0, options.limit);
   }

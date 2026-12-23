@@ -78,6 +78,7 @@ export interface OntologyDocumentReadDto {
   readonly unextracted: boolean;
   readonly passageCount: number;
   readonly passages: readonly OntologyPassageReadDto[];
+  readonly passagesTruncated?: boolean;
   readonly authorityEventId: string;
   readonly sourceCollectionId?: string;
   readonly agencyName?: string;
@@ -93,6 +94,7 @@ export interface OntologyWorkspaceReadDto {
   readonly relationships: readonly OntologyRelationshipReadDto[];
   readonly assertions: readonly OntologyAssertionReadDto[];
   readonly documents?: readonly OntologyDocumentReadDto[];
+  readonly passagesTruncated?: boolean;
   readonly diagnostics: readonly OntologyReadDiagnosticDto[];
 }
 

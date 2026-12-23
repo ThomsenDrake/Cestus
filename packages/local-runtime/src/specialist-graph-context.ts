@@ -9,6 +9,7 @@ import { buildGovernanceProjection } from "../../ontology/src/governance-project
 import { restrictedExportTags } from "../../ontology/src/governance-policy.js";
 import {
   beginInvestigativeReadSnapshot, compareInvestigativeTabularSnapshots, findCrossAgencyBridges, findInvestigativeGaps,
+  queryInvestigativeDateWindow, queryInvestigativeTopAmounts,
   readInvestigativeNeighborhood, readInvestigativeNeighborhoodBatch, searchInvestigativePassages,
   searchInvestigativePassagesBatch, verifyInvestigativeReadSnapshot, type InvestigativeReadScope,
   type InvestigativeReadSnapshot
@@ -119,7 +120,9 @@ export function bindSpecialistReads(scope: InvestigativeReadScope) {
     helix_traverse_neighborhood: bind(readInvestigativeNeighborhood),
     helix_traverse_neighborhood_batch: bind(readInvestigativeNeighborhoodBatch),
     helix_find_structural_gaps: bind(findInvestigativeGaps),
-    helix_compare_tabular_snapshots: bind(compareInvestigativeTabularSnapshots)
+    helix_compare_tabular_snapshots: bind(compareInvestigativeTabularSnapshots),
+    helix_query_date_window: bind(queryInvestigativeDateWindow),
+    helix_query_top_amounts: bind(queryInvestigativeTopAmounts)
   };
 }
 

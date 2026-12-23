@@ -136,6 +136,13 @@ function syntheticSpecialistGraph(databaseName: string, transport: InMemoryHelix
         const returns = (JSON.parse(json) as { query: { read: { returns: string[] } } }).query.read.returns;
         const binding = returns[0];
         if (binding === "documentaryGaps") {
+          if (json.includes("blindspotKind")) {
+            const passages = (await nodesFor("Passage"))
+              .filter(node => node.blindspotKind === "county-na")
+              .sort((left, right) => String(left.stableKey) < String(right.stableKey) ? -1 : 1)
+              .slice(0, rowBudget + 1);
+            return { documentaryGaps: passages } as R;
+          }
           if (!json.includes("locatorKind")) return { documentaryGaps: [], producers: [] } as R;
           const passages = (await nodesFor("Passage"))
             .filter(node => node.locatorKind === "csv" || node.locatorKind === "xlsx")
