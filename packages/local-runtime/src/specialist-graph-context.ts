@@ -8,6 +8,10 @@ import { extractionMediaType } from "../../ontology/src/extraction-contracts.js"
 import { buildGovernanceProjection } from "../../ontology/src/governance-projection.js";
 import { restrictedExportTags } from "../../ontology/src/governance-policy.js";
 import {
+  resolveLocalEmbeddingProviderFromEnv,
+  type LocalEmbeddingProvider
+} from "../../ontology/src/helix-embeddings.js";
+import {
   beginInvestigativeReadSnapshot, compareInvestigativeTabularSnapshots, findCrossAgencyBridges, findInvestigativeGaps,
   queryInvestigativeDateWindow, queryInvestigativeTopAmounts,
   readInvestigativeNeighborhood, readInvestigativeNeighborhoodBatch, searchInvestigativePassages,
@@ -73,6 +77,7 @@ export interface MountedContextBuildReadSnapshot {
 export interface MountedSpecialistGraph {
   readonly client: HelixReadClient;
   readonly databaseName?: string | undefined;
+  readonly embeddingProvider?: LocalEmbeddingProvider | undefined;
 }
 
 export interface SpecialistGraphFindingSummary {
@@ -202,6 +207,7 @@ function mountedSpecialistReadScope(
   }
 ): InvestigativeReadScope {
   const derivativeBlobStore = new FileBlobStore(workspace.paths.derivativeRoot);
+  const embeddingProvider = input.graph.embeddingProvider ?? resolveLocalEmbeddingProviderFromEnv(process.env);
   return {
     client: input.graph.client,
     databaseName: input.graph.databaseName ?? workspace.workspaceId,
@@ -212,6 +218,7 @@ function mountedSpecialistReadScope(
     evidenceIds: [...evidenceIds],
     allowAgentLedgerTail: true,
     extractionCache: options.extractionCache,
+    ...(embeddingProvider === undefined ? {} : { embeddingProvider }),
     ...(options.readSnapshot === undefined ? {} : { readSnapshot: options.readSnapshot }),
     ...(policy === modelInputPolicy ? { skipCredentialShapedExtractions: true } : {}),
     ...(policy.includeRedactionRequired ? { includeRedactionRequiredEvidence: true } : {}),

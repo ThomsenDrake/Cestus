@@ -17,6 +17,10 @@ import {
   readOntologyWorkspaceFromHelix,
   syncLedgerToHelix
 } from "../../packages/ontology/src/helix-adapter.js";
+import {
+  resolveEmbeddingCacheFromEnv,
+  resolveLocalEmbeddingProviderFromEnv
+} from "../../packages/ontology/src/helix-embeddings.js";
 import { SQLiteEventLedger } from "../../packages/ontology/src/sqlite-event-ledger.js";
 import { mountPortableWorkspace } from "../../packages/workspace/src/index.js";
 
@@ -173,13 +177,19 @@ async function main(): Promise<void> {
         mountedWorkspace,
         actor: { id: options.approvedBy, kind: "human", label: "T5600 Operator" },
         afterLedgerCommit: async (workspace) => {
+          const embeddingProvider = resolveLocalEmbeddingProviderFromEnv(process.env);
+          const embeddingCache = embeddingProvider === undefined
+            ? undefined
+            : resolveEmbeddingCacheFromEnv(mounted.workspace.paths.projectionRoot, process.env);
           const synced = await syncLedgerToHelix({
             transport,
             databaseName,
             ledger: workspace.ledger,
             projectionRoot: mounted.workspace.paths.projectionRoot,
             blobStore: workspace.blobStore,
-            derivativeStore: workspace.derivativeStore
+            derivativeStore: workspace.derivativeStore,
+            ...(embeddingProvider === undefined ? {} : { embeddingProvider }),
+            ...(embeddingCache === undefined ? {} : { embeddingCache })
           });
           return {
             ok: true,

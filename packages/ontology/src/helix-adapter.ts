@@ -4,6 +4,7 @@ import {
   HelixAppendOnlyError,
   WATERMARK_NODE_LABEL,
   extractElementProvenance,
+  f32ArraysEqual,
   helixNodeLookupKey,
   latestStoredWatermark,
   prepareTextSpanNode,
@@ -14,7 +15,9 @@ import {
   type HelixGraphTransport,
   type HelixPropertyFilter,
   type NodeTextIndexSpec,
+  type NodeVectorIndexSpec,
   type RebuildFingerprint,
+  type RebuildOptions,
   type ReplayLogEntry,
   type ScalarPropertyValue,
   type StoredHelixEdge,
@@ -67,10 +70,27 @@ import { readHelixKnowledgePrefix } from "./helix-knowledge-tail.js";
 import {
   CESTUS_EQUALITY_INDEXES,
   CESTUS_HELIX_ALLOWLIST,
+  CESTUS_PASSAGE_VECTOR_PROPERTY,
   CESTUS_RANGE_INDEXES,
+  cestusPassageVectorIndexSpec,
   helixEntityLabel,
   helixEntityLabels
 } from "./helix-schema.js";
+import {
+  computePassageEmbeddingCacheKey,
+  embedBatchValidated,
+  validateEmbeddingProviderIdentity,
+  type ContentAddressedEmbeddingCache,
+  type LocalEmbeddingProvider
+} from "./helix-embeddings.js";
+import {
+  isWithheldModelInputDocumentText,
+  isWithheldModelInputPassageText,
+  modelInputRestrictedEvidenceIds,
+  modelInputSegmentHashesForText,
+  normalizedTextContentHash,
+  textContentHash
+} from "./model-input-restriction.js";
 import { acquireWorkspaceHelixWriteLock } from "./helix-workspace-lock.js";
 import { projectIngestionProducers } from "./ingestion-producer.js";
 import {
@@ -167,6 +187,8 @@ export interface HelixRebuildResult {
   readonly fingerprint: RebuildFingerprint;
   readonly documents: readonly HelixDocumentSummary[];
   readonly hiddenEvidenceIds: readonly string[];
+  readonly embeddingModelId?: string;
+  readonly embeddingDimensions?: number;
 }
 
 export interface PlanHelixReplayInput {
@@ -174,6 +196,8 @@ export interface PlanHelixReplayInput {
   readonly databaseName: string;
   readonly blobStore?: ReadOnlyBlobStore;
   readonly derivativeStore?: ReadOnlyBlobStore;
+  readonly embeddingProvider?: LocalEmbeddingProvider;
+  readonly embeddingCache?: ContentAddressedEmbeddingCache;
 }
 
 interface HelixWriteTarget {
@@ -222,7 +246,8 @@ export interface OntologyDocumentPassagePageDto {
 
 export function createCestusHelixWriter(
   transport: HelixGraphTransport,
-  databaseName: string
+  databaseName: string,
+  options?: { readonly vectorIndexes?: readonly NodeVectorIndexSpec[] }
 ): AppendOnlyHelixWriter {
   return new AppendOnlyHelixWriter({
     transport,
@@ -230,7 +255,8 @@ export function createCestusHelixWriter(
     allowlist: CESTUS_HELIX_ALLOWLIST,
     textIndexes: [CESTUS_PASSAGE_TEXT_INDEX],
     equalityIndexes: CESTUS_EQUALITY_INDEXES,
-    rangeIndexes: CESTUS_RANGE_INDEXES
+    rangeIndexes: CESTUS_RANGE_INDEXES,
+    ...(options?.vectorIndexes === undefined ? {} : { vectorIndexes: options.vectorIndexes })
   });
 }
 
@@ -253,6 +279,7 @@ export async function planHelixReplayFromLedger(
     readonly scoped?: boolean;
     readonly ordinals?: ReadonlyMap<string, number>;
     readonly checkpointLag?: boolean;
+    readonly extraRestrictionEvents?: readonly KnowledgeEvent[];
   }
 ): Promise<HelixReplayPlan> {
   const events: KnowledgeEvent[] = [];
@@ -327,6 +354,25 @@ export async function planHelixReplayFromLedger(
       }
     }
   }
+
+  const embeddingProvider = input.embeddingProvider;
+  if (embeddingProvider !== undefined) {
+    validateEmbeddingProviderIdentity(embeddingProvider);
+  }
+  const embeddingRestrictions =
+    embeddingProvider === undefined
+      ? undefined
+      : await buildEmbeddingRestrictionSet(
+          events,
+          hiddenEvidenceIds,
+          input.derivativeStore,
+          checkpoint?.extraRestrictionEvents
+        );
+  const pendingPassageEmbeddings: Array<{
+    readonly entryIndex: number;
+    readonly cacheKey: string;
+    readonly text: string;
+  }> = [];
 
   const entries: ReplayLogEntry[] = [];
   const hubCollector = new HubReplayCollector(hubExcludedEvidenceIds);
@@ -598,6 +644,14 @@ export async function planHelixReplayFromLedger(
         artifact !== undefined &&
         !hubExcludedEvidenceIds.has(evidenceId) &&
         !containsCredentialShapedEvidenceText(artifact.text);
+      const artifactSafeForEmbedding =
+        embeddingProvider !== undefined &&
+        embeddingRestrictions !== undefined &&
+        artifact !== undefined &&
+        !embeddingRestrictions.restrictedEvidenceIds.has(evidenceId) &&
+        !embeddingRestrictions.restrictedSourceContentHashes.has(contentHash) &&
+        !containsCredentialShapedEvidenceText(artifact.text) &&
+        !isWithheldModelInputDocumentText(artifact.text, embeddingRestrictions);
 
       for (let passageIndex = 0; passageIndex < passages.length; passageIndex += 1) {
         const passage = passages[passageIndex]!;
@@ -611,6 +665,7 @@ export async function planHelixReplayFromLedger(
           locator: locatorText,
           authorityId: extraction.event.id
         };
+        const passageEntryIndex = entries.length;
         entries.push({
           kind: "text-span",
           label: "Passage",
@@ -627,6 +682,26 @@ export async function planHelixReplayFromLedger(
             ...(blindspotKind === undefined ? {} : { blindspotKind })
           }
         });
+        if (
+          artifactSafeForEmbedding &&
+          embeddingProvider !== undefined &&
+          embeddingRestrictions !== undefined &&
+          passage.text.trim().length > 0 &&
+          !containsCredentialShapedEvidenceText(passage.text) &&
+          !isWithheldModelInputPassageText(passage.text, embeddingRestrictions)
+        ) {
+          pendingPassageEmbeddings.push({
+            entryIndex: passageEntryIndex,
+            cacheKey: computePassageEmbeddingCacheKey({
+              modelId: embeddingProvider.modelId,
+              dimensions: embeddingProvider.dimensions,
+              extractionContentHash: extraction.event.payload.outputHash,
+              passageIndex,
+              text: passage.text
+            }),
+            text: passage.text
+          });
+        }
         entries.push({
           kind: "edge",
           edgeLabel: "HAS_PASSAGE",
@@ -1068,6 +1143,15 @@ export async function planHelixReplayFromLedger(
     });
   }
 
+  if (embeddingProvider !== undefined && pendingPassageEmbeddings.length > 0) {
+    await attachPassageEmbeddings(
+      entries,
+      pendingPassageEmbeddings,
+      embeddingProvider,
+      input.embeddingCache
+    );
+  }
+
   hubCollector.flush(entries);
 
   const firstEventId = events[0]?.id;
@@ -1078,7 +1162,13 @@ export async function planHelixReplayFromLedger(
     provenance: { sourceId: input.databaseName, sourceEventId: firstEventId, authorityId: firstEventId },
     properties: {
       structuredPropertiesVersion: HELIX_STRUCTURED_PROPERTIES_VERSION,
-      identifierHubsVersion: HELIX_IDENTIFIER_HUBS_VERSION
+      identifierHubsVersion: HELIX_IDENTIFIER_HUBS_VERSION,
+      ...(embeddingProvider === undefined
+        ? {}
+        : {
+            embeddingModelId: embeddingProvider.modelId,
+            embeddingDimensions: embeddingProvider.dimensions
+          })
     }
   });
   const lastEventId = events.at(-1)?.id ?? null;
@@ -1145,7 +1235,8 @@ export function syncLedgerToHelix(input: SyncHelixInput): Promise<HelixSyncResul
 }
 
 async function applyLedgerToHelix(input: SyncHelixInput): Promise<HelixSyncResult> {
-  const writer = createCestusHelixWriter(input.transport, input.databaseName);
+  const vectorIndexes = vectorIndexesForProvider(input.embeddingProvider);
+  const writer = createCestusHelixWriter(input.transport, input.databaseName, { vectorIndexes });
   const [watermarks, marker] = await writer.findNodeGroups([
     { label: WATERMARK_NODE_LABEL },
     { label: investigativeProjectionLabel, stableKey: investigativeProjectionKey }
@@ -1163,6 +1254,21 @@ async function applyLedgerToHelix(input: SyncHelixInput): Promise<HelixSyncResul
     if (current.revision > 0 && !marker?.length) {
       throw new HelixAppendOnlyError("Helix investigative projection schema requires an explicit ledger rebuild.");
     }
+    if (current.revision > 0 && input.embeddingProvider !== undefined && marker?.[0] !== undefined) {
+      const storedModelId = stringProp(marker[0].properties.embeddingModelId);
+      const storedDimensions = numberProp(marker[0].properties.embeddingDimensions);
+      if (storedModelId === undefined || storedDimensions === undefined) {
+        throw new HelixAppendOnlyError(
+          "Helix embedding activation on an existing projection requires an explicit ledger rebuild."
+        );
+      }
+      if (
+        storedModelId !== input.embeddingProvider.modelId ||
+        storedDimensions !== input.embeddingProvider.dimensions
+      ) {
+        throw new HelixAppendOnlyError("Helix embedding model or dimensions changed; run an explicit ledger rebuild.");
+      }
+    }
   }
   let scopedTargetedDropDeclined = false;
   if ("ledger" in input && current && input.ledger.readTail) {
@@ -1170,6 +1276,7 @@ async function applyLedgerToHelix(input: SyncHelixInput): Promise<HelixSyncResul
     if (tail.events.every(event => event.type === "ingestion.source.label.updated" || event.type.startsWith("agent."))) {
       await writer.ensureEqualityIndexes();
       await writer.ensureRangeIndexes();
+      await writer.ensureVectorIndexes();
       if (tail.events.length > 0) {
         await writer.appendWatermark({
           revision: tail.revision, lastAuthorityId: tail.lastEventId, logDigest: tail.logDigest,
@@ -1183,7 +1290,16 @@ async function applyLedgerToHelix(input: SyncHelixInput): Promise<HelixSyncResul
       });
     }
     if (current.revision > 0) {
-      const prefix = await readHelixKnowledgePrefix(input.ledger, current.lastAuthorityId, tail.events, current.revision);
+      const needsWorkspaceRestrictions =
+        input.embeddingProvider !== undefined &&
+        tail.events.some(event => event.type === "ingestion.parse.completed");
+      const prefix = await readHelixKnowledgePrefix(
+        input.ledger,
+        current.lastAuthorityId,
+        tail.events,
+        current.revision,
+        needsWorkspaceRestrictions ? { includeAllRestrictedEvidence: true } : undefined
+      );
       if (prefix) {
         const scoped = await applyScopedTail(input, writer, prefix, tail);
         if (scoped !== undefined) return scoped;
@@ -1200,6 +1316,7 @@ async function applyLedgerToHelix(input: SyncHelixInput): Promise<HelixSyncResul
   if (current?.revision === events.length) {
     await writer.ensureEqualityIndexes();
     await writer.ensureRangeIndexes();
+    await writer.ensureVectorIndexes();
     return Object.freeze({
       databaseName: input.databaseName, endpoint: input.transport.endpoint, ledgerEventCount: events.length,
       lastEventId: events.at(-1)?.id ?? null, nodesInserted: 0, nodesSuperseded: 0, edgesInserted: 0, documents: []
@@ -1258,7 +1375,8 @@ async function rebuildSyncResult(
   writer: AppendOnlyHelixWriter,
   plan: HelixReplayPlan
 ): Promise<HelixSyncResult> {
-  const rebuilt = await writer.rebuild(input.databaseName, plan.entries, plan.watermark);
+  const rebuildOptions = await resolveVectorIndexRebuildOptions(writer, input.embeddingProvider);
+  const rebuilt = await writer.rebuild(input.databaseName, plan.entries, plan.watermark, rebuildOptions);
   return Object.freeze({
     databaseName: input.databaseName,
     endpoint: input.transport.endpoint,
@@ -1337,7 +1455,15 @@ async function applyScopedTail(
   const revision = tail.revision - tail.events.length;
   const ordinals = new Map(prefix.records.map(({ event, ordinal }) => [event.id, ordinal]));
   for (const [index, event] of tail.events.entries()) ordinals.set(event.id, revision + index);
-  const checkpoint = { revision, extractions, ordinals, verifyOriginals: false, scoped: true, checkpointLag: prefix.nextLag };
+  const checkpoint = {
+    revision,
+    extractions,
+    ordinals,
+    verifyOriginals: false,
+    scoped: true,
+    checkpointLag: prefix.nextLag,
+    ...(prefix.restrictionEvents === undefined ? {} : { extraRestrictionEvents: prefix.restrictionEvents })
+  };
   let previous: HelixReplayPlan;
   let next: HelixReplayPlan;
   try {
@@ -1448,6 +1574,28 @@ async function applyTargetedVisibilityDrop(
   const hubRestrictedSet = new Set([...context.restrictedEvidenceIds, ...hubOnlyRestrictedIds]);
   const hiddenSet = new Set(plan.hiddenEvidenceIds);
 
+  if (
+    input.embeddingCache !== undefined &&
+    input.embeddingProvider !== undefined &&
+    input.derivativeStore !== undefined &&
+    hubRestrictedSet.size > 0
+  ) {
+    const eventsForEviction =
+      context.scopedEvents ??
+      ("ledger" in input ? await input.ledger.readAll() : (input.events as readonly KnowledgeEvent[]));
+    await evictRestrictedEmbeddingCacheEntries(
+      eventsForEviction,
+      hubRestrictedSet,
+      input.derivativeStore,
+      input.embeddingProvider,
+      input.embeddingCache
+    );
+  }
+
+  if (input.embeddingProvider !== undefined && hubOnlyRestrictedIds.length > 0) {
+    return undefined;
+  }
+
   const removedNodes: { label: string; stableKey: string }[] = [];
   const removedNodeLookupKeys = new Set<string>();
   const removedNodeStableKeys = new Set<string>();
@@ -1529,8 +1677,8 @@ async function applyTargetedVisibilityDrop(
       const stored = await writer.findNodeByStableKey(before.label, before.stableKey);
       if (
         stored !== undefined &&
-        !replayPropertiesMatch(before, stored.properties) &&
-        !replayPropertiesMatch(after, stored.properties)
+        !replayPropertiesMatch(before, stored) &&
+        !replayPropertiesMatch(after, stored)
       ) {
         return undefined;
       }
@@ -1666,6 +1814,7 @@ async function applyTargetedVisibilityDrop(
   if (additions.some((entry) => entry.kind === "text-span")) {
     await writer.ensureTextIndexes();
   }
+  await writer.ensureVectorIndexes();
   await writer.appendWatermark(plan.watermark);
   await writer.pruneSupersededWatermarks(plan.watermark.revision);
 
@@ -1711,7 +1860,12 @@ async function writeReplayDelta(
   const nodesInserted = writes.filter((write, i) => write.inserted && delta[i]?.kind !== "edge").length;
   const nodesSuperseded = writes.filter(write => write.superseded).length;
   const edgesInserted = writes.filter((write, i) => write.inserted && delta[i]?.kind === "edge").length;
-  if (needsIndex) await writer.ensureTextIndexes();
+  if (needsIndex) {
+    await writer.ensureTextIndexes();
+    await writer.ensureVectorIndexes();
+  } else {
+    await writer.ensureVectorIndexes();
+  }
   await writer.appendWatermark(plan.watermark);
   await writer.pruneSupersededWatermarks(plan.watermark.revision);
 
@@ -1733,11 +1887,25 @@ function replayKey(entry: ReplayLogEntry): string {
     : ["node", entry.label ?? "TextSpan", entry.stableKey]);
 }
 
-function replayPropertiesMatch(entry: ReplayLogEntry, stored: Readonly<Record<string, ScalarPropertyValue>>): boolean {
+function replayPropertiesMatch(entry: ReplayLogEntry, stored: StoredHelixNode | StoredHelixEdge): boolean {
   const prepared = entry.kind === "text-span" ? prepareTextSpanNode(entry) : entry;
-  const provenance = extractElementProvenance(stored);
-  return provenance !== undefined && provenanceRecordsEqual(provenance, prepared.provenance) &&
-    Object.entries(prepared.properties ?? {}).every(([key, value]) => stored[key] === value);
+  const provenance = extractElementProvenance(stored.properties);
+  if (provenance === undefined || !provenanceRecordsEqual(provenance, prepared.provenance)) {
+    return false;
+  }
+  if (!Object.entries(prepared.properties ?? {}).every(([key, value]) => stored.properties[key] === value)) {
+    return false;
+  }
+  if (entry.kind !== "edge" && "vectors" in prepared && prepared.vectors !== undefined) {
+    const storedVectors = "vectors" in stored ? stored.vectors : undefined;
+    for (const [key, value] of Object.entries(prepared.vectors)) {
+      const actual = storedVectors?.[key];
+      if (actual === undefined || !f32ArraysEqual(actual, value)) {
+        return false;
+      }
+    }
+  }
+  return true;
 }
 
 async function replayRequiresRebuild(
@@ -1751,8 +1919,8 @@ async function replayRequiresRebuild(
     const stored = before.kind === "edge"
       ? await writer.findEdgeByStableKey(before.edgeLabel, before.stableKey)
       : await writer.findNodeByStableKey(before.label ?? "TextSpan", before.stableKey);
-    if (stored !== undefined && !replayPropertiesMatch(before, stored.properties) &&
-        (after === undefined || !replayPropertiesMatch(after, stored.properties))) {
+    if (stored !== undefined && !replayPropertiesMatch(before, stored) &&
+        (after === undefined || !replayPropertiesMatch(after, stored))) {
       throw new HelixAppendOnlyError("Refusing to advance the Helix watermark past conflicting replay provenance or properties.");
     }
     if (after?.kind === "node" && before.kind === "node" &&
@@ -1768,9 +1936,35 @@ export function rebuildHelixFromLedger(input: HelixReplayInput): Promise<HelixRe
 }
 
 async function rebuildProjection(input: HelixReplayInput): Promise<HelixRebuildResult> {
+  const vectorIndexes = vectorIndexesForProvider(input.embeddingProvider);
+  const writer = createCestusHelixWriter(input.transport, input.databaseName, { vectorIndexes });
+  const rebuildOptions = await resolveVectorIndexRebuildOptions(writer, input.embeddingProvider);
   const plan = await planHelixReplayFromLedger(input);
-  const writer = createCestusHelixWriter(input.transport, input.databaseName);
-  const fingerprint = await writer.rebuild(input.databaseName, plan.entries, plan.watermark);
+  if (
+    input.embeddingCache !== undefined &&
+    input.embeddingProvider !== undefined &&
+    input.derivativeStore !== undefined
+  ) {
+    const parsedEvents: KnowledgeEvent[] = [];
+    for (const candidate of input.events) {
+      const parsed = validateKnowledgeEvent(candidate);
+      if (parsed.success) parsedEvents.push(parsed.data);
+    }
+    const restrictedIds = new Set<string>([
+      ...modelInputRestrictedEvidenceIds(parsedEvents),
+      ...plan.hiddenEvidenceIds
+    ]);
+    if (restrictedIds.size > 0) {
+      await evictRestrictedEmbeddingCacheEntries(
+        parsedEvents,
+        restrictedIds,
+        input.derivativeStore,
+        input.embeddingProvider,
+        input.embeddingCache
+      );
+    }
+  }
+  const fingerprint = await writer.rebuild(input.databaseName, plan.entries, plan.watermark, rebuildOptions);
 
   return Object.freeze({
     databaseName: input.databaseName,
@@ -1779,8 +1973,230 @@ async function rebuildProjection(input: HelixReplayInput): Promise<HelixRebuildR
     lastEventId: plan.lastEventId,
     fingerprint,
     documents: plan.documents,
-    hiddenEvidenceIds: plan.hiddenEvidenceIds
+    hiddenEvidenceIds: plan.hiddenEvidenceIds,
+    ...(input.embeddingProvider === undefined
+      ? {}
+      : {
+          embeddingModelId: input.embeddingProvider.modelId,
+          embeddingDimensions: input.embeddingProvider.dimensions
+        })
   });
+}
+
+function vectorIndexesForProvider(
+  provider: LocalEmbeddingProvider | undefined
+): readonly NodeVectorIndexSpec[] {
+  if (provider === undefined) return Object.freeze([]);
+  validateEmbeddingProviderIdentity(provider);
+  return Object.freeze([cestusPassageVectorIndexSpec(provider.dimensions)]);
+}
+
+async function resolveVectorIndexRebuildOptions(
+  writer: AppendOnlyHelixWriter,
+  provider: LocalEmbeddingProvider | undefined
+): Promise<RebuildOptions | undefined> {
+  const priorMarker = await writer.findNodeByStableKey(investigativeProjectionLabel, investigativeProjectionKey);
+  if (priorMarker === undefined) return undefined;
+  const priorModelId = stringProp(priorMarker.properties.embeddingModelId);
+  const priorDimensions = numberProp(priorMarker.properties.embeddingDimensions);
+  if (priorDimensions === undefined) return undefined;
+  if (provider === undefined) {
+    return {
+      dropUnusedVectorIndexes: [cestusPassageVectorIndexSpec(priorDimensions)]
+    };
+  }
+  const modelChanged = priorModelId !== undefined && priorModelId !== provider.modelId;
+  const dimensionsChanged = priorDimensions !== provider.dimensions;
+  if (!modelChanged && !dimensionsChanged) return undefined;
+  return {
+    recreateVectorIndexes: true,
+    previousVectorIndexes: [cestusPassageVectorIndexSpec(priorDimensions)]
+  };
+}
+
+interface EmbeddingRestrictionSet {
+  readonly restrictedEvidenceIds: ReadonlySet<string>;
+  readonly restrictedSourceContentHashes: ReadonlySet<string>;
+  readonly restrictedTextHashes: ReadonlySet<string>;
+  readonly restrictedSegmentHashes: ReadonlySet<string>;
+}
+
+async function buildEmbeddingRestrictionSet(
+  events: readonly KnowledgeEvent[],
+  hiddenEvidenceIds: ReadonlySet<string>,
+  derivativeStore: ReadOnlyBlobStore | undefined,
+  extraRestrictionEvents?: readonly KnowledgeEvent[]
+): Promise<EmbeddingRestrictionSet> {
+  let restrictionEvents: readonly KnowledgeEvent[] = events;
+  if (extraRestrictionEvents !== undefined && extraRestrictionEvents.length > 0) {
+    const merged: KnowledgeEvent[] = [];
+    const seenIds = new Set<string>();
+    for (const event of extraRestrictionEvents) {
+      if (seenIds.has(event.id)) continue;
+      seenIds.add(event.id);
+      merged.push(event);
+    }
+    for (const event of events) {
+      if (seenIds.has(event.id)) continue;
+      seenIds.add(event.id);
+      merged.push(event);
+    }
+    restrictionEvents = merged;
+  }
+  const restrictedEvidenceIds = new Set<string>([
+    ...modelInputRestrictedEvidenceIds(restrictionEvents),
+    ...hiddenEvidenceIds
+  ]);
+  const restrictionGovernance = buildGovernanceProjection(restrictionEvents);
+  for (const [evidenceId, state] of restrictionGovernance.evidenceGovernance.entries()) {
+    if (state.tombstoned || state.quarantined || state.currentTags.get("credential_risk")?.status === "active") {
+      restrictedEvidenceIds.add(evidenceId);
+    }
+  }
+  const restrictedSourceContentHashes = new Set<string>();
+  const restrictedExtractionHashes = new Set<ContentHash>();
+  for (const event of restrictionEvents) {
+    if (event.type === "evidence.ingested" && restrictedEvidenceIds.has(event.payload.evidenceId)) {
+      restrictedSourceContentHashes.add(event.payload.contentHash);
+    } else if (
+      event.type === "ingestion.parse.completed" &&
+      event.payload.outputMediaType === extractionMediaType &&
+      restrictedEvidenceIds.has(event.payload.evidenceId)
+    ) {
+      restrictedExtractionHashes.add(event.payload.outputHash as ContentHash);
+    }
+  }
+  const restrictedTextHashes = new Set<string>();
+  const restrictedSegmentHashes = new Set<string>();
+  if (derivativeStore !== undefined) {
+    for (const outputHash of restrictedExtractionHashes) {
+      let artifact: ExtractionArtifact;
+      try {
+        const rawBytes = await derivativeStore.get(outputHash);
+        artifact = extractionArtifactSchema.parse(JSON.parse(rawBytes.toString("utf8")));
+      } catch (error) {
+        throw new Error(
+          "Restricted evidence extraction could not be read or parsed; failing closed before embedding.",
+          { cause: error }
+        );
+      }
+      if (artifact.text.length > 0) {
+        restrictedTextHashes.add(textContentHash(artifact.text));
+        const normalized = normalizedTextContentHash(artifact.text);
+        if (normalized !== undefined) restrictedTextHashes.add(normalized);
+        for (const hash of modelInputSegmentHashesForText(artifact.text)) {
+          restrictedSegmentHashes.add(hash);
+        }
+      }
+      for (const passage of artifact.passages) {
+        if (passage.text.length === 0) continue;
+        restrictedTextHashes.add(textContentHash(passage.text));
+        const normalized = normalizedTextContentHash(passage.text);
+        if (normalized !== undefined) restrictedTextHashes.add(normalized);
+        for (const hash of modelInputSegmentHashesForText(passage.text)) {
+          restrictedSegmentHashes.add(hash);
+        }
+      }
+    }
+  }
+  return {
+    restrictedEvidenceIds,
+    restrictedSourceContentHashes,
+    restrictedTextHashes,
+    restrictedSegmentHashes
+  };
+}
+
+async function attachPassageEmbeddings(
+  entries: ReplayLogEntry[],
+  pending: readonly { readonly entryIndex: number; readonly cacheKey: string; readonly text: string }[],
+  provider: LocalEmbeddingProvider,
+  cache: ContentAddressedEmbeddingCache | undefined
+): Promise<void> {
+  const vectorsByKey = new Map<string, readonly number[]>();
+  const missOrder: Array<{ readonly cacheKey: string; readonly text: string }> = [];
+  const missSeen = new Set<string>();
+
+  for (const item of pending) {
+    if (vectorsByKey.has(item.cacheKey) || missSeen.has(item.cacheKey)) continue;
+    if (cache !== undefined) {
+      const cached = await cache.get(item.cacheKey, provider.dimensions);
+      if (cached !== undefined) {
+        vectorsByKey.set(item.cacheKey, Object.freeze(Array.from(cached)));
+        continue;
+      }
+    }
+    missSeen.add(item.cacheKey);
+    missOrder.push({ cacheKey: item.cacheKey, text: item.text });
+  }
+
+  if (missOrder.length > 0) {
+    const embedded = await embedBatchValidated(
+      provider,
+      missOrder.map((item) => item.text)
+    );
+    for (let index = 0; index < missOrder.length; index += 1) {
+      const item = missOrder[index]!;
+      const vector = embedded[index]!;
+      if (cache !== undefined) {
+        await cache.set(item.cacheKey, vector);
+      }
+      vectorsByKey.set(item.cacheKey, Object.freeze(Array.from(vector)));
+    }
+  }
+
+  for (const item of pending) {
+    const vector = vectorsByKey.get(item.cacheKey);
+    const entry = entries[item.entryIndex];
+    if (vector === undefined || entry === undefined || entry.kind !== "text-span") continue;
+    entries[item.entryIndex] = {
+      ...entry,
+      vectors: {
+        ...(entry.vectors ?? {}),
+        [CESTUS_PASSAGE_VECTOR_PROPERTY]: vector
+      }
+    };
+  }
+}
+
+async function evictRestrictedEmbeddingCacheEntries(
+  events: readonly KnowledgeEvent[],
+  restrictedEvidenceIds: ReadonlySet<string>,
+  derivativeStore: ReadOnlyBlobStore,
+  provider: LocalEmbeddingProvider,
+  cache: ContentAddressedEmbeddingCache
+): Promise<void> {
+  const keysToEvict = new Set<string>();
+  for (const event of events) {
+    if (
+      event.type !== "ingestion.parse.completed" ||
+      event.payload.outputMediaType !== extractionMediaType ||
+      !restrictedEvidenceIds.has(event.payload.evidenceId)
+    ) {
+      continue;
+    }
+    try {
+      const rawBytes = await derivativeStore.get(event.payload.outputHash as ContentHash);
+      const artifact = extractionArtifactSchema.parse(JSON.parse(rawBytes.toString("utf8")));
+      for (let passageIndex = 0; passageIndex < artifact.passages.length; passageIndex += 1) {
+        const passage = artifact.passages[passageIndex]!;
+        keysToEvict.add(
+          computePassageEmbeddingCacheKey({
+            modelId: provider.modelId,
+            dimensions: provider.dimensions,
+            extractionContentHash: event.payload.outputHash,
+            passageIndex,
+            text: passage.text
+          })
+        );
+      }
+    } catch {
+      continue;
+    }
+  }
+  if (keysToEvict.size > 0) {
+    await cache.deleteMany(keysToEvict);
+  }
 }
 
 async function readAllNodesByLabelPaginated(

@@ -6,6 +6,7 @@ import {
 } from "./provenance.js";
 
 export type ScalarPropertyValue = string | number | boolean;
+export type VectorPropertyValue = readonly number[];
 
 export interface TextSpanNodeInput {
   readonly label?: string;
@@ -14,6 +15,7 @@ export interface TextSpanNodeInput {
   readonly text: string;
   readonly provenance: ProvenanceRecord;
   readonly properties?: Readonly<Record<string, ScalarPropertyValue>>;
+  readonly vectors?: Readonly<Record<string, VectorPropertyValue>>;
 }
 
 export interface PreparedTextSpanNode {
@@ -24,6 +26,7 @@ export interface PreparedTextSpanNode {
   readonly spanHash: ContentHash;
   readonly provenance: ProvenanceRecord;
   readonly properties: Readonly<Record<string, ScalarPropertyValue>>;
+  readonly vectors?: Readonly<Record<string, VectorPropertyValue>>;
 }
 
 export class HelixTextSpanError extends Error {
@@ -60,6 +63,17 @@ export function prepareTextSpanNode(input: TextSpanNodeInput): PreparedTextSpanN
     text: input.text,
     spanHash
   };
+  let vectors: Readonly<Record<string, VectorPropertyValue>> | undefined;
+  if (input.vectors !== undefined) {
+    const entries = Object.entries(input.vectors);
+    if (entries.length > 0) {
+      const frozen: Record<string, VectorPropertyValue> = {};
+      for (const [key, value] of entries) {
+        frozen[key] = Object.freeze(value.map((entry) => Math.fround(entry)));
+      }
+      vectors = Object.freeze(frozen);
+    }
+  }
   return Object.freeze({
     label,
     stableKey: input.stableKey,
@@ -67,6 +81,7 @@ export function prepareTextSpanNode(input: TextSpanNodeInput): PreparedTextSpanN
     text: input.text,
     spanHash,
     provenance,
-    properties: Object.freeze(properties)
+    properties: Object.freeze(properties),
+    ...(vectors === undefined ? {} : { vectors })
   });
 }

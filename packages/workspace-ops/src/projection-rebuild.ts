@@ -6,6 +6,10 @@ import {
   rebuildHelixFromLedger,
   type ReadOnlyBlobStore
 } from "../../ontology/src/helix-adapter.js";
+import type {
+  ContentAddressedEmbeddingCache,
+  LocalEmbeddingProvider
+} from "../../ontology/src/helix-embeddings.js";
 import {
   createWorkspaceOpsEnvelope,
   isSecretSafeWorkspaceText,
@@ -38,6 +42,8 @@ export interface HelixProjectionBuilderInput {
   readonly transport: HelixGraphTransport;
   readonly blobStore?: ReadOnlyBlobStore;
   readonly derivativeStore?: ReadOnlyBlobStore;
+  readonly embeddingProvider?: LocalEmbeddingProvider;
+  readonly embeddingCache?: ContentAddressedEmbeddingCache;
 }
 
 export function createHelixProjectionBuilder(
@@ -51,7 +57,9 @@ export function createHelixProjectionBuilder(
         databaseName: input.databaseName,
         events,
         ...(input.blobStore === undefined ? {} : { blobStore: input.blobStore }),
-        ...(input.derivativeStore === undefined ? {} : { derivativeStore: input.derivativeStore })
+        ...(input.derivativeStore === undefined ? {} : { derivativeStore: input.derivativeStore }),
+        ...(input.embeddingProvider === undefined ? {} : { embeddingProvider: input.embeddingProvider }),
+        ...(input.embeddingCache === undefined ? {} : { embeddingCache: input.embeddingCache })
       });
       return {
         "projection.json": JSON.stringify(
@@ -64,7 +72,9 @@ export function createHelixProjectionBuilder(
             lastEventId: rebuilt.lastEventId,
             fingerprint: rebuilt.fingerprint,
             documents: rebuilt.documents,
-            hiddenEvidenceIds: rebuilt.hiddenEvidenceIds
+            hiddenEvidenceIds: rebuilt.hiddenEvidenceIds,
+            ...(rebuilt.embeddingModelId === undefined ? {} : { embeddingModelId: rebuilt.embeddingModelId }),
+            ...(rebuilt.embeddingDimensions === undefined ? {} : { embeddingDimensions: rebuilt.embeddingDimensions })
           },
           null,
           2

@@ -7,6 +7,10 @@ import { FileBlobStore } from "../../ontology/src/blob-store.js";
 import { SQLiteEventLedger } from "../../ontology/src/sqlite-event-ledger.js";
 import { syncLedgerToHelix } from "../../ontology/src/helix-adapter.js";
 import {
+  resolveEmbeddingCacheFromEnv,
+  resolveLocalEmbeddingProviderFromEnv
+} from "../../ontology/src/helix-embeddings.js";
+import {
   approveElectedOfficialEscalation,
   approveFeeChallenge,
   draftElectedOfficialEscalation,
@@ -393,6 +397,10 @@ async function runPrrLifecycleCommand(
     let projectionStale = false;
     if (transport !== undefined && result.ok && result.committedEventIds.length > 0) {
       try {
+        const embeddingProvider = resolveLocalEmbeddingProviderFromEnv(process.env);
+        const embeddingCache = embeddingProvider === undefined
+          ? undefined
+          : resolveEmbeddingCacheFromEnv(layout.projectionRoot, process.env);
         await syncLedgerToHelix({
           transport,
           databaseName: options.helixDatabase ?? process.env.CESTUS_HELIX_DATABASE?.trim() ?? workspace.workspaceId,
@@ -400,7 +408,9 @@ async function runPrrLifecycleCommand(
           blobStore: new FileBlobStore(layout.blobRoot),
           derivativeStore: new FileBlobStore(layout.derivativeRoot),
           projectionRoot: layout.projectionRoot,
-          incrementalOnly: true
+          incrementalOnly: true,
+          ...(embeddingProvider === undefined ? {} : { embeddingProvider }),
+          ...(embeddingCache === undefined ? {} : { embeddingCache })
         });
       } catch {
         projectionStale = true;
@@ -705,13 +715,19 @@ function resolveProjectionBuilder(input: {
     }
     const databaseName = input.helixDatabase ?? process.env.CESTUS_HELIX_DATABASE?.trim() ?? input.workspaceId;
     const transport = new HttpHelixGraphTransport({ url: helixUrl, env: process.env });
+    const embeddingProvider = resolveLocalEmbeddingProviderFromEnv(process.env);
+    const embeddingCache = embeddingProvider === undefined
+      ? undefined
+      : resolveEmbeddingCacheFromEnv(input.layout.projectionRoot, process.env);
     return {
       builder: createHelixProjectionBuilder({
         projectionName: input.projectionName,
         databaseName,
         transport,
         blobStore: new FileBlobStore(input.layout.blobRoot),
-        derivativeStore: new FileBlobStore(input.layout.derivativeRoot)
+        derivativeStore: new FileBlobStore(input.layout.derivativeRoot),
+        ...(embeddingProvider === undefined ? {} : { embeddingProvider }),
+        ...(embeddingCache === undefined ? {} : { embeddingCache })
       }),
       close: () => transport.close()
     };

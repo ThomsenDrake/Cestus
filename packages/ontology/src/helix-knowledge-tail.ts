@@ -73,8 +73,17 @@ function addReferences(event: KnowledgeEvent, graph: Set<string>, evidence: Set<
 }
 
 export async function readHelixKnowledgePrefix(
-  ledger: EventLedger, throughEventId: string, tail: readonly KnowledgeEvent[], revision: number
-): Promise<{ records: IndexedKnowledgeEvent[]; previousLag: boolean; nextLag: boolean } | undefined> {
+  ledger: EventLedger,
+  throughEventId: string,
+  tail: readonly KnowledgeEvent[],
+  revision: number,
+  options?: { readonly includeAllRestrictedEvidence?: boolean }
+): Promise<{
+  records: IndexedKnowledgeEvent[];
+  restrictionEvents?: readonly KnowledgeEvent[];
+  previousLag: boolean;
+  nextLag: boolean;
+} | undefined> {
   const dependencies = ledger.readProjectionDependencies?.bind(ledger, throughEventId);
   if (!dependencies) return undefined;
   const read: typeof dependencies = (types, refs, options) =>
@@ -194,5 +203,56 @@ export async function readHelixKnowledgePrefix(
   keep(await read(["ingestion.occurrence.observed"], [...occurrences]));
   keep(await read([...contextTypes, "governance.policy.installed"]));
   keep(await read([], undefined, { eventIds: [...citations] }));
-  return { records: [...prefix.values()].sort((left, right) => left.ordinal - right.ordinal), previousLag, nextLag };
+  let restrictionEvents: readonly KnowledgeEvent[] | undefined;
+  if (options?.includeAllRestrictedEvidence === true) {
+    const restrictionSignals = await read([
+      "evidence.quarantined",
+      "evidence.tombstoned",
+      "evidence.governance.classified",
+      "evidence.governance.reviewed"
+    ]);
+    const restrictedIds = new Set<string>();
+    for (const { event } of restrictionSignals) {
+      if (event.type === "evidence.quarantined" || event.type === "evidence.tombstoned") {
+        restrictedIds.add(event.payload.evidenceId);
+      } else if (
+        event.type === "evidence.governance.classified" &&
+        event.payload.tags.some((tag) => tag.tag === "credential_risk")
+      ) {
+        restrictedIds.add(event.payload.evidenceId);
+      } else if (
+        event.type === "evidence.governance.reviewed" &&
+        event.payload.decisions.some((decision) => decision.tag === "credential_risk")
+      ) {
+        restrictedIds.add(event.payload.evidenceId);
+      }
+    }
+    const restrictedMap = new Map<string, IndexedKnowledgeEvent>();
+    for (const record of restrictionSignals) {
+      if ("evidenceId" in record.event.payload && restrictedIds.has(record.event.payload.evidenceId)) {
+        restrictedMap.set(record.event.id, record);
+      }
+    }
+    if (restrictedIds.size > 0) {
+      const restrictedEvidenceRecords = await read(
+        ["evidence.ingested", "ingestion.parse.completed", "evidence.quarantined", "evidence.tombstoned",
+          "evidence.governance.classified", "evidence.governance.reviewed"],
+        [...restrictedIds]
+      );
+      for (const record of restrictedEvidenceRecords) {
+        if ("evidenceId" in record.event.payload && restrictedIds.has(record.event.payload.evidenceId)) {
+          restrictedMap.set(record.event.id, record);
+        }
+      }
+    }
+    restrictionEvents = [...restrictedMap.values()]
+      .sort((left, right) => left.ordinal - right.ordinal)
+      .map((record) => record.event);
+  }
+  return {
+    records: [...prefix.values()].sort((left, right) => left.ordinal - right.ordinal),
+    ...(restrictionEvents === undefined ? {} : { restrictionEvents }),
+    previousLag,
+    nextLag
+  };
 }

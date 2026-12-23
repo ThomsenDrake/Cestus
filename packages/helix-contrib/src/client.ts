@@ -4,15 +4,21 @@ import {
   NodeRef,
   Order,
   Predicate,
+  PropertyValue,
   g,
   parseJson,
   readBatch,
   writeBatch,
+  type PropertyValueInput,
   type ReadBatch,
   type Traversal,
   type WriteBatch
 } from "@helix-db/helix-db";
-import { executeInMemoryRead, executeInMemoryTextIndexWrite } from "./in-memory-read.js";
+import {
+  executeInMemoryRawRead,
+  executeInMemoryRead,
+  executeInMemoryTextIndexWrite
+} from "./in-memory-read.js";
 import {
   assertStableKeyEqualityIndexSpec,
   createStableKeyEqualityIndex,
@@ -39,7 +45,16 @@ import {
   type NodeTextIndexSpec,
   type TextIndexActivationControl
 } from "./text-index.js";
-import type { ScalarPropertyValue } from "./text-span.js";
+import type { ScalarPropertyValue, VectorPropertyValue } from "./text-span.js";
+import {
+  InMemoryVectorIndexRegistry,
+  assertNodeVectorIndexSpec,
+  dropNodeVectorIndex as dropNodeVectorIndexOnServer,
+  ensureNodeVectorIndex as ensureNodeVectorIndexOnServer,
+  isFiniteF32Array,
+  nodeVectorIndexKey,
+  type NodeVectorIndexSpec
+} from "./vector-index.js";
 
 export type HelixEnv = Readonly<Record<string, string | undefined>>;
 
@@ -75,6 +90,7 @@ export interface StoredHelixNode {
   readonly databaseName: string;
   readonly stableKey: string;
   readonly properties: Readonly<Record<string, ScalarPropertyValue>>;
+  readonly vectors?: Readonly<Record<string, VectorPropertyValue>>;
 }
 
 export interface StoredHelixEdge {
@@ -104,6 +120,7 @@ export interface FreshReplayNode {
   readonly label: string;
   readonly stableKey: string;
   readonly properties: Readonly<Record<string, ScalarPropertyValue>>;
+  readonly vectors?: Readonly<Record<string, VectorPropertyValue>>;
 }
 
 export interface HelixNodeSelector {
@@ -189,14 +206,16 @@ export interface HelixGraphTransport {
     databaseName: string,
     label: string,
     stableKey: string,
-    properties: Readonly<Record<string, ScalarPropertyValue>>
+    properties: Readonly<Record<string, ScalarPropertyValue>>,
+    vectors?: Readonly<Record<string, VectorPropertyValue>>
   ): Promise<StoredHelixNode>;
   supersedeNode(
     databaseName: string,
     label: string,
     stableKey: string,
     properties: Readonly<Record<string, ScalarPropertyValue>>,
-    removePropertyKeys?: readonly string[]
+    removePropertyKeys?: readonly string[],
+    vectors?: Readonly<Record<string, VectorPropertyValue>>
   ): Promise<StoredHelixNode>;
   findEdge(databaseName: string, edgeLabel: string, stableKey: string): Promise<StoredHelixEdge | undefined>;
   findEdgesByLabel(databaseName: string, edgeLabel: string): Promise<readonly StoredHelixEdge[]>;
@@ -232,6 +251,10 @@ export interface HelixGraphTransport {
   ensureRangeIndex?(spec: RangeIndexSpec): Promise<void>;
   dropRangeIndex?(spec: RangeIndexSpec): Promise<void>;
   recreateRangeIndex?(spec: RangeIndexSpec): Promise<void>;
+  ensureNodeVectorIndex?(spec: NodeVectorIndexSpec): Promise<void>;
+  dropNodeVectorIndex?(spec: NodeVectorIndexSpec): Promise<void>;
+  recreateNodeVectorIndex?(spec: NodeVectorIndexSpec, previousSpec?: NodeVectorIndexSpec): Promise<void>;
+  hasOtherTenantNodes?(databaseName: string, label: string, tenantProperty?: string): Promise<boolean>;
 }
 
 export class HelixTelemetryPreconditionError extends Error {
@@ -316,6 +339,7 @@ export class HelixClient implements HelixRawReadClient {
   readonly textIndexActivation: TextIndexActivationControl;
   private readonly readyEqualityIndexes = new Set<string>();
   private readonly readyRangeIndexes = new Set<string>();
+  private readonly readyVectorIndexes = new Set<string>();
 
   constructor(options: HelixClientOptions) {
     const parsed = parseBaseUrl(options.url);
@@ -456,6 +480,18 @@ export class HelixClient implements HelixRawReadClient {
 
   forgetRangeIndex(spec: RangeIndexSpec): void {
     this.readyRangeIndexes.delete(rangeIndexKey(spec));
+  }
+
+  hasReadyVectorIndex(spec: NodeVectorIndexSpec): boolean {
+    return this.readyVectorIndexes.has(nodeVectorIndexKey(spec));
+  }
+
+  rememberVectorIndex(spec: NodeVectorIndexSpec): void {
+    this.readyVectorIndexes.add(nodeVectorIndexKey(spec));
+  }
+
+  forgetVectorIndex(spec: NodeVectorIndexSpec): void {
+    this.readyVectorIndexes.delete(nodeVectorIndexKey(spec));
   }
 
   async close(): Promise<void> {}
@@ -687,10 +723,10 @@ export class HttpHelixGraphTransport implements HelixGraphTransport {
     });
   }
 
-  async insertNodeIfAbsent(databaseName: string, { label, stableKey, properties }: FreshReplayNode) {
+  async insertNodeIfAbsent(databaseName: string, { label, stableKey, properties, vectors }: FreshReplayNode) {
     const result = await this.client.executeWrite(writeBatch()
       .varAs("existing", g().nWithLabel(label).has("_db", databaseName).has("stableKey", stableKey).valueMap())
-      .varAsIf("created", BatchCondition.varEmpty("existing"), g().addN(label, { ...properties, _db: databaseName, stableKey }).valueMap())
+      .varAsIf("created", BatchCondition.varEmpty("existing"), g().addN(label, encodeNodePayload(properties, databaseName, stableKey, vectors)).valueMap())
       .returning(["existing", "created"]));
     const inserted = Array.isArray(result.existing) && result.existing.length === 0;
     if (!Array.isArray(result.existing) || !Array.isArray(result.created) || (!inserted && result.created.length !== 0)) {
@@ -703,13 +739,10 @@ export class HttpHelixGraphTransport implements HelixGraphTransport {
     databaseName: string,
     label: string,
     stableKey: string,
-    properties: Readonly<Record<string, ScalarPropertyValue>>
+    properties: Readonly<Record<string, ScalarPropertyValue>>,
+    vectors?: Readonly<Record<string, VectorPropertyValue>>
   ): Promise<StoredHelixNode> {
-    const payload: Record<string, ScalarPropertyValue> = {
-      ...properties,
-      _db: databaseName,
-      stableKey
-    };
+    const payload = encodeNodePayload(properties, databaseName, stableKey, vectors);
     const batch = writeBatch()
       .varAs("created", g().addN(label, payload))
       .returning(["created"]);
@@ -729,9 +762,9 @@ export class HttpHelixGraphTransport implements HelixGraphTransport {
     if (entries.length === 0) return [];
     const echoProperties = options?.echoProperties === true;
     let batch = writeBatch();
-    const names = entries.map(({ label, stableKey, properties }, index) => {
+    const names = entries.map(({ label, stableKey, properties, vectors }, index) => {
       const name = `n${index}`;
-      const add = g().addN(label, { ...properties, _db: databaseName, stableKey });
+      const add = g().addN(label, encodeNodePayload(properties, databaseName, stableKey, vectors));
       batch = batch.varAs(
         name,
         echoProperties ? add.valueMap() : add.valueMap([...BULK_NODE_CONFIRMATION_PROPERTIES])
@@ -739,9 +772,9 @@ export class HttpHelixGraphTransport implements HelixGraphTransport {
       return name;
     });
     const result = await this.client.executeWrite(batch.returning(names));
-    return entries.map(({ label, stableKey, properties }, index) => {
+    return entries.map(({ label, stableKey, properties, vectors }, index) => {
       const stored = decodeReplayRow(result[names[index]!], databaseName, label, stableKey, decodeStoredNode);
-      return echoProperties ? stored : hydrateConfirmedNode(stored, databaseName, stableKey, properties);
+      return echoProperties ? stored : hydrateConfirmedNode(stored, databaseName, stableKey, properties, vectors);
     });
   }
 
@@ -750,13 +783,10 @@ export class HttpHelixGraphTransport implements HelixGraphTransport {
     label: string,
     stableKey: string,
     properties: Readonly<Record<string, ScalarPropertyValue>>,
-    removePropertyKeys: readonly string[] = []
+    removePropertyKeys: readonly string[] = [],
+    vectors?: Readonly<Record<string, VectorPropertyValue>>
   ): Promise<StoredHelixNode> {
-    const payload: Record<string, ScalarPropertyValue> = {
-      ...properties,
-      _db: databaseName,
-      stableKey
-    };
+    const payload = encodeNodePayload(properties, databaseName, stableKey, vectors);
     const entries = Object.entries(payload);
     const [firstKey, firstValue] = entries[0]!;
     let traversal: Traversal<"nodes", "write"> = g()
@@ -1014,9 +1044,9 @@ export class HttpHelixGraphTransport implements HelixGraphTransport {
       return binding === undefined ? NodeRef.id(BigInt(engineIds.get(id)!)) : NodeRef.var(binding);
     };
     let write = writeBatch();
-    const nodeResults = nodes.map(({ label, stableKey, properties }, i) => {
+    const nodeResults = nodes.map(({ label, stableKey, properties, vectors }, i) => {
       const binding = `nr${i}`;
-      const add = g().addN(label, { ...properties, _db: databaseName, stableKey });
+      const add = g().addN(label, encodeNodePayload(properties, databaseName, stableKey, vectors));
       if (edges.length === 0) {
         write = write.varAs(
           binding,
@@ -1051,10 +1081,10 @@ export class HttpHelixGraphTransport implements HelixGraphTransport {
       return binding;
     });
     const result = await this.client.executeWrite(write.returning([...nodeResults, ...edgeResults]));
-    const writtenNodes = nodes.map(({ label, stableKey, properties }, i) => {
+    const writtenNodes = nodes.map(({ label, stableKey, properties, vectors }, i) => {
       const stored = decodeReplayRow(result[nodeResults[i]!], databaseName, label, stableKey, decodeStoredNode);
       engineIds.set(helixNodeLookupKey(label, stableKey), stored.engineId!);
-      return echoProperties ? stored : hydrateConfirmedNode(stored, databaseName, stableKey, properties);
+      return echoProperties ? stored : hydrateConfirmedNode(stored, databaseName, stableKey, properties, vectors);
     });
     const writtenEdges = edges.map((edge, i) => {
       const stored = decodeReplayRow(result[edgeResults[i]!], databaseName, edge.edgeLabel, edge.stableKey, decodeStoredEdge);
@@ -1248,6 +1278,37 @@ export class HttpHelixGraphTransport implements HelixGraphTransport {
     await this.ensureRangeIndex(spec);
   }
 
+  async ensureNodeVectorIndex(spec: NodeVectorIndexSpec): Promise<void> {
+    this.assertWritePreconditions();
+    const checked = assertNodeVectorIndexSpec(spec);
+    if (this.client.hasReadyVectorIndex(checked)) return;
+    await ensureNodeVectorIndexOnServer(this.client, checked, this.client.textIndexActivation);
+    this.client.rememberVectorIndex(checked);
+  }
+
+  async dropNodeVectorIndex(spec: NodeVectorIndexSpec): Promise<void> {
+    this.assertWritePreconditions();
+    const checked = assertNodeVectorIndexSpec(spec);
+    this.client.forgetVectorIndex(checked);
+    await dropNodeVectorIndexOnServer(this.client, checked, this.client.textIndexActivation);
+  }
+
+  async recreateNodeVectorIndex(spec: NodeVectorIndexSpec, previousSpec?: NodeVectorIndexSpec): Promise<void> {
+    await this.dropNodeVectorIndex(previousSpec ?? spec);
+    await this.ensureNodeVectorIndex(spec);
+  }
+
+  async hasOtherTenantNodes(databaseName: string, label: string, tenantProperty = "_db"): Promise<boolean> {
+    const batch = readBatch()
+      .varAs(
+        "other",
+        g().nWithLabel(label).where(Predicate.neq(tenantProperty, databaseName)).limit(1).valueMap([tenantProperty])
+      )
+      .returning(["other"]);
+    const result = await this.client.executeRead<Record<string, unknown>>(batch);
+    return Array.isArray(result.other) && result.other.length > 0;
+  }
+
   async findNodesByRange(query: Omit<RangePaginationQuery, "kind">): Promise<readonly StoredHelixNode[]> {
     const page = await queryNodeRangePage(this.client, {
       ...query,
@@ -1302,7 +1363,7 @@ export class HttpHelixGraphTransport implements HelixGraphTransport {
   }
 }
 
-export class InMemoryHelixGraphTransport implements HelixGraphTransport {
+export class InMemoryHelixGraphTransport implements HelixGraphTransport, HelixRawReadClient {
   readonly endpoint: string;
   private readonly env: HelixEnv;
   private healthy = true;
@@ -1310,6 +1371,7 @@ export class InMemoryHelixGraphTransport implements HelixGraphTransport {
   private readonly nodes: StoredHelixNode[] = [];
   private readonly edges: StoredHelixEdge[] = [];
   private readonly textIndexes = new InMemoryTextIndexRegistry();
+  private readonly vectorIndexes = new InMemoryVectorIndexRegistry();
   private readonly equalityIndexes: StableKeyEqualityIndexSpec[] = [];
   private readonly rangeIndexes: NormalizedRangeIndexSpec[] = [];
 
@@ -1426,16 +1488,19 @@ export class InMemoryHelixGraphTransport implements HelixGraphTransport {
     databaseName: string,
     label: string,
     stableKey: string,
-    properties: Readonly<Record<string, ScalarPropertyValue>>
+    properties: Readonly<Record<string, ScalarPropertyValue>>,
+    vectors?: Readonly<Record<string, VectorPropertyValue>>
   ): Promise<StoredHelixNode> {
     this.assertWritePreconditions();
     this.assertHealthy();
+    const frozenVectors = freezeVectors(vectors);
     const node: StoredHelixNode = Object.freeze({
       engineId: String(this.nextEngineId++),
       label,
       databaseName,
       stableKey,
-      properties: Object.freeze({ ...properties, _db: databaseName, stableKey })
+      properties: Object.freeze({ ...properties, _db: databaseName, stableKey }),
+      ...(frozenVectors === undefined ? {} : { vectors: frozenVectors })
     });
     this.nodes.push(node);
     return node;
@@ -1446,7 +1511,8 @@ export class InMemoryHelixGraphTransport implements HelixGraphTransport {
     label: string,
     stableKey: string,
     properties: Readonly<Record<string, ScalarPropertyValue>>,
-    removePropertyKeys: readonly string[] = []
+    removePropertyKeys: readonly string[] = [],
+    vectors?: Readonly<Record<string, VectorPropertyValue>>
   ): Promise<StoredHelixNode> {
     this.assertWritePreconditions();
     this.assertHealthy();
@@ -1458,22 +1524,31 @@ export class InMemoryHelixGraphTransport implements HelixGraphTransport {
     }
     const existing = this.nodes[index]!;
     const nextProps: Record<string, ScalarPropertyValue> = { ...existing.properties };
+    const nextVectors: Record<string, VectorPropertyValue> = { ...(existing.vectors ?? {}) };
     for (const key of removePropertyKeys) {
       if (key !== "_db" && key !== "stableKey") {
         delete nextProps[key];
+        delete nextVectors[key];
       }
     }
     for (const [key, value] of Object.entries(properties)) {
       nextProps[key] = value;
     }
+    if (vectors !== undefined) {
+      for (const [key, value] of Object.entries(vectors)) {
+        nextVectors[key] = Object.freeze(value.map((entry) => Math.fround(entry)));
+      }
+    }
     nextProps._db = databaseName;
     nextProps.stableKey = stableKey;
+    const frozenVectors = freezeVectors(nextVectors);
     const updated: StoredHelixNode = Object.freeze({
       ...(existing.engineId === undefined ? {} : { engineId: existing.engineId }),
       label,
       databaseName,
       stableKey,
-      properties: Object.freeze(nextProps)
+      properties: Object.freeze(nextProps),
+      ...(frozenVectors === undefined ? {} : { vectors: frozenVectors })
     });
     this.nodes[index] = updated;
     return updated;
@@ -1607,6 +1682,36 @@ export class InMemoryHelixGraphTransport implements HelixGraphTransport {
     return Object.freeze([...this.rangeIndexes]);
   }
 
+  async ensureNodeVectorIndex(spec: NodeVectorIndexSpec): Promise<void> {
+    this.assertWritePreconditions();
+    this.assertHealthy();
+    this.vectorIndexes.ensure(spec);
+  }
+
+  async dropNodeVectorIndex(spec: NodeVectorIndexSpec): Promise<void> {
+    this.assertWritePreconditions();
+    this.assertHealthy();
+    this.vectorIndexes.drop(spec);
+  }
+
+  async recreateNodeVectorIndex(spec: NodeVectorIndexSpec, previousSpec?: NodeVectorIndexSpec): Promise<void> {
+    await this.dropNodeVectorIndex(previousSpec ?? spec);
+    await this.ensureNodeVectorIndex(spec);
+  }
+
+  hasActiveNodeVectorIndex(label: string, property: string): boolean {
+    return this.vectorIndexes.isActive(label, property);
+  }
+
+  installedVectorIndexes(): readonly NodeVectorIndexSpec[] {
+    return this.vectorIndexes.listActive();
+  }
+
+  async hasOtherTenantNodes(databaseName: string, label: string, _tenantProperty = "_db"): Promise<boolean> {
+    this.assertHealthy();
+    return this.nodes.some((node) => node.databaseName !== databaseName && node.label === label);
+  }
+
   async findNodesByRange(query: Omit<RangePaginationQuery, "kind">): Promise<readonly StoredHelixNode[]> {
     this.assertHealthy();
     const binding = query.binding ?? "nodes";
@@ -1662,14 +1767,27 @@ export class InMemoryHelixGraphTransport implements HelixGraphTransport {
 
   async executeRead<R = Record<string, unknown>>(batch: ReadBatch): Promise<R> {
     this.assertHealthy();
-    return executeInMemoryRead(this.nodes, batch, this.edges) as R;
+    return executeInMemoryRead(this.nodes, batch, this.edges, {
+      textIndexes: this.textIndexes,
+      vectorIndexes: this.vectorIndexes
+    }) as R;
+  }
+
+  async executeRawRead<R = Record<string, unknown>>(
+    payload: string | Readonly<Record<string, unknown>>
+  ): Promise<R> {
+    this.assertHealthy();
+    const serialized = serializeReadOnlyRawQuery(payload);
+    return executeInMemoryRawRead(this.nodes, serialized, this.edges, {
+      textIndexes: this.textIndexes,
+      vectorIndexes: this.vectorIndexes
+    }) as R;
   }
 
   async executeWrite<R = Record<string, unknown>>(batch: WriteBatch): Promise<R> {
     this.assertWritePreconditions();
     this.assertHealthy();
-    executeInMemoryTextIndexWrite(this.textIndexes, batch);
-    return {} as R;
+    return executeInMemoryTextIndexWrite(this.textIndexes, batch, this.vectorIndexes) as R;
   }
 
   async dropDatabase(databaseName: string): Promise<void> {
@@ -1953,6 +2071,7 @@ export function storedNodesFromReadRows(
 function decodeStoredNode(raw: unknown, fallbackDb: string, fallbackLabel: string): StoredHelixNode {
   const record = asRecord(raw);
   const properties = extractScalarProperties(record);
+  const vectors = extractVectorProperties(record);
   const engineId = stringifyEngineId(record.$id);
   const label = typeof record.$label === "string" ? record.$label : fallbackLabel;
   const databaseName = typeof properties._db === "string" ? properties._db : fallbackDb;
@@ -1962,7 +2081,8 @@ function decodeStoredNode(raw: unknown, fallbackDb: string, fallbackLabel: strin
     label,
     databaseName,
     stableKey,
-    properties
+    properties,
+    ...(vectors === undefined ? {} : { vectors })
   });
 }
 
@@ -1984,8 +2104,10 @@ function hydrateConfirmedNode(
   stored: StoredHelixNode,
   databaseName: string,
   stableKey: string,
-  submittedProperties: Readonly<Record<string, ScalarPropertyValue>>
+  submittedProperties: Readonly<Record<string, ScalarPropertyValue>>,
+  submittedVectors?: Readonly<Record<string, VectorPropertyValue>>
 ): StoredHelixNode {
+  const mergedVectors = freezeVectors({ ...(submittedVectors ?? {}), ...(stored.vectors ?? {}) });
   return Object.freeze({
     ...stored,
     properties: Object.freeze({
@@ -1993,8 +2115,50 @@ function hydrateConfirmedNode(
       _db: databaseName,
       stableKey,
       ...stored.properties
-    })
+    }),
+    ...(mergedVectors === undefined ? {} : { vectors: mergedVectors })
   });
+}
+
+function encodeNodePayload(
+  properties: Readonly<Record<string, ScalarPropertyValue>>,
+  databaseName: string,
+  stableKey: string,
+  vectors?: Readonly<Record<string, VectorPropertyValue>>
+): Record<string, PropertyValueInput> {
+  const encoded: Record<string, PropertyValueInput> = {
+    ...properties,
+    _db: databaseName,
+    stableKey
+  };
+  if (vectors !== undefined) {
+    for (const [key, value] of Object.entries(vectors)) {
+      if (key === "_db" || key === "stableKey" || Object.hasOwn(properties, key)) {
+        throw new HelixClientError(`Vector property "${key}" collides with a scalar or reserved node property.`);
+      }
+      if (!isFiniteF32Array(value)) {
+        throw new HelixClientError(`Vector node property "${key}" must be a non-empty array of finite f32 numbers.`);
+      }
+      encoded[key] = PropertyValue.f32Array(value.map((entry) => Math.fround(entry)));
+    }
+  }
+  return encoded;
+}
+
+function freezeVectors(
+  vectors: Readonly<Record<string, VectorPropertyValue>> | undefined
+): Readonly<Record<string, VectorPropertyValue>> | undefined {
+  if (vectors === undefined) return undefined;
+  const entries = Object.entries(vectors);
+  if (entries.length === 0) return undefined;
+  const frozen: Record<string, VectorPropertyValue> = {};
+  for (const [key, value] of entries) {
+    if (!isFiniteF32Array(value)) {
+      throw new HelixClientError(`Vector node property "${key}" must be a non-empty array of finite f32 numbers.`);
+    }
+    frozen[key] = Object.freeze(value.map((entry) => Math.fround(entry)));
+  }
+  return Object.freeze(frozen);
 }
 
 function chunkStrings(values: readonly string[], maxChunkSize: number): readonly (readonly string[])[] {
@@ -2077,6 +2241,21 @@ function stringifyEngineId(value: unknown): string | undefined {
     return value;
   }
   return undefined;
+}
+
+function extractVectorProperties(record: Record<string, unknown>): Readonly<Record<string, VectorPropertyValue>> | undefined {
+  const result: Record<string, VectorPropertyValue> = {};
+  let found = false;
+  for (const [key, value] of Object.entries(record)) {
+    if (key.startsWith("$")) {
+      continue;
+    }
+    if (isFiniteF32Array(value)) {
+      result[key] = Object.freeze(value.map((entry) => Math.fround(entry)));
+      found = true;
+    }
+  }
+  return found ? Object.freeze(result) : undefined;
 }
 
 function extractScalarProperties(record: Record<string, unknown>): Readonly<Record<string, ScalarPropertyValue>> {

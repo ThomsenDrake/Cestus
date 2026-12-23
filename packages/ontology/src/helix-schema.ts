@@ -1,7 +1,9 @@
 import {
   EndpointAllowlist,
   WATERMARK_NODE_LABEL,
+  assertNodeVectorIndexSpec,
   type EndpointAllowlistRule,
+  type NodeVectorIndexSpec,
   type RangeIndexSpec,
   type StableKeyEqualityIndexSpec
 } from "../../helix-contrib/src/index.js";
@@ -143,3 +145,15 @@ export const CESTUS_RANGE_INDEXES: readonly RangeIndexSpec[] = Object.freeze([
   CESTUS_OCCURRENCE_ISO_DATE_RANGE_INDEX,
   CESTUS_ASSERTION_NUMERIC_AMOUNT_RANGE_INDEX
 ]);
+
+export const CESTUS_PASSAGE_VECTOR_PROPERTY = "embedding";
+
+export function cestusPassageVectorIndexSpec(dimensions: number): NodeVectorIndexSpec {
+  return assertNodeVectorIndexSpec({
+    label: "Passage",
+    property: CESTUS_PASSAGE_VECTOR_PROPERTY,
+    dimension: dimensions,
+    metric: "cosine",
+    tenantProperty: "_db"
+  });
+}

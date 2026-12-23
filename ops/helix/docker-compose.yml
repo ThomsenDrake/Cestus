@@ -37,6 +37,37 @@ services:
       - helix_data:/var/lib/helix
     stop_grace_period: 30s
 
+  # Optional strictly local, zero-egress dense embedding sidecar (Phase 2 C5).
+  # Inactive under default `docker compose up -d`; opt in with `--profile embeddings`.
+  # Exposes an OpenAI-compatible `/v1/embeddings` endpoint on loopback ONLY.
+  # Pre-download the model weights once (see docs/ops/helix-t5600.md) before
+  # switching back to HF_HUB_OFFLINE=1 (default) with zero external egress.
+  embeddings:
+    profiles:
+      - embeddings
+    image: ${HELIX_EMBEDDINGS_IMAGE:-ghcr.io/huggingface/text-embeddings-inference:cpu-1.6}
+    container_name: cestus-helix-embeddings
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${HELIX_EMBEDDINGS_HOST_PORT:-8082}:8080"
+    command:
+      - "--model-id"
+      - "${HELIX_EMBEDDINGS_MODEL:-BAAI/bge-small-en-v1.5}"
+      - "--port"
+      - "8080"
+      - "--hostname"
+      - "0.0.0.0"
+    environment:
+      DO_NOT_TRACK: "1"
+      HF_HUB_DISABLE_TELEMETRY: "1"
+      HF_HUB_OFFLINE: "${HF_HUB_OFFLINE:-1}"
+      TRANSFORMERS_OFFLINE: "${HF_HUB_OFFLINE:-1}"
+    volumes:
+      - embeddings_models:/data
+    stop_grace_period: 20s
+
 volumes:
   helix_data:
     name: cestus_helixdb_data
+  embeddings_models:
+    name: cestus_helix_embeddings_models

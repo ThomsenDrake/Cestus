@@ -25,8 +25,15 @@ import {
 import {
   prepareTextSpanNode,
   type ScalarPropertyValue,
-  type TextSpanNodeInput
+  type TextSpanNodeInput,
+  type VectorPropertyValue
 } from "./text-span.js";
+import {
+  HelixVectorIndexError,
+  f32ArraysEqual,
+  normalizeNodeVectorIndexSpecs,
+  type NodeVectorIndexSpec
+} from "./vector-index.js";
 import {
   normalizeStableKeyEqualityIndexSpecs,
   type StableKeyEqualityIndexSpec
@@ -63,6 +70,9 @@ const REPLAY_CHUNK_ENTRY_OVERHEAD_BYTES = 512;
 export interface RebuildOptions {
   readonly recreateEqualityIndexes?: boolean;
   readonly recreateRangeIndexes?: boolean;
+  readonly recreateVectorIndexes?: boolean;
+  readonly previousVectorIndexes?: readonly NodeVectorIndexSpec[];
+  readonly dropUnusedVectorIndexes?: readonly NodeVectorIndexSpec[];
 }
 
 export interface PruneWatermarksResult {
@@ -105,6 +115,7 @@ export interface AppendNodeInput {
   readonly stableKey: string;
   readonly provenance: ElementProvenance;
   readonly properties?: Readonly<Record<string, ScalarPropertyValue>>;
+  readonly vectors?: Readonly<Record<string, VectorPropertyValue>>;
   readonly supersedesAuthorityIds?: readonly string[];
 }
 
@@ -167,6 +178,7 @@ export interface AppendOnlyHelixWriterOptions {
   readonly textIndexes?: readonly NodeTextIndexSpec[];
   readonly equalityIndexes?: readonly StableKeyEqualityIndexSpec[];
   readonly rangeIndexes?: readonly RangeIndexSpec[];
+  readonly vectorIndexes?: readonly NodeVectorIndexSpec[];
 }
 
 export class AppendOnlyHelixWriter {
@@ -177,6 +189,7 @@ export class AppendOnlyHelixWriter {
   private readonly textIndexes: readonly NodeTextIndexSpec[];
   private readonly equalityIndexes: readonly StableKeyEqualityIndexSpec[];
   private readonly rangeIndexes: readonly NormalizedRangeIndexSpec[];
+  private readonly vectorIndexes: readonly NodeVectorIndexSpec[];
 
   constructor(options: AppendOnlyHelixWriterOptions) {
     if (options.databaseName.trim().length === 0) {
@@ -192,6 +205,7 @@ export class AppendOnlyHelixWriter {
     this.textIndexes = normalizeNodeTextIndexSpecs(options.textIndexes ?? []);
     this.equalityIndexes = normalizeStableKeyEqualityIndexSpecs(options.equalityIndexes ?? []);
     this.rangeIndexes = normalizeRangeIndexSpecs(options.rangeIndexes ?? []);
+    this.vectorIndexes = normalizeNodeVectorIndexSpecs(options.vectorIndexes ?? []);
   }
 
   healthCheck(): Promise<HelixHealthStatus> {
@@ -207,12 +221,14 @@ export class AppendOnlyHelixWriter {
     }
     const provenance = validateElementProvenance(input.provenance);
     const properties = buildElementProperties(provenance, input.properties);
+    const vectors = validateElementVectors(input.vectors, properties);
     const supersedes = validateSupersedesAuthorityIds(input.supersedesAuthorityIds, provenance.authorityId);
     const existing = await this.transport.findNode(this.databaseName, input.label, input.stableKey);
     if (existing !== undefined) {
       const existingProvenance = extractElementProvenance(existing.properties);
       if (existingProvenance !== undefined && provenanceRecordsEqual(existingProvenance, provenance)) {
         assertReplayProperties(existing.properties, properties);
+        assertReplayVectors(existing.vectors, vectors);
         return Object.freeze({ inserted: false, superseded: false, record: existing });
       }
       if (
@@ -221,15 +237,21 @@ export class AppendOnlyHelixWriter {
         existingProvenance.authorityId !== provenance.authorityId &&
         supersedes.includes(existingProvenance.authorityId)
       ) {
-        const stalePropertyKeys = Object.keys(existing.properties).filter(
-          (key) => key !== "_db" && key !== "stableKey" && !Object.hasOwn(properties, key)
-        );
+        const stalePropertyKeys = [
+          ...Object.keys(existing.properties).filter(
+            (key) => key !== "_db" && key !== "stableKey" && !Object.hasOwn(properties, key)
+          ),
+          ...Object.keys(existing.vectors ?? {}).filter(
+            (key) => vectors === undefined || !Object.hasOwn(vectors, key)
+          )
+        ];
         const updated = await this.transport.supersedeNode(
           this.databaseName,
           input.label,
           input.stableKey,
           properties,
-          stalePropertyKeys
+          stalePropertyKeys,
+          vectors
         );
         return Object.freeze({ inserted: false, superseded: true, record: updated });
       }
@@ -241,7 +263,8 @@ export class AppendOnlyHelixWriter {
       this.databaseName,
       input.label,
       input.stableKey,
-      properties
+      properties,
+      vectors
     );
     return Object.freeze({ inserted: true, superseded: false, record: inserted });
   }
@@ -252,7 +275,8 @@ export class AppendOnlyHelixWriter {
       label: prepared.label,
       stableKey: prepared.stableKey,
       provenance: prepared.provenance,
-      properties: prepared.properties
+      properties: prepared.properties,
+      ...(prepared.vectors === undefined ? {} : { vectors: prepared.vectors })
     });
   }
 
@@ -509,6 +533,32 @@ export class AppendOnlyHelixWriter {
         `Rebuild target "${targetDatabaseName}" does not match configured database "${this.databaseName}".`
       );
     }
+
+    let shouldRecreateVectorIndexes = options?.recreateVectorIndexes === true;
+    let vectorIndexesEnsured = false;
+    if (this.vectorIndexes.length > 0) {
+      if (shouldRecreateVectorIndexes) {
+        await this.assertVectorIndexesSafeToReplace(targetDatabaseName);
+      } else {
+        try {
+          await this.ensureVectorIndexes();
+          vectorIndexesEnsured = true;
+        } catch (error) {
+          if (
+            error instanceof HelixVectorIndexError &&
+            error.code === "index_definition_conflict" &&
+            options?.previousVectorIndexes !== undefined &&
+            options.previousVectorIndexes.length > 0
+          ) {
+            await this.assertVectorIndexesSafeToReplace(targetDatabaseName);
+            shouldRecreateVectorIndexes = true;
+          } else {
+            throw error;
+          }
+        }
+      }
+    }
+
     await this.transport.dropDatabase(targetDatabaseName);
 
     const nodeCounts: Record<string, number> = {};
@@ -582,6 +632,14 @@ export class AppendOnlyHelixWriter {
     } else {
       await this.ensureRangeIndexes();
     }
+    if (shouldRecreateVectorIndexes) {
+      await this.recreateVectorIndexes(options?.previousVectorIndexes);
+    } else if (this.vectorIndexes.length > 0 && !vectorIndexesEnsured) {
+      await this.ensureVectorIndexes();
+    }
+    if (options?.dropUnusedVectorIndexes !== undefined && options.dropUnusedVectorIndexes.length > 0) {
+      await this.dropUnusedVectorIndexesIfUnshared(targetDatabaseName, options.dropUnusedVectorIndexes);
+    }
     await this.recreateTextIndexes();
 
     if (watermark !== undefined) {
@@ -644,7 +702,17 @@ export class AppendOnlyHelixWriter {
         const nodeKey = key(label, stableKey);
         if (nodeKeys.has(nodeKey)) return undefined;
         nodeKeys.add(nodeKey);
-        nodes.push({ index, input: { label, stableKey, properties: buildElementProperties(provenance, node.properties) } });
+        const nodeProperties = buildElementProperties(provenance, node.properties);
+        const nodeVectors = validateElementVectors(node.vectors, nodeProperties);
+        nodes.push({
+          index,
+          input: {
+            label,
+            stableKey,
+            properties: nodeProperties,
+            ...(nodeVectors === undefined ? {} : { vectors: nodeVectors })
+          }
+        });
       }
     }
     return { nodes, edges, nodeKeys, key };
@@ -670,6 +738,7 @@ export class AppendOnlyHelixWriter {
           const record = written.nodes[offset];
           if (record === undefined) throw new HelixClientError("Delta node is missing from the write result.");
           assertReplayProperties(record.properties, input.properties);
+          assertReplayVectors(record.vectors, input.vectors);
           results[index] = { inserted: true, superseded: false, record };
         }
         for (const [offset, { index, input }] of edges.entries()) {
@@ -699,6 +768,7 @@ export class AppendOnlyHelixWriter {
           const record = written.nodes[offset];
           if (record === undefined) throw new HelixClientError("Delta node is missing from the write result.");
           assertReplayProperties(record.properties, input.properties);
+          assertReplayVectors(record.vectors, input.vectors);
           if (record.engineId !== undefined) {
             knownNodeEngineIds.set(helixNodeLookupKey(input.label, input.stableKey), record.engineId);
           }
@@ -800,6 +870,7 @@ export class AppendOnlyHelixWriter {
         const record = written[offset];
         if (record?.engineId === undefined) throw new HelixClientError("Fresh replay node has no engine ID.");
         assertReplayProperties(record.properties, input.properties);
+        assertReplayVectors(record.vectors, input.vectors);
         nodeIds.set(key(input.label, input.stableKey), record.engineId);
         results[index] = { inserted: true, superseded: false, record };
       }
@@ -853,6 +924,72 @@ export class AppendOnlyHelixWriter {
   async recreateTextIndexes(): Promise<void> {
     for (const spec of this.textIndexes) {
       await this.transport.recreateNodeTextIndex(spec);
+    }
+  }
+
+  async ensureVectorIndexes(): Promise<void> {
+    if (this.vectorIndexes.length === 0 || !this.transport.ensureNodeVectorIndex) return;
+    this.transport.assertWritePreconditions();
+    for (const spec of this.vectorIndexes) {
+      await this.transport.ensureNodeVectorIndex(spec);
+    }
+  }
+
+  async recreateVectorIndexes(previousSpecs?: readonly NodeVectorIndexSpec[]): Promise<void> {
+    if (this.vectorIndexes.length === 0) return;
+    this.transport.assertWritePreconditions();
+    const prevByTarget = new Map<string, NodeVectorIndexSpec>();
+    for (const prev of previousSpecs ?? []) {
+      prevByTarget.set(`${prev.label}\u0000${prev.property}`, prev);
+    }
+    for (const spec of this.vectorIndexes) {
+      const previous = prevByTarget.get(`${spec.label}\u0000${spec.property}`);
+      if (this.transport.recreateNodeVectorIndex) {
+        await this.transport.recreateNodeVectorIndex(spec, previous);
+      } else if (this.transport.dropNodeVectorIndex && this.transport.ensureNodeVectorIndex) {
+        await this.transport.dropNodeVectorIndex(previous ?? spec);
+        await this.transport.ensureNodeVectorIndex(spec);
+      }
+    }
+  }
+
+  private async assertVectorIndexesSafeToReplace(targetDatabaseName: string): Promise<void> {
+    if (!this.transport.hasOtherTenantNodes) return;
+    for (const spec of this.vectorIndexes) {
+      const shared = await this.transport.hasOtherTenantNodes(
+        targetDatabaseName,
+        spec.label,
+        spec.tenantProperty
+      );
+      if (shared) {
+        throw new HelixVectorIndexError(
+          "index_definition_conflict",
+          `Cannot replace vector index ${spec.label}.${spec.property} because another tenant on this Helix server still has ${spec.label} nodes.`
+        );
+      }
+    }
+  }
+
+  private async dropUnusedVectorIndexesIfUnshared(
+    targetDatabaseName: string,
+    specs: readonly NodeVectorIndexSpec[]
+  ): Promise<void> {
+    if (!this.transport.dropNodeVectorIndex) return;
+    for (const spec of normalizeNodeVectorIndexSpecs(specs)) {
+      if (
+        this.transport.hasOtherTenantNodes &&
+        await this.transport.hasOtherTenantNodes(targetDatabaseName, spec.label, spec.tenantProperty)
+      ) {
+        continue;
+      }
+      try {
+        await this.transport.dropNodeVectorIndex(spec);
+      } catch (error) {
+        if (error instanceof HelixVectorIndexError && error.code === "index_not_found") {
+          continue;
+        }
+        throw error;
+      }
     }
   }
 
@@ -1063,12 +1200,58 @@ function buildElementProperties(
   return Object.freeze(merged);
 }
 
+function validateElementVectors(
+  vectors: Readonly<Record<string, VectorPropertyValue>> | undefined,
+  properties: Readonly<Record<string, ScalarPropertyValue>>
+): Readonly<Record<string, VectorPropertyValue>> | undefined {
+  if (vectors === undefined) return undefined;
+  const entries = Object.entries(vectors);
+  if (entries.length === 0) return undefined;
+  const validated: Record<string, VectorPropertyValue> = {};
+  for (const [key, value] of entries) {
+    if (
+      key === "_db" ||
+      key === "stableKey" ||
+      key === "_fromStableKey" ||
+      key === "_toStableKey" ||
+      Object.hasOwn(properties, key)
+    ) {
+      throw new HelixAppendOnlyError(`Vector property "${key}" collides with a reserved or scalar property.`);
+    }
+    if (!Array.isArray(value) || value.length === 0) {
+      throw new HelixAppendOnlyError(`Vector property "${key}" must be a non-empty array of finite f32 numbers.`);
+    }
+    const f32: number[] = [];
+    for (const component of value) {
+      if (typeof component !== "number" || !Number.isFinite(component) || !Number.isFinite(Math.fround(component))) {
+        throw new HelixAppendOnlyError(`Vector property "${key}" contains a non-finite value.`);
+      }
+      f32.push(Math.fround(component));
+    }
+    validated[key] = Object.freeze(f32);
+  }
+  return Object.freeze(validated);
+}
+
 function assertReplayProperties(
   stored: Readonly<Record<string, ScalarPropertyValue>>,
   expected: Readonly<Record<string, ScalarPropertyValue>>
 ): void {
   if (Object.entries(expected).some(([key, value]) => stored[key] !== value)) {
     throw new HelixAppendOnlyError("Refusing to replay a stable key with conflicting properties.");
+  }
+}
+
+function assertReplayVectors(
+  stored: Readonly<Record<string, VectorPropertyValue>> | undefined,
+  expected: Readonly<Record<string, VectorPropertyValue>> | undefined
+): void {
+  if (expected === undefined) return;
+  for (const [key, value] of Object.entries(expected)) {
+    const existing = stored?.[key];
+    if (existing === undefined || !f32ArraysEqual(existing, value)) {
+      throw new HelixAppendOnlyError("Refusing to replay a stable key with conflicting vector properties.");
+    }
   }
 }
 
