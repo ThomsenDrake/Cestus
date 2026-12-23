@@ -100,8 +100,10 @@ export interface MountedSpecialistGraphContext {
   readonly omittedFindingCount: number;
   readonly neighborhoodSelection: SpecialistNeighborhoodSelectionSummary;
   readonly dates: readonly { readonly stableKey: string; readonly date: string; readonly assertionId: string;
-    readonly sources: readonly { readonly evidenceId: string; readonly contentHash: ContentHash }[];
-    readonly rangeEnd?: string; readonly uncertain: boolean;
+    readonly sources: readonly { readonly evidenceId: string; readonly contentHash: ContentHash;
+      readonly quote?: string; readonly locator?: unknown }[];
+    readonly rangeEnd?: string; readonly rangeEndQuote?: string; readonly rangeEndLocator?: unknown;
+    readonly uncertain: boolean;
     readonly rangeEndpointRefs?: Readonly<{ start: string; end: string; kind: "occurred" | "published";
       proposalEventId: string; acceptedEventId: string }> }[];
   readonly incompleteDateEvidenceIds: ReadonlySet<string>;
@@ -723,7 +725,12 @@ export async function readMountedSpecialistGraph(input: {
         withheldPassage(row.quote) || proposal?.type !== "knowledge.proposed") continue;
     const { assertionId, occurredTime, publicationTime } = proposal.payload;
     record(evidenceId, contentHash, JSON.stringify(row), sourceEventIds);
-    const source = { evidenceId, contentHash };
+    const source = {
+      evidenceId,
+      contentHash,
+      quote: row.quote,
+      ...(row.citation.locator === undefined ? {} : { locator: row.citation.locator })
+    };
     if (role === "fact") {
       dates.push({ stableKey: row.stableKey, date, assertionId, sources: [source], uncertain: false });
       continue;
@@ -756,6 +763,10 @@ export async function readMountedSpecialistGraph(input: {
       sources: end && end.evidenceId !== start.evidenceId ? [start, end] : [start],
       ...(time.end !== undefined && end ? {
         rangeEnd: time.end,
+        ...(end.evidenceId === start.evidenceId && end.quote !== start.quote ? {
+          rangeEndQuote: end.quote,
+          ...(end.locator === undefined ? {} : { rangeEndLocator: end.locator })
+        } : {}),
         rangeEndpointRefs: { start: start.evidenceId, end: end.evidenceId, kind, proposalEventId, acceptedEventId }
       } : {})
     });

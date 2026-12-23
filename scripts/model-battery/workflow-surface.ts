@@ -281,6 +281,7 @@ async function runPrr(
   const store = { put: derivative.put, get: async (hash: `sha256:${string}`) => Buffer.from(await blobStore.get(hash)) };
   const rule = `jurisdiction-rule:${entry.regime}@0.1.0:${entry.ruleId}`;
   const registry = negotiationRegistry(entry, rule, evidence);
+  registerCorpusPassagesContextPack(registry, { generatedAt: now() });
   const registration = productionSpecialistPromptRegistrationFor("prr-negotiation");
   const resolvedContextPacks = await Promise.all(registration.contextRequirements.map((requirement) => registry.buildResolved(requirement.contextPackId)));
   const scope = { kind: "prr-request" as const, refs: ["prr_req_001"], associatedPrrRequestId: "prr_req_001" };
@@ -482,6 +483,7 @@ async function runReport(
   const narrative = publicRecord?.narrative ?? entry.records[0]?.narrative ?? "A public record is ready for review.";
   const evidence = await appendTransferEvidence(ledger, { evidenceId: publicRecord?.evidenceId ?? "ev_report_public", narrative });
   const registry = reportRegistry(entry, evidence);
+  registerCorpusPassagesContextPack(registry, { generatedAt: now() });
   const scope = { kind: "imported-evidence" as const, refs: entry.records.map((record) => record.evidenceId) };
   const registration = productionSpecialistPromptRegistrationFor("report-builder");
   const resolvedContextPacks = await Promise.all(registration.contextRequirements

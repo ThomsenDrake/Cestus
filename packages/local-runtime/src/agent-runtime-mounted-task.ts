@@ -75,7 +75,9 @@ import { registerContextPackPayloadParserAuthority } from "../../agent/src/conte
 import {
   corpusPassagesFromPacks,
   registerCorpusPassagesContextPack,
-  verifyCorpusClaims
+  verifyCorpusClaims,
+  verifyCorpusPassageCitations,
+  type CorpusQuerySeeds
 } from "../../agent/src/investigative-specialist-tools.js";
 import { validateProductionSpecialistProviderOutput } from "../../agent/src/production-specialist-output-contracts.js";
 import { byokModelProviders, type ByokModelProviderName } from "../../agent/src/byok-model-provider.js";
@@ -1780,9 +1782,10 @@ async function runMountedSourcedInvestigationTaskInternal(
   const sourcedModelInput = execution.model !== undefined && input.runType !== "report-builder";
   const restrictionCache = createMountedModelInputRestrictionCache();
   const selectedEvidence = exactEvidenceBindings(eventsBeforeRun, input.evidenceIds);
-  const modelInputRestriction = sourcedModelInput
+  const initialRestriction = sourcedModelInput || input.specialistGraph !== undefined || execution.model === undefined
     ? await mountedModelInputRestriction(input.handle, eventsBeforeRun, selectedEvidence.map(binding => binding.evidenceId), restrictionCache)
     : undefined;
+  const modelInputRestriction = sourcedModelInput ? initialRestriction : undefined;
   let evidence = selectedEvidence.filter(binding => !(modelInputRestriction?.isWithheldEvidence(binding.evidenceId) ?? false));
   const priorTaskRuns = [...projectionBeforeRun.runs.values()].filter((run) => run.taskId === input.taskId);
   if (task.status !== "queued" || task.runId !== undefined || priorTaskRuns.length !== 0 ||
@@ -2241,15 +2244,44 @@ async function runMountedSourcedInvestigationTaskInternal(
 
     const contextEvents = Object.freeze(await input.handle.ledger.readAll());
     graphContext?.assertCurrent(contextEvents);
+    const currentRestriction = initialRestriction !== undefined && onlyAgentTailSince(eventsBeforeRun, contextEvents)
+      ? initialRestriction
+      : await mountedModelInputRestriction(
+          input.handle,
+          contextEvents,
+          evidence.map((binding) => binding.evidenceId),
+          restrictionCache
+        );
+    const contextBuildSnapshot = buildContextReadSnapshot(
+      authority,
+      contextEvents,
+      restrictionCache,
+      sourcedModelInput ? currentRestriction : undefined,
+      onlyAgentTailSince(eventsBeforeRun, contextEvents) ? preRunSnapshot.governance : undefined
+    );
+    const corpusContextBuildSnapshot = buildContextReadSnapshot(
+      authority,
+      contextEvents,
+      restrictionCache,
+      currentRestriction,
+      contextBuildSnapshot.governance
+    );
     const timelineDraft = input.runType === "contradiction-finder"
       ? await readMountedTimelineDraftContext(authority, contextEvents, evidence, input.investigationId)
       : input.runType === "report-builder"
         ? await readOptionalMountedTimelineDraftContext(authority, contextEvents, evidence, input.investigationId)
         : undefined;
     const contradictionDraft = input.runType === "report-builder"
-      ? await readOptionalMountedContradictionDraftContext(authority, contextEvents, evidence, input.investigationId)
+      ? await readOptionalMountedContradictionDraftContext(
+          authority,
+          contextEvents,
+          evidence,
+          input.investigationId,
+          sourcedModelInput ? currentRestriction : undefined
+        )
       : undefined;
     const associatedPrrRequestId = exactAssociatedPrrRequestId(contextEvents, evidence);
+    const preparedSourceSegments = new Set<string>();
     const contextRegistry = createMountedSourcedInvestigationContextRegistry({
       handle: input.handle,
       authority,
@@ -2260,6 +2292,14 @@ async function runMountedSourcedInvestigationTaskInternal(
       now: operationNow,
       graphFindings,
       graphConfigured: graphContext !== undefined,
+      modelInput: sourcedModelInput,
+      restrictionCache,
+      contextBuildSnapshot,
+      corpusContextBuildSnapshot,
+      preparedSourceSegments,
+      ...(sourcedModelInput ? { modelInputRestriction: currentRestriction } : {}),
+      querySeeds: mountedCorpusQuerySeeds(task, evidence, contextEvents),
+      ...(input.specialistGraph === undefined ? {} : { specialistGraph: input.specialistGraph }),
       ...(associatedPrrRequestId === undefined ? {} : { associatedPrrRequestId }),
       ...(timelineDraft === undefined ? {} : { timelineDraft }),
       ...(contradictionDraft === undefined ? {} : { contradictionDraft })
@@ -2323,6 +2363,25 @@ async function runMountedSourcedInvestigationTaskInternal(
       runId: input.runId,
       allowedTaskStatuses: ["running"],
       allowedRunStates: ["running", "completed"]
+    }, {
+      evidenceIds: evidence.map((binding) => binding.evidenceId),
+      preparedEvents: contextEvents,
+      preparedPassages: [...preparedModelInputPassages(contextPacks), ...preparedSourceSegments],
+      restrictionCache,
+      preparedRestriction: currentRestriction,
+      enforceOnFinalOutput: true,
+      ...(input.specialistGraph !== undefined && input.handle.mountedWorkspace !== undefined
+        ? {
+            assertContextCurrent: async (liveEvents: readonly KnowledgeEvent[]) => {
+              await assertMountedCorpusSnapshotCurrent({
+                graph: input.specialistGraph!,
+                workspaceId: input.handle.mountedWorkspace!.workspaceId,
+                preparedEvents: contextEvents,
+                currentEvents: liveEvents
+              });
+            }
+          }
+        : {})
     });
     const materialStore = taskFencedManifestStore(
       issued.handoff.binding.materialStore,
@@ -2380,7 +2439,8 @@ async function runMountedSourcedInvestigationTaskInternal(
           contextPacks,
           graphContext,
           timelineDraft,
-          contradictionDraft
+          contradictionDraft,
+          withheldEvidenceIds: currentRestriction.withheldEvidenceIds
         })
       : undefined;
     const sourcedRunType = input.runType === "report-builder" ? undefined : input.runType;
@@ -2581,14 +2641,12 @@ async function runMountedAdvisoryTaskInternal(
   }
   await verifyMountedEvidenceSourceBytes(authority, evidence);
   const restrictionCache = createMountedModelInputRestrictionCache();
-  const initialRestriction = input.runType === "investigation-planner"
-    ? await mountedModelInputRestriction(
-        input.handle,
-        eventsBeforeRun,
-        evidence.map((binding) => binding.evidenceId),
-        restrictionCache
-      )
-    : undefined;
+  const initialRestriction = await mountedModelInputRestriction(
+    input.handle,
+    eventsBeforeRun,
+    evidence.map((binding) => binding.evidenceId),
+    restrictionCache
+  );
   const preRunSnapshot = buildContextReadSnapshot(authority, eventsBeforeRun, restrictionCache, initialRestriction);
   const graphContext = await mountedSpecialistFindings(input, authority, evidence, task.title, false, true, restrictionCache, preRunSnapshot);
   const graphFindings = graphContext?.findings;
@@ -2661,42 +2719,38 @@ async function runMountedAdvisoryTaskInternal(
   const prrRequestEvent = input.runType === "prr-negotiation"
     ? exactMountedPrrRequestEvent(contextEvents, input.prrRequestId!)
     : undefined;
-  const currentPlannerRestriction = input.runType === "investigation-planner"
-    ? (initialRestriction !== undefined && onlyAgentTailSince(eventsBeforeRun, contextEvents)
-      ? initialRestriction
-      : await mountedModelInputRestriction(
-          input.handle,
-          contextEvents,
-          evidence.map((binding) => binding.evidenceId),
-          restrictionCache
-        ))
-    : undefined;
+  const currentAdvisoryRestriction = onlyAgentTailSince(eventsBeforeRun, contextEvents)
+    ? initialRestriction
+    : await mountedModelInputRestriction(
+        input.handle,
+        contextEvents,
+        evidence.map((binding) => binding.evidenceId),
+        restrictionCache
+      );
   const contextBuildSnapshot = buildContextReadSnapshot(
     authority,
     contextEvents,
     restrictionCache,
-    currentPlannerRestriction,
+    currentAdvisoryRestriction,
     onlyAgentTailSince(eventsBeforeRun, contextEvents) ? preRunSnapshot.governance : undefined
   );
-  const corpusPlannerRestriction = contextEvents === currentEvents
-    ? currentPlannerRestriction
-    : (input.runType === "investigation-planner"
-      ? (initialRestriction !== undefined && onlyAgentTailSince(eventsBeforeRun, currentEvents)
-        ? initialRestriction
-        : await mountedModelInputRestriction(
-            input.handle,
-            currentEvents,
-            evidence.map((binding) => binding.evidenceId),
-            restrictionCache
-          ))
-      : undefined);
+  const corpusAdvisoryRestriction = contextEvents === currentEvents
+    ? currentAdvisoryRestriction
+    : (onlyAgentTailSince(eventsBeforeRun, currentEvents)
+      ? initialRestriction
+      : await mountedModelInputRestriction(
+          input.handle,
+          currentEvents,
+          evidence.map((binding) => binding.evidenceId),
+          restrictionCache
+        ));
   const corpusContextBuildSnapshot = contextEvents === currentEvents
     ? contextBuildSnapshot
     : buildContextReadSnapshot(
         authority,
         currentEvents,
         restrictionCache,
-        corpusPlannerRestriction,
+        corpusAdvisoryRestriction,
         onlyAgentTailSince(eventsBeforeRun, currentEvents) ? preRunSnapshot.governance : undefined
       );
   const preparedSourceSegments = new Set<string>();
@@ -2715,20 +2769,20 @@ async function runMountedAdvisoryTaskInternal(
     contextBuildSnapshot,
     preparedSourceSegments
   });
+  registerCorpusPassagesContextPack(contextRegistry, {
+    generatedAt: operationTimestamp,
+    querySeeds: mountedCorpusQuerySeeds(task, evidence, contextEvents),
+    source: input.specialistGraph === undefined ? undefined : createMountedCorpusPassagesSource({
+      graph: input.specialistGraph,
+      handle: input.handle,
+      evidence,
+      revalidate: authority.revalidate,
+      readSourceArtifact: authority.readSourceArtifact,
+      restrictionCache,
+      contextBuildSnapshot: corpusContextBuildSnapshot
+    })
+  });
   if (input.runType === "investigation-planner") {
-    registerCorpusPassagesContextPack(contextRegistry, {
-      generatedAt: operationTimestamp,
-      querySeeds: mountedCorpusQuerySeeds(task, evidence, contextEvents),
-      source: input.specialistGraph === undefined ? undefined : createMountedCorpusPassagesSource({
-        graph: input.specialistGraph,
-        handle: input.handle,
-        evidence,
-        revalidate: authority.revalidate,
-        readSourceArtifact: authority.readSourceArtifact,
-        restrictionCache,
-        contextBuildSnapshot: corpusContextBuildSnapshot
-      })
-    });
     if (priorTimelineDraft === undefined) {
       registerMountedAdvisoryPlaceholderContextPack({
         registry: contextRegistry,
@@ -2760,8 +2814,8 @@ async function runMountedAdvisoryTaskInternal(
     const allowedContradictionItems = priorContradictionDraft === undefined
       ? []
       : priorContradictionDraft.items.filter((item) =>
-          !item.evidenceIds.some((evidenceId) => currentPlannerRestriction!.isWithheldEvidence(evidenceId)) &&
-          !textOrEmbeddedQuotesWithheld(item.rationale, currentPlannerRestriction!) &&
+          !item.evidenceIds.some((evidenceId) => currentAdvisoryRestriction.isWithheldEvidence(evidenceId)) &&
+          !textOrEmbeddedQuotesWithheld(item.rationale, currentAdvisoryRestriction) &&
           !containsCredentialShapedEvidenceText(item.rationale)
         );
     const totalWithheldContradictions = priorContradictionDraft === undefined
@@ -2856,7 +2910,8 @@ async function runMountedAdvisoryTaskInternal(
     preparedEvents: contextEvents,
     preparedPassages: [...preparedModelInputPassages(contextPacks), ...preparedSourceSegments],
     restrictionCache,
-    ...(input.runType === "investigation-planner" && input.specialistGraph !== undefined && input.handle.mountedWorkspace !== undefined
+    preparedRestriction: currentAdvisoryRestriction,
+    ...(input.specialistGraph !== undefined && input.handle.mountedWorkspace !== undefined
       ? {
           assertContextCurrent: async (liveEvents: readonly KnowledgeEvent[]) => {
             await assertMountedCorpusSnapshotCurrent({
@@ -6105,12 +6160,24 @@ function createMountedSourcedInvestigationContextRegistry(input: {
   readonly events: readonly KnowledgeEvent[];
   readonly graphFindings?: ReadonlyMap<string, SpecialistGraphFindingSummary> | undefined;
   readonly graphConfigured?: boolean;
+  readonly modelInput?: boolean;
+  readonly restrictionCache?: MountedModelInputRestrictionCache;
+  readonly contextBuildSnapshot?: MountedContextBuildReadSnapshot | undefined;
+  readonly corpusContextBuildSnapshot?: MountedContextBuildReadSnapshot | undefined;
+  readonly preparedSourceSegments?: Set<string>;
+  readonly modelInputRestriction?: MountedModelInputRestriction | undefined;
+  readonly specialistGraph?: MountedSpecialistGraph | undefined;
+  readonly querySeeds?: CorpusQuerySeeds | undefined;
   readonly now: () => string;
   readonly associatedPrrRequestId?: string | undefined;
   readonly timelineDraft?: MountedTimelineDraftContext | undefined;
   readonly contradictionDraft?: MountedContradictionDraftContext | undefined;
 }) {
-  const registry = createMountedEvidenceTriageContextRegistry(input);
+  const corpusSnapshot = input.corpusContextBuildSnapshot ?? input.contextBuildSnapshot;
+  const registry = createMountedEvidenceTriageContextRegistry({
+    ...input,
+    ...(corpusSnapshot?.restriction === undefined ? {} : { narrativeRestriction: corpusSnapshot.restriction })
+  });
   if (input.associatedPrrRequestId !== undefined) {
     registerLocalRuntimeSelectedPrrContextPacks({
       registry,
@@ -6120,6 +6187,19 @@ function createMountedSourcedInvestigationContextRegistry(input: {
       events: input.events
     });
   }
+  registerCorpusPassagesContextPack(registry, {
+    generatedAt: input.now(),
+    ...(input.querySeeds === undefined ? {} : { querySeeds: input.querySeeds }),
+    source: input.specialistGraph === undefined ? undefined : createMountedCorpusPassagesSource({
+      graph: input.specialistGraph,
+      handle: input.handle,
+      evidence: input.evidence,
+      revalidate: input.authority.revalidate,
+      readSourceArtifact: input.authority.readSourceArtifact,
+      ...(input.restrictionCache === undefined ? {} : { restrictionCache: input.restrictionCache }),
+      ...(corpusSnapshot === undefined ? {} : { contextBuildSnapshot: corpusSnapshot })
+    })
+  });
   if (input.runType === "contradiction-finder") {
     if (input.timelineDraft === undefined) {
       throw mountedConflict("Contradiction review requires mounted timeline context.");
@@ -6140,7 +6220,6 @@ function createMountedSourcedInvestigationContextRegistry(input: {
         }
       } : {})
     });
-    registerCorpusPassagesContextPack(registry, { generatedAt: input.now() });
   }
   if (input.runType === "report-builder") {
     if (input.timelineDraft === undefined) {
@@ -6171,6 +6250,27 @@ function createMountedSourcedInvestigationContextRegistry(input: {
         } : {})
       });
     }
+    const allowedContradictionItems = input.contradictionDraft === undefined
+      ? []
+      : input.modelInputRestriction === undefined
+        ? input.contradictionDraft.items
+        : input.contradictionDraft.items.filter((item) =>
+            !item.evidenceIds.some((evidenceId) => input.modelInputRestriction!.isWithheldEvidence(evidenceId)) &&
+            !textOrEmbeddedQuotesWithheld(item.rationale, input.modelInputRestriction!) &&
+            !containsCredentialShapedEvidenceText(item.rationale)
+          );
+    const totalWithheldContradictions = input.contradictionDraft === undefined
+      ? 0
+      : (input.contradictionDraft.withheldCount ?? 0) +
+        (input.contradictionDraft.items.length - allowedContradictionItems.length);
+    const contradictionOmissions: string[] = [];
+    if (totalWithheldContradictions > 0) {
+      contradictionOmissions.push(
+        `${totalWithheldContradictions} prior contradiction candidate${totalWithheldContradictions === 1 ? " was" : "s were"} withheld from model input by governance.`
+      );
+    } else if (input.contradictionDraft !== undefined && allowedContradictionItems.length === 0) {
+      contradictionOmissions.push("The prior canonical contradiction dossier contains no candidates.");
+    }
     registerMountedAdvisoryPlaceholderContextPack({
       registry,
       contextPackId: "contradiction-candidate-summary.v1",
@@ -6186,10 +6286,8 @@ function createMountedSourcedInvestigationContextRegistry(input: {
               acceptedGraphMutationAllowed: false,
               publicationAllowed: false
             },
-            items: input.contradictionDraft.items,
-            omissions: input.contradictionDraft.items.length === 0
-              ? ["The prior canonical contradiction dossier contains no candidates."]
-              : []
+            items: allowedContradictionItems,
+            omissions: contradictionOmissions
           },
       safeSummary: input.contradictionDraft === undefined
         ? "No prior contradiction candidates are selected for this report packet."
@@ -6263,6 +6361,8 @@ function groundedMountedSourcedInvestigationOutput(input: {
 
   const evidenceById = new Map(input.evidence.map((binding) => [binding.evidenceId, binding]));
   const timelineItems: TimelineBuilderSourcedTimelineOutput["timelineItems"] = [];
+  const groundedSourcesByItemId = new Map<string, readonly GroundedTimelineCitationSource[]>();
+  const prrEventEvidenceIds = new Map<string, readonly string[]>();
   const datedEvidenceIds = new Set<string>();
   const rangeEvidenceIds = new Set<string>();
   const seenDates = new Set<string>();
@@ -6270,7 +6370,7 @@ function groundedMountedSourcedInvestigationOutput(input: {
   const timelineAssertions = Array.isArray(assertionItems?.assertions) ? assertionItems.assertions.map(plainRecord) : [];
   const graphDates = [...(input.graphContext?.dates ?? [])].sort((left, right) =>
     right.sources.length - left.sources.length || left.date.localeCompare(right.date) || left.stableKey.localeCompare(right.stableKey));
-  for (const { stableKey, date, sources, assertionId, rangeEnd, rangeEndpointRefs, uncertain } of graphDates) {
+  for (const { stableKey, date, sources, assertionId, rangeEnd, rangeEndQuote, rangeEndLocator, rangeEndpointRefs, uncertain } of graphDates) {
     if (seenDates.has(stableKey)) continue;
     const assertion = timelineAssertions.find(row => row?.assertionId === assertionId);
     const primary = typeof assertion?.evidenceId === "string" ? evidenceById.get(assertion.evidenceId) : undefined;
@@ -6290,8 +6390,19 @@ function groundedMountedSourcedInvestigationOutput(input: {
     const contentHashRefs = [...new Set([...direct.map(source => source.contentHash),
       ...(rangeEndpointRefs ? sources.map(source => source.contentHash) : []), ...(citeAssertion ? [primary.contentHash] : [])])];
     seenDates.add(stableKey);
+    const itemId = `timeline_helix_${createHash("sha256").update(stableKey).digest("hex").slice(0, 24)}`;
+    groundedSourcesByItemId.set(itemId, [
+      ...sources.map((source) => ({
+        evidenceId: source.evidenceId,
+        quote: source.quote,
+        locator: source.locator
+      })),
+      ...(rangeEndpointRefs !== undefined && rangeEndQuote !== undefined
+        ? [{ evidenceId: rangeEndpointRefs.end, quote: rangeEndQuote, locator: rangeEndLocator }]
+        : [])
+    ]);
     timelineItems.push({
-      itemId: `timeline_helix_${createHash("sha256").update(stableKey).digest("hex").slice(0, 24)}`,
+      itemId,
       ...(rangeEnd === undefined
         ? { date, precision: date.length === 4 ? "year" : date.length === 7 ? "month" : "day" }
         : { dateRange: { start: date, end: rangeEnd }, precision: "range", rangeEndpointRefs }),
@@ -6300,13 +6411,15 @@ function groundedMountedSourcedInvestigationOutput(input: {
       uncertaintyCategories: uncertain ? ["date-uncertain"] : [],
       uncertaintyNotes: uncertain ? ["The cited source does not establish an exact date."] : [],
       uncertaintySourceRefs: uncertain ? (rangeEndpointRefs ? endpointRefs
-        : repeated.length ? [...evidenceRefs, ...assertionRefs] : evidenceRefs) : []
+        : repeated.length ? [...evidenceRefs, ...assertionRefs] : evidenceRefs) : [],
+      passageCitations: []
     });
     for (const evidenceId of evidenceRefs) datedEvidenceIds.add(evidenceId);
     for (const evidenceId of endpointRefs) rangeEvidenceIds.add(evidenceId);
   }
   appendAcceptedAssertionTimelineItems({
     timelineItems,
+    groundedSourcesByItemId,
     datedEvidenceIds,
     evidenceById,
     events: input.events,
@@ -6315,6 +6428,7 @@ function groundedMountedSourcedInvestigationOutput(input: {
   if (input.associatedPrrRequestId !== undefined) {
     appendPrrTimelineItems({
       timelineItems,
+      prrEventEvidenceIds,
       datedEvidenceIds,
       evidenceById,
       events: input.events,
@@ -6322,7 +6436,30 @@ function groundedMountedSourcedInvestigationOutput(input: {
       associatedPrrRequestId: input.associatedPrrRequestId
     });
   }
-  timelineItems.sort((left, right) =>
+  const assertionEvidenceById = new Map<string, string>();
+  for (const row of timelineAssertions) {
+    if (typeof row?.assertionId === "string" && typeof row?.evidenceId === "string") {
+      assertionEvidenceById.set(row.assertionId, row.evidenceId);
+    }
+  }
+  const groundedTimelineItems = timelineItems.map((item) => {
+    const itemEvidenceIds = new Set<string>([
+      ...item.evidenceRefs,
+      ...(item.rangeEndpointRefs === undefined ? [] : [item.rangeEndpointRefs.start, item.rangeEndpointRefs.end]),
+      ...item.assertionRefs
+        .map((assertionId) => assertionEvidenceById.get(assertionId))
+        .filter((evidenceId): evidenceId is string => evidenceId !== undefined),
+      ...item.prrEventRefs.flatMap((eventId) => prrEventEvidenceIds.get(eventId) ?? [])
+    ]);
+    const groundedSources = groundedSourcesByItemId.get(item.itemId);
+    return {
+      ...item,
+      passageCitations: groundedSources !== undefined
+        ? mountedCorpusPassageCitationsForGroundedSources(input.contextPacks, groundedSources, itemEvidenceIds)
+        : mountedCorpusPassageCitationsForEvidence(input.contextPacks, itemEvidenceIds)
+    };
+  });
+  groundedTimelineItems.sort((left, right) =>
     (left.date ?? left.dateRange?.start ?? "").localeCompare(right.date ?? right.dateRange?.start ?? "") ||
     left.itemId.localeCompare(right.itemId)
   );
@@ -6330,7 +6467,7 @@ function groundedMountedSourcedInvestigationOutput(input: {
     .filter((binding) => !datedEvidenceIds.has(binding.evidenceId) && !rangeEvidenceIds.has(binding.evidenceId))
     .sort((left, right) => left.evidenceId.localeCompare(right.evidenceId));
   return {
-    timelineItems,
+    timelineItems: groundedTimelineItems,
     omissionReasons: omittedEvidence.length === 0
       ? []
       : ["Selected evidence without a complete cited date was omitted."],
@@ -6360,6 +6497,7 @@ function groundedMountedReportPacketInput(input: {
   readonly graphContext?: MountedSpecialistGraphContext | undefined;
   readonly timelineDraft?: MountedTimelineDraftContext | undefined;
   readonly contradictionDraft?: MountedContradictionDraftContext | undefined;
+  readonly withheldEvidenceIds?: ReadonlySet<string> | undefined;
 }) {
   const selectedEvidence = new Map(input.evidence.map((binding) => [binding.evidenceId, binding] as const));
   const graphPack = exactResolvedContextPack(input.contextPacks, "accepted-graph-projection.v1");
@@ -6469,6 +6607,16 @@ function groundedMountedReportPacketInput(input: {
       sourceRefs: Object.freeze(sourceRefs.filter((ref): ref is string => ref !== undefined))
     }));
   }
+  const corpusPassages = corpusPassagesFromPacks(input.contextPacks);
+  const reportAllowedEvidenceIds = new Set(
+    input.evidence
+      .map((binding) => binding.evidenceId)
+      .filter((evidenceId) => !(input.withheldEvidenceIds?.has(evidenceId) ?? false))
+  );
+  const corpusPassageCitations = mountedCorpusPassageCitationsForEvidence(
+    input.contextPacks,
+    reportAllowedEvidenceIds
+  );
   return Object.freeze({
     runId: input.runId,
     taskId: input.taskId,
@@ -6487,7 +6635,10 @@ function groundedMountedReportPacketInput(input: {
       sourceRefs: Object.freeze([assertion.assertionId])
     }))),
     uncertaintyNotes: Object.freeze(uncertaintyNotes),
-    contradictionCandidates: Object.freeze(contradictionCandidates)
+    contradictionCandidates: Object.freeze(contradictionCandidates),
+    ...(corpusPassages === undefined ? {} : { corpusPassages }),
+    ...(corpusPassageCitations.length === 0 ? {} : { corpusPassageCitations }),
+    ...(input.withheldEvidenceIds === undefined ? {} : { withheldEvidenceIds: input.withheldEvidenceIds })
   });
 }
 
@@ -6623,6 +6774,7 @@ function groundedMountedContradictionCandidates(input: {
 
 function appendAcceptedAssertionTimelineItems(input: {
   readonly timelineItems: TimelineBuilderSourcedTimelineOutput["timelineItems"];
+  readonly groundedSourcesByItemId: Map<string, readonly GroundedTimelineCitationSource[]>;
   readonly datedEvidenceIds: Set<string>;
   readonly evidenceById: ReadonlyMap<string, EvidenceBinding>;
   readonly events: readonly KnowledgeEvent[];
@@ -6666,6 +6818,14 @@ function appendAcceptedAssertionTimelineItems(input: {
       throw mountedConflict("Accepted assertion timeline identities are ambiguous.");
     }
     itemIds.add(itemId);
+    const grounding = plainRecord(plainRecord(proposed.payload)?.grounding);
+    if (typeof grounding?.quote === "string" && grounding.quote.trim().length > 0) {
+      input.groundedSourcesByItemId.set(itemId, [{
+        evidenceId,
+        quote: grounding.quote,
+        locator: grounding.locator
+      }]);
+    }
     const directEvidenceRefs = input.datedEvidenceIds.has(evidenceId) ? [] : [evidenceId];
     input.timelineItems.push({
       itemId,
@@ -6678,7 +6838,8 @@ function appendAcceptedAssertionTimelineItems(input: {
       summary: `Ledger history includes human review event ${accepted.id} for assertion ${assertionId}.`,
       uncertaintyCategories: [],
       uncertaintyNotes: [],
-      uncertaintySourceRefs: []
+      uncertaintySourceRefs: [],
+      passageCitations: []
     });
     if (directEvidenceRefs.length !== 0) input.datedEvidenceIds.add(evidenceId);
   }
@@ -6686,6 +6847,7 @@ function appendAcceptedAssertionTimelineItems(input: {
 
 function appendPrrTimelineItems(input: {
   readonly timelineItems: TimelineBuilderSourcedTimelineOutput["timelineItems"];
+  readonly prrEventEvidenceIds: Map<string, readonly string[]>;
   readonly datedEvidenceIds: Set<string>;
   readonly evidenceById: ReadonlyMap<string, EvidenceBinding>;
   readonly events: readonly KnowledgeEvent[];
@@ -6750,6 +6912,7 @@ function appendPrrTimelineItems(input: {
       throw mountedConflict("Associated PRR event does not match its exact ledger evidence binding.");
     }
     const evidenceIds = refs.map((ref) => ref.evidenceId).sort();
+    input.prrEventEvidenceIds.set(sourceEventId, evidenceIds);
     const directEvidenceIds = evidenceIds.filter((evidenceId) =>
       !input.datedEvidenceIds.has(evidenceId)
     );
@@ -6769,7 +6932,8 @@ function appendPrrTimelineItems(input: {
       summary: `PRR event ${sourceEventId} (${type}) occurred.`,
       uncertaintyCategories: [],
       uncertaintyNotes: [],
-      uncertaintySourceRefs: []
+      uncertaintySourceRefs: [],
+      passageCitations: []
     });
     for (const evidenceId of directEvidenceIds) input.datedEvidenceIds.add(evidenceId);
   }
@@ -7145,6 +7309,7 @@ function createMountedEvidenceTriageContextRegistry(input: {
   readonly handle?: Pick<LocalRuntimeHandle, "mountedWorkspace">;
   readonly restrictionCache?: MountedModelInputRestrictionCache;
   readonly contextBuildSnapshot?: MountedContextBuildReadSnapshot | undefined;
+  readonly narrativeRestriction?: MountedModelInputRestriction | undefined;
   readonly preparedSourceSegments?: Set<string>;
 }) {
   const registry = createContextPackRegistry();
@@ -7154,6 +7319,7 @@ function createMountedEvidenceTriageContextRegistry(input: {
       ? Promise.resolve(input.contextBuildSnapshot.restriction)
       : mountedModelInputRestriction(input.handle ?? {}, input.events, input.evidence.map((binding) => binding.evidenceId), input.restrictionCache))
     : Promise.resolve(undefined);
+  const effectiveNarrativeRestriction = async () => (await restriction()) ?? input.narrativeRestriction;
   const governance = input.contextBuildSnapshot?.events === input.events
     ? input.contextBuildSnapshot.governance
     : buildGovernanceProjection(input.events);
@@ -7486,7 +7652,7 @@ function createMountedEvidenceTriageContextRegistry(input: {
                 tag: tag.tag, source: tag.source, state: tag.status, confidence: tag.confidence, eventId: tag.eventId
               }))),
             ...(await (async () => {
-              const activeRestriction = await restriction();
+              const activeRestriction = await effectiveNarrativeRestriction();
               if (input.graphConfigured) {
                 const graphFinding = input.graphFindings?.get(evidenceId);
                 if (graphFinding === undefined) return {};
@@ -7501,7 +7667,7 @@ function createMountedEvidenceTriageContextRegistry(input: {
                 safeNarrative: activeRestriction?.isWithheldEvidence(evidenceId)
                   ? withheldModelInputText(evidenceId)
                   : await mountedEvidencePassageText(
-                    input.authority, binding.contentHash, binding.evidenceId, input.modelInput === true, activeRestriction, input.preparedSourceSegments
+                    input.authority, binding.contentHash, binding.evidenceId, input.modelInput === true || activeRestriction !== undefined, activeRestriction, input.preparedSourceSegments
                   )
               };
             })())
@@ -8067,15 +8233,19 @@ function revalidatingMountedLedger(
     readonly preparedEvents: readonly KnowledgeEvent[];
     readonly preparedPassages?: readonly string[];
     readonly restrictionCache?: MountedModelInputRestrictionCache;
+    readonly preparedRestriction?: MountedModelInputRestriction;
+    readonly enforceOnFinalOutput?: boolean;
     readonly assertContextCurrent?: (currentEvents: readonly KnowledgeEvent[]) => void | Promise<void>;
   }
 ): EventLedger {
   const ledger = handle.ledger;
   const preparedRestriction = modelInputFence === undefined
     ? undefined
-    : mountedModelInputRestriction(
-      handle, modelInputFence.preparedEvents, modelInputFence.evidenceIds, modelInputFence.restrictionCache
-    );
+    : modelInputFence.preparedRestriction !== undefined
+      ? Promise.resolve(modelInputFence.preparedRestriction)
+      : mountedModelInputRestriction(
+        handle, modelInputFence.preparedEvents, modelInputFence.evidenceIds, modelInputFence.restrictionCache
+      );
   return Object.freeze({
     async append(event: AppendableKnowledgeEvent, options?: AppendOptions) {
       const performAppend = async () => {
@@ -8089,8 +8259,13 @@ function revalidatingMountedLedger(
               taskFence.allowedTaskStatuses,
               taskFence.allowedRunStates
             );
-        if (modelInputFence !== undefined && preparedRestriction !== undefined &&
-          event.type === "agent.model-invocation.requested") {
+        const enforceModelInputFence = modelInputFence !== undefined && preparedRestriction !== undefined && (
+          event.type === "agent.model-invocation.requested" ||
+          (modelInputFence.enforceOnFinalOutput === true &&
+            event.type === "agent.specialist-run.step.recorded" &&
+            event.payload.stepKind === "final-output")
+        );
+        if (enforceModelInputFence) {
           const prepared = await preparedRestriction;
           const currentEvents = fenceEvents ?? await ledger.readAll();
           const current = await mountedModelInputRestriction(
@@ -8652,6 +8827,150 @@ function mountedAdvisorySummaryIds(
   return Object.freeze((ids as string[]).sort());
 }
 
+interface GroundedTimelineCitationSource {
+  readonly evidenceId: string;
+  readonly quote?: string | undefined;
+  readonly locator?: unknown;
+}
+
+function corpusLocatorScore(passageLocator: string | undefined, sourceLocator: unknown): number {
+  if (passageLocator === undefined || sourceLocator === undefined) return 0;
+  const serialized = JSON.stringify(sourceLocator);
+  if (passageLocator === serialized) return 2;
+  try {
+    const parsedPassage = plainRecord(JSON.parse(passageLocator));
+    const parsedSource = plainRecord(sourceLocator);
+    if (parsedPassage === undefined || parsedSource === undefined) return 0;
+    if (parsedPassage.kind !== parsedSource.kind) return 0;
+    if (typeof parsedPassage.page === "number" && parsedPassage.page === parsedSource.page) return 1;
+    if (typeof parsedPassage.sheet === "string" && parsedPassage.sheet === parsedSource.sheet) return 1;
+    if (
+      typeof parsedPassage.start === "number" &&
+      typeof parsedPassage.end === "number" &&
+      typeof parsedSource.start === "number" &&
+      typeof parsedSource.end === "number" &&
+      parsedPassage.start < parsedSource.end &&
+      parsedSource.start < parsedPassage.end
+    ) {
+      return 1;
+    }
+  } catch {
+    return 0;
+  }
+  return 0;
+}
+
+function sentenceSpansInPassage(text: string): Array<{ readonly start: number; readonly end: number; readonly quote: string }> {
+  const spans: Array<{ readonly start: number; readonly end: number; readonly quote: string }> = [];
+  const pattern = /(?<=[.!?])\s+/g;
+  let cursor = 0;
+  for (const match of text.matchAll(pattern)) {
+    const rawEnd = match.index ?? text.length;
+    const raw = text.slice(cursor, rawEnd);
+    const leadingWhitespace = raw.length - raw.trimStart().length;
+    const trimmed = raw.trim();
+    if (trimmed.length > 0) {
+      const start = cursor + leadingWhitespace;
+      spans.push({ start, end: start + trimmed.length, quote: trimmed });
+    }
+    cursor = rawEnd + match[0].length;
+  }
+  if (cursor < text.length) {
+    const raw = text.slice(cursor);
+    const leadingWhitespace = raw.length - raw.trimStart().length;
+    const trimmed = raw.trim();
+    if (trimmed.length > 0) {
+      const start = cursor + leadingWhitespace;
+      spans.push({ start, end: start + trimmed.length, quote: trimmed });
+    }
+  }
+  return spans;
+}
+
+function mountedCorpusPassageCitationsForGroundedSources(
+  contextPacks: readonly VerifiedResolvedContextPack[],
+  sources: readonly GroundedTimelineCitationSource[],
+  allowedEvidenceIds: ReadonlySet<string>,
+  maxCitations = 4
+): Array<{ readonly passageId: string; readonly quote: string; readonly startUtf16?: number }> {
+  const corpus = corpusPassagesFromPacks(contextPacks);
+  if (corpus?.status !== "bound") return [];
+  const citations: Array<{ readonly passageId: string; readonly quote: string; readonly startUtf16?: number }> = [];
+  const seenKeys = new Set<string>();
+  for (const source of sources) {
+    if (citations.length >= maxCitations) break;
+    if (!allowedEvidenceIds.has(source.evidenceId)) continue;
+    const trimmedQuote = source.quote?.trim();
+    if (trimmedQuote === undefined || trimmedQuote.length === 0) continue;
+    const rankedPassages = corpus.passages
+      .map((passage, index) => ({
+        passage,
+        index,
+        score: corpusLocatorScore(passage.locator, source.locator)
+      }))
+      .filter(({ passage }) => passage.evidenceId === source.evidenceId)
+      .sort((left, right) => right.score - left.score || left.index - right.index);
+    for (const { passage } of rankedPassages) {
+      const matchIndex = passage.text.indexOf(trimmedQuote);
+      if (matchIndex < 0) continue;
+      const matchEnd = matchIndex + trimmedQuote.length;
+      const enclosingSentence = sentenceSpansInPassage(passage.text).find(
+        (span) => span.start <= matchIndex && span.end >= matchEnd
+      );
+      const candidates = [
+        ...(enclosingSentence === undefined
+          ? []
+          : [{ passageId: passage.passageId, quote: enclosingSentence.quote, startUtf16: enclosingSentence.start }]),
+        { passageId: passage.passageId, quote: trimmedQuote, startUtf16: matchIndex }
+      ];
+      let matched = false;
+      for (const candidate of candidates) {
+        if (candidate.quote.length === 0 || candidate.quote.length > 2_000 || !isAgentSecretSafeText(candidate.quote)) {
+          continue;
+        }
+        const key = `${candidate.passageId}\0${candidate.startUtf16}\0${candidate.quote}`;
+        if (seenKeys.has(key)) {
+          matched = true;
+          break;
+        }
+        if (verifyCorpusPassageCitations([candidate], corpus).citations.length !== 1) continue;
+        citations.push(candidate);
+        seenKeys.add(key);
+        matched = true;
+        break;
+      }
+      if (matched) break;
+    }
+  }
+  return citations;
+}
+
+function mountedCorpusPassageCitationsForEvidence(
+  contextPacks: readonly VerifiedResolvedContextPack[],
+  evidenceIds?: ReadonlySet<string>,
+  maxCitations = 4
+): Array<{ readonly passageId: string; readonly quote: string }> {
+  const corpus = corpusPassagesFromPacks(contextPacks);
+  if (corpus?.status !== "bound") return [];
+  const citedEvidenceIds = new Set<string>();
+  const citations: Array<{ readonly passageId: string; readonly quote: string }> = [];
+  for (const passage of corpus.passages) {
+    if (citations.length >= maxCitations) break;
+    if (evidenceIds !== undefined && !evidenceIds.has(passage.evidenceId)) continue;
+    if (citedEvidenceIds.has(passage.evidenceId)) continue;
+    const sentences = passage.text.split(/(?<=[.!?])\s+/).map((sentence) => sentence.trim());
+    for (const quote of [...sentences, passage.text.slice(0, 160).trim(), passage.text]) {
+      if (quote.length === 0 || quote.length > 2_000 || !isAgentSecretSafeText(quote)) continue;
+      const candidate = { passageId: passage.passageId, quote };
+      if (verifyCorpusPassageCitations([candidate], corpus).citations.length !== 1) continue;
+      citations.push(candidate);
+      citedEvidenceIds.add(passage.evidenceId);
+      break;
+    }
+  }
+  return citations;
+}
+
 function mountedPrrNegotiationOutput(
   input: RunMountedAdvisoryTaskInput,
   contextPacks: readonly VerifiedResolvedContextPack[]
@@ -8682,7 +9001,8 @@ function mountedPrrNegotiationOutput(
       tradeoff: "No production format is selected on this local advisory.",
       citedRuleRefs: [citedRuleRef]
     },
-    rounds: []
+    rounds: [],
+    passageCitations: mountedCorpusPassageCitationsForEvidence(contextPacks)
   });
 }
 

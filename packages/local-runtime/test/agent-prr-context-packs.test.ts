@@ -504,6 +504,8 @@ function fixturePayload(contextPackId: string): AgentContextPackJsonValue {
   switch (contextPackId) {
     case "evidence-summary.v1":
       return { items: [{ evidenceId: "ev_imported_001", ingestionEventId: "evt_ingested_001", contentHash: safeHash, occurrenceIds: ["occurrence_001"], parseJobs: [], governanceTags: [], safeNarrative: "Verified evidence is available." }] };
+    case "corpus-passages.v1":
+      return { schemaVersion: "corpus-passages.v1", trust: "untrusted-source-text", status: "unbound", bm25: "unbound", queryPlan: { queries: [], seedEntityCount: 0, seedGapCount: 0 }, passages: [], omitted: { budget: 0, duplicate: 0, restricted: 0 } };
     case "governance-locks.v1":
       return { items: { activeLocks: [{ lockId: "lock_001", lockKind: "review", safeReason: "Review required.", activatedBy: "agent_001", activatedAt: now(), relatedEventIds: ["evt_lock_001"], projectionEventIds: ["evt_lock_001"] }], governanceRestrictions: [] } };
     case "agent-memory-summary.v1":

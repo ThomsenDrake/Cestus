@@ -657,8 +657,19 @@ export function planCorpusQueries(
 ): CorpusQueryPlan {
   const evidence = record(packs.find((pack) => pack.ref.contextPackId === "evidence-summary.v1")?.payload);
   const graph = record(record(packs.find((pack) => pack.ref.contextPackId === "accepted-graph-projection.v1")?.payload)?.items);
+  const prrReadModel = record(packs.find((pack) => pack.ref.contextPackId === "prr-read-model.v1")?.payload);
   const narratives = arrayOf(evidence?.items).map((item) => stringOf(record(item)?.safeNarrative));
   const statements = arrayOf(graph?.assertions).map((item) => stringOf(record(item)?.safeStatement));
+  const prrAgencyName = stringOf(record(prrReadModel?.lifecycle)?.agencyName).trim();
+  const prrSubjects = [
+    ...arrayOf(prrReadModel?.correspondenceHistory).map((item) => stringOf(record(item)?.subject)),
+    ...arrayOf(record(prrReadModel?.correspondence)?.inbound).map((item) => stringOf(record(item)?.subject)),
+    ...arrayOf(record(prrReadModel?.correspondence)?.outbound).map((item) => stringOf(record(item)?.subject))
+  ].map((subject) => subject.trim()).filter((subject) => subject.length > 0 && isSafeSeedText(subject));
+  const prrSeedTexts = [
+    ...(prrAgencyName.length >= 3 && prrAgencyName.length <= 120 && isSafeSeedText(prrAgencyName) ? [prrAgencyName] : []),
+    ...prrSubjects
+  ];
   const entities = arrayOf(graph?.entities).map((item) => ({
     entityId: stringOf(record(item)?.entityId),
     label: stringOf(record(item)?.safeLabel)
@@ -676,12 +687,12 @@ export function planCorpusQueries(
     .filter((value): value is string => typeof value === "string")
     .map((value) => value.trim())
     .filter((value) => value.length > 0 && !opaqueScopeIdPattern.test(value) && isSafeSeedText(value));
-  const taskQueries = taskSeedTexts.map(topicQueryFromText).filter((value) => value.length > 0);
+  const taskQueries = [...taskSeedTexts, ...prrSeedTexts].map(topicQueryFromText).filter((value) => value.length > 0);
   const labelSeeds = evidenceLabelEntries(seeds?.evidenceLabels)
     .map(({ evidenceId, label }) => labelQueryFromFilename(label, evidenceId));
   const labelIdentifiers = labelSeeds.flatMap((seed) => seed.identifiers);
   const labelQueries = labelSeeds.map((seed) => seed.phrase).filter((phrase) => phrase.length > 0);
-  const sourceText = [...narratives, ...statements, ...entityNames, ...taskSeedTexts];
+  const sourceText = [...narratives, ...statements, ...entityNames, ...taskSeedTexts, ...prrSeedTexts];
   const gapKinds = sourceText.flatMap((text) => [...text.matchAll(gapKindPattern)].map((match) => match[1]!));
   if (narratives.some((text) => /no grounded date/i.test(text))) gapKinds.push("missing-grounded-date");
   const identifiers = [...sourceText.flatMap(identifiersIn), ...labelIdentifiers];
@@ -836,7 +847,7 @@ export function verifyCorpusClaims(
   return Object.freeze({ claims: Object.freeze(verified), droppedClaimCount: claims.length - verified.length });
 }
 
-export interface VerifiedContradictionPassageCitation {
+export interface VerifiedCorpusPassageCitation {
   readonly passageId: string;
   readonly evidenceId: string;
   readonly contentHash: `sha256:${string}`;
@@ -845,12 +856,21 @@ export interface VerifiedContradictionPassageCitation {
   readonly endUtf16: number;
 }
 
-export interface VerifiedContradictionPassageCitations {
-  readonly citations: readonly VerifiedContradictionPassageCitation[];
+export interface VerifiedCorpusPassageCitations {
+  readonly citations: readonly VerifiedCorpusPassageCitation[];
   readonly droppedCitationCount: number;
 }
 
-export function verifyContradictionPassageCitations(
+export interface CorpusCitationAudit {
+  readonly offeredPassageCount: number;
+  readonly citedPassageCount: number;
+  readonly droppedCitationCount: number;
+}
+
+export type VerifiedContradictionPassageCitation = VerifiedCorpusPassageCitation;
+export type VerifiedContradictionPassageCitations = VerifiedCorpusPassageCitations;
+
+export function verifyCorpusPassageCitations(
   citations: readonly {
     readonly passageId: string;
     readonly quote: string;
@@ -858,8 +878,8 @@ export function verifyContradictionPassageCitations(
   }[],
   corpus: CorpusPassagesPayload | undefined,
   allowedEvidence?: ReadonlyMap<string, `sha256:${string}`>
-): VerifiedContradictionPassageCitations {
-  const verified: VerifiedContradictionPassageCitation[] = [];
+): VerifiedCorpusPassageCitations {
+  const verified: VerifiedCorpusPassageCitation[] = [];
   const seen = new Set<string>();
   for (const citation of citations) {
     const passage = corpus?.status === "bound"
@@ -897,6 +917,18 @@ export function verifyContradictionPassageCitations(
   });
 }
 
+export function verifyContradictionPassageCitations(
+  citations: readonly {
+    readonly passageId: string;
+    readonly quote: string;
+    readonly startUtf16?: number | undefined;
+  }[],
+  corpus: CorpusPassagesPayload | undefined,
+  allowedEvidence?: ReadonlyMap<string, `sha256:${string}`>
+): VerifiedContradictionPassageCitations {
+  return verifyCorpusPassageCitations(citations, corpus, allowedEvidence);
+}
+
 function unboundCorpusPayload(): CorpusPassagesPayload {
   return {
     schemaVersion: "corpus-passages.v1",
@@ -929,7 +961,12 @@ async function readCorpusPassages(
   source: CorpusPassagesSource,
   querySeeds?: CorpusQuerySeeds
 ): Promise<{ readonly payload: CorpusPassagesPayload; readonly sourceEventIds: readonly string[] }> {
-  const packs = await Promise.all(["evidence-summary.v1", "accepted-graph-projection.v1"].map(async (contextPackId) =>
+  const seedPackIds = [
+    "evidence-summary.v1",
+    ...(registry.getDescriptor("accepted-graph-projection.v1") === undefined ? [] : ["accepted-graph-projection.v1"]),
+    ...(registry.getDescriptor("prr-read-model.v1") === undefined ? [] : ["prr-read-model.v1"])
+  ];
+  const packs = await Promise.all(seedPackIds.map(async (contextPackId) =>
     await registry.buildResolved(contextPackId)
   ));
   const scope = new Map<string, string>();

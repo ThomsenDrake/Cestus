@@ -341,7 +341,7 @@ describe("production specialist prompt registrations", () => {
         ? `${baseInstruction}\n${material.corpusPassages.claimGuidance}`
         : baseInstruction;
       expect(material.corpusPassages === undefined).toBe(
-        registration.runType !== "investigation-planner" && registration.runType !== "contradiction-finder"
+        registration.runType === "evidence-triage"
       );
       expect(extractRenderedOutputInstruction(artifact.text)).toBe(instruction);
       expect(artifact.text.trimEnd().endsWith(instruction)).toBe(true);

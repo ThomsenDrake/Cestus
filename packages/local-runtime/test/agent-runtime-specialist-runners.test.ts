@@ -26,6 +26,7 @@ import {
   type InvestigativeEvidenceRow,
   type InvestigativeSelectionManifestBody
 } from "../../agent/src/investigative-context-packs.js";
+import { registerCorpusPassagesContextPack } from "../../agent/src/investigative-specialist-tools.js";
 import {
   registerOperationalContextPackBuilders,
   type OperationalContextPackProvider
@@ -6757,7 +6758,7 @@ describe("untrusted specialist runner", () => {
     });
 
     expect(invocations).toBe(1);
-    expect(store.putCount()).toBe(8);
+    expect(store.putCount()).toBe(9);
     expect(result.preparation?.preparation).toMatchObject({
       taskId: "task_timeline_runtime",
       attemptId: "attempt_timeline_runtime",
@@ -7965,6 +7966,7 @@ function mountedPrrNegotiationContextPacks(input: {
     "jurisdiction-pack-summary.v1",
     "governance-locks.v1",
     "evidence-summary.v1",
+    "corpus-passages.v1",
     "agent-memory-summary.v1",
     "task-run-history.v1",
     "workspace-runtime-status.v1"
@@ -8092,6 +8094,8 @@ function mountedPrrContextPayload(
       return { items: { activeLocks: [], governanceRestrictions: [] } };
     case "evidence-summary.v1":
       return { items: [] };
+    case "corpus-passages.v1":
+      return { schemaVersion: "corpus-passages.v1", trust: "untrusted-source-text", status: "unbound", bm25: "unbound", queryPlan: { queries: [], seedEntityCount: 0, seedGapCount: 0 }, passages: [], omitted: { budget: 0, duplicate: 0, restricted: 0 } };
     case "agent-memory-summary.v1":
       return {
         memory: {
@@ -8626,6 +8630,7 @@ async function sourcedRunnerAuthority(dispatch: {
     investigationId
   }));
   registerOperationalContextPackBuilders(registry, sourcedOperationalProvider(options.workspaceId));
+  registerCorpusPassagesContextPack(registry, { generatedAt: sourcedNow });
   const scope = { kind: "investigation" as const, refs: [investigationId] };
   const resolvedContextPacks = await Promise.all(
     productionSpecialistPromptRegistrationFor("timeline-builder").contextRequirements

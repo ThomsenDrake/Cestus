@@ -143,7 +143,8 @@ const canonicalProductionPromptTemplateMaterial: CanonicalProductionPromptTempla
         }],
         impasse: false,
         enforcementOptions: [],
-        oversightOffices: []
+        oversightOffices: [],
+        passageCitations: []
       },
       guidance: [
         "Use exact cited rule refs from the verified jurisdiction pack. Each citedRuleRefs entry copies a string already present there: either a canonical ref or jurisdiction-rule:<packId>@<version>:<ruleId>. Leave citedRuleRefs empty rather than inventing a rule id or copying citation prose.",
@@ -155,11 +156,12 @@ const canonicalProductionPromptTemplateMaterial: CanonicalProductionPromptTempla
         "oversightOffices items, when present, are objects {\"officeId\":\"office_context_001\",\"name\":\"string\",\"contactByAgent\":false}. contactByAgent is the literal false. Use [] when none.",
         "feeOptions items, when present, are objects {\"optionId\":\"feeopt_context_001\",\"recommendation\":\"<one of native-electronic, native-trough, two-stage-header-log, staged-series, inspect-before-copying, paper-schedule>\",\"tradeoff\":\"string\",\"citedRuleRefs\":[]}. optionId uses the feeopt_ prefix. recommendation is one of those six codes. Use [] when none. Do not emit feeOptions as plain strings.",
         "feeOrStallingSignals is an array of plain strings. Do not emit objects.",
-        "jurisdictionRefs must be non-empty. Copy the marker field only. Do not invent a marker. A canonical ref matches ^[A-Za-z][A-Za-z0-9._:-]{2,199}$, contains at least one _, :, or ., and contains no @. A pack@version string is not that marker. deadlineRefs must be non-empty. Copy a deadline-kind rule's full jurisdiction-rule:<packId>@<version>:<ruleId> string, or that rule's ruleRef, from the verified pack. A bare rule id is not enough. Replace the skeleton jurisdictionRefs and deadlineRefs; they only show the field shape. Keep narrowingOptions, feeOptions, deadlineNotes, feeOrStallingSignals, unresolvedQuestions, and legalPressureNotes advisory.",
+        "jurisdictionRefs must be non-empty. Copy the marker field only. Do not invent a marker. A canonical ref matches ^[A-Za-z][A-Za-z0-9._:-]{2,199}$, contains at least one _, :, or ., and contains no @. Never put hyphen-only tracking/request numbers or prose codes (like PRR-123 or FOIA-2025-01) in identifier arrays. A pack@version string is not that marker. deadlineRefs must be non-empty. Copy a deadline-kind rule's full jurisdiction-rule:<packId>@<version>:<ruleId> string, or that rule's ruleRef, from the verified pack. A bare rule id is not enough. Replace the skeleton jurisdictionRefs and deadlineRefs; they only show the field shape. Keep narrowingOptions, feeOptions, deadlineNotes, feeOrStallingSignals, unresolvedQuestions, and legalPressureNotes advisory.",
         "jurisdictionRefs must copy the marker field only. The marker field contains an underscore. Each jurisdictionRefs entry must be one complete string copied character-for-character from the verified context (the marker field). Do not shorten, split, paraphrase, or reconstruct it. Do not copy the jurisdiction place name and do not copy packName. A context pack id, including a name ending in .v1, is not a jurisdiction ref. Do not copy it.",
         "Legal-pressure material is advisory review content for a human reviewer. Keep narrative fields as plain review notes without appending authority disclaimers or negated lists, and use full, entire, or unredacted instead of complete, completed, completion, or recorded when referring to an entire record set.",
         "rounds entries are objects {\"correspondenceId\":\"corr_context_001\",\"posture\":\"request\",\"evidenceRefs\":[]}. correspondenceId uses the corr_ prefix. posture is exactly one of request, acknowledgment, vague-delay, fee-quote, narrowing-offer, exemption-claim, precondition, refusal, production, contractor-deflection, device-denial, format-pivot, deadline-extension, clarification. evidenceRefs are canonical refs. Replace the skeleton round; it only shows the fields. Use [] when the file has no verified round.",
-        "Array defaults: citedRuleRefs, deadlineNotes, narrowingOptions, feeOptions, feeOrStallingSignals, unresolvedQuestions, legalPressureNotes, rounds, enforcementOptions, and oversightOffices may be [] when no grounded context supports entries. jurisdictionRefs and deadlineRefs stay non-empty."
+        "passageCitations items, when present, are objects {\"passageId\":\"string\",\"quote\":\"string\"} (add startUtf16 only to pick among repeated quotes). When Corpus passage blocks are offered and support a fee, correspondence, or deadline point, copy each passageId character-for-character from a Corpus passage block and copy quote verbatim from that passage text, as a short span that occurs exactly once in it. Any citation whose passageId is not offered or whose quote does not match the passage text is dropped and counted for the reviewer. Use [] when no Corpus passage block is cited.",
+        "Array defaults: citedRuleRefs, deadlineNotes, narrowingOptions, feeOptions, feeOrStallingSignals, unresolvedQuestions, legalPressureNotes, rounds, enforcementOptions, oversightOffices, and passageCitations may be [] when no grounded context supports entries. jurisdictionRefs and deadlineRefs stay non-empty."
       ]
     }),
     "evidence-triage": outputInstruction({
@@ -200,19 +202,21 @@ const canonicalProductionPromptTemplateMaterial: CanonicalProductionPromptTempla
           summary: "Sourced timeline item is ready for review.",
           uncertaintyCategories: [],
           uncertaintyNotes: [],
-          uncertaintySourceRefs: []
+          uncertaintySourceRefs: [],
+          passageCitations: []
         }],
         omissionReasons: [],
         omittedSources: [],
         unresolvedPrompts: []
       },
       guidance: [
-        "timelineItems object shape requires itemId, date or dateRange, precision, evidenceRefs, assertionRefs, prrEventRefs, contentHashRefs, summary, uncertaintyCategories, uncertaintyNotes, and uncertaintySourceRefs.",
+        "timelineItems object shape requires itemId, date or dateRange, precision, evidenceRefs, assertionRefs, prrEventRefs, contentHashRefs, summary, uncertaintyCategories, uncertaintyNotes, uncertaintySourceRefs, and optional passageCitations.",
         "dateRange is an object {\"start\":\"<normalized date>\",\"end\":\"<normalized date>\"}, not a string. start and end use the same year, year-month, or year-month-day form as date, start is not after end, and precision is \"range\". A non-range item sets date and omits dateRange. Each item includes exactly one of date or dateRange.",
-        "Identifier patterns: itemId timeline_...; refs must be canonical identifiers or sha256 hashes.",
+        "Identifier patterns: itemId timeline_...; every canonical ref must contain '_', ':', or '.' (or be a sha256:<64 lowercase hex> hash) and never a hyphen-only tracking/request number or prose code (like PRR-123 or FOIA-2025-01).",
         "Precision enum choices: year, month, day, range, unknown. Uncertainty enum choices: date-uncertain, source-conflict, incomplete-source, inference-required.",
         "Every item must cite at least one exact source and all contentHashRefs must come from those verified sources. Uncertainty must cite the exact item sources it qualifies.",
-        "Keep every narrative field neutral and source-descriptive. Do not put assertion or claim acceptance, rejection, contestation, supersession, relinking, or finalization language in model-authored prose; the handoff renders the human-review step deterministically.",
+        "passageCitations items, when present, are objects {\"passageId\":\"string\",\"quote\":\"string\"} (add startUtf16 only to pick among repeated quotes). When Corpus passage blocks are offered for a cited evidence item, copy each passageId character-for-character from a Corpus passage block and copy quote verbatim from that passage text, as a short span that occurs exactly once in it. Any citation whose passageId is not offered or whose quote does not match the passage text is dropped and counted for the reviewer. Use [] when no Corpus passage block is cited.",
+        "Keep every narrative field (summary, uncertaintyNotes, omissionReasons, omittedSources[].reason, unresolvedPrompts) as plain source-descriptive notes for a human reviewer, without appending authority disclaimers, negated comma lists, or before/not clauses ending in accepted, resolved, or authorized. Omit words such as accepted, rejected, contested, superseded, relinked, finalized, published, resolved, authorized, cleared, sent, or filed from narrative fields, and use full, entire, or unredacted instead of complete, completed, completion, or recorded when referring to an entire record set.",
         "omittedSources entries require sourceRef and reason. sourceRef must be an evidence id copied from the verified evidence summaries. A context pack id, including any id ending in .v1, is not an evidence id. When every verified evidence item is already cited in timelineItems, omittedSources is []. omissionReasons is an array of strings, never objects. Use [] for timelineItems, omissionReasons, omittedSources, or unresolvedPrompts when verified context does not support grounded entries."
       ]
     }),
@@ -301,11 +305,13 @@ const canonicalProductionPromptTemplateMaterial: CanonicalProductionPromptTempla
         sensitiveOptInRequirements: [],
         legalReviewFlags: [],
         exportPublicationApprovalRefs: [],
-        packetSummary: "Draft report packet is ready for human review."
+        packetSummary: "Draft report packet is ready for human review.",
+        passageCitations: []
       },
       guidance: [
-        "reportPacketId pattern: packet_.... Evidence arrays use ev_... identifiers. outlineRefs, draftSectionRefs, citationMapRefs, governancePolicyRefs, and exportPublicationApprovalRefs are canonical identifiers or sha256 hashes, or []. A context pack id and the word quarantine are not those refs.",
-        "packetSummary must describe a draft for review only and must not claim export, publication, acceptance, or legal escalation.",
+        "reportPacketId pattern: packet_.... Evidence arrays use ev_... identifiers. outlineRefs, draftSectionRefs, citationMapRefs, governancePolicyRefs, and exportPublicationApprovalRefs must be canonical identifiers containing '_', ':', or '.' (or sha256:<64 lowercase hex> hashes), or [], and never hyphen-only tracking/request numbers or prose codes (like PRR-123 or FOIA-2025-01). A context pack id and the word quarantine are not those refs.",
+        "Keep packetSummary, sensitiveOptInRequirements, and legalReviewFlags as plain draft review notes for a human reviewer, without appending authority disclaimers, negated lists, or before/not clauses ending in accepted, resolved, or authorized. Omit words such as exported, published, accepted, resolved, authorized, cleared, sent, or filed from narrative fields, and use full, entire, or unredacted instead of complete, completed, completion, or recorded when referring to an entire record set.",
+        "passageCitations items, when present, are objects {\"passageId\":\"string\",\"quote\":\"string\"} (add startUtf16 only to pick among repeated quotes). When Corpus passage blocks are offered for included evidence, copy each passageId character-for-character from a Corpus passage block and copy quote verbatim from that passage text, as a short span that occurs exactly once in it. Any citation whose passageId is not offered or whose quote does not match the passage text is dropped and counted for the reviewer. Use [] when no Corpus passage block is cited.",
         "Use [] for arrays when verified context does not support grounded entries."
       ]
     })
@@ -1265,10 +1271,15 @@ function canonicalRegisteredRendererMaterial(
   const expandedPayloadLimits =
     registration.runType === "investigation-planner" ||
     registration.runType === "prr-negotiation" ||
-    registration.runType === "contradiction-finder";
+    registration.runType === "contradiction-finder" ||
+    registration.runType === "timeline-builder" ||
+    registration.runType === "report-builder";
   const usesCorpusPassages =
     registration.runType === "investigation-planner" ||
-    registration.runType === "contradiction-finder";
+    registration.runType === "contradiction-finder" ||
+    registration.runType === "timeline-builder" ||
+    registration.runType === "report-builder" ||
+    registration.runType === "prr-negotiation";
   return Object.freeze({
     version: 1,
     registration: Object.freeze({ ...registration }),
@@ -1296,7 +1307,7 @@ function canonicalRegisteredRendererMaterial(
 
 function renderTemplateLine(template: string, values: Readonly<Record<string, string | number>>): string {
   return Object.entries(values).reduce(
-    (rendered, [key, value]) => rendered.replace(`{${key}}`, String(value)),
+    (rendered, [key, value]) => rendered.replace(`{${key}}`, () => String(value)),
     template
   );
 }

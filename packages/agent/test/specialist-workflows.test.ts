@@ -1526,7 +1526,8 @@ function sourcedTimelineOutput(): TimelineBuilderSourcedTimelineOutput {
       summary: "Two source-bound dates require chronology review.",
       uncertaintyCategories: ["source-conflict" as const],
       uncertaintyNotes: ["The sources use different date precision."],
-      uncertaintySourceRefs: ["ev_source_001", "evt_prr_reply_001"]
+      uncertaintySourceRefs: ["ev_source_001", "evt_prr_reply_001"],
+      passageCitations: []
     }],
     omissionReasons: ["One source lacks a date-bearing statement."],
     omittedSources: [{
@@ -1634,8 +1635,8 @@ async function sourcedWorkflowAuthority(input: {
       }],
       omissions: []
     });
-    registerCorpusPassagesContextPack(registry, { generatedAt: sourcedGeneratedAt });
   }
+  registerCorpusPassagesContextPack(registry, { generatedAt: sourcedGeneratedAt });
 
   const scope: ProductionRunScope = includePrr
     ? {

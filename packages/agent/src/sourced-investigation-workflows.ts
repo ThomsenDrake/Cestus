@@ -11,7 +11,10 @@ import {
   corpusPassagesFromPacks,
   lookupCorpusPassagesContextPackRegistrarEvidence,
   verifyContradictionPassageCitations,
-  type VerifiedContradictionPassageCitation
+  verifyCorpusPassageCitations,
+  type CorpusCitationAudit,
+  type VerifiedContradictionPassageCitation,
+  type VerifiedCorpusPassageCitation
 } from "./investigative-specialist-tools.js";
 import { lookupOperationalContextPackRegistrarEvidence } from "./operational-context-packs.js";
 import { lookupPrrContextPackRegistrarEvidence } from "./prr-context-packs.js";
@@ -85,6 +88,7 @@ export interface SourcedTimelineArtifact {
   }[];
   readonly omissionReasons: readonly string[];
   readonly unresolvedPrompts: readonly string[];
+  readonly citationAudit?: CorpusCitationAudit;
   readonly contextPackRefs: readonly ContextPackRef[];
 }
 
@@ -105,6 +109,7 @@ export interface SourcedTimelineArtifactItem {
   readonly assertions: readonly AssertionCitation[];
   readonly prrEvents: readonly PrrEventCitation[];
   readonly contentHashRefs: readonly ContentHash[];
+  readonly passageCitations?: readonly VerifiedCorpusPassageCitation[];
   readonly uncertainty: {
     readonly categories: readonly string[];
     readonly notes: readonly string[];
@@ -200,6 +205,7 @@ interface SourceCatalog {
   readonly evidence: ReadonlyMap<string, EvidenceCitation>;
   readonly assertions: ReadonlyMap<string, AssertionCitation>;
   readonly prrEvents: ReadonlyMap<string, PrrEventCitation>;
+  readonly prrEventEvidence: ReadonlyMap<string, ReadonlyMap<string, ContentHash>>;
   readonly timelineItems: ReadonlyMap<string, TimelineCitation>;
   readonly sourceEventIds: readonly string[];
   readonly allRefs: ReadonlySet<string>;
@@ -240,7 +246,7 @@ export async function executeSourcedInvestigationWorkflow(
 
   const rawOutput = await input.execution.invoke();
   const artifact = input.runType === "timeline-builder"
-    ? buildTimelineArtifact(input, contextPackRefs, catalog, rawOutput)
+    ? buildTimelineArtifact(input, contextPacks, contextPackRefs, catalog, rawOutput)
     : buildContradictionDossierFromContext({
         runId: input.runId,
         taskId: input.taskId,
@@ -276,6 +282,12 @@ export async function executeSourcedInvestigationWorkflow(
         artifactHash,
         safeSummary: "Local contradiction candidates are advisory and ready for human review."
       });
+  const timelineCitationAudit = artifact.schemaVersion === "sourced-timeline-artifact.v1"
+    ? artifact.citationAudit
+    : undefined;
+  const timelineSummary = timelineCitationAudit === undefined
+    ? "A sourced local timeline is ready for human review."
+    : `A sourced local timeline is ready for human review. Passage citations: ${timelineCitationAudit.citedPassageCount} cited, ${timelineCitationAudit.droppedCitationCount} dropped because the quote or passage did not match.`;
   const contradictionCitationAudit = artifact.schemaVersion === "contradiction-candidate-dossier.v1"
     ? artifact.citationAudit
     : undefined;
@@ -285,7 +297,7 @@ export async function executeSourcedInvestigationWorkflow(
   const handoffMaterial = buildSpecialistHandoffMaterial({
     status: "ready-for-review",
     safeSummary: input.runType === "timeline-builder"
-      ? "A sourced local timeline is ready for human review."
+      ? timelineSummary
       : contradictionSummary,
     ...(input.investigationId === undefined ? {} : { investigationId: input.investigationId }),
     contextPackRefs,
@@ -398,6 +410,7 @@ function buildSourceCatalog(contextPacks: readonly VerifiedResolvedContextPack[]
   const evidence = new Map<string, EvidenceCitation>();
   const assertions = new Map<string, AssertionCitation>();
   const prrEvents = new Map<string, PrrEventCitation>();
+  const prrEventEvidence = new Map<string, Map<string, ContentHash>>();
   const timelineItems = new Map<string, TimelineCitation>();
   const sourceEventIds = new Set<string>();
 
@@ -451,7 +464,25 @@ function buildSourceCatalog(contextPacks: readonly VerifiedResolvedContextPack[]
       }
       if (payload.sourceRefs !== undefined) {
         const refs = record(payload.sourceRefs, "PRR sourceRefs");
-        for (const value of [...optionalArray(refs.evidence, "PRR evidence refs"), ...optionalArray(refs.correspondence, "PRR correspondence refs")]) {
+        for (const value of optionalArray(refs.evidence, "PRR evidence refs")) {
+          const item = record(value, "PRR hash ref");
+          const sourceEventId = eventId(item.sourceEventId, "PRR hash sourceEventId");
+          const hash = contentHash(item.contentHash, "PRR contentHash");
+          mergePrrEvent(prrEvents, {
+            eventId: sourceEventId,
+            contentHashes: Object.freeze([hash])
+          });
+          if (typeof item.id === "string" && item.id.length > 0) {
+            const bound = prrEventEvidence.get(sourceEventId) ?? new Map<string, ContentHash>();
+            const existingHash = bound.get(item.id);
+            if (existingHash !== undefined && existingHash !== hash) {
+              throw new Error("PRR source event evidence hash conflicts across context rows.");
+            }
+            bound.set(item.id, hash);
+            prrEventEvidence.set(sourceEventId, bound);
+          }
+        }
+        for (const value of optionalArray(refs.correspondence, "PRR correspondence refs")) {
           const item = record(value, "PRR hash ref");
           mergePrrEvent(prrEvents, {
             eventId: eventId(item.sourceEventId, "PRR hash sourceEventId"),
@@ -490,6 +521,7 @@ function buildSourceCatalog(contextPacks: readonly VerifiedResolvedContextPack[]
     evidence,
     assertions,
     prrEvents,
+    prrEventEvidence,
     timelineItems,
     sourceEventIds: Object.freeze([...sourceEventIds].sort()),
     allRefs
@@ -498,10 +530,15 @@ function buildSourceCatalog(contextPacks: readonly VerifiedResolvedContextPack[]
 
 function buildTimelineArtifact(
   input: ExecuteSourcedInvestigationWorkflowInput,
+  contextPacks: readonly VerifiedResolvedContextPack[],
   contextPackRefs: readonly ContextPackRef[],
   catalog: SourceCatalog,
   rawOutput: unknown
 ): SourcedTimelineArtifact {
+  const corpus = corpusPassagesFromPacks(contextPacks);
+  const offeredPassageCount = corpus?.status === "bound" ? corpus.passages.length : 0;
+  let citedPassageCount = 0;
+  let droppedCitationCount = 0;
   const envelope = validateProductionSpecialistProviderOutput({ runType: "timeline-builder", value: rawOutput });
   if (envelope.runType !== "timeline-builder") throw new Error("Timeline output type is invalid.");
   const output: TimelineBuilderSourcedTimelineOutput = envelope.value;
@@ -543,6 +580,24 @@ function buildTimelineArtifact(
     for (const ref of item.uncertaintySourceRefs) {
       if (!citedRefs.has(ref)) throw new Error("Timeline uncertainty source ref is not an exact item citation.");
     }
+    const allowedEvidence = new Map<string, ContentHash>([
+      ...evidence.map((citation) => [citation.evidenceId, citation.contentHash] as const),
+      ...(rangeEndpoints
+        ? [
+            [rangeEndpoints.start.evidenceId, rangeEndpoints.start.contentHash] as const,
+            [rangeEndpoints.end.evidenceId, rangeEndpoints.end.contentHash] as const
+          ]
+        : []),
+      ...assertions.map((citation) => [citation.evidenceId, citation.evidenceContentHash] as const),
+      ...prrEvents.flatMap((citation) =>
+        [...(catalog.prrEventEvidence.get(citation.eventId)?.entries() ?? [])].filter(
+          ([evidenceId, evidenceHash]) => catalog.evidence.get(evidenceId)?.contentHash === evidenceHash
+        )
+      )
+    ]);
+    const verifiedCitations = verifyCorpusPassageCitations(item.passageCitations, corpus, allowedEvidence);
+    citedPassageCount += verifiedCitations.citations.length;
+    droppedCitationCount += verifiedCitations.droppedCitationCount;
     return deepFreeze({
       itemId: item.itemId,
       ...(item.date === undefined ? {} : { date: item.date }),
@@ -554,6 +609,7 @@ function buildTimelineArtifact(
       assertions,
       prrEvents,
       contentHashRefs: expectedHashes,
+      ...(verifiedCitations.citations.length === 0 ? {} : { passageCitations: verifiedCitations.citations }),
       uncertainty: {
         categories: [...item.uncertaintyCategories],
         notes: [...item.uncertaintyNotes],
@@ -590,6 +646,13 @@ function buildTimelineArtifact(
       "Timeline selected evidence coverage must cite or explicitly omit every selected evidence ID exactly once."
     );
   }
+  const citationAudit = corpus?.status !== "bound" && offeredPassageCount === 0 && droppedCitationCount === 0
+    ? undefined
+    : Object.freeze({
+        offeredPassageCount,
+        citedPassageCount,
+        droppedCitationCount
+      });
   return deepFreeze({
     schemaVersion: "sourced-timeline-artifact.v1",
     runId: input.runId,
@@ -604,6 +667,7 @@ function buildTimelineArtifact(
     omittedSources,
     omissionReasons: [...output.omissionReasons],
     unresolvedPrompts: [...output.unresolvedPrompts],
+    ...(citationAudit === undefined ? {} : { citationAudit }),
     contextPackRefs
   }) as SourcedTimelineArtifact;
 }
