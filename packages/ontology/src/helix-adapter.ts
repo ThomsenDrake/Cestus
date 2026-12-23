@@ -27,6 +27,7 @@ import {
   type KnowledgeEventOf
 } from "./contracts.js";
 import type { EventLedger, LedgerTail } from "./event-ledger.js";
+import { containsCredentialShapedEvidenceText } from "./credential-text.js";
 import { evaluateEvidenceProposalEligibility } from "./evidence-service.js";
 import {
   extractionArtifactSchema,
@@ -34,13 +35,28 @@ import {
   type ExtractionArtifact
 } from "./extraction-contracts.js";
 import { buildGovernanceProjection } from "./governance-projection.js";
+import { buildGraphProjection } from "./graph-projection.js";
 import {
+  HELIX_IDENTIFIER_HUBS_VERSION,
+  dateFieldGroupForLabel,
+  entityTypeToHubKind,
+  extractIdentifierHubsFromTableCells,
+  extractIdentifierHubsFromText,
+  extractStructuredMetricsFromTableCells,
+  hubKindForPredicate,
+  identifierHubLabel,
+  identifierHubStableKey,
   investigativeBridgeLabel,
   investigativeProjectionKey,
-  investigativeProjectionLabel
+  investigativeProjectionLabel,
+  linkedToHubEdgeLabel,
+  normalizeIdentifierHubValue,
+  normalizeMetricUnit,
+  quantitativeFieldGroupForLabel
 } from "./helix-bridge.js";
 import {
   HELIX_STRUCTURED_PROPERTIES_VERSION,
+  HubReplayCollector,
   applyVersion2KnowledgeProjection,
   canonicalIsoDate,
   canonicalNumericAmount,
@@ -250,9 +266,14 @@ export async function planHelixReplayFromLedger(
 
   const governance = buildGovernanceProjection(events);
   const hiddenEvidenceIds = new Set<string>();
+  const hubExcludedEvidenceIds = new Set<string>();
   for (const [evidenceId, state] of governance.evidenceGovernance.entries()) {
     if (state.tombstoned || state.quarantined) {
       hiddenEvidenceIds.add(evidenceId);
+      hubExcludedEvidenceIds.add(evidenceId);
+    }
+    if (state.currentTags.get("credential_risk")?.status === "active") {
+      hubExcludedEvidenceIds.add(evidenceId);
     }
   }
 
@@ -287,6 +308,7 @@ export async function planHelixReplayFromLedger(
       ingestedByEvidenceId.set(event.payload.evidenceId, event);
       if (event.payload.derivation && !evaluateEvidenceProposalEligibility(events, event.payload.evidenceId).selectable) {
         hiddenEvidenceIds.add(event.payload.evidenceId);
+        hubExcludedEvidenceIds.add(event.payload.evidenceId);
       }
     } else if (event.type === "ingestion.parse.completed" || event.type === "ingestion.parse.failed") {
       if (event.type === "ingestion.parse.failed") {
@@ -307,25 +329,43 @@ export async function planHelixReplayFromLedger(
   }
 
   const entries: ReplayLogEntry[] = [];
+  const hubCollector = new HubReplayCollector(hubExcludedEvidenceIds);
   const documents: HelixDocumentSummary[] = [];
   const emittedProductions = new Set<string>();
   const emittedInclusions = new Set<string>();
   for (const { producer, registration } of agencies.values()) {
+    const agencyStableKey = `agency:${producer.agencyId}`;
+    const agencyProvenance = {
+      sourceId: producer.agencyId,
+      sourceEventId: registration.id,
+      authorityId: registration.id
+    };
     entries.push({
       kind: "node",
       label: "Agency",
-      stableKey: `agency:${producer.agencyId}`,
-      provenance: {
-        sourceId: producer.agencyId,
-        sourceEventId: registration.id,
-        authorityId: registration.id
-      },
+      stableKey: agencyStableKey,
+      provenance: agencyProvenance,
       properties: {
         role: "producer",
         producerAgencyId: producer.agencyId,
         name: producer.name
       }
     });
+    const agencyHubNorm = normalizeIdentifierHubValue("agency", producer.name);
+    if (agencyHubNorm.length > 0) {
+      const agencyHubKey = identifierHubStableKey("agency", agencyHubNorm);
+      hubCollector.linkNodeToHub({
+        edgeStableKey: `link:hub:agency:${producer.agencyId}:${agencyHubKey}`,
+        from: { label: "Agency", stableKey: agencyStableKey },
+        hubKind: "agency",
+        rawValue: producer.name,
+        provenance: agencyProvenance,
+        properties: {
+          sourceKind: "agency",
+          producerAgencyId: producer.agencyId
+        }
+      });
+    }
   }
 
   const passageStableKeys = new Set<string>();
@@ -554,6 +594,11 @@ export async function planHelixReplayFromLedger(
         }
       });
 
+      const artifactSafeForHubs =
+        artifact !== undefined &&
+        !hubExcludedEvidenceIds.has(evidenceId) &&
+        !containsCredentialShapedEvidenceText(artifact.text);
+
       for (let passageIndex = 0; passageIndex < passages.length; passageIndex += 1) {
         const passage = passages[passageIndex]!;
         const locatorText = JSON.stringify(passage.locator);
@@ -590,6 +635,68 @@ export async function planHelixReplayFromLedger(
           to: { label: "Passage", stableKey: passageStableKey },
           provenance: passageProvenance
         });
+
+        if (artifactSafeForHubs && !containsCredentialShapedEvidenceText(passage.text)) {
+          const tabularCells =
+            (passage.locator.kind === "csv" || passage.locator.kind === "xlsx") &&
+            "cells" in passage.locator
+              ? passage.locator.cells
+              : undefined;
+          const isTabularRow = tabularCells !== undefined;
+          const tableHubs = tabularCells !== undefined ? extractIdentifierHubsFromTableCells(tabularCells) : [];
+          const textHubs = extractIdentifierHubsFromText(passage.text);
+          const mergedHubs = new Map<string, (typeof tableHubs)[number]>();
+          for (const hub of [...tableHubs, ...textHubs]) {
+            if (!mergedHubs.has(hub.stableKey)) mergedHubs.set(hub.stableKey, hub);
+          }
+          if (mergedHubs.size > 0) {
+            const tabularMetrics =
+              tabularCells !== undefined ? extractStructuredMetricsFromTableCells(tabularCells) : [];
+            const firstNumeric = tabularMetrics.find((metric) => metric.kind === "numeric");
+            const firstDate = tabularMetrics.find((metric) => metric.kind === "date");
+            const passageEdgeProps: Record<string, ScalarPropertyValue> = {
+              sourceKind: isTabularRow ? "tabular-row" : "passage",
+              extractionId: extraction.event.payload.parseJobId,
+              extractionContentHash: extraction.event.payload.outputHash,
+              passageIndex,
+              ...(tabularMetrics.length === 0 ? {} : { tabularMetricsJson: JSON.stringify(tabularMetrics) }),
+              ...(firstNumeric?.numericAmount === undefined
+                ? {}
+                : {
+                    numericAmount: firstNumeric.numericAmount,
+                    numericFieldGroup: firstNumeric.fieldGroup
+                  }),
+              ...(firstDate?.isoDate === undefined
+                ? {}
+                : {
+                    isoDate: firstDate.isoDate,
+                    dateFieldGroup: firstDate.fieldGroup
+                  })
+            };
+            for (const hub of mergedHubs.values()) {
+              hubCollector.linkNodeToHub({
+                edgeStableKey: `link:hub:passage:${passageStableKey}:${hub.stableKey}`,
+                from: { label: "Passage", stableKey: passageStableKey },
+                hubKind: hub.hubKind,
+                rawValue: hub.rawValue,
+                evidenceId,
+                provenance: passageProvenance,
+                properties: passageEdgeProps
+              });
+              hubCollector.linkNodeToHub({
+                edgeStableKey: `link:hub:doc:${evidenceId}:${hub.stableKey}`,
+                from: { label: "Document", stableKey: docStableKey },
+                hubKind: hub.hubKind,
+                rawValue: hub.rawValue,
+                evidenceId,
+                provenance: docProvenance,
+                properties: {
+                  sourceKind: "document"
+                }
+              });
+            }
+          }
+        }
       }
     }
     for (const failed of failuresByEvidenceId.get(evidenceId) ?? []) {
@@ -703,7 +810,11 @@ export async function planHelixReplayFromLedger(
     }
 
     const entityLabels = new Map<string, string>();
+    const entityTypes = new Map<string, string>();
     const eventOrder = new Map(events.map((event, index) => [event.id, index]));
+    const knowledgeProposalsByAssertionId = new Map(
+      buildGraphProjection(events).knowledge.proposals.map((proposal) => [proposal.assertionId, proposal])
+    );
     for (const entity of pureDto.entities) {
       if (entity.evidenceIds.some((id) => hiddenEvidenceIds.has(id)) ||
           entity.supportingAssertionIds.some((id) => hiddenAssertions.has(id))) {
@@ -717,18 +828,21 @@ export async function planHelixReplayFromLedger(
       }
       const label = helixEntityLabel(entity.entityType);
       entityLabels.set(entity.entityId, label);
+      entityTypes.set(entity.entityId, entity.entityType);
       const authorityHistory = entity.eventIds.filter((id) => eventOrder.has(id))
         .sort((left, right) => eventOrder.get(left)! - eventOrder.get(right)!);
       const authorityId = authorityHistory.pop() ?? evidenceEvent.id;
+      const entityStableKey = `entity:${entity.entityId}`;
+      const entityProvenance = {
+        sourceId: primaryEvidenceId,
+        contentHash: evidenceEvent.payload.contentHash as ContentHash,
+        authorityId
+      };
       entries.push({
         kind: "node",
         label,
-        stableKey: `entity:${entity.entityId}`,
-        provenance: {
-          sourceId: primaryEvidenceId,
-          contentHash: evidenceEvent.payload.contentHash as ContentHash,
-          authorityId
-        },
+        stableKey: entityStableKey,
+        provenance: entityProvenance,
         supersedesAuthorityIds: authorityHistory,
         properties: {
           entityId: entity.entityId,
@@ -741,6 +855,135 @@ export async function planHelixReplayFromLedger(
           packVersionsJson: JSON.stringify(entity.packVersions)
         }
       });
+      const establishingAssertionId = entity.supportingAssertionIds[0];
+      const establishingProposal =
+        establishingAssertionId === undefined
+          ? undefined
+          : knowledgeProposalsByAssertionId.get(establishingAssertionId);
+      const linkEvidenceId = establishingProposal?.evidence[0]?.evidenceId ?? primaryEvidenceId;
+      const linkEvidenceEvent = ingestedByEvidenceId.get(linkEvidenceId) ?? evidenceEvent;
+      const linkAuthorityId =
+        establishingProposal === undefined
+          ? authorityId
+          : (establishingProposal.history.find((entry) => entry.action === "accept")?.eventId ??
+              establishingProposal.proposalEventId);
+      const linkProvenance = {
+        sourceId: linkEvidenceId,
+        contentHash: linkEvidenceEvent.payload.contentHash as ContentHash,
+        authorityId: linkAuthorityId
+      };
+      const entityHubKind = entityTypeToHubKind(entity.entityType);
+      if (
+        entityHubKind !== undefined &&
+        !hubExcludedEvidenceIds.has(linkEvidenceId) &&
+        !containsCredentialShapedEvidenceText(entity.canonicalLabel)
+      ) {
+        const normalized = normalizeIdentifierHubValue(entityHubKind, entity.canonicalLabel);
+        if (normalized.length > 0) {
+          const hubKey = identifierHubStableKey(entityHubKind, normalized);
+          const linked = hubCollector.linkNodeToHub({
+            edgeStableKey: `link:hub:entity:${entity.entityId}:${hubKey}`,
+            from: { label, stableKey: entityStableKey },
+            hubKind: entityHubKind,
+            rawValue: entity.canonicalLabel,
+            evidenceId: linkEvidenceId,
+            provenance: linkProvenance,
+            properties: {
+              sourceKind: "entity",
+              entityId: entity.entityId,
+              entityType: entity.entityType
+            }
+          });
+          if (linked !== undefined) {
+            hubCollector.recordEntityHub(entity.entityId, linked);
+          }
+        }
+      }
+    }
+
+    for (const assertion of pureDto.assertions) {
+      if (
+        assertion.reviewState !== "accepted" ||
+        assertion.packVersions.some((pack) => pack.name === "knowledge") ||
+        hubExcludedEvidenceIds.has(assertion.evidenceId) ||
+        hiddenAssertions.has(assertion.assertionId)
+      ) {
+        continue;
+      }
+      const evidenceEvent = ingestedByEvidenceId.get(assertion.evidenceId);
+      if (evidenceEvent === undefined) continue;
+      if (typeof assertion.object === "string" && containsCredentialShapedEvidenceText(assertion.object)) continue;
+      const assertionStableKey = `assertion:${assertion.assertionId}:${assertion.reviewState}:${assertion.eventIds.join(",")}`;
+      const assertionProvenance = {
+        sourceId: assertion.evidenceId,
+        contentHash: evidenceEvent.payload.contentHash as ContentHash,
+        authorityId: assertion.eventIds.at(-1) ?? evidenceEvent.id
+      };
+      const v1IsoDate = canonicalIsoDate(assertion.object);
+      const v1NumericAmount = canonicalNumericAmount(assertion.object, assertion.predicate);
+      const v1NumericUnit =
+        v1NumericAmount === undefined
+          ? undefined
+          : normalizeMetricUnit(
+              undefined,
+              assertion.predicate,
+              typeof assertion.object === "string"
+                ? assertion.object.match(/[$€£]|USD|EUR|GBP/i)?.[0]
+                : undefined
+            );
+      const subjectEntityId =
+        assertion.subjectRef?.startsWith("entity:") ? assertion.subjectRef.slice("entity:".length) : assertion.subjectRef;
+      const v1Hubs = new Map<string, { hubKind: ReturnType<typeof entityTypeToHubKind> & string; rawValue: string }>();
+      if (subjectEntityId !== undefined) {
+        for (const hub of hubCollector.getEntityHubs(subjectEntityId)) {
+          v1Hubs.set(hub.stableKey, { hubKind: hub.hubKind, rawValue: hub.normalizedValue });
+        }
+      }
+      if (typeof assertion.object === "string") {
+        const directKind = hubKindForPredicate(
+          assertion.predicate,
+          subjectEntityId === undefined ? undefined : entityTypes.get(subjectEntityId)
+        );
+        if (directKind !== undefined) {
+          const normalized = normalizeIdentifierHubValue(directKind, assertion.object);
+          if (normalized.length > 0) {
+            v1Hubs.set(identifierHubStableKey(directKind, normalized), { hubKind: directKind, rawValue: assertion.object });
+          }
+        }
+        for (const extracted of extractIdentifierHubsFromText(assertion.object)) {
+          if (!v1Hubs.has(extracted.stableKey)) {
+            v1Hubs.set(extracted.stableKey, { hubKind: extracted.hubKind, rawValue: extracted.rawValue });
+          }
+        }
+      }
+      for (const [hubKey, ref] of v1Hubs.entries()) {
+        hubCollector.linkNodeToHub({
+          edgeStableKey: `link:hub:assertion:${assertion.assertionId}:${hubKey}`,
+          from: { label: "Assertion", stableKey: assertionStableKey },
+          hubKind: ref.hubKind,
+          rawValue: ref.rawValue,
+          evidenceId: assertion.evidenceId,
+          provenance: assertionProvenance,
+          properties: {
+            sourceKind: "assertion",
+            assertionId: assertion.assertionId,
+            predicate: assertion.predicate,
+            ...(v1NumericAmount === undefined
+              ? {}
+              : {
+                  numericAmount: v1NumericAmount,
+                  numericFieldGroup: quantitativeFieldGroupForLabel(assertion.predicate, v1NumericUnit),
+                  ...(v1NumericUnit === undefined ? {} : { numericUnit: v1NumericUnit })
+                }),
+            ...(v1IsoDate === undefined
+              ? {}
+              : {
+                  isoDate: v1IsoDate,
+                  dateFieldGroup: dateFieldGroupForLabel(assertion.predicate)
+                })
+          }
+        });
+      }
     }
 
     for (const relationship of pureDto.relationships) {
@@ -818,9 +1061,14 @@ export async function planHelixReplayFromLedger(
         passageStableKeys.has(helixPassageStableKey(evidenceId, extractionId, passageIndex)) ||
         passageIndex < (passageCounts.get(`extraction:${evidenceId}:${extractionId}`) ?? 0),
       contentHashByEvidenceId,
-      entityLabels
+      entityLabels,
+      entityTypes,
+      hubExcludedEvidenceIds,
+      hubCollector
     });
   }
+
+  hubCollector.flush(entries);
 
   const firstEventId = events[0]?.id;
   if (firstEventId !== undefined && !checkpoint?.scoped) entries.push({
@@ -828,7 +1076,10 @@ export async function planHelixReplayFromLedger(
     label: investigativeProjectionLabel,
     stableKey: investigativeProjectionKey,
     provenance: { sourceId: input.databaseName, sourceEventId: firstEventId, authorityId: firstEventId },
-    properties: { structuredPropertiesVersion: HELIX_STRUCTURED_PROPERTIES_VERSION }
+    properties: {
+      structuredPropertiesVersion: HELIX_STRUCTURED_PROPERTIES_VERSION,
+      identifierHubsVersion: HELIX_IDENTIFIER_HUBS_VERSION
+    }
   });
   const lastEventId = events.at(-1)?.id ?? null;
   const logDigest = computeLedgerLogDigest(events);
@@ -956,12 +1207,13 @@ async function applyLedgerToHelix(input: SyncHelixInput): Promise<HelixSyncResul
   }
   const tailEvents = events.slice(prefix.length);
   const tailVisibilityIds = collectVisibilityChangedEvidenceIds(tailEvents);
+  const tailCredentialRiskIds = collectCredentialRiskChangedEvidenceIds(tailEvents);
   const visibilityChanged = tailVisibilityIds.length > 0;
   if (input.incrementalOnly && visibilityChanged)
     throw new HelixAppendOnlyError("Helix visibility changes require an explicit ledger rebuild.");
   const revision = current?.revision ?? 0;
 
-  if (current !== undefined && visibilityChanged) {
+  if (current !== undefined && (visibilityChanged || tailCredentialRiskIds.length > 0)) {
     if (!scopedTargetedDropDeclined) {
       const targeted = await tryTargetedFullHistoryVisibilityDrop(
         input,
@@ -969,9 +1221,13 @@ async function applyLedgerToHelix(input: SyncHelixInput): Promise<HelixSyncResul
         events,
         prefix,
         revision,
-        tailVisibilityIds
+        tailVisibilityIds,
+        tailCredentialRiskIds
       );
       if (targeted !== undefined) return targeted;
+    }
+    if (input.incrementalOnly) {
+      throw new HelixAppendOnlyError("Helix visibility changes require an explicit ledger rebuild.");
     }
     const fullPlan = await planHelixReplayFromLedger({ ...input, events });
     return rebuildSyncResult(input, writer, fullPlan);
@@ -1021,7 +1277,8 @@ async function tryTargetedFullHistoryVisibilityDrop(
   events: readonly KnowledgeEvent[],
   prefix: readonly KnowledgeEvent[],
   revision: number,
-  tailVisibilityIds: readonly string[]
+  tailVisibilityIds: readonly string[],
+  tailCredentialRiskIds: readonly string[]
 ): Promise<HelixSyncResult | undefined> {
   let plan: HelixReplayPlan;
   let previous: HelixReplayPlan;
@@ -1040,8 +1297,21 @@ async function tryTargetedFullHistoryVisibilityDrop(
   const newlyHidden = plan.hiddenEvidenceIds.filter((id) => !previous.hiddenEvidenceIds.includes(id));
   const unhidden = previous.hiddenEvidenceIds.filter((id) => !plan.hiddenEvidenceIds.includes(id));
   if (unhidden.length > 0) return undefined;
+  const prevGov = buildGovernanceProjection(prefix);
+  const nextGov = buildGovernanceProjection(events);
+  const activeCredRisk = new Set<string>();
+  for (const id of tailCredentialRiskIds) {
+    const wasActive = prevGov.evidenceGovernance.get(id)?.currentTags.get("credential_risk")?.status === "active";
+    const isActive = nextGov.evidenceGovernance.get(id)?.currentTags.get("credential_risk")?.status === "active";
+    if (wasActive && !isActive) return undefined;
+    if (isActive) activeCredRisk.add(id);
+  }
   const restrictedEvidenceIds = [...new Set([...newlyHidden, ...tailVisibilityIds])];
-  return applyTargetedVisibilityDrop(input, writer, previous, plan, { restrictedEvidenceIds });
+  const hubOnlyRestrictedIds = [...activeCredRisk].filter((id) => !restrictedEvidenceIds.includes(id));
+  return applyTargetedVisibilityDrop(input, writer, previous, plan, {
+    restrictedEvidenceIds,
+    hubOnlyRestrictedIds
+  });
 }
 
 async function applyScopedTail(
@@ -1053,6 +1323,7 @@ async function applyScopedTail(
   }
   const before = prefix.records.map(({ event }) => event);
   const tailVisibilityIds = collectVisibilityChangedEvidenceIds(tail.events);
+  const tailCredentialRiskIds = collectCredentialRiskChangedEvidenceIds(tail.events);
   if (input.incrementalOnly && tailVisibilityIds.length > 0) {
     throw new HelixAppendOnlyError("Helix visibility changes require an explicit ledger rebuild.");
   }
@@ -1073,7 +1344,11 @@ async function applyScopedTail(
     previous = await planHelixReplayFromLedger({ ...input, events: before }, checkpoint);
     next = await planHelixReplayFromLedger({ ...input, events: [...before, ...tail.events] }, { ...checkpoint, verifyOriginals: true });
   } catch (error) {
-    if (error instanceof HelixAppendOnlyError && tailVisibilityIds.length > 0 && !input.incrementalOnly) {
+    if (
+      error instanceof HelixAppendOnlyError &&
+      (tailVisibilityIds.length > 0 || tailCredentialRiskIds.length > 0) &&
+      !input.incrementalOnly
+    ) {
       return undefined;
     }
     throw error;
@@ -1084,7 +1359,10 @@ async function applyScopedTail(
   );
   const unhidden = previous.hiddenEvidenceIds.filter((id) => !next.hiddenEvidenceIds.includes(id));
   const hasVisibilityChange =
-    newlyHiddenExisting.length > 0 || unhidden.length > 0 || tailVisibilityIds.length > 0;
+    newlyHiddenExisting.length > 0 ||
+    unhidden.length > 0 ||
+    tailVisibilityIds.length > 0 ||
+    tailCredentialRiskIds.length > 0;
   const scopedPlan: HelixReplayPlan = {
     ...next,
     ledgerEventCount: tail.revision,
@@ -1095,13 +1373,26 @@ async function applyScopedTail(
     }
   };
   if (hasVisibilityChange) {
-    if (input.incrementalOnly) {
+    const hasHardVisibilityChange =
+      newlyHiddenExisting.length > 0 || unhidden.length > 0 || tailVisibilityIds.length > 0;
+    if (input.incrementalOnly && hasHardVisibilityChange) {
       throw new HelixAppendOnlyError("Helix visibility changes require an explicit ledger rebuild.");
     }
     if (unhidden.length > 0) return undefined;
+    const prevGov = buildGovernanceProjection(before);
+    const nextGov = buildGovernanceProjection([...before, ...tail.events]);
+    const activeCredRisk = new Set<string>();
+    for (const id of tailCredentialRiskIds) {
+      const wasActive = prevGov.evidenceGovernance.get(id)?.currentTags.get("credential_risk")?.status === "active";
+      const isActive = nextGov.evidenceGovernance.get(id)?.currentTags.get("credential_risk")?.status === "active";
+      if (wasActive && !isActive) return undefined;
+      if (isActive) activeCredRisk.add(id);
+    }
     const restrictedEvidenceIds = [...new Set([...newlyHidden, ...tailVisibilityIds])];
+    const hubOnlyRestrictedIds = [...activeCredRisk].filter((id) => !restrictedEvidenceIds.includes(id));
     return applyTargetedVisibilityDrop(input, writer, previous, scopedPlan, {
       restrictedEvidenceIds,
+      hubOnlyRestrictedIds,
       scopedEvents: [...before, ...tail.events]
     });
   }
@@ -1121,6 +1412,24 @@ function collectVisibilityChangedEvidenceIds(events: readonly KnowledgeEvent[]):
   return [...ids];
 }
 
+function collectCredentialRiskChangedEvidenceIds(events: readonly KnowledgeEvent[]): readonly string[] {
+  const ids = new Set<string>();
+  for (const event of events) {
+    if (
+      event.type === "evidence.governance.classified" &&
+      event.payload.tags.some((entry) => entry.tag === "credential_risk")
+    ) {
+      ids.add(event.payload.evidenceId);
+    } else if (
+      event.type === "evidence.governance.reviewed" &&
+      event.payload.decisions.some((decision) => decision.tag === "credential_risk")
+    ) {
+      ids.add(event.payload.evidenceId);
+    }
+  }
+  return [...ids];
+}
+
 async function applyTargetedVisibilityDrop(
   input: SyncHelixInput,
   writer: AppendOnlyHelixWriter,
@@ -1128,16 +1437,21 @@ async function applyTargetedVisibilityDrop(
   plan: HelixReplayPlan,
   context: {
     readonly restrictedEvidenceIds: readonly string[];
+    readonly hubOnlyRestrictedIds?: readonly string[];
     readonly scopedEvents?: readonly KnowledgeEvent[];
   }
 ): Promise<HelixSyncResult | undefined> {
   const prevByKey = new Map(previous.entries.map((entry) => [replayKey(entry), entry]));
   const nextByKey = new Map(plan.entries.map((entry) => [replayKey(entry), entry]));
   const restrictedSet = new Set(context.restrictedEvidenceIds);
+  const hubOnlyRestrictedIds = context.hubOnlyRestrictedIds ?? [];
+  const hubRestrictedSet = new Set([...context.restrictedEvidenceIds, ...hubOnlyRestrictedIds]);
   const hiddenSet = new Set(plan.hiddenEvidenceIds);
 
   const removedNodes: { label: string; stableKey: string }[] = [];
   const removedNodeLookupKeys = new Set<string>();
+  const removedNodeStableKeys = new Set<string>();
+  const candidatePrunedHubKeys = new Set<string>();
   const preservedProductionKeys = new Set<string>();
   const removedEdges: { edgeLabel: string; stableKey: string; fromLookupKey: string; toLookupKey: string; toStableKey: string }[] = [];
   const supersededNodes: ReplayLogEntry[] = [];
@@ -1161,6 +1475,10 @@ async function applyTargetedVisibilityDrop(
       const label = before.kind === "text-span" ? (before.label ?? "TextSpan") : before.label;
       if (label === investigativeProjectionLabel || label === WATERMARK_NODE_LABEL) {
         return undefined;
+      }
+      if (label === identifierHubLabel) {
+        candidatePrunedHubKeys.add(before.stableKey);
+        continue;
       }
       if (context.scopedEvents !== undefined && label === "Production") {
         const sourceCollectionId = stringProp(before.properties?.sourceCollectionId);
@@ -1198,6 +1516,7 @@ async function applyTargetedVisibilityDrop(
       }
       removedNodes.push({ label, stableKey: before.stableKey });
       removedNodeLookupKeys.add(helixNodeLookupKey(label, before.stableKey));
+      removedNodeStableKeys.add(before.stableKey);
       continue;
     }
 
@@ -1223,7 +1542,13 @@ async function applyTargetedVisibilityDrop(
   }
 
   const standaloneRemovedEdges: HelixEdgeKeySelector[] = [];
+  const droppedHubEdgeKeys = new Set<string>();
+  const affectedHubKeys = new Set<string>();
   for (const edge of removedEdges) {
+    if (edge.edgeLabel === linkedToHubEdgeLabel) {
+      affectedHubKeys.add(edge.toStableKey);
+      droppedHubEdgeKeys.add(edge.stableKey);
+    }
     if (removedNodeLookupKeys.has(edge.fromLookupKey) || removedNodeLookupKeys.has(edge.toLookupKey)) {
       continue;
     }
@@ -1231,6 +1556,31 @@ async function applyTargetedVisibilityDrop(
       continue;
     }
     standaloneRemovedEdges.push({ edgeLabel: edge.edgeLabel, stableKey: edge.stableKey });
+  }
+
+  if (hubRestrictedSet.size > 0 || candidatePrunedHubKeys.size > 0 || removedNodeStableKeys.size > 0) {
+    const existingHubEdges = await readAllEdgesByLabelPaginated(
+      input.transport,
+      input.databaseName,
+      linkedToHubEdgeLabel,
+      DEFAULT_ONTOLOGY_WORKSPACE_PAGE_SIZE
+    );
+    for (const edge of existingHubEdges) {
+      const edgeEvidenceId = stringProp(edge.properties.evidenceId);
+      const edgeSourceId = stringProp(edge.properties.sourceId);
+      const fromRemoved = edge.fromStableKey !== undefined && removedNodeStableKeys.has(edge.fromStableKey);
+      const matchesRestricted =
+        (edgeEvidenceId !== undefined && hubRestrictedSet.has(edgeEvidenceId)) ||
+        (edgeSourceId !== undefined && hubRestrictedSet.has(edgeSourceId));
+      if (!matchesRestricted && !fromRemoved) continue;
+      if (edge.toStableKey !== undefined) {
+        affectedHubKeys.add(edge.toStableKey);
+      }
+      if (!droppedHubEdgeKeys.has(edge.stableKey)) {
+        droppedHubEdgeKeys.add(edge.stableKey);
+        standaloneRemovedEdges.push({ edgeLabel: linkedToHubEdgeLabel, stableKey: edge.stableKey });
+      }
+    }
   }
 
   const nodeFilters: HelixPropertyFilter[] = [];
@@ -1252,17 +1602,65 @@ async function applyTargetedVisibilityDrop(
 
   await writer.ensureEqualityIndexes();
   await writer.ensureRangeIndexes();
-  const dropResult = await writer.dropDerivedElements({
-    databaseName: input.databaseName,
-    nodeFilters,
-    edgeSelectors: standaloneRemovedEdges,
-    verifyZeroNodeFilters: nodeFilters
-  });
-  if (!dropResult.verifiedClean) {
-    return undefined;
+  if (nodeFilters.length > 0 || standaloneRemovedEdges.length > 0) {
+    const dropResult = await writer.dropDerivedElements({
+      databaseName: input.databaseName,
+      nodeFilters,
+      edgeSelectors: standaloneRemovedEdges,
+      verifyZeroNodeFilters: nodeFilters
+    });
+    if (!dropResult.verifiedClean) {
+      return undefined;
+    }
   }
 
   const additions = plan.entries.filter((entry) => !prevByKey.has(replayKey(entry)));
+
+  if (hubRestrictedSet.size > 0 || affectedHubKeys.size > 0 || candidatePrunedHubKeys.size > 0) {
+    const remainingHubEdges = await readAllEdgesByLabelPaginated(
+      input.transport,
+      input.databaseName,
+      linkedToHubEdgeLabel,
+      DEFAULT_ONTOLOGY_WORKSPACE_PAGE_SIZE
+    );
+    const stillReferencedHubKeys = new Set<string>();
+    for (const edge of remainingHubEdges) {
+      const edgeEvidenceId = stringProp(edge.properties.evidenceId);
+      const edgeSourceId = stringProp(edge.properties.sourceId);
+      if (
+        droppedHubEdgeKeys.has(edge.stableKey) ||
+        (edgeEvidenceId !== undefined && hubRestrictedSet.has(edgeEvidenceId)) ||
+        (edgeSourceId !== undefined && hubRestrictedSet.has(edgeSourceId))
+      ) {
+        return undefined;
+      }
+      if (edge.toStableKey !== undefined) {
+        stillReferencedHubKeys.add(edge.toStableKey);
+      }
+    }
+    for (const addition of additions) {
+      if (addition.kind === "edge" && addition.edgeLabel === linkedToHubEdgeLabel) {
+        stillReferencedHubKeys.add(addition.to.stableKey);
+      }
+    }
+    const orphanedHubKeys = [...new Set([...affectedHubKeys, ...candidatePrunedHubKeys])].filter(
+      (hubKey) => !stillReferencedHubKeys.has(hubKey)
+    );
+    if (orphanedHubKeys.length > 0) {
+      const hubFilters: HelixPropertyFilter[] = [
+        { label: identifierHubLabel, property: "stableKey", values: orphanedHubKeys }
+      ];
+      const hubDropResult = await writer.dropDerivedElements({
+        databaseName: input.databaseName,
+        nodeFilters: hubFilters,
+        verifyZeroNodeFilters: hubFilters
+      });
+      if (!hubDropResult.verifiedClean) {
+        return undefined;
+      }
+    }
+  }
+
   const updated = supersededNodes.length > 0 ? await writer.writeBatch(supersededNodes) : [];
   const added = additions.length > 0 ? await writer.writeDelta(additions) : [];
   if (additions.some((entry) => entry.kind === "text-span")) {

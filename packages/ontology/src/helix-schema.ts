@@ -5,7 +5,12 @@ import {
   type RangeIndexSpec,
   type StableKeyEqualityIndexSpec
 } from "../../helix-contrib/src/index.js";
-import { investigativeBridgeLabel, investigativeProjectionLabel } from "./helix-bridge.js";
+import {
+  identifierHubLabel,
+  investigativeBridgeLabel,
+  investigativeProjectionLabel,
+  linkedToHubEdgeLabel
+} from "./helix-bridge.js";
 import { investigationVocabulary } from "./knowledge-contracts.js";
 
 const labels: Readonly<Record<string, string>> = Object.freeze({
@@ -43,15 +48,10 @@ allow("HAS_DATE", [...helixEntityLabels, "Assertion", "Occurrence"], ["Date"]);
 allow("PARTICIPATED_IN", helixEntityLabels, ["Occurrence"]);
 allow("SUPPORTS_OCCURRENCE", ["Assertion"], ["Occurrence"]);
 allow("MATTER_INCLUDES", ["Matter"], [...helixEntityLabels, "Document", "Assertion"]);
+allow(linkedToHubEdgeLabel, ["Document", "Passage", "Assertion", "Occurrence", ...helixEntityLabels], [identifierHubLabel]);
 
 export const CESTUS_HELIX_ALLOWLIST = new EndpointAllowlist(rules);
 
-/**
- * Non-unique `stableKey` equality indexes installed by the default projection.
- * Seventeen node labels and eight edge labels. Unique edge indexes are omitted:
- * the first one upgrades Helix storage. Lookups on any other label still scan
- * and return the same rows.
- */
 const stableKeyNodeLabels = [
   ...helixEntityLabels,
   "EvidenceProducer",
@@ -67,6 +67,7 @@ const stableKeyNodeLabels = [
   "Hypothesis",
   investigativeBridgeLabel,
   investigativeProjectionLabel,
+  identifierHubLabel,
   WATERMARK_NODE_LABEL
 ] as const;
 
@@ -78,7 +79,8 @@ const stableKeyEdgeLabels = [
   "RELATES_TO",
   "BOUND_TO",
   "CITES",
-  "HAS_DATE"
+  "HAS_DATE",
+  linkedToHubEdgeLabel
 ] as const;
 
 export const CESTUS_STABLE_KEY_EQUALITY_INDEXES: readonly StableKeyEqualityIndexSpec[] = Object.freeze([
@@ -89,7 +91,9 @@ export const CESTUS_STABLE_KEY_EQUALITY_INDEXES: readonly StableKeyEqualityIndex
 export const CESTUS_PROPERTY_EQUALITY_INDEXES: readonly StableKeyEqualityIndexSpec[] = Object.freeze([
   Object.freeze({ kind: "node" as const, label: "Passage", property: "extractionId" }),
   Object.freeze({ kind: "node" as const, label: "Passage", property: "evidenceId" }),
-  Object.freeze({ kind: "node" as const, label: "Passage", property: "blindspotKind" })
+  Object.freeze({ kind: "node" as const, label: "Passage", property: "blindspotKind" }),
+  Object.freeze({ kind: "node" as const, label: identifierHubLabel, property: "hubKind" }),
+  Object.freeze({ kind: "node" as const, label: identifierHubLabel, property: "normalizedValue" })
 ]);
 
 export const CESTUS_EQUALITY_INDEXES: readonly StableKeyEqualityIndexSpec[] = Object.freeze([

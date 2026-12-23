@@ -10,9 +10,22 @@ export interface InMemoryReadableNode {
   readonly properties: Readonly<Record<string, ScalarPropertyValue>>;
 }
 
+export interface InMemoryReadableEdge {
+  readonly engineId?: string;
+  readonly label: string;
+  readonly databaseName: string;
+  readonly stableKey: string;
+  readonly fromEngineId?: string;
+  readonly toEngineId?: string;
+  readonly fromStableKey?: string;
+  readonly toStableKey?: string;
+  readonly properties: Readonly<Record<string, ScalarPropertyValue>>;
+}
+
 export function executeInMemoryRead(
   nodes: readonly InMemoryReadableNode[],
-  batch: ReadBatch
+  batch: ReadBatch,
+  edges: readonly InMemoryReadableEdge[] = []
 ): Record<string, unknown> {
   const parsed = JSON.parse(batch.toQueryJson()) as unknown;
   const root = asRecord(parsed);
@@ -30,7 +43,7 @@ export function executeInMemoryRead(
     if (typeof name !== "string" || name.length === 0) {
       throw new HelixTextIndexError("text_index_error", "In-memory read entry is missing a binding name.");
     }
-    result[name] = rowsForRoot(query.root, nodes);
+    result[name] = rowsForRoot(query.root, nodes, edges);
   }
   return result;
 }
@@ -70,9 +83,21 @@ export function executeInMemoryTextIndexWrite(
   }
 }
 
-function rowsForRoot(root: unknown, nodes: readonly InMemoryReadableNode[]): unknown[] {
-  const valueMap = asRecord(asRecord(root).value_map);
-  if (asRecord(root).value_map === undefined) {
+function rowsForRoot(
+  root: unknown,
+  nodes: readonly InMemoryReadableNode[],
+  edges: readonly InMemoryReadableEdge[]
+): unknown[] {
+  const rootRecord = asRecord(root);
+  if (rootRecord.shortest_path !== undefined) {
+    return executeShortestPath(rootRecord.shortest_path, nodes, edges);
+  }
+  if (rootRecord.edge_properties !== undefined) {
+    const edgeProps = asRecord(rootRecord.edge_properties);
+    return filterEdges(edgeProps.input, nodes, edges).map((edge) => projectEdge(edge));
+  }
+  const valueMap = asRecord(rootRecord.value_map);
+  if (rootRecord.value_map === undefined) {
     throw new HelixTextIndexError("text_index_error", "In-memory read root is not a value_map.");
   }
   const properties = Array.isArray(valueMap.properties)
@@ -84,10 +109,143 @@ function rowsForRoot(root: unknown, nodes: readonly InMemoryReadableNode[]): unk
       "The in-memory transport does not rank text. Stub Helix text-search rows in the test."
     );
   }
-  return filterNodes(valueMap.input, nodes).map((node) => projectNode(node, properties));
+  return filterNodes(valueMap.input, nodes, edges).map((node) => projectNode(node, properties));
 }
 
-function filterNodes(step: unknown, nodes: readonly InMemoryReadableNode[]): InMemoryReadableNode[] {
+function executeShortestPath(
+  step: unknown,
+  nodes: readonly InMemoryReadableNode[],
+  edges: readonly InMemoryReadableEdge[]
+): unknown[] {
+  const record = asRecord(step);
+  const sourceIds = extractNodeRefIds(record.source);
+  const targetIds = extractNodeRefIds(record.target);
+  const maxDepth = record.max_depth;
+  const label = typeof record.label === "string" ? record.label : undefined;
+  const direction = record.direction === "out" || record.direction === "in" || record.direction === "both"
+    ? record.direction
+    : "both";
+  if (
+    sourceIds.length !== 1 ||
+    targetIds.length !== 1 ||
+    typeof maxDepth !== "number" ||
+    !Number.isSafeInteger(maxDepth) ||
+    maxDepth < 1
+  ) {
+    throw new HelixTextIndexError("text_index_error", "In-memory shortest_path step is incomplete.");
+  }
+  const sourceId = sourceIds[0]!;
+  const targetId = targetIds[0]!;
+  const nodeById = new Map<string, InMemoryReadableNode>();
+  for (const node of nodes) {
+    if (node.engineId !== undefined) {
+      nodeById.set(node.engineId, node);
+    }
+  }
+  if (!nodeById.has(sourceId) || !nodeById.has(targetId)) {
+    return [];
+  }
+  if (sourceId === targetId) {
+    return [sourceId];
+  }
+
+  const outAdj = new Map<string, string[]>();
+  const inAdj = new Map<string, string[]>();
+  const addAdj = (map: Map<string, string[]>, from: string, to: string) => {
+    const list = map.get(from);
+    if (list) list.push(to);
+    else map.set(from, [to]);
+  };
+  for (const edge of edges) {
+    if (label !== undefined && edge.label !== label) continue;
+    if (edge.fromEngineId === undefined || edge.toEngineId === undefined) continue;
+    addAdj(outAdj, edge.fromEngineId, edge.toEngineId);
+    addAdj(inAdj, edge.toEngineId, edge.fromEngineId);
+  }
+  const neighbors = (id: string, dir: "out" | "in" | "both"): string[] => {
+    if (dir === "out") return outAdj.get(id) ?? [];
+    if (dir === "in") return inAdj.get(id) ?? [];
+    return [...(outAdj.get(id) ?? []), ...(inAdj.get(id) ?? [])];
+  };
+  const reverseDirection = direction === "out" ? "in" : direction === "in" ? "out" : "both";
+
+  const fwdParent = new Map<string, string | null>([[sourceId, null]]);
+  const bwdParent = new Map<string, string | null>([[targetId, null]]);
+  let fwdFrontier = [sourceId];
+  let bwdFrontier = [targetId];
+  let fwdDepth = 0;
+  let bwdDepth = 0;
+
+  while (fwdFrontier.length > 0 && bwdFrontier.length > 0 && fwdDepth + bwdDepth < maxDepth) {
+    if (fwdFrontier.length <= bwdFrontier.length) {
+      fwdDepth += 1;
+      const nextFrontier: string[] = [];
+      for (const current of fwdFrontier) {
+        for (const next of neighbors(current, direction)) {
+          if (fwdParent.has(next)) continue;
+          fwdParent.set(next, current);
+          if (bwdParent.has(next)) {
+            return reconstructBidirectionalPath(next, fwdParent, bwdParent);
+          }
+          nextFrontier.push(next);
+        }
+      }
+      fwdFrontier = nextFrontier;
+    } else {
+      bwdDepth += 1;
+      const nextFrontier: string[] = [];
+      for (const current of bwdFrontier) {
+        for (const next of neighbors(current, reverseDirection)) {
+          if (bwdParent.has(next)) continue;
+          bwdParent.set(next, current);
+          if (fwdParent.has(next)) {
+            return reconstructBidirectionalPath(next, fwdParent, bwdParent);
+          }
+          nextFrontier.push(next);
+        }
+      }
+      bwdFrontier = nextFrontier;
+    }
+  }
+  return [];
+}
+
+function reconstructBidirectionalPath(
+  meeting: string,
+  fwdParent: ReadonlyMap<string, string | null>,
+  bwdParent: ReadonlyMap<string, string | null>
+): string[] {
+  const left: string[] = [];
+  let cursor: string | null | undefined = meeting;
+  while (cursor !== null && cursor !== undefined) {
+    left.push(cursor);
+    cursor = fwdParent.get(cursor);
+  }
+  left.reverse();
+  let rightCursor = bwdParent.get(meeting);
+  while (rightCursor !== null && rightCursor !== undefined) {
+    left.push(rightCursor);
+    rightCursor = bwdParent.get(rightCursor);
+  }
+  return left;
+}
+
+function extractNodeRefIds(ref: unknown): string[] {
+  const ids = asRecord(ref).ids;
+  if (!Array.isArray(ids)) return [];
+  const out: string[] = [];
+  for (const item of ids) {
+    if (typeof item === "number" || typeof item === "bigint") out.push(String(item));
+    else if (typeof item === "string" && /^\d+$/.test(item)) out.push(item);
+  }
+  return out;
+}
+
+function filterNodes(
+  step: unknown,
+  nodes: readonly InMemoryReadableNode[],
+  edges: readonly InMemoryReadableEdge[]
+): InMemoryReadableNode[] {
   const record = asRecord(step);
   if (record.limit !== undefined) {
     const limit = asRecord(record.limit);
@@ -95,7 +253,7 @@ function filterNodes(step: unknown, nodes: readonly InMemoryReadableNode[]): InM
     if (typeof count !== "number" || !Number.isSafeInteger(count) || count < 0) {
       throw new HelixTextIndexError("text_index_error", "In-memory limit step is missing a literal count.");
     }
-    return filterNodes(limit.input, nodes).slice(0, count);
+    return filterNodes(limit.input, nodes, edges).slice(0, count);
   }
   if (record.order_by_multiple !== undefined) {
     const orderStep = asRecord(record.order_by_multiple);
@@ -103,7 +261,7 @@ function filterNodes(step: unknown, nodes: readonly InMemoryReadableNode[]): InM
     if (!Array.isArray(orderings)) {
       throw new HelixTextIndexError("text_index_error", "In-memory order_by_multiple step is missing orderings.");
     }
-    const items = [...filterNodes(orderStep.input, nodes)];
+    const items = [...filterNodes(orderStep.input, nodes, edges)];
     items.sort((left, right) => compareByOrderings(left, right, orderings));
     return items;
   }
@@ -114,7 +272,7 @@ function filterNodes(step: unknown, nodes: readonly InMemoryReadableNode[]): InM
     if (typeof property !== "string") {
       throw new HelixTextIndexError("text_index_error", "In-memory order_by step is missing a property.");
     }
-    const items = [...filterNodes(orderStep.input, nodes)];
+    const items = [...filterNodes(orderStep.input, nodes, edges)];
     items.sort((left, right) => compareByOrderings(left, right, [[property, direction]]));
     return items;
   }
@@ -122,7 +280,7 @@ function filterNodes(step: unknown, nodes: readonly InMemoryReadableNode[]): InM
     const dedup = asRecord(record.dedup);
     const seen = new Set<string>();
     const unique: InMemoryReadableNode[] = [];
-    for (const node of filterNodes(dedup.input, nodes)) {
+    for (const node of filterNodes(dedup.input, nodes, edges)) {
       const key = `${node.databaseName}\0${node.label}\0${node.engineId ?? node.stableKey}`;
       if (!seen.has(key)) {
         seen.add(key);
@@ -133,7 +291,7 @@ function filterNodes(step: unknown, nodes: readonly InMemoryReadableNode[]): InM
   }
   if (record.where !== undefined) {
     const where = asRecord(record.where);
-    return filterNodes(where.input, nodes).filter((node) => matchPredicate(where.predicate, node));
+    return filterNodes(where.input, nodes, edges).filter((node) => matchPredicate(where.predicate, node));
   }
   if (record.has !== undefined) {
     const has = asRecord(record.has);
@@ -142,7 +300,40 @@ function filterNodes(step: unknown, nodes: readonly InMemoryReadableNode[]): InM
     if (typeof property !== "string" || expected === undefined) {
       throw new HelixTextIndexError("text_index_error", "In-memory has step is missing a property or value.");
     }
-    return filterNodes(has.input, nodes).filter((node) => node.properties[property] === expected);
+    return filterNodes(has.input, nodes, edges).filter((node) => scalarsEqual(readNodeField(node, property), expected));
+  }
+  if (record.out_n !== undefined) {
+    const outN = asRecord(record.out_n);
+    const matchedEdges = filterEdges(outN.input, nodes, edges);
+    const nodeById = indexNodesByEngineId(nodes);
+    const out: InMemoryReadableNode[] = [];
+    for (const edge of matchedEdges) {
+      const target = edge.toEngineId === undefined ? undefined : nodeById.get(edge.toEngineId);
+      if (target !== undefined) out.push(target);
+    }
+    return out;
+  }
+  if (record.in_n !== undefined) {
+    const inN = asRecord(record.in_n);
+    const matchedEdges = filterEdges(inN.input, nodes, edges);
+    const nodeById = indexNodesByEngineId(nodes);
+    const out: InMemoryReadableNode[] = [];
+    for (const edge of matchedEdges) {
+      const source = edge.fromEngineId === undefined ? undefined : nodeById.get(edge.fromEngineId);
+      if (source !== undefined) out.push(source);
+    }
+    return out;
+  }
+  if (record.nodes !== undefined) {
+    const reference = asRecord(record.nodes).reference;
+    if (reference === "all") {
+      return [...nodes];
+    }
+    const ids = new Set(extractNodeRefIds(reference));
+    if (ids.size > 0) {
+      return nodes.filter((node) => node.engineId !== undefined && ids.has(node.engineId));
+    }
+    throw new HelixTextIndexError("text_index_error", "Unsupported in-memory nodes reference.");
   }
   if (record.nodes_where !== undefined) {
     const predicate = asRecord(record.nodes_where).predicate;
@@ -151,7 +342,122 @@ function filterNodes(step: unknown, nodes: readonly InMemoryReadableNode[]): InM
   throw new HelixTextIndexError("text_index_error", "Unsupported in-memory read step.");
 }
 
-function matchPredicate(predicate: unknown, node: InMemoryReadableNode): boolean {
+function filterEdges(
+  step: unknown,
+  nodes: readonly InMemoryReadableNode[],
+  edges: readonly InMemoryReadableEdge[]
+): InMemoryReadableEdge[] {
+  const record = asRecord(step);
+  if (record.limit !== undefined) {
+    const limit = asRecord(record.limit);
+    const count = asRecord(limit.count).literal;
+    if (typeof count !== "number" || !Number.isSafeInteger(count) || count < 0) {
+      throw new HelixTextIndexError("text_index_error", "In-memory edge limit step is missing a literal count.");
+    }
+    return filterEdges(limit.input, nodes, edges).slice(0, count);
+  }
+  if (record.order_by !== undefined) {
+    const orderStep = asRecord(record.order_by);
+    const property = orderStep.property;
+    const direction = orderStep.order ?? orderStep.direction ?? "asc";
+    if (typeof property !== "string") {
+      throw new HelixTextIndexError("text_index_error", "In-memory edge order_by step is missing a property.");
+    }
+    const items = [...filterEdges(orderStep.input, nodes, edges)];
+    items.sort((left, right) => compareByOrderings(left, right, [[property, direction]]));
+    return items;
+  }
+  if (record.dedup !== undefined) {
+    const dedup = asRecord(record.dedup);
+    const seen = new Set<string>();
+    const unique: InMemoryReadableEdge[] = [];
+    for (const edge of filterEdges(dedup.input, nodes, edges)) {
+      const key = `${edge.databaseName}\0${edge.label}\0${edge.engineId ?? edge.stableKey}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        unique.push(edge);
+      }
+    }
+    return unique;
+  }
+  if (record.where !== undefined) {
+    const where = asRecord(record.where);
+    return filterEdges(where.input, nodes, edges).filter((edge) => matchPredicate(where.predicate, edge));
+  }
+  if (record.has !== undefined || record.edge_has !== undefined) {
+    const has = asRecord(record.has ?? record.edge_has);
+    const property = has.property;
+    const expected = literalScalar(has.value);
+    if (typeof property !== "string" || expected === undefined) {
+      throw new HelixTextIndexError("text_index_error", "In-memory edge has step is missing a property or value.");
+    }
+    return filterEdges(has.input, nodes, edges).filter((edge) => scalarsEqual(readElementField(edge, property), expected));
+  }
+  if (record.out_e !== undefined) {
+    const outE = asRecord(record.out_e);
+    const label = typeof outE.label === "string" ? outE.label : undefined;
+    const sourceNodes = filterNodes(outE.input, nodes, edges);
+    const sourceIds = new Set(sourceNodes.map((node) => node.engineId).filter((id): id is string => id !== undefined));
+    return edges.filter(
+      (edge) =>
+        edge.fromEngineId !== undefined &&
+        sourceIds.has(edge.fromEngineId) &&
+        (label === undefined || edge.label === label)
+    );
+  }
+  if (record.in_e !== undefined) {
+    const inE = asRecord(record.in_e);
+    const label = typeof inE.label === "string" ? inE.label : undefined;
+    const targetNodes = filterNodes(inE.input, nodes, edges);
+    const targetIds = new Set(targetNodes.map((node) => node.engineId).filter((id): id is string => id !== undefined));
+    return edges.filter(
+      (edge) =>
+        edge.toEngineId !== undefined &&
+        targetIds.has(edge.toEngineId) &&
+        (label === undefined || edge.label === label)
+    );
+  }
+  if (record.edges !== undefined) {
+    const reference = asRecord(record.edges).reference;
+    if (reference === "all") {
+      return [...edges];
+    }
+    const ids = new Set(extractNodeRefIds(reference));
+    if (ids.size > 0) {
+      return edges.filter((edge) => edge.engineId !== undefined && ids.has(edge.engineId));
+    }
+    throw new HelixTextIndexError("text_index_error", "Unsupported in-memory edges reference.");
+  }
+  if (record.edges_where !== undefined) {
+    const predicate = asRecord(record.edges_where).predicate;
+    return edges.filter((edge) => matchPredicate(predicate, edge));
+  }
+  throw new HelixTextIndexError("text_index_error", "Unsupported in-memory edge read step.");
+}
+
+function indexNodesByEngineId(nodes: readonly InMemoryReadableNode[]): Map<string, InMemoryReadableNode> {
+  const byId = new Map<string, InMemoryReadableNode>();
+  for (const node of nodes) {
+    if (node.engineId !== undefined) {
+      byId.set(node.engineId, node);
+    }
+  }
+  return byId;
+}
+
+function projectEdge(edge: InMemoryReadableEdge): Record<string, unknown> {
+  return {
+    $id: edge.engineId ?? edge.stableKey,
+    $label: edge.label,
+    ...(edge.fromEngineId === undefined ? {} : { $from: edge.fromEngineId }),
+    ...(edge.toEngineId === undefined ? {} : { $to: edge.toEngineId }),
+    ...edge.properties
+  };
+}
+
+type ReadableElement = InMemoryReadableNode | InMemoryReadableEdge;
+
+function matchPredicate(predicate: unknown, node: ReadableElement): boolean {
   const record = asRecord(predicate);
   if (record.contains !== undefined) {
     const contains = asRecord(record.contains);
@@ -177,11 +483,11 @@ function matchPredicate(predicate: unknown, node: InMemoryReadableNode): boolean
     if (typeof property !== "string" || values === undefined) {
       throw new HelixTextIndexError("text_index_error", "In-memory is_in predicate is incomplete.");
     }
-    const actual = readNodeField(node, property);
+    const actual = readElementField(node, property);
     if (actual === undefined) {
       return false;
     }
-    return values.some((candidate) => candidate === actual);
+    return values.some((candidate) => scalarsEqual(candidate, actual));
   }
   if (record.or !== undefined) {
     const predicates = asRecord(record.or).predicates;
@@ -207,7 +513,7 @@ function matchPredicate(predicate: unknown, node: InMemoryReadableNode): boolean
     if (left === "$label") {
       return node.label === right;
     }
-    return readNodeField(node, left) === right;
+    return scalarsEqual(readElementField(node, left), right);
   }
   if (record.gte !== undefined) {
     return matchComparison(record.gte, node, (cmp) => cmp >= 0);
@@ -226,14 +532,14 @@ function matchPredicate(predicate: unknown, node: InMemoryReadableNode): boolean
     if (typeof property !== "string") {
       throw new HelixTextIndexError("text_index_error", "In-memory is_not_null predicate is incomplete.");
     }
-    return readNodeField(node, property) !== undefined;
+    return readElementField(node, property) !== undefined;
   }
   throw new HelixTextIndexError("text_index_error", "Unsupported in-memory predicate.");
 }
 
 function matchComparison(
   raw: unknown,
-  node: InMemoryReadableNode,
+  node: ReadableElement,
   accept: (comparison: number) => boolean
 ): boolean {
   const comparison = asRecord(raw);
@@ -242,7 +548,7 @@ function matchComparison(
   if (typeof left !== "string" || right === undefined) {
     throw new HelixTextIndexError("text_index_error", "In-memory comparison predicate is incomplete.");
   }
-  const actual = readNodeField(node, left);
+  const actual = readElementField(node, left);
   if (actual === undefined) {
     return false;
   }
@@ -251,8 +557,8 @@ function matchComparison(
 }
 
 function compareByOrderings(
-  left: InMemoryReadableNode,
-  right: InMemoryReadableNode,
+  left: ReadableElement,
+  right: ReadableElement,
   orderings: readonly unknown[]
 ): number {
   for (const entry of orderings) {
@@ -261,8 +567,8 @@ function compareByOrderings(
     }
     const property = entry[0];
     const desc = entry[1] === "desc";
-    const lv = readNodeField(left, property);
-    const rv = readNodeField(right, property);
+    const lv = readElementField(left, property);
+    const rv = readElementField(right, property);
     if (lv === undefined && rv === undefined) {
       continue;
     }
@@ -280,7 +586,11 @@ function compareByOrderings(
   return 0;
 }
 
-function readNodeField(node: InMemoryReadableNode, property: string): ScalarPropertyValue | bigint | undefined {
+function readElementField(element: ReadableElement, property: string): ScalarPropertyValue | bigint | undefined {
+  return readNodeField(element, property);
+}
+
+function readNodeField(node: ReadableElement, property: string): ScalarPropertyValue | bigint | undefined {
   if (property === "$id") {
     const raw = node.engineId ?? node.stableKey;
     return /^\d+$/.test(raw) ? BigInt(raw) : raw;
@@ -289,6 +599,20 @@ function readNodeField(node: InMemoryReadableNode, property: string): ScalarProp
     return node.label;
   }
   return node.properties[property];
+}
+
+function scalarsEqual(
+  left: ScalarPropertyValue | bigint | undefined,
+  right: ScalarPropertyValue | bigint | undefined
+): boolean {
+  if (left === undefined || right === undefined) return false;
+  if (left === right) return true;
+  if (typeof left === "bigint" || typeof right === "bigint") {
+    const lb = toComparableBigInt(left);
+    const rb = toComparableBigInt(right);
+    return lb !== undefined && rb !== undefined && lb === rb;
+  }
+  return false;
 }
 
 function compareScalars(
