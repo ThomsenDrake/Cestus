@@ -150,7 +150,8 @@ export async function runPrrNegotiationWorkflow(
     return await failedModelOutputResult(input, prepared, invocation.eventIds);
   }
   const resolvedPacks = prepared.promptArtifact.resolvedContextPacks ?? [];
-  if (specialistOutputCrossContaminated(jurisdictionPackName(resolvedPacks), output)) {
+  const { passageCitations: _passageCitations, ...advisoryOutput } = output;
+  if (specialistOutputCrossContaminated(jurisdictionPackName(resolvedPacks), advisoryOutput)) {
     return await failedModelOutputResult(input, prepared, invocation.eventIds);
   }
   const feeBinding = bindDeterministicFeeAudit(resolvedPacks);

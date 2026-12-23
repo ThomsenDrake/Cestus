@@ -1307,7 +1307,7 @@ function canonicalRegisteredRendererMaterial(
 
 function renderTemplateLine(template: string, values: Readonly<Record<string, string | number>>): string {
   return Object.entries(values).reduce(
-    (rendered, [key, value]) => rendered.replace(`{${key}}`, String(value)),
+    (rendered, [key, value]) => rendered.replace(`{${key}}`, () => String(value)),
     template
   );
 }

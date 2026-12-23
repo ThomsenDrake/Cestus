@@ -72,7 +72,17 @@ const offeredPassageB = {
   textSha256: sha256(passageBText)
 } as const;
 
-function boundCorpusPayload(passages: readonly (typeof offeredPassageA | typeof offeredPassageB)[]): CorpusPassagesPayload {
+interface TestCorpusPassage {
+  readonly passageId: string;
+  readonly evidenceId: string;
+  readonly contentHash: ContentHash;
+  readonly locator: string;
+  readonly matchedBy: readonly ("exact" | "bm25")[];
+  readonly text: string;
+  readonly textSha256: ContentHash;
+}
+
+function boundCorpusPayload(passages: readonly TestCorpusPassage[]): CorpusPassagesPayload {
   return {
     schemaVersion: "corpus-passages.v1",
     status: "bound",
@@ -706,6 +716,362 @@ describe("Phase 1 C6b corpus passages prompts and verbatim citation verification
     if (prr.runType === "prr-negotiation") {
       expect(prr.value.passageCitations).toEqual([]);
     }
+  });
+
+  it("preserves literal dollar-sign replacement sequences in rendered corpus prompts and verifies quotes verbatim", async () => {
+    const dollarText = "Appropriation table marks line item $$ ($& / $` / $') for transit maintenance.";
+    const dollarPassage: TestCorpusPassage = {
+      passageId: "passage_dollar_01",
+      evidenceId: "ev_dollar_01",
+      contentHash: sha256("dollar-body-01"),
+      locator: "page 4",
+      matchedBy: ["exact"],
+      text: dollarText,
+      textSha256: sha256(dollarText)
+    };
+    const corpusPayload = boundCorpusPayload([dollarPassage]);
+    for (const runType of ["timeline-builder", "report-builder", "prr-negotiation"] as const) {
+      const registration = productionSpecialistPromptRegistrationFor(runType);
+      const registry = createContextPackRegistry();
+      for (const requirement of registration.contextRequirements) {
+        if (requirement.requirementMode !== "always") continue;
+        const parser = (payload: AgentContextPackJsonValue) => payload;
+        Object.defineProperty(parser, "cestusContextPackParserId", { value: requirement.contextPackId });
+        registerContextPackPayloadParserAuthority(parser);
+        registry.register({
+          descriptor: {
+            contextPackId: requirement.contextPackId,
+            version: 1,
+            label: `Dollar ${requirement.contextPackId}`,
+            maxBytes: 65_536,
+            requiredProvenanceKinds: ["event-id"],
+            redactionPolicy: "safe-summary",
+            sourceProjection: "c6b.dollar"
+          },
+          parsePayload: parser,
+          build: () => buildResolvedContextPack({
+            contextPackId: requirement.contextPackId,
+            version: 1,
+            generatedAt: now(),
+            payload: requirement.contextPackId === "corpus-passages.v1"
+              ? corpusPayload as unknown as AgentContextPackJsonValue
+              : samplePackPayload(requirement.contextPackId),
+            safeSummary: `Verified ${requirement.contextPackId}.`,
+            provenanceRefs: ["evt_dollar_001"],
+            ...(requirement.contextPackId === "prr-read-model.v1"
+              ? { scope: { kind: "prr-request", id: "prr_c6b_001" } }
+              : {})
+          })
+        });
+      }
+      const resolvedContextPacks = await Promise.all(
+        registration.contextRequirements
+          .filter((req) => req.requirementMode === "always")
+          .map(async (req) => await registry.buildResolved(req.contextPackId))
+      );
+      const prompt = renderProductionSpecialistPrompt({
+        taskId: `task_dollar_${runType}`,
+        runId: `run_dollar_${runType}`,
+        runType,
+        generatedAt: now(),
+        scope: runType === "prr-negotiation"
+          ? { kind: "prr-request", refs: ["prr_c6b_001"], associatedPrrRequestId: "prr_c6b_001" }
+          : { kind: "task", refs: [`task_dollar_${runType}`] },
+        resolvedContextPacks
+      });
+      expect(prompt.text).toContain(JSON.stringify(dollarText));
+      const match = /Corpus passage 1 text: ("(?:[^"\\]|\\.)*")/.exec(prompt.text);
+      expect(match).not.toBeNull();
+      const renderedText = JSON.parse(match![1]!) as string;
+      expect(renderedText).toBe(dollarText);
+      const verified = verifyCorpusPassageCitations(
+        [{ passageId: dollarPassage.passageId, quote: renderedText }],
+        corpusPayload,
+        new Map([[dollarPassage.evidenceId, dollarPassage.contentHash]])
+      );
+      expect(verified.citations).toHaveLength(1);
+      expect(verified.droppedCitationCount).toBe(0);
+    }
+  });
+
+  it("allows opposite-jurisdiction markers inside verified or dropped PRR passageCitations while still rejecting them in advisory fields", async () => {
+    const flPassageText = "The county clerk replied that requesters should contact OGIS for federal mediation.";
+    const flPassage: TestCorpusPassage = {
+      passageId: "passage_fl_ogis_01",
+      evidenceId: "ev_fl_ogis_01",
+      contentHash: sha256("fl-ogis-body-01"),
+      locator: "page 1",
+      matchedBy: ["exact"],
+      text: flPassageText,
+      textSha256: sha256(flPassageText)
+    };
+    const runFloridaPrr = async (responsePayload: Record<string, unknown>, suffix: string) => {
+      const dir = mkdtempSync(join(tmpdir(), `cestus-c6b-fl-ogis-${suffix}-`));
+      tempDirs.push(dir);
+      const ledger = new InMemoryEventLedger();
+      const runtime = createAgentRuntime({
+        ledger,
+        actor,
+        now,
+        providers: [new FakeModelProvider({
+          providerId: "provider_fake_local",
+          modelFamilies: ["fake-local"],
+          responseText: JSON.stringify(responsePayload)
+        })]
+      });
+      const runId = `run_prr_fl_${suffix}`;
+      const taskId = `task_prr_fl_${suffix}`;
+      await runtime.initializeDefaultIdentity({ workspaceId: "ws_prr_fl" });
+      await runtime.createTask({ taskId, title: "Florida fee review", requestedBy: actor.id, priority: "normal" });
+      const scope = { kind: "prr-request" as const, refs: ["prr_fl_001"], associatedPrrRequestId: "prr_fl_001" };
+      await runtime.startRun({ runId, taskId, runType: "prr-negotiation", scope: { kind: "workspace", refs: ["ws_prr_fl"] } });
+      const registry = createContextPackRegistry();
+      const registration = productionSpecialistPromptRegistrationFor("prr-negotiation");
+      for (const requirement of registration.contextRequirements) {
+        const parser = (payload: AgentContextPackJsonValue) => payload;
+        Object.defineProperty(parser, "cestusContextPackParserId", { value: requirement.contextPackId });
+        registerContextPackPayloadParserAuthority(parser);
+        const payload: AgentContextPackJsonValue =
+          requirement.contextPackId === "jurisdiction-pack-summary.v1"
+            ? {
+                schemaVersion: "jurisdiction-pack-summary-context.v1",
+                packName: "florida-public-records",
+                packVersion: "0.1.0",
+                jurisdiction: "Florida",
+                jurisdictionRef: "jurisdiction_florida_001",
+                citedRules: [{
+                  id: "fl-reasonable-time",
+                  ruleRef: "jurisdiction-rule:florida-public-records@0.1.0:fl-reasonable-time",
+                  kind: "deadline",
+                  label: "Reasonable time",
+                  citation: "Fla. Stat. 119.07(1)(a)"
+                }],
+                advisoryPosture: { summary: "Advisory only." },
+                omissions: []
+              }
+            : requirement.contextPackId === "evidence-summary.v1"
+              ? {
+                  items: [{
+                    evidenceId: flPassage.evidenceId,
+                    contentHash: flPassage.contentHash,
+                    ingestionEventId: "evt_ingest_fl_01",
+                    safeNarrative: "County clerk reply."
+                  }]
+                }
+              : requirement.contextPackId === "corpus-passages.v1"
+                ? boundCorpusPayload([flPassage]) as unknown as AgentContextPackJsonValue
+                : requirement.contextPackId === "prr-read-model.v1"
+                  ? {
+                      scope: { kind: "prr-request", id: "prr_fl_001" },
+                      requestStream: { requestId: "prr_fl_001", agencyName: "Harbor County Clerk", subject: "Audit logs", status: "sent", sourceEventIds: ["evt_prr_fl_001"] },
+                      diagnostics: [{ eventId: "evt_prr_fl_001", type: "prr.request.created", occurredAt: "2026-03-22T10:00:00.000Z" }],
+                      sourceRefs: {
+                        evidence: [{ id: flPassage.evidenceId, contentHash: flPassage.contentHash, sourceEventId: "evt_prr_fl_001" }],
+                        correspondence: []
+                      }
+                    }
+                  : samplePackPayload(requirement.contextPackId);
+        registry.register({
+          descriptor: {
+            contextPackId: requirement.contextPackId,
+            version: 1,
+            label: `FL ${requirement.contextPackId}`,
+            maxBytes: 65_536,
+            requiredProvenanceKinds: ["event-id"],
+            redactionPolicy: "safe-summary",
+            sourceProjection: "prr.test"
+          },
+          parsePayload: parser,
+          build: () => buildResolvedContextPack({
+            contextPackId: requirement.contextPackId,
+            version: 1,
+            generatedAt: now(),
+            payload,
+            safeSummary: `Verified ${requirement.contextPackId}.`,
+            provenanceRefs: ["evt_prr_fl_001"],
+            ...(requirement.contextPackId === "prr-read-model.v1" ? { scope: { kind: "prr-request", id: "prr_fl_001" } } : {})
+          })
+        });
+      }
+      const resolvedContextPacks = await Promise.all(
+        registration.contextRequirements.map(async (req) => await registry.buildResolved(req.contextPackId))
+      );
+      const rendered = renderProductionSpecialistPrompt({
+        taskId,
+        runId,
+        runType: "prr-negotiation",
+        generatedAt: now(),
+        scope,
+        resolvedContextPacks
+      });
+      const serialized = Buffer.from(serializePromptArtifactEnvelope(rendered));
+      const witness = await issueMountedProductionPromptReadback({
+        serializedEnvelope: serialized,
+        authoritativeResolvedContextPacks: rendered.resolvedContextPacks,
+        authority: createMountedProductionPromptReadbackAuthority({
+          currentMount: () => ({ workspaceId: "ws_prr_fl", rootDir: dir, blobRoot: join(dir, "blobs") })
+        }),
+        rereadCanonicalBytes: async () => Buffer.from(serialized)
+      });
+      const blobStore = new FileBlobStore(join(dir, "derivatives"));
+      const derivativeStore = createSpecialistDerivativeArtifactStore(blobStore);
+      const handoffStore = { put: derivativeStore.put, get: blobStore.get.bind(blobStore) };
+      const started = (await ledger.readStream(`agent_run_${runId}`)).find((event) =>
+        event.type === "agent.specialist-run.started"
+      )!;
+      const handoffAuthorityWitness = issueMountedSpecialistHandoffAuthorityWitness({
+        authorityBinding: {
+          workspaceIdentityHash: sha256("ws_prr_fl"),
+          mountGeneration: `prr-fl-gen-${suffix}`,
+          ledgerStoreIdentity: `prr-fl-ledger-${suffix}`,
+          artifactStoreIdentity: `prr-fl-artifacts-${suffix}`,
+          ledgerHighWaterEventId: started.id,
+          policyHash: sha256("prr-fl-policy"),
+          activeLocksHash: sha256("prr-fl-locks")
+        },
+        taskLifecycle: {
+          taskId,
+          attemptId: buildTaskAttemptId({ taskId, runType: "prr-negotiation", retryGeneration: 0 }),
+          runId,
+          runType: "prr-negotiation",
+          retryGeneration: 0
+        },
+        revalidateCurrent: async () => undefined
+      });
+      const result = await runPrrNegotiationWorkflow({
+        ledger,
+        actor,
+        now,
+        contextPacks: registry,
+        scope,
+        runtime,
+        providerReadiness: {
+          schemaVersion: "agent-provider-readiness.v1",
+          generatedAt: now(),
+          cards: [{
+            providerId: "provider_fake_local",
+            label: "Fake local",
+            backendKind: "local-engine",
+            capabilitySummary: ["text"],
+            credentialKindSummary: ["local-no-secret"],
+            state: "works-locally",
+            requiredApprovalClass: "none",
+            credentialHealth: "not-required",
+            dataHandlingPosture: "local-only",
+            safeActionIds: []
+          }],
+          diagnostics: []
+        },
+        runId,
+        taskId,
+        prrRequestId: "prr_fl_001",
+        providerId: "provider_fake_local",
+        modelFamily: "fake-local",
+        credentialRef: { credentialRefId: "agent_credref_fake_local", providerId: "provider_fake_local", kind: "local-no-secret" },
+        correspondenceId: "corr_fl_001",
+        jurisdictionRuleRefs: ["jurisdiction-rule:florida-public-records@0.1.0:fl-reasonable-time"],
+        followUpApprovalPreview: {
+          provider: "gmail",
+          messageSourceEventId: "evt_prr_fl_001",
+          message: {
+            from: "investigator@example.org",
+            to: ["clerk@example.gov"],
+            cc: [],
+            subject: "Florida Chapter 119 follow-up",
+            subjectHash: sha256("Florida Chapter 119 follow-up"),
+            bodyHash: sha256("Please provide responsive records under Chapter 119."),
+            renderedBodyHash: sha256("Please provide responsive records under Chapter 119."),
+            attachments: [],
+            requiresLegalConfirmation: false,
+            providerIdempotencyKey: "followup_prr_fl_001_corr_fl_001"
+          },
+          requestState: {
+            requestCreatedEventId: "evt_prr_fl_001",
+            status: "sent",
+            jurisdictionPack: { name: "florida-public-records", version: "0.1.0" },
+            confirmedStalling: false,
+            initialSentEventId: "evt_prr_fl_002"
+          },
+          providerCapability: {
+            provider: "gmail",
+            canSend: true,
+            canSync: true,
+            canFetchAttachments: false,
+            capabilityRef: sha256("gmail")
+          },
+          legalGateChecks: [{ id: "legal-confirmation-not-required", ready: true, locked: false, detail: "Routine follow-up." }],
+          legalEvidenceBindings: [],
+          lockSnapshot: [],
+          projectionHighWaterMark: 1
+        },
+        derivativeStore: handoffStore,
+        handoffStore,
+        handoffAuthorityWitness,
+        mountedCorpusRead: { harnessToolId: "investigation.harness.read", helixReportHitCount: 1 },
+        mountedPromptReadbackWitness: witness
+      });
+      return { result, blobStore };
+    };
+
+    const allowedQuotes = await runFloridaPrr({
+      draftSummary: "Florida Chapter 119 follow-up clarifying state statutory obligations.",
+      requestFollowUpApproval: false,
+      citedRuleRefs: ["jurisdiction-rule:florida-public-records@0.1.0:fl-reasonable-time"],
+      jurisdictionRefs: ["jurisdiction_florida_001"],
+      deadlineRefs: ["jurisdiction-rule:florida-public-records@0.1.0:fl-reasonable-time"],
+      deadlineNotes: ["Florida Chapter 119 applies to this county agency."],
+      feeOrStallingSignals: [],
+      unresolvedQuestions: [],
+      costStrategy: {
+        recommendation: "two-stage-header-log",
+        rejected: [],
+        tradeoff: "Clarify scope under Florida law.",
+        citedRuleRefs: ["jurisdiction-rule:florida-public-records@0.1.0:fl-reasonable-time"]
+      },
+      passageCitations: [
+        { passageId: flPassage.passageId, quote: "requesters should contact OGIS for federal mediation" },
+        { passageId: flPassage.passageId, quote: "fabricated OGIS escalation quote" }
+      ]
+    }, "quotes");
+
+    expect(allowedQuotes.result.handoff.status, allowedQuotes.result.handoff.safeSummary).toBe("ready-for-review");
+    const draftRef = allowedQuotes.result.handoff.outputArtifacts.find((a) => a.artifactKind === "correspondence-draft-artifact")!;
+    const draft = JSON.parse((await allowedQuotes.blobStore.get(draftRef.artifactHash)).toString("utf8")) as {
+      passageCitations?: readonly { passageId: string; quote: string }[];
+      citationAudit?: { offeredPassageCount: number; citedPassageCount: number; droppedCitationCount: number };
+    };
+    expect(draft.passageCitations).toEqual([
+      expect.objectContaining({
+        passageId: flPassage.passageId,
+        quote: "requesters should contact OGIS for federal mediation"
+      })
+    ]);
+    expect(draft.citationAudit).toEqual({
+      offeredPassageCount: 1,
+      citedPassageCount: 1,
+      droppedCitationCount: 1
+    });
+
+    const contaminatedAdvice = await runFloridaPrr({
+      draftSummary: "Escalate this Florida county request to OGIS immediately.",
+      requestFollowUpApproval: false,
+      citedRuleRefs: ["jurisdiction-rule:florida-public-records@0.1.0:fl-reasonable-time"],
+      jurisdictionRefs: ["jurisdiction_florida_001"],
+      deadlineRefs: ["jurisdiction-rule:florida-public-records@0.1.0:fl-reasonable-time"],
+      deadlineNotes: ["Florida Chapter 119 applies."],
+      feeOrStallingSignals: [],
+      unresolvedQuestions: [],
+      costStrategy: {
+        recommendation: "two-stage-header-log",
+        rejected: [],
+        tradeoff: "Clarify scope.",
+        citedRuleRefs: ["jurisdiction-rule:florida-public-records@0.1.0:fl-reasonable-time"]
+      },
+      passageCitations: []
+    }, "advisory");
+
+    expect(contaminatedAdvice.result.handoff.status).toBe("failed");
+    expect(contaminatedAdvice.result.handoff.outputArtifacts).toEqual([]);
   });
 });
 

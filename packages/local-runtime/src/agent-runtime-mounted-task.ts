@@ -6361,6 +6361,8 @@ function groundedMountedSourcedInvestigationOutput(input: {
 
   const evidenceById = new Map(input.evidence.map((binding) => [binding.evidenceId, binding]));
   const timelineItems: TimelineBuilderSourcedTimelineOutput["timelineItems"] = [];
+  const groundedSourcesByItemId = new Map<string, readonly GroundedTimelineCitationSource[]>();
+  const prrEventEvidenceIds = new Map<string, readonly string[]>();
   const datedEvidenceIds = new Set<string>();
   const rangeEvidenceIds = new Set<string>();
   const seenDates = new Set<string>();
@@ -6368,7 +6370,7 @@ function groundedMountedSourcedInvestigationOutput(input: {
   const timelineAssertions = Array.isArray(assertionItems?.assertions) ? assertionItems.assertions.map(plainRecord) : [];
   const graphDates = [...(input.graphContext?.dates ?? [])].sort((left, right) =>
     right.sources.length - left.sources.length || left.date.localeCompare(right.date) || left.stableKey.localeCompare(right.stableKey));
-  for (const { stableKey, date, sources, assertionId, rangeEnd, rangeEndpointRefs, uncertain } of graphDates) {
+  for (const { stableKey, date, sources, assertionId, rangeEnd, rangeEndQuote, rangeEndLocator, rangeEndpointRefs, uncertain } of graphDates) {
     if (seenDates.has(stableKey)) continue;
     const assertion = timelineAssertions.find(row => row?.assertionId === assertionId);
     const primary = typeof assertion?.evidenceId === "string" ? evidenceById.get(assertion.evidenceId) : undefined;
@@ -6388,8 +6390,19 @@ function groundedMountedSourcedInvestigationOutput(input: {
     const contentHashRefs = [...new Set([...direct.map(source => source.contentHash),
       ...(rangeEndpointRefs ? sources.map(source => source.contentHash) : []), ...(citeAssertion ? [primary.contentHash] : [])])];
     seenDates.add(stableKey);
+    const itemId = `timeline_helix_${createHash("sha256").update(stableKey).digest("hex").slice(0, 24)}`;
+    groundedSourcesByItemId.set(itemId, [
+      ...sources.map((source) => ({
+        evidenceId: source.evidenceId,
+        quote: source.quote,
+        locator: source.locator
+      })),
+      ...(rangeEndpointRefs !== undefined && rangeEndQuote !== undefined
+        ? [{ evidenceId: rangeEndpointRefs.end, quote: rangeEndQuote, locator: rangeEndLocator }]
+        : [])
+    ]);
     timelineItems.push({
-      itemId: `timeline_helix_${createHash("sha256").update(stableKey).digest("hex").slice(0, 24)}`,
+      itemId,
       ...(rangeEnd === undefined
         ? { date, precision: date.length === 4 ? "year" : date.length === 7 ? "month" : "day" }
         : { dateRange: { start: date, end: rangeEnd }, precision: "range", rangeEndpointRefs }),
@@ -6406,6 +6419,7 @@ function groundedMountedSourcedInvestigationOutput(input: {
   }
   appendAcceptedAssertionTimelineItems({
     timelineItems,
+    groundedSourcesByItemId,
     datedEvidenceIds,
     evidenceById,
     events: input.events,
@@ -6414,6 +6428,7 @@ function groundedMountedSourcedInvestigationOutput(input: {
   if (input.associatedPrrRequestId !== undefined) {
     appendPrrTimelineItems({
       timelineItems,
+      prrEventEvidenceIds,
       datedEvidenceIds,
       evidenceById,
       events: input.events,
@@ -6433,11 +6448,15 @@ function groundedMountedSourcedInvestigationOutput(input: {
       ...(item.rangeEndpointRefs === undefined ? [] : [item.rangeEndpointRefs.start, item.rangeEndpointRefs.end]),
       ...item.assertionRefs
         .map((assertionId) => assertionEvidenceById.get(assertionId))
-        .filter((evidenceId): evidenceId is string => evidenceId !== undefined)
+        .filter((evidenceId): evidenceId is string => evidenceId !== undefined),
+      ...item.prrEventRefs.flatMap((eventId) => prrEventEvidenceIds.get(eventId) ?? [])
     ]);
+    const groundedSources = groundedSourcesByItemId.get(item.itemId);
     return {
       ...item,
-      passageCitations: mountedCorpusPassageCitationsForEvidence(input.contextPacks, itemEvidenceIds)
+      passageCitations: groundedSources !== undefined
+        ? mountedCorpusPassageCitationsForGroundedSources(input.contextPacks, groundedSources, itemEvidenceIds)
+        : mountedCorpusPassageCitationsForEvidence(input.contextPacks, itemEvidenceIds)
     };
   });
   groundedTimelineItems.sort((left, right) =>
@@ -6755,6 +6774,7 @@ function groundedMountedContradictionCandidates(input: {
 
 function appendAcceptedAssertionTimelineItems(input: {
   readonly timelineItems: TimelineBuilderSourcedTimelineOutput["timelineItems"];
+  readonly groundedSourcesByItemId: Map<string, readonly GroundedTimelineCitationSource[]>;
   readonly datedEvidenceIds: Set<string>;
   readonly evidenceById: ReadonlyMap<string, EvidenceBinding>;
   readonly events: readonly KnowledgeEvent[];
@@ -6798,6 +6818,14 @@ function appendAcceptedAssertionTimelineItems(input: {
       throw mountedConflict("Accepted assertion timeline identities are ambiguous.");
     }
     itemIds.add(itemId);
+    const grounding = plainRecord(plainRecord(proposed.payload)?.grounding);
+    if (typeof grounding?.quote === "string" && grounding.quote.trim().length > 0) {
+      input.groundedSourcesByItemId.set(itemId, [{
+        evidenceId,
+        quote: grounding.quote,
+        locator: grounding.locator
+      }]);
+    }
     const directEvidenceRefs = input.datedEvidenceIds.has(evidenceId) ? [] : [evidenceId];
     input.timelineItems.push({
       itemId,
@@ -6819,6 +6847,7 @@ function appendAcceptedAssertionTimelineItems(input: {
 
 function appendPrrTimelineItems(input: {
   readonly timelineItems: TimelineBuilderSourcedTimelineOutput["timelineItems"];
+  readonly prrEventEvidenceIds: Map<string, readonly string[]>;
   readonly datedEvidenceIds: Set<string>;
   readonly evidenceById: ReadonlyMap<string, EvidenceBinding>;
   readonly events: readonly KnowledgeEvent[];
@@ -6883,6 +6912,7 @@ function appendPrrTimelineItems(input: {
       throw mountedConflict("Associated PRR event does not match its exact ledger evidence binding.");
     }
     const evidenceIds = refs.map((ref) => ref.evidenceId).sort();
+    input.prrEventEvidenceIds.set(sourceEventId, evidenceIds);
     const directEvidenceIds = evidenceIds.filter((evidenceId) =>
       !input.datedEvidenceIds.has(evidenceId)
     );
@@ -8795,6 +8825,124 @@ function mountedAdvisorySummaryIds(
     throw mountedConflict("Mounted planning summary references are not exact and unique.");
   }
   return Object.freeze((ids as string[]).sort());
+}
+
+interface GroundedTimelineCitationSource {
+  readonly evidenceId: string;
+  readonly quote?: string | undefined;
+  readonly locator?: unknown;
+}
+
+function corpusLocatorScore(passageLocator: string | undefined, sourceLocator: unknown): number {
+  if (passageLocator === undefined || sourceLocator === undefined) return 0;
+  const serialized = JSON.stringify(sourceLocator);
+  if (passageLocator === serialized) return 2;
+  try {
+    const parsedPassage = plainRecord(JSON.parse(passageLocator));
+    const parsedSource = plainRecord(sourceLocator);
+    if (parsedPassage === undefined || parsedSource === undefined) return 0;
+    if (parsedPassage.kind !== parsedSource.kind) return 0;
+    if (typeof parsedPassage.page === "number" && parsedPassage.page === parsedSource.page) return 1;
+    if (typeof parsedPassage.sheet === "string" && parsedPassage.sheet === parsedSource.sheet) return 1;
+    if (
+      typeof parsedPassage.start === "number" &&
+      typeof parsedPassage.end === "number" &&
+      typeof parsedSource.start === "number" &&
+      typeof parsedSource.end === "number" &&
+      parsedPassage.start < parsedSource.end &&
+      parsedSource.start < parsedPassage.end
+    ) {
+      return 1;
+    }
+  } catch {
+    return 0;
+  }
+  return 0;
+}
+
+function sentenceSpansInPassage(text: string): Array<{ readonly start: number; readonly end: number; readonly quote: string }> {
+  const spans: Array<{ readonly start: number; readonly end: number; readonly quote: string }> = [];
+  const pattern = /(?<=[.!?])\s+/g;
+  let cursor = 0;
+  for (const match of text.matchAll(pattern)) {
+    const rawEnd = match.index ?? text.length;
+    const raw = text.slice(cursor, rawEnd);
+    const leadingWhitespace = raw.length - raw.trimStart().length;
+    const trimmed = raw.trim();
+    if (trimmed.length > 0) {
+      const start = cursor + leadingWhitespace;
+      spans.push({ start, end: start + trimmed.length, quote: trimmed });
+    }
+    cursor = rawEnd + match[0].length;
+  }
+  if (cursor < text.length) {
+    const raw = text.slice(cursor);
+    const leadingWhitespace = raw.length - raw.trimStart().length;
+    const trimmed = raw.trim();
+    if (trimmed.length > 0) {
+      const start = cursor + leadingWhitespace;
+      spans.push({ start, end: start + trimmed.length, quote: trimmed });
+    }
+  }
+  return spans;
+}
+
+function mountedCorpusPassageCitationsForGroundedSources(
+  contextPacks: readonly VerifiedResolvedContextPack[],
+  sources: readonly GroundedTimelineCitationSource[],
+  allowedEvidenceIds: ReadonlySet<string>,
+  maxCitations = 4
+): Array<{ readonly passageId: string; readonly quote: string; readonly startUtf16?: number }> {
+  const corpus = corpusPassagesFromPacks(contextPacks);
+  if (corpus?.status !== "bound") return [];
+  const citations: Array<{ readonly passageId: string; readonly quote: string; readonly startUtf16?: number }> = [];
+  const seenKeys = new Set<string>();
+  for (const source of sources) {
+    if (citations.length >= maxCitations) break;
+    if (!allowedEvidenceIds.has(source.evidenceId)) continue;
+    const trimmedQuote = source.quote?.trim();
+    if (trimmedQuote === undefined || trimmedQuote.length === 0) continue;
+    const rankedPassages = corpus.passages
+      .map((passage, index) => ({
+        passage,
+        index,
+        score: corpusLocatorScore(passage.locator, source.locator)
+      }))
+      .filter(({ passage }) => passage.evidenceId === source.evidenceId)
+      .sort((left, right) => right.score - left.score || left.index - right.index);
+    for (const { passage } of rankedPassages) {
+      const matchIndex = passage.text.indexOf(trimmedQuote);
+      if (matchIndex < 0) continue;
+      const matchEnd = matchIndex + trimmedQuote.length;
+      const enclosingSentence = sentenceSpansInPassage(passage.text).find(
+        (span) => span.start <= matchIndex && span.end >= matchEnd
+      );
+      const candidates = [
+        ...(enclosingSentence === undefined
+          ? []
+          : [{ passageId: passage.passageId, quote: enclosingSentence.quote, startUtf16: enclosingSentence.start }]),
+        { passageId: passage.passageId, quote: trimmedQuote, startUtf16: matchIndex }
+      ];
+      let matched = false;
+      for (const candidate of candidates) {
+        if (candidate.quote.length === 0 || candidate.quote.length > 2_000 || !isAgentSecretSafeText(candidate.quote)) {
+          continue;
+        }
+        const key = `${candidate.passageId}\0${candidate.startUtf16}\0${candidate.quote}`;
+        if (seenKeys.has(key)) {
+          matched = true;
+          break;
+        }
+        if (verifyCorpusPassageCitations([candidate], corpus).citations.length !== 1) continue;
+        citations.push(candidate);
+        seenKeys.add(key);
+        matched = true;
+        break;
+      }
+      if (matched) break;
+    }
+  }
+  return citations;
 }
 
 function mountedCorpusPassageCitationsForEvidence(

@@ -16,6 +16,7 @@ type ContentHash = `sha256:${string}`;
 import { extractionMediaType, localExtractorIdentity } from "../../ontology/src/extraction-contracts.js";
 import { GovernanceService } from "../../ontology/src/governance-service.js";
 import { rebuildHelixFromLedger } from "../../ontology/src/helix-adapter.js";
+import { investigationVocabulary } from "../../ontology/src/knowledge-contracts.js";
 import { createAgentRuntime } from "../../agent/src/runtime.js";
 import { createPortableWorkspace } from "../../workspace/src/index.js";
 import { handleAgentHttpRoute } from "../src/agent-http-routes.js";
@@ -573,7 +574,12 @@ describe("Phase 1 C6b live multi-doc corpus-passages.v1 for timeline-builder, re
     const timelineArtifact = await readManifestArtifact(fixture.handle, timelineRef.artifactHash) as {
       promptArtifactHash: ContentHash;
       contextPackRefs: readonly { contextPackId: string; contentHash: ContentHash }[];
-      items: readonly { passageCitations?: readonly { evidenceId: string; passageId: string; quote: string }[] }[];
+      items: readonly {
+        itemId: string;
+        evidence: readonly { evidenceId: string }[];
+        prrEvents: readonly { eventId: string }[];
+        passageCitations?: readonly { evidenceId: string; passageId: string; quote: string }[];
+      }[];
       citationAudit?: { offeredPassageCount: number; citedPassageCount: number; droppedCitationCount: number };
     };
     const timelineCorpusRef = timelineArtifact.contextPackRefs.find((ref) => ref.contextPackId === "corpus-passages.v1")!;
@@ -601,6 +607,18 @@ describe("Phase 1 C6b live multi-doc corpus-passages.v1 for timeline-builder, re
     expect(timelineArtifact.citationAudit?.offeredPassageCount).toBeGreaterThanOrEqual(2);
     expect(timelineArtifact.citationAudit?.citedPassageCount).toBeGreaterThanOrEqual(1);
     expect(timelineArtifact.citationAudit?.droppedCitationCount).toBe(0);
+    const prrTimelineItem = timelineArtifact.items.find((item) => item.itemId.startsWith("timeline_prr_"));
+    expect(prrTimelineItem).toBeDefined();
+    expect(prrTimelineItem?.evidence.map((e) => e.evidenceId)).not.toContain("ev_clean_letter_02");
+    expect(prrTimelineItem?.prrEvents.length).toBe(1);
+    expect(prrTimelineItem?.passageCitations).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          evidenceId: "ev_clean_letter_02",
+          quote: expect.stringContaining("forty-two clerical review hours")
+        })
+      ])
+    );
 
     fixture.advanceClock(601_000);
 
@@ -880,5 +898,392 @@ describe("Phase 1 C6b live multi-doc corpus-passages.v1 for timeline-builder, re
     expect(events.some((event) =>
       event.type === "agent.specialist-handoff.recorded" && event.payload.runId === "run_c6b_fence_tl"
     )).toBe(false);
+  }, 30_000);
+
+  it("grounds timeline-builder graph date citations in the matching date sentence and omits unrelated excerpts when the grounded quote is not offered", async () => {
+    const root = mkdtempSync(join(tmpdir(), "cestus-c6b-grounded-dates-"));
+    tempDirs.push(root);
+    let clockMs = Date.parse("2026-08-14T16:00:00.000Z");
+    const now = () => new Date(clockMs).toISOString();
+    const advanceClock = (ms: number) => {
+      clockMs += ms;
+    };
+    const workspaceId = "ws_c6b_dates_001";
+    createPortableWorkspace({
+      rootDir: root,
+      workspaceId,
+      label: "Synthetic C6b Grounded Dates",
+      createdAt: now(),
+      createdBy: "agent_default"
+    });
+    const config = resolveLocalRuntimeConfig({
+      cwd: root,
+      env: {
+        CESTUS_LOCAL_STORAGE: "portable-workspace",
+        CESTUS_WORKSPACE_ROOT: root
+      }
+    });
+    const actor = { id: "agent_default" as const, kind: "agent" as const, label: "Cestus Agent" as const };
+    const operator = { id: "actor_c6b_dates", kind: "human" as const, label: "C6b Dates Operator" };
+    const handle = createSqlitePrrRuntime({
+      config,
+      actor: { id: "actor_c6b_dates_runtime", kind: "system", label: "C6b Dates Runtime" },
+      now
+    });
+    handles.push(handle);
+    const setupRuntime = createAgentRuntime({ ledger: handle.ledger, actor, now, providers: [] });
+    await setupRuntime.initializeDefaultIdentity({
+      workspaceId,
+      allowedRunTypes: ["timeline-builder", "report-builder", "prr-negotiation", "contradiction-finder", "investigation-planner"]
+    });
+    const mount = handle.mountedWorkspace!;
+    const blobStore = new FileBlobStore(mount.paths.blobRoot);
+    const derivativeStore = new FileBlobStore(mount.paths.derivativeRoot);
+    const context = {
+      actor: operator,
+      occurredAt: now(),
+      correlationId: "corr_c6b_dates",
+      coreVersion: "0.1.0",
+      packVersions: { core: "0.1.0", ingestion: "0.1.0", knowledge: investigationVocabulary.schemaId }
+    };
+    await handle.ledger.append({
+      type: "knowledge.schema.recorded",
+      version: 2,
+      streamId: "knowledge",
+      context,
+      payload: investigationVocabulary
+    });
+
+    const ingestDateDoc = async (doc: {
+      readonly evidenceId: string;
+      readonly label: string;
+      readonly passages: readonly string[];
+      readonly dateValue: string;
+      readonly assertionId: string;
+      readonly quotePassageIndex: number;
+      readonly quote: string;
+    }) => {
+      const sourceBytes = Buffer.from(doc.passages.join("\n\n"), "utf8");
+      const stored = await blobStore.put(sourceBytes);
+      const occurrenceId = `occ_${doc.evidenceId}`;
+      const observed = await handle.ledger.append({
+        type: "ingestion.occurrence.observed",
+        version: 1,
+        streamId: `ingestion_occurrence_${occurrenceId}`,
+        context,
+        payload: {
+          occurrenceId,
+          scanBatchId: "scan_c6b_dates",
+          sourceCollectionId: "src_c6b_dates",
+          contentHash: stored.contentHash,
+          sourcePath: `records/${doc.label}`,
+          sizeBytes: stored.sizeBytes,
+          observedAt: now(),
+          status: "new"
+        }
+      });
+      const ingested = await handle.ledger.append({
+        type: "evidence.ingested",
+        version: 1,
+        streamId: `evidence_${doc.evidenceId}`,
+        context: { ...context, causationId: observed.id },
+        payload: {
+          evidenceId: doc.evidenceId,
+          source: { kind: "file", label: doc.label },
+          contentHash: stored.contentHash,
+          mediaType: "text/plain",
+          sizeBytes: stored.sizeBytes
+        }
+      });
+      const linked = await handle.ledger.append({
+        type: "ingestion.evidence.linked",
+        version: 1,
+        streamId: `ingestion_evidence_link_${doc.evidenceId}`,
+        context: { ...context, causationId: ingested.id },
+        payload: {
+          evidenceId: doc.evidenceId,
+          sourceCollectionId: "src_c6b_dates",
+          importBatchId: "imp_c6b_dates",
+          contentHash: stored.contentHash,
+          occurrenceIds: [occurrenceId]
+        }
+      });
+      let offset = 0;
+      const extractionId = `parse_${doc.evidenceId}`;
+      const passageEntries = doc.passages.map((text, index) => {
+        const start = offset;
+        const end = start + text.length;
+        offset = end + 2;
+        return { locator: { kind: "text" as const, block: index + 1, start, end }, text };
+      });
+      const derivative = await derivativeStore.put(Buffer.from(JSON.stringify({
+        schemaVersion: "evidence-extraction.v1",
+        extractionId,
+        evidenceId: doc.evidenceId,
+        sourceContentHash: stored.contentHash,
+        extractor: localExtractorIdentity,
+        format: "text",
+        text: doc.passages.join("\n\n"),
+        passages: passageEntries
+      }), "utf8"));
+      const parsed = await handle.ledger.append({
+        type: "ingestion.parse.completed",
+        version: 1,
+        streamId: extractionId,
+        context: { ...context, causationId: linked.id },
+        payload: {
+          sourceCollectionId: "src_c6b_dates",
+          importBatchId: "imp_c6b_dates",
+          evidenceId: doc.evidenceId,
+          parseJobId: extractionId,
+          lane: "local",
+          parser: localExtractorIdentity,
+          outputHash: derivative.contentHash,
+          outputMediaType: extractionMediaType,
+          completedAt: now()
+        }
+      });
+      const quotedEntry = passageEntries[doc.quotePassageIndex]!;
+      const proposal = await handle.ledger.append({
+        type: "knowledge.proposed",
+        version: 2,
+        streamId: "knowledge",
+        context,
+        payload: {
+          workspaceId,
+          assertionId: doc.assertionId,
+          schemaId: investigationVocabulary.schemaId,
+          kind: "fact",
+          predicate: "date",
+          value: {
+            type: "date",
+            value: doc.dateValue,
+            ...(doc.quote === doc.dateValue
+              ? {}
+              : {
+                  normalization: {
+                    method: "written-date.v1",
+                    sourceExpression: doc.quote,
+                    citationIndex: 0
+                  }
+                })
+          },
+          provenance: { kind: "manual" },
+          evidence: [{
+            workspaceId,
+            evidenceId: doc.evidenceId,
+            extractionId,
+            sourceContentHash: stored.contentHash,
+            extractionContentHash: derivative.contentHash,
+            provenanceEventIds: [ingested.id, parsed.id],
+            locator: quotedEntry.locator,
+            quote: doc.quote,
+            passageIndex: doc.quotePassageIndex
+          }]
+        }
+      });
+      await handle.ledger.append({
+        type: "knowledge.reviewed",
+        version: 2,
+        streamId: "knowledge",
+        context,
+        payload: {
+          assertionId: doc.assertionId,
+          proposalEventId: proposal.id,
+          action: "accept",
+          rationale: "Verified grounded contract date.",
+          decisionId: `accept_${doc.assertionId}`
+        }
+      });
+      advanceClock(1_000);
+    };
+
+    const contractPassage =
+      "Invoices are payable within thirty days. The Harbor County transit contract takes effect on March 14, 2025.";
+    await ingestDateDoc({
+      evidenceId: "ev_date_contract_01",
+      label: "Harbor_Transit_Contract.txt",
+      passages: [contractPassage],
+      dateValue: "2025-03-14",
+      assertionId: "as_date_contract_01",
+      quotePassageIndex: 0,
+      quote: "March 14, 2025"
+    });
+    await ingestDateDoc({
+      evidenceId: "ev_date_unmatched_02",
+      label: "Harbor_Billing_Addendum.txt",
+      passages: [
+        "Harbor County transit invoices are payable within thirty days under billing schedule alpha.",
+        "Signature block dated 2025-04-02."
+      ],
+      dateValue: "2025-04-02",
+      assertionId: "as_date_unmatched_02",
+      quotePassageIndex: 1,
+      quote: "2025-04-02"
+    });
+
+    const transport = new InMemoryHelixGraphTransport();
+    await rebuildHelixFromLedger({
+      databaseName: workspaceId,
+      transport,
+      events: await handle.ledger.readAll(),
+      blobStore,
+      derivativeStore
+    });
+    const graph: MountedSpecialistGraph = {
+      databaseName: workspaceId,
+      client: {
+        async executeRead<R>(batch: Parameters<HelixClient["executeRead"]>[0]): Promise<R> {
+          const json = batch.toQueryJson();
+          const { query } = JSON.parse(json) as {
+            readonly query: {
+              readonly read: {
+                readonly returns: readonly string[];
+                readonly entries?: readonly { readonly query?: { readonly name?: string; readonly root?: unknown } }[];
+              };
+            };
+          };
+          const entryByName = new Map(
+            (query.read.entries ?? []).flatMap((entry) =>
+              typeof entry.query?.name === "string" ? [[entry.query.name, entry.query.root] as const] : []
+            )
+          );
+          const labels: Record<string, string> = {
+            nodes: WATERMARK_NODE_LABEL,
+            marker: "InvestigativeProjection",
+            gaps: "Document",
+            snapshots: "ExtractionRecord",
+            result0: "Passage",
+            result1: "Date"
+          };
+          const entries = await Promise.all(query.read.returns.map(async (binding): Promise<[string, unknown]> => {
+            if (binding === "documentaryGaps" || binding === "producers" || binding === "bridges") {
+              return [binding, []];
+            }
+            const entryJson = JSON.stringify(entryByName.get(binding) ?? {});
+            if ((binding === "passages" || binding.startsWith("passages_")) && entryJson.includes("text_search_nodes")) {
+              const queryText = JSON.parse(`"${/"query_text":\{"value":\{"string":"((?:[^"\\]|\\.)*)"\}\}/.exec(entryJson)?.[1] ?? ""}"`) as string;
+              const kMatch = /"k":\{"literal":(\d+)\}/.exec(entryJson);
+              const k = kMatch === null ? 20 : Number(kMatch[1]);
+              const terms = queryText.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
+              const allowed = /"string_array":(\[[^\]]*\])/.exec(entryJson);
+              const candidates = allowed === null ? undefined : JSON.parse(allowed[1]!) as string[];
+              const passageNodes = await transport.findNodesByLabel(workspaceId, "Passage");
+              return [binding, passageNodes
+                .filter((node) => candidates === undefined || candidates.includes(String(node.properties.extractionId)))
+                .map((node) => ({
+                  node,
+                  score: terms.filter((term) => String(node.properties.text).toLowerCase().includes(term)).length
+                }))
+                .filter((entry) => entry.score > 0)
+                .sort((left, right) => right.score - left.score || left.node.stableKey.localeCompare(right.node.stableKey))
+                .slice(0, k)
+                .map(({ node, score }) => ({
+                  $id: node.stableKey,
+                  $label: node.label,
+                  $score: score,
+                  stableKey: node.stableKey,
+                  ...node.properties
+                }))];
+            }
+            const batchResultMatch = /^result_(\d+)_([01])$/.exec(binding);
+            if (batchResultMatch !== null) {
+              const seedJson = JSON.stringify(entryByName.get(`seed_${batchResultMatch[1]}`) ?? {});
+              const docMatch = /"doc:(ev_[^"]+)"/.exec(seedJson);
+              const seedEvidenceId = docMatch?.[1];
+              const hopLabel = batchResultMatch[2] === "0" ? "Passage" : "Date";
+              const nodes = await transport.findNodesByLabel(workspaceId, hopLabel);
+              const selected = nodes.filter((node) =>
+                seedEvidenceId !== undefined &&
+                (hopLabel === "Passage"
+                  ? node.properties.evidenceId === seedEvidenceId
+                  : node.properties.sourceId === seedEvidenceId)
+              );
+              return [binding, selected.map((node) => ({ $id: node.stableKey, $label: node.label, stableKey: node.stableKey, ...node.properties }))];
+            }
+            const label = labels[binding];
+            if (label === undefined) return [binding, []];
+            const nodes = await transport.findNodesByLabel(workspaceId, label);
+            const selected = binding === "result0"
+              ? nodes.filter((node) => json.includes(`doc:${node.properties.evidenceId}`))
+              : binding === "result1"
+                ? nodes.filter((node) => json.includes(`doc:${node.properties.sourceId}`))
+                : binding === "snapshots"
+                  ? nodes.filter((node) => json.includes(JSON.stringify(node.properties.evidenceId)))
+                  : nodes;
+            return [binding, selected.map((node) => ({ $id: node.stableKey, $label: node.label, stableKey: node.stableKey, ...node.properties }))];
+          }));
+          return Object.fromEntries(entries) as R;
+        }
+      }
+    };
+
+    const supervision = createResidentSupervisionRuntime({
+      runtimeHandle: handle,
+      actor,
+      now,
+      issueMountedSourcedInvestigationHandoff: async (wakeRuntime, task) =>
+        await bindMountedSourcedInvestigationHandoffForLocalAgentRuntimeFactory({
+          wakeRuntime,
+          taskId: task.taskId,
+          runId: task.runId,
+          runType: "timeline-builder"
+        }),
+      sourcedInvestigationExecution: createMountedSourcedInvestigationExecutionPort({
+        handle,
+        now,
+        operator,
+        specialistGraph: graph
+      })
+    });
+    supervisions.push(supervision);
+
+    const taskRuntime = createAgentRuntime({ ledger: handle.ledger, actor, now, providers: [] });
+    await taskRuntime.createTask({
+      taskId: "task_c6b_grounded_dates",
+      title: "Harbor County transit invoices payable within thirty days",
+      requestedBy: operator.id,
+      priority: "normal"
+    });
+    const result = await supervision.executeSourcedInvestigation({
+      taskId: "task_c6b_grounded_dates",
+      runId: "run_c6b_grounded_dates",
+      runType: "timeline-builder",
+      evidenceIds: ["ev_date_contract_01", "ev_date_unmatched_02"]
+    }) as {
+      recorded: {
+        handoff: {
+          status: string;
+          outputArtifacts: readonly { artifactKind: string; artifactHash: ContentHash }[];
+        };
+      };
+    };
+
+    expect(result.recorded.handoff.status).toBe("ready-for-review");
+    const artifactRef = result.recorded.handoff.outputArtifacts.find((a) => a.artifactKind === "timeline-artifact")!;
+    const artifact = await readManifestArtifact(handle, artifactRef.artifactHash) as {
+      items: readonly {
+        itemId: string;
+        date?: string;
+        passageCitations?: readonly { evidenceId: string; quote: string }[];
+      }[];
+      citationAudit?: { offeredPassageCount: number; citedPassageCount: number; droppedCitationCount: number };
+    };
+    const marchItem = artifact.items.find((item) => item.date === "2025-03-14");
+    const aprilItem = artifact.items.find((item) => item.date === "2025-04-02");
+    expect(marchItem).toBeDefined();
+    expect(marchItem?.passageCitations).toEqual([
+      expect.objectContaining({
+        evidenceId: "ev_date_contract_01",
+        quote: "The Harbor County transit contract takes effect on March 14, 2025."
+      })
+    ]);
+    expect(aprilItem).toBeDefined();
+    expect(aprilItem?.passageCitations).toBeUndefined();
+    expect(artifact.citationAudit).toEqual({
+      offeredPassageCount: 2,
+      citedPassageCount: 1,
+      droppedCitationCount: 0
+    });
   }, 30_000);
 });

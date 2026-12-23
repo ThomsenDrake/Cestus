@@ -205,6 +205,7 @@ interface SourceCatalog {
   readonly evidence: ReadonlyMap<string, EvidenceCitation>;
   readonly assertions: ReadonlyMap<string, AssertionCitation>;
   readonly prrEvents: ReadonlyMap<string, PrrEventCitation>;
+  readonly prrEventEvidence: ReadonlyMap<string, ReadonlyMap<string, ContentHash>>;
   readonly timelineItems: ReadonlyMap<string, TimelineCitation>;
   readonly sourceEventIds: readonly string[];
   readonly allRefs: ReadonlySet<string>;
@@ -409,6 +410,7 @@ function buildSourceCatalog(contextPacks: readonly VerifiedResolvedContextPack[]
   const evidence = new Map<string, EvidenceCitation>();
   const assertions = new Map<string, AssertionCitation>();
   const prrEvents = new Map<string, PrrEventCitation>();
+  const prrEventEvidence = new Map<string, Map<string, ContentHash>>();
   const timelineItems = new Map<string, TimelineCitation>();
   const sourceEventIds = new Set<string>();
 
@@ -462,7 +464,25 @@ function buildSourceCatalog(contextPacks: readonly VerifiedResolvedContextPack[]
       }
       if (payload.sourceRefs !== undefined) {
         const refs = record(payload.sourceRefs, "PRR sourceRefs");
-        for (const value of [...optionalArray(refs.evidence, "PRR evidence refs"), ...optionalArray(refs.correspondence, "PRR correspondence refs")]) {
+        for (const value of optionalArray(refs.evidence, "PRR evidence refs")) {
+          const item = record(value, "PRR hash ref");
+          const sourceEventId = eventId(item.sourceEventId, "PRR hash sourceEventId");
+          const hash = contentHash(item.contentHash, "PRR contentHash");
+          mergePrrEvent(prrEvents, {
+            eventId: sourceEventId,
+            contentHashes: Object.freeze([hash])
+          });
+          if (typeof item.id === "string" && item.id.length > 0) {
+            const bound = prrEventEvidence.get(sourceEventId) ?? new Map<string, ContentHash>();
+            const existingHash = bound.get(item.id);
+            if (existingHash !== undefined && existingHash !== hash) {
+              throw new Error("PRR source event evidence hash conflicts across context rows.");
+            }
+            bound.set(item.id, hash);
+            prrEventEvidence.set(sourceEventId, bound);
+          }
+        }
+        for (const value of optionalArray(refs.correspondence, "PRR correspondence refs")) {
           const item = record(value, "PRR hash ref");
           mergePrrEvent(prrEvents, {
             eventId: eventId(item.sourceEventId, "PRR hash sourceEventId"),
@@ -501,6 +521,7 @@ function buildSourceCatalog(contextPacks: readonly VerifiedResolvedContextPack[]
     evidence,
     assertions,
     prrEvents,
+    prrEventEvidence,
     timelineItems,
     sourceEventIds: Object.freeze([...sourceEventIds].sort()),
     allRefs
@@ -567,7 +588,12 @@ function buildTimelineArtifact(
             [rangeEndpoints.end.evidenceId, rangeEndpoints.end.contentHash] as const
           ]
         : []),
-      ...assertions.map((citation) => [citation.evidenceId, citation.evidenceContentHash] as const)
+      ...assertions.map((citation) => [citation.evidenceId, citation.evidenceContentHash] as const),
+      ...prrEvents.flatMap((citation) =>
+        [...(catalog.prrEventEvidence.get(citation.eventId)?.entries() ?? [])].filter(
+          ([evidenceId, evidenceHash]) => catalog.evidence.get(evidenceId)?.contentHash === evidenceHash
+        )
+      )
     ]);
     const verifiedCitations = verifyCorpusPassageCitations(item.passageCitations, corpus, allowedEvidence);
     citedPassageCount += verifiedCitations.citations.length;
