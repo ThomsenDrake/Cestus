@@ -1,10 +1,9 @@
 # Pinned HelixDB server for the T5600 (Milestone 1).
 #
-# Image pin: ghcr.io/helixdb/helixdb:v0.0.23
-#   Multi-arch manifest list digest:
-#     sha256:9c1678ad89746689eac5da74927476267737a26345a08313db27c674afe553ac
-#   linux/amd64 manifest digest:
-#     sha256:ccdf7db73d737c92b1d0c6811196a31a4941b170efb4d5435a0dbbed26438669
+# Image pin: ghcr.io/thomsendrake/helix-db@sha256:f66d89b7e09b759fe308ec38f7597a9a2272394134ab0def963be1f37982bf8c
+#   Tags: cestus-deploy, sha-507434d2 (linux/amd64)
+#   Source: ThomsenDrake/helix-db@507434d23544c9bff40c3720c8d8f0cb0a1826de
+#   Official rollback: ghcr.io/helixdb/helixdb:v0.0.23@sha256:9c1678ad89746689eac5da74927476267737a26345a08313db27c674afe553ac
 #
 # Safety invariants enforced here:
 #   1. Loopback-only HTTP bind (127.0.0.1:6969 -> container 8080). Helix has no
@@ -15,7 +14,7 @@
 
 services:
   helix:
-    image: ghcr.io/helixdb/helixdb:v0.0.23@sha256:9c1678ad89746689eac5da74927476267737a26345a08313db27c674afe553ac
+    image: ghcr.io/thomsendrake/helix-db@sha256:f66d89b7e09b759fe308ec38f7597a9a2272394134ab0def963be1f37982bf8c
     container_name: cestus-helixdb
     restart: unless-stopped
     ports:
