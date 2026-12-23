@@ -101,21 +101,44 @@ function createSimulatedHelixServer(
           throw new Error(`Unexpected write root: ${rawBody}`);
         }
         const hasNode = dropNode.input.has as {
-          input: { nodes?: { reference?: { ids?: Array<number | bigint> } } };
+          input: {
+            nodes?: { reference?: { ids?: Array<number | bigint> } };
+            nodes_where?: {
+              predicate?: {
+                eq?: { left?: { property?: string }; right?: { constant?: { string?: string } } };
+              };
+            };
+          };
           property: string;
           value: { string: string };
         };
         expect(hasNode.property).toBe("_db");
-        const rawIds = (hasNode.input.nodes?.reference?.ids ?? []).map((value) => BigInt(value));
-        const idSet = new Set(rawIds);
         const targetDb = hasNode.value.string;
         let dropped = 0;
-        if (!options.ignoreDrops) {
-          for (let i = store.length - 1; i >= 0; i -= 1) {
-            const candidate = store[i]!;
-            if (idSet.has(candidate.$id) && candidate._db === targetDb) {
-              store.splice(i, 1);
-              dropped += 1;
+        if (hasNode.input.nodes_where !== undefined) {
+          const eq = hasNode.input.nodes_where.predicate?.eq;
+          expect(eq?.left?.property).toBe("$label");
+          const targetLabel = eq?.right?.constant?.string;
+          expect(targetLabel).toBe("_AppendOnlyWatermark");
+          if (!options.ignoreDrops) {
+            for (let i = store.length - 1; i >= 0; i -= 1) {
+              const candidate = store[i]!;
+              if (candidate.$label === targetLabel && candidate._db === targetDb) {
+                store.splice(i, 1);
+                dropped += 1;
+              }
+            }
+          }
+        } else {
+          const rawIds = (hasNode.input.nodes?.reference?.ids ?? []).map((value) => BigInt(value));
+          const idSet = new Set(rawIds);
+          if (!options.ignoreDrops) {
+            for (let i = store.length - 1; i >= 0; i -= 1) {
+              const candidate = store[i]!;
+              if (idSet.has(candidate.$id) && candidate._db === targetDb) {
+                store.splice(i, 1);
+                dropped += 1;
+              }
             }
           }
         }
@@ -160,8 +183,10 @@ describe("HttpHelixGraphTransport bounded dropDatabase", () => {
     await expect(transport.dropDatabase("   ")).rejects.toThrow(HelixClientError);
 
     await transport.dropDatabase("ws_empty");
-    expect(server.requests).toHaveLength(1);
-    expect(server.requests[0]?.kind).toBe("read");
+    expect(server.requests).toHaveLength(2);
+    expect(server.requests[0]?.kind).toBe("write");
+    expect(JSON.stringify(server.requests[0]?.body)).toContain(`"string":"_AppendOnlyWatermark"`);
+    expect(server.requests[1]?.kind).toBe("read");
 
     const telemetryEnabledTransport = makeTransport(server.fetchImpl, 4, {});
     await expect(telemetryEnabledTransport.dropDatabase("ws_empty")).rejects.toThrow(
@@ -185,14 +210,16 @@ describe("HttpHelixGraphTransport bounded dropDatabase", () => {
     const reads = server.requests.filter((request) => request.kind === "read");
     const writes = server.requests.filter((request) => request.kind === "write");
     expect(reads).toHaveLength(3);
-    expect(writes).toHaveLength(3);
+    expect(writes).toHaveLength(4);
+    expect(server.requests[0]?.kind).toBe("write");
+    expect(JSON.stringify(writes[0]?.body)).toContain(`"string":"_AppendOnlyWatermark"`);
     for (const read of reads) {
       const json = JSON.stringify(read.body);
       expect(json).toContain(`"limit"`);
       expect(json).not.toContain(`"range"`);
       expect(json).not.toContain(`"has"`);
     }
-    for (const write of writes) {
+    for (const write of writes.slice(1)) {
       const json = JSON.stringify(write.body);
       expect(json).toContain(`"ids"`);
       expect(json).toContain(`"property":"_db"`);
@@ -231,7 +258,9 @@ describe("HttpHelixGraphTransport bounded dropDatabase", () => {
     expect(reads.slice(1).some((read) => JSON.stringify(read.body).includes(`"range"`))).toBe(true);
     for (const req of server.requests) {
       const json = JSON.stringify(req.body);
-      expect(json).not.toMatch(/"reference":"all".*"property":"_db"/);
+      if (!json.includes(`"string":"_AppendOnlyWatermark"`)) {
+        expect(json).not.toMatch(/"reference":"all".*"property":"_db"/);
+      }
     }
   });
 
@@ -331,11 +360,19 @@ describe("HttpHelixGraphTransport bounded dropDatabase", () => {
 
   it("fails closed when Helix returns non-array nodes or an invalid $id", async () => {
     const nonArrayTransport = makeTransport(
-      async () =>
-        new Response(JSON.stringify({ nodes: "bad" }), {
+      async (_url, init) => {
+        const parsed = JSON.parse(String(init?.body ?? "")) as { request_type?: string };
+        if (parsed.request_type === "write") {
+          return new Response(JSON.stringify({ droppedWatermarks: [0] }), {
+            status: 200,
+            headers: { "content-type": "application/json" }
+          });
+        }
+        return new Response(JSON.stringify({ nodes: "bad" }), {
           status: 200,
           headers: { "content-type": "application/json" }
-        }),
+        });
+      },
       4
     );
     await expect(nonArrayTransport.dropDatabase("ws_target")).rejects.toThrow(
@@ -343,11 +380,19 @@ describe("HttpHelixGraphTransport bounded dropDatabase", () => {
     );
 
     const badIdTransport = makeTransport(
-      async () =>
-        new Response(JSON.stringify({ nodes: [{ $id: "not-a-number", _db: "ws_target" }] }), {
+      async (_url, init) => {
+        const parsed = JSON.parse(String(init?.body ?? "")) as { request_type?: string };
+        if (parsed.request_type === "write") {
+          return new Response(JSON.stringify({ droppedWatermarks: [0] }), {
+            status: 200,
+            headers: { "content-type": "application/json" }
+          });
+        }
+        return new Response(JSON.stringify({ nodes: [{ $id: "not-a-number", _db: "ws_target" }] }), {
           status: 200,
           headers: { "content-type": "application/json" }
-        }),
+        });
+      },
       4
     );
     await expect(badIdTransport.dropDatabase("ws_target")).rejects.toThrow(/without a valid integer \$id/);
@@ -367,8 +412,35 @@ describe("HttpHelixGraphTransport bounded dropDatabase", () => {
 
     expect(server.store).toEqual([]);
     const writes = server.requests.filter((request) => request.kind === "write");
-    expect(writes).toHaveLength(1);
-    const writeEntries = (writes[0]!.body.query as { write: { entries: unknown[] } }).write.entries;
+    expect(writes).toHaveLength(2);
+    expect(JSON.stringify(writes[0]?.body)).toContain(`"string":"_AppendOnlyWatermark"`);
+    const writeEntries = (writes[1]!.body.query as { write: { entries: unknown[] } }).write.entries;
     expect(writeEntries).toHaveLength(3);
+  });
+
+  it("atomically removes target watermarks before any data-page deletion so a mid-drop failure never leaves a stale current watermark", async () => {
+    const nodes: SimulatedNode[] = [
+      { $id: 1n, $label: "Document", _db: "ws_target", stableKey: "doc:1" },
+      { $id: 2n, $label: "Document", _db: "ws_target", stableKey: "doc:2" },
+      { $id: 3n, $label: "Document", _db: "ws_target", stableKey: "doc:3" },
+      { $id: 4n, $label: "InvestigativeProjection", _db: "ws_target", stableKey: "investigative:v4" },
+      { $id: 5n, $label: "_AppendOnlyWatermark", _db: "ws_target", stableKey: "watermark:1:evt_1" },
+      { $id: 6n, $label: "_AppendOnlyWatermark", _db: "ws_foreign", stableKey: "watermark:1:evt_f" }
+    ];
+    const server = createSimulatedHelixServer(nodes, {
+      onBeforeRead(readNumber) {
+        if (readNumber === 2) {
+          throw new Error("simulated timeout on second scan page");
+        }
+      }
+    });
+    const transport = makeTransport(server.fetchImpl, 2);
+
+    await expect(transport.dropDatabase("ws_target")).rejects.toThrow(/simulated timeout on second scan page/);
+
+    expect(server.store.some((node) => node.$label === "_AppendOnlyWatermark" && node._db === "ws_target")).toBe(false);
+    expect(server.store.some((node) => node.$label === "_AppendOnlyWatermark" && node._db === "ws_foreign")).toBe(true);
+    expect(server.store.some((node) => node.$label === "Document" && node._db === "ws_target" && node.stableKey === "doc:1")).toBe(false);
+    expect(server.store.some((node) => node.$label === "Document" && node._db === "ws_target" && node.stableKey === "doc:3")).toBe(true);
   });
 });

@@ -1122,6 +1122,14 @@ export class HttpHelixGraphTransport implements HelixGraphTransport {
     if (databaseName.trim().length === 0) {
       throw new HelixClientError("databaseName must be a non-empty string.");
     }
+    await this.client.executeWrite(
+      writeBatch()
+        .varAs(
+          "droppedWatermarks",
+          g().nWithLabel("_AppendOnlyWatermark").has("_db", databaseName).drop()
+        )
+        .returning(["droppedWatermarks"])
+    );
     const pageSize = this.dropDatabasePageSize;
     let skippedForeignNodes = 0;
     let lastForeignId: bigint | undefined;
