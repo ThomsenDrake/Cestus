@@ -50,6 +50,7 @@ export {
   type HelixPropertyFilter,
   type HelixRawReadClient,
   type HelixRetryOptions,
+  type HttpHelixGraphTransportOptions,
   type InsertDeltaOptions,
   type InsertHelixEdgeInput,
   type LabelPageOptions,

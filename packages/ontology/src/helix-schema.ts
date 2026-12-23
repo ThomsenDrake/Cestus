@@ -95,7 +95,9 @@ export const CESTUS_PROPERTY_EQUALITY_INDEXES: readonly StableKeyEqualityIndexSp
   Object.freeze({ kind: "node" as const, label: "Passage", property: "evidenceId" }),
   Object.freeze({ kind: "node" as const, label: "Passage", property: "blindspotKind" }),
   Object.freeze({ kind: "node" as const, label: identifierHubLabel, property: "hubKind" }),
-  Object.freeze({ kind: "node" as const, label: identifierHubLabel, property: "normalizedValue" })
+  Object.freeze({ kind: "node" as const, label: identifierHubLabel, property: "normalizedValue" }),
+  Object.freeze({ kind: "node" as const, label: investigativeProjectionLabel, property: "_db" }),
+  Object.freeze({ kind: "node" as const, label: WATERMARK_NODE_LABEL, property: "_db" })
 ]);
 
 export const CESTUS_EQUALITY_INDEXES: readonly StableKeyEqualityIndexSpec[] = Object.freeze([

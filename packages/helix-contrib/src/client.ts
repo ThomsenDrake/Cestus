@@ -163,6 +163,13 @@ export function helixNodeLookupKey(label: string, stableKey: string): string {
 const BULK_NODE_CONFIRMATION_PROPERTIES = Object.freeze(["$id", "$label", "_db", "stableKey"] as const);
 const MAX_FILTER_VALUES_PER_PREDICATE = 256;
 const MAX_BATCH_ENTRIES_PER_FILTER_RPC = 64;
+const DROP_DATABASE_SCAN_PAGE_SIZE = 1024;
+const DROP_DATABASE_DROP_CHUNK_SIZE = 256;
+const MAX_DROP_DATABASE_ANCHOR_RESETS = 8;
+
+export interface HttpHelixGraphTransportOptions {
+  readonly dropDatabasePageSize?: number;
+}
 
 export interface LabelPageOptions {
   readonly afterStableKey?: string | undefined;
@@ -613,10 +620,19 @@ export class HelixClient implements HelixRawReadClient {
 export class HttpHelixGraphTransport implements HelixGraphTransport {
   readonly endpoint: string;
   private readonly client: HelixClient;
+  private readonly dropDatabasePageSize: number;
 
-  constructor(options: HelixClientOptions | HelixClient) {
+  constructor(
+    options: HelixClientOptions | HelixClient,
+    transportOptions?: HttpHelixGraphTransportOptions
+  ) {
     this.client = options instanceof HelixClient ? options : new HelixClient(options);
     this.endpoint = this.client.endpoint;
+    const pageSize = transportOptions?.dropDatabasePageSize ?? DROP_DATABASE_SCAN_PAGE_SIZE;
+    if (!Number.isSafeInteger(pageSize) || pageSize < 2) {
+      throw new HelixClientError("HttpHelixGraphTransport dropDatabasePageSize must be an integer >= 2.");
+    }
+    this.dropDatabasePageSize = pageSize;
   }
 
   assertWritePreconditions(): void {
@@ -1102,10 +1118,112 @@ export class HttpHelixGraphTransport implements HelixGraphTransport {
   }
 
   async dropDatabase(databaseName: string): Promise<void> {
-    const batch = writeBatch()
-      .varAs("dropped", g().n(NodeRef.all()).has("_db", databaseName).drop())
-      .returning(["dropped"]);
-    await this.client.executeWrite(batch);
+    this.assertWritePreconditions();
+    if (databaseName.trim().length === 0) {
+      throw new HelixClientError("databaseName must be a non-empty string.");
+    }
+    await this.client.executeWrite(
+      writeBatch()
+        .varAs(
+          "droppedWatermarks",
+          g().nWithLabel("_AppendOnlyWatermark").has("_db", databaseName).drop()
+        )
+        .returning(["droppedWatermarks"])
+    );
+    const pageSize = this.dropDatabasePageSize;
+    let skippedForeignNodes = 0;
+    let lastForeignId: bigint | undefined;
+    let anchorResets = 0;
+    let lastDroppedIds = new Set<bigint>();
+
+    for (;;) {
+      const hasAnchor = skippedForeignNodes > 0;
+      const scanStart = hasAnchor ? skippedForeignNodes - 1 : 0;
+      const scanEnd = scanStart + pageSize;
+      const scanTraversal =
+        scanStart === 0
+          ? g().n(NodeRef.all()).limit(pageSize).valueMap(["$id", "_db"])
+          : g().n(NodeRef.all()).range(scanStart, scanEnd).valueMap(["$id", "_db"]);
+      const readResult = await this.client.executeRead<{ nodes?: unknown }>(
+        readBatch().varAs("nodes", scanTraversal).returning(["nodes"])
+      );
+      if (!Array.isArray(readResult.nodes)) {
+        throw new HelixClientError("Helix did not return node rows during dropDatabase.");
+      }
+      const rows = readResult.nodes;
+
+      if (hasAnchor) {
+        const firstRow = rows[0];
+        const firstRecord = firstRow === undefined ? undefined : asRecord(firstRow);
+        const firstId = firstRecord === undefined ? undefined : parseDropNodeId(firstRecord.$id);
+        if (firstRecord !== undefined && firstId === undefined) {
+          throw new HelixClientError("Helix returned a node without a valid integer $id during dropDatabase.");
+        }
+        if (firstId !== lastForeignId || firstRecord?._db === databaseName) {
+          anchorResets += 1;
+          if (anchorResets > MAX_DROP_DATABASE_ANCHOR_RESETS) {
+            throw new HelixClientError(
+              `Helix dropDatabase("${databaseName}") could not stabilize pagination across concurrent foreign mutations.`
+            );
+          }
+          skippedForeignNodes = 0;
+          lastForeignId = undefined;
+          continue;
+        }
+      }
+
+      const startIndex = hasAnchor ? 1 : 0;
+      const matchingIds: bigint[] = [];
+      let foreignCountInPage = 0;
+      let nextForeignId = lastForeignId;
+
+      for (let index = startIndex; index < rows.length; index += 1) {
+        const record = asRecord(rows[index]);
+        const nodeId = parseDropNodeId(record.$id);
+        if (nodeId === undefined) {
+          throw new HelixClientError("Helix returned a node without a valid integer $id during dropDatabase.");
+        }
+        if (record._db === databaseName) {
+          if (lastDroppedIds.has(nodeId)) {
+            throw new HelixClientError(
+              `Helix dropDatabase("${databaseName}") observed previously dropped node ID ${nodeId.toString()} again.`
+            );
+          }
+          matchingIds.push(nodeId);
+        } else {
+          foreignCountInPage += 1;
+          nextForeignId = nodeId;
+        }
+      }
+
+      if (matchingIds.length > 0) {
+        await this.dropNodeIdsForDatabase(databaseName, matchingIds);
+        lastDroppedIds = new Set(matchingIds);
+      }
+
+      if (rows.length < pageSize) {
+        return;
+      }
+
+      skippedForeignNodes += foreignCountInPage;
+      lastForeignId = nextForeignId;
+    }
+  }
+
+  private async dropNodeIdsForDatabase(databaseName: string, nodeIds: readonly bigint[]): Promise<void> {
+    const idsPerRpc = DROP_DATABASE_DROP_CHUNK_SIZE * MAX_BATCH_ENTRIES_PER_FILTER_RPC;
+    for (let start = 0; start < nodeIds.length; start += idsPerRpc) {
+      const rpcIds = nodeIds.slice(start, start + idsPerRpc);
+      let batch = writeBatch();
+      const bindings: string[] = [];
+      for (let chunkStart = 0; chunkStart < rpcIds.length; chunkStart += DROP_DATABASE_DROP_CHUNK_SIZE) {
+        const chunk = rpcIds.slice(chunkStart, chunkStart + DROP_DATABASE_DROP_CHUNK_SIZE);
+        const binding = `drop${bindings.length}`;
+        batch = batch.varAs(binding, g().n(NodeRef.ids(chunk)).has("_db", databaseName).drop());
+        bindings.push(binding);
+      }
+      await this.client.executeWrite(batch.returning(bindings));
+    }
   }
 
   async dropNodesByProperty(databaseName: string, filters: readonly HelixPropertyFilter[]): Promise<void> {
@@ -2239,6 +2357,19 @@ function stringifyEngineId(value: unknown): string | undefined {
   }
   if (typeof value === "string" && value.length > 0) {
     return value;
+  }
+  return undefined;
+}
+
+function parseDropNodeId(value: unknown): bigint | undefined {
+  if (typeof value === "bigint") {
+    return value >= 0n ? value : undefined;
+  }
+  if (typeof value === "number") {
+    return Number.isSafeInteger(value) && value >= 0 ? BigInt(value) : undefined;
+  }
+  if (typeof value === "string" && /^\d+$/.test(value)) {
+    return BigInt(value);
   }
   return undefined;
 }

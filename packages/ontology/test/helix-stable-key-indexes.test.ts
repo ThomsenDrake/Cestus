@@ -23,7 +23,11 @@ import { FileBlobStore } from "../src/blob-store.js";
 import type { AppendableKnowledgeEvent } from "../src/contracts.js";
 import { InMemoryEventLedger } from "../src/event-ledger.js";
 import { extractionMediaType, localExtractorIdentity } from "../src/extraction-contracts.js";
-import { rebuildHelixFromLedger, syncLedgerToHelix } from "../src/helix-adapter.js";
+import {
+  readOntologyWorkspaceFromHelix,
+  rebuildHelixFromLedger,
+  syncLedgerToHelix
+} from "../src/helix-adapter.js";
 import {
   identifierHubLabel,
   investigativeBridgeLabel,
@@ -31,7 +35,7 @@ import {
   investigativeProjectionLabel,
   linkedToHubEdgeLabel
 } from "../src/helix-bridge.js";
-import { ledgerWatermarkFromEvents } from "../src/helix-watermark.js";
+import { HelixProjectionLagError, ledgerWatermarkFromEvents } from "../src/helix-watermark.js";
 import {
   CESTUS_ASSERTION_ISO_DATE_RANGE_INDEX,
   CESTUS_ASSERTION_NUMERIC_AMOUNT_RANGE_INDEX,
@@ -97,9 +101,11 @@ describe("default stableKey equality indexes", () => {
       { kind: "node", label: "Passage", property: "evidenceId" },
       { kind: "node", label: "Passage", property: "blindspotKind" },
       { kind: "node", label: identifierHubLabel, property: "hubKind" },
-      { kind: "node", label: identifierHubLabel, property: "normalizedValue" }
+      { kind: "node", label: identifierHubLabel, property: "normalizedValue" },
+      { kind: "node", label: investigativeProjectionLabel, property: "_db" },
+      { kind: "node", label: WATERMARK_NODE_LABEL, property: "_db" }
     ]);
-    expect(new Set(CESTUS_EQUALITY_INDEXES.map(indexKey)).size).toBe(37);
+    expect(new Set(CESTUS_EQUALITY_INDEXES.map(indexKey)).size).toBe(39);
     expect(CESTUS_RANGE_INDEXES).toEqual([
       CESTUS_WATERMARK_REVISION_RANGE_INDEX,
       CESTUS_DATE_ISO_DATE_RANGE_INDEX,
@@ -230,6 +236,676 @@ describe("default stableKey equality indexes", () => {
       CESTUS_EQUALITY_INDEXES.map(indexKey)
     );
     expect(transport.installedRangeIndexes()).toEqual(CESTUS_RANGE_INDEXES);
+  });
+
+  it("produces zero unanswered unbounded-scan or missing-index diagnostics across HTTP rebuilds on a non-empty multi-workspace store", async () => {
+    interface SimNode {
+      readonly $id: number;
+      readonly $label: string;
+      readonly props: Record<string, unknown>;
+    }
+    const store: SimNode[] = [
+      {
+        $id: 1,
+        $label: "Document",
+        props: { _db: "ws_foreign", stableKey: "doc:foreign" }
+      },
+      {
+        $id: 2,
+        $label: investigativeProjectionLabel,
+        props: { _db: "ws_diag", stableKey: investigativeProjectionKey }
+      },
+      {
+        $id: 3,
+        $label: WATERMARK_NODE_LABEL,
+        props: { _db: "ws_diag", stableKey: "watermark:0:old", revision: 0 }
+      }
+    ];
+    let nextId = 4;
+    const activeNodeEq = new Set<string>();
+    const unboundedScans: string[] = [];
+    const missingIndexes: Array<{ readonly label: string; readonly property: string }> = [];
+
+    function auditTraversal(root: Record<string, unknown>): void {
+      const hasProps: string[] = [];
+      let label: string | undefined;
+      let cursor: Record<string, unknown> | undefined = root;
+      let sawStaticWindowBeforeAll = false;
+      while (cursor !== undefined) {
+        if (cursor.value_map !== undefined) {
+          cursor = (cursor.value_map as { input?: Record<string, unknown> }).input;
+        } else if (cursor.drop !== undefined) {
+          cursor = (cursor.drop as { input?: Record<string, unknown> }).input;
+        } else if (cursor.has !== undefined) {
+          const has = cursor.has as { input?: Record<string, unknown>; property?: string };
+          if (typeof has.property === "string") hasProps.push(has.property);
+          cursor = has.input;
+        } else if (cursor.has_label !== undefined) {
+          const hl = cursor.has_label as { input?: Record<string, unknown>; label?: string };
+          if (typeof hl.label === "string") label = hl.label;
+          cursor = hl.input;
+        } else if (cursor.nodes_where !== undefined) {
+          const eq = (
+            cursor.nodes_where as {
+              predicate?: { eq?: { left?: { property?: string }; right?: { constant?: { string?: string } } } };
+            }
+          ).predicate?.eq;
+          if (eq?.left?.property === "$label" && typeof eq.right?.constant?.string === "string") {
+            label = eq.right.constant.string;
+          }
+          if (label !== undefined) {
+            for (const prop of hasProps) {
+              if (!activeNodeEq.has(`${label}.${prop}`)) {
+                missingIndexes.push({ label, property: prop });
+              }
+            }
+          } else if (!sawStaticWindowBeforeAll) {
+            unboundedScans.push(`all:${hasProps.sort().join(",")}`);
+          }
+          cursor = undefined;
+        } else if (cursor.limit !== undefined) {
+          const lim = cursor.limit as { input?: Record<string, unknown>; count?: { literal?: unknown } };
+          if (typeof lim.count?.literal === "number" && hasProps.length === 0) {
+            sawStaticWindowBeforeAll = true;
+          }
+          cursor = lim.input;
+        } else if (cursor.range !== undefined) {
+          const rng = cursor.range as {
+            input?: Record<string, unknown>;
+            start?: { literal?: unknown };
+            end?: { literal?: unknown };
+          };
+          if (typeof rng.start?.literal === "number" && typeof rng.end?.literal === "number" && hasProps.length === 0) {
+            sawStaticWindowBeforeAll = true;
+          }
+          cursor = rng.input;
+        } else if (cursor.nodes !== undefined) {
+          const ref = (cursor.nodes as { reference?: unknown }).reference;
+          if (ref === "all") {
+            if (label !== undefined) {
+              for (const prop of hasProps) {
+                if (!activeNodeEq.has(`${label}.${prop}`)) {
+                  missingIndexes.push({ label, property: prop });
+                }
+              }
+            } else if (!sawStaticWindowBeforeAll) {
+              unboundedScans.push(`all:${hasProps.sort().join(",")}`);
+            }
+          }
+          cursor = undefined;
+        } else {
+          cursor = undefined;
+        }
+      }
+    }
+
+    function evalNodes(root: Record<string, unknown>): Record<string, unknown>[] {
+      const valueMap = root.value_map as { input?: Record<string, unknown>; properties?: string[] } | undefined;
+      const inner = valueMap?.input ?? root;
+      const filters: Array<{ property: string; value: unknown }> = [];
+      let label: string | undefined;
+      let limit: number | undefined;
+      let range: readonly [number, number] | undefined;
+      let ids: Set<number> | undefined;
+      let cursor: Record<string, unknown> | undefined = inner;
+      while (cursor !== undefined) {
+        if (cursor.has !== undefined) {
+          const has = cursor.has as { input?: Record<string, unknown>; property: string; value: { string?: string } };
+          filters.push({ property: has.property, value: has.value.string });
+          cursor = has.input;
+        } else if (cursor.has_label !== undefined) {
+          const hl = cursor.has_label as { input?: Record<string, unknown>; label: string };
+          label = hl.label;
+          cursor = hl.input;
+        } else if (cursor.nodes_where !== undefined) {
+          const eq = (
+            cursor.nodes_where as {
+              predicate?: { eq?: { left?: { property?: string }; right?: { constant?: { string?: string } } } };
+            }
+          ).predicate?.eq;
+          if (eq?.left?.property === "$label" && typeof eq.right?.constant?.string === "string") {
+            label = eq.right.constant.string;
+          }
+          cursor = undefined;
+        } else if (cursor.limit !== undefined) {
+          const lim = cursor.limit as { input?: Record<string, unknown>; count: { literal: number } };
+          limit = lim.count.literal;
+          cursor = lim.input;
+        } else if (cursor.range !== undefined) {
+          const rng = cursor.range as { input?: Record<string, unknown>; start: { literal: number }; end: { literal: number } };
+          range = [rng.start.literal, rng.end.literal];
+          cursor = rng.input;
+        } else if (cursor.nodes !== undefined) {
+          const ref = (cursor.nodes as { reference?: unknown }).reference;
+          if (ref !== null && typeof ref === "object" && Array.isArray((ref as { ids?: unknown[] }).ids)) {
+            ids = new Set((ref as { ids: number[] }).ids);
+          }
+          cursor = undefined;
+        } else {
+          cursor = undefined;
+        }
+      }
+      let rows = store.filter((node) => {
+        if (ids !== undefined && !ids.has(node.$id)) return false;
+        if (label !== undefined && node.$label !== label) return false;
+        return filters.every((f) => node.props[f.property] === f.value);
+      });
+      if (range !== undefined) rows = rows.slice(range[0], range[1]);
+      if (limit !== undefined) rows = rows.slice(0, limit);
+      return rows.map((node) => ({ $id: node.$id, $label: node.$label, ...node.props }));
+    }
+
+    const fetchImpl: typeof fetch = async (_url, init) => {
+      const body = JSON.parse(String(init?.body ?? "")) as Record<string, unknown>;
+      if (body.request_type === "read") {
+        const entries = (body.query as { read: { entries: Array<{ query: { name: string; root: Record<string, unknown> } }> } })
+          .read.entries;
+        const out: Record<string, unknown> = {};
+        for (const entry of entries) {
+          if (entry.query.root.get_index_operation !== undefined) {
+            out[entry.query.name] = [
+              {
+                operation_id: "00000000-0000-0000-0000-000000000001",
+                operation_kind: "drop",
+                family: "text",
+                index_id: "1",
+                generation: "1",
+                attempt: 1,
+                status: "succeeded",
+                stage: "finalize",
+                progress: { entities: "0", input_bytes: "0", output_operations: "0", output_bytes: "0" }
+              }
+            ];
+            continue;
+          }
+          auditTraversal(entry.query.root);
+          out[entry.query.name] = evalNodes(entry.query.root);
+        }
+        return new Response(JSON.stringify(out), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      const entries = (
+        body.query as {
+          write: {
+            entries: Array<{
+              query: { name: string; root: Record<string, unknown> };
+              condition?: { var_empty?: string };
+            }>;
+          };
+        }
+      ).write.entries;
+      const out: Record<string, unknown> = {};
+      for (const entry of entries) {
+        if (entry.condition?.var_empty !== undefined) {
+          const bound = out[entry.condition.var_empty];
+          if (Array.isArray(bound) && bound.length > 0) {
+            out[entry.query.name] = [];
+            continue;
+          }
+        }
+        const root = entry.query.root;
+        if (root.create_index !== undefined) {
+          const spec = (root.create_index as { spec: Record<string, { label?: string; property?: string }> }).spec;
+          if (spec.node_equality?.label && spec.node_equality?.property) {
+            activeNodeEq.add(`${spec.node_equality.label}.${spec.node_equality.property}`);
+          }
+          out[entry.query.name] = [{ kind: "already_active", index_id: "1", generation: "1" }];
+        } else if (root.drop_index !== undefined) {
+          out[entry.query.name] = [{ kind: "accepted", operation_id: "00000000-0000-0000-0000-000000000001", index_id: "1", generation: "1" }];
+        } else if (root.drop !== undefined) {
+          auditTraversal(root);
+          const matched = evalNodes((root.drop as { input: Record<string, unknown> }).input);
+          const matchedIds = new Set(matched.map((row) => row.$id as number));
+          for (let i = store.length - 1; i >= 0; i -= 1) {
+            if (matchedIds.has(store[i]!.$id)) store.splice(i, 1);
+          }
+          out[entry.query.name] = [matchedIds.size];
+        } else if (root.value_map !== undefined && (root.value_map as { input: Record<string, unknown> }).input.add_n !== undefined) {
+          const addNode = (
+            root.value_map as {
+              input: { add_n: { label: string; properties: Array<[string, Record<string, unknown>]> } };
+            }
+          ).input.add_n;
+          const props: Record<string, unknown> = {};
+          for (const [k, rawVal] of addNode.properties) {
+            const v = (rawVal.value as Record<string, unknown> | undefined) ?? rawVal;
+            props[k] = v.string ?? v.i64 ?? v.f64 ?? v.bool ?? v;
+          }
+          const created: SimNode = { $id: nextId++, $label: addNode.label, props };
+          store.push(created);
+          out[entry.query.name] = [{ $id: created.$id, $label: created.$label, ...created.props }];
+        } else if (root.edge_properties !== undefined) {
+          const addEdge = (
+            root.edge_properties as {
+              input: {
+                add_e: {
+                  input: { nodes: { reference: { ids?: number[]; id?: number } } };
+                  label: string;
+                  to: { id?: number; ids?: number[] };
+                  properties: Array<[string, Record<string, unknown>]>;
+                };
+              };
+            }
+          ).input.add_e;
+          const props: Record<string, unknown> = {};
+          for (const [k, rawVal] of addEdge.properties) {
+            const v = (rawVal.value as Record<string, unknown> | undefined) ?? rawVal;
+            props[k] = v.string ?? v.i64 ?? v.f64 ?? v.bool ?? v;
+          }
+          const fromId = addEdge.input.nodes.reference.id ?? addEdge.input.nodes.reference.ids?.[0] ?? 1;
+          const toId = addEdge.to.id ?? addEdge.to.ids?.[0] ?? 1;
+          out[entry.query.name] = [{ $id: nextId++, $label: addEdge.label, $from: fromId, $to: toId, ...props }];
+        } else {
+          auditTraversal(root);
+          out[entry.query.name] = evalNodes(root);
+        }
+      }
+      return new Response(JSON.stringify(out), { status: 200, headers: { "content-type": "application/json" } });
+    };
+
+    const client = new HelixClient({
+      url: "http://127.0.0.1:6969",
+      env: { DO_NOT_TRACK: "1", HELIX_TELEMETRY_LEVEL: "off" },
+      fetchImpl
+    });
+    const transport = new HttpHelixGraphTransport(client, { dropDatabasePageSize: 2 });
+    const ledger = new InMemoryEventLedger();
+    const dir = mkdtempSync(join(tmpdir(), "cestus-rebuild-diag-"));
+    tempDirs.push(dir);
+    const blobStore = new FileBlobStore(join(dir, "blobs"));
+    const derivativeStore = new FileBlobStore(join(dir, "derivatives"));
+    await ledger.append({
+      type: "ingestion.source.registered",
+      version: 1,
+      streamId: "ingestion_source_src_seminole",
+      context: ctx("corr_reg"),
+      payload: {
+        sourceCollectionId: "src_seminole",
+        label: "Seminole County Sheriff",
+        producer,
+        mode: "read-only",
+        adapter: { name: "local-filesystem", version: "1.0.0" },
+        rootUri: "file:///synthetic/seminole",
+        workspaceUri: "file:///synthetic/workspace"
+      }
+    } as AppendableKnowledgeEvent<"ingestion.source.registered">);
+    await ingestPassage(ledger, blobStore, derivativeStore, "ev_diag", "The task force agreement covers detention.");
+    const events = await ledger.readAll();
+
+    await rebuildHelixFromLedger({
+      transport,
+      databaseName: "ws_diag",
+      events,
+      blobStore,
+      derivativeStore
+    });
+
+    const unansweredAfterFirst = missingIndexes.filter((entry) => !activeNodeEq.has(`${entry.label}.${entry.property}`));
+    expect(unboundedScans).toEqual([]);
+    expect(unansweredAfterFirst).toEqual([]);
+    expect(activeNodeEq.has(`${investigativeProjectionLabel}._db`)).toBe(true);
+    expect(activeNodeEq.has(`${WATERMARK_NODE_LABEL}._db`)).toBe(true);
+    expect(store.some((node) => node.props._db === "ws_foreign" && node.props.stableKey === "doc:foreign")).toBe(true);
+
+    missingIndexes.length = 0;
+    await rebuildHelixFromLedger({
+      transport,
+      databaseName: "ws_diag",
+      events,
+      blobStore,
+      derivativeStore
+    });
+
+    expect(unboundedScans).toEqual([]);
+    expect(missingIndexes).toEqual([]);
+    expect(store.some((node) => node.props._db === "ws_foreign" && node.props.stableKey === "doc:foreign")).toBe(true);
+  });
+
+  it("invalidates watermarks before the first data-page deletion so an interrupted rebuild fails closed for readers and forces sync repair", async () => {
+    interface SimNode {
+      readonly $id: number;
+      readonly $label: string;
+      readonly props: Record<string, unknown>;
+    }
+    interface SimEdge {
+      readonly $id: number;
+      readonly $label: string;
+      readonly $from: number;
+      readonly $to: number;
+      readonly props: Record<string, unknown>;
+    }
+    const store: SimNode[] = [];
+    const edges: SimEdge[] = [];
+    let nextId = 1;
+    let failOnDataPageDropNumber: number | undefined;
+    let dataPageDropCount = 0;
+
+    function unwrapProps(entries: Array<[string, Record<string, unknown>]>): Record<string, unknown> {
+      const props: Record<string, unknown> = {};
+      for (const [k, rawVal] of entries) {
+        const v = (rawVal.value as Record<string, unknown> | undefined) ?? rawVal;
+        props[k] = v.string ?? v.i64 ?? v.f64 ?? v.bool ?? v;
+      }
+      return props;
+    }
+
+    function evalPredicate(props: Record<string, unknown>, predicate: Record<string, unknown>): boolean {
+      if (predicate.and !== undefined) {
+        const items = (predicate.and as { predicates: Record<string, unknown>[] }).predicates;
+        return items.every((item) => evalPredicate(props, item));
+      }
+      if (predicate.gt !== undefined) {
+        const cmp = predicate.gt as { left: { property: string }; right: { constant: Record<string, unknown> } };
+        const rhs = cmp.right.constant.string ?? cmp.right.constant.i64;
+        const lhs = props[cmp.left.property];
+        return typeof lhs === typeof rhs && (lhs as string | number) > (rhs as string | number);
+      }
+      if (predicate.gte !== undefined) {
+        const cmp = predicate.gte as { left: { property: string }; right: { constant: Record<string, unknown> } };
+        const rhs = cmp.right.constant.i64 ?? cmp.right.constant.string;
+        const lhs = props[cmp.left.property];
+        return typeof lhs === typeof rhs && (lhs as string | number) >= (rhs as string | number);
+      }
+      if (predicate.lt !== undefined) {
+        const cmp = predicate.lt as { left: { property: string }; right: { constant: Record<string, unknown> } };
+        const rhs = cmp.right.constant.i64 ?? cmp.right.constant.string;
+        const lhs = props[cmp.left.property];
+        return typeof lhs === typeof rhs && (lhs as string | number) < (rhs as string | number);
+      }
+      if (predicate.eq !== undefined) {
+        const cmp = predicate.eq as { left: { property: string }; right: { constant: Record<string, unknown> } };
+        const rhs = cmp.right.constant.i64 ?? cmp.right.constant.string;
+        return props[cmp.left.property] === rhs;
+      }
+      if (predicate.is_in !== undefined) {
+        const cmp = predicate.is_in as {
+          value: { property: string };
+          values: { constant: { string_array?: string[] } };
+        };
+        const list = cmp.values.constant.string_array ?? [];
+        return typeof props[cmp.value.property] === "string" && list.includes(props[cmp.value.property] as string);
+      }
+      return true;
+    }
+
+    function evalTraversal(root: Record<string, unknown>): Record<string, unknown>[] {
+      const isEdge = root.edge_properties !== undefined;
+      const inner = (root.value_map as { input?: Record<string, unknown> } | undefined)?.input ??
+        (root.edge_properties as { input?: Record<string, unknown> } | undefined)?.input ??
+        root;
+      const filters: Array<{ property: string; value: unknown }> = [];
+      const predicates: Record<string, unknown>[] = [];
+      let label: string | undefined;
+      let limit: number | undefined;
+      let range: readonly [number, number] | undefined;
+      let orderBy: { property: string; order: string } | undefined;
+      let ids: Set<number> | undefined;
+      let cursor: Record<string, unknown> | undefined = inner;
+      while (cursor !== undefined) {
+        if (cursor.has !== undefined) {
+          const has = cursor.has as { input?: Record<string, unknown>; property: string; value: Record<string, unknown> };
+          filters.push({ property: has.property, value: has.value.string ?? has.value.i64 ?? has.value.bool });
+          cursor = has.input;
+        } else if (cursor.where !== undefined) {
+          const wh = cursor.where as { input?: Record<string, unknown>; predicate: Record<string, unknown> };
+          predicates.push(wh.predicate);
+          cursor = wh.input;
+        } else if (cursor.has_label !== undefined || cursor.edge_has_label !== undefined) {
+          const hl = (cursor.has_label ?? cursor.edge_has_label) as { input?: Record<string, unknown>; label: string };
+          label = hl.label;
+          cursor = hl.input;
+        } else if (cursor.nodes_where !== undefined || cursor.edges_where !== undefined) {
+          const eq = (
+            (cursor.nodes_where ?? cursor.edges_where) as {
+              predicate?: { eq?: { left?: { property?: string }; right?: { constant?: { string?: string } } } };
+            }
+          ).predicate?.eq;
+          if (eq?.left?.property === "$label" && typeof eq.right?.constant?.string === "string") {
+            label = eq.right.constant.string;
+          }
+          cursor = undefined;
+        } else if (cursor.order_by !== undefined) {
+          const ob = cursor.order_by as { input?: Record<string, unknown>; property: string; order: string };
+          orderBy = { property: ob.property, order: ob.order };
+          cursor = ob.input;
+        } else if (cursor.order_by_multiple !== undefined) {
+          const obm = cursor.order_by_multiple as {
+            input?: Record<string, unknown>;
+            orderings: Array<[string, string]>;
+          };
+          if (obm.orderings[0] !== undefined) {
+            orderBy = { property: obm.orderings[0][0], order: obm.orderings[0][1] };
+          }
+          cursor = obm.input;
+        } else if (cursor.limit !== undefined) {
+          const lim = cursor.limit as { input?: Record<string, unknown>; count: { literal: number } };
+          limit = lim.count.literal;
+          cursor = lim.input;
+        } else if (cursor.range !== undefined) {
+          const rng = cursor.range as { input?: Record<string, unknown>; start: { literal: number }; end: { literal: number } };
+          range = [rng.start.literal, rng.end.literal];
+          cursor = rng.input;
+        } else if (cursor.nodes !== undefined || cursor.edges !== undefined) {
+          const ref = ((cursor.nodes ?? cursor.edges) as { reference?: unknown }).reference;
+          if (ref !== null && typeof ref === "object" && Array.isArray((ref as { ids?: unknown[] }).ids)) {
+            ids = new Set((ref as { ids: number[] }).ids);
+          }
+          cursor = undefined;
+        } else {
+          cursor = undefined;
+        }
+      }
+      let rows: Record<string, unknown>[] = isEdge
+        ? edges
+            .filter((edge) => {
+              if (ids !== undefined && !ids.has(edge.$id)) return false;
+              if (label !== undefined && edge.$label !== label) return false;
+              return filters.every((f) => edge.props[f.property] === f.value) &&
+                predicates.every((p) => evalPredicate(edge.props, p));
+            })
+            .map((edge) => ({ $id: edge.$id, $label: edge.$label, $from: edge.$from, $to: edge.$to, ...edge.props }))
+        : store
+            .filter((node) => {
+              if (ids !== undefined && !ids.has(node.$id)) return false;
+              if (label !== undefined && node.$label !== label) return false;
+              return filters.every((f) => node.props[f.property] === f.value) &&
+                predicates.every((p) => evalPredicate(node.props, p));
+            })
+            .map((node) => ({ $id: node.$id, $label: node.$label, ...node.props }));
+      if (orderBy !== undefined) {
+        const { property, order } = orderBy;
+        rows = [...rows].sort((left, right) => {
+          const lv = left[property];
+          const rv = right[property];
+          if (lv === rv) return 0;
+          const cmp = (lv as string | number) < (rv as string | number) ? -1 : 1;
+          return order === "desc" ? -cmp : cmp;
+        });
+      }
+      if (range !== undefined) rows = rows.slice(range[0], range[1]);
+      if (limit !== undefined) rows = rows.slice(0, limit);
+      return rows;
+    }
+
+    const fetchImpl: typeof fetch = async (url, init) => {
+      const urlStr = String(url);
+      if (urlStr.endsWith("/healthz") || urlStr.endsWith("/readyz")) {
+        return new Response(
+          JSON.stringify({ ready: true, mode: "writer", storage: "open", index_runtime: "ready" }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      }
+      const body = JSON.parse(String(init?.body ?? "")) as Record<string, unknown>;
+      if (body.request_type === "read") {
+        const entries = (body.query as { read: { entries: Array<{ query: { name: string; root: Record<string, unknown> } }> } })
+          .read.entries;
+        const out: Record<string, unknown> = {};
+        for (const entry of entries) {
+          if (entry.query.root.get_index_operation !== undefined) {
+            out[entry.query.name] = [
+              {
+                operation_id: "00000000-0000-0000-0000-000000000001",
+                operation_kind: "drop",
+                family: "text",
+                index_id: "1",
+                generation: "1",
+                attempt: 1,
+                status: "succeeded",
+                stage: "finalize",
+                progress: { entities: "0", input_bytes: "0", output_operations: "0", output_bytes: "0" }
+              }
+            ];
+            continue;
+          }
+          out[entry.query.name] = evalTraversal(entry.query.root);
+        }
+        return new Response(JSON.stringify(out), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      const entries = (
+        body.query as {
+          write: {
+            entries: Array<{
+              query: { name: string; root: Record<string, unknown> };
+              condition?: { var_empty?: string };
+            }>;
+          };
+        }
+      ).write.entries;
+      const out: Record<string, unknown> = {};
+      for (const entry of entries) {
+        if (entry.condition?.var_empty !== undefined) {
+          const bound = out[entry.condition.var_empty];
+          if (Array.isArray(bound) && bound.length > 0) {
+            out[entry.query.name] = [];
+            continue;
+          }
+        }
+        const root = entry.query.root;
+        if (root.create_index !== undefined) {
+          out[entry.query.name] = [{ kind: "already_active", index_id: "1", generation: "1" }];
+        } else if (root.drop_index !== undefined) {
+          out[entry.query.name] = [
+            { kind: "accepted", operation_id: "00000000-0000-0000-0000-000000000001", index_id: "1", generation: "1" }
+          ];
+        } else if (root.drop !== undefined) {
+          const isPointIdDrop = JSON.stringify(root).includes(`"ids"`);
+          if (isPointIdDrop) {
+            dataPageDropCount += 1;
+            if (failOnDataPageDropNumber !== undefined && dataPageDropCount === failOnDataPageDropNumber) {
+              throw new Error("simulated failure after first data-page deletion commit");
+            }
+          }
+          const matched = evalTraversal((root.drop as { input: Record<string, unknown> }).input);
+          const matchedIds = new Set(matched.map((row) => row.$id as number));
+          for (let i = store.length - 1; i >= 0; i -= 1) {
+            if (matchedIds.has(store[i]!.$id)) store.splice(i, 1);
+          }
+          for (let i = edges.length - 1; i >= 0; i -= 1) {
+            if (matchedIds.has(edges[i]!.$from) || matchedIds.has(edges[i]!.$to)) edges.splice(i, 1);
+          }
+          out[entry.query.name] = [matchedIds.size];
+        } else if (root.add_n !== undefined) {
+          const addNode = root.add_n as { label: string; properties: Array<[string, Record<string, unknown>]> };
+          const created: SimNode = { $id: nextId++, $label: addNode.label, props: unwrapProps(addNode.properties) };
+          store.push(created);
+          out[entry.query.name] = [{ $id: created.$id, $label: created.$label, ...created.props }];
+        } else if (root.value_map !== undefined && (root.value_map as { input: Record<string, unknown> }).input.add_n !== undefined) {
+          const addNode = (
+            root.value_map as {
+              input: { add_n: { label: string; properties: Array<[string, Record<string, unknown>]> } };
+            }
+          ).input.add_n;
+          const created: SimNode = { $id: nextId++, $label: addNode.label, props: unwrapProps(addNode.properties) };
+          store.push(created);
+          out[entry.query.name] = [{ $id: created.$id, $label: created.$label, ...created.props }];
+        } else if (root.value_map !== undefined && (root.value_map as { input: { nodes?: { reference?: { var?: string } } } }).input.nodes?.reference?.var !== undefined) {
+          const varName = (root.value_map as { input: { nodes: { reference: { var: string } } } }).input.nodes.reference.var;
+          out[entry.query.name] = out[varName] ?? [];
+        } else if (root.add_e !== undefined || root.edge_properties !== undefined) {
+          const addEdge = (
+            root.add_e ??
+            (root.edge_properties as { input: { add_e: unknown } }).input.add_e
+          ) as {
+            input: { nodes: { reference: { ids?: number[]; id?: number; var?: string } } };
+            label: string;
+            to: { id?: number; ids?: number[]; var?: string };
+            properties: Array<[string, Record<string, unknown>]>;
+          };
+          const resolveEndpoint = (ref: { ids?: number[]; id?: number; var?: string }): number => {
+            if (ref.var !== undefined) {
+              const rows = out[ref.var] as Array<{ $id: number }> | undefined;
+              return rows?.[0]?.$id ?? 1;
+            }
+            return ref.id ?? ref.ids?.[0] ?? 1;
+          };
+          const created: SimEdge = {
+            $id: nextId++,
+            $label: addEdge.label,
+            $from: resolveEndpoint(addEdge.input.nodes.reference),
+            $to: resolveEndpoint(addEdge.to),
+            props: unwrapProps(addEdge.properties)
+          };
+          edges.push(created);
+          out[entry.query.name] = [{ $id: created.$id, $label: created.$label, $from: created.$from, $to: created.$to, ...created.props }];
+        } else {
+          out[entry.query.name] = evalTraversal(root);
+        }
+      }
+      return new Response(JSON.stringify(out), { status: 200, headers: { "content-type": "application/json" } });
+    };
+
+    const client = new HelixClient({
+      url: "http://127.0.0.1:6969",
+      env: { DO_NOT_TRACK: "1", HELIX_TELEMETRY_LEVEL: "off" },
+      fetchImpl
+    });
+    const transport = new HttpHelixGraphTransport(client, { dropDatabasePageSize: 2 });
+    const ledger = new InMemoryEventLedger();
+    const dir = mkdtempSync(join(tmpdir(), "cestus-rebuild-interrupt-"));
+    tempDirs.push(dir);
+    const blobStore = new FileBlobStore(join(dir, "blobs"));
+    const derivativeStore = new FileBlobStore(join(dir, "derivatives"));
+    await ledger.append({
+      type: "ingestion.source.registered",
+      version: 1,
+      streamId: "ingestion_source_src_seminole",
+      context: ctx("corr_reg"),
+      payload: {
+        sourceCollectionId: "src_seminole",
+        label: "Seminole County Sheriff",
+        producer,
+        mode: "read-only",
+        adapter: { name: "local-filesystem", version: "1.0.0" },
+        rootUri: "file:///synthetic/seminole",
+        workspaceUri: "file:///synthetic/workspace"
+      }
+    } as AppendableKnowledgeEvent<"ingestion.source.registered">);
+    await ingestPassage(ledger, blobStore, derivativeStore, "ev_first", "First 287(g) document text.");
+    await ingestPassage(ledger, blobStore, derivativeStore, "ev_second", "Second 287(g) document text.");
+    const events = await ledger.readAll();
+
+    await rebuildHelixFromLedger({ transport, databaseName: "ws_interrupt", events, blobStore, derivativeStore });
+    const baseline = await readOntologyWorkspaceFromHelix({ transport, databaseName: "ws_interrupt", ledger });
+    expect(baseline.documents).toHaveLength(2);
+
+    dataPageDropCount = 0;
+    failOnDataPageDropNumber = 2;
+    await expect(
+      rebuildHelixFromLedger({ transport, databaseName: "ws_interrupt", events, blobStore, derivativeStore })
+    ).rejects.toThrow(/simulated failure after first data-page deletion commit/);
+
+    expect(store.some((node) => node.$label === WATERMARK_NODE_LABEL && node.props._db === "ws_interrupt")).toBe(false);
+    expect(store.some((node) => node.$label === investigativeProjectionLabel && node.props._db === "ws_interrupt")).toBe(true);
+
+    await expect(
+      readOntologyWorkspaceFromHelix({ transport, databaseName: "ws_interrupt", ledger })
+    ).rejects.toThrow(HelixProjectionLagError);
+
+    failOnDataPageDropNumber = undefined;
+    const repaired = await syncLedgerToHelix({ transport, databaseName: "ws_interrupt", ledger, blobStore, derivativeStore });
+    expect(repaired.nodesInserted).toBeGreaterThan(0);
+
+    const restored = await readOntologyWorkspaceFromHelix({ transport, databaseName: "ws_interrupt", ledger });
+    expect(restored.documents).toHaveLength(2);
   });
 });
 
