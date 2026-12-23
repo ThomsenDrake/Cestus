@@ -22,6 +22,7 @@ import type { HelixTextIndexReader, HelixTextIndexWriter, TextIndexActivationCon
 export interface StableKeyEqualityIndexSpec {
   readonly kind: "node" | "edge";
   readonly label: string;
+  readonly property?: string;
 }
 
 export type HelixEqualityIndexErrorCode =
@@ -50,7 +51,8 @@ const DEFAULT_INDEX_TIMEOUT_MS = 15 * 60 * 1_000;
 const STABLE_KEY_PROPERTY = "stableKey";
 
 export function stableKeyEqualityIndexKey(spec: StableKeyEqualityIndexSpec): string {
-  return `${spec.kind}:${spec.label}`;
+  const property = spec.property ?? STABLE_KEY_PROPERTY;
+  return property === STABLE_KEY_PROPERTY ? `${spec.kind}:${spec.label}` : `${spec.kind}:${spec.label}:${property}`;
 }
 
 export function assertStableKeyEqualityIndexSpec(spec: StableKeyEqualityIndexSpec): StableKeyEqualityIndexSpec {
@@ -60,7 +62,12 @@ export function assertStableKeyEqualityIndexSpec(spec: StableKeyEqualityIndexSpe
   if (typeof spec.label !== "string" || spec.label.trim().length === 0) {
     throw new HelixEqualityIndexError("invalid_search_input", "Equality index label must be a non-empty string.");
   }
-  return Object.freeze({ kind: spec.kind, label: spec.label });
+  if (spec.property !== undefined && (typeof spec.property !== "string" || spec.property.trim().length === 0)) {
+    throw new HelixEqualityIndexError("invalid_search_input", "Equality index property must be a non-empty string.");
+  }
+  return spec.property === undefined || spec.property === STABLE_KEY_PROPERTY
+    ? Object.freeze({ kind: spec.kind, label: spec.label })
+    : Object.freeze({ kind: spec.kind, label: spec.label, property: spec.property });
 }
 
 export function normalizeStableKeyEqualityIndexSpecs(
@@ -71,10 +78,11 @@ export function normalizeStableKeyEqualityIndexSpecs(
   for (const spec of specs) {
     const checked = assertStableKeyEqualityIndexSpec(spec);
     const key = stableKeyEqualityIndexKey(checked);
+    const property = checked.property ?? STABLE_KEY_PROPERTY;
     if (seen.has(key)) {
       throw new HelixEqualityIndexError(
         "invalid_search_input",
-        `Equality index ${checked.kind} ${checked.label}.${STABLE_KEY_PROPERTY} is declared more than once.`
+        `Equality index ${checked.kind} ${checked.label}.${property} is declared more than once.`
       );
     }
     seen.add(key);
@@ -122,9 +130,10 @@ export async function dropStableKeyEqualityIndex(
   }
   const receipt = readDdlReceipt(written, "dropped");
   if (receipt.kind === "already_active") {
+    const property = spec.property ?? STABLE_KEY_PROPERTY;
     throw new HelixEqualityIndexError(
       "equality_index_error",
-      `Helix equality index ${spec.kind} ${spec.label}.${STABLE_KEY_PROPERTY} drop reported the index still active.`
+      `Helix equality index ${spec.kind} ${spec.label}.${property} drop reported the index still active.`
     );
   }
   await waitUntilIndexBuildSucceeded(client, receipt.operation_id, control);
@@ -141,9 +150,10 @@ export async function recreateStableKeyEqualityIndex(
 
 function equalityIndexSpec(spec: StableKeyEqualityIndexSpec): IndexSpec {
   const checked = assertStableKeyEqualityIndexSpec(spec);
+  const property = checked.property ?? STABLE_KEY_PROPERTY;
   return checked.kind === "node"
-    ? IndexSpec.nodeEquality(checked.label, STABLE_KEY_PROPERTY)
-    : IndexSpec.edgeEquality(checked.label, STABLE_KEY_PROPERTY);
+    ? IndexSpec.nodeEquality(checked.label, property)
+    : IndexSpec.edgeEquality(checked.label, property);
 }
 
 async function waitUntilIndexBuildSucceeded(

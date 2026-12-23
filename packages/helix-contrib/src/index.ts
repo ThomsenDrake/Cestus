@@ -53,6 +53,7 @@ export {
   type InsertDeltaOptions,
   type InsertHelixEdgeInput,
   type LabelPageOptions,
+  type PropertyPageOptions,
   type StoredHelixEdge,
   type StoredHelixNode
 } from "./client.js";

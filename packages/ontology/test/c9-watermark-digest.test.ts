@@ -292,11 +292,11 @@ describe("C9 watermark range indexing and bounded audit-tail pruning", () => {
 
     await rebuildHelixFromLedger({ transport, databaseName: "ws_rebuild_a", events });
     expect(dropRangeSpy).not.toHaveBeenCalled();
-    expect(ensureRangeSpy).toHaveBeenCalledTimes(1);
+    expect(ensureRangeSpy).toHaveBeenCalledTimes(CESTUS_RANGE_INDEXES.length);
     expect(transport.installedRangeIndexes()).toEqual(CESTUS_RANGE_INDEXES);
 
     const writer = createCestusHelixWriter(transport, "ws_rebuild_a");
     await writer.rebuild("ws_rebuild_a", [], undefined, { recreateRangeIndexes: true });
-    expect(dropRangeSpy).toHaveBeenCalledTimes(1);
+    expect(dropRangeSpy).toHaveBeenCalledTimes(CESTUS_RANGE_INDEXES.length);
   });
 });

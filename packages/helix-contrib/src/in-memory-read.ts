@@ -118,6 +118,19 @@ function filterNodes(step: unknown, nodes: readonly InMemoryReadableNode[]): InM
     items.sort((left, right) => compareByOrderings(left, right, [[property, direction]]));
     return items;
   }
+  if (record.dedup !== undefined) {
+    const dedup = asRecord(record.dedup);
+    const seen = new Set<string>();
+    const unique: InMemoryReadableNode[] = [];
+    for (const node of filterNodes(dedup.input, nodes)) {
+      const key = `${node.databaseName}\0${node.label}\0${node.engineId ?? node.stableKey}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        unique.push(node);
+      }
+    }
+    return unique;
+  }
   if (record.where !== undefined) {
     const where = asRecord(record.where);
     return filterNodes(where.input, nodes).filter((node) => matchPredicate(where.predicate, node));
@@ -149,6 +162,26 @@ function matchPredicate(predicate: unknown, node: InMemoryReadableNode): boolean
     }
     const value = node.properties[property];
     return typeof value === "string" && value.includes(substring);
+  }
+  if (record.not !== undefined) {
+    const child = asRecord(record.not).predicate;
+    if (child === undefined) {
+      throw new HelixTextIndexError("text_index_error", "In-memory not predicate is incomplete.");
+    }
+    return !matchPredicate(child, node);
+  }
+  if (record.is_in !== undefined) {
+    const isIn = asRecord(record.is_in);
+    const property = asRecord(isIn.value).property;
+    const values = constantScalarArray(isIn.values);
+    if (typeof property !== "string" || values === undefined) {
+      throw new HelixTextIndexError("text_index_error", "In-memory is_in predicate is incomplete.");
+    }
+    const actual = readNodeField(node, property);
+    if (actual === undefined) {
+      return false;
+    }
+    return values.some((candidate) => candidate === actual);
   }
   if (record.or !== undefined) {
     const predicates = asRecord(record.or).predicates;
@@ -358,6 +391,32 @@ function constantScalar(value: unknown): ScalarPropertyValue | bigint | undefine
 function constantString(value: unknown): string | undefined {
   const scalar = constantScalar(value);
   return typeof scalar === "string" ? scalar : undefined;
+}
+
+function constantScalarArray(value: unknown): readonly (ScalarPropertyValue | bigint)[] | undefined {
+  const record = asRecord(value);
+  const constant = record.constant !== undefined ? asRecord(record.constant) : record;
+  if (Array.isArray(constant.string_array)) {
+    return constant.string_array.filter((item): item is string => typeof item === "string");
+  }
+  if (Array.isArray(constant.i64_array)) {
+    return constant.i64_array.filter((item): item is number => typeof item === "number");
+  }
+  if (Array.isArray(constant.f64_array)) {
+    return constant.f64_array.filter((item): item is number => typeof item === "number");
+  }
+  if (Array.isArray(constant.bool_array)) {
+    return constant.bool_array.filter((item): item is boolean => typeof item === "boolean");
+  }
+  if (Array.isArray(constant.array)) {
+    const out: (ScalarPropertyValue | bigint)[] = [];
+    for (const item of constant.array) {
+      const scalar = literalScalar(item);
+      if (scalar !== undefined) out.push(scalar);
+    }
+    return out;
+  }
+  return undefined;
 }
 
 function asRecord(value: unknown): Record<string, unknown> {

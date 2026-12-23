@@ -6,10 +6,113 @@ import {
   type ScalarPropertyValue
 } from "../../helix-contrib/src/index.js";
 import type { KnowledgeEvent } from "./contracts.js";
+import type { ExtractionArtifact } from "./extraction-contracts.js";
 import { buildGraphProjection } from "./graph-projection.js";
 import { bridgeEntry, mentionBridgeKind, quoteNamesBridge } from "./helix-bridge.js";
+import { partialDateSchema } from "./knowledge-dates.js";
 import { matchGroundedValue, usesUSDateOrder } from "./knowledge-grounding.js";
 import type { ReviewedKnowledgeProposal } from "./knowledge-projection.js";
+
+export const COUNTY_NA_BLINDSPOT_KIND = "county-na";
+export const HELIX_STRUCTURED_PROPERTIES_VERSION = 1;
+
+const CANONICAL_ISO_DATE_PATTERN = /^\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])$/;
+const AMOUNT_PREDICATE_PATTERN =
+  /(?:^|[_-])(?:amount|cost|fee|fees|price|payment|paid|salary|budget|total|value|award|invoice|spend|funding|dollar|usd)(?:$|[_-])/i;
+const CURRENCY_AMOUNT_PATTERN =
+  /^\s*(?:(?<sign1>-)\s*)?(?<currency>[$€£]|USD\s+|EUR\s+|GBP\s+)?(?<sign2>-)?\s*(?<digits>(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)\s*(?<suffix>USD|EUR|GBP)?\s*$/i;
+
+export function canonicalIsoDate(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  if (trimmed.length !== 10 || !CANONICAL_ISO_DATE_PATTERN.test(trimmed)) return undefined;
+  return partialDateSchema.safeParse(trimmed).success ? trimmed : undefined;
+}
+
+export function canonicalNumericAmount(value: unknown, predicate?: string): number | undefined {
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) return undefined;
+    return Object.is(value, -0) ? 0 : value;
+  }
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  if (trimmed.length === 0 || trimmed.length > 64) return undefined;
+  const match = CURRENCY_AMOUNT_PATTERN.exec(trimmed);
+  if (match?.groups === undefined) return undefined;
+  const { sign1, sign2, currency, digits, suffix } = match.groups;
+  if (sign1 !== undefined && sign2 !== undefined) return undefined;
+  if (digits === undefined) return undefined;
+  const hasCurrency = currency !== undefined || suffix !== undefined;
+  const isAmountPredicate = predicate !== undefined && AMOUNT_PREDICATE_PATTERN.test(predicate);
+  if (!hasCurrency && !isAmountPredicate) return undefined;
+  const normalized = digits.replaceAll(",", "");
+  const whole = normalized.split(".")[0] ?? "";
+  if (whole.length > 1 && whole.startsWith("0")) return undefined;
+  const sign = sign1 !== undefined || sign2 !== undefined ? -1 : 1;
+  const parsed = sign * Number(normalized);
+  if (!Number.isFinite(parsed)) return undefined;
+  return Object.is(parsed, -0) ? 0 : parsed;
+}
+
+export function passageBlindspotKind(
+  locator: ExtractionArtifact["passages"][number]["locator"]
+): typeof COUNTY_NA_BLINDSPOT_KIND | undefined {
+  if (locator.kind !== "csv" && locator.kind !== "xlsx") return undefined;
+  if (!("cells" in locator)) return undefined;
+  const hasCountyNa = locator.cells.some(
+    (cell) => cell.header.trim().toLowerCase() === "county" && /^n\s*\/\s*a$/i.test(cell.value.trim())
+  );
+  return hasCountyNa ? COUNTY_NA_BLINDSPOT_KIND : undefined;
+}
+
+export function extractProposalIsoDate(proposal: ReviewedKnowledgeProposal): string | undefined {
+  if (proposal.value.type === "date") {
+    return canonicalIsoDate(proposal.value.value);
+  }
+  if (proposal.kind === "occurrence") {
+    return proposal.occurredTime !== undefined
+      ? canonicalIsoDate(proposal.occurredTime.start)
+      : canonicalIsoDate(proposal.publicationTime?.start);
+  }
+  if (proposal.attributes !== undefined) {
+    for (const attribute of proposal.attributes) {
+      if (attribute.value.type === "date") {
+        const parsed = canonicalIsoDate(attribute.value.value);
+        if (parsed !== undefined) return parsed;
+      }
+    }
+  }
+  return undefined;
+}
+
+export function extractProposalNumericAmount(proposal: ReviewedKnowledgeProposal): number | undefined {
+  if (proposal.value.type === "number") {
+    return canonicalNumericAmount(proposal.value.value, proposal.predicate);
+  }
+  if (proposal.value.type === "string") {
+    const fromValue = canonicalNumericAmount(proposal.value.value, proposal.predicate);
+    if (fromValue !== undefined) return fromValue;
+  }
+  if (proposal.attributes !== undefined) {
+    for (const attribute of proposal.attributes) {
+      if (attribute.value.type === "number" && AMOUNT_PREDICATE_PATTERN.test(attribute.predicate)) {
+        const parsed = canonicalNumericAmount(attribute.value.value, attribute.predicate);
+        if (parsed !== undefined) return parsed;
+      }
+    }
+    for (const attribute of proposal.attributes) {
+      if (attribute.value.type === "number") {
+        const parsed = canonicalNumericAmount(attribute.value.value, attribute.predicate);
+        if (parsed !== undefined) return parsed;
+      }
+      if (attribute.value.type === "string") {
+        const parsed = canonicalNumericAmount(attribute.value.value, attribute.predicate);
+        if (parsed !== undefined) return parsed;
+      }
+    }
+  }
+  return undefined;
+}
 
 export function helixPassageStableKey(evidenceId: string, extractionId: string, passageIndex: number): string {
   return `passage:${evidenceId}:${extractionId}:${passageIndex}`;
@@ -156,12 +259,35 @@ export function applyVersion2KnowledgeProjection(input: Version2KnowledgeReplayI
     }
   }
 
+  const proposalsByAssertionId = new Map<string, ReviewedKnowledgeProposal>();
+  for (const proposal of knowledge.proposals) {
+    if (proposal.reviewState === "accepted") {
+      proposalsByAssertionId.set(proposal.assertionId, proposal);
+    }
+  }
+
   for (const entry of input.entries) {
-    if (entry.kind !== "node") continue;
-    const entityId = typeof entry.properties?.entityId === "string" ? entry.properties.entityId : undefined;
+    if (entry.kind !== "node" || entry.properties === undefined) continue;
+    if (entry.label === "Assertion") {
+      const assertionId = typeof entry.properties.assertionId === "string" ? entry.properties.assertionId : undefined;
+      const proposal = assertionId === undefined ? undefined : proposalsByAssertionId.get(assertionId);
+      if (proposal !== undefined) {
+        const props = entry.properties as Record<string, ScalarPropertyValue>;
+        const isoDate = extractProposalIsoDate(proposal);
+        if (isoDate !== undefined) {
+          props.isoDate = isoDate;
+        }
+        const numericAmount = extractProposalNumericAmount(proposal);
+        if (numericAmount !== undefined) {
+          props.numericAmount = numericAmount;
+        }
+      }
+      continue;
+    }
+    const entityId = typeof entry.properties.entityId === "string" ? entry.properties.entityId : undefined;
     if (entityId === undefined || entry.stableKey !== `entity:${entityId}`) continue;
     const facts = factsByEntity.get(entityId);
-    if (facts === undefined || facts.length === 0 || entry.properties === undefined) continue;
+    if (facts === undefined || facts.length === 0) continue;
     facts.sort((left, right) =>
       left.assertionId.localeCompare(right.assertionId) ||
       left.passageKey.localeCompare(right.passageKey) ||
@@ -259,7 +385,18 @@ function appendInvestigativeStructure(
       if (!grounded.length) return;
       const stableKey = `date:${proposal.assertionId}:${role}`;
       const provenance = provenanceFor(grounded[0]!);
-      entries.push({ kind: "node", label: "Date", stableKey, provenance, properties: { date: value, role } });
+      const isoDate = canonicalIsoDate(value);
+      entries.push({
+        kind: "node",
+        label: "Date",
+        stableKey,
+        provenance,
+        properties: {
+          date: value,
+          role,
+          ...(isoDate === undefined ? {} : { isoDate })
+        }
+      });
       edges.push({ kind: "edge", edgeLabel: "HAS_DATE", stableKey: `has:${stableKey}`, from,
         to: { label: "Date", stableKey }, provenance });
       for (const citation of grounded) {
@@ -293,12 +430,16 @@ function appendInvestigativeStructure(
     }
     if (!selected) continue;
     emittedOccurrences.add(stableKey);
+    const occurrenceIsoDate = extractProposalIsoDate(proposal);
+    const occurrenceNumericAmount = extractProposalNumericAmount(proposal);
     entries.push({ kind: "node", ...occurrence, provenance, properties: {
       occurrenceId: proposal.occurrenceId,
       occurrenceType: proposal.predicate,
       value: factValue(proposal),
       ...(proposal.occurredTime ? { occurredTimeJson: JSON.stringify(proposal.occurredTime) } : {}),
-      ...(proposal.publicationTime ? { publicationTimeJson: JSON.stringify(proposal.publicationTime) } : {})
+      ...(proposal.publicationTime ? { publicationTimeJson: JSON.stringify(proposal.publicationTime) } : {}),
+      ...(occurrenceIsoDate === undefined ? {} : { isoDate: occurrenceIsoDate }),
+      ...(occurrenceNumericAmount === undefined ? {} : { numericAmount: occurrenceNumericAmount })
     } });
     for (const [index, participant] of (proposal.participants ?? []).entries()) {
       const binding = knowledge.bindings.find((item) => item.mentionId === participant.mentionId);

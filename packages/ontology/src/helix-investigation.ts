@@ -1,9 +1,10 @@
 import { g, NodeRef, Order, Predicate, readBatch, sub, type ReadBatch, type Traversal } from "@helix-db/helix-db";
 import { isDeepStrictEqual } from "node:util";
 import {
-  HELIX_MAX_FILTER_POINT_READS, HELIX_TEXT_SEARCH_LIMIT, helixTextQueryTokens, helixTextTokens, isValidContentHash,
+  HELIX_MAX_FILTER_POINT_READS, HELIX_TEXT_SEARCH_LIMIT, helixTextQueryTokens, helixTextTokens,
+  isUnsupportedRangeQueryError, isValidContentHash, queryNodeRangePage,
   searchNodeTextIndexBatch, sha256ContentHash, storedNodesFromReadRows, type ContentHash, type HelixReadClient,
-  type NodeTextSearchQuery, type RankedTextHit, type StoredHelixNode
+  type NodeTextSearchQuery, type RangePaginationCursor, type RankedTextHit, type StoredHelixNode
 } from "../../helix-contrib/src/index.js";
 import type { KnowledgeEvent } from "./contracts.js";
 import { containsCredentialShapedEvidenceText } from "./evidence-service.js";
@@ -13,7 +14,15 @@ import { buildGraphProjection } from "./graph-projection.js";
 import type { ReadOnlyBlobStore } from "./helix-adapter.js";
 import { bridgeKinds, investigativeBridgeLabel, investigativeProjectionKey, investigativeProjectionLabel, mentionBridgeKind,
   normalizeBridgeValue, quoteNamesBridge, type BridgeKind } from "./helix-bridge.js";
-import { helixPassageStableKey } from "./helix-knowledge-replay.js";
+import {
+  COUNTY_NA_BLINDSPOT_KIND,
+  HELIX_STRUCTURED_PROPERTIES_VERSION,
+  canonicalIsoDate,
+  canonicalNumericAmount,
+  extractProposalIsoDate,
+  extractProposalNumericAmount,
+  helixPassageStableKey
+} from "./helix-knowledge-replay.js";
 import { CESTUS_HELIX_ALLOWLIST } from "./helix-schema.js";
 import {
   assertHelixWatermarkCurrent, ledgerWatermarkFromEvents, readHelixWatermark,
@@ -45,6 +54,7 @@ export interface InvestigativeReadSnapshot {
   readonly databaseName: string;
   readonly workspaceId: string;
   readonly includeRedactionRequiredEvidence: boolean;
+  readonly hasStructuredProperties: boolean;
   readonly events: readonly KnowledgeEvent[];
   readonly head: LedgerWatermarkView;
   readonly projectionHead: LedgerWatermarkView;
@@ -246,18 +256,34 @@ export async function beginInvestigativeReadSnapshot(
   const strictTailEvents = projectionEventsForTail(events, watermark, scope.allowAgentLedgerTail, true);
   const verifiedForAssertionReads = strictTailEvents.length === projectionEvents.length;
   const includeRedactionRequiredEvidence = scope.includeRedactionRequiredEvidence === true;
-  const graph = scopedGraph(scope.databaseName, events, includeRedactionRequiredEvidence, options.precomputedGovernance);
-  const marker = readBatch().varAs("marker", graph.start(investigativeProjectionLabel)
+  const markerGraph = scopedGraph(
+    scope.databaseName,
+    events,
+    includeRedactionRequiredEvidence,
+    options.precomputedGovernance,
+    false
+  );
+  const marker = readBatch().varAs("marker", markerGraph.start(investigativeProjectionLabel)
     .has("stableKey", investigativeProjectionKey).limit(2).valueMap()).returning(["marker"]);
   const markers = decode(await scope.client.executeRead(marker), "marker", scope, investigativeProjectionLabel, 2);
   const firstEventId = events[0]?.id;
   if (!firstEventId || markers.length !== 1 || markers[0]!.properties.authorityId !== firstEventId ||
       markers[0]!.properties.sourceEventId !== firstEventId || markers[0]!.properties.sourceId !== scope.databaseName)
     throw new Error("Investigative projection is not initialized; sync the ledger before querying.");
+  const hasStructuredProperties =
+    markers[0]!.properties.structuredPropertiesVersion === HELIX_STRUCTURED_PROPERTIES_VERSION;
+  const graph = scopedGraph(
+    scope.databaseName,
+    events,
+    includeRedactionRequiredEvidence,
+    options.precomputedGovernance,
+    hasStructuredProperties
+  );
   return Object.freeze({
     databaseName: scope.databaseName,
     workspaceId: scope.workspaceId,
     includeRedactionRequiredEvidence,
+    hasStructuredProperties,
     events,
     head,
     projectionHead,
@@ -319,7 +345,8 @@ function scopedGraph(
   databaseName: string,
   events: readonly KnowledgeEvent[],
   includeRedactionRequired = false,
-  precomputedGovernance?: ReturnType<typeof buildGovernanceProjection>
+  precomputedGovernance?: ReturnType<typeof buildGovernanceProjection>,
+  hasStructuredProperties = false
 ) {
   const governance = precomputedGovernance ?? buildGovernanceProjection(events);
   const hidden = [...governance.evidenceGovernance.values()]
@@ -349,7 +376,14 @@ function scopedGraph(
     if (relationshipEdges.has(label)) next = next.edgeHas("reviewState", "accepted");
     return nodes(direction === "out" ? next.outN() : next.inN());
   };
-  return { nodes, edges, hop, start: (label: string) => nodes(g().nWithLabel(label)), hidden: new Set(hidden) };
+  return {
+    nodes,
+    edges,
+    hop,
+    start: (label: string) => nodes(g().nWithLabel(label)),
+    hidden: new Set(hidden),
+    hasStructuredProperties
+  };
 }
 
 function decode(rows: Record<string, unknown>, binding: string, scope: InvestigativeReadScope, label: string, max: number): readonly StoredHelixNode[] {
@@ -1131,8 +1165,8 @@ type NeighborhoodCitation = {
 
 const neighborhoodProperties = new Set([
   "name", "producerAgencyId", "sourceCollectionId", "importBatchId", "entityId", "entityType",
-  "canonicalLabel", "date", "role", "occurrenceId", "assertionId", "caseId", "evidenceId",
-  "extractionId", "passageIndex", "mediaType"
+  "canonicalLabel", "date", "isoDate", "numericAmount", "predicate", "reviewState", "role",
+  "occurrenceId", "assertionId", "caseId", "evidenceId", "extractionId", "passageIndex", "mediaType"
 ]);
 
 interface CanonicalCitationReads {
@@ -1725,11 +1759,21 @@ async function findDocumentaryGaps(
       chunk: readonly string[] | undefined,
       afterStableKey: string | undefined,
       fetchLimit: number,
-      includeProducers: boolean
+      includeProducers: boolean,
+      useIndexedBlindspot: boolean
     ) => {
-      let candidates = chunk ? graph.start(label).where(Predicate.isIn("sourceId", [...chunk])) : graph.start(label);
+      let candidates: Nodes;
       let batch = readBatch();
-      if (kind === "agreement-without-invoice") {
+      if (kind === "county-na-blindspots") {
+        if (useIndexedBlindspot) {
+          candidates = graph.nodes(g().nWithLabel("Passage").has("blindspotKind", COUNTY_NA_BLINDSPOT_KIND));
+          if (chunk) candidates = candidates.where(Predicate.isIn("sourceId", [...chunk]));
+        } else {
+          candidates = chunk ? graph.start(label).where(Predicate.isIn("sourceId", [...chunk])) : graph.start(label);
+          candidates = candidates.where(Predicate.isIn("locatorKind", ["csv", "xlsx"]));
+        }
+      } else if (kind === "agreement-without-invoice") {
+        candidates = chunk ? graph.start(label).where(Predicate.isIn("sourceId", [...chunk])) : graph.start(label);
         const invoices = graph.start("Entity").has("entityType", "invoice").has("reviewState", "accepted");
         const linked = invoices.union([
           sub().inE("RELATES_TO").edgeHas("_db", scope.databaseName).edgeHas("reviewState", "accepted").inN(),
@@ -1737,9 +1781,8 @@ async function findDocumentaryGaps(
         ]).has("_db", scope.databaseName).hasLabel("Agreement");
         batch = batch.varAs("linked", linked);
         candidates = candidates.has("reviewState", "accepted").without("linked");
-      } else if (kind === "county-na-blindspots") {
-        candidates = candidates.where(Predicate.isIn("locatorKind", ["csv", "xlsx"]));
       } else {
+        candidates = chunk ? graph.start(label).where(Predicate.isIn("sourceId", [...chunk])) : graph.start(label);
         candidates = candidates.has("entityType", "agency").has("reviewState", "accepted");
         if (includeProducers) {
           const producers = graph.hop(graph.start("Production"), "in", "PRODUCED").hasLabel("Agency");
@@ -1758,74 +1801,90 @@ async function findDocumentaryGaps(
     const collectedProducers: StoredHelixNode[] = [];
     let scanTruncated = false;
     let producersInitialized = kind !== "roster-agency-without-production";
+    let useIndexedBlindspot = kind === "county-na-blindspots" && graph.hasStructuredProperties;
 
-    for (const chunk of evidenceChunks) {
-      let afterStableKey: string | undefined;
-      while (true) {
-        const remainingBudget = gapMaxScanRows - collectedRows.length;
-        if (remainingBudget <= 0) {
-          scanTruncated = true;
-          break;
-        }
-        const fetchLimit = Math.min(defaultPageSize, remainingBudget + 1);
-        const includeProducers = !producersInitialized;
-        const result = await scope.client.executeRead<Record<string, unknown>>(
-          buildCandidateBatch(chunk, afterStableKey, fetchLimit, includeProducers)
-        );
-        if (includeProducers) {
-          producersInitialized = true;
-          const firstProducerPage = decode(result, "producers", scope, "Agency", defaultPageSize);
-          collectedProducers.push(...firstProducerPage);
-          if (firstProducerPage.length === defaultPageSize) {
-            let afterProducerKey = firstProducerPage.at(-1)!.stableKey;
-            while (collectedProducers.length < gapMaxScanRows) {
-              const remainingProducers = gapMaxScanRows - collectedProducers.length;
-              const producerFetchLimit = Math.min(defaultPageSize, remainingProducers + 1);
-              const producersBase = graph.hop(graph.start("Production"), "in", "PRODUCED")
-                .hasLabel("Agency")
-                .where(Predicate.gt("stableKey", afterProducerKey));
-              const producerBatch = readBatch()
-                .varAs("producers", ordered(producersBase, producerFetchLimit).valueMap())
-                .returning(["producers"]);
-              const nextProducerPage = decode(
-                await scope.client.executeRead<Record<string, unknown>>(producerBatch),
-                "producers",
-                scope,
-                "Agency",
-                producerFetchLimit
-              );
-              if (nextProducerPage.length === 0) break;
-              if (collectedProducers.length + nextProducerPage.length > gapMaxScanRows) {
-                collectedProducers.push(...nextProducerPage.slice(0, gapMaxScanRows - collectedProducers.length));
-                scanTruncated = true;
-                break;
+    const runCandidateScan = async (indexedBlindspot: boolean): Promise<void> => {
+      collectedRows.length = 0;
+      scanTruncated = false;
+      for (const chunk of evidenceChunks) {
+        let afterStableKey: string | undefined;
+        while (true) {
+          const remainingBudget = gapMaxScanRows - collectedRows.length;
+          if (remainingBudget <= 0) {
+            scanTruncated = true;
+            break;
+          }
+          const fetchLimit = Math.min(defaultPageSize, remainingBudget + 1);
+          const includeProducers = !producersInitialized;
+          const result = await scope.client.executeRead<Record<string, unknown>>(
+            buildCandidateBatch(chunk, afterStableKey, fetchLimit, includeProducers, indexedBlindspot)
+          );
+          if (includeProducers) {
+            producersInitialized = true;
+            const firstProducerPage = decode(result, "producers", scope, "Agency", defaultPageSize);
+            collectedProducers.push(...firstProducerPage);
+            if (firstProducerPage.length === defaultPageSize) {
+              let afterProducerKey = firstProducerPage.at(-1)!.stableKey;
+              while (collectedProducers.length < gapMaxScanRows) {
+                const remainingProducers = gapMaxScanRows - collectedProducers.length;
+                const producerFetchLimit = Math.min(defaultPageSize, remainingProducers + 1);
+                const producersBase = graph.hop(graph.start("Production"), "in", "PRODUCED")
+                  .hasLabel("Agency")
+                  .where(Predicate.gt("stableKey", afterProducerKey));
+                const producerBatch = readBatch()
+                  .varAs("producers", ordered(producersBase, producerFetchLimit).valueMap())
+                  .returning(["producers"]);
+                const nextProducerPage = decode(
+                  await scope.client.executeRead<Record<string, unknown>>(producerBatch),
+                  "producers",
+                  scope,
+                  "Agency",
+                  producerFetchLimit
+                );
+                if (nextProducerPage.length === 0) break;
+                if (collectedProducers.length + nextProducerPage.length > gapMaxScanRows) {
+                  collectedProducers.push(...nextProducerPage.slice(0, gapMaxScanRows - collectedProducers.length));
+                  scanTruncated = true;
+                  break;
+                }
+                collectedProducers.push(...nextProducerPage);
+                if (nextProducerPage.length < producerFetchLimit) break;
+                const nextLastKey = nextProducerPage.at(-1)!.stableKey;
+                if (nextLastKey <= afterProducerKey) {
+                  scanTruncated = true;
+                  break;
+                }
+                afterProducerKey = nextLastKey;
               }
-              collectedProducers.push(...nextProducerPage);
-              if (nextProducerPage.length < producerFetchLimit) break;
-              const nextLastKey = nextProducerPage.at(-1)!.stableKey;
-              if (nextLastKey <= afterProducerKey) {
-                scanTruncated = true;
-                break;
-              }
-              afterProducerKey = nextLastKey;
             }
           }
+          const page = decode(result, "documentaryGaps", scope, label, fetchLimit);
+          if (page.length === 0) break;
+          if (collectedRows.length + page.length > gapMaxScanRows) {
+            collectedRows.push(...page.slice(0, gapMaxScanRows - collectedRows.length));
+            scanTruncated = true;
+            break;
+          }
+          collectedRows.push(...page);
+          if (page.length < fetchLimit) break;
+          const lastKey = page.at(-1)!.stableKey;
+          if (afterStableKey !== undefined && lastKey <= afterStableKey) {
+            scanTruncated = true;
+            break;
+          }
+          afterStableKey = lastKey;
         }
-        const page = decode(result, "documentaryGaps", scope, label, fetchLimit);
-        if (page.length === 0) break;
-        if (collectedRows.length + page.length > gapMaxScanRows) {
-          collectedRows.push(...page.slice(0, gapMaxScanRows - collectedRows.length));
-          scanTruncated = true;
-          break;
-        }
-        collectedRows.push(...page);
-        if (page.length < fetchLimit) break;
-        const lastKey = page.at(-1)!.stableKey;
-        if (afterStableKey !== undefined && lastKey <= afterStableKey) {
-          scanTruncated = true;
-          break;
-        }
-        afterStableKey = lastKey;
+      }
+    };
+
+    try {
+      await runCandidateScan(useIndexedBlindspot);
+    } catch (error) {
+      if (useIndexedBlindspot && isUnsupportedRangeQueryError(error)) {
+        useIndexedBlindspot = false;
+        await runCandidateScan(false);
+      } else {
+        throw error;
       }
     }
 
@@ -1899,4 +1958,633 @@ async function findDocumentaryGaps(
       ...(hasMore ? { nextCursor: `${cursorScope}/${end}` } : {})
     };
   });
+}
+
+export type DateRangeTargetLabel = "Date" | "Assertion" | "Occurrence";
+
+export interface InvestigativeDateWindowQuery {
+  readonly label?: DateRangeTargetLabel | undefined;
+  readonly fromIsoDate?: string | undefined;
+  readonly toIsoDate?: string | undefined;
+  readonly order?: "asc" | "desc" | undefined;
+  readonly limit?: number | undefined;
+  readonly after?: RangePaginationCursor | undefined;
+}
+
+export interface InvestigativeDateWindowItem {
+  readonly label: DateRangeTargetLabel;
+  readonly stableKey: string;
+  readonly isoDate: string;
+  readonly properties: Readonly<Record<string, string | number | boolean>>;
+  readonly citation: NeighborhoodCitation;
+  readonly quote?: string | undefined;
+}
+
+export interface InvestigativeDateWindowResult {
+  readonly items: readonly InvestigativeDateWindowItem[];
+  readonly truncated: boolean;
+  readonly nextCursor?: RangePaginationCursor | undefined;
+}
+
+export interface InvestigativeTopAmountsQuery {
+  readonly minAmount?: number | undefined;
+  readonly maxAmount?: number | undefined;
+  readonly order?: "desc" | "asc" | undefined;
+  readonly limit?: number | undefined;
+  readonly after?: RangePaginationCursor | undefined;
+}
+
+export interface InvestigativeTopAmountItem {
+  readonly label: "Assertion";
+  readonly stableKey: string;
+  readonly assertionId: string;
+  readonly predicate: string;
+  readonly numericAmount: number;
+  readonly properties: Readonly<Record<string, string | number | boolean>>;
+  readonly citation: NeighborhoodCitation;
+  readonly quote?: string | undefined;
+}
+
+export interface InvestigativeTopAmountsResult {
+  readonly items: readonly InvestigativeTopAmountItem[];
+  readonly truncated: boolean;
+  readonly nextCursor?: RangePaginationCursor | undefined;
+}
+
+const rangeMaxScanRows = 4_096;
+const dateRangeLabels = new Set<DateRangeTargetLabel>(["Date", "Assertion", "Occurrence"]);
+
+async function citeRangeNode(
+  scope: InvestigativeReadScope,
+  eventIndex: InvestigativeEventIndex,
+  row: StoredHelixNode,
+  hidden: ReadonlySet<string>,
+  reads: CanonicalCitationReads
+): Promise<NonNullable<Awaited<ReturnType<typeof citeNeighborhoodNode>>> | undefined> {
+  const base = await citeNeighborhoodNode(scope, eventIndex, row, hidden, reads);
+  if (base === undefined) return undefined;
+  if (row.label !== "Assertion" && row.label !== "Occurrence") {
+    return base;
+  }
+  const knowledge = eventIndex.getKnowledge();
+  let proposal: ReviewedKnowledgeProposal | undefined;
+  if (row.label === "Assertion" && typeof row.properties.assertionId === "string") {
+    proposal = knowledge.proposals.find(
+      (item) => item.assertionId === row.properties.assertionId && item.workspaceId === scope.workspaceId
+    );
+  } else if (row.label === "Occurrence" && typeof row.properties.occurrenceId === "string") {
+    proposal = knowledge.proposals.find(
+      (item) =>
+        item.kind === "occurrence" &&
+        item.occurrenceId === row.properties.occurrenceId &&
+        item.reviewState === "accepted" &&
+        item.workspaceId === scope.workspaceId
+    );
+  }
+  if (proposal === undefined) {
+    return base;
+  }
+  if (proposal.reviewState !== "accepted") {
+    return undefined;
+  }
+  const supporting = proposal.evidence.find(
+    (item) =>
+      item.evidenceId === base.citation.evidenceId &&
+      item.sourceContentHash === base.citation.contentHash &&
+      (row.properties.locator === undefined || JSON.stringify(item.locator) === row.properties.locator)
+  ) ?? proposal.evidence.find(
+    (item) => item.evidenceId === base.citation.evidenceId && item.sourceContentHash === base.citation.contentHash
+  );
+  if (supporting === undefined) {
+    return undefined;
+  }
+  const verifiedRef = await verifyNeighborhoodReference(scope, eventIndex, supporting, reads);
+  if (verifiedRef === undefined) return undefined;
+  const quote =
+    supporting.quote.length <= 2_000 && !containsCredentialShapedEvidenceText(supporting.quote)
+      ? supporting.quote
+      : undefined;
+  return {
+    ...base,
+    citation: {
+      ...base.citation,
+      locator: supporting.locator,
+      sourceEventIds: [...new Set([...base.citation.sourceEventIds, proposal.proposalEventId, ...verifiedRef])]
+    },
+    ...(quote === undefined ? {} : { quote })
+  };
+}
+
+function compareEngineIds(left: string | bigint | number, right: string | bigint | number): number {
+  const leftStr = String(left);
+  const rightStr = String(right);
+  if (/^\d+$/.test(leftStr) && /^\d+$/.test(rightStr)) {
+    const lb = BigInt(leftStr);
+    const rb = BigInt(rightStr);
+    return lb < rb ? -1 : lb > rb ? 1 : 0;
+  }
+  return leftStr < rightStr ? -1 : leftStr > rightStr ? 1 : 0;
+}
+
+function passesRangeCursor(
+  value: string | number,
+  engineId: string | undefined,
+  stableKey: string,
+  order: "asc" | "desc",
+  after: RangePaginationCursor | undefined
+): boolean {
+  if (after === undefined) return true;
+  if (typeof value !== typeof after.value) return true;
+  if (value !== after.value) {
+    return order === "desc" ? value < after.value : value > after.value;
+  }
+  return compareEngineIds(engineId ?? stableKey, after.engineId) > 0;
+}
+
+function fallbackIsoDateForRow(
+  row: StoredHelixNode,
+  label: DateRangeTargetLabel,
+  proposalsByAssertionId: ReadonlyMap<string, ReviewedKnowledgeProposal>,
+  proposalsByOccurrenceId: ReadonlyMap<string, ReviewedKnowledgeProposal>
+): string | undefined {
+  const direct = canonicalIsoDate(row.properties.isoDate);
+  if (direct !== undefined) return direct;
+  if (label === "Date") {
+    return canonicalIsoDate(row.properties.date);
+  }
+  if (label === "Occurrence") {
+    if (typeof row.properties.occurrenceId === "string") {
+      const proposal = proposalsByOccurrenceId.get(row.properties.occurrenceId);
+      if (proposal !== undefined) {
+        const fromProposal = extractProposalIsoDate(proposal);
+        if (fromProposal !== undefined) return fromProposal;
+      }
+    }
+    for (const key of ["occurredTimeJson", "publicationTimeJson"] as const) {
+      const raw = row.properties[key];
+      if (typeof raw !== "string") continue;
+      try {
+        const parsed = JSON.parse(raw) as { start?: unknown };
+        const iso = canonicalIsoDate(parsed?.start);
+        if (iso !== undefined) return iso;
+        if (key === "occurredTimeJson") return undefined;
+      } catch {
+        continue;
+      }
+    }
+    return undefined;
+  }
+  if (typeof row.properties.assertionId === "string") {
+    const proposal = proposalsByAssertionId.get(row.properties.assertionId);
+    if (proposal !== undefined) {
+      return extractProposalIsoDate(proposal);
+    }
+  }
+  if (typeof row.properties.objectJson === "string") {
+    try {
+      return canonicalIsoDate(JSON.parse(row.properties.objectJson));
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
+function fallbackNumericAmountForRow(
+  row: StoredHelixNode,
+  proposalsByAssertionId: ReadonlyMap<string, ReviewedKnowledgeProposal>
+): number | undefined {
+  const direct = canonicalNumericAmount(row.properties.numericAmount);
+  if (direct !== undefined) return direct;
+  if (typeof row.properties.assertionId === "string") {
+    const proposal = proposalsByAssertionId.get(row.properties.assertionId);
+    if (proposal !== undefined) {
+      return extractProposalNumericAmount(proposal);
+    }
+  }
+  if (typeof row.properties.objectJson === "string") {
+    try {
+      const predicate = typeof row.properties.predicate === "string" ? row.properties.predicate : undefined;
+      return canonicalNumericAmount(JSON.parse(row.properties.objectJson), predicate);
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
+export async function queryInvestigativeDateWindow(
+  scope: InvestigativeReadScope,
+  query: InvestigativeDateWindowQuery = {}
+): Promise<InvestigativeDateWindowResult> {
+  const label: DateRangeTargetLabel = query.label ?? "Date";
+  if (!dateRangeLabels.has(label)) {
+    throw new Error("Invalid date range target label.");
+  }
+  const order: "asc" | "desc" = query.order ?? "asc";
+  if (order !== "asc" && order !== "desc") {
+    throw new Error("Invalid date range order.");
+  }
+  const limit = limitFor(query.limit);
+  if (query.fromIsoDate !== undefined && canonicalIsoDate(query.fromIsoDate) !== query.fromIsoDate) {
+    throw new Error("Invalid date window start bound.");
+  }
+  if (query.toIsoDate !== undefined && canonicalIsoDate(query.toIsoDate) !== query.toIsoDate) {
+    throw new Error("Invalid date window end bound.");
+  }
+  if (query.fromIsoDate !== undefined && query.toIsoDate !== undefined && query.fromIsoDate > query.toIsoDate) {
+    throw new Error("Date window start must not exceed end.");
+  }
+  if (query.after !== undefined && (typeof query.after.value !== "string" || canonicalIsoDate(query.after.value) !== query.after.value)) {
+    throw new Error("Invalid date window cursor value.");
+  }
+
+  return currentRead(scope, async (_events, graph, eventIndex) => {
+    const evidenceIds = scope.evidenceIds === undefined ? undefined : new Set(scope.evidenceIds);
+    if (evidenceIds?.size === 0) return { items: [], truncated: false };
+    const reads = canonicalCitationReads(scope);
+
+    const runFallback = async (): Promise<InvestigativeDateWindowResult> => {
+      const knowledge = eventIndex.getKnowledge();
+      const proposalsByAssertionId = new Map<string, ReviewedKnowledgeProposal>();
+      const proposalsByOccurrenceId = new Map<string, ReviewedKnowledgeProposal>();
+      for (const proposal of knowledge.proposals) {
+        if (proposal.workspaceId !== scope.workspaceId || proposal.reviewState !== "accepted") continue;
+        proposalsByAssertionId.set(proposal.assertionId, proposal);
+        if (proposal.kind === "occurrence" && proposal.occurrenceId && !proposalsByOccurrenceId.has(proposal.occurrenceId)) {
+          proposalsByOccurrenceId.set(proposal.occurrenceId, proposal);
+        }
+      }
+      const evidenceChunks: readonly (readonly string[] | undefined)[] = evidenceIds
+        ? chunkValues([...evidenceIds], filterChunkSize)
+        : [undefined];
+      const scannedRows: StoredHelixNode[] = [];
+      let scanTruncated = false;
+      for (const chunk of evidenceChunks) {
+        const remainingBudget = rangeMaxScanRows - scannedRows.length;
+        if (remainingBudget <= 0) {
+          scanTruncated = true;
+          break;
+        }
+        const paged = await paginateOrderedNodes({
+          scope,
+          label,
+          binding: "rows",
+          maxRows: remainingBudget,
+          buildBatch: (afterStableKey, fetchLimit) => {
+            let candidates = chunk ? graph.start(label).where(Predicate.isIn("sourceId", [...chunk])) : graph.start(label);
+            if (afterStableKey !== undefined) {
+              candidates = candidates.where(Predicate.gt("stableKey", afterStableKey));
+            }
+            return readBatch().varAs("rows", ordered(candidates, fetchLimit).valueMap()).returning(["rows"]);
+          }
+        });
+        scannedRows.push(...paged.rows);
+        scanTruncated ||= paged.scanTruncated;
+      }
+      const candidates: Array<{ readonly row: StoredHelixNode; readonly isoDate: string }> = [];
+      for (const row of dedupSortedNodes(scannedRows)) {
+        const sourceId = row.properties.sourceId;
+        if (typeof sourceId !== "string" || graph.hidden.has(sourceId)) continue;
+        if (evidenceIds && !evidenceIds.has(sourceId)) continue;
+        if (label === "Assertion" && row.properties.reviewState !== "accepted") continue;
+        const isoDate = fallbackIsoDateForRow(row, label, proposalsByAssertionId, proposalsByOccurrenceId);
+        if (isoDate === undefined) continue;
+        if (query.fromIsoDate !== undefined && isoDate < query.fromIsoDate) continue;
+        if (query.toIsoDate !== undefined && isoDate > query.toIsoDate) continue;
+        if (!passesRangeCursor(isoDate, row.engineId, row.stableKey, order, query.after)) continue;
+        candidates.push({ row, isoDate });
+      }
+      candidates.sort((left, right) => {
+        if (left.isoDate !== right.isoDate) {
+          const cmp = left.isoDate < right.isoDate ? -1 : 1;
+          return order === "desc" ? -cmp : cmp;
+        }
+        return compareEngineIds(left.row.engineId ?? left.row.stableKey, right.row.engineId ?? right.row.stableKey);
+      });
+      const items: InvestigativeDateWindowItem[] = [];
+      let truncated = scanTruncated;
+      let lastCursor: RangePaginationCursor | undefined;
+      for (const candidate of candidates) {
+        const cited = await citeRangeNode(scope, eventIndex, candidate.row, graph.hidden, reads);
+        if (cited === undefined) continue;
+        if (items.length === limit) {
+          truncated = true;
+          break;
+        }
+        items.push({
+          label,
+          stableKey: cited.stableKey,
+          isoDate: candidate.isoDate,
+          properties: cited.properties,
+          citation: cited.citation,
+          ...(cited.quote === undefined ? {} : { quote: cited.quote })
+        });
+        if (candidate.row.engineId !== undefined) {
+          lastCursor = Object.freeze({ value: candidate.isoDate, engineId: candidate.row.engineId });
+        }
+      }
+      return {
+        items,
+        truncated,
+        ...(truncated && lastCursor !== undefined ? { nextCursor: lastCursor } : {})
+      };
+    };
+
+    if (!graph.hasStructuredProperties) {
+      return await runFallback();
+    }
+
+    try {
+      const items: InvestigativeDateWindowItem[] = [];
+      const pageSize = Math.min(defaultPageSize, Math.max(limit + 1, 64));
+      let cursor = query.after;
+      let totalScanned = 0;
+      let truncated = false;
+      let lastIncludedCursor: RangePaginationCursor | undefined;
+      while (true) {
+        const page = await queryNodeRangePage(scope.client, {
+          label,
+          databaseName: scope.databaseName,
+          property: "isoDate",
+          order,
+          ...(query.fromIsoDate === undefined ? {} : { gte: query.fromIsoDate }),
+          ...(query.toIsoDate === undefined ? {} : { lte: query.toIsoDate }),
+          ...(cursor === undefined ? {} : { after: cursor }),
+          limit: pageSize,
+          binding: "rangeRows"
+        });
+        if (page.items.length > pageSize) {
+          throw new Error("Invalid bounded Helix result.");
+        }
+        for (const row of page.items) {
+          totalScanned += 1;
+          if (row.properties._db !== scope.databaseName || row.label !== label || !row.stableKey) {
+            throw new Error("Helix result is outside the requested graph scope.");
+          }
+          const isoDate = canonicalIsoDate(row.properties.isoDate);
+          if (isoDate === undefined) continue;
+          if (query.fromIsoDate !== undefined && isoDate < query.fromIsoDate) continue;
+          if (query.toIsoDate !== undefined && isoDate > query.toIsoDate) continue;
+          const sourceId = row.properties.sourceId;
+          if (typeof sourceId !== "string" || graph.hidden.has(sourceId)) continue;
+          if (evidenceIds && !evidenceIds.has(sourceId)) continue;
+          if (label === "Assertion" && row.properties.reviewState !== "accepted") continue;
+          const cited = await citeRangeNode(scope, eventIndex, row, graph.hidden, reads);
+          if (cited === undefined) continue;
+          if (items.length === limit) {
+            truncated = true;
+            break;
+          }
+          items.push({
+            label,
+            stableKey: cited.stableKey,
+            isoDate,
+            properties: cited.properties,
+            citation: cited.citation,
+            ...(cited.quote === undefined ? {} : { quote: cited.quote })
+          });
+          if (row.engineId !== undefined) {
+            lastIncludedCursor = Object.freeze({ value: isoDate, engineId: row.engineId });
+          }
+        }
+        if (truncated || page.nextCursor === undefined) break;
+        if (totalScanned >= rangeMaxScanRows) {
+          truncated = true;
+          lastIncludedCursor ??= page.nextCursor;
+          break;
+        }
+        cursor = page.nextCursor;
+      }
+      return {
+        items,
+        truncated,
+        ...(truncated && lastIncludedCursor !== undefined ? { nextCursor: lastIncludedCursor } : {})
+      };
+    } catch (error) {
+      if (isUnsupportedRangeQueryError(error)) {
+        return await runFallback();
+      }
+      throw error;
+    }
+  }, { readsAssertionNodes: label === "Assertion" });
+}
+
+export async function queryInvestigativeTopAmounts(
+  scope: InvestigativeReadScope,
+  query: InvestigativeTopAmountsQuery = {}
+): Promise<InvestigativeTopAmountsResult> {
+  const order: "desc" | "asc" = query.order ?? "desc";
+  if (order !== "desc" && order !== "asc") {
+    throw new Error("Invalid top amounts order.");
+  }
+  const limit = limitFor(query.limit);
+  if (query.minAmount !== undefined && (typeof query.minAmount !== "number" || !Number.isFinite(query.minAmount))) {
+    throw new Error("Invalid minimum amount bound.");
+  }
+  if (query.maxAmount !== undefined && (typeof query.maxAmount !== "number" || !Number.isFinite(query.maxAmount))) {
+    throw new Error("Invalid maximum amount bound.");
+  }
+  if (query.minAmount !== undefined && query.maxAmount !== undefined && query.minAmount > query.maxAmount) {
+    throw new Error("Minimum amount must not exceed maximum amount.");
+  }
+  if (query.after !== undefined && (typeof query.after.value !== "number" || !Number.isFinite(query.after.value))) {
+    throw new Error("Invalid amount cursor value.");
+  }
+
+  return currentRead(scope, async (_events, graph, eventIndex) => {
+    const evidenceIds = scope.evidenceIds === undefined ? undefined : new Set(scope.evidenceIds);
+    if (evidenceIds?.size === 0) return { items: [], truncated: false };
+    const reads = canonicalCitationReads(scope);
+
+    const runFallback = async (): Promise<InvestigativeTopAmountsResult> => {
+      const knowledge = eventIndex.getKnowledge();
+      const proposalsByAssertionId = new Map<string, ReviewedKnowledgeProposal>();
+      for (const proposal of knowledge.proposals) {
+        if (proposal.workspaceId === scope.workspaceId && proposal.reviewState === "accepted") {
+          proposalsByAssertionId.set(proposal.assertionId, proposal);
+        }
+      }
+      const evidenceChunks: readonly (readonly string[] | undefined)[] = evidenceIds
+        ? chunkValues([...evidenceIds], filterChunkSize)
+        : [undefined];
+      const scannedRows: StoredHelixNode[] = [];
+      let scanTruncated = false;
+      for (const chunk of evidenceChunks) {
+        const remainingBudget = rangeMaxScanRows - scannedRows.length;
+        if (remainingBudget <= 0) {
+          scanTruncated = true;
+          break;
+        }
+        const paged = await paginateOrderedNodes({
+          scope,
+          label: "Assertion",
+          binding: "rows",
+          maxRows: remainingBudget,
+          buildBatch: (afterStableKey, fetchLimit) => {
+            let candidates = chunk
+              ? graph.start("Assertion").where(Predicate.isIn("sourceId", [...chunk]))
+              : graph.start("Assertion");
+            if (afterStableKey !== undefined) {
+              candidates = candidates.where(Predicate.gt("stableKey", afterStableKey));
+            }
+            return readBatch().varAs("rows", ordered(candidates, fetchLimit).valueMap()).returning(["rows"]);
+          }
+        });
+        scannedRows.push(...paged.rows);
+        scanTruncated ||= paged.scanTruncated;
+      }
+      const candidates: Array<{
+        readonly row: StoredHelixNode;
+        readonly assertionId: string;
+        readonly predicate: string;
+        readonly numericAmount: number;
+      }> = [];
+      for (const row of dedupSortedNodes(scannedRows)) {
+        const sourceId = row.properties.sourceId;
+        const assertionId = row.properties.assertionId;
+        const predicate = row.properties.predicate;
+        if (
+          typeof sourceId !== "string" ||
+          typeof assertionId !== "string" ||
+          typeof predicate !== "string" ||
+          graph.hidden.has(sourceId) ||
+          row.properties.reviewState !== "accepted"
+        ) {
+          continue;
+        }
+        if (evidenceIds && !evidenceIds.has(sourceId)) continue;
+        const numericAmount = fallbackNumericAmountForRow(row, proposalsByAssertionId);
+        if (numericAmount === undefined) continue;
+        if (query.minAmount !== undefined && numericAmount < query.minAmount) continue;
+        if (query.maxAmount !== undefined && numericAmount > query.maxAmount) continue;
+        if (!passesRangeCursor(numericAmount, row.engineId, row.stableKey, order, query.after)) continue;
+        candidates.push({ row, assertionId, predicate, numericAmount });
+      }
+      candidates.sort((left, right) => {
+        if (left.numericAmount !== right.numericAmount) {
+          const cmp = left.numericAmount < right.numericAmount ? -1 : 1;
+          return order === "desc" ? -cmp : cmp;
+        }
+        return compareEngineIds(left.row.engineId ?? left.row.stableKey, right.row.engineId ?? right.row.stableKey);
+      });
+      const items: InvestigativeTopAmountItem[] = [];
+      let truncated = scanTruncated;
+      let lastCursor: RangePaginationCursor | undefined;
+      for (const candidate of candidates) {
+        const cited = await citeRangeNode(scope, eventIndex, candidate.row, graph.hidden, reads);
+        if (cited === undefined) continue;
+        if (items.length === limit) {
+          truncated = true;
+          break;
+        }
+        items.push({
+          label: "Assertion",
+          stableKey: cited.stableKey,
+          assertionId: candidate.assertionId,
+          predicate: candidate.predicate,
+          numericAmount: candidate.numericAmount,
+          properties: cited.properties,
+          citation: cited.citation,
+          ...(cited.quote === undefined ? {} : { quote: cited.quote })
+        });
+        if (candidate.row.engineId !== undefined) {
+          lastCursor = Object.freeze({ value: candidate.numericAmount, engineId: candidate.row.engineId });
+        }
+      }
+      return {
+        items,
+        truncated,
+        ...(truncated && lastCursor !== undefined ? { nextCursor: lastCursor } : {})
+      };
+    };
+
+    if (!graph.hasStructuredProperties) {
+      return await runFallback();
+    }
+
+    try {
+      const items: InvestigativeTopAmountItem[] = [];
+      const pageSize = Math.min(defaultPageSize, Math.max(limit + 1, 64));
+      let cursor = query.after;
+      let totalScanned = 0;
+      let truncated = false;
+      let lastIncludedCursor: RangePaginationCursor | undefined;
+      while (true) {
+        const page = await queryNodeRangePage(scope.client, {
+          label: "Assertion",
+          databaseName: scope.databaseName,
+          property: "numericAmount",
+          order,
+          ...(query.minAmount === undefined ? {} : { gte: query.minAmount }),
+          ...(query.maxAmount === undefined ? {} : { lte: query.maxAmount }),
+          ...(cursor === undefined ? {} : { after: cursor }),
+          limit: pageSize,
+          binding: "rangeRows"
+        });
+        if (page.items.length > pageSize) {
+          throw new Error("Invalid bounded Helix result.");
+        }
+        for (const row of page.items) {
+          totalScanned += 1;
+          if (row.properties._db !== scope.databaseName || row.label !== "Assertion" || !row.stableKey) {
+            throw new Error("Helix result is outside the requested graph scope.");
+          }
+          const numericAmount = canonicalNumericAmount(row.properties.numericAmount);
+          const assertionId = row.properties.assertionId;
+          const predicate = row.properties.predicate;
+          const sourceId = row.properties.sourceId;
+          if (
+            numericAmount === undefined ||
+            typeof assertionId !== "string" ||
+            typeof predicate !== "string" ||
+            typeof sourceId !== "string" ||
+            graph.hidden.has(sourceId) ||
+            row.properties.reviewState !== "accepted"
+          ) {
+            continue;
+          }
+          if (query.minAmount !== undefined && numericAmount < query.minAmount) continue;
+          if (query.maxAmount !== undefined && numericAmount > query.maxAmount) continue;
+          if (evidenceIds && !evidenceIds.has(sourceId)) continue;
+          const cited = await citeRangeNode(scope, eventIndex, row, graph.hidden, reads);
+          if (cited === undefined) continue;
+          if (items.length === limit) {
+            truncated = true;
+            break;
+          }
+          items.push({
+            label: "Assertion",
+            stableKey: cited.stableKey,
+            assertionId,
+            predicate,
+            numericAmount,
+            properties: cited.properties,
+            citation: cited.citation,
+            ...(cited.quote === undefined ? {} : { quote: cited.quote })
+          });
+          if (row.engineId !== undefined) {
+            lastIncludedCursor = Object.freeze({ value: numericAmount, engineId: row.engineId });
+          }
+        }
+        if (truncated || page.nextCursor === undefined) break;
+        if (totalScanned >= rangeMaxScanRows) {
+          truncated = true;
+          lastIncludedCursor ??= page.nextCursor;
+          break;
+        }
+        cursor = page.nextCursor;
+      }
+      return {
+        items,
+        truncated,
+        ...(truncated && lastIncludedCursor !== undefined ? { nextCursor: lastIncludedCursor } : {})
+      };
+    } catch (error) {
+      if (isUnsupportedRangeQueryError(error)) {
+        return await runFallback();
+      }
+      throw error;
+    }
+  }, { readsAssertionNodes: true });
 }

@@ -1,5 +1,6 @@
 import {
   AppendOnlyHelixWriter,
+  HELIX_MAX_FILTER_POINT_READS,
   HelixAppendOnlyError,
   WATERMARK_NODE_LABEL,
   extractElementProvenance,
@@ -16,6 +17,7 @@ import {
   type RebuildFingerprint,
   type ReplayLogEntry,
   type ScalarPropertyValue,
+  type StoredHelixEdge,
   type StoredHelixNode,
   type WatermarkRecordInput
 } from "../../helix-contrib/src/index.js";
@@ -38,14 +40,18 @@ import {
   investigativeProjectionLabel
 } from "./helix-bridge.js";
 import {
+  HELIX_STRUCTURED_PROPERTIES_VERSION,
   applyVersion2KnowledgeProjection,
-  helixPassageStableKey
+  canonicalIsoDate,
+  canonicalNumericAmount,
+  helixPassageStableKey,
+  passageBlindspotKind
 } from "./helix-knowledge-replay.js";
 import { readHelixKnowledgePrefix } from "./helix-knowledge-tail.js";
 import {
+  CESTUS_EQUALITY_INDEXES,
   CESTUS_HELIX_ALLOWLIST,
   CESTUS_RANGE_INDEXES,
-  CESTUS_STABLE_KEY_EQUALITY_INDEXES,
   helixEntityLabel,
   helixEntityLabels
 } from "./helix-schema.js";
@@ -166,10 +172,36 @@ export interface HelixReplayInput extends PlanHelixReplayInput, HelixWriteTarget
 export type SyncHelixInput = (HelixReplayInput | (Omit<HelixReplayInput, "events"> & { readonly ledger: EventLedger })) &
   { readonly projectionRoot?: string };
 
+export const DEFAULT_ONTOLOGY_WORKSPACE_PAGE_SIZE = HELIX_MAX_FILTER_POINT_READS;
+export const DEFAULT_ONTOLOGY_WORKSPACE_MAX_PASSAGES = 2_000;
+const MAX_DOCUMENT_PASSAGE_PAGE_SIZE = 1_000;
+
 export interface ReadOntologyFromHelixInput {
   readonly transport: HelixGraphTransport;
   readonly databaseName: string;
   readonly ledger: EventLedger;
+  readonly includePassages?: boolean;
+  readonly passagePageSize?: number;
+  readonly maxPassages?: number;
+  readonly maxPassagesPerDocument?: number;
+}
+
+export interface ReadDocumentPassagesFromHelixInput {
+  readonly transport: HelixGraphTransport;
+  readonly databaseName: string;
+  readonly ledger: EventLedger;
+  readonly evidenceId: string;
+  readonly extractionId?: string;
+  readonly afterStableKey?: string;
+  readonly limit?: number;
+}
+
+export interface OntologyDocumentPassagePageDto {
+  readonly evidenceId: string;
+  readonly extractionId?: string;
+  readonly passages: readonly OntologyPassageReadDto[];
+  readonly truncated: boolean;
+  readonly nextCursor?: string;
 }
 
 export function createCestusHelixWriter(
@@ -181,7 +213,7 @@ export function createCestusHelixWriter(
     databaseName,
     allowlist: CESTUS_HELIX_ALLOWLIST,
     textIndexes: [CESTUS_PASSAGE_TEXT_INDEX],
-    equalityIndexes: CESTUS_STABLE_KEY_EQUALITY_INDEXES,
+    equalityIndexes: CESTUS_EQUALITY_INDEXES,
     rangeIndexes: CESTUS_RANGE_INDEXES
   });
 }
@@ -527,6 +559,7 @@ export async function planHelixReplayFromLedger(
         const locatorText = JSON.stringify(passage.locator);
         const passageStableKey = helixPassageStableKey(evidenceId, extraction.event.payload.parseJobId, passageIndex);
         passageStableKeys.add(passageStableKey);
+        const blindspotKind = passageBlindspotKind(passage.locator);
         const passageProvenance = {
           sourceId: evidenceId,
           contentHash,
@@ -545,7 +578,8 @@ export async function planHelixReplayFromLedger(
             extractionId: extraction.event.payload.parseJobId,
             extractionContentHash: extraction.event.payload.outputHash,
             passageIndex,
-            locatorKind: passage.locator.kind
+            locatorKind: passage.locator.kind,
+            ...(blindspotKind === undefined ? {} : { blindspotKind })
           }
         });
         entries.push({
@@ -639,6 +673,9 @@ export async function planHelixReplayFromLedger(
       if (evidenceEvent === undefined) {
         continue;
       }
+      const isV2Knowledge = assertion.packVersions.some((pack) => pack.name === "knowledge");
+      const v1IsoDate = isV2Knowledge ? undefined : canonicalIsoDate(assertion.object);
+      const v1NumericAmount = isV2Knowledge ? undefined : canonicalNumericAmount(assertion.object, assertion.predicate);
       entries.push({
         kind: "node",
         label: "Assertion",
@@ -658,7 +695,9 @@ export async function planHelixReplayFromLedger(
           ...(assertion.citationScope === undefined ? {} : { citationScope: assertion.citationScope }),
           evidenceId: assertion.evidenceId,
           eventIdsJson: JSON.stringify(assertion.eventIds),
-          packVersionsJson: JSON.stringify(assertion.packVersions)
+          packVersionsJson: JSON.stringify(assertion.packVersions),
+          ...(v1IsoDate === undefined ? {} : { isoDate: v1IsoDate }),
+          ...(v1NumericAmount === undefined ? {} : { numericAmount: v1NumericAmount })
         }
       });
     }
@@ -785,8 +824,11 @@ export async function planHelixReplayFromLedger(
 
   const firstEventId = events[0]?.id;
   if (firstEventId !== undefined && !checkpoint?.scoped) entries.push({
-    kind: "node", label: investigativeProjectionLabel, stableKey: investigativeProjectionKey,
-    provenance: { sourceId: input.databaseName, sourceEventId: firstEventId, authorityId: firstEventId }
+    kind: "node",
+    label: investigativeProjectionLabel,
+    stableKey: investigativeProjectionKey,
+    provenance: { sourceId: input.databaseName, sourceEventId: firstEventId, authorityId: firstEventId },
+    properties: { structuredPropertiesVersion: HELIX_STRUCTURED_PROPERTIES_VERSION }
   });
   const lastEventId = events.at(-1)?.id ?? null;
   const logDigest = computeLedgerLogDigest(events);
@@ -1343,9 +1385,112 @@ async function rebuildProjection(input: HelixReplayInput): Promise<HelixRebuildR
   });
 }
 
+async function readAllNodesByLabelPaginated(
+  transport: HelixGraphTransport,
+  databaseName: string,
+  label: string,
+  pageSize: number
+): Promise<readonly StoredHelixNode[]> {
+  if (!transport.findNodesByLabelPage) {
+    return await transport.findNodesByLabel(databaseName, label);
+  }
+  const collected: StoredHelixNode[] = [];
+  let afterStableKey: string | undefined;
+  while (true) {
+    const page = await transport.findNodesByLabelPage(databaseName, label, {
+      limit: pageSize,
+      ...(afterStableKey === undefined ? {} : { afterStableKey })
+    });
+    if (page.length === 0) break;
+    collected.push(...page);
+    if (page.length < pageSize) break;
+    const nextCursor = page.at(-1)!.stableKey;
+    if (afterStableKey !== undefined && nextCursor <= afterStableKey) break;
+    afterStableKey = nextCursor;
+  }
+  return collected;
+}
+
+async function readAllEdgesByLabelPaginated(
+  transport: HelixGraphTransport,
+  databaseName: string,
+  edgeLabel: string,
+  pageSize: number
+): Promise<readonly StoredHelixEdge[]> {
+  if (!transport.findEdgesByLabelPage) {
+    return await transport.findEdgesByLabel(databaseName, edgeLabel);
+  }
+  const collected: StoredHelixEdge[] = [];
+  let afterStableKey: string | undefined;
+  while (true) {
+    const page = await transport.findEdgesByLabelPage(databaseName, edgeLabel, {
+      limit: pageSize,
+      ...(afterStableKey === undefined ? {} : { afterStableKey })
+    });
+    if (page.length === 0) break;
+    collected.push(...page);
+    if (page.length < pageSize) break;
+    const nextCursor = page.at(-1)!.stableKey;
+    if (afterStableKey !== undefined && nextCursor <= afterStableKey) break;
+    afterStableKey = nextCursor;
+  }
+  return collected;
+}
+
+function decodeOntologyPassageNode(passageNode: StoredHelixNode): OntologyPassageReadDto | undefined {
+  const evidenceId = stringProp(passageNode.properties.evidenceId) ?? stringProp(passageNode.properties.sourceId);
+  const contentHash = hashProp(passageNode.properties.contentHash);
+  const locator = stringProp(passageNode.properties.locator);
+  const text = stringProp(passageNode.properties.text);
+  const spanHash = hashProp(passageNode.properties.spanHash);
+  const extractionId = stringProp(passageNode.properties.extractionId);
+  const authorityEventId = stringProp(passageNode.properties.authorityId);
+  const passageIndex = numberProp(passageNode.properties.passageIndex) ?? 0;
+
+  if (
+    evidenceId === undefined ||
+    contentHash === undefined ||
+    locator === undefined ||
+    text === undefined ||
+    spanHash === undefined ||
+    extractionId === undefined ||
+    authorityEventId === undefined
+  ) {
+    return undefined;
+  }
+
+  return {
+    evidenceId,
+    contentHash,
+    locator,
+    text,
+    spanHash,
+    passageIndex,
+    extractionId,
+    authorityEventId
+  };
+}
+
 export async function readOntologyWorkspaceFromHelix(
   input: ReadOntologyFromHelixInput
 ): Promise<OntologyWorkspaceReadDto> {
+  const includePassages = input.includePassages !== false;
+  const passagePageSize = input.passagePageSize ?? DEFAULT_ONTOLOGY_WORKSPACE_PAGE_SIZE;
+  const maxPassages = input.maxPassages ?? DEFAULT_ONTOLOGY_WORKSPACE_MAX_PASSAGES;
+  const maxPassagesPerDocument = input.maxPassagesPerDocument;
+  if (!Number.isSafeInteger(passagePageSize) || passagePageSize < 1) {
+    throw new Error("passagePageSize must be a positive safe integer.");
+  }
+  if (!Number.isSafeInteger(maxPassages) || maxPassages < 0) {
+    throw new Error("maxPassages must be a non-negative safe integer.");
+  }
+  if (
+    maxPassagesPerDocument !== undefined &&
+    (!Number.isSafeInteger(maxPassagesPerDocument) || maxPassagesPerDocument < 0)
+  ) {
+    throw new Error("maxPassagesPerDocument must be a non-negative safe integer.");
+  }
+
   const health = await input.transport.healthCheck();
   if (!health.ok || !health.ready) {
     throw new HelixUnavailableError(
@@ -1360,16 +1505,198 @@ export async function readOntologyWorkspaceFromHelix(
   assertHelixWatermarkCurrent(input.databaseName, ledgerWatermarkFromEvents(ledgerEvents), watermark);
   await assertHelixProjectionVersion(writer, watermark?.revision ?? 0);
 
-  const [agencyNodes, documentNodes, extractionNodes, passageNodes, entityNodes, assertionNodes, relationshipEdges] =
+  const labelPageSize = DEFAULT_ONTOLOGY_WORKSPACE_PAGE_SIZE;
+  const [agencyNodes, documentNodes, extractionNodes, entityNodes, assertionNodes, relationshipEdges] =
     await Promise.all([
-      writer.findNodesByLabel("Agency"),
-      writer.findNodesByLabel("Document"),
-      writer.findNodesByLabel("ExtractionRecord"),
-      writer.findNodesByLabel("Passage"),
-      Promise.all(helixEntityLabels.map((label) => writer.findNodesByLabel(label))).then((rows) => rows.flat()),
-      writer.findNodesByLabel("Assertion"),
-      writer.findEdgesByLabel("RELATES_TO")
+      readAllNodesByLabelPaginated(input.transport, input.databaseName, "Agency", labelPageSize),
+      readAllNodesByLabelPaginated(input.transport, input.databaseName, "Document", labelPageSize),
+      readAllNodesByLabelPaginated(input.transport, input.databaseName, "ExtractionRecord", labelPageSize),
+      Promise.all(
+        helixEntityLabels.map((label) =>
+          readAllNodesByLabelPaginated(input.transport, input.databaseName, label, labelPageSize)
+        )
+      ).then((rows) => rows.flat()),
+      readAllNodesByLabelPaginated(input.transport, input.databaseName, "Assertion", labelPageSize),
+      readAllEdgesByLabelPaginated(input.transport, input.databaseName, "RELATES_TO", labelPageSize)
     ]);
+
+  const latestExtractionByEvidence = new Map<string, StoredHelixNode>();
+  for (const extractionNode of extractionNodes) {
+    const evidenceId = stringProp(extractionNode.properties.evidenceId);
+    if (evidenceId === undefined) continue;
+    const ordinal = numberProp(extractionNode.properties.ordinal) ?? 0;
+    const prev = latestExtractionByEvidence.get(evidenceId);
+    const prevOrdinal = prev === undefined ? -1 : (numberProp(prev.properties.ordinal) ?? 0);
+    const failed = extractionNode.properties.extractionStatus === "parse-failed";
+    const prevFailed = prev?.properties.extractionStatus === "parse-failed";
+    if (prev === undefined || (failed === prevFailed ? ordinal >= prevOrdinal : !failed)) {
+      latestExtractionByEvidence.set(evidenceId, extractionNode);
+    }
+  }
+
+  const orderedDocEntries = documentNodes
+    .map((docNode) => {
+      const evidenceId = stringProp(docNode.properties.evidenceId) ?? stringProp(docNode.properties.sourceId);
+      const contentHash = hashProp(docNode.properties.contentHash);
+      const authorityEventId = stringProp(docNode.properties.authorityId);
+      if (evidenceId === undefined || contentHash === undefined || authorityEventId === undefined) {
+        return undefined;
+      }
+      return { docNode, evidenceId, contentHash, authorityEventId };
+    })
+    .filter((entry): entry is NonNullable<typeof entry> => entry !== undefined)
+    .sort((left, right) => left.evidenceId.localeCompare(right.evidenceId));
+
+  const passagesByEvidence = new Map<string, OntologyPassageReadDto[]>();
+  const truncatedDocumentIds = new Set<string>();
+  let anyPassagesTruncated = false;
+
+  if (includePassages && maxPassages > 0 && (maxPassagesPerDocument === undefined || maxPassagesPerDocument > 0)) {
+    if (input.transport.findNodesByPropertyPage !== undefined) {
+      let totalKept = 0;
+      for (const { evidenceId } of orderedDocEntries) {
+        const latestExtraction = latestExtractionByEvidence.get(evidenceId);
+        const latestExtractionId =
+          latestExtraction === undefined ? undefined : stringProp(latestExtraction.properties.extractionId);
+        const storedPassageCount =
+          latestExtraction === undefined ? undefined : numberProp(latestExtraction.properties.passageCount);
+        const statusFromNode =
+          latestExtraction === undefined ? undefined : stringProp(latestExtraction.properties.extractionStatus);
+        if (
+          statusFromNode === "parse-failed" ||
+          (storedPassageCount === 0 && latestExtraction?.properties.unextracted === true)
+        ) {
+          continue;
+        }
+        const remainingGlobal = maxPassages - totalKept;
+        const docCap =
+          maxPassagesPerDocument === undefined
+            ? remainingGlobal
+            : Math.min(maxPassagesPerDocument, remainingGlobal);
+        if (docCap <= 0) {
+          if (storedPassageCount === undefined || storedPassageCount > 0) {
+            truncatedDocumentIds.add(evidenceId);
+            anyPassagesTruncated = true;
+          }
+          continue;
+        }
+        const list: OntologyPassageReadDto[] = [];
+        const property = latestExtractionId !== undefined ? "extractionId" : "evidenceId";
+        const value = latestExtractionId !== undefined ? latestExtractionId : evidenceId;
+        let afterStableKey: string | undefined;
+        while (true) {
+          const docRemaining = docCap - list.length;
+          if (docRemaining <= 0) break;
+          const fetchLimit = Math.min(passagePageSize, docRemaining + 1);
+          const page = await input.transport.findNodesByPropertyPage(input.databaseName, "Passage", {
+            property,
+            value,
+            limit: fetchLimit,
+            ...(afterStableKey === undefined ? {} : { afterStableKey })
+          });
+          if (page.length === 0) break;
+          let hitCap = false;
+          for (const node of page) {
+            const decoded = decodeOntologyPassageNode(node);
+            if (decoded === undefined || decoded.evidenceId !== evidenceId) continue;
+            if (latestExtractionId !== undefined && decoded.extractionId !== latestExtractionId) continue;
+            if (list.length >= docCap) {
+              hitCap = true;
+              break;
+            }
+            list.push(decoded);
+          }
+          if (hitCap) {
+            truncatedDocumentIds.add(evidenceId);
+            anyPassagesTruncated = true;
+            break;
+          }
+          if (page.length < fetchLimit) break;
+          const nextCursor = page.at(-1)!.stableKey;
+          if (afterStableKey !== undefined && nextCursor <= afterStableKey) {
+            truncatedDocumentIds.add(evidenceId);
+            anyPassagesTruncated = true;
+            break;
+          }
+          afterStableKey = nextCursor;
+        }
+        totalKept += list.length;
+        if (list.length > 0) {
+          passagesByEvidence.set(evidenceId, list);
+        }
+      }
+    } else if (input.transport.findNodesByLabelPage !== undefined) {
+      const maxScan = Math.max(maxPassages * 4, 10_000);
+      let totalKept = 0;
+      let totalScanned = 0;
+      let afterStableKey: string | undefined;
+      while (true) {
+        const page = await input.transport.findNodesByLabelPage(input.databaseName, "Passage", {
+          limit: passagePageSize,
+          ...(afterStableKey === undefined ? {} : { afterStableKey })
+        });
+        if (page.length === 0) break;
+        for (const node of page) {
+          totalScanned += 1;
+          const decoded = decodeOntologyPassageNode(node);
+          if (decoded === undefined) continue;
+          const latestExtraction = latestExtractionByEvidence.get(decoded.evidenceId);
+          const latestExtractionId =
+            latestExtraction === undefined ? undefined : stringProp(latestExtraction.properties.extractionId);
+          if (latestExtractionId !== undefined && decoded.extractionId !== latestExtractionId) continue;
+          const list = passagesByEvidence.get(decoded.evidenceId) ?? [];
+          if (
+            totalKept >= maxPassages ||
+            (maxPassagesPerDocument !== undefined && list.length >= maxPassagesPerDocument)
+          ) {
+            truncatedDocumentIds.add(decoded.evidenceId);
+            anyPassagesTruncated = true;
+            continue;
+          }
+          list.push(decoded);
+          passagesByEvidence.set(decoded.evidenceId, list);
+          totalKept += 1;
+        }
+        if (totalKept >= maxPassages || totalScanned >= maxScan) {
+          if (page.length === passagePageSize) {
+            anyPassagesTruncated = true;
+          }
+          break;
+        }
+        if (page.length < passagePageSize) break;
+        const nextCursor = page.at(-1)!.stableKey;
+        if (afterStableKey !== undefined && nextCursor <= afterStableKey) {
+          anyPassagesTruncated = true;
+          break;
+        }
+        afterStableKey = nextCursor;
+      }
+    } else {
+      const allPassageNodes = await writer.findNodesByLabel("Passage");
+      let totalKept = 0;
+      for (const passageNode of allPassageNodes) {
+        const decoded = decodeOntologyPassageNode(passageNode);
+        if (decoded === undefined) continue;
+        const latestExtraction = latestExtractionByEvidence.get(decoded.evidenceId);
+        const latestExtractionId =
+          latestExtraction === undefined ? undefined : stringProp(latestExtraction.properties.extractionId);
+        if (latestExtractionId !== undefined && decoded.extractionId !== latestExtractionId) continue;
+        const list = passagesByEvidence.get(decoded.evidenceId) ?? [];
+        if (
+          totalKept >= maxPassages ||
+          (maxPassagesPerDocument !== undefined && list.length >= maxPassagesPerDocument)
+        ) {
+          truncatedDocumentIds.add(decoded.evidenceId);
+          anyPassagesTruncated = true;
+          continue;
+        }
+        list.push(decoded);
+        passagesByEvidence.set(decoded.evidenceId, list);
+        totalKept += 1;
+      }
+    }
+  }
+
   const finalWatermark = await writer.readLatestWatermark();
   assertHelixWatermarkCurrent(input.databaseName, ledgerWatermarkFromEvents(await input.ledger.readAll()), watermark);
   assertHelixWatermarkCurrent(input.databaseName, ledgerWatermarkFromEvents(ledgerEvents), finalWatermark);
@@ -1388,72 +1715,26 @@ export async function readOntologyWorkspaceFromHelix(
     }
   }
 
-  const latestExtractionByEvidence = new Map<string, StoredHelixNode>();
-  for (const extractionNode of extractionNodes) {
-    const evidenceId = stringProp(extractionNode.properties.evidenceId);
-    if (evidenceId === undefined) continue;
-    const ordinal = numberProp(extractionNode.properties.ordinal) ?? 0;
-    const prev = latestExtractionByEvidence.get(evidenceId);
-    const prevOrdinal = prev === undefined ? -1 : (numberProp(prev.properties.ordinal) ?? 0);
-    const failed = extractionNode.properties.extractionStatus === "parse-failed";
-    const prevFailed = prev?.properties.extractionStatus === "parse-failed";
-    if (prev === undefined || (failed === prevFailed ? ordinal >= prevOrdinal : !failed)) {
-      latestExtractionByEvidence.set(evidenceId, extractionNode);
-    }
-  }
-
-  const passagesByEvidence = new Map<string, OntologyPassageReadDto[]>();
-  for (const passageNode of passageNodes) {
-    const evidenceId = stringProp(passageNode.properties.evidenceId) ?? stringProp(passageNode.properties.sourceId);
-    const contentHash = hashProp(passageNode.properties.contentHash);
-    const locator = stringProp(passageNode.properties.locator);
-    const text = stringProp(passageNode.properties.text);
-    const spanHash = hashProp(passageNode.properties.spanHash);
-    const extractionId = stringProp(passageNode.properties.extractionId);
-    const authorityEventId = stringProp(passageNode.properties.authorityId);
-    const passageIndex = numberProp(passageNode.properties.passageIndex) ?? 0;
-
-    if (
-      evidenceId === undefined ||
-      contentHash === undefined ||
-      locator === undefined ||
-      text === undefined ||
-      spanHash === undefined ||
-      extractionId === undefined ||
-      authorityEventId === undefined
-    ) {
-      continue;
-    }
-
-    const list = passagesByEvidence.get(evidenceId) ?? [];
-    list.push({
-      evidenceId,
-      contentHash,
-      locator,
-      text,
-      spanHash,
-      passageIndex,
-      extractionId,
-      authorityEventId
-    });
-    passagesByEvidence.set(evidenceId, list);
-  }
-
   const documents: OntologyDocumentReadDto[] = [];
-  for (const docNode of documentNodes) {
-    const evidenceId = stringProp(docNode.properties.evidenceId) ?? stringProp(docNode.properties.sourceId);
-    const contentHash = hashProp(docNode.properties.contentHash);
+  for (const { docNode, evidenceId, contentHash, authorityEventId } of orderedDocEntries) {
     const mediaType = stringProp(docNode.properties.mediaType) ?? "application/octet-stream";
-    const authorityEventId = stringProp(docNode.properties.authorityId);
-    if (evidenceId === undefined || contentHash === undefined || authorityEventId === undefined) {
-      continue;
-    }
-
     const latestExtraction = latestExtractionByEvidence.get(evidenceId);
     const latestExtractionId = latestExtraction === undefined ? undefined : stringProp(latestExtraction.properties.extractionId);
     const rawPassages = (passagesByEvidence.get(evidenceId) ?? [])
       .filter((p) => latestExtractionId === undefined || p.extractionId === latestExtractionId)
       .sort((a, b) => a.passageIndex - b.passageIndex);
+
+    const storedPassageCount =
+      latestExtraction === undefined ? undefined : numberProp(latestExtraction.properties.passageCount);
+    const passageCount =
+      storedPassageCount !== undefined && storedPassageCount >= rawPassages.length
+        ? storedPassageCount
+        : rawPassages.length;
+    const docPassagesTruncated =
+      truncatedDocumentIds.has(evidenceId) || rawPassages.length < passageCount;
+    if (docPassagesTruncated) {
+      anyPassagesTruncated = true;
+    }
 
     const statusFromNode = latestExtraction === undefined
       ? undefined
@@ -1464,13 +1745,13 @@ export async function readOntologyWorkspaceFromHelix(
       statusFromNode === "unextracted" ||
       statusFromNode === "parse-failed"
         ? statusFromNode
-        : rawPassages.length > 0
+        : passageCount > 0
           ? "extracted"
           : "unextracted";
     const unextracted =
       latestExtraction !== undefined && typeof latestExtraction.properties.unextracted === "boolean"
         ? latestExtraction.properties.unextracted
-        : rawPassages.length === 0;
+        : passageCount === 0;
     const sourceCollectionId = stringProp(docNode.properties.sourceCollectionId);
     const agencyId = stringProp(docNode.properties.producerAgencyId);
     const agencyName = agencyId === undefined ? undefined : agencyNameById.get(agencyId);
@@ -1484,8 +1765,9 @@ export async function readOntologyWorkspaceFromHelix(
       mediaType,
       extractionStatus,
       unextracted,
-      passageCount: rawPassages.length,
+      passageCount,
       passages: rawPassages,
+      ...(docPassagesTruncated ? { passagesTruncated: true } : {}),
       authorityEventId,
       ...(sourceCollectionId === undefined ? {} : { sourceCollectionId }),
       ...(agencyName === undefined ? {} : { agencyName }),
@@ -1493,7 +1775,6 @@ export async function readOntologyWorkspaceFromHelix(
       ...(parseFailureMessage === undefined ? {} : { parseFailureMessage })
     });
   }
-  documents.sort((left, right) => left.evidenceId.localeCompare(right.evidenceId));
 
   const entities: OntologyEntityReadDto[] = [];
   for (const node of entityNodes) {
@@ -1602,7 +1883,124 @@ export async function readOntologyWorkspaceFromHelix(
     relationships,
     assertions,
     documents,
+    ...(anyPassagesTruncated ? { passagesTruncated: true } : {}),
     diagnostics: []
+  };
+}
+
+export async function readDocumentPassagesFromHelix(
+  input: ReadDocumentPassagesFromHelixInput
+): Promise<OntologyDocumentPassagePageDto> {
+  if (input.evidenceId.trim().length === 0) {
+    throw new Error("evidenceId must be a non-empty string.");
+  }
+  const limit = input.limit ?? DEFAULT_ONTOLOGY_WORKSPACE_PAGE_SIZE;
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_DOCUMENT_PASSAGE_PAGE_SIZE) {
+    throw new Error(`limit must be a safe integer between 1 and ${MAX_DOCUMENT_PASSAGE_PAGE_SIZE}.`);
+  }
+
+  const health = await input.transport.healthCheck();
+  if (!health.ok || !health.ready) {
+    throw new HelixUnavailableError(
+      `HelixDB at ${input.transport.endpoint} is unavailable (${health.detail ?? `status=${health.statusCode}`}).`
+    );
+  }
+
+  const ledgerEvents = await input.ledger.readAll();
+  const writer = createCestusHelixWriter(input.transport, input.databaseName);
+  const watermark = await writer.readLatestWatermark();
+  assertHelixWatermarkCurrent(input.databaseName, ledgerWatermarkFromEvents(ledgerEvents), watermark);
+  await assertHelixProjectionVersion(writer, watermark?.revision ?? 0);
+
+  let targetExtractionId = input.extractionId;
+  if (targetExtractionId === undefined) {
+    const extractionNodes = input.transport.findNodesByPropertyPage !== undefined
+      ? await input.transport.findNodesByPropertyPage(input.databaseName, "ExtractionRecord", {
+          property: "evidenceId",
+          value: input.evidenceId,
+          limit: DEFAULT_ONTOLOGY_WORKSPACE_PAGE_SIZE
+        })
+      : (await readAllNodesByLabelPaginated(
+          input.transport,
+          input.databaseName,
+          "ExtractionRecord",
+          DEFAULT_ONTOLOGY_WORKSPACE_PAGE_SIZE
+        )).filter((node) => stringProp(node.properties.evidenceId) === input.evidenceId);
+    let best: StoredHelixNode | undefined;
+    for (const node of extractionNodes) {
+      const ordinal = numberProp(node.properties.ordinal) ?? 0;
+      const bestOrdinal = best === undefined ? -1 : (numberProp(best.properties.ordinal) ?? 0);
+      const failed = node.properties.extractionStatus === "parse-failed";
+      const bestFailed = best?.properties.extractionStatus === "parse-failed";
+      if (best === undefined || (failed === bestFailed ? ordinal >= bestOrdinal : !failed)) {
+        best = node;
+      }
+    }
+    if (best !== undefined && best.properties.extractionStatus === "parse-failed") {
+      const finalWatermark = await writer.readLatestWatermark();
+      assertHelixWatermarkCurrent(input.databaseName, ledgerWatermarkFromEvents(await input.ledger.readAll()), watermark);
+      assertHelixWatermarkCurrent(input.databaseName, ledgerWatermarkFromEvents(ledgerEvents), finalWatermark);
+      return { evidenceId: input.evidenceId, passages: [], truncated: false };
+    }
+    targetExtractionId = best === undefined ? undefined : stringProp(best.properties.extractionId);
+  }
+
+  let rawNodes: readonly StoredHelixNode[];
+  if (input.transport.findNodesByPropertyPage !== undefined) {
+    const property = targetExtractionId !== undefined ? "extractionId" : "evidenceId";
+    const value = targetExtractionId !== undefined ? targetExtractionId : input.evidenceId;
+    rawNodes = await input.transport.findNodesByPropertyPage(input.databaseName, "Passage", {
+      property,
+      value,
+      limit: limit + 1,
+      ...(input.afterStableKey === undefined ? {} : { afterStableKey: input.afterStableKey })
+    });
+  } else {
+    const all = await readAllNodesByLabelPaginated(
+      input.transport,
+      input.databaseName,
+      "Passage",
+      DEFAULT_ONTOLOGY_WORKSPACE_PAGE_SIZE
+    );
+    rawNodes = all
+      .filter((node) => {
+        if (input.afterStableKey !== undefined && node.stableKey <= input.afterStableKey) return false;
+        const ev = stringProp(node.properties.evidenceId) ?? stringProp(node.properties.sourceId);
+        if (ev !== input.evidenceId) return false;
+        if (targetExtractionId !== undefined && stringProp(node.properties.extractionId) !== targetExtractionId) {
+          return false;
+        }
+        return true;
+      })
+      .sort((left, right) => left.stableKey < right.stableKey ? -1 : left.stableKey > right.stableKey ? 1 : 0)
+      .slice(0, limit + 1);
+  }
+
+  const finalWatermark = await writer.readLatestWatermark();
+  assertHelixWatermarkCurrent(input.databaseName, ledgerWatermarkFromEvents(await input.ledger.readAll()), watermark);
+  assertHelixWatermarkCurrent(input.databaseName, ledgerWatermarkFromEvents(ledgerEvents), finalWatermark);
+
+  const matchedNodes = rawNodes.filter((node) => {
+    const ev = stringProp(node.properties.evidenceId) ?? stringProp(node.properties.sourceId);
+    if (ev !== input.evidenceId) return false;
+    if (targetExtractionId !== undefined && stringProp(node.properties.extractionId) !== targetExtractionId) {
+      return false;
+    }
+    return true;
+  });
+  const truncated = matchedNodes.length > limit;
+  const pageNodes = truncated ? matchedNodes.slice(0, limit) : matchedNodes;
+  const passages = pageNodes
+    .map(decodeOntologyPassageNode)
+    .filter((item): item is OntologyPassageReadDto => item !== undefined);
+  const nextCursor = truncated ? pageNodes.at(-1)?.stableKey : undefined;
+
+  return {
+    evidenceId: input.evidenceId,
+    ...(targetExtractionId === undefined ? {} : { extractionId: targetExtractionId }),
+    passages,
+    truncated,
+    ...(nextCursor === undefined ? {} : { nextCursor })
   };
 }
 
