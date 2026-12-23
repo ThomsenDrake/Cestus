@@ -1,9 +1,12 @@
 import { g, NodeRef, Order, Predicate, readBatch, sub, type ReadBatch, type Traversal } from "@helix-db/helix-db";
 import { isDeepStrictEqual } from "node:util";
 import {
-  HELIX_MAX_FILTER_POINT_READS, HELIX_TEXT_SEARCH_LIMIT, helixTextQueryTokens, helixTextTokens,
+  HELIX_HYBRID_DEFAULT_RRF_K, HELIX_HYBRID_MAX_ARM_K,
+  HELIX_MAX_FILTER_POINT_READS, HELIX_TEXT_SEARCH_LIMIT, HelixHybridSearchError,
+  executeHybridSearchBatch, helixTextQueryTokens, helixTextTokens,
   isUnsupportedRangeQueryError, isValidContentHash, queryNodeRangePage,
-  searchNodeTextIndexBatch, sha256ContentHash, storedNodesFromReadRows, type ContentHash, type HelixReadClient,
+  searchNodeTextIndexBatch, sha256ContentHash, storedNodesFromReadRows, type ContentHash,
+  type HelixRawReadClient, type HelixReadClient, type HybridSearchQuery,
   type NodeTextSearchQuery, type RangePaginationCursor, type RankedTextHit, type StoredHelixNode
 } from "../../helix-contrib/src/index.js";
 import type { KnowledgeEvent } from "./contracts.js";
@@ -23,7 +26,12 @@ import {
   extractProposalNumericAmount,
   helixPassageStableKey
 } from "./helix-knowledge-replay.js";
-import { CESTUS_HELIX_ALLOWLIST } from "./helix-schema.js";
+import { CESTUS_HELIX_ALLOWLIST, CESTUS_PASSAGE_VECTOR_PROPERTY } from "./helix-schema.js";
+import {
+  HelixEmbeddingError,
+  embedBatchValidated,
+  type LocalEmbeddingProvider
+} from "./helix-embeddings.js";
 import {
   assertHelixWatermarkCurrent, ledgerWatermarkFromEvents, readHelixWatermark,
   type HelixWatermarkView, type LedgerWatermarkView
@@ -81,6 +89,7 @@ export interface InvestigativeReadScope {
   readonly extractionCache?: VerifiedExtractionCache | undefined;
   readonly readSnapshot?: InvestigativeReadSnapshot | undefined;
   readonly skipCredentialShapedExtractions?: boolean | undefined;
+  readonly embeddingProvider?: LocalEmbeddingProvider | undefined;
 }
 
 export interface BridgeSource {
@@ -412,11 +421,32 @@ export interface InvestigativePassageHit {
   readonly quote: string;
   readonly locator: KnowledgeCitation["locator"];
   readonly sourceEventIds: readonly string[];
+  readonly retrieval?: "bm25" | "hybrid";
+  readonly rrfScore?: number;
+  readonly vectorDistance?: number;
+  readonly bm25Score?: number;
+}
+
+export interface InvestigativePassageSearchStats {
+  readonly exact: { readonly queries: number; readonly hits: number };
+  readonly bm25: { readonly queries: number; readonly hits: number };
+  readonly hybrid: { readonly queries: number; readonly hits: number };
 }
 
 export interface InvestigativePassageSearchResult {
   readonly hits: readonly InvestigativePassageHit[];
   readonly truncated: boolean;
+  readonly retrievalMode?: "bm25" | "hybrid";
+  readonly stats?: InvestigativePassageSearchStats;
+}
+
+interface RankedPassageCandidate {
+  readonly node: RankedTextHit["node"];
+  readonly score: number;
+  readonly retrieval: "bm25" | "hybrid";
+  readonly rrfScore?: number;
+  readonly vectorDistance?: number;
+  readonly bm25Score?: number;
 }
 
 const maxPassageBatchQueries = 128;
@@ -456,13 +486,13 @@ async function runChunkedTextSearchBatches(
   client: HelixReadClient,
   databaseName: string,
   items: readonly { readonly text: string; readonly k: number }[]
-): Promise<readonly (readonly RankedTextHit[])[]> {
+): Promise<readonly (readonly RankedPassageCandidate[])[]> {
   if (items.length === 0) return [];
   const chunks: (readonly { readonly text: string; readonly k: number }[])[] = [];
   for (let index = 0; index < items.length; index += passageBatchReadSize) {
     chunks.push(items.slice(index, index + passageBatchReadSize));
   }
-  const results: (readonly RankedTextHit[])[] = [];
+  const results: (readonly RankedPassageCandidate[])[] = [];
   for (let offset = 0; offset < chunks.length; offset += passageBatchChunkConcurrency) {
     const wave = chunks.slice(offset, offset + passageBatchChunkConcurrency);
     const waveResults = await Promise.all(wave.map(async (chunk) => {
@@ -475,7 +505,76 @@ async function runChunkedTextSearchBatches(
         binding: chunk.length === 1 ? "passages" : `passages_${chunkIndex}`,
         properties: passageSearchProperties
       }));
-      return await searchNodeTextIndexBatch(client, queries);
+      const batches = await searchNodeTextIndexBatch(client, queries);
+      return batches.map((hits) =>
+        hits.map((hit): RankedPassageCandidate => ({
+          node: hit.node,
+          score: hit.score,
+          retrieval: "bm25",
+          bm25Score: hit.score
+        }))
+      );
+    }));
+    for (const chunkResult of waveResults) {
+      for (const hits of chunkResult) results.push(hits);
+    }
+  }
+  return results;
+}
+
+async function runChunkedHybridSearchBatches(
+  client: HelixRawReadClient,
+  databaseName: string,
+  items: readonly { readonly text: string; readonly queryVector: readonly number[]; readonly k: number }[]
+): Promise<readonly (readonly RankedPassageCandidate[])[]> {
+  if (items.length === 0) return [];
+  const chunks: (readonly { readonly text: string; readonly queryVector: readonly number[]; readonly k: number }[])[] = [];
+  for (let index = 0; index < items.length; index += passageBatchReadSize) {
+    chunks.push(items.slice(index, index + passageBatchReadSize));
+  }
+  const results: (readonly RankedPassageCandidate[])[] = [];
+  for (let offset = 0; offset < chunks.length; offset += passageBatchChunkConcurrency) {
+    const wave = chunks.slice(offset, offset + passageBatchChunkConcurrency);
+    const waveResults = await Promise.all(wave.map(async (chunk) => {
+      const queries: HybridSearchQuery[] = chunk.map((item, chunkIndex) => {
+        const boundedK = Math.min(item.k, HELIX_HYBRID_MAX_ARM_K);
+        return {
+          target: "nodes",
+          label: "Passage",
+          tenantValue: databaseName,
+          vector: {
+            property: CESTUS_PASSAGE_VECTOR_PROPERTY,
+            queryVector: item.queryVector,
+            k: boundedK
+          },
+          text: {
+            property: "text",
+            queryText: item.text,
+            k: boundedK
+          },
+          rrfK: HELIX_HYBRID_DEFAULT_RRF_K,
+          limit: boundedK,
+          binding: chunk.length === 1 ? "passages" : `passages_${chunkIndex}`,
+          properties: passageSearchProperties
+        };
+      });
+      const batches = await executeHybridSearchBatch(client, queries);
+      return batches.map((hits) =>
+        hits.map((hit): RankedPassageCandidate => ({
+          node: {
+            ...(hit.engineId === undefined ? {} : { engineId: hit.engineId }),
+            label: hit.label,
+            databaseName: hit.databaseName,
+            stableKey: hit.stableKey,
+            properties: hit.properties
+          },
+          score: hit.rrfScore,
+          retrieval: "hybrid",
+          rrfScore: hit.rrfScore,
+          ...(hit.distance === undefined ? {} : { vectorDistance: hit.distance }),
+          ...(hit.score === undefined ? {} : { bm25Score: hit.score })
+        }))
+      );
     }));
     for (const chunkResult of waveResults) {
       for (const hits of chunkResult) results.push(hits);
@@ -565,16 +664,26 @@ export async function searchInvestigativePassagesBatch(
       });
     }
 
-    const results: InvestigativePassageSearchResult[] = normalized.map(() => ({ hits: [], truncated: false }));
+    const emptyStats: InvestigativePassageSearchStats = {
+      exact: { queries: 0, hits: 0 },
+      bm25: { queries: 0, hits: 0 },
+      hybrid: { queries: 0, hits: 0 }
+    };
+    const results: InvestigativePassageSearchResult[] = normalized.map(() => ({
+      hits: [],
+      truncated: false,
+      retrievalMode: "bm25",
+      stats: emptyStats
+    }));
     if (planned.length === 0) return results;
 
     const filterInScope = (
-      ranked: readonly RankedTextHit[],
+      ranked: readonly RankedPassageCandidate[],
       requestedK: number,
       candidateExtractionSet: ReadonlySet<string>
-    ): RankedTextHit[] => {
+    ): RankedPassageCandidate[] => {
       if (ranked.length > requestedK) throw new Error("Invalid bounded Helix passage result.");
-      const kept: RankedTextHit[] = [];
+      const kept: RankedPassageCandidate[] = [];
       for (const hit of ranked) {
         const { node } = hit;
         const extractionId = node.properties.extractionId;
@@ -591,11 +700,12 @@ export async function searchInvestigativePassagesBatch(
     const skipCredential = scope.skipCredentialShapedExtractions === true;
     const verifyRankedHits = async (
       query: typeof normalized[number],
-      inScope: readonly RankedTextHit[]
+      inScope: readonly RankedPassageCandidate[]
     ): Promise<{ readonly hits: InvestigativePassageHit[]; readonly omitted: boolean }> => {
       const hits: InvestigativePassageHit[] = [];
       let omitted = false;
-      for (const { node, score } of inScope) {
+      for (const candidate of inScope) {
+        const { node, score } = candidate;
         const { evidenceId, sourceId, contentHash, extractionId, extractionContentHash, authorityId, passageIndex, locator } = node.properties;
         const original = typeof evidenceId === "string" ? originals.get(evidenceId) : undefined;
         const extraction = typeof evidenceId === "string" ? latest.get(evidenceId) : undefined;
@@ -632,8 +742,18 @@ export async function searchInvestigativePassagesBatch(
           continue;
         }
         hits.push({
-          passageId: node.stableKey, score, evidenceId, contentHash, extractionId,
-          quote: passage.text, locator: structuredClone(passage.locator), sourceEventIds: [original.id, extraction.id]
+          passageId: node.stableKey,
+          score,
+          evidenceId,
+          contentHash,
+          extractionId,
+          quote: passage.text,
+          locator: structuredClone(passage.locator),
+          sourceEventIds: [original.id, extraction.id],
+          retrieval: candidate.retrieval,
+          ...(candidate.rrfScore === undefined ? {} : { rrfScore: candidate.rrfScore }),
+          ...(candidate.vectorDistance === undefined ? {} : { vectorDistance: candidate.vectorDistance }),
+          ...(candidate.bm25Score === undefined ? {} : { bm25Score: candidate.bm25Score })
         });
       }
       return { hits, omitted };
@@ -727,13 +847,62 @@ export async function searchInvestigativePassagesBatch(
       return { hits: merged, omitted };
     };
 
-    const initialBatches = await runChunkedTextSearchBatches(
-      scope.client,
-      scope.databaseName,
+    const rawClient: HelixRawReadClient | undefined =
+      typeof scope.client.executeRawRead === "function"
+        ? { executeRawRead: scope.client.executeRawRead.bind(scope.client) }
+        : undefined;
+    const queryVectorsByText = new Map<string, readonly number[]>();
+    let activeRetrievalMode: "hybrid" | "bm25" = "bm25";
+    if (scope.embeddingProvider !== undefined && rawClient !== undefined) {
+      const distinctTexts = [...new Set(planned.map((entry) => entry.query.text))];
+      try {
+        const embedded = await embedBatchValidated(scope.embeddingProvider, distinctTexts);
+        for (let i = 0; i < distinctTexts.length; i += 1) {
+          queryVectorsByText.set(distinctTexts[i]!, Array.from(embedded[i]!));
+        }
+        activeRetrievalMode = "hybrid";
+      } catch (error) {
+        if (
+          error instanceof HelixEmbeddingError &&
+          (error.code === "embedding_endpoint_error" || error.code === "embedding_timeout")
+        ) {
+          activeRetrievalMode = "bm25";
+        } else {
+          throw error;
+        }
+      }
+    }
+
+    const executePlannedBatches = async (
+      items: readonly { readonly text: string; readonly k: number }[]
+    ): Promise<readonly (readonly RankedPassageCandidate[])[]> => {
+      if (activeRetrievalMode === "hybrid" && rawClient !== undefined) {
+        try {
+          return await runChunkedHybridSearchBatches(
+            rawClient,
+            scope.databaseName,
+            items.map((item) => ({
+              text: item.text,
+              queryVector: queryVectorsByText.get(item.text)!,
+              k: item.k
+            }))
+          );
+        } catch (error) {
+          if (error instanceof HelixHybridSearchError && error.code === "index_not_found") {
+            activeRetrievalMode = "bm25";
+          } else {
+            throw error;
+          }
+        }
+      }
+      return await runChunkedTextSearchBatches(scope.client, scope.databaseName, items);
+    };
+
+    const initialBatches = await executePlannedBatches(
       planned.map((entry) => ({ text: entry.query.text, k: entry.initialK }))
     );
 
-    const rawByPlannedIndex: (readonly RankedTextHit[])[] = [...initialBatches];
+    const rawByPlannedIndex: (readonly RankedPassageCandidate[])[] = [...initialBatches];
     const finalKByPlannedIndex: number[] = planned.map((entry) => entry.initialK);
     const verifiedByPlannedIndex: Array<{ readonly hits: InvestigativePassageHit[]; readonly omitted: boolean }> = [];
     for (let plannedIndex = 0; plannedIndex < planned.length; plannedIndex += 1) {
@@ -757,9 +926,7 @@ export async function searchInvestigativePassagesBatch(
       }
     }
     if (retryPlannedIndices.length > 0) {
-      const retryBatches = await runChunkedTextSearchBatches(
-        scope.client,
-        scope.databaseName,
+      const retryBatches = await executePlannedBatches(
         retryPlannedIndices.map((plannedIndex) => ({ text: planned[plannedIndex]!.query.text, k: HELIX_TEXT_SEARCH_LIMIT }))
       );
       for (let retryOffset = 0; retryOffset < retryPlannedIndices.length; retryOffset += 1) {
@@ -778,9 +945,11 @@ export async function searchInvestigativePassagesBatch(
       const entry = planned[plannedIndex]!;
       const { index, query, isNarrowScope } = entry;
       let verified = verifiedByPlannedIndex[plannedIndex]!;
+      const initialHitsCount = verified.hits.length;
       const raw = rawByPlannedIndex[plannedIndex]!;
       const finalK = finalKByPlannedIndex[plannedIndex]!;
       let recoveredExhaustively = false;
+      let exactRecoveredHits = 0;
       const shouldRecoverCanonical = isNarrowScope
         ? raw.length >= finalK && verified.hits.length < query.limit
         : finalK === HELIX_TEXT_SEARCH_LIMIT && raw.length >= HELIX_TEXT_SEARCH_LIMIT && verified.hits.length < query.limit;
@@ -790,13 +959,25 @@ export async function searchInvestigativePassagesBatch(
           : (entry.candidateEvidenceIds.length <= canonicalFallbackMaxDocs ? entry.candidateEvidenceIds : []);
         if (candidateEvidenceIds.length > 0) {
           const recovered = await recoverSaturatedCanonicalHits(query, candidateEvidenceIds, verified.hits);
+          exactRecoveredHits = Math.max(0, recovered.hits.length - initialHitsCount);
           verified = { hits: recovered.hits, omitted: verified.omitted || recovered.omitted };
           recoveredExhaustively = true;
         }
       }
+      const modeForQuery: "hybrid" | "bm25" =
+        raw.some((candidate) => candidate.retrieval === "hybrid") || activeRetrievalMode === "hybrid"
+          ? "hybrid"
+          : "bm25";
+      const stats: InvestigativePassageSearchStats = {
+        exact: { queries: recoveredExhaustively ? 1 : 0, hits: exactRecoveredHits },
+        bm25: { queries: modeForQuery === "bm25" ? 1 : 0, hits: modeForQuery === "bm25" ? initialHitsCount : 0 },
+        hybrid: { queries: modeForQuery === "hybrid" ? 1 : 0, hits: modeForQuery === "hybrid" ? initialHitsCount : 0 }
+      };
       results[index] = {
         hits: verified.hits,
-        truncated: verified.omitted || (!recoveredExhaustively && raw.length >= finalK && (isNarrowScope || finalK === HELIX_TEXT_SEARCH_LIMIT))
+        truncated: verified.omitted || (!recoveredExhaustively && raw.length >= finalK && (isNarrowScope || finalK === HELIX_TEXT_SEARCH_LIMIT)),
+        retrievalMode: modeForQuery,
+        stats
       };
     }
     return results;

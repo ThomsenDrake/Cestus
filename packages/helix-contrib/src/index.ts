@@ -62,10 +62,14 @@ export {
   HELIX_HYBRID_MAX_ARM_K,
   HELIX_HYBRID_MAX_RRF_K,
   HelixHybridSearchError,
+  buildHybridSearchBatchRequest,
   buildHybridSearchRequest,
   executeHybridSearch,
+  executeHybridSearchBatch,
   parseHybridSearchRows,
   type HelixHybridSearchErrorCode,
+  type HybridSearchBatchEntryAst,
+  type HybridSearchBatchRawQueryRequest,
   type HybridSearchHit,
   type HybridSearchQuery,
   type HybridSearchRawQueryRequest,
@@ -78,6 +82,25 @@ export {
   type HybridVectorArmAst,
   type HybridVectorArmInput
 } from "./hybrid-search.js";
+export {
+  HelixVectorIndexError,
+  InMemoryVectorIndexRegistry,
+  assertNodeVectorIndexSpec,
+  buildCreateNodeVectorIndexBatch,
+  buildDropNodeVectorIndexBatch,
+  createNodeVectorIndex,
+  dropNodeVectorIndex,
+  ensureNodeVectorIndex,
+  f32ArraysEqual,
+  isFiniteF32Array,
+  nodeVectorIndexKey,
+  normalizeNodeVectorIndexSpecs,
+  recreateNodeVectorIndex,
+  type HelixVectorIndexErrorCode,
+  type InMemoryVectorIndex,
+  type NodeVectorIndexSpec,
+  type VectorDistanceMetricName
+} from "./vector-index.js";
 export {
   HelixRangeIndexError,
   assertRangeIndexSpec,
@@ -186,6 +209,7 @@ export {
   prepareTextSpanNode,
   type PreparedTextSpanNode,
   type ScalarPropertyValue,
-  type TextSpanNodeInput
+  type TextSpanNodeInput,
+  type VectorPropertyValue
 } from "./text-span.js";
 export { buildCitationEdge, type CitationEdgeInput } from "./citation-edge.js";

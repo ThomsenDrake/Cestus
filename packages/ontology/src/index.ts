@@ -14,6 +14,7 @@ export * from "./governance-policy.js";
 export * from "./governance-service.js";
 export * from "./governance-projection.js";
 export * from "./helix-adapter.js";
+export * from "./helix-embeddings.js";
 export {
   HELIX_IDENTIFIER_HUBS_VERSION,
   buildConflictSeedQueries,

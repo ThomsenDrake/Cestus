@@ -1,6 +1,18 @@
 import type { ReadBatch, WriteBatch } from "@helix-db/helix-db";
-import { HelixTextIndexError, type InMemoryTextIndexRegistry } from "./text-index.js";
-import type { ScalarPropertyValue } from "./text-span.js";
+import { HelixHybridSearchError } from "./hybrid-search.js";
+import {
+  HelixTextIndexError,
+  helixTextQueryTokens,
+  helixTextTokens,
+  type InMemoryTextIndexRegistry
+} from "./text-index.js";
+import type { ScalarPropertyValue, VectorPropertyValue } from "./text-span.js";
+import {
+  HelixVectorIndexError,
+  isFiniteF32Array,
+  type InMemoryVectorIndexRegistry,
+  type VectorDistanceMetricName
+} from "./vector-index.js";
 
 export interface InMemoryReadableNode {
   readonly engineId?: string;
@@ -8,6 +20,7 @@ export interface InMemoryReadableNode {
   readonly databaseName: string;
   readonly stableKey: string;
   readonly properties: Readonly<Record<string, ScalarPropertyValue>>;
+  readonly vectors?: Readonly<Record<string, VectorPropertyValue>>;
 }
 
 export interface InMemoryReadableEdge {
@@ -22,12 +35,27 @@ export interface InMemoryReadableEdge {
   readonly properties: Readonly<Record<string, ScalarPropertyValue>>;
 }
 
+export interface InMemoryReadContext {
+  readonly textIndexes?: InMemoryTextIndexRegistry;
+  readonly vectorIndexes?: InMemoryVectorIndexRegistry;
+}
+
 export function executeInMemoryRead(
   nodes: readonly InMemoryReadableNode[],
   batch: ReadBatch,
-  edges: readonly InMemoryReadableEdge[] = []
+  edges: readonly InMemoryReadableEdge[] = [],
+  context?: InMemoryReadContext
 ): Record<string, unknown> {
-  const parsed = JSON.parse(batch.toQueryJson()) as unknown;
+  return executeInMemoryRawRead(nodes, batch.toQueryJson(), edges, context);
+}
+
+export function executeInMemoryRawRead(
+  nodes: readonly InMemoryReadableNode[],
+  payload: string | Readonly<Record<string, unknown>>,
+  edges: readonly InMemoryReadableEdge[] = [],
+  context?: InMemoryReadContext
+): Record<string, unknown> {
+  const parsed = typeof payload === "string" ? (JSON.parse(payload) as unknown) : payload;
   const root = asRecord(parsed);
   if (root.request_type !== "read") {
     throw new HelixTextIndexError("text_index_error", "In-memory read executor received a non-read batch.");
@@ -43,15 +71,16 @@ export function executeInMemoryRead(
     if (typeof name !== "string" || name.length === 0) {
       throw new HelixTextIndexError("text_index_error", "In-memory read entry is missing a binding name.");
     }
-    result[name] = rowsForRoot(query.root, nodes, edges);
+    result[name] = rowsForRoot(query.root, nodes, edges, context);
   }
   return result;
 }
 
 export function executeInMemoryTextIndexWrite(
   indexes: InMemoryTextIndexRegistry,
-  batch: WriteBatch
-): void {
+  batch: WriteBatch,
+  vectorIndexes?: InMemoryVectorIndexRegistry
+): Record<string, unknown> {
   const parsed = JSON.parse(batch.toQueryJson()) as unknown;
   const root = asRecord(parsed);
   if (root.request_type !== "write") {
@@ -61,32 +90,105 @@ export function executeInMemoryTextIndexWrite(
   if (!Array.isArray(entries) || entries.length === 0) {
     throw new HelixTextIndexError("text_index_error", "In-memory index write batch has no entries.");
   }
-  let created = false;
+  const result: Record<string, unknown> = {};
+  let handled = false;
   for (const entry of entries) {
-    const create = asRecord(asRecord(asRecord(asRecord(entry).query).root).create_index);
-    const spec = asRecord(asRecord(create.spec).node_text);
-    if (typeof spec.label !== "string") {
-      continue;
+    const query = asRecord(asRecord(entry).query);
+    const name = typeof query.name === "string" ? query.name : "index";
+    const rootStep = asRecord(query.root);
+    const create = asRecord(rootStep.create_index);
+    const drop = asRecord(rootStep.drop_index);
+    if (rootStep.create_index !== undefined) {
+      const spec = asRecord(create.spec);
+      if (spec.node_text !== undefined) {
+        const textSpec = asRecord(spec.node_text);
+        if (typeof textSpec.label !== "string" || typeof textSpec.property !== "string" || typeof textSpec.tenant_property !== "string") {
+          throw new HelixTextIndexError("invalid_search_input", "Text index create is missing label, property, or tenant_property.");
+        }
+        indexes.ensure({
+          label: textSpec.label,
+          property: textSpec.property,
+          tenantProperty: textSpec.tenant_property
+        });
+        result[name] = [{ kind: "already_active", index_id: "1", generation: "1" }];
+        handled = true;
+        continue;
+      }
+      if (spec.node_vector !== undefined && vectorIndexes !== undefined) {
+        const vecSpec = asRecord(spec.node_vector);
+        if (
+          typeof vecSpec.label !== "string" ||
+          typeof vecSpec.property !== "string" ||
+          typeof vecSpec.dimension !== "number" ||
+          typeof vecSpec.metric !== "string" ||
+          typeof vecSpec.tenant_property !== "string"
+        ) {
+          throw new HelixVectorIndexError(
+            "invalid_vector_index_input",
+            "Vector index create is missing label, property, dimension, metric, or tenant_property."
+          );
+        }
+        vectorIndexes.ensure({
+          label: vecSpec.label,
+          property: vecSpec.property,
+          dimension: vecSpec.dimension,
+          metric: vecSpec.metric as VectorDistanceMetricName,
+          tenantProperty: vecSpec.tenant_property
+        });
+        result[name] = [{ kind: "already_active", index_id: "1", generation: "1" }];
+        handled = true;
+        continue;
+      }
     }
-    if (typeof spec.property !== "string" || typeof spec.tenant_property !== "string") {
-      throw new HelixTextIndexError("invalid_search_input", "Text index create is missing property or tenant_property.");
+    if (rootStep.drop_index !== undefined) {
+      const spec = asRecord(drop.spec);
+      if (spec.node_text !== undefined) {
+        const textSpec = asRecord(spec.node_text);
+        if (typeof textSpec.label === "string" && typeof textSpec.property === "string" && typeof textSpec.tenant_property === "string") {
+          indexes.drop({
+            label: textSpec.label,
+            property: textSpec.property,
+            tenantProperty: textSpec.tenant_property
+          });
+          result[name] = [{ kind: "accepted", operation_id: "11111111-1111-4111-8111-111111111111", index_id: "1", generation: "1" }];
+          handled = true;
+          continue;
+        }
+      }
+      if (spec.node_vector !== undefined && vectorIndexes !== undefined) {
+        const vecSpec = asRecord(spec.node_vector);
+        if (
+          typeof vecSpec.label === "string" &&
+          typeof vecSpec.property === "string" &&
+          typeof vecSpec.dimension === "number" &&
+          typeof vecSpec.metric === "string" &&
+          typeof vecSpec.tenant_property === "string"
+        ) {
+          vectorIndexes.drop({
+            label: vecSpec.label,
+            property: vecSpec.property,
+            dimension: vecSpec.dimension,
+            metric: vecSpec.metric as VectorDistanceMetricName,
+            tenantProperty: vecSpec.tenant_property
+          });
+          result[name] = [{ kind: "accepted", operation_id: "11111111-1111-4111-8111-111111111111", index_id: "1", generation: "1" }];
+          handled = true;
+          continue;
+        }
+      }
     }
-    indexes.ensure({
-      label: spec.label,
-      property: spec.property,
-      tenantProperty: spec.tenant_property
-    });
-    created = true;
   }
-  if (!created) {
-    throw new HelixTextIndexError("text_index_error", "In-memory index writer only accepts node text index creates.");
+  if (!handled) {
+    throw new HelixTextIndexError("text_index_error", "In-memory index writer only accepts node text or node vector index operations.");
   }
+  return result;
 }
 
 function rowsForRoot(
   root: unknown,
   nodes: readonly InMemoryReadableNode[],
-  edges: readonly InMemoryReadableEdge[]
+  edges: readonly InMemoryReadableEdge[],
+  context?: InMemoryReadContext
 ): unknown[] {
   const rootRecord = asRecord(root);
   if (rootRecord.shortest_path !== undefined) {
@@ -103,13 +205,244 @@ function rowsForRoot(
   const properties = Array.isArray(valueMap.properties)
     ? valueMap.properties.filter((property): property is string => typeof property === "string")
     : null;
-  if (asRecord(valueMap.input).text_search_nodes !== undefined) {
+  const inputRecord = asRecord(valueMap.input);
+  if (inputRecord.hybrid_search_nodes !== undefined) {
+    return executeHybridSearchNodes(inputRecord.hybrid_search_nodes, nodes, properties, context);
+  }
+  if (inputRecord.text_search_nodes !== undefined) {
     throw new HelixTextIndexError(
       "text_index_error",
       "The in-memory transport does not rank text. Stub Helix text-search rows in the test."
     );
   }
   return filterNodes(valueMap.input, nodes, edges).map((node) => projectNode(node, properties));
+}
+
+function executeHybridSearchNodes(
+  rawStep: unknown,
+  nodes: readonly InMemoryReadableNode[],
+  properties: readonly string[] | null,
+  context?: InMemoryReadContext
+): unknown[] {
+  const step = asRecord(rawStep);
+  const label = typeof step.label === "string" ? step.label : "";
+  const tenantValue = constantString(step.tenant_value);
+  const vectorArm = asRecord(step.vector);
+  const textArm = asRecord(step.text);
+  const vectorProperty = typeof vectorArm.property === "string" ? vectorArm.property : "";
+  const queryVectorRaw = asRecord(asRecord(vectorArm.query_vector).value).f32_array;
+  const vectorK = asRecord(vectorArm.k).literal;
+  const textProperty = typeof textArm.property === "string" ? textArm.property : "";
+  const queryText = constantString(textArm.query_text);
+  const textK = asRecord(textArm.k).literal;
+  const rrfK = step.rrf_k;
+  const limit = asRecord(step.limit).literal;
+
+  if (
+    label.length === 0 ||
+    vectorProperty.length === 0 ||
+    !isFiniteF32Array(queryVectorRaw) ||
+    typeof vectorK !== "number" ||
+    !Number.isSafeInteger(vectorK) ||
+    vectorK < 1 ||
+    textProperty.length === 0 ||
+    queryText === undefined ||
+    queryText.trim().length === 0 ||
+    typeof textK !== "number" ||
+    !Number.isSafeInteger(textK) ||
+    textK < 1 ||
+    typeof rrfK !== "number" ||
+    !Number.isSafeInteger(rrfK) ||
+    rrfK < 1 ||
+    typeof limit !== "number" ||
+    !Number.isSafeInteger(limit) ||
+    limit < 1
+  ) {
+    throw new HelixHybridSearchError(
+      "invalid_hybrid_search_input",
+      "In-memory hybrid_search_nodes step is incomplete or invalid."
+    );
+  }
+
+  let metric: VectorDistanceMetricName = "cosine";
+  if (context?.vectorIndexes !== undefined) {
+    const activeVec = context.vectorIndexes.getActive(label, vectorProperty);
+    if (activeVec === undefined) {
+      throw new HelixHybridSearchError(
+        "index_not_found",
+        `Helix vector index ${label}.${vectorProperty} is not active (index_not_found).`
+      );
+    }
+    if (activeVec.dimension !== queryVectorRaw.length) {
+      throw new HelixHybridSearchError(
+        "invalid_hybrid_search_input",
+        `Hybrid search queryVector dimension (${queryVectorRaw.length}) does not match active index dimension (${activeVec.dimension}).`
+      );
+    }
+    metric = activeVec.metric;
+  }
+  if (context?.textIndexes !== undefined && !context.textIndexes.isActive(label, textProperty)) {
+    throw new HelixHybridSearchError(
+      "index_not_found",
+      `Helix text index ${label}.${textProperty} is not active (index_not_found).`
+    );
+  }
+
+  const candidates = nodes.filter(
+    (node) => node.label === label && (tenantValue === undefined || node.databaseName === tenantValue)
+  );
+
+  const vectorRanked: Array<{ readonly node: InMemoryReadableNode; readonly distance: number }> = [];
+  for (const node of candidates) {
+    const candidateVec = node.vectors?.[vectorProperty];
+    if (!isFiniteF32Array(candidateVec) || candidateVec.length !== queryVectorRaw.length) {
+      continue;
+    }
+    const distance = computeVectorDistance(queryVectorRaw, candidateVec, metric);
+    if (distance === undefined) {
+      continue;
+    }
+    vectorRanked.push({ node, distance });
+  }
+  vectorRanked.sort(
+    (left, right) => left.distance - right.distance || left.node.stableKey.localeCompare(right.node.stableKey)
+  );
+  const topVector = vectorRanked.slice(0, vectorK);
+
+  const queryTokens = helixTextQueryTokens(queryText);
+  const textRanked: Array<{ readonly node: InMemoryReadableNode; readonly score: number }> = [];
+  if (queryTokens.length > 0) {
+    const docs: Array<{ readonly node: InMemoryReadableNode; readonly tokens: readonly string[]; readonly freq: Map<string, number> }> = [];
+    const docFreq = new Map<string, number>();
+    let totalLength = 0;
+    for (const node of candidates) {
+      const value = node.properties[textProperty];
+      if (typeof value !== "string") continue;
+      const tokens = helixTextTokens(value);
+      totalLength += tokens.length;
+      const freq = new Map<string, number>();
+      for (const token of tokens) {
+        freq.set(token, (freq.get(token) ?? 0) + 1);
+      }
+      for (const uniqueToken of freq.keys()) {
+        docFreq.set(uniqueToken, (docFreq.get(uniqueToken) ?? 0) + 1);
+      }
+      docs.push({ node, tokens, freq });
+    }
+    const docCount = docs.length;
+    const avgDocLength = docCount > 0 ? totalLength / docCount : 1;
+    const k1 = 1.2;
+    const b = 0.75;
+    for (const doc of docs) {
+      let score = 0;
+      for (const token of queryTokens) {
+        const tf = doc.freq.get(token) ?? 0;
+        if (tf === 0) continue;
+        const df = docFreq.get(token) ?? 0;
+        const idf = Math.log(1 + (docCount - df + 0.5) / (df + 0.5));
+        const denom = tf + k1 * (1 - b + b * (doc.tokens.length / Math.max(avgDocLength, 1)));
+        score += idf * ((tf * (k1 + 1)) / denom);
+      }
+      if (score > 0) {
+        textRanked.push({ node: doc.node, score });
+      }
+    }
+  }
+  textRanked.sort(
+    (left, right) => right.score - left.score || left.node.stableKey.localeCompare(right.node.stableKey)
+  );
+  const topText = textRanked.slice(0, textK);
+
+  const fused = new Map<
+    string,
+    {
+      readonly node: InMemoryReadableNode;
+      rrfScore: number;
+      distance?: number;
+      score?: number;
+    }
+  >();
+  const keyFor = (node: InMemoryReadableNode) => `${node.databaseName}\u0000${node.label}\u0000${node.engineId ?? node.stableKey}`;
+
+  for (let index = 0; index < topVector.length; index += 1) {
+    const entry = topVector[index]!;
+    const key = keyFor(entry.node);
+    const contribution = 1 / (rrfK + index + 1);
+    fused.set(key, { node: entry.node, rrfScore: contribution, distance: entry.distance });
+  }
+  for (let index = 0; index < topText.length; index += 1) {
+    const entry = topText[index]!;
+    const key = keyFor(entry.node);
+    const contribution = 1 / (rrfK + index + 1);
+    const existing = fused.get(key);
+    if (existing !== undefined) {
+      existing.rrfScore += contribution;
+      existing.score = entry.score;
+    } else {
+      fused.set(key, { node: entry.node, rrfScore: contribution, score: entry.score });
+    }
+  }
+
+  const ordered = [...fused.values()]
+    .sort((left, right) => right.rrfScore - left.rrfScore || left.node.stableKey.localeCompare(right.node.stableKey))
+    .slice(0, limit);
+
+  return ordered.map((hit) => {
+    const base = projectNode(hit.node, properties);
+    const withScores: Record<string, unknown> = {
+      ...base,
+      $rrf_score: hit.rrfScore,
+      ...(hit.distance === undefined ? {} : { $distance: hit.distance }),
+      ...(hit.score === undefined ? {} : { $score: hit.score })
+    };
+    if (properties !== null) {
+      const filtered: Record<string, unknown> = {};
+      for (const property of properties) {
+        if (Object.hasOwn(withScores, property)) {
+          filtered[property] = withScores[property];
+        }
+      }
+      return filtered;
+    }
+    return withScores;
+  });
+}
+
+function computeVectorDistance(
+  left: readonly number[],
+  right: readonly number[],
+  metric: VectorDistanceMetricName
+): number | undefined {
+  if (metric === "cosine") {
+    let dot = 0;
+    let normLeft = 0;
+    let normRight = 0;
+    for (let index = 0; index < left.length; index += 1) {
+      const a = Math.fround(left[index]!);
+      const b = Math.fround(right[index]!);
+      dot += a * b;
+      normLeft += a * a;
+      normRight += b * b;
+    }
+    if (normLeft <= 0 || normRight <= 0) return undefined;
+    const similarity = dot / (Math.sqrt(normLeft) * Math.sqrt(normRight));
+    if (!Number.isFinite(similarity)) return undefined;
+    return Math.max(0, 1 - Math.max(-1, Math.min(1, similarity)));
+  }
+  if (metric === "euclidean") {
+    let sumSq = 0;
+    for (let index = 0; index < left.length; index += 1) {
+      const diff = Math.fround(left[index]!) - Math.fround(right[index]!);
+      sumSq += diff * diff;
+    }
+    const dist = Math.sqrt(sumSq);
+    return Number.isFinite(dist) ? dist : undefined;
+  }
+  let sumAbs = 0;
+  for (let index = 0; index < left.length; index += 1) {
+    sumAbs += Math.abs(Math.fround(left[index]!) - Math.fround(right[index]!));
+  }
+  return Number.isFinite(sumAbs) ? sumAbs : undefined;
 }
 
 function executeShortestPath(

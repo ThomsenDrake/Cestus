@@ -684,6 +684,84 @@ node packages/ingestion/bin/cestus-ingest.mjs ingest run-mistral-ocr \
 cells. A formula without a cached value is an empty cell. A file that is not a
 workbook remains `ingestion.parse.failed` with the unsupported message.
 
+## Optional Local Embedding Sidecar (`--profile embeddings`, Phase 2 C5)
+
+Cestus defaults to BM25-only passage search so `docker compose -f ops/helix/docker-compose.yml up -d`
+starts only `cestus-helixdb` with zero extra containers or RAM overhead.
+
+To enable native HelixDB `v0.0.23` RRF hybrid search (`BM25 + Dense Vector` via
+`hybrid_search_nodes` with `rrf_k = 60` and `Passage.embedding` Cosine HNSW),
+run the optional loopback-only embedding sidecar profile on the T5600.
+
+### Safety invariants for local embeddings
+
+- **Loopback-only enforcement (fail-closed):** `LocalEmbeddingProvider` in
+  `packages/ontology/src/helix-embeddings.ts` accepts ONLY `127.0.0.1`, `::1`,
+  or `localhost` endpoints and disables HTTP redirects (`redirect: "error"`).
+  Any non-loopback host is rejected fail-closed so corpus text never leaves the
+  T5600 to a third-party embedding API.
+- **Zero telemetry & offline default:** The `embeddings` Compose service sets
+  `DO_NOT_TRACK=1`, `HF_HUB_DISABLE_TELEMETRY=1`, `HF_HUB_OFFLINE=1`, and
+  `TRANSFORMERS_OFFLINE=1`, and publishes only `127.0.0.1:8082` (configurable
+  via `HELIX_EMBEDDINGS_HOST_PORT`).
+- **Clean-only embedding & withholding parity:** Tombstoned, quarantined,
+  `credential_risk`, content-matched withheld, and credential-shaped passages
+  are never sent to `embedBatch` and never receive a `Passage.embedding` vector.
+  Targeted quarantine/tombstone drops delete the document's `Passage` nodes
+  (and their vectors) and evict matching entries from the local derived cache.
+- **Derived & rebuildable cache:** `ContentAddressedEmbeddingCache` stores
+  compact little-endian `f32` vector files keyed by
+  `sha256(modelId:dimensions:extractionContentHash:passageIndex:normalizedPassageTextHash)`
+  under the workspace derived-cache directory. Deleting the cache directory is
+  always safe; SQLite remains the sole authoritative ledger.
+
+### Memory & storage sizing on the T5600
+
+- Recommended default model: **`BAAI/bge-small-en-v1.5`** (`384` dimensions,
+  `f32` = `1,536` bytes per passage).
+- Raw vector footprint at `500,000` passages: **~768 MB** (`500,000 × 1,536 B`),
+  plus HNSW graph overhead (~1.2–1.5 GB RAM in HelixDB).
+- Compatible with any local loopback OpenAI-compatible `/v1/embeddings` server
+  (e.g., Hugging Face TEI CPU container via `--profile embeddings`, local
+  `llama-server --embedding`, or an ONNX loopback sidecar).
+
+### 1. One-time model prefetch (before loading corpus data)
+
+Download the model weights into the `cestus_helix_embeddings_models` volume
+once with `HF_HUB_OFFLINE=0`, confirm `/health` reports ready, then restart
+with `HF_HUB_OFFLINE=1`:
+
+```bash
+HF_HUB_OFFLINE=0 docker compose -f ops/helix/docker-compose.yml \
+  --profile embeddings up -d embeddings
+curl -sf http://127.0.0.1:8082/health && echo ""
+docker compose -f ops/helix/docker-compose.yml --profile embeddings stop embeddings
+```
+
+### 2. Run in zero-egress offline mode
+
+Start both HelixDB and the offline loopback embedding sidecar:
+
+```bash
+docker compose -f ops/helix/docker-compose.yml --profile embeddings up -d
+```
+
+Verify loopback-only binding and `/v1/embeddings` response:
+
+```bash
+ss -tlnp | grep 8082
+curl -sf http://127.0.0.1:8082/v1/embeddings \
+  -H "Content-Type: application/json" \
+  -d '{"model":"BAAI/bge-small-en-v1.5","input":["intergovernmental detention agreement"]}' \
+  | head -c 200 && echo ""
+```
+
+Expected: `127.0.0.1:8082` only (never `0.0.0.0:8082`), returning a 384-d
+finite float array. When the sidecar is stopped or no `embeddingProvider` is
+configured, `searchInvestigativePassagesBatch` falls back cleanly to BM25-only
+retrieval while keeping all watermark, provenance, and withholding checks
+fail-closed.
+
 ## Fronting With Tailscale Later
 
 HelixDB itself stays bound to `127.0.0.1:6969` because the standalone server

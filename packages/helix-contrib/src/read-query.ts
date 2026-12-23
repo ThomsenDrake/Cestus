@@ -1,9 +1,10 @@
 import { Predicate, g, readBatch, type ReadBatch } from "@helix-db/helix-db";
-import { storedNodesFromReadRows, type StoredHelixNode } from "./client.js";
+import { storedNodesFromReadRows, type HelixRawReadClient, type StoredHelixNode } from "./client.js";
 
 // Structural read API implemented by HelixClient.executeRead. Helpers here build read batches only.
 export interface HelixReadClient {
   executeRead<R = Record<string, unknown>>(batch: ReadBatch): Promise<R>;
+  executeRawRead?: HelixRawReadClient["executeRawRead"];
 }
 
 export interface PropertyContainsAnyQuery {

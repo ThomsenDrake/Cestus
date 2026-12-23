@@ -84,20 +84,31 @@ export interface HybridSearchRootAst {
   };
 }
 
+export interface HybridSearchBatchEntryAst {
+  readonly query: {
+    readonly name: string;
+    readonly root: HybridSearchRootAst;
+  };
+}
+
 export interface HybridSearchRawQueryRequest {
   readonly request_type: "read";
   readonly query_name: null;
   readonly query: {
     readonly read: {
-      readonly entries: readonly [
-        {
-          readonly query: {
-            readonly name: string;
-            readonly root: HybridSearchRootAst;
-          };
-        }
-      ];
+      readonly entries: readonly [HybridSearchBatchEntryAst];
       readonly returns: readonly [string];
+    };
+  };
+}
+
+export interface HybridSearchBatchRawQueryRequest {
+  readonly request_type: "read";
+  readonly query_name: null;
+  readonly query: {
+    readonly read: {
+      readonly entries: readonly HybridSearchBatchEntryAst[];
+      readonly returns: readonly string[];
     };
   };
 }
@@ -136,8 +147,7 @@ interface CheckedHybridSearchQuery {
   readonly properties: readonly string[];
 }
 
-export function buildHybridSearchRequest(query: HybridSearchQuery): HybridSearchRawQueryRequest {
-  const checked = validateHybridSearchQuery(query);
+function buildHybridSearchEntry(checked: CheckedHybridSearchQuery): HybridSearchBatchEntryAst {
   const payload: HybridSearchStepPayload = {
     label: checked.label,
     ...(checked.tenantValue === undefined
@@ -161,24 +171,49 @@ export function buildHybridSearchRequest(query: HybridSearchQuery): HybridSearch
       ? { hybrid_search_edges: payload }
       : { hybrid_search_nodes: payload };
   return {
+    query: {
+      name: checked.binding,
+      root: {
+        value_map: {
+          input: source,
+          properties: checked.properties
+        }
+      }
+    }
+  };
+}
+
+export function buildHybridSearchRequest(query: HybridSearchQuery): HybridSearchRawQueryRequest {
+  const checked = validateHybridSearchQuery(query);
+  return {
     request_type: "read",
     query_name: null,
     query: {
       read: {
-        entries: [
-          {
-            query: {
-              name: checked.binding,
-              root: {
-                value_map: {
-                  input: source,
-                  properties: checked.properties
-                }
-              }
-            }
-          }
-        ],
+        entries: [buildHybridSearchEntry(checked)],
         returns: [checked.binding]
+      }
+    }
+  };
+}
+
+export function buildHybridSearchBatchRequest(
+  queries: readonly HybridSearchQuery[]
+): HybridSearchBatchRawQueryRequest {
+  if (queries.length === 0) {
+    throw new HelixHybridSearchError(
+      "invalid_hybrid_search_input",
+      "Hybrid search batch must contain at least one query."
+    );
+  }
+  const checkedQueries = checkHybridSearchBatch(queries);
+  return {
+    request_type: "read",
+    query_name: null,
+    query: {
+      read: {
+        entries: checkedQueries.map((checked) => buildHybridSearchEntry(checked)),
+        returns: checkedQueries.map((checked) => checked.binding)
       }
     }
   };
@@ -205,12 +240,24 @@ export function parseHybridSearchRows(
   );
 }
 
-export async function executeHybridSearch(
+export async function executeHybridSearchBatch(
   client: HelixRawReadClient,
-  query: HybridSearchQuery
-): Promise<readonly HybridSearchHit[]> {
-  const checked = validateHybridSearchQuery(query);
-  const request = buildHybridSearchRequest(query);
+  queries: readonly HybridSearchQuery[]
+): Promise<readonly (readonly HybridSearchHit[])[]> {
+  if (queries.length === 0) {
+    return Object.freeze([]);
+  }
+  const checkedQueries = checkHybridSearchBatch(queries);
+  const request: HybridSearchBatchRawQueryRequest = {
+    request_type: "read",
+    query_name: null,
+    query: {
+      read: {
+        entries: checkedQueries.map((checked) => buildHybridSearchEntry(checked)),
+        returns: checkedQueries.map((checked) => checked.binding)
+      }
+    }
+  };
   let result: Record<string, unknown>;
   try {
     result = await client.executeRawRead<Record<string, unknown>>(
@@ -219,10 +266,41 @@ export async function executeHybridSearch(
   } catch (error) {
     throw visibleHybridSearchFailure(error);
   }
-  return parseHybridSearchRows(result[checked.binding], {
-    label: checked.label,
-    ...(checked.tenantValue === undefined ? {} : { databaseName: checked.tenantValue }),
-    target: checked.target
+  return Object.freeze(
+    checkedQueries.map((checked) =>
+      parseHybridSearchRows(result[checked.binding], {
+        label: checked.label,
+        ...(checked.tenantValue === undefined ? {} : { databaseName: checked.tenantValue }),
+        target: checked.target
+      })
+    )
+  );
+}
+
+export async function executeHybridSearch(
+  client: HelixRawReadClient,
+  query: HybridSearchQuery
+): Promise<readonly HybridSearchHit[]> {
+  return (await executeHybridSearchBatch(client, [query]))[0]!;
+}
+
+function checkHybridSearchBatch(
+  queries: readonly HybridSearchQuery[]
+): readonly CheckedHybridSearchQuery[] {
+  const seenBindings = new Set<string>();
+  return queries.map((query, index) => {
+    const defaultBinding = queries.length === 1 ? "hits" : `hits_${index}`;
+    const checked = validateHybridSearchQuery(
+      query.binding === undefined ? { ...query, binding: defaultBinding } : query
+    );
+    if (seenBindings.has(checked.binding)) {
+      throw new HelixHybridSearchError(
+        "invalid_hybrid_search_input",
+        `Duplicate hybrid search binding "${checked.binding}" in batch.`
+      );
+    }
+    seenBindings.add(checked.binding);
+    return checked;
   });
 }
 
