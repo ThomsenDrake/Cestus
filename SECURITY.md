@@ -24,10 +24,12 @@ development methodology, tool, model, or execution environment.
 
 ## Model Inputs
 
-Decided by Drake on 2026-12-21. Cloud models are treated as zero-data-retention
-and as secure as local models for model inputs. This covers the investigation
-planner, PRR advice, evidence triage, and the sourced model turns of timeline
-and contradiction runs.
+Decided by Drake on 2026-12-21 and extended to cover direct cloud specialist
+runs for `timeline-builder` and `report-builder`. Cloud models are treated as
+zero-data-retention and as secure as local models for model inputs. This covers
+direct cloud specialist runs (`investigation-planner`, `prr-negotiation`,
+`contradiction-finder`, `timeline-builder`, and `report-builder`), evidence
+triage, and legacy sourced model turns of timeline and contradiction runs.
 
 - Specialist model inputs include all selected evidence, cloud or local,
   including evidence not yet human-reviewed and evidence marked
@@ -40,28 +42,39 @@ and contradiction runs.
   40 normalized characters) overlap at least 50% with restricted extractions,
   is withheld too. Individual passages matching a restricted non-trivial
   segment (at least 40 normalized characters) or restricted full extracted text
-  are also withheld even when embedded in a larger unrestricted document. If a
-  restricted evidence extraction is unreadable or unparseable, model input
-  fails closed. Such evidence or passages are dropped, or their source text is
-  replaced with a withheld marker, and the run carries on. The secret scan
-  stays on every rendered production prompt.
-- Cloud planner and PRR advice sends need no per-send human approval. This
-  standing decision is the authorization for those sends. Each send is first
-  recorded in the append-only ledger as `agent.model-invocation.requested`, with
-  `safetyClass: "policy-authorized"`. The record holds provider, model, run,
-  the time it was written, the prompt artifact's `inputArtifactHash` (a
-  canonical hash of the artifact's manifest and text, not of a stored file),
-  the content hash of each context pack, and `requestBodyHash`: the sha256 of
-  the exact HTTP request body bytes, including model, messages, `max_tokens`
-  and `reasoning_effort`, with their size. The provider adapter refuses to send
-  any body that differs from the recorded one. If the record cannot be written,
+  are also withheld even when embedded in a larger unrestricted document. Prior
+  timeline summaries and contradiction rationales passed into downstream cloud
+  runs are filtered against the same current governance restrictions so
+  post-quarantine or credential-risk summaries are withheld before prompt
+  rendering. If a restricted evidence extraction is unreadable or unparseable,
+  model input fails closed. Such evidence or passages are dropped, or their
+  source text is replaced with a withheld marker, and the run carries on. The
+  secret scan stays on every rendered production prompt.
+- Direct cloud specialist sends for workflows in `auditedCloudRunTypes`
+  (`investigation-planner`, `prr-negotiation`, `contradiction-finder`,
+  `timeline-builder`, and `report-builder`, including their bounded 1-turn
+  audited repair turns) need no per-send human approval and do not emit
+  separate `agent.tool.policy-authorized.v1` tool-turn events. This standing
+  decision is the authorization for those sends when `cloudModelTransfer` is
+  `"audited"` on a renderer-verified production prompt artifact. Each send is
+  re-checked against current corpus and governance freshness before wire
+  transmission and is first recorded in the append-only ledger as
+  `agent.model-invocation.requested`, with `safetyClass: "policy-authorized"`.
+  The record holds provider, model, run, the real time it was written, the
+  prompt artifact's `inputArtifactHash` (a canonical hash of the artifact's
+  manifest and text, not of a stored file), the content hash of each context
+  pack, and `requestBodyHash` plus `requestBodySizeBytes`: the sha256 and exact
+  byte length of the HTTP request body bytes, including model, messages,
+  `max_tokens` and `reasoning_effort`. The provider adapter refuses to send any
+  body that differs from the recorded one. If the record cannot be written,
   nothing is sent. Records written before this change carry
   `safetyClass: "provider-approved"` and no `requestBodyHash`; they stay
   readable.
 - Evidence triage has no cloud send path; its remote mode only records a
   pending request.
-- Sourced turns of timeline and contradiction runs need no per-send human
-  approval. Each turn is sealed as an exact packet, then authorized by an
+- Legacy multi-turn sourced tool runs of timeline and contradiction workflows
+  (when not using the direct cloud specialist runners above) need no per-send
+  human approval. Each turn is sealed as an exact packet, then authorized by an
   `agent.tool.policy-authorized.v1` event recorded by the resident agent, never
   a human. It binds the request, its preview hash, the sha256 of the sealed
   packet bytes, the operator who started the run, and this decision. Before the
@@ -80,7 +93,11 @@ and contradiction runs.
 - Graph review of a sourced turn's proposed assertion still needs the
   operator's human approval before anything is accepted into the ontology.
 - This covers model inputs only. Every output, export, and publication gate
-  below and in the product code is unchanged.
+  below and in the product code is unchanged: cloud report summaries and legal
+  review flags stored in report `riskNotes` carry exact included-evidence
+  `sourceRefs` so export evaluation and human-signed checklists enforce strict
+  PII/detainee redaction, sensitive opt-ins, and quarantine/tombstone
+  exclusions fail-closed on every preview and export.
 
 ## Human And Destructive Gates
 
