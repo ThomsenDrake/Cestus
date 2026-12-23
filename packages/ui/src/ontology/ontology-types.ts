@@ -69,6 +69,7 @@ export interface OntologyDocumentDto {
   readonly unextracted: boolean;
   readonly passageCount: number;
   readonly passages: readonly OntologyPassageDto[];
+  readonly passagesTruncated?: boolean;
   readonly authorityEventId: string;
   readonly sourceCollectionId?: string;
   readonly importBatchId?: string;
@@ -83,5 +84,6 @@ export interface OntologyWorkspaceDto {
   readonly relationships: readonly OntologyRelationshipDto[];
   readonly assertions: readonly OntologyAssertionDto[];
   readonly documents?: readonly OntologyDocumentDto[];
+  readonly passagesTruncated?: boolean;
   readonly diagnostics: readonly OntologyDiagnosticDto[];
 }
