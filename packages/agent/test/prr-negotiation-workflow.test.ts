@@ -91,6 +91,7 @@ describe("PRR negotiation workflow", () => {
       "jurisdiction-pack-summary.v1",
       "governance-locks.v1",
       "evidence-summary.v1",
+      "corpus-passages.v1",
       "agent-memory-summary.v1",
       "task-run-history.v1",
       "workspace-runtime-status.v1"
@@ -147,6 +148,7 @@ describe("PRR negotiation workflow", () => {
       "jurisdiction-pack-summary.v1",
       "governance-locks.v1",
       "evidence-summary.v1",
+      "corpus-passages.v1",
       "agent-memory-summary.v1",
       "task-run-history.v1",
       "workspace-runtime-status.v1"
@@ -342,6 +344,7 @@ describe("PRR negotiation workflow", () => {
         "jurisdiction-pack-summary.v1",
         "governance-locks.v1",
         "evidence-summary.v1",
+        "corpus-passages.v1",
         "agent-memory-summary.v1",
         "task-run-history.v1",
         "workspace-runtime-status.v1"
@@ -464,6 +467,7 @@ describe("PRR negotiation workflow", () => {
         "jurisdiction-pack-summary.v1",
         "governance-locks.v1",
         "evidence-summary.v1",
+        "corpus-passages.v1",
         "agent-memory-summary.v1",
         "task-run-history.v1",
         "workspace-runtime-status.v1"
@@ -573,6 +577,7 @@ describe("PRR negotiation workflow", () => {
         "jurisdiction-pack-summary.v1",
         "governance-locks.v1",
         "evidence-summary.v1",
+        "corpus-passages.v1",
         "agent-memory-summary.v1",
         "task-run-history.v1",
         "workspace-runtime-status.v1"
@@ -688,6 +693,7 @@ describe("PRR negotiation workflow", () => {
         "jurisdiction-pack-summary.v1",
         "governance-locks.v1",
         "evidence-summary.v1",
+        "corpus-passages.v1",
         "agent-memory-summary.v1",
         "task-run-history.v1",
         "workspace-runtime-status.v1"
@@ -797,6 +803,7 @@ describe("PRR negotiation workflow", () => {
         "jurisdiction-pack-summary.v1",
         "governance-locks.v1",
         "evidence-summary.v1",
+        "corpus-passages.v1",
         "agent-memory-summary.v1",
         "task-run-history.v1",
         "workspace-runtime-status.v1"
@@ -897,6 +904,7 @@ describe("PRR negotiation workflow", () => {
         "jurisdiction-pack-summary.v1",
         "governance-locks.v1",
         "evidence-summary.v1",
+        "corpus-passages.v1",
         "agent-memory-summary.v1",
         "task-run-history.v1",
         "workspace-runtime-status.v1"
@@ -1060,6 +1068,7 @@ describe("PRR negotiation workflow", () => {
         "jurisdiction-pack-summary.v1",
         "governance-locks.v1",
         "evidence-summary.v1",
+        "corpus-passages.v1",
         "agent-memory-summary.v1",
         "task-run-history.v1",
         "workspace-runtime-status.v1"
@@ -1147,6 +1156,7 @@ describe("PRR negotiation workflow", () => {
         "jurisdiction-pack-summary.v1",
         "governance-locks.v1",
         "evidence-summary.v1",
+        "corpus-passages.v1",
         "agent-memory-summary.v1",
         "task-run-history.v1",
         "workspace-runtime-status.v1"
@@ -1227,6 +1237,7 @@ describe("PRR negotiation workflow", () => {
         "jurisdiction-pack-summary.v1",
         "governance-locks.v1",
         "evidence-summary.v1",
+        "corpus-passages.v1",
         "agent-memory-summary.v1",
         "task-run-history.v1",
         "workspace-runtime-status.v1"
@@ -1302,6 +1313,7 @@ describe("PRR negotiation workflow", () => {
         "jurisdiction-pack-summary.v1",
         "governance-locks.v1",
         "evidence-summary.v1",
+        "corpus-passages.v1",
         "agent-memory-summary.v1",
         "task-run-history.v1",
         "workspace-runtime-status.v1"
@@ -1388,6 +1400,7 @@ describe("PRR negotiation workflow", () => {
         "jurisdiction-pack-summary.v1",
         "governance-locks.v1",
         "evidence-summary.v1",
+        "corpus-passages.v1",
         "agent-memory-summary.v1",
         "task-run-history.v1",
         "workspace-runtime-status.v1"
@@ -1466,6 +1479,7 @@ describe("PRR negotiation workflow", () => {
         "jurisdiction-pack-summary.v1",
         "governance-locks.v1",
         "evidence-summary.v1",
+        "corpus-passages.v1",
         "agent-memory-summary.v1",
         "task-run-history.v1",
         "workspace-runtime-status.v1"
@@ -1544,6 +1558,7 @@ describe("PRR negotiation workflow", () => {
         "jurisdiction-pack-summary.v1",
         "governance-locks.v1",
         "evidence-summary.v1",
+        "corpus-passages.v1",
         "agent-memory-summary.v1",
         "task-run-history.v1",
         "workspace-runtime-status.v1"
@@ -1614,6 +1629,7 @@ describe("PRR negotiation workflow", () => {
         "jurisdiction-pack-summary.v1",
         "governance-locks.v1",
         "evidence-summary.v1",
+        "corpus-passages.v1",
         "agent-memory-summary.v1",
         "task-run-history.v1",
         "workspace-runtime-status.v1"
@@ -1684,6 +1700,7 @@ describe("PRR negotiation workflow", () => {
       "jurisdiction-pack-summary.v1",
       "governance-locks.v1",
       "evidence-summary.v1",
+      "corpus-passages.v1",
       "agent-memory-summary.v1",
       "task-run-history.v1",
       "workspace-runtime-status.v1"
@@ -1773,6 +1790,7 @@ describe("PRR negotiation workflow", () => {
         "jurisdiction-pack-summary.v1",
         "governance-locks.v1",
         "evidence-summary.v1",
+        "corpus-passages.v1",
         "agent-memory-summary.v1",
         "task-run-history.v1",
         "workspace-runtime-status.v1"
@@ -1885,6 +1903,8 @@ function isWorkflowContextPayloadForPack(contextPackId: string, payload: AgentCo
       return "items" in value;
     case "evidence-summary.v1":
       return Array.isArray(value.items);
+    case "corpus-passages.v1":
+      return Array.isArray(value.passages);
     case "agent-memory-summary.v1":
       return "memory" in value;
     case "task-run-history.v1":
@@ -1977,6 +1997,8 @@ function workflowContextPayload(contextPackId: string, activeGovernanceLock = fa
       };
     case "evidence-summary.v1":
       return { items: [{ evidenceId: remoteEvidenceId, ingestionEventId: remoteEvidenceEventId, contentHash: remoteEvidenceHash, occurrenceIds: ["occurrence_remote_001"], parseJobs: [], governanceTags: [], safeNarrative: "Remote evidence approved for provider prompt transfer." }] };
+    case "corpus-passages.v1":
+      return { schemaVersion: "corpus-passages.v1", trust: "untrusted-source-text", status: "unbound", bm25: "unbound", queryPlan: { queries: [], seedEntityCount: 0, seedGapCount: 0 }, passages: [], omitted: { budget: 0, duplicate: 0, restricted: 0 } };
     case "agent-memory-summary.v1":
       return { memory: { activeMemory: [{ memoryId: "memory_prr_001", scope: "workspace", memoryKind: "agent-observation", summary: "Use conservative PRR follow-up language.", confidence: 0.8, sourceEventIds: ["evt_context_001"], artifactHashes: [] }], aggregateCounts: { active: 1 }, sourceEventIds: ["evt_context_001"], artifactHashes: [] } };
     case "task-run-history.v1":

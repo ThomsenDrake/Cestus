@@ -87,6 +87,7 @@ export async function prepareSourcedWorkflow(input: {
     assertionId: `assertion_${slug}`
   }));
   registerOperationalContextPackBuilders(registry, operationalProvider());
+  registerCorpusPassagesContextPack(registry, { generatedAt });
   if (input.runType === "contradiction-finder") {
     const emptyEvent = "evt_timeline_empty_001";
     registerTimelineDraftSummaryContextPack(registry, {
@@ -98,7 +99,6 @@ export async function prepareSourcedWorkflow(input: {
       omissions: ["No prior timeline item is in this review set."],
       emptyProof: { artifactHash: sha256(`empty-timeline:${slug}`), sourceEventIds: [emptyEvent] }
     });
-    registerCorpusPassagesContextPack(registry, { generatedAt });
   }
   const requirements = productionSpecialistPromptRegistrationFor(input.runType).contextRequirements
     .filter((requirement) => requirement.requirementMode === "always");

@@ -326,6 +326,155 @@ describe("mounted production prompt readback authority", () => {
       artifact: parsedHistorical
     })).toThrow(/renderer hash mismatch/i);
   });
+
+  it.each([
+    {
+      runType: "timeline-builder" as const,
+      preUpgradeHash: "sha256:4e4e211a462f7c41e095a0d836056677ec5db144e94fd987a17d5be1d2a8700a" as const,
+      expectedPreUpgradePackCount: 6,
+      scope: { kind: "task" as const, refs: ["task_readback_timeline"] }
+    },
+    {
+      runType: "report-builder" as const,
+      preUpgradeHash: "sha256:2782c17062b750fd63549e4110572f372c8c2a5f32a7c7ac1cdae6f013eda976" as const,
+      expectedPreUpgradePackCount: 8,
+      scope: { kind: "task" as const, refs: ["task_readback_report"] }
+    },
+    {
+      runType: "prr-negotiation" as const,
+      preUpgradeHash: "sha256:809789e7fa8b084bf45f327104cf9881fe7ec099bc0b6123058a98398f1d6484" as const,
+      expectedPreUpgradePackCount: 7,
+      scope: { kind: "prr-request" as const, refs: ["prr_readback_001"], associatedPrrRequestId: "prr_readback_001" }
+    }
+  ])("allows readback for pre-upgrade $runType prompts without corpus-passages.v1 while rejecting active execution", async ({
+    runType,
+    preUpgradeHash,
+    expectedPreUpgradePackCount,
+    scope
+  }) => {
+    const registration = productionSpecialistPromptRegistrationFor(runType);
+    expect(registration.historicalRendererHashes).toContain(preUpgradeHash);
+    expect(registration.rendererHash).not.toBe(preUpgradeHash);
+
+    const registry = createContextPackRegistry();
+    for (const requirement of registration.contextRequirements) {
+      if (requirement.requirementMode !== "always") continue;
+      const parser = (payload: AgentContextPackJsonValue) => payload;
+      Object.defineProperty(parser, "cestusContextPackParserId", { value: requirement.contextPackId });
+      registerContextPackPayloadParserAuthority(parser);
+      registry.register({
+        descriptor: {
+          contextPackId: requirement.contextPackId,
+          version: 1,
+          label: `Readback ${requirement.contextPackId}`,
+          maxBytes: 65_536,
+          requiredProvenanceKinds: ["event-id"],
+          redactionPolicy: "safe-summary",
+          sourceProjection: "agent.test"
+        },
+        parsePayload: parser,
+        build: () => buildResolvedContextPack({
+          contextPackId: requirement.contextPackId,
+          version: 1,
+          generatedAt: "2026-07-15T21:00:00.000Z",
+          payload: fixturePayload(requirement.contextPackId),
+          safeSummary: `Readback ${requirement.contextPackId}.`,
+          provenanceRefs: ["evt_readback_fixture"],
+          ...(requirement.contextPackId === "prr-read-model.v1" ? { scope: { kind: "prr-request", id: "prr_readback_001" } } : {})
+        })
+      });
+    }
+    const currentResolved = await Promise.all(registration.contextRequirements
+      .filter((requirement) => requirement.requirementMode === "always")
+      .map(async (requirement) => await registry.buildResolved(requirement.contextPackId)));
+    const taskId = `task_readback_${runType}`;
+    const runId = `run_readback_${runType}`;
+    const currentPrompt = renderProductionSpecialistPrompt({
+      taskId,
+      runId,
+      runType,
+      generatedAt: "2026-07-15T21:00:00.000Z",
+      scope,
+      resolvedContextPacks: currentResolved
+    });
+    const preUpgradePacks = currentResolved.filter((pack) => pack.ref.contextPackId !== "corpus-passages.v1");
+    expect(preUpgradePacks).toHaveLength(expectedPreUpgradePackCount);
+    const serialized = JSON.parse(Buffer.from(serializePromptArtifactEnvelope(currentPrompt)).toString("utf8")) as {
+      manifest: Record<string, unknown> & {
+        inputArtifactHash: string;
+        contextPackRefs: readonly { readonly contextPackId: string }[];
+        production: Record<string, unknown> & {
+          evaluatedContextRequirements: readonly { readonly contextPackId: string }[];
+          resolvedPayloadAudits: readonly { readonly contextPackId: string }[];
+        };
+      };
+      text: string;
+      resolvedContextPacks?: readonly { readonly ref: { readonly contextPackId: string } }[];
+    };
+    const { inputArtifactHash: _ignored, ...manifestWithoutHash } = serialized.manifest;
+    const preUpgradeManifestWithoutHash = {
+      ...manifestWithoutHash,
+      contextPackRefs: serialized.manifest.contextPackRefs.filter((ref) => ref.contextPackId !== "corpus-passages.v1"),
+      production: {
+        ...serialized.manifest.production,
+        rendererHash: preUpgradeHash,
+        evaluatedContextRequirements: serialized.manifest.production.evaluatedContextRequirements
+          .filter((req) => req.contextPackId !== "corpus-passages.v1"),
+        resolvedPayloadAudits: serialized.manifest.production.resolvedPayloadAudits
+          .filter((audit) => audit.contextPackId !== "corpus-passages.v1")
+      }
+    };
+    const preUpgradeHashDigest = hashAgentContextPack({
+      manifest: preUpgradeManifestWithoutHash,
+      text: serialized.text
+    });
+    const preUpgradeSerializedPacks = serialized.resolvedContextPacks
+      ?.filter((pack) => pack.ref.contextPackId !== "corpus-passages.v1");
+    const preUpgradeBytes = Buffer.from(stableJson({
+      manifest: {
+        inputArtifactHash: preUpgradeHashDigest,
+        ...preUpgradeManifestWithoutHash
+      },
+      text: serialized.text,
+      ...(preUpgradeSerializedPacks === undefined ? {} : { resolvedContextPacks: preUpgradeSerializedPacks })
+    }), "utf8");
+
+    const parsedPreUpgrade = parsePromptArtifactEnvelope(preUpgradeBytes, {
+      authoritativeResolvedContextPacks: preUpgradePacks
+    });
+    expect(parsedPreUpgrade.manifest.runType).toBe(runType);
+    expect(parsedPreUpgrade.manifest.production?.rendererHash).toBe(preUpgradeHash);
+    expect(parsedPreUpgrade.manifest.contextPackRefs).toHaveLength(expectedPreUpgradePackCount);
+    expect(parsedPreUpgrade.manifest.contextPackRefs.map((ref) => ref.contextPackId)).not.toContain("corpus-passages.v1");
+
+    const authority = createMountedProductionPromptReadbackAuthority({
+      currentMount: () => ({ workspaceId: "ws_readback_test", rootDir: "/workspace", blobRoot: "/workspace/blobs" })
+    });
+    const witness = await issueMountedProductionPromptReadback({
+      serializedEnvelope: preUpgradeBytes,
+      authoritativeResolvedContextPacks: preUpgradePacks,
+      authority,
+      rereadCanonicalBytes: async () => preUpgradeBytes
+    });
+    await expect(consumeMountedProductionPromptReadbackWitness(witness, {
+      workspaceId: "ws_readback_test",
+      taskId,
+      runId,
+      runType,
+      scopeApplicabilityHash: parsedPreUpgrade.manifest.production!.scopeApplicabilityHash,
+      contextPackRefs: parsedPreUpgrade.manifest.contextPackRefs
+    })).rejects.toThrow(/current registered specialist renderer/i);
+
+    expect(() => verifyProductionSpecialistPromptArtifact({
+      taskId,
+      runId,
+      runType,
+      generatedAt: "2026-07-15T21:00:00.000Z",
+      scope,
+      resolvedContextPacks: currentResolved,
+      artifact: parsedPreUpgrade
+    })).toThrow(/renderer hash mismatch/i);
+  });
 });
 
 function rewriteStoredPromptRendererHash(
@@ -439,6 +588,8 @@ function expectedReadback(prompt: Awaited<ReturnType<typeof productionPrompt>>) 
 function fixturePayload(contextPackId: string): AgentContextPackJsonValue {
   switch (contextPackId) {
     case "accepted-graph-projection.v1": return { items: { assertions: [{ assertionId: "assertion_001", evidenceId: "ev_001", safeStatement: "Evidence requires review." }], entities: [], relationships: [] } };
+    case "prr-read-model.v1": return { schemaVersion: "prr-read-model-context.v1", scope: { kind: "prr-request", id: "prr_readback_001" }, lifecycle: { status: "sent", agencyName: "Example Agency", jurisdictionPack: { name: "us-federal-foia", version: "0.1.0" } }, requestStream: { requestCreatedEventId: "evt_prr_created_001", streamHeadEventId: "evt_prr_sent_001", streamHighWaterMark: 2, sourceEventIds: ["evt_prr_created_001", "evt_prr_sent_001"] }, deadline: null, fee: null, narrowing: null, correspondence: { outbound: [], inbound: [] }, production: { batches: [], evidenceIds: ["ev_001"], exemptions: [], denial: null, appeal: null, stalling: { possible: false, confirmed: false, signals: [] }, escalation: null }, diagnostics: [], gates: [], sourceRefs: { correspondence: [], evidence: [] }, omissions: [] };
+    case "jurisdiction-pack-summary.v1": return { schemaVersion: "jurisdiction-pack-summary-context.v1", packName: "us-federal-foia", packVersion: "0.1.0", jurisdiction: "United States Federal", citedRules: [{ id: "rule_foia_001", ruleRef: "jurisdiction-rule:us-federal-foia@0.1.0:rule_foia_001", kind: "deadline", label: "FOIA deadline", citation: "5 USC 552(a)(6)(A)" }], advisoryPosture: { summary: "Advisory only." }, omissions: [] };
     case "evidence-summary.v1": return { items: [{ evidenceId: "ev_001", ingestionEventId: "evt_ingested_001", contentHash: "sha256:1111111111111111111111111111111111111111111111111111111111111111", safeNarrative: "Evidence is available." }] };
     case "timeline-draft-summary.v1": return { items: [], omissions: ["No prior timeline draft is selected."] };
     case "contradiction-candidate-summary.v1": return { items: [], omissions: ["No prior contradiction candidate summary is selected."] };

@@ -11,7 +11,10 @@ import {
   corpusPassagesFromPacks,
   lookupCorpusPassagesContextPackRegistrarEvidence,
   verifyContradictionPassageCitations,
-  type VerifiedContradictionPassageCitation
+  verifyCorpusPassageCitations,
+  type CorpusCitationAudit,
+  type VerifiedContradictionPassageCitation,
+  type VerifiedCorpusPassageCitation
 } from "./investigative-specialist-tools.js";
 import { lookupOperationalContextPackRegistrarEvidence } from "./operational-context-packs.js";
 import { lookupPrrContextPackRegistrarEvidence } from "./prr-context-packs.js";
@@ -85,6 +88,7 @@ export interface SourcedTimelineArtifact {
   }[];
   readonly omissionReasons: readonly string[];
   readonly unresolvedPrompts: readonly string[];
+  readonly citationAudit?: CorpusCitationAudit;
   readonly contextPackRefs: readonly ContextPackRef[];
 }
 
@@ -105,6 +109,7 @@ export interface SourcedTimelineArtifactItem {
   readonly assertions: readonly AssertionCitation[];
   readonly prrEvents: readonly PrrEventCitation[];
   readonly contentHashRefs: readonly ContentHash[];
+  readonly passageCitations?: readonly VerifiedCorpusPassageCitation[];
   readonly uncertainty: {
     readonly categories: readonly string[];
     readonly notes: readonly string[];
@@ -240,7 +245,7 @@ export async function executeSourcedInvestigationWorkflow(
 
   const rawOutput = await input.execution.invoke();
   const artifact = input.runType === "timeline-builder"
-    ? buildTimelineArtifact(input, contextPackRefs, catalog, rawOutput)
+    ? buildTimelineArtifact(input, contextPacks, contextPackRefs, catalog, rawOutput)
     : buildContradictionDossierFromContext({
         runId: input.runId,
         taskId: input.taskId,
@@ -276,6 +281,12 @@ export async function executeSourcedInvestigationWorkflow(
         artifactHash,
         safeSummary: "Local contradiction candidates are advisory and ready for human review."
       });
+  const timelineCitationAudit = artifact.schemaVersion === "sourced-timeline-artifact.v1"
+    ? artifact.citationAudit
+    : undefined;
+  const timelineSummary = timelineCitationAudit === undefined
+    ? "A sourced local timeline is ready for human review."
+    : `A sourced local timeline is ready for human review. Passage citations: ${timelineCitationAudit.citedPassageCount} cited, ${timelineCitationAudit.droppedCitationCount} dropped because the quote or passage did not match.`;
   const contradictionCitationAudit = artifact.schemaVersion === "contradiction-candidate-dossier.v1"
     ? artifact.citationAudit
     : undefined;
@@ -285,7 +296,7 @@ export async function executeSourcedInvestigationWorkflow(
   const handoffMaterial = buildSpecialistHandoffMaterial({
     status: "ready-for-review",
     safeSummary: input.runType === "timeline-builder"
-      ? "A sourced local timeline is ready for human review."
+      ? timelineSummary
       : contradictionSummary,
     ...(input.investigationId === undefined ? {} : { investigationId: input.investigationId }),
     contextPackRefs,
@@ -498,10 +509,15 @@ function buildSourceCatalog(contextPacks: readonly VerifiedResolvedContextPack[]
 
 function buildTimelineArtifact(
   input: ExecuteSourcedInvestigationWorkflowInput,
+  contextPacks: readonly VerifiedResolvedContextPack[],
   contextPackRefs: readonly ContextPackRef[],
   catalog: SourceCatalog,
   rawOutput: unknown
 ): SourcedTimelineArtifact {
+  const corpus = corpusPassagesFromPacks(contextPacks);
+  const offeredPassageCount = corpus?.status === "bound" ? corpus.passages.length : 0;
+  let citedPassageCount = 0;
+  let droppedCitationCount = 0;
   const envelope = validateProductionSpecialistProviderOutput({ runType: "timeline-builder", value: rawOutput });
   if (envelope.runType !== "timeline-builder") throw new Error("Timeline output type is invalid.");
   const output: TimelineBuilderSourcedTimelineOutput = envelope.value;
@@ -543,6 +559,19 @@ function buildTimelineArtifact(
     for (const ref of item.uncertaintySourceRefs) {
       if (!citedRefs.has(ref)) throw new Error("Timeline uncertainty source ref is not an exact item citation.");
     }
+    const allowedEvidence = new Map<string, ContentHash>([
+      ...evidence.map((citation) => [citation.evidenceId, citation.contentHash] as const),
+      ...(rangeEndpoints
+        ? [
+            [rangeEndpoints.start.evidenceId, rangeEndpoints.start.contentHash] as const,
+            [rangeEndpoints.end.evidenceId, rangeEndpoints.end.contentHash] as const
+          ]
+        : []),
+      ...assertions.map((citation) => [citation.evidenceId, citation.evidenceContentHash] as const)
+    ]);
+    const verifiedCitations = verifyCorpusPassageCitations(item.passageCitations, corpus, allowedEvidence);
+    citedPassageCount += verifiedCitations.citations.length;
+    droppedCitationCount += verifiedCitations.droppedCitationCount;
     return deepFreeze({
       itemId: item.itemId,
       ...(item.date === undefined ? {} : { date: item.date }),
@@ -554,6 +583,7 @@ function buildTimelineArtifact(
       assertions,
       prrEvents,
       contentHashRefs: expectedHashes,
+      ...(verifiedCitations.citations.length === 0 ? {} : { passageCitations: verifiedCitations.citations }),
       uncertainty: {
         categories: [...item.uncertaintyCategories],
         notes: [...item.uncertaintyNotes],
@@ -590,6 +620,13 @@ function buildTimelineArtifact(
       "Timeline selected evidence coverage must cite or explicitly omit every selected evidence ID exactly once."
     );
   }
+  const citationAudit = corpus?.status !== "bound" && offeredPassageCount === 0 && droppedCitationCount === 0
+    ? undefined
+    : Object.freeze({
+        offeredPassageCount,
+        citedPassageCount,
+        droppedCitationCount
+      });
   return deepFreeze({
     schemaVersion: "sourced-timeline-artifact.v1",
     runId: input.runId,
@@ -604,6 +641,7 @@ function buildTimelineArtifact(
     omittedSources,
     omissionReasons: [...output.omissionReasons],
     unresolvedPrompts: [...output.unresolvedPrompts],
+    ...(citationAudit === undefined ? {} : { citationAudit }),
     contextPackRefs
   }) as SourcedTimelineArtifact;
 }

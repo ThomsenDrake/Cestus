@@ -1089,7 +1089,7 @@ describe("Phase 1 C6a local-runtime scale caps & accepted graph projection", () 
     }
   });
 
-  it("caps accepted-graph-projection.v1 to the run-type 16 KiB rendered section limit on timeline-builder and keeps relationship endpoints together", async () => {
+  it("caps accepted-graph-projection.v1 to the run-type 32 KiB rendered section limit on timeline-builder and keeps relationship endpoints together", async () => {
     const workspaceRoot = mkdtempSync(join(tmpdir(), "cestus-c6a-16k-timeline-"));
     tempDirs.push(workspaceRoot);
     const workspaceId = "ws_c6a_16k_timeline";
@@ -1204,7 +1204,7 @@ describe("Phase 1 C6a local-runtime scale caps & accepted graph projection", () 
       payload: investigationVocabulary
     });
 
-    for (let i = 0; i < 16; i += 1) {
+    for (let i = 0; i < 36; i += 1) {
       const idx = String(i).padStart(2, "0");
       const assertionId = `as_16k_entity_${idx}`;
       const mentionId = `m_16k_entity_${idx}`;

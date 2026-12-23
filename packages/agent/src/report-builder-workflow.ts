@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { KnowledgeEvent, KnowledgeEventOf } from "../../ontology/src/contracts.js";
 import { buildGraphProjection, type KnowledgeGraphProjection } from "../../ontology/src/graph-projection.js";
+import { modelInputWithheldEvidenceIds } from "../../ontology/src/model-input-restriction.js";
 import {
   buildGovernanceExportPreview,
   governanceExportApprovalIds,
@@ -11,6 +12,12 @@ import {
   type GovernanceExportPreviewDto
 } from "../../ontology/src/governance-export-preview.js";
 import type { ContextPackRef } from "./context-packs.js";
+import {
+  verifyCorpusPassageCitations,
+  type CorpusCitationAudit,
+  type CorpusPassagesPayload,
+  type VerifiedCorpusPassageCitation
+} from "./investigative-specialist-tools.js";
 import {
   buildSpecialistHandoffMaterial,
   canonicalSpecialistHandoffJson,
@@ -72,6 +79,13 @@ export interface AssembleLocalReportPacketInput {
   readonly passages: readonly ReportPassageInput[];
   readonly uncertaintyNotes: readonly ReportUncertaintyNoteInput[];
   readonly contradictionCandidates: readonly ReportContradictionCandidateInput[];
+  readonly corpusPassages?: CorpusPassagesPayload | undefined;
+  readonly corpusPassageCitations?: readonly {
+    readonly passageId: string;
+    readonly quote: string;
+    readonly startUtf16?: number | undefined;
+  }[] | undefined;
+  readonly withheldEvidenceIds?: ReadonlySet<string> | undefined;
 }
 
 export interface ReportCitationMapEntry {
@@ -130,6 +144,8 @@ export interface LocalReportPacket {
   }[];
   readonly publicSafePreview: GovernanceExportPreviewDto;
   readonly sensitiveOptInRequirements: readonly ReportSensitiveOptInRequirement[];
+  readonly passageCitations?: readonly VerifiedCorpusPassageCitation[];
+  readonly citationAudit?: CorpusCitationAudit;
 }
 
 export interface AgentReportPublicSafePreviewDto {
@@ -241,7 +257,20 @@ const packetSchema = z.object({
     approvalIds: z.array(approvalId).min(1)
   }).strict()),
   publicSafePreview: governancePreviewSchema,
-  sensitiveOptInRequirements: z.array(sensitiveRequirementSchema)
+  sensitiveOptInRequirements: z.array(sensitiveRequirementSchema),
+  passageCitations: z.array(z.object({
+    passageId: z.string().min(1).max(200),
+    evidenceId,
+    contentHash,
+    quote: z.string().min(1).max(2_000),
+    startUtf16: z.number().int().nonnegative(),
+    endUtf16: z.number().int().positive()
+  }).strict()).optional(),
+  citationAudit: z.object({
+    offeredPassageCount: z.number().int().nonnegative(),
+    citedPassageCount: z.number().int().nonnegative(),
+    droppedCitationCount: z.number().int().nonnegative()
+  }).strict().optional()
 }).strict();
 
 export function assembleLocalReportPacket(input: AssembleLocalReportPacketInput): LocalReportPacket {
@@ -373,6 +402,31 @@ export function assembleLocalReportPacket(input: AssembleLocalReportPacketInput)
         approvalId: approval.approvalId
       }))
   );
+  const ledgerWithheld = modelInputWithheldEvidenceIds(input.governanceEvents, requestedEvidenceIds);
+  const allowedCorpusEvidence = new Map<string, ContentHash>();
+  for (const reqEvidenceId of requestedEvidenceIds) {
+    if (ledgerWithheld.has(reqEvidenceId) || input.withheldEvidenceIds?.has(reqEvidenceId) === true) continue;
+    const ingestedMatches = input.governanceEvents.filter((event): event is KnowledgeEventOf<"evidence.ingested"> =>
+      event.type === "evidence.ingested" && event.payload.evidenceId === reqEvidenceId
+    );
+    if (ingestedMatches.length === 1 && /^sha256:[a-f0-9]{64}$/.test(ingestedMatches[0]!.payload.contentHash)) {
+      allowedCorpusEvidence.set(reqEvidenceId, ingestedMatches[0]!.payload.contentHash as ContentHash);
+    }
+  }
+  const verifiedCitations = verifyCorpusPassageCitations(
+    input.corpusPassageCitations ?? [],
+    input.corpusPassages,
+    allowedCorpusEvidence
+  );
+  const offeredPassageCount = input.corpusPassages?.status === "bound" ? input.corpusPassages.passages.length : 0;
+  const citationAudit: CorpusCitationAudit | undefined =
+    input.corpusPassages?.status !== "bound" && offeredPassageCount === 0 && verifiedCitations.droppedCitationCount === 0
+      ? undefined
+      : Object.freeze({
+          offeredPassageCount,
+          citedPassageCount: verifiedCitations.citations.length,
+          droppedCitationCount: verifiedCitations.droppedCitationCount
+        });
   const packet = {
     schemaVersion: "local-report-packet.v1" as const,
     runId: input.runId,
@@ -404,7 +458,9 @@ export function assembleLocalReportPacket(input: AssembleLocalReportPacketInput)
     riskNotes: Object.freeze(riskNotes),
     excludedEvidenceList: Object.freeze(excludedEvidenceList),
     publicSafePreview,
-    sensitiveOptInRequirements: Object.freeze(sensitiveOptInRequirements)
+    sensitiveOptInRequirements: Object.freeze(sensitiveOptInRequirements),
+    ...(verifiedCitations.citations.length === 0 ? {} : { passageCitations: verifiedCitations.citations }),
+    ...(citationAudit === undefined ? {} : { citationAudit })
   };
   return parseLocalReportPacket(packet);
 }
@@ -482,9 +538,12 @@ export async function executeLocalReportBuilderWorkflow(
       reason: `Sensitive evidence remains excluded pending ${packet.sensitiveOptInRequirements.map((item) => item.approvalId).join(", ")}.`
     }]
   ];
+  const reportSummary = packet.citationAudit === undefined
+    ? "A citation-complete local report packet and public-safe preview are ready for human review."
+    : `A citation-complete local report packet and public-safe preview are ready for human review. Passage citations: ${packet.citationAudit.citedPassageCount} cited, ${packet.citationAudit.droppedCitationCount} dropped because the quote or passage did not match.`;
   const handoffMaterial = buildSpecialistHandoffMaterial({
     status: "ready-for-review",
-    safeSummary: "A citation-complete local report packet and public-safe preview are ready for human review.",
+    safeSummary: reportSummary,
     contextPackRefs: input.contextPackRefs,
     ...(input.promptArtifactHash === undefined ? {} : { promptArtifactHash: input.promptArtifactHash }),
     outputArtifacts,
@@ -681,7 +740,8 @@ function collectNarrativeText(packet: z.infer<typeof packetSchema>): string[] {
   return [
     ...packet.outline.map((item) => item.title),
     ...packet.draftSections.flatMap((section) => [section.title, ...section.passages.map((passage) => passage.text)]),
-    ...packet.riskNotes.flatMap((note) => [note.summary, ...(note.caveat === undefined ? [] : [note.caveat])])
+    ...packet.riskNotes.flatMap((note) => [note.summary, ...(note.caveat === undefined ? [] : [note.caveat])]),
+    ...(packet.passageCitations ?? []).flatMap((citation) => [citation.passageId, citation.quote])
   ];
 }
 

@@ -767,6 +767,24 @@ const normalizedDate = safeText("timeline date").superRefine((value, ctx) => {
   }
 });
 
+const corpusPassageCitationsSchema = (label: string) => z.array(z.object({
+  passageId: z.string().min(1).max(200).superRefine((value, ctx) => {
+    try {
+      assertAgentSecretSafeText(value, `${label} identifier`);
+    } catch {
+      ctx.addIssue({ code: "custom", message: `${label} identifier must be secret-safe` });
+    }
+  }),
+  quote: z.string().min(1).max(2_000).superRefine((value, ctx) => {
+    try {
+      assertAgentSecretSafeText(value, `${label} quote`);
+    } catch {
+      ctx.addIssue({ code: "custom", message: `${label} quote must be secret-safe` });
+    }
+  }),
+  startUtf16: z.number().int().nonnegative().optional()
+}).strict()).max(16).default([]);
+
 const prrNegotiationReviewOutputSchema = z.object({
   draftSummary: investigativeText("PRR negotiation draft summary"),
   requestFollowUpApproval: z.boolean(),
@@ -811,7 +829,8 @@ const prrNegotiationReviewOutputSchema = z.object({
     officeId: id("office_"),
     name: investigativeText("oversight office name"),
     contactByAgent: z.literal(false)
-  }).strict()).max(12).default([])
+  }).strict()).max(12).default([]),
+  passageCitations: corpusPassageCitationsSchema("PRR negotiation passage")
 }).strict();
 
 const evidenceTriageClassifyOutputSchema = z.object({
@@ -841,7 +860,8 @@ const timelineBuilderSourcedTimelineOutputSchema = z.object({
     contentHashRefs: z.array(hash).min(1).max(24), summary: shortSafeText("timeline item summary"),
     uncertaintyCategories: z.array(z.enum(["date-uncertain", "source-conflict", "incomplete-source", "inference-required"])).max(8),
     uncertaintyNotes: z.array(shortSafeText("timeline uncertainty note")).max(12),
-    uncertaintySourceRefs: z.array(ref).max(24)
+    uncertaintySourceRefs: z.array(ref).max(24),
+    passageCitations: corpusPassageCitationsSchema("timeline passage")
   }).strict().superRefine((value, ctx) => {
     checkSourcedNarrative(value.summary, "timeline item summary", ctx, ["summary"], value.assertionRefs);
     value.uncertaintyNotes.forEach((text, index) =>
@@ -883,23 +903,7 @@ const contradictionFinderCandidatesOutputSchema = z.object({
     uncertaintyRefs: z.array(ref).max(24), alternativeExplanations: z.array(shortSafeText("alternative explanation")).min(1).max(12),
     requestedFollowupEvidence: z.array(shortSafeText("requested follow-up evidence")).min(1).max(24),
     requiredReviewerAction: z.enum(["review", "request-evidence", "request-claim-link-review"]),
-    passageCitations: z.array(z.object({
-      passageId: z.string().min(1).max(200).superRefine((value, ctx) => {
-        try {
-          assertAgentSecretSafeText(value, "contradiction passage identifier");
-        } catch {
-          ctx.addIssue({ code: "custom", message: "contradiction passage identifier must be secret-safe" });
-        }
-      }),
-      quote: z.string().min(1).max(2_000).superRefine((value, ctx) => {
-        try {
-          assertAgentSecretSafeText(value, "contradiction passage quote");
-        } catch {
-          ctx.addIssue({ code: "custom", message: "contradiction passage quote must be secret-safe" });
-        }
-      }),
-      startUtf16: z.number().int().nonnegative().optional()
-    }).strict()).max(16).default([])
+    passageCitations: corpusPassageCitationsSchema("contradiction passage")
   }).strict().superRefine((value, ctx) => {
     checkSourcedNarrative(value.rationale, "contradiction rationale", ctx, ["rationale"], value.assertionIds);
     checkSourcedNarrative(value.confidenceCaveat, "contradiction confidence caveat", ctx, ["confidenceCaveat"], value.assertionIds);
@@ -957,7 +961,8 @@ const investigationPlannerNextStepsOutputSchema = z.object({
 
 const reportBuilderPacketDraftOutputSchema = z.object({
   reportPacketId: id("packet_"), outlineRefs: z.array(ref).max(24), draftSectionRefs: z.array(ref).max(48), citationMapRefs: z.array(ref).max(24), includedEvidenceIds: z.array(id("ev_")).max(200), excludedEvidenceIds: z.array(id("ev_")).max(200),
-  governancePolicyRefs: z.array(ref).max(24), sensitiveOptInRequirements: z.array(shortSafeText("sensitive opt-in requirement")).max(24), legalReviewFlags: z.array(shortSafeText("legal review flag")).max(24), exportPublicationApprovalRefs: z.array(ref).max(24), packetSummary: shortSafeText("report packet summary")
+  governancePolicyRefs: z.array(ref).max(24), sensitiveOptInRequirements: z.array(shortSafeText("sensitive opt-in requirement")).max(24), legalReviewFlags: z.array(shortSafeText("legal review flag")).max(24), exportPublicationApprovalRefs: z.array(ref).max(24), packetSummary: shortSafeText("report packet summary"),
+  passageCitations: corpusPassageCitationsSchema("report passage")
 }).strict();
 
 export type PrrNegotiationReviewOutput = z.infer<typeof prrNegotiationReviewOutputSchema>;

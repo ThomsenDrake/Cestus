@@ -76,7 +76,9 @@ export async function prepareSpecialistPrompt(
       })
     });
   }
-  if (entry.kind === "investigation-planner") registerCorpusPassagesContextPack(registry, { generatedAt });
+  if (entry.kind === "investigation-planner" || entry.kind === "prr-negotiation" || entry.kind === "report-builder") {
+    registerCorpusPassagesContextPack(registry, { generatedAt });
+  }
   const requirements = productionSpecialistPromptRegistrationFor(runType).contextRequirements
     .filter((requirement) => requirement.requirementMode === "always" || associated !== undefined);
   const resolvedContextPacks = await Promise.all(requirements.map((requirement) => registry.buildResolved(requirement.contextPackId)));

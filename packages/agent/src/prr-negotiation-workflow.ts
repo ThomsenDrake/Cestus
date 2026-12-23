@@ -16,10 +16,13 @@ import {
   assertSpecialistHandoffGates,
   bindCorpusRead,
   bindDeterministicFeeAudit,
+  corpusPassagesFromPacks,
   corpusTermsFromPacks,
   jurisdictionPackName,
   residentStatutoryReview,
   specialistOutputCrossContaminated,
+  verifyCorpusPassageCitations,
+  type CorpusCitationAudit,
   type CorpusReadBinding
 } from "./investigative-specialist-tools.js";
 import { createAgentToolGateway } from "./tool-gateway.js";
@@ -151,6 +154,18 @@ export async function runPrrNegotiationWorkflow(
     return await failedModelOutputResult(input, prepared, invocation.eventIds);
   }
   const feeBinding = bindDeterministicFeeAudit(resolvedPacks);
+  const corpus = corpusPassagesFromPacks(resolvedPacks);
+  const allowedEvidence = prrEvidenceContentHashes(resolvedPacks);
+  const verifiedCitations = verifyCorpusPassageCitations(output.passageCitations, corpus, allowedEvidence);
+  const offeredPassageCount = corpus?.status === "bound" ? corpus.passages.length : 0;
+  const citationAudit: CorpusCitationAudit | undefined =
+    corpus?.status !== "bound" && offeredPassageCount === 0 && verifiedCitations.droppedCitationCount === 0
+      ? undefined
+      : Object.freeze({
+          offeredPassageCount,
+          citedPassageCount: verifiedCitations.citations.length,
+          droppedCitationCount: verifiedCitations.droppedCitationCount
+        });
   const draftPayload = {
     schemaVersion: "prr-negotiation-handoff.v1",
     artifactKind: "correspondence-draft-artifact",
@@ -180,6 +195,8 @@ export async function runPrrNegotiationWorkflow(
     ...(output.impasse ? { impasse: true } : {}),
     ...(output.enforcementOptions.length === 0 ? {} : { enforcementOptions: output.enforcementOptions.map((option) => ({ ...option })) }),
     ...(output.oversightOffices.length === 0 ? {} : { oversightOffices: output.oversightOffices.map((office) => ({ ...office })) }),
+    ...(verifiedCitations.citations.length === 0 ? {} : { passageCitations: verifiedCitations.citations }),
+    ...(citationAudit === undefined ? {} : { citationAudit }),
     corpusRead: { harnessToolId: corpusRead.harnessToolId, helixReportHitCount: corpusRead.helixReportHitCount }
   };
   let draftArtifact: Awaited<ReturnType<typeof writeSpecialistDerivativeArtifact>>;
@@ -227,7 +244,7 @@ export async function runPrrNegotiationWorkflow(
     blockedGates: statutory.blockedGates
   });
   if (approval !== undefined) {
-    const handoff = waitingForApprovalPrrHandoff(input, prepared, outputArtifacts, toolRequestId);
+    const handoff = waitingForApprovalPrrHandoff(input, prepared, outputArtifacts, toolRequestId, citationAudit);
     assertSpecialistHandoffGates(handoff);
     return Object.freeze({
       handoff,
@@ -248,7 +265,8 @@ export async function runPrrNegotiationWorkflow(
       {
         sourceEventIds: [draftStep.id, ...invocation.eventIds],
         relatedEventIds: [...invocation.eventIds, draftStep.id]
-      }
+      },
+      citationAudit
     ));
   } catch {
     return await failedDraftHandoffStorageResult(input, prepared, [
@@ -536,6 +554,24 @@ function prrNegotiationDraftOutputArtifacts(
   }]);
 }
 
+function prrEvidenceContentHashes(
+  resolvedPacks: readonly { readonly ref: { readonly contextPackId: string }; readonly payload: unknown }[]
+): ReadonlyMap<string, `sha256:${string}`> {
+  const evidencePack = resolvedPacks.find((pack) => pack.ref.contextPackId === "evidence-summary.v1");
+  const payload = prrContextRecord(evidencePack?.payload);
+  const items = Array.isArray(payload?.items) ? payload.items : [];
+  const hashes = new Map<string, `sha256:${string}`>();
+  for (const entry of items) {
+    const row = prrContextRecord(entry);
+    const evidenceId = row?.evidenceId;
+    const contentHash = row?.contentHash;
+    if (typeof evidenceId === "string" && typeof contentHash === "string" && /^sha256:[a-f0-9]{64}$/.test(contentHash)) {
+      hashes.set(evidenceId, contentHash as `sha256:${string}`);
+    }
+  }
+  return hashes;
+}
+
 function readyForReviewPrrHandoffMaterial(
   input: RunPrrNegotiationWorkflowInput,
   prepared: Awaited<ReturnType<typeof prepareSpecialistRun>>,
@@ -543,11 +579,15 @@ function readyForReviewPrrHandoffMaterial(
   refs: {
     readonly sourceEventIds: readonly string[];
     readonly relatedEventIds: readonly string[];
-  }
+  },
+  citationAudit?: CorpusCitationAudit
 ) {
+  const safeSummary = citationAudit === undefined
+    ? "PRR negotiation advisory artifact is ready for human review."
+    : `PRR negotiation advisory artifact is ready for human review. Passage citations: ${citationAudit.citedPassageCount} cited, ${citationAudit.droppedCitationCount} dropped because the quote or passage did not match.`;
   const material = {
     status: "ready-for-review" as const,
-    safeSummary: "PRR negotiation advisory artifact is ready for human review.",
+    safeSummary,
     nextSafeActions: [{
       actionId: `action_${input.runId}_review`,
       label: "Review the PRR correspondence draft",
@@ -575,8 +615,12 @@ function waitingForApprovalPrrHandoff(
   input: RunPrrNegotiationWorkflowInput,
   prepared: Awaited<ReturnType<typeof prepareSpecialistRun>>,
   outputArtifacts: readonly SpecialistOutputArtifactRef[],
-  toolRequestId: string
+  toolRequestId: string,
+  citationAudit?: CorpusCitationAudit
 ): LegacySpecialistWorkflowHandoffDto {
+  const safeSummary = citationAudit === undefined
+    ? "PRR negotiation advisory artifact is ready for review and domain-supplied follow-up approval."
+    : `PRR negotiation advisory artifact is ready for review and domain-supplied follow-up approval. Passage citations: ${citationAudit.citedPassageCount} cited, ${citationAudit.droppedCitationCount} dropped because the quote or passage did not match.`;
   return parseLegacySpecialistWorkflowHandoff({
     schemaVersion: "agent-specialist-handoff.v1",
     runType: "prr-negotiation",
@@ -585,7 +629,7 @@ function waitingForApprovalPrrHandoff(
     residentAgentId: "agent_default",
     generatedAt: input.now(),
     status: "waiting-for-approval",
-    safeSummary: "PRR negotiation advisory artifact is ready for review and domain-supplied follow-up approval.",
+    safeSummary,
     contextPackRefs: prepared.contextPackRefs,
     promptArtifactHash: prepared.promptArtifact.manifest.inputArtifactHash,
     outputArtifacts,
