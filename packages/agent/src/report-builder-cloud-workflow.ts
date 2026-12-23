@@ -175,17 +175,18 @@ export async function runReportBuilderWorkflow(
   try {
     verifyReportModelEvidenceGrounding(checked.output, input.packetInput, input.withheldEvidenceIds);
     const existingNoteIds = new Set(input.packetInput.uncertaintyNotes.map((note) => note.noteId));
+    const includedNoteSourceRefs = Object.freeze([...checked.output.includedEvidenceIds].sort());
     const cloudUncertaintyNotes = [
       ...input.packetInput.uncertaintyNotes,
       Object.freeze({
         noteId: uniqueNoteId("note_cloud_report_summary", existingNoteIds),
         summary: checked.output.packetSummary,
-        sourceRefs: Object.freeze([])
+        sourceRefs: includedNoteSourceRefs
       }),
       ...checked.output.legalReviewFlags.map((flag, index) => Object.freeze({
         noteId: uniqueNoteId(`note_cloud_legal_review_${index + 1}`, existingNoteIds),
         summary: flag,
-        sourceRefs: Object.freeze([])
+        sourceRefs: includedNoteSourceRefs
       }))
     ];
     packet = assembleLocalReportPacket({
@@ -195,6 +196,7 @@ export async function runReportBuilderWorkflow(
       uncertaintyNotes: Object.freeze(cloudUncertaintyNotes),
       corpusPassages: corpus,
       corpusPassageCitations: checked.output.passageCitations,
+      allowedCitationEvidenceIds: new Set(checked.output.includedEvidenceIds),
       ...(input.withheldEvidenceIds === undefined ? {} : { withheldEvidenceIds: input.withheldEvidenceIds })
     });
   } catch {

@@ -477,8 +477,12 @@ async function runMountedTimelineOrReportCloudTask<
     const outputInvalid = !providerFailed && events.some((event) =>
       event.type === "agent.specialist-run.failed" && event.payload.runId === input.runId &&
       event.payload.category === "model-output-invalid");
+    const durableOutputPersisted = !providerFailed && !outputInvalid && events.some((event) =>
+      event.type === "agent.specialist-run.step.recorded" &&
+      event.payload.runId === input.runId &&
+      event.payload.stepKind === "final-output");
     const handoffRecorded = !providerFailed && !outputInvalid &&
-      deps.hasRecordedHandoff(events, input.taskId, input.runId);
+      (deps.hasRecordedHandoff(events, input.taskId, input.runId) || durableOutputPersisted);
     const repairAttempted = events.some((event) =>
       event.type === "agent.model-invocation.requested" && event.payload.runId === input.runId &&
       event.payload.invocationId.endsWith("_repair"));
@@ -746,9 +750,11 @@ async function runMountedTimelineOrReportCloudTask<
         }
       }).dispatch({ dispatch, retryGeneration, handoff: issued }).catch(cloudFailure);
 
-  await authority.revalidate();
+  await authority.revalidate().catch(cloudFailure);
   if (mounted.result.handoff.status !== "ready-for-review" || mounted.authorityConsumption === undefined) {
-    throw deps.mountedConflict(`Mounted ${label} did not produce and consume an exact reviewable handoff.`);
+    await cloudFailure(
+      deps.mountedConflict(`Mounted ${label} did not produce and consume an exact reviewable handoff.`)
+    );
   }
   const replay = await authority.withHandoffReadSnapshot({}, async (reader) =>
     await buildSpecialistHandoffProjection({

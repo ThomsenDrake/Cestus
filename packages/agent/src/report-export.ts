@@ -94,7 +94,10 @@ export function evaluateReportExport(input: {
   const packet = parseLocalReportPacket(input.packet);
   const packetHash = hashReportPacket(packet);
   const sources = resolveReportSources(packet, input.events);
-  const evidenceIds = sources.ok ? sources.evidenceIds : citedEvidenceIds(packet);
+  const evidenceIds = unique([
+    ...(sources.ok ? sources.evidenceIds : citedEvidenceIds(packet)),
+    ...riskNoteEvidenceIds(packet)
+  ]).sort();
   const contentReasons = [
     ...(sources.ok ? [] : sources.reasons),
     ...governanceReasons(input.events, input.checklist, evidenceIds)
@@ -352,7 +355,7 @@ function checklistReasonsFor(
   if (checklist.packetHash !== packetHash || checklist.redactionAttested !== true || checklist.publicationApproved !== true) {
     reasons.push("The checklist does not match this report packet.");
   }
-  const cited = citedEvidenceIds(packet);
+  const cited = unique([...citedEvidenceIds(packet), ...riskNoteEvidenceIds(packet)]).sort();
   if (!sameStrings(cited, checklist.includedEvidenceIds)) {
     reasons.push("The checklist does not match this report packet.");
   }
@@ -472,6 +475,12 @@ function htmlNotes(title: string, notes: LocalReportPacket["riskNotes"]): string
 
 function citedEvidenceIds(packet: LocalReportPacket): string[] {
   return unique(packet.citationMap.flatMap((entry) => entry.evidenceCitations.map((item) => item.evidenceId))).sort();
+}
+
+function riskNoteEvidenceIds(packet: LocalReportPacket): string[] {
+  return unique(packet.riskNotes.flatMap((note) =>
+    note.sourceRefs.filter((ref) => /^ev_[a-zA-Z0-9_-]+$/.test(ref))
+  )).sort();
 }
 
 function outputIsSecretSafe(value: string): boolean {

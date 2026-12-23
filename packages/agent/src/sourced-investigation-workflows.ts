@@ -720,6 +720,7 @@ export function buildTimelineArtifactFromContext(
   const omittedEvidenceIds = output.omittedSources.map((omission) => omission.sourceRef);
   const endpointEvidenceIds = items.flatMap(item => item.rangeEndpoints
     ? [item.rangeEndpoints.start.evidenceId, item.rangeEndpoints.end.evidenceId] : []);
+  const assertionEvidenceIds = items.flatMap((item) => item.assertions.map((assertion) => assertion.evidenceId));
   const citedCounts = new Map<string, number>();
   for (const evidenceId of directEvidenceCitations) {
     citedCounts.set(evidenceId, (citedCounts.get(evidenceId) ?? 0) + 1);
@@ -731,7 +732,7 @@ export function buildTimelineArtifactFromContext(
   const allOmittedSources = [...omittedSources];
   const omissionReasons = [...output.omissionReasons];
   if (input.fillUncitedEvidenceAsOmitted === true) {
-    const citedSet = new Set<string>([...citedCounts.keys(), ...endpointEvidenceIds]);
+    const citedSet = new Set<string>([...citedCounts.keys(), ...endpointEvidenceIds, ...assertionEvidenceIds]);
     const missing = selectedEvidenceIds
       .filter((evidenceId) => !citedSet.has(evidenceId) && !omittedCounts.has(evidenceId))
       .sort((left, right) => left.localeCompare(right));
@@ -751,8 +752,8 @@ export function buildTimelineArtifactFromContext(
   if (
     (input.allowMultipleCitationsPerEvidence !== true && [...citedCounts.values()].some((count) => count !== 1)) ||
     [...omittedCounts.values()].some((count) => count !== 1) ||
-    [...citedCounts.keys(), ...endpointEvidenceIds].some((evidenceId) => omittedCounts.has(evidenceId)) ||
-    !sameStringSet([...new Set([...citedCounts.keys(), ...endpointEvidenceIds, ...omittedCounts.keys()])], selectedEvidenceIds)
+    [...citedCounts.keys(), ...endpointEvidenceIds, ...assertionEvidenceIds].some((evidenceId) => omittedCounts.has(evidenceId)) ||
+    !sameStringSet([...new Set([...citedCounts.keys(), ...endpointEvidenceIds, ...assertionEvidenceIds, ...omittedCounts.keys()])], selectedEvidenceIds)
   ) {
     throw new Error(
       "Timeline selected evidence coverage must cite or explicitly omit every selected evidence ID exactly once."

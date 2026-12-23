@@ -9,6 +9,9 @@ import {
   InMemoryHelixGraphTransport,
   WATERMARK_NODE_LABEL
 } from "../../helix-contrib/src/index.js";
+import { buildAgentProjection } from "../../agent/src/projection.js";
+import type { LocalReportPacket } from "../../agent/src/report-builder-workflow.js";
+import { evaluateReportExport } from "../../agent/src/report-export.js";
 import { createAgentRuntime } from "../../agent/src/runtime.js";
 import { FileBlobStore } from "../../ontology/src/blob-store.js";
 import type { KnowledgeEventOf } from "../../ontology/src/contracts.js";
@@ -997,6 +1000,49 @@ describe("mounted timeline-builder and report-builder cloud + cold-start workflo
       omittedSources: readonly { sourceRef: string }[];
     };
     expect(cloudTimeline.omittedSources).toHaveLength(35);
+
+    fixture.advanceClock(360_000);
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({
+      choices: [{
+        message: {
+          role: "assistant",
+          content: JSON.stringify({
+            reportPacketId: "packet_foia_35_after_empty_tb",
+            outlineRefs: ["section_summary"],
+            draftSectionRefs: ["section_summary"],
+            citationMapRefs: ["citation_map_01"],
+            includedEvidenceIds: ["ev_foia_01"],
+            excludedEvidenceIds: [],
+            governancePolicyRefs: ["policy_default"],
+            sensitiveOptInRequirements: [],
+            legalReviewFlags: [],
+            exportPublicationApprovalRefs: ["approval_export_01"],
+            packetSummary: "Draft report packet following an empty 35-document timeline.",
+            passageCitations: []
+          })
+        }
+      }],
+      usage: { prompt_tokens: 600, completion_tokens: 80 }
+    }), { status: 200 })));
+
+    await fixture.createTask("task_rb_35_after_empty_tb", "Report over 35 docs after empty timeline");
+    const reportAfter35Empty = await handleAgentHttpRoute({
+      request: {
+        method: "POST",
+        url: "/api/agent/tasks/task_rb_35_after_empty_tb/sourced-investigation",
+        body: JSON.stringify({
+          runId: "run_rb_35_after_empty_tb",
+          runType: "report-builder",
+          investigationId: "inv_foia_35_cloud",
+          evidenceIds: fixture.selectedEvidenceIds
+        })
+      },
+      handle: fixture.handle,
+      actor: fixture.operator,
+      now: fixture.now,
+      supervision: fixture.supervision
+    });
+    expect(reportAfter35Empty?.status, reportAfter35Empty?.body).toBe(200);
   }, 30_000);
 
   it("fails closed with HTTP 409 model-output-invalid when cloud timeline-builder or report-builder attempts to include governance-withheld evidence", async () => {
@@ -1051,6 +1097,13 @@ describe("mounted timeline-builder and report-builder cloud + cold-start workflo
     expect(tbRes?.status).toBe(409);
     expect(JSON.parse(tbRes!.body).diagnostic.category).toBe("model-output-invalid");
 
+    const eventsAfterTbFail = await fixture.handle.ledger.readAll();
+    const projAfterTbFail = buildAgentProjection(eventsAfterTbFail);
+    expect(projAfterTbFail.tasks.get("task_tb_withheld_reject")?.status).toBe("failed");
+    expect(eventsAfterTbFail.some((event) =>
+      event.type === "agent.task.orchestration.failed" && event.payload.taskId === "task_tb_withheld_reject"
+    )).toBe(true);
+
     fixture.advanceClock(360_000);
     vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({
       choices: [{
@@ -1093,5 +1146,249 @@ describe("mounted timeline-builder and report-builder cloud + cold-start workflo
     });
     expect(rbRes?.status).toBe(409);
     expect(JSON.parse(rbRes!.body).diagnostic.category).toBe("model-output-invalid");
+
+    const eventsAfterRbFail = await fixture.handle.ledger.readAll();
+    const projAfterRbFail = buildAgentProjection(eventsAfterRbFail);
+    expect(projAfterRbFail.tasks.get("task_rb_withheld_reject")?.status).toBe("failed");
+    expect(eventsAfterRbFail.some((event) =>
+      event.type === "agent.task.orchestration.failed" && event.payload.taskId === "task_rb_withheld_reject"
+    )).toBe(true);
   }, 15_000);
+
+  it("handles assertion-only timeline citations cleanly, drops excluded-evidence quotes, blocks restricted risk-note exports, and withholds post-quarantine prior timeline items", async () => {
+    vi.stubEnv("CESTUS_AGENT_MISTRAL_MODEL", "mistral-5-flash");
+    vi.stubEnv("CESTUS_AGENT_MISTRAL_API_KEY", "disposable-roundtrip-key");
+    const fixture = await createFoiaCorpusFixture({ docCount: 3, includeWithheldDocs: false });
+
+    const ev01Hash = fixture.evidenceHashes.get("ev_foia_01")!;
+    const ingestedEv01 = (await fixture.handle.ledger.readAll()).find(
+      (event): event is KnowledgeEventOf<"evidence.ingested"> =>
+        event.type === "evidence.ingested" && event.payload.evidenceId === "ev_foia_01"
+    )!;
+    const proposedEvent = await fixture.handle.ledger.append({
+      type: "assertion.proposed",
+      version: 1,
+      streamId: "assertion_as_foia_01",
+      context: {
+        actor: fixture.operator,
+        occurredAt: fixture.now(),
+        causationId: ingestedEv01.id,
+        correlationId: "corr_assert_01",
+        coreVersion: "0.1.0",
+        packVersions: { core: "0.1.0" }
+      },
+      payload: {
+        assertionId: "as_foia_01",
+        evidenceId: "ev_foia_01",
+        predicate: "records",
+        object: "County procurement log entry dated 2025-04-15.",
+        confidence: 0.99,
+        reviewState: "proposed",
+        grounding: {
+          claimKind: "documented-fact",
+          sourceActor: null,
+          asOfDate: "2025-04-15",
+          quote: "County procurement log entry dated 2025-04-15 records contract award PO-2025-441 for regional transit audit.",
+          startUtf16: 0,
+          endUtf16: 108
+        }
+      }
+    });
+    await fixture.handle.ledger.append({
+      type: "assertion.accepted",
+      version: 1,
+      streamId: "assertion_as_foia_01",
+      context: {
+        actor: fixture.operator,
+        occurredAt: fixture.now(),
+        causationId: proposedEvent.id,
+        correlationId: "corr_assert_01",
+        coreVersion: "0.1.0",
+        packVersions: { core: "0.1.0" }
+      },
+      payload: {
+        assertionId: "as_foia_01",
+        acceptedBy: fixture.operator.id,
+        rationale: "Verified against the FOIA record."
+      }
+    });
+
+    const quarantineSentinel = "UNIQUE_QUARANTINED_TIMELINE_SUMMARY_MARKER_991";
+    const ev02Hash = fixture.evidenceHashes.get("ev_foia_02")!;
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({
+      choices: [{
+        message: {
+          role: "assistant",
+          content: JSON.stringify({
+            timelineItems: [
+              {
+                itemId: "timeline_assertion_only_01",
+                date: "2025-04-02",
+                precision: "day",
+                evidenceRefs: [],
+                assertionRefs: ["as_foia_01"],
+                prrEventRefs: [],
+                contentHashRefs: [ev01Hash],
+                summary: "Harbor invoice dated in the procurement log.",
+                uncertaintyCategories: [],
+                uncertaintyNotes: [],
+                uncertaintySourceRefs: [],
+                passageCitations: []
+              },
+              {
+                itemId: "timeline_doc_02",
+                date: "2025-04-03",
+                precision: "day",
+                evidenceRefs: ["ev_foia_02"],
+                assertionRefs: [],
+                prrEventRefs: [],
+                contentHashRefs: [ev02Hash],
+                summary: `Follow-up memo referencing ${quarantineSentinel}.`,
+                uncertaintyCategories: [],
+                uncertaintyNotes: [],
+                uncertaintySourceRefs: [],
+                passageCitations: []
+              }
+            ],
+            omissionReasons: [],
+            omittedSources: [],
+            unresolvedPrompts: []
+          })
+        }
+      }],
+      usage: { prompt_tokens: 300, completion_tokens: 120 }
+    }), { status: 200 })));
+
+    await fixture.createTask("task_tb_assertion_only", "Assertion-only timeline citation");
+    const tbRes = await handleAgentHttpRoute({
+      request: {
+        method: "POST",
+        url: "/api/agent/tasks/task_tb_assertion_only/sourced-investigation",
+        body: JSON.stringify({
+          runId: "run_tb_assertion_only",
+          runType: "timeline-builder",
+          investigationId: "inv_roundtrip_01",
+          evidenceIds: fixture.selectedEvidenceIds
+        })
+      },
+      handle: fixture.handle,
+      actor: fixture.operator,
+      now: fixture.now,
+      supervision: fixture.supervision
+    });
+    expect(tbRes?.status, tbRes?.body).toBe(200);
+    const tbBody = JSON.parse(tbRes!.body) as {
+      recorded: { handoff: { outputArtifacts: readonly { artifactKind: string; artifactHash: `sha256:${string}` }[] } };
+    };
+    const tbArtifact = await readManifestArtifact(
+      fixture.handle,
+      tbBody.recorded.handoff.outputArtifacts.find((item) => item.artifactKind === "timeline-artifact")!.artifactHash
+    ) as { omittedSources: readonly { sourceRef: string }[] };
+    expect(tbArtifact.omittedSources.map((item) => item.sourceRef)).toEqual(["ev_foia_03"]);
+
+    const governance = new GovernanceService({
+      ledger: fixture.handle.ledger,
+      actor: fixture.operator
+    });
+    await governance.quarantineEvidence({
+      evidenceId: "ev_foia_02",
+      quarantineId: "quarantine_roundtrip_02",
+      quarantinedBy: fixture.operator.id,
+      reason: "Post-timeline quarantine test",
+      lockLevel: "workflow"
+    });
+    const activePolicy = activeGovernancePolicyRef(await fixture.handle.ledger.readAll());
+    await governance.classifyEvidence({
+      evidenceId: "ev_foia_03",
+      policy: activePolicy,
+      classifier: { actorId: fixture.operator.id, kind: "human", label: fixture.operator.label },
+      tags: [{
+        tag: "contains_pii",
+        confidence: 1,
+        rationale: "Contains private personal data requiring opt-in"
+      }]
+    });
+
+    fixture.advanceClock(360_000);
+    const rbWireBodies: string[] = [];
+    const doc3PassageId = fixture.passageIdByEvidence.get("ev_foia_03")!;
+    const doc1PassageId = fixture.passageIdByEvidence.get("ev_foia_01")!;
+    vi.stubGlobal("fetch", vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      const bodyText = typeof init?.body === "string" ? init.body : "";
+      rbWireBodies.push(bodyText);
+      return new Response(JSON.stringify({
+        choices: [{
+          message: {
+            role: "assistant",
+            content: JSON.stringify({
+              reportPacketId: "packet_roundtrip_01",
+              outlineRefs: ["section_summary"],
+              draftSectionRefs: ["section_summary"],
+              citationMapRefs: ["citation_map_01"],
+              includedEvidenceIds: ["ev_foia_03"],
+              excludedEvidenceIds: ["ev_foia_01"],
+              governancePolicyRefs: ["policy_default"],
+              sensitiveOptInRequirements: [],
+              legalReviewFlags: ["Review private details in included record."],
+              exportPublicationApprovalRefs: ["approval_export_01"],
+              packetSummary: "Summary covering private included record.",
+              passageCitations: [
+                {
+                  passageId: doc3PassageId,
+                  quote: "FOIA release file 3 records routine procurement schedule line item 3"
+                },
+                {
+                  passageId: doc1PassageId,
+                  quote: "County procurement log entry dated 2025-04-15 records contract award PO-2025-441"
+                }
+              ]
+            })
+          }
+        }],
+        usage: { prompt_tokens: 300, completion_tokens: 120 }
+      }), { status: 200 });
+    }));
+
+    await fixture.createTask("task_rb_roundtrip_01", "Report after assertion timeline and quarantine");
+    const rbRes = await handleAgentHttpRoute({
+      request: {
+        method: "POST",
+        url: "/api/agent/tasks/task_rb_roundtrip_01/sourced-investigation",
+        body: JSON.stringify({
+          runId: "run_rb_roundtrip_01",
+          runType: "report-builder",
+          investigationId: "inv_roundtrip_01",
+          evidenceIds: fixture.selectedEvidenceIds
+        })
+      },
+      handle: fixture.handle,
+      actor: fixture.operator,
+      now: fixture.now,
+      supervision: fixture.supervision
+    });
+    expect(rbRes?.status, rbRes?.body).toBe(200);
+    expect(rbWireBodies).toHaveLength(1);
+    expect(rbWireBodies[0]).toContain("Harbor invoice dated in the procurement log.");
+    expect(rbWireBodies[0]).not.toContain(quarantineSentinel);
+    expect(rbWireBodies[0]).toContain("1 prior timeline item was withheld from model input by governance.");
+
+    const rbBody = JSON.parse(rbRes!.body) as {
+      recorded: { handoff: { outputArtifacts: readonly { artifactKind: string; artifactHash: `sha256:${string}` }[] } };
+    };
+    const rbPacket = await readManifestArtifact(
+      fixture.handle,
+      rbBody.recorded.handoff.outputArtifacts.find((item) => item.artifactKind === "report-outline")!.artifactHash
+    ) as LocalReportPacket;
+    expect(rbPacket.passageCitations?.map((item) => item.evidenceId)).toEqual(["ev_foia_03"]);
+    expect(rbPacket.citationAudit?.droppedCitationCount).toBe(1);
+
+    const exportEval = evaluateReportExport({
+      packet: rbPacket,
+      events: await fixture.handle.ledger.readAll(),
+      actorId: fixture.operator.id
+    });
+    expect(exportEval.status).toBe("blocked");
+    expect(exportEval.markdown).toBeUndefined();
+    expect(exportEval.reasons.join(" ")).toMatch(/restricted and has no explicit human opt-in/);
+  }, 20_000);
 });
