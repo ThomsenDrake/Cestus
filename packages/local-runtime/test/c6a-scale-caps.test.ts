@@ -24,7 +24,7 @@ import { extractionArtifactSchema, extractionMediaType, localExtractorIdentity }
 import { defaultGovernancePolicy } from "../../ontology/src/governance-policy.js";
 import { GovernanceService } from "../../ontology/src/governance-service.js";
 import { rebuildHelixFromLedger } from "../../ontology/src/helix-adapter.js";
-import { investigativeProjectionKey, investigativeProjectionLabel } from "../../ontology/src/helix-bridge.js";
+import { HELIX_IDENTIFIER_HUBS_VERSION, investigativeProjectionKey, investigativeProjectionLabel } from "../../ontology/src/helix-bridge.js";
 import { ledgerWatermarkFromEvents } from "../../ontology/src/helix-watermark.js";
 import { investigationVocabulary } from "../../ontology/src/knowledge-contracts.js";
 import { KnowledgeService } from "../../ontology/src/knowledge-service.js";
@@ -375,7 +375,8 @@ describe("Phase 1 C6a local-runtime scale caps & accepted graph projection", () 
         stableKey: investigativeProjectionKey,
         sourceId: workspaceId,
         authorityId: events[0]!.id,
-        sourceEventId: events[0]!.id
+        sourceEventId: events[0]!.id,
+        identifierHubsVersion: HELIX_IDENTIFIER_HUBS_VERSION
       }]
     };
 

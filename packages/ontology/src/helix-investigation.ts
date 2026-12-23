@@ -15,7 +15,7 @@ import { extractionMediaType } from "./extraction-contracts.js";
 import { buildGovernanceProjection } from "./governance-projection.js";
 import { buildGraphProjection } from "./graph-projection.js";
 import type { ReadOnlyBlobStore } from "./helix-adapter.js";
-import { bridgeKinds, investigativeBridgeLabel, investigativeProjectionKey, investigativeProjectionLabel, mentionBridgeKind,
+import { HELIX_IDENTIFIER_HUBS_VERSION, bridgeKinds, investigativeBridgeLabel, investigativeProjectionKey, investigativeProjectionLabel, mentionBridgeKind,
   normalizeBridgeValue, quoteNamesBridge, type BridgeKind } from "./helix-bridge.js";
 import {
   COUNTY_NA_BLINDSPOT_KIND,
@@ -64,6 +64,7 @@ export interface InvestigativeReadSnapshot {
   readonly workspaceId: string;
   readonly includeRedactionRequiredEvidence: boolean;
   readonly hasStructuredProperties: boolean;
+  readonly hasIdentifierHubs: boolean;
   readonly embeddingModelId?: string;
   readonly embeddingDimensions?: number;
   readonly events: readonly KnowledgeEvent[];
@@ -284,6 +285,8 @@ export async function beginInvestigativeReadSnapshot(
     throw new Error("Investigative projection is not initialized; sync the ledger before querying.");
   const hasStructuredProperties =
     markers[0]!.properties.structuredPropertiesVersion === HELIX_STRUCTURED_PROPERTIES_VERSION;
+  const hasIdentifierHubs =
+    markers[0]!.properties.identifierHubsVersion === HELIX_IDENTIFIER_HUBS_VERSION;
   const rawEmbeddingModelId = markers[0]!.properties.embeddingModelId;
   const embeddingModelId =
     typeof rawEmbeddingModelId === "string" && rawEmbeddingModelId.trim().length > 0
@@ -308,6 +311,7 @@ export async function beginInvestigativeReadSnapshot(
     workspaceId: scope.workspaceId,
     includeRedactionRequiredEvidence,
     hasStructuredProperties,
+    hasIdentifierHubs,
     ...(embeddingModelId === undefined ? {} : { embeddingModelId }),
     ...(embeddingDimensions === undefined ? {} : { embeddingDimensions }),
     events,

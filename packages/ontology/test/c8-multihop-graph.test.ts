@@ -17,6 +17,7 @@ import {
   type ExtractionArtifact
 } from "../src/extraction-contracts.js";
 import {
+  assertHelixProjectionVersion,
   createCestusHelixWriter,
   readOntologyWorkspaceFromHelix,
   rebuildHelixFromLedger,
@@ -25,6 +26,7 @@ import {
 import {
   HELIX_IDENTIFIER_HUBS_VERSION,
   buildConflictSeedQueries,
+  canonicalHubDisplayValue,
   extractIdentifierHubsFromTableCells,
   extractIdentifierHubsFromText,
   identifierHubLabel,
@@ -32,7 +34,10 @@ import {
   investigativeProjectionKey,
   investigativeProjectionLabel,
   linkedToHubEdgeLabel,
-  normalizeIdentifierHubValue
+  normalizeIdentifierHubValue,
+  normalizeMetricUnit,
+  quantitativeFieldGroupForLabel,
+  quoteMentionsIdentifierHub
 } from "../src/helix-bridge.js";
 import {
   findAdvisoryConflictSeeds,
@@ -1578,5 +1583,1217 @@ describe("Phase 2 C8: canonical IdentifierHub nodes, multi-hop connection paths,
       hubKeys: [identifierHubStableKey("contract", "ctr-occ-101")]
     });
     expect(occASeeds.seeds).toEqual([]);
+  });
+});
+
+describe("C8 Devin Review regression coverage", () => {
+  it("normalizes Contract Number ABC-123 to ABC-123 without corrupting the token (PR #162 Devin Review false-positive regression)", () => {
+    const normalized = normalizeIdentifierHubValue("contract", "Contract Number ABC-123");
+    expect(normalized).toBe("abc-123");
+    expect(canonicalHubDisplayValue("contract", normalized)).toBe("ABC-123");
+    expect(identifierHubStableKey("contract", normalized)).toBe("hub:contract:abc-123");
+
+    const fromText = extractIdentifierHubsFromText("Executed under Contract Number ABC-123 for FY2025.");
+    expect(fromText).toHaveLength(1);
+    expect(fromText[0]).toMatchObject({
+      hubKind: "contract",
+      normalizedValue: "abc-123",
+      displayValue: "ABC-123",
+      stableKey: "hub:contract:abc-123"
+    });
+
+    const fromCell = extractIdentifierHubsFromTableCells([
+      { header: "Contract Number", value: "ABC-123" }
+    ]);
+    expect(fromCell.map((hub) => hub.stableKey)).toEqual(["hub:contract:abc-123"]);
+  });
+
+  it("keeps entity and hub-link provenance stable across successive fact acceptances regardless of assertionId or evidenceId sort order", async () => {
+    const ledger = new InMemoryEventLedger();
+    const { blobStore, derivativeStore } = makeStores("cestus-c8-reg-a-");
+    const transport = new InMemoryHelixGraphTransport();
+
+    await seedSchemaAndAgency(ledger, "src_reg_a", "agency_reg_a", "Regression Alpha Agency", true);
+    const docZ = await ingestTextDoc({
+      ledger,
+      blobStore,
+      derivativeStore,
+      sourceCollectionId: "src_reg_a",
+      evidenceId: "ev_z_contract",
+      passages: ["Master agreement CTR-SORT-42 executed with County."]
+    });
+    const docA = await ingestTextDoc({
+      ledger,
+      blobStore,
+      derivativeStore,
+      sourceCollectionId: "src_reg_a",
+      evidenceId: "ev_a_payment",
+      passages: ["Schedule lists USD 250000 under CTR-SORT-42."]
+    });
+    const doc0 = await ingestTextDoc({
+      ledger,
+      blobStore,
+      derivativeStore,
+      sourceCollectionId: "src_reg_a",
+      evidenceId: "ev_0_amend",
+      passages: ["Amendment 1 confirms effective date 2025-07-01 for CTR-SORT-42."]
+    });
+
+    const knowledgeService = new KnowledgeService({
+      ledger,
+      workspaceId,
+      authorizeEvidence: async () => {},
+      resolveCitation: async () => {}
+    });
+    const decide = async (payload: Record<string, unknown>) =>
+      knowledgeService.execute(
+        {
+          decisionId: `dec_${Math.random().toString(36).slice(2)}`,
+          expectedRevision: (await knowledgeService.read()).revision,
+          ...payload
+        },
+        actor
+      );
+
+    await decide({
+      action: "propose",
+      proposals: [
+        {
+          assertionId: "as_z_bind",
+          workspaceId,
+          kind: "entity",
+          predicate: "name",
+          value: { type: "string", value: "CTR-SORT-42" },
+          mentionId: "m_ctr_sort",
+          entityType: "contract",
+          evidence: [docZ.citationFor(0, "CTR-SORT-42")],
+          schemaId: "investigation.v1",
+          provenance: { kind: "manual" }
+        }
+      ]
+    });
+    const bindProposal = (await knowledgeService.read()).proposals.find((p) => p.assertionId === "as_z_bind")!;
+    await decide({
+      action: "review",
+      reviews: [
+        {
+          assertionId: "as_z_bind",
+          proposalEventId: bindProposal.proposalEventId,
+          action: "accept",
+          rationale: "Accepted contract name."
+        }
+      ]
+    });
+
+    await syncLedgerToHelix({ transport, databaseName: workspaceId, ledger, blobStore, derivativeStore });
+
+    const initialEntityLinks = (await transport.findEdgesByLabel(workspaceId, linkedToHubEdgeLabel)).filter(
+      (edge) => edge.properties.sourceKind === "entity"
+    );
+    expect(initialEntityLinks).toHaveLength(1);
+    const initialAuthorityId = initialEntityLinks[0]!.properties.authorityId;
+    expect(initialEntityLinks[0]!.properties.sourceId).toBe("ev_z_contract");
+
+    await decide({
+      action: "propose",
+      proposals: [
+        {
+          assertionId: "as_a_payment",
+          workspaceId,
+          kind: "fact",
+          subjectMentionId: "m_ctr_sort",
+          predicate: "amount",
+          value: { type: "number", value: 250000, unit: "USD" },
+          evidence: [docA.citationFor(0, "Schedule lists USD 250000 under CTR-SORT-42.")],
+          schemaId: "investigation.v1",
+          provenance: { kind: "manual" }
+        }
+      ]
+    });
+    const payProposal = (await knowledgeService.read()).proposals.find((p) => p.assertionId === "as_a_payment")!;
+    await decide({
+      action: "review",
+      reviews: [
+        {
+          assertionId: "as_a_payment",
+          proposalEventId: payProposal.proposalEventId,
+          action: "accept",
+          rationale: "Accepted contract payment with earlier-sorting IDs."
+        }
+      ]
+    });
+
+    const sync2 = await syncLedgerToHelix({ transport, databaseName: workspaceId, ledger, blobStore, derivativeStore });
+    expect(sync2.ledgerEventCount).toBe((await ledger.readAll()).length);
+
+    await decide({
+      action: "propose",
+      proposals: [
+        {
+          assertionId: "as_0_date",
+          workspaceId,
+          kind: "fact",
+          subjectMentionId: "m_ctr_sort",
+          predicate: "date",
+          value: { type: "date", value: "2025-07-01" },
+          evidence: [doc0.citationFor(0, "Amendment 1 confirms effective date 2025-07-01 for CTR-SORT-42.")],
+          schemaId: "investigation.v1",
+          provenance: { kind: "manual" }
+        }
+      ]
+    });
+    const dateProposal = (await knowledgeService.read()).proposals.find((p) => p.assertionId === "as_0_date")!;
+    await decide({
+      action: "review",
+      reviews: [
+        {
+          assertionId: "as_0_date",
+          proposalEventId: dateProposal.proposalEventId,
+          action: "accept",
+          rationale: "Accepted contract effective date with even earlier-sorting IDs."
+        }
+      ]
+    });
+
+    const sync3 = await syncLedgerToHelix({ transport, databaseName: workspaceId, ledger, blobStore, derivativeStore });
+    expect(sync3.ledgerEventCount).toBe((await ledger.readAll()).length);
+
+    const updatedEntityLinks = (await transport.findEdgesByLabel(workspaceId, linkedToHubEdgeLabel)).filter(
+      (edge) => edge.properties.sourceKind === "entity"
+    );
+    expect(updatedEntityLinks).toHaveLength(1);
+    expect(updatedEntityLinks[0]!.properties.sourceId).toBe("ev_z_contract");
+    expect(updatedEntityLinks[0]!.properties.authorityId).toBe(initialAuthorityId);
+
+    const cleanTransport = new InMemoryHelixGraphTransport();
+    await rebuildHelixFromLedger({
+      transport: cleanTransport,
+      databaseName: workspaceId,
+      events: await ledger.readAll(),
+      blobStore,
+      derivativeStore
+    });
+
+    const incrementalLinks = (await transport.findEdgesByLabel(workspaceId, linkedToHubEdgeLabel))
+      .map((edge) => ({
+        stableKey: edge.stableKey,
+        sourceId: edge.properties.sourceId,
+        contentHash: edge.properties.contentHash,
+        authorityId: edge.properties.authorityId
+      }))
+      .sort((left, right) => left.stableKey.localeCompare(right.stableKey));
+    const rebuiltLinks = (await cleanTransport.findEdgesByLabel(workspaceId, linkedToHubEdgeLabel))
+      .map((edge) => ({
+        stableKey: edge.stableKey,
+        sourceId: edge.properties.sourceId,
+        contentHash: edge.properties.contentHash,
+        authorityId: edge.properties.authorityId
+      }))
+      .sort((left, right) => left.stableKey.localeCompare(right.stableKey));
+    expect(incrementalLinks).toEqual(rebuiltLinks);
+  });
+
+  it("fails closed on sync and C8 reads when upgrading a stale identifierHubsVersion v4 projection until rebuilt", async () => {
+    const ledger = new InMemoryEventLedger();
+    const { blobStore, derivativeStore } = makeStores("cestus-c8-reg-b-");
+    const transport = new InMemoryHelixGraphTransport();
+
+    await seedSchemaAndAgency(ledger, "src_reg_b1", "agency_reg_b1", "Backfill Agency One");
+    await seedSchemaAndAgency(ledger, "src_reg_b2", "agency_reg_b2", "Backfill Agency Two");
+    await ingestCsvDoc({
+      ledger,
+      blobStore,
+      derivativeStore,
+      sourceCollectionId: "src_reg_b1",
+      evidenceId: "ev_bf_1",
+      headers: ["Contract Number", "Vendor ID", "Daily Rate"],
+      rows: [["CTR-BF-77", "VND-BF-77", "$90.00"]]
+    });
+    await ingestCsvDoc({
+      ledger,
+      blobStore,
+      derivativeStore,
+      sourceCollectionId: "src_reg_b2",
+      evidenceId: "ev_bf_2",
+      headers: ["Contract Number", "Vendor ID", "Daily Rate"],
+      rows: [["CTR-BF-77", "VND-BF-77", "$140.00"]]
+    });
+
+    const events = await ledger.readAll();
+    const writer = createCestusHelixWriter(transport, workspaceId);
+    await writer.appendNode({
+      label: investigativeProjectionLabel,
+      stableKey: investigativeProjectionKey,
+      provenance: { sourceId: workspaceId, sourceEventId: events[0]!.id, authorityId: events[0]!.id },
+      properties: { identifierHubsVersion: HELIX_IDENTIFIER_HUBS_VERSION - 1 }
+    });
+    const { revision, lastEventId, logDigest } = ledgerWatermarkFromEvents(events);
+    await writer.appendWatermark({
+      revision,
+      lastAuthorityId: lastEventId,
+      logDigest,
+      provenance: { sourceId: workspaceId, sourceEventId: lastEventId, authorityId: lastEventId }
+    });
+
+    const scope = makeScope({
+      client: transport,
+      databaseName: workspaceId,
+      ledger,
+      blobStore,
+      derivativeStore
+    });
+
+    await expect(assertHelixProjectionVersion(writer, revision)).rejects.toThrow("explicit ledger rebuild");
+    await expect(
+      syncLedgerToHelix({ transport, databaseName: workspaceId, ledger, blobStore, derivativeStore })
+    ).rejects.toThrow("explicit ledger rebuild");
+    await expect(
+      findInvestigativeConnectionPaths(scope, {
+        source: { kind: "hub", hubKind: "contract", value: "CTR-BF-77" },
+        target: { kind: "hub", hubKind: "vendor", value: "VND-BF-77" }
+      })
+    ).rejects.toThrow("explicit ledger rebuild");
+    await expect(findAdvisoryConflictSeeds(scope, { hubKinds: ["contract"] })).rejects.toThrow(
+      "explicit ledger rebuild"
+    );
+
+    await rebuildHelixFromLedger({ transport, databaseName: workspaceId, events, blobStore, derivativeStore });
+    await expect(assertHelixProjectionVersion(writer, revision)).resolves.toBeUndefined();
+
+    const marker = await transport.findNode(workspaceId, investigativeProjectionLabel, investigativeProjectionKey);
+    expect(marker?.properties.identifierHubsVersion).toBe(HELIX_IDENTIFIER_HUBS_VERSION);
+
+    const paths = await findInvestigativeConnectionPaths(scope, {
+      source: { kind: "hub", hubKind: "contract", value: "CTR-BF-77" },
+      target: { kind: "hub", hubKind: "vendor", value: "VND-BF-77" }
+    });
+    expect(paths.paths.length).toBeGreaterThanOrEqual(1);
+
+    const seeds = await findAdvisoryConflictSeeds(scope, { hubKinds: ["contract"] });
+    expect(seeds.seeds.some((seed) => seed.hubKey === "hub:contract:ctr-bf-77" && seed.values.join(",") === "90,140")).toBe(
+      true
+    );
+  });
+
+  it("excludes rate, amount, date, status, description, notes, and geo-attribute table columns from IdentifierHub extraction across contract, vendor, agency, facility, and PRR headers", async () => {
+    const hubs = extractIdentifierHubsFromTableCells([
+      { header: "Contract Rate", value: "$125.00" },
+      { header: "Contract Amount", value: "$450,000" },
+      { header: "Contract Cost", value: "$90,000" },
+      { header: "Contract Fee", value: "$2,500" },
+      { header: "Contract Total", value: "$500,000" },
+      { header: "Contract Date", value: "2025-03-01" },
+      { header: "Contract Status", value: "Active" },
+      { header: "Contract Type", value: "Fixed Price" },
+      { header: "Contract Description", value: "Detention transportation services" },
+      { header: "Contract Notes", value: "Renewed under option year 2" },
+      { header: "Contract Year", value: "2025" },
+      { header: "Contract Ceiling", value: "$1,000,000" },
+      { header: "Vendor Status", value: "Approved" },
+      { header: "Vendor Type", value: "Corporation" },
+      { header: "Vendor Description", value: "Food services supplier" },
+      { header: "Vendor Notes", value: "Verified 2025" },
+      { header: "Vendor City", value: "Phoenix" },
+      { header: "Vendor State", value: "AZ" },
+      { header: "Vendor Email", value: "billing@example.test" },
+      { header: "Vendor Phone", value: "555-0100" },
+      { header: "Agency Status", value: "Active" },
+      { header: "Agency Type", value: "County" },
+      { header: "Agency Notes", value: "Primary records custodian" },
+      { header: "Agency State", value: "TX" },
+      { header: "Facility Status", value: "Open" },
+      { header: "Facility Type", value: "Detention" },
+      { header: "Facility Notes", value: "Wing B renovated 2024" },
+      { header: "Facility Description", value: "Medium security annex" },
+      { header: "Facility Security Level", value: "Medium" },
+      { header: "Facility State", value: "FL" },
+      { header: "Facility City", value: "Orlando" },
+      { header: "PRR Status", value: "Closed" },
+      { header: "PRR Notes", value: "Produced 2025-04-01 batch" },
+      { header: "Address Type", value: "Mailing" },
+      { header: "Address Notes", value: "Suite 200 entrance" },
+      { header: "Contract Number", value: "CTR-CLEAN-901" },
+      { header: "Vendor Contract ID", value: "PO-CLEAN-902" },
+      { header: "Contract Vendor", value: "Beacon Services LLC" },
+      { header: "Contract Agency", value: "Central Corrections Bureau" },
+      { header: "Contract Facility", value: "FAC-CLEAN-55" },
+      { header: "Contract Address", value: "500 Oak Avenue" },
+      { header: "State Agency", value: "Department of Detention Oversight" },
+      { header: "FOIA Tracking Number", value: "FOIA-2025-333" }
+    ]);
+
+    expect(hubs.map((hub) => hub.stableKey)).toEqual([
+      "hub:address:500 oak ave",
+      "hub:agency:central corrections bureau",
+      "hub:agency:department of detention oversight",
+      "hub:contract:ctr-clean-901",
+      "hub:contract:po-clean-902",
+      "hub:facility:fac-clean-55",
+      "hub:prr:foia-2025-333",
+      "hub:vendor:beacon services llc"
+    ]);
+
+    const ledger = new InMemoryEventLedger();
+    const { blobStore, derivativeStore } = makeStores("cestus-c8-reg-c-");
+    const transport = new InMemoryHelixGraphTransport();
+
+    await seedSchemaAndAgency(ledger, "src_reg_c1", "agency_reg_c1", "Unrelated Alpha");
+    await seedSchemaAndAgency(ledger, "src_reg_c2", "agency_reg_c2", "Unrelated Beta");
+    await ingestCsvDoc({
+      ledger,
+      blobStore,
+      derivativeStore,
+      sourceCollectionId: "src_reg_c1",
+      evidenceId: "ev_unrel_1",
+      headers: ["Contract Number", "Contract Rate", "Contract Status", "Contract Notes", "Vendor State"],
+      rows: [["CTR-UNREL-1", "$125.00", "Active", "Standard terms", "TX"]]
+    });
+    await ingestCsvDoc({
+      ledger,
+      blobStore,
+      derivativeStore,
+      sourceCollectionId: "src_reg_c2",
+      evidenceId: "ev_unrel_2",
+      headers: ["Contract Number", "Contract Rate", "Contract Status", "Contract Notes", "Vendor State"],
+      rows: [["CTR-UNREL-2", "$125.00", "Active", "Standard terms", "TX"]]
+    });
+
+    await syncLedgerToHelix({ transport, databaseName: workspaceId, ledger, blobStore, derivativeStore });
+
+    const scope = makeScope({
+      client: transport,
+      databaseName: workspaceId,
+      ledger,
+      blobStore,
+      derivativeStore
+    });
+    const connection = await findInvestigativeConnectionPaths(scope, {
+      source: { kind: "node", label: "Document", stableKey: "doc:ev_unrel_1" },
+      target: { kind: "node", label: "Document", stableKey: "doc:ev_unrel_2" },
+      maxHops: 4
+    });
+    expect(connection.paths).toEqual([]);
+  });
+
+  it("attributes proposal, entity-fact, and citation hub links to the exact supporting citation that mentions the identifier", async () => {
+    const ledger = new InMemoryEventLedger();
+    const { blobStore, derivativeStore } = makeStores("cestus-c8-reg-d-");
+    const transport = new InMemoryHelixGraphTransport();
+
+    await seedSchemaAndAgency(ledger, "src_reg_d", "agency_reg_d", "Citation Attribution Agency", true);
+    const docFirst = await ingestTextDoc({
+      ledger,
+      blobStore,
+      derivativeStore,
+      sourceCollectionId: "src_reg_d",
+      evidenceId: "ev_cite_first",
+      passages: ["Summary ledger records payment of USD 75000 for detention services on 2025-06-15."]
+    });
+    const docSecond = await ingestTextDoc({
+      ledger,
+      blobStore,
+      derivativeStore,
+      sourceCollectionId: "src_reg_d",
+      evidenceId: "ev_cite_second",
+      passages: [
+        "Authorized facility at 742 Evergreen Terrace and 900 Harbor Boulevard under PO-SECOND-88 for CTR-ATTR-10."
+      ]
+    });
+
+    const knowledgeService = new KnowledgeService({
+      ledger,
+      workspaceId,
+      authorizeEvidence: async () => {},
+      resolveCitation: async () => {}
+    });
+    const decide = async (payload: Record<string, unknown>) =>
+      knowledgeService.execute(
+        {
+          decisionId: `dec_${Math.random().toString(36).slice(2)}`,
+          expectedRevision: (await knowledgeService.read()).revision,
+          ...payload
+        },
+        actor
+      );
+
+    await decide({
+      action: "propose",
+      proposals: [
+        {
+          assertionId: "as_attr_ctr",
+          workspaceId,
+          kind: "entity",
+          predicate: "name",
+          mentionId: "m_attr_ctr",
+          entityType: "contract",
+          value: { type: "string", value: "CTR-ATTR-10" },
+          evidence: [docSecond.citationFor(0, "CTR-ATTR-10")],
+          schemaId: "investigation.v1",
+          provenance: { kind: "manual" }
+        },
+        {
+          assertionId: "as_attr_addr_fact",
+          workspaceId,
+          kind: "fact",
+          subjectMentionId: "m_attr_ctr",
+          predicate: "address",
+          value: { type: "string", value: "742 Evergreen Terrace" },
+          evidence: [
+            docFirst.citationFor(0, "Summary ledger records payment of USD 75000 for detention services on 2025-06-15."),
+            docSecond.citationFor(
+              0,
+              "Authorized facility at 742 Evergreen Terrace and 900 Harbor Boulevard under PO-SECOND-88 for CTR-ATTR-10."
+            )
+          ],
+          schemaId: "investigation.v1",
+          provenance: { kind: "manual" }
+        },
+        {
+          assertionId: "as_attr_occ",
+          workspaceId,
+          kind: "occurrence",
+          predicate: "payment",
+          occurrenceId: "occ_attr_1",
+          participants: [{ mentionId: "m_attr_ctr", role: "contract" }],
+          occurredTime: { start: "2025-06-15", uncertain: false },
+          value: { type: "string", value: "Summary ledger records payment" },
+          attributes: [
+            { predicate: "amount", value: { type: "number", value: 75000, unit: "USD" } },
+            { predicate: "address", value: { type: "string", value: "900 Harbor Boulevard" } }
+          ],
+          evidence: [
+            docFirst.citationFor(0, "Summary ledger records payment of USD 75000 for detention services on 2025-06-15."),
+            docSecond.citationFor(
+              0,
+              "Authorized facility at 742 Evergreen Terrace and 900 Harbor Boulevard under PO-SECOND-88 for CTR-ATTR-10."
+            )
+          ],
+          schemaId: "investigation.v1",
+          provenance: { kind: "manual" }
+        }
+      ]
+    });
+
+    const proposals = (await knowledgeService.read()).proposals;
+    await decide({
+      action: "review",
+      reviews: proposals.map((proposal) => ({
+        assertionId: proposal.assertionId,
+        proposalEventId: proposal.proposalEventId,
+        action: "accept",
+        rationale: "Verified multi-citation attribution."
+      }))
+    });
+
+    await syncLedgerToHelix({ transport, databaseName: workspaceId, ledger, blobStore, derivativeStore });
+
+    const hubLinks = await transport.findEdgesByLabel(workspaceId, linkedToHubEdgeLabel);
+    const addressEntityLink = hubLinks.find(
+      (edge) =>
+        edge.properties.sourceKind === "entity-fact" &&
+        edge.properties.assertionId === "as_attr_addr_fact" &&
+        edge.toStableKey === "hub:address:742 evergreen terrace"
+    );
+    expect(addressEntityLink).toBeDefined();
+    expect(addressEntityLink?.properties.sourceId).toBe("ev_cite_second");
+    expect(addressEntityLink?.properties.evidenceId).toBe("ev_cite_second");
+
+    const harborOccLink = hubLinks.find(
+      (edge) =>
+        edge.properties.sourceKind === "occurrence" &&
+        edge.properties.assertionId === "as_attr_occ" &&
+        edge.toStableKey === "hub:address:900 harbor blvd"
+    );
+    expect(harborOccLink).toBeDefined();
+    expect(harborOccLink?.properties.sourceId).toBe("ev_cite_second");
+    expect(harborOccLink?.properties.evidenceId).toBe("ev_cite_second");
+
+    const poOccLink = hubLinks.find(
+      (edge) =>
+        edge.properties.sourceKind === "occurrence" &&
+        edge.properties.assertionId === "as_attr_occ" &&
+        edge.toStableKey === "hub:contract:po-second-88"
+    );
+    expect(poOccLink).toBeDefined();
+    expect(poOccLink?.properties.sourceId).toBe("ev_cite_second");
+
+    const inheritedCtrLink = hubLinks.find(
+      (edge) =>
+        edge.properties.sourceKind === "occurrence" &&
+        edge.properties.assertionId === "as_attr_occ" &&
+        edge.toStableKey === "hub:contract:ctr-attr-10"
+    );
+    expect(inheritedCtrLink).toBeDefined();
+    expect(inheritedCtrLink?.properties.sourceId).toBe("ev_cite_second");
+  });
+
+  it("isolates per-proposal evidence, metrics, and locators for shared occurrences in advisory conflict seeds", async () => {
+    const ledger = new InMemoryEventLedger();
+    const { blobStore, derivativeStore } = makeStores("cestus-c8-reg-e-");
+    const transport = new InMemoryHelixGraphTransport();
+
+    await seedSchemaAndAgency(ledger, "src_reg_e1", "agency_reg_e1", "Occurrence Agency One", true);
+    await seedSchemaAndAgency(ledger, "src_reg_e2", "agency_reg_e2", "Occurrence Agency Two");
+
+    const docX1 = await ingestTextDoc({
+      ledger,
+      blobStore,
+      derivativeStore,
+      sourceCollectionId: "src_reg_e1",
+      evidenceId: "ev_iso_x1",
+      passages: ["Shared Payee Corp disbursement X1 paid USD 100 under CTR-ISO-100 on 2025-05-01."]
+    });
+    const docY1 = await ingestTextDoc({
+      ledger,
+      blobStore,
+      derivativeStore,
+      sourceCollectionId: "src_reg_e1",
+      evidenceId: "ev_iso_y1",
+      passages: ["Shared Payee Corp disbursement Y1 paid USD 200 under CTR-ISO-200 on 2025-05-01."]
+    });
+    const docX2 = await ingestTextDoc({
+      ledger,
+      blobStore,
+      derivativeStore,
+      sourceCollectionId: "src_reg_e2",
+      evidenceId: "ev_iso_x2",
+      passages: ["Shared Payee Corp audit X2 paid USD 175 under CTR-ISO-100 on 2025-05-01."]
+    });
+    const docY2 = await ingestTextDoc({
+      ledger,
+      blobStore,
+      derivativeStore,
+      sourceCollectionId: "src_reg_e2",
+      evidenceId: "ev_iso_y2",
+      passages: ["Shared Payee Corp audit Y2 paid USD 200 under CTR-ISO-200 on 2025-05-01."]
+    });
+
+    const knowledgeService = new KnowledgeService({
+      ledger,
+      workspaceId,
+      authorizeEvidence: async () => {},
+      resolveCitation: async () => {}
+    });
+    const decide = async (payload: Record<string, unknown>) =>
+      knowledgeService.execute(
+        {
+          decisionId: `dec_${Math.random().toString(36).slice(2)}`,
+          expectedRevision: (await knowledgeService.read()).revision,
+          ...payload
+        },
+        actor
+      );
+
+    await decide({
+      action: "propose",
+      proposals: [
+        {
+          assertionId: "as_iso_payee",
+          workspaceId,
+          kind: "entity",
+          predicate: "name",
+          mentionId: "m_iso_payee",
+          entityType: "organization",
+          value: { type: "string", value: "Shared Payee Corp" },
+          evidence: [docX1.citationFor(0, "Shared Payee Corp")],
+          schemaId: "investigation.v1",
+          provenance: { kind: "manual" }
+        },
+        {
+          assertionId: "as_iso_x1",
+          workspaceId,
+          kind: "occurrence",
+          predicate: "payment",
+          occurrenceId: "occ_shared_iso",
+          participants: [{ mentionId: "m_iso_payee", role: "payee" }],
+          occurredTime: { start: "2025-05-01", uncertain: false },
+          value: { type: "string", value: "disbursement X1" },
+          attributes: [{ predicate: "amount", value: { type: "number", value: 100, unit: "USD" } }],
+          evidence: [docX1.citationFor(0, "Shared Payee Corp disbursement X1 paid USD 100 under CTR-ISO-100 on 2025-05-01.")],
+          schemaId: "investigation.v1",
+          provenance: { kind: "manual" }
+        },
+        {
+          assertionId: "as_iso_y1",
+          workspaceId,
+          kind: "occurrence",
+          predicate: "payment",
+          occurrenceId: "occ_shared_iso",
+          participants: [{ mentionId: "m_iso_payee", role: "payee" }],
+          occurredTime: { start: "2025-05-01", uncertain: false },
+          value: { type: "string", value: "disbursement Y1" },
+          attributes: [{ predicate: "amount", value: { type: "number", value: 200, unit: "USD" } }],
+          evidence: [docY1.citationFor(0, "Shared Payee Corp disbursement Y1 paid USD 200 under CTR-ISO-200 on 2025-05-01.")],
+          schemaId: "investigation.v1",
+          provenance: { kind: "manual" }
+        },
+        {
+          assertionId: "as_iso_x2",
+          workspaceId,
+          kind: "occurrence",
+          predicate: "payment",
+          occurrenceId: "occ_audit_x2",
+          participants: [{ mentionId: "m_iso_payee", role: "payee" }],
+          occurredTime: { start: "2025-05-01", uncertain: false },
+          value: { type: "string", value: "audit X2" },
+          attributes: [{ predicate: "amount", value: { type: "number", value: 175, unit: "USD" } }],
+          evidence: [docX2.citationFor(0, "Shared Payee Corp audit X2 paid USD 175 under CTR-ISO-100 on 2025-05-01.")],
+          schemaId: "investigation.v1",
+          provenance: { kind: "manual" }
+        },
+        {
+          assertionId: "as_iso_y2",
+          workspaceId,
+          kind: "occurrence",
+          predicate: "payment",
+          occurrenceId: "occ_audit_y2",
+          participants: [{ mentionId: "m_iso_payee", role: "payee" }],
+          occurredTime: { start: "2025-05-01", uncertain: false },
+          value: { type: "string", value: "audit Y2" },
+          attributes: [{ predicate: "amount", value: { type: "number", value: 200, unit: "USD" } }],
+          evidence: [docY2.citationFor(0, "Shared Payee Corp audit Y2 paid USD 200 under CTR-ISO-200 on 2025-05-01.")],
+          schemaId: "investigation.v1",
+          provenance: { kind: "manual" }
+        }
+      ]
+    });
+
+    const proposals = (await knowledgeService.read()).proposals;
+    await decide({
+      action: "review",
+      reviews: proposals.map((proposal) => ({
+        assertionId: proposal.assertionId,
+        proposalEventId: proposal.proposalEventId,
+        action: "accept",
+        rationale: "Accepted occurrence isolation fixtures."
+      }))
+    });
+
+    await syncLedgerToHelix({ transport, databaseName: workspaceId, ledger, blobStore, derivativeStore });
+
+    const scope = makeScope({
+      client: transport,
+      databaseName: workspaceId,
+      ledger,
+      blobStore,
+      derivativeStore
+    });
+
+    const ctr200Seeds = await findAdvisoryConflictSeeds(scope, {
+      hubKeys: [identifierHubStableKey("contract", "ctr-iso-200")]
+    });
+    expect(ctr200Seeds.seeds).toEqual([]);
+
+    const ctr100Seeds = await findAdvisoryConflictSeeds(scope, {
+      hubKeys: [identifierHubStableKey("contract", "ctr-iso-100")]
+    });
+    expect(ctr100Seeds.seeds).toHaveLength(1);
+    expect(ctr100Seeds.seeds[0]!.values).toEqual([100, 175]);
+    expect(ctr100Seeds.seeds[0]!.evidenceRefs.every((ref) => ref.evidenceId !== "ev_iso_y1")).toBe(true);
+    expect(ctr100Seeds.seeds[0]!.evidenceRefs.every((ref) => ref.assertionId !== "as_iso_y1")).toBe(true);
+    expect(ctr100Seeds.seeds[0]!.evidenceRefs.every((ref) => ref.quote?.includes("CTR-ISO-100"))).toBe(true);
+  });
+
+  it("requires compatible normalized units before flagging quantitative divergence across proposals and tabular rows", async () => {
+    expect(normalizeMetricUnit("USD/detainee/day")).toBe("usd/person/day");
+    expect(normalizeMetricUnit("USD/day")).toBe("usd/day");
+    expect(normalizeMetricUnit("CAD/day")).toBe("cad/day");
+    expect(normalizeMetricUnit("AUD/day")).toBe("aud/day");
+    expect(normalizeMetricUnit(undefined, "Annual Cost", "$")).toBe("usd/year");
+    expect(normalizeMetricUnit(undefined, "Monthly Fee", "$")).toBe("usd/month");
+    expect(normalizeMetricUnit(undefined, "Weekly Rate", "$")).toBe("usd/week");
+    expect(normalizeMetricUnit(undefined, "Total Cost", "$")).toBe("usd");
+
+    const ledger = new InMemoryEventLedger();
+    const { blobStore, derivativeStore } = makeStores("cestus-c8-reg-f-");
+    const transport = new InMemoryHelixGraphTransport();
+
+    await seedSchemaAndAgency(ledger, "src_reg_f1", "agency_reg_f1", "Units Agency One", true);
+    await seedSchemaAndAgency(ledger, "src_reg_f2", "agency_reg_f2", "Units Agency Two");
+
+    await ingestCsvDoc({
+      ledger,
+      blobStore,
+      derivativeStore,
+      sourceCollectionId: "src_reg_f1",
+      evidenceId: "ev_u_annual_1",
+      headers: ["Contract Number", "Annual Cost", "Monthly Fee", "Weekly Rate"],
+      rows: [["CTR-UNIT-COMP-1", "$500,000", "$10,000", "$2,500"]]
+    });
+    await ingestCsvDoc({
+      ledger,
+      blobStore,
+      derivativeStore,
+      sourceCollectionId: "src_reg_f2",
+      evidenceId: "ev_u_total_1",
+      headers: ["Contract Number", "Total Cost", "Total Fee", "Daily Rate"],
+      rows: [["CTR-UNIT-COMP-1", "$1,500,000", "$120,000", "$48.00"]]
+    });
+
+    const docCad = await ingestTextDoc({
+      ledger,
+      blobStore,
+      derivativeStore,
+      sourceCollectionId: "src_reg_f1",
+      evidenceId: "ev_u_cad",
+      passages: ["Canadian schedule lists 90 CAD/day under CTR-UNIT-COMP-1."]
+    });
+    const docAud = await ingestTextDoc({
+      ledger,
+      blobStore,
+      derivativeStore,
+      sourceCollectionId: "src_reg_f2",
+      evidenceId: "ev_u_aud",
+      passages: ["Australian schedule lists 110 AUD/day under CTR-UNIT-COMP-1."]
+    });
+    const docPerDetainee = await ingestTextDoc({
+      ledger,
+      blobStore,
+      derivativeStore,
+      sourceCollectionId: "src_reg_f1",
+      evidenceId: "ev_u_perdet",
+      passages: ["Per-detainee schedule lists 85 USD/detainee/day under CTR-UNIT-COMP-1."]
+    });
+
+    const knowledgeService = new KnowledgeService({
+      ledger,
+      workspaceId,
+      authorizeEvidence: async () => {},
+      resolveCitation: async () => {}
+    });
+    const decide = async (payload: Record<string, unknown>) =>
+      knowledgeService.execute(
+        {
+          decisionId: `dec_${Math.random().toString(36).slice(2)}`,
+          expectedRevision: (await knowledgeService.read()).revision,
+          ...payload
+        },
+        actor
+      );
+
+    await decide({
+      action: "propose",
+      proposals: [
+        {
+          assertionId: "as_u_ctr",
+          workspaceId,
+          kind: "entity",
+          predicate: "name",
+          mentionId: "m_u_ctr",
+          entityType: "contract",
+          value: { type: "string", value: "CTR-UNIT-COMP-1" },
+          evidence: [docCad.citationFor(0, "CTR-UNIT-COMP-1")],
+          schemaId: "investigation.v1",
+          provenance: { kind: "manual" }
+        },
+        {
+          assertionId: "as_u_cad",
+          workspaceId,
+          kind: "fact",
+          subjectMentionId: "m_u_ctr",
+          predicate: "amount",
+          value: { type: "number", value: 90, unit: "CAD/day" },
+          evidence: [docCad.citationFor(0, "Canadian schedule lists 90 CAD/day under CTR-UNIT-COMP-1.")],
+          schemaId: "investigation.v1",
+          provenance: { kind: "manual" }
+        },
+        {
+          assertionId: "as_u_aud",
+          workspaceId,
+          kind: "fact",
+          subjectMentionId: "m_u_ctr",
+          predicate: "amount",
+          value: { type: "number", value: 110, unit: "AUD/day" },
+          evidence: [docAud.citationFor(0, "Australian schedule lists 110 AUD/day under CTR-UNIT-COMP-1.")],
+          schemaId: "investigation.v1",
+          provenance: { kind: "manual" }
+        },
+        {
+          assertionId: "as_u_perdet",
+          workspaceId,
+          kind: "fact",
+          subjectMentionId: "m_u_ctr",
+          predicate: "amount",
+          value: { type: "number", value: 85, unit: "USD/detainee/day" },
+          evidence: [docPerDetainee.citationFor(0, "Per-detainee schedule lists 85 USD/detainee/day under CTR-UNIT-COMP-1.")],
+          schemaId: "investigation.v1",
+          provenance: { kind: "manual" }
+        }
+      ]
+    });
+    const proposals = (await knowledgeService.read()).proposals;
+    await decide({
+      action: "review",
+      reviews: proposals.map((proposal) => ({
+        assertionId: proposal.assertionId,
+        proposalEventId: proposal.proposalEventId,
+        action: "accept",
+        rationale: "Accepted unit compatibility fixtures."
+      }))
+    });
+
+    await syncLedgerToHelix({ transport, databaseName: workspaceId, ledger, blobStore, derivativeStore });
+
+    const scope = makeScope({
+      client: transport,
+      databaseName: workspaceId,
+      ledger,
+      blobStore,
+      derivativeStore
+    });
+
+    const beforeCompatible = await findAdvisoryConflictSeeds(scope, {
+      hubKeys: [identifierHubStableKey("contract", "ctr-unit-comp-1")]
+    });
+    expect(beforeCompatible.seeds).toEqual([]);
+
+    await ingestCsvDoc({
+      ledger,
+      blobStore,
+      derivativeStore,
+      sourceCollectionId: "src_reg_f2",
+      evidenceId: "ev_u_annual_2",
+      headers: ["Contract Number", "Annual Cost"],
+      rows: [["CTR-UNIT-COMP-1", "$650,000"]]
+    });
+    await syncLedgerToHelix({ transport, databaseName: workspaceId, ledger, blobStore, derivativeStore });
+
+    const afterCompatible = await findAdvisoryConflictSeeds(scope, {
+      hubKeys: [identifierHubStableKey("contract", "ctr-unit-comp-1")]
+    });
+    expect(afterCompatible.seeds).toHaveLength(1);
+    expect(afterCompatible.seeds[0]!.unit).toBe("usd/year");
+    expect(afterCompatible.seeds[0]!.values).toEqual([500000, 650000]);
+  });
+
+  it("continues multi-hop traversal past a matched target hub when it lies on the only permitted route to another requested target", async () => {
+    const ledger = new InMemoryEventLedger();
+    const { blobStore, derivativeStore } = makeStores("cestus-c8-reg-g-");
+    const transport = new InMemoryHelixGraphTransport();
+
+    await seedSchemaAndAgency(ledger, "src_reg_g1", "agency_reg_g1", "Hop Agency North");
+    await seedSchemaAndAgency(ledger, "src_reg_g2", "agency_reg_g2", "Hop Agency South");
+
+    await ingestTextDoc({
+      ledger,
+      blobStore,
+      derivativeStore,
+      sourceCollectionId: "src_reg_g1",
+      evidenceId: "ev_hop_1",
+      passages: ["Contract CTR-HOP-1 awarded to Vendor VID-HOP-2."]
+    });
+    await ingestTextDoc({
+      ledger,
+      blobStore,
+      derivativeStore,
+      sourceCollectionId: "src_reg_g2",
+      evidenceId: "ev_hop_2",
+      passages: ["Vendor VID-HOP-2 operates Facility FAC-HOP-3."]
+    });
+    const shortcutDoc = await ingestTextDoc({
+      ledger,
+      blobStore,
+      derivativeStore,
+      sourceCollectionId: "src_reg_g1",
+      evidenceId: "ev_hop_withheld",
+      passages: ["Direct draft linking CTR-HOP-1 to FAC-HOP-3."]
+    });
+    await ledger.append({
+      type: "evidence.redaction.applied",
+      version: 1,
+      streamId: "evidence_ev_hop_withheld",
+      context: ctx("corr_hop_redact"),
+      payload: {
+        evidenceId: "ev_hop_withheld",
+        redactionId: "redaction_hop_1",
+        appliedBy: actor.id,
+        redactedContentHash: shortcutDoc.contentHash,
+        rationale: "Protected draft shortcut"
+      }
+    } as AppendableKnowledgeEvent<"evidence.redaction.applied">);
+
+    await syncLedgerToHelix({ transport, databaseName: workspaceId, ledger, blobStore, derivativeStore });
+
+    const scope = makeScope({
+      client: transport,
+      databaseName: workspaceId,
+      ledger,
+      blobStore,
+      derivativeStore
+    });
+    const result = await findInvestigativeConnectionPaths(scope, {
+      source: { kind: "hub", hubKind: "contract", value: "CTR-HOP-1" },
+      targetHubs: [
+        { hubKind: "vendor", value: "VID-HOP-2" },
+        { hubKind: "facility", value: "FAC-HOP-3" }
+      ],
+      maxHops: 4
+    });
+
+    const vendorPaths = result.paths.filter((path) => path.target.stableKey === "hub:vendor:vid-hop-2");
+    const facilityPaths = result.paths.filter((path) => path.target.stableKey === "hub:facility:fac-hop-3");
+    expect(vendorPaths.length).toBeGreaterThanOrEqual(1);
+    expect(vendorPaths[0]!.hopCount).toBe(2);
+    expect(facilityPaths.length).toBeGreaterThanOrEqual(1);
+    expect(facilityPaths[0]!.hopCount).toBe(4);
+    expect(facilityPaths[0]!.hubKeys).toEqual([
+      "hub:contract:ctr-hop-1",
+      "hub:facility:fac-hop-3",
+      "hub:vendor:vid-hop-2"
+    ]);
+    expect(result.paths.every((path) => path.evidenceRefs.every((ref) => ref.evidenceId !== "ev_hop_withheld"))).toBe(
+      true
+    );
+  });
+
+  it("handles PR #168 Devin Review edge cases: multi-citation metric grounding, complete-token identifier matching, periodic count units, hyphenated Tax-ID, and trailing # contract headers", async () => {
+    expect(quoteMentionsIdentifierHub("contract", "po-123", "See PO-123-45 for details.")).toBe(false);
+    expect(quoteMentionsIdentifierHub("contract", "po-123", "See PO-123/45 for details.")).toBe(false);
+    expect(quoteMentionsIdentifierHub("contract", "po-123", "See PO-123_45 for details.")).toBe(false);
+    expect(quoteMentionsIdentifierHub("contract", "po-123", "See X-PO-123 for details.")).toBe(false);
+    expect(quoteMentionsIdentifierHub("contract", "po-123", "See PO-123.")).toBe(true);
+
+    expect(
+      extractIdentifierHubsFromTableCells([
+        { header: "Vendor Tax-ID", value: "12-3456789" },
+        { header: "Vendor Tax", value: "$400" },
+        { header: "Contract Tax Amount", value: "$900" },
+        { header: "Vendor Contract #", value: "CTR-HASH-55" },
+        { header: "Agency PO #", value: "PO-HASH-66" }
+      ]).map((hub) => hub.stableKey)
+    ).toEqual([
+      "hub:contract:ctr-hash-55",
+      "hub:contract:po-hash-66",
+      "hub:vendor:ein:12-3456789"
+    ]);
+    expect(extractIdentifierHubsFromText("Vendor Tax-ID: 12-3456789").map((hub) => hub.stableKey)).toEqual([
+      "hub:vendor:ein:12-3456789"
+    ]);
+
+    expect(normalizeMetricUnit(undefined, "Annual Bed Count")).toBe("beds");
+    expect(quantitativeFieldGroupForLabel("Annual Bed Count", "beds")).toBe("count");
+    expect(normalizeMetricUnit(undefined, "Annual Inmate Count")).toBe("people");
+    expect(quantitativeFieldGroupForLabel("Annual Inmate Count", "people")).toBe("count");
+
+    const ledger = new InMemoryEventLedger();
+    const { blobStore, derivativeStore } = makeStores("cestus-c8-devin-168-");
+    const transport = new InMemoryHelixGraphTransport();
+
+    await seedSchemaAndAgency(ledger, "src_d168_1", "agency_d168_1", "Devin Audit One", true);
+    await seedSchemaAndAgency(ledger, "src_d168_2", "agency_d168_2", "Devin Audit Two");
+
+    await ingestCsvDoc({
+      ledger,
+      blobStore,
+      derivativeStore,
+      sourceCollectionId: "src_d168_1",
+      evidenceId: "ev_d168_beds",
+      headers: ["Facility ID", "Annual Bed Count"],
+      rows: [["FAC-SNAP-1", "100"]]
+    });
+    await ingestCsvDoc({
+      ledger,
+      blobStore,
+      derivativeStore,
+      sourceCollectionId: "src_d168_2",
+      evidenceId: "ev_d168_inmates",
+      headers: ["Facility ID", "Annual Inmate Count"],
+      rows: [["FAC-SNAP-1", "80"]]
+    });
+
+    const docLedgerAmt = await ingestTextDoc({
+      ledger,
+      blobStore,
+      derivativeStore,
+      sourceCollectionId: "src_d168_1",
+      evidenceId: "ev_d168_ledger",
+      passages: ["Disbursement ledger records USD 75000 paid on 2025-06-15."]
+    });
+    const docSchedAddr = await ingestTextDoc({
+      ledger,
+      blobStore,
+      derivativeStore,
+      sourceCollectionId: "src_d168_1",
+      evidenceId: "ev_d168_sched",
+      passages: ["Harbor Operator LLC facility schedule lists 900 Harbor Boulevard as the operating site."]
+    });
+    const docOtherAmt = await ingestTextDoc({
+      ledger,
+      blobStore,
+      derivativeStore,
+      sourceCollectionId: "src_d168_2",
+      evidenceId: "ev_d168_other",
+      passages: ["External audit of Harbor Operator LLC at 900 Harbor Boulevard reports USD 95000 paid on 2025-06-15."]
+    });
+    const docPoLong = await ingestTextDoc({
+      ledger,
+      blobStore,
+      derivativeStore,
+      sourceCollectionId: "src_d168_1",
+      evidenceId: "ev_d168_po_long",
+      passages: ["Sub-order PO-123-45 references parent agreement."]
+    });
+    const docPoExact = await ingestTextDoc({
+      ledger,
+      blobStore,
+      derivativeStore,
+      sourceCollectionId: "src_d168_1",
+      evidenceId: "ev_d168_po_exact",
+      passages: ["Primary purchase order PO-123 approved by comptroller."]
+    });
+
+    const knowledgeService = new KnowledgeService({
+      ledger,
+      workspaceId,
+      authorizeEvidence: async () => {},
+      resolveCitation: async () => {}
+    });
+    const decide = async (payload: Record<string, unknown>) =>
+      knowledgeService.execute(
+        {
+          decisionId: `dec_${Math.random().toString(36).slice(2)}`,
+          expectedRevision: (await knowledgeService.read()).revision,
+          ...payload
+        },
+        actor
+      );
+
+    await decide({
+      action: "propose",
+      proposals: [
+        {
+          assertionId: "as_d168_org",
+          workspaceId,
+          kind: "entity",
+          predicate: "name",
+          mentionId: "m_d168_org",
+          entityType: "organization",
+          value: { type: "string", value: "Harbor Operator LLC" },
+          evidence: [docSchedAddr.citationFor(0, "Harbor Operator LLC")],
+          schemaId: "investigation.v1",
+          provenance: { kind: "manual" }
+        },
+        {
+          assertionId: "as_d168_ctr",
+          workspaceId,
+          kind: "entity",
+          predicate: "name",
+          mentionId: "m_d168_ctr",
+          entityType: "contract",
+          value: { type: "string", value: "Primary purchase order" },
+          evidence: [docPoExact.citationFor(0, "Primary purchase order")],
+          schemaId: "investigation.v1",
+          provenance: { kind: "manual" }
+        },
+        {
+          assertionId: "as_d168_po_id",
+          workspaceId,
+          kind: "fact",
+          subjectMentionId: "m_d168_ctr",
+          predicate: "identifier",
+          value: { type: "string", value: "PO-123" },
+          evidence: [
+            docPoLong.citationFor(0, "Sub-order PO-123-45 references parent agreement."),
+            docPoExact.citationFor(0, "Primary purchase order PO-123 approved by comptroller.")
+          ],
+          schemaId: "investigation.v1",
+          provenance: { kind: "manual" }
+        },
+        {
+          assertionId: "as_d168_occ_1",
+          workspaceId,
+          kind: "occurrence",
+          predicate: "payment",
+          occurrenceId: "occ_d168_1",
+          participants: [{ mentionId: "m_d168_org", role: "payee" }],
+          occurredTime: { start: "2025-06-15", uncertain: false },
+          value: { type: "string", value: "Disbursement ledger records" },
+          attributes: [
+            { predicate: "amount", value: { type: "number", value: 75000, unit: "USD" } },
+            { predicate: "address", value: { type: "string", value: "900 Harbor Boulevard" } }
+          ],
+          evidence: [
+            docLedgerAmt.citationFor(0, "Disbursement ledger records USD 75000 paid on 2025-06-15."),
+            docSchedAddr.citationFor(0, "Harbor Operator LLC facility schedule lists 900 Harbor Boulevard as the operating site.")
+          ],
+          schemaId: "investigation.v1",
+          provenance: { kind: "manual" }
+        },
+        {
+          assertionId: "as_d168_occ_2",
+          workspaceId,
+          kind: "occurrence",
+          predicate: "payment",
+          occurrenceId: "occ_d168_2",
+          participants: [{ mentionId: "m_d168_org", role: "payee" }],
+          occurredTime: { start: "2025-06-15", uncertain: false },
+          value: { type: "string", value: "External audit" },
+          attributes: [
+            { predicate: "amount", value: { type: "number", value: 95000, unit: "USD" } },
+            { predicate: "address", value: { type: "string", value: "900 Harbor Boulevard" } }
+          ],
+          evidence: [docOtherAmt.citationFor(0, "External audit of Harbor Operator LLC at 900 Harbor Boulevard reports USD 95000 paid on 2025-06-15.")],
+          schemaId: "investigation.v1",
+          provenance: { kind: "manual" }
+        }
+      ]
+    });
+
+    const proposals = (await knowledgeService.read()).proposals;
+    await decide({
+      action: "review",
+      reviews: proposals.map((proposal) => ({
+        assertionId: proposal.assertionId,
+        proposalEventId: proposal.proposalEventId,
+        action: "accept",
+        rationale: "Verified PR #168 Devin findings."
+      }))
+    });
+
+    await syncLedgerToHelix({ transport, databaseName: workspaceId, ledger, blobStore, derivativeStore });
+
+    const hubLinks = await transport.findEdgesByLabel(workspaceId, linkedToHubEdgeLabel);
+    const po123Link = hubLinks.find(
+      (edge) =>
+        edge.properties.sourceKind === "entity-fact" &&
+        edge.properties.assertionId === "as_d168_po_id" &&
+        edge.toStableKey === "hub:contract:po-123"
+    );
+    expect(po123Link).toBeDefined();
+    expect(po123Link?.properties.sourceId).toBe("ev_d168_po_exact");
+
+    const occAddrLink = hubLinks.find(
+      (edge) =>
+        edge.properties.sourceKind === "occurrence" &&
+        edge.properties.assertionId === "as_d168_occ_1" &&
+        edge.toStableKey === "hub:address:900 harbor blvd"
+    );
+    expect(occAddrLink).toBeDefined();
+    expect(occAddrLink?.properties.sourceId).toBe("ev_d168_sched");
+
+    const scope = makeScope({
+      client: transport,
+      databaseName: workspaceId,
+      ledger,
+      blobStore,
+      derivativeStore
+    });
+
+    const facSnapSeeds = await findAdvisoryConflictSeeds(scope, {
+      hubKeys: [identifierHubStableKey("facility", "fac-snap-1")]
+    });
+    expect(facSnapSeeds.seeds).toEqual([]);
+
+    const harborSeeds = await findAdvisoryConflictSeeds(scope, {
+      hubKeys: [identifierHubStableKey("address", "900 harbor blvd")]
+    });
+    expect(harborSeeds.seeds).toHaveLength(1);
+    expect(harborSeeds.seeds[0]!.values).toEqual([75000, 95000]);
+    const ref75k = harborSeeds.seeds[0]!.evidenceRefs.find((ref) => ref.value === 75000);
+    expect(ref75k).toBeDefined();
+    expect(ref75k?.evidenceId).toBe("ev_d168_ledger");
+    expect(ref75k?.contentHash).toBe(docLedgerAmt.contentHash);
+    expect(ref75k?.quote).toContain("USD 75000");
+    expect(harborSeeds.seeds[0]!.evidenceRefs.every((ref) => ref.evidenceId !== "ev_d168_sched")).toBe(true);
   });
 });

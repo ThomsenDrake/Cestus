@@ -29,6 +29,7 @@ import {
   syncLedgerToHelix
 } from "../src/helix-adapter.js";
 import {
+  HELIX_IDENTIFIER_HUBS_VERSION,
   identifierHubLabel,
   investigativeBridgeLabel,
   investigativeProjectionKey,
@@ -205,7 +206,8 @@ describe("default stableKey equality indexes", () => {
     await writer.appendNode({
       label: investigativeProjectionLabel,
       stableKey: investigativeProjectionKey,
-      provenance: { sourceId: databaseName, sourceEventId: registered.id, authorityId: registered.id }
+      provenance: { sourceId: databaseName, sourceEventId: registered.id, authorityId: registered.id },
+      properties: { identifierHubsVersion: HELIX_IDENTIFIER_HUBS_VERSION }
     });
     const head = ledgerWatermarkFromEvents(await ledger.readAll());
     await writer.appendWatermark({
