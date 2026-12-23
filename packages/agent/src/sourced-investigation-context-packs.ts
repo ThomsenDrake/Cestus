@@ -85,7 +85,7 @@ const itemSchema = z.object({
 });
 const emptyProofSchema = z.object({
   artifactHash: hashSchema,
-  sourceEventIds: z.array(eventIdSchema).min(1).max(64)
+  sourceEventIds: z.array(eventIdSchema).min(1).max(1024)
 }).strict().superRefine((value, ctx) => {
   if (new Set(value.sourceEventIds).size !== value.sourceEventIds.length) {
     ctx.addIssue({ code: "custom", path: ["sourceEventIds"], message: "empty timeline proof event ids must be unique" });

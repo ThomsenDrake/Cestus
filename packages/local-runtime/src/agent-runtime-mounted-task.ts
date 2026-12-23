@@ -171,6 +171,10 @@ import {
 } from "./specialist-graph-context.js";
 import { registerLocalRuntimeSelectedPrrContextPacks } from "./agent-prr-context-packs.js";
 import {
+  runMountedReportCloudTask,
+  runMountedTimelineCloudTask
+} from "./mounted-timeline-report-runners.js";
+import {
   serializeMountedLedgerWrite,
   serializeMountedTaskArtifactEffect
 } from "./mounted-task-effect-coordination.js";
@@ -885,6 +889,7 @@ interface RunMountedAdvisoryTaskInput {
 interface MountedTimelineDraftContext {
   readonly sourceEventIds: readonly string[];
   readonly rangeAssertionByItemId?: ReadonlyMap<string, string>;
+  readonly itemEvidenceIds?: ReadonlyMap<string, readonly string[]>;
   readonly artifacts: readonly {
     readonly contentHash: ContentHash;
     readonly bytes: Buffer;
@@ -1032,6 +1037,30 @@ export function createMountedSourcedInvestigationExecutionPort(input: {
             beforePromptArtifactWriteForTest: input.beforePromptArtifactWriteForTest
           })
         }, { acquireHandoff, model });
+      }
+      if (
+        (task.runType === "timeline-builder" || task.runType === "report-builder") &&
+        input.specialistGraph !== undefined &&
+        model !== undefined &&
+        input.legacySourcedTurnApprovalForTest !== true
+      ) {
+        const runnerInput = {
+          handle: input.handle,
+          specialistGraph: input.specialistGraph,
+          now: input.now,
+          taskId: task.taskId,
+          runId: task.runId,
+          ...(task.investigationId === undefined ? {} : { investigationId: task.investigationId }),
+          evidenceIds: task.evidenceIds,
+          ...(input.operator === undefined ? {} : { operator: input.operator }),
+          ...(input.beforePromptArtifactWriteForTest === undefined ? {} : {
+            beforePromptArtifactWriteForTest: input.beforePromptArtifactWriteForTest
+          })
+        };
+        const deps = mountedTimelineReportCloudDeps();
+        return task.runType === "timeline-builder"
+          ? await runMountedTimelineCloudTask(runnerInput, { acquireHandoff, model }, deps)
+          : await runMountedReportCloudTask(runnerInput, { acquireHandoff, model }, deps);
       }
       return await runMountedSourcedInvestigation({
         handle: input.handle,
@@ -1452,7 +1481,10 @@ async function failMountedAdvisoryLiveAttempt(input: {
     event.type === "agent.specialist-run.started" && event.payload.runId === input.runId
   );
   if (started?.payload.taskId === undefined ||
-    (!isMountedAdvisoryRunType(started.payload.runType) && started.payload.runType !== "contradiction-finder")) return;
+    (!isMountedAdvisoryRunType(started.payload.runType) &&
+      started.payload.runType !== "contradiction-finder" &&
+      started.payload.runType !== "timeline-builder" &&
+      started.payload.runType !== "report-builder")) return;
   const projection = buildAgentProjection(events);
   const task = projection.tasks.get(started.payload.taskId);
   const run = projection.runs.get(input.runId);
@@ -2453,6 +2485,7 @@ async function runMountedSourcedInvestigationTaskInternal(
             const { runId: _runId, taskId: _taskId, ...packetInput } = reportPacketInput;
             return {
               ...packetInput,
+              ...(input.investigationId === undefined ? {} : { investigationId: input.investigationId }),
               contextPackRefs: contextPacks.map((pack) => pack.ref),
               promptArtifactHash: promptArtifact.manifest.inputArtifactHash as ContentHash,
               artifactStore: materialStore
@@ -3610,6 +3643,54 @@ async function runMountedContradictionCloudTaskInternal(
     recorded: Object.freeze({ handoff: mounted.result.handoff }),
     replay,
     cockpit
+  });
+}
+
+function mountedTimelineReportCloudDeps() {
+  return Object.freeze({
+    residentAgentId,
+    residentActor,
+    createLocalRuntime: mountedResidentTaskLocalAgentRuntimeFactory,
+    captureAuthority: captureMountedTaskAuthority,
+    exactEvidenceBindings,
+    createRestrictionCache: createMountedModelInputRestrictionCache,
+    mountedModelInputRestriction,
+    verifyMountedEvidenceSourceBytes,
+    buildContextReadSnapshot,
+    mountedSpecialistFindings,
+    readOptionalTimelineDraft: readOptionalMountedTimelineDraftContext,
+    readOptionalContradictionDraft: readOptionalMountedContradictionDraftContext,
+    appendClaim: appendMountedSourcedInvestigationClaim,
+    appendCheckpoint: appendMountedSourcedInvestigationDispatchCheckpoint,
+    startSpecialistRun: startMountedResidentSpecialistRun,
+    onlyAgentTailSince,
+    exactAssociatedPrrRequestId,
+    mountedCorpusQuerySeeds,
+    createContextRegistry: createMountedSourcedInvestigationContextRegistry,
+    resolveContextPacks: resolveSourcedInvestigationContextPacks,
+    assertTaskEffectAllowed: assertMountedTaskEffectAllowed,
+    revalidatingLedger: revalidatingMountedLedger,
+    preparedModelInputPassages,
+    taskFencedManifestStore,
+    seedContextProvenanceArtifacts,
+    putDependencyExact: putMountedSourcedDependencyExact,
+    mountedAdvisoryLiveReadiness,
+    groundedReportPacketInput: groundedMountedReportPacketInput,
+    projectReportPreviews: projectCanonicalMountedReportPreviews,
+    hasRecordedHandoff: hasRecordedSpecialistHandoff,
+    failLiveAttempt: failMountedAdvisoryLiveAttempt,
+    isStaleSourceAuthorityError,
+    allowedFailureAction,
+    mountedConflict,
+    createMountedError: (
+      status: 400 | 404 | 409,
+      safeMessage: string,
+      allowedRepairActions: readonly string[],
+      category?: MountedAdvisoryFailureCategory,
+      message?: string
+    ) => new MountedResidentTaskError(status, safeMessage, allowedRepairActions, category, message),
+    isMountedError: (error: unknown): error is MountedResidentTaskError =>
+      error instanceof MountedResidentTaskError
   });
 }
 
@@ -5920,6 +6001,7 @@ async function replayMountedTimelineDraftCandidate(input: {
   const citedEvidenceIds = new Set<string>();
   const items: MountedTimelineDraftContext["items"][number][] = [];
   const rangeAssertionByItemId = new Map<string, string>();
+  const itemEvidenceIds = new Map<string, readonly string[]>();
   let knowledgeGraph: ReturnType<typeof buildGraphProjection> | undefined;
   let historicalKnowledge: { events: readonly KnowledgeEvent[]; graph: ReturnType<typeof buildGraphProjection> } | undefined;
   let retiredCitation = false;
@@ -6076,6 +6158,17 @@ async function replayMountedTimelineDraftCandidate(input: {
       uncertaintyCategories: Object.freeze([...item.uncertainty.categories]),
       sourceEventIds: Object.freeze(exactItemEventIds)
     }));
+    const itemCitedEvidence = uniqueStrings([
+      ...item.evidence.map((citation) => citation.evidenceId),
+      ...item.assertions.map((citation) => citation.evidenceId),
+      ...(item.rangeEndpoints === undefined
+        ? []
+        : [item.rangeEndpoints.start.evidenceId, item.rangeEndpoints.end.evidenceId]),
+      ...input.evidence
+        .filter((binding) => exactItemEventIds.includes(binding.evidenceEventId))
+        .map((binding) => binding.evidenceId)
+    ]);
+    itemEvidenceIds.set(item.itemId, Object.freeze([...itemCitedEvidence].sort()));
   }
   if (retiredCitation || citedEvidenceIds.size === 0 || [...citedEvidenceIds].some((evidenceId) => !selectedById.has(evidenceId))) {
     return undefined;
@@ -6084,6 +6177,7 @@ async function replayMountedTimelineDraftCandidate(input: {
   return Object.freeze({
     sourceEventIds: Object.freeze(sourceEventIds),
     rangeAssertionByItemId,
+    itemEvidenceIds,
     artifacts: Object.freeze([{ contentHash: artifactHash, bytes: Buffer.from(bytes) }]),
     items: Object.freeze(items)
   });
@@ -6200,25 +6294,49 @@ function createMountedSourcedInvestigationContextRegistry(input: {
       ...(corpusSnapshot === undefined ? {} : { contextBuildSnapshot: corpusSnapshot })
     })
   });
+  const filterTimelineDraftForModelInput = (draft: MountedTimelineDraftContext) => {
+    const allowedItems = input.modelInputRestriction === undefined
+      ? draft.items
+      : draft.items.filter((item) => {
+          const citedIds = draft.itemEvidenceIds?.get(item.itemId) ?? [];
+          return !citedIds.some((evidenceId) => input.modelInputRestriction!.isWithheldEvidence(evidenceId)) &&
+            !textOrEmbeddedQuotesWithheld(item.summary, input.modelInputRestriction!) &&
+            !containsCredentialShapedEvidenceText(item.summary);
+        });
+    const withheldCount = draft.items.length - allowedItems.length;
+    const omissions = withheldCount > 0
+      ? [`${withheldCount} prior timeline item${withheldCount === 1 ? " was" : "s were"} withheld from model input by governance.`]
+      : allowedItems.length === 0
+        ? ["The prior sourced timeline contains no grounded timeline items."]
+        : [];
+    const sourceEventIds = allowedItems.length === 0
+      ? draft.sourceEventIds
+      : [...uniqueStrings(allowedItems.flatMap((item) => item.sourceEventIds))].sort();
+    return {
+      items: allowedItems,
+      sourceEventIds,
+      omissions,
+      ...(allowedItems.length === 0 ? {
+        emptyProof: {
+          artifactHash: draft.artifacts[0]!.contentHash,
+          sourceEventIds
+        }
+      } : {})
+    };
+  };
   if (input.runType === "contradiction-finder") {
     if (input.timelineDraft === undefined) {
       throw mountedConflict("Contradiction review requires mounted timeline context.");
     }
+    const filteredTimeline = filterTimelineDraftForModelInput(input.timelineDraft);
     registerTimelineDraftSummaryContextPack(registry, {
       scope: { kind: "task", id: input.taskId },
       generatedAt: input.now(),
       safeSummary: "A prior local sourced timeline is bound for advisory contradiction review.",
-      sourceEventIds: input.timelineDraft.sourceEventIds,
-      items: input.timelineDraft.items,
-      omissions: input.timelineDraft.items.length === 0
-        ? ["The prior sourced timeline contains no grounded timeline items."]
-        : [],
-      ...(input.timelineDraft.items.length === 0 ? {
-        emptyProof: {
-          artifactHash: input.timelineDraft.artifacts[0]!.contentHash,
-          sourceEventIds: input.timelineDraft.sourceEventIds
-        }
-      } : {})
+      sourceEventIds: filteredTimeline.sourceEventIds,
+      items: filteredTimeline.items,
+      omissions: filteredTimeline.omissions,
+      ...(filteredTimeline.emptyProof === undefined ? {} : { emptyProof: filteredTimeline.emptyProof })
     });
   }
   if (input.runType === "report-builder") {
@@ -6233,21 +6351,15 @@ function createMountedSourcedInvestigationContextRegistry(input: {
         safeSummary: "No prior sourced timeline is selected for this report packet."
       });
     } else {
+      const filteredTimeline = filterTimelineDraftForModelInput(input.timelineDraft);
       registerTimelineDraftSummaryContextPack(registry, {
         scope: { kind: "task", id: input.taskId },
         generatedAt: input.now(),
         safeSummary: "A prior canonical timeline is bound to the selected report evidence.",
-        sourceEventIds: input.timelineDraft.sourceEventIds,
-        items: input.timelineDraft.items,
-        omissions: input.timelineDraft.items.length === 0
-          ? ["The prior sourced timeline contains no grounded timeline items."]
-          : [],
-        ...(input.timelineDraft.items.length === 0 ? {
-          emptyProof: {
-            artifactHash: input.timelineDraft.artifacts[0]!.contentHash,
-            sourceEventIds: input.timelineDraft.sourceEventIds
-          }
-        } : {})
+        sourceEventIds: filteredTimeline.sourceEventIds,
+        items: filteredTimeline.items,
+        omissions: filteredTimeline.omissions,
+        ...(filteredTimeline.emptyProof === undefined ? {} : { emptyProof: filteredTimeline.emptyProof })
       });
     }
     const allowedContradictionItems = input.contradictionDraft === undefined

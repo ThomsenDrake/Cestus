@@ -246,7 +246,14 @@ export async function executeSourcedInvestigationWorkflow(
 
   const rawOutput = await input.execution.invoke();
   const artifact = input.runType === "timeline-builder"
-    ? buildTimelineArtifact(input, contextPacks, contextPackRefs, catalog, rawOutput)
+    ? buildTimelineArtifactFromContext({
+        runId: input.runId,
+        taskId: input.taskId,
+        ...(input.investigationId === undefined ? {} : { investigationId: input.investigationId }),
+        contextPacks,
+        rawOutput,
+        executionMode: input.execution.mode
+      })
     : buildContradictionDossierFromContext({
         runId: input.runId,
         taskId: input.taskId,
@@ -528,20 +535,92 @@ function buildSourceCatalog(contextPacks: readonly VerifiedResolvedContextPack[]
   });
 }
 
-function buildTimelineArtifact(
-  input: ExecuteSourcedInvestigationWorkflowInput,
-  contextPacks: readonly VerifiedResolvedContextPack[],
-  contextPackRefs: readonly ContextPackRef[],
-  catalog: SourceCatalog,
+const timelineSchemaChunkLimit = 24;
+const maxTimelineChunkedEntries = 1_000;
+
+export function validateTimelineBuilderOutputChunked(
   rawOutput: unknown
+): TimelineBuilderSourcedTimelineOutput {
+  if (
+    rawOutput !== null &&
+    typeof rawOutput === "object" &&
+    !Array.isArray(rawOutput)
+  ) {
+    const recordValue = rawOutput as Record<string, unknown>;
+    const rawOmitted = Array.isArray(recordValue.omittedSources) ? recordValue.omittedSources : undefined;
+    const rawUnresolved = Array.isArray(recordValue.unresolvedPrompts) ? recordValue.unresolvedPrompts : undefined;
+    const needsChunking =
+      (rawOmitted !== undefined && rawOmitted.length > timelineSchemaChunkLimit) ||
+      (rawUnresolved !== undefined && rawUnresolved.length > timelineSchemaChunkLimit);
+    if (needsChunking) {
+      if (
+        (rawOmitted !== undefined && rawOmitted.length > maxTimelineChunkedEntries) ||
+        (rawUnresolved !== undefined && rawUnresolved.length > maxTimelineChunkedEntries)
+      ) {
+        throw new Error("Timeline omitted-source or unresolved-prompt count exceeds bounded validation limits.");
+      }
+      const head = validateProductionSpecialistProviderOutput({
+        runType: "timeline-builder",
+        value: {
+          ...recordValue,
+          ...(rawOmitted === undefined ? {} : { omittedSources: rawOmitted.slice(0, timelineSchemaChunkLimit) }),
+          ...(rawUnresolved === undefined ? {} : { unresolvedPrompts: rawUnresolved.slice(0, timelineSchemaChunkLimit) })
+        }
+      });
+      if (head.runType !== "timeline-builder") throw new Error("Timeline output type is invalid.");
+      const omittedSources = [...head.value.omittedSources];
+      const unresolvedPrompts = [...head.value.unresolvedPrompts];
+      const maxLength = Math.max(rawOmitted?.length ?? 0, rawUnresolved?.length ?? 0);
+      for (let offset = timelineSchemaChunkLimit; offset < maxLength; offset += timelineSchemaChunkLimit) {
+        const chunk = validateProductionSpecialistProviderOutput({
+          runType: "timeline-builder",
+          value: {
+            timelineItems: [],
+            omissionReasons: [],
+            omittedSources: rawOmitted === undefined ? [] : rawOmitted.slice(offset, offset + timelineSchemaChunkLimit),
+            unresolvedPrompts: rawUnresolved === undefined ? [] : rawUnresolved.slice(offset, offset + timelineSchemaChunkLimit)
+          }
+        });
+        if (chunk.runType !== "timeline-builder") throw new Error("Timeline output type is invalid.");
+        omittedSources.push(...chunk.value.omittedSources);
+        unresolvedPrompts.push(...chunk.value.unresolvedPrompts);
+      }
+      return deepFreeze({
+        timelineItems: head.value.timelineItems,
+        omissionReasons: head.value.omissionReasons,
+        omittedSources,
+        unresolvedPrompts
+      }) as TimelineBuilderSourcedTimelineOutput;
+    }
+  }
+  const envelope = validateProductionSpecialistProviderOutput({ runType: "timeline-builder", value: rawOutput });
+  if (envelope.runType !== "timeline-builder") throw new Error("Timeline output type is invalid.");
+  return envelope.value;
+}
+
+export interface BuildTimelineArtifactFromContextInput {
+  readonly runId: string;
+  readonly taskId: string;
+  readonly investigationId?: string;
+  readonly contextPacks: readonly VerifiedResolvedContextPack[];
+  readonly rawOutput: unknown;
+  readonly executionMode?: "local" | "fake" | "remote";
+  readonly withheldEvidenceIds?: ReadonlySet<string>;
+  readonly allowMultipleCitationsPerEvidence?: boolean;
+  readonly fillUncitedEvidenceAsOmitted?: boolean;
+}
+
+export function buildTimelineArtifactFromContext(
+  input: BuildTimelineArtifactFromContextInput
 ): SourcedTimelineArtifact {
-  const corpus = corpusPassagesFromPacks(contextPacks);
+  const contextPackRefs = Object.freeze(input.contextPacks.map((pack) => pack.ref));
+  const catalog = buildSourceCatalog(input.contextPacks);
+  const corpus = corpusPassagesFromPacks(input.contextPacks);
+  const executionMode = input.executionMode ?? "local";
   const offeredPassageCount = corpus?.status === "bound" ? corpus.passages.length : 0;
   let citedPassageCount = 0;
   let droppedCitationCount = 0;
-  const envelope = validateProductionSpecialistProviderOutput({ runType: "timeline-builder", value: rawOutput });
-  if (envelope.runType !== "timeline-builder") throw new Error("Timeline output type is invalid.");
-  const output: TimelineBuilderSourcedTimelineOutput = envelope.value;
+  const output: TimelineBuilderSourcedTimelineOutput = validateTimelineBuilderOutputChunked(input.rawOutput);
   const itemIds = new Set<string>();
   const items = output.timelineItems.map((item): SourcedTimelineArtifactItem => {
     if (itemIds.has(item.itemId)) throw new Error("Timeline item IDs must be stable and unique.");
@@ -550,7 +629,7 @@ function buildTimelineArtifact(
     const assertions = item.assertionRefs.map((ref) => requiredCatalogRef(catalog.assertions, ref, "timeline assertion"));
     const prrEvents = item.prrEventRefs.map((ref) => requiredCatalogRef(catalog.prrEvents, ref, "timeline PRR event"));
     const endpoints = item.rangeEndpointRefs;
-    if (endpoints && (input.execution.mode !== "local" ||
+    if (endpoints && (executionMode !== "local" ||
         !catalog.sourceEventIds.includes(endpoints.proposalEventId) || !catalog.sourceEventIds.includes(endpoints.acceptedEventId))) {
       throw new Error("Timeline range endpoints require exact local graph provenance.");
     }
@@ -559,6 +638,19 @@ function buildTimelineArtifact(
       start: requiredCatalogRef(catalog.evidence, endpoints.start, "timeline range start evidence"),
       end: requiredCatalogRef(catalog.evidence, endpoints.end, "timeline range end evidence")
     };
+    if (
+      input.withheldEvidenceIds !== undefined &&
+      (
+        evidence.some((citation) => input.withheldEvidenceIds!.has(citation.evidenceId)) ||
+        assertions.some((citation) => input.withheldEvidenceIds!.has(citation.evidenceId)) ||
+        (rangeEndpoints !== undefined && (
+          input.withheldEvidenceIds.has(rangeEndpoints.start.evidenceId) ||
+          input.withheldEvidenceIds.has(rangeEndpoints.end.evidenceId)
+        ))
+      )
+    ) {
+      throw new Error("Timeline item cannot cite governance-withheld evidence.");
+    }
     const citedRefs = new Set([...item.evidenceRefs, ...item.assertionRefs, ...item.prrEventRefs,
       ...(endpoints ? [endpoints.start, endpoints.end] : [])]);
     if (citedRefs.size === 0) throw new Error("Timeline item requires at least one exact source ref; unsourced items are rejected.");
@@ -628,6 +720,7 @@ function buildTimelineArtifact(
   const omittedEvidenceIds = output.omittedSources.map((omission) => omission.sourceRef);
   const endpointEvidenceIds = items.flatMap(item => item.rangeEndpoints
     ? [item.rangeEndpoints.start.evidenceId, item.rangeEndpoints.end.evidenceId] : []);
+  const assertionEvidenceIds = items.flatMap((item) => item.assertions.map((assertion) => assertion.evidenceId));
   const citedCounts = new Map<string, number>();
   for (const evidenceId of directEvidenceCitations) {
     citedCounts.set(evidenceId, (citedCounts.get(evidenceId) ?? 0) + 1);
@@ -636,11 +729,31 @@ function buildTimelineArtifact(
   for (const evidenceId of omittedEvidenceIds) {
     omittedCounts.set(evidenceId, (omittedCounts.get(evidenceId) ?? 0) + 1);
   }
+  const allOmittedSources = [...omittedSources];
+  const omissionReasons = [...output.omissionReasons];
+  if (input.fillUncitedEvidenceAsOmitted === true) {
+    const citedSet = new Set<string>([...citedCounts.keys(), ...endpointEvidenceIds, ...assertionEvidenceIds]);
+    const missing = selectedEvidenceIds
+      .filter((evidenceId) => !citedSet.has(evidenceId) && !omittedCounts.has(evidenceId))
+      .sort((left, right) => left.localeCompare(right));
+    for (const evidenceId of missing) {
+      allOmittedSources.push(Object.freeze({
+        sourceRef: evidenceId,
+        reason: input.withheldEvidenceIds?.has(evidenceId) === true
+          ? "Selected evidence was withheld from model input by governance."
+          : "No grounded timeline item cited this selected evidence."
+      }));
+      omittedCounts.set(evidenceId, 1);
+    }
+    if (missing.length > 0 && omissionReasons.length === 0) {
+      omissionReasons.push("Selected evidence without a grounded timeline item was omitted.");
+    }
+  }
   if (
-    [...citedCounts.values()].some((count) => count !== 1) ||
+    (input.allowMultipleCitationsPerEvidence !== true && [...citedCounts.values()].some((count) => count !== 1)) ||
     [...omittedCounts.values()].some((count) => count !== 1) ||
-    [...citedCounts.keys(), ...endpointEvidenceIds].some((evidenceId) => omittedCounts.has(evidenceId)) ||
-    !sameStringSet([...new Set([...citedCounts.keys(), ...endpointEvidenceIds, ...omittedCounts.keys()])], selectedEvidenceIds)
+    [...citedCounts.keys(), ...endpointEvidenceIds, ...assertionEvidenceIds].some((evidenceId) => omittedCounts.has(evidenceId)) ||
+    !sameStringSet([...new Set([...citedCounts.keys(), ...endpointEvidenceIds, ...assertionEvidenceIds, ...omittedCounts.keys()])], selectedEvidenceIds)
   ) {
     throw new Error(
       "Timeline selected evidence coverage must cite or explicitly omit every selected evidence ID exactly once."
@@ -664,8 +777,8 @@ function buildTimelineArtifact(
       publicationAllowed: false
     },
     items,
-    omittedSources,
-    omissionReasons: [...output.omissionReasons],
+    omittedSources: allOmittedSources,
+    omissionReasons,
     unresolvedPrompts: [...output.unresolvedPrompts],
     ...(citationAudit === undefined ? {} : { citationAudit }),
     contextPackRefs

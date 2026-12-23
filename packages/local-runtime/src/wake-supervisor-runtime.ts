@@ -577,7 +577,10 @@ export function createResidentSupervisionRuntime(
               onRenewed: () => {
                 leaseRenewedDuringCycle = true;
               },
-              maxActiveDurationMs: task.runType === "investigation-planner" || task.runType === "contradiction-finder"
+              maxActiveDurationMs: task.runType === "investigation-planner" ||
+                task.runType === "contradiction-finder" ||
+                task.runType === "timeline-builder" ||
+                task.runType === "report-builder"
                 ? maximumPlannerRunLeaseRenewalWindowMs
                 : maximumActiveRunLeaseRenewalWindowMs
             });

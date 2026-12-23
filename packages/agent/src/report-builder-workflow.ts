@@ -85,6 +85,7 @@ export interface AssembleLocalReportPacketInput {
     readonly quote: string;
     readonly startUtf16?: number | undefined;
   }[] | undefined;
+  readonly allowedCitationEvidenceIds?: ReadonlySet<string> | undefined;
   readonly withheldEvidenceIds?: ReadonlySet<string> | undefined;
 }
 
@@ -161,6 +162,7 @@ export interface AgentReportPublicSafePreviewDto {
 }
 
 export interface ExecuteLocalReportBuilderWorkflowInput extends AssembleLocalReportPacketInput {
+  readonly investigationId?: string | undefined;
   readonly contextPackRefs: readonly ContextPackRef[];
   readonly promptArtifactHash?: ContentHash;
   readonly artifactStore: SpecialistHandoffManifestStore;
@@ -371,7 +373,7 @@ export function assembleLocalReportPacket(input: AssembleLocalReportPacketInput)
       kind: "contradiction",
       summary: candidate.rationale,
       caveat: candidate.confidenceCaveat,
-      sourceRefs: Object.freeze(validateRiskSourceRefs(candidate.sourceRefs, sources))
+      sourceRefs: Object.freeze(validateRiskSourceRefs(candidate.sourceRefs, sources, requestedEvidenceSet))
     }));
   }
   for (const note of [...input.uncertaintyNotes].sort((a, b) => a.noteId.localeCompare(b.noteId))) {
@@ -380,7 +382,7 @@ export function assembleLocalReportPacket(input: AssembleLocalReportPacketInput)
       riskNoteId: validateIdentity(note.noteId, /^[a-zA-Z][a-zA-Z0-9._:-]*$/, "noteId"),
       kind: "uncertainty",
       summary: note.summary,
-      sourceRefs: Object.freeze(validateRiskSourceRefs(note.sourceRefs, sources))
+      sourceRefs: Object.freeze(validateRiskSourceRefs(note.sourceRefs, sources, requestedEvidenceSet))
     }));
   }
   if (new Set(riskNotes.map((item) => item.riskNoteId)).size !== riskNotes.length) {
@@ -405,7 +407,11 @@ export function assembleLocalReportPacket(input: AssembleLocalReportPacketInput)
   const ledgerWithheld = modelInputWithheldEvidenceIds(input.governanceEvents, requestedEvidenceIds);
   const allowedCorpusEvidence = new Map<string, ContentHash>();
   for (const reqEvidenceId of requestedEvidenceIds) {
-    if (ledgerWithheld.has(reqEvidenceId) || input.withheldEvidenceIds?.has(reqEvidenceId) === true) continue;
+    if (
+      ledgerWithheld.has(reqEvidenceId) ||
+      input.withheldEvidenceIds?.has(reqEvidenceId) === true ||
+      (input.allowedCitationEvidenceIds !== undefined && !input.allowedCitationEvidenceIds.has(reqEvidenceId))
+    ) continue;
     const ingestedMatches = input.governanceEvents.filter((event): event is KnowledgeEventOf<"evidence.ingested"> =>
       event.type === "evidence.ingested" && event.payload.evidenceId === reqEvidenceId
     );
@@ -544,6 +550,7 @@ export async function executeLocalReportBuilderWorkflow(
   const handoffMaterial = buildSpecialistHandoffMaterial({
     status: "ready-for-review",
     safeSummary: reportSummary,
+    ...(input.investigationId === undefined ? {} : { investigationId: input.investigationId }),
     contextPackRefs: input.contextPackRefs,
     ...(input.promptArtifactHash === undefined ? {} : { promptArtifactHash: input.promptArtifactHash }),
     outputArtifacts,
@@ -705,11 +712,12 @@ function exactEventByIdAndType<Type extends KnowledgeEvent["type"]>(
 
 function validateRiskSourceRefs(
   values: readonly string[],
-  sources: ReadonlyMap<string, unknown>
+  sources: ReadonlyMap<string, unknown>,
+  allowedEvidenceIds?: ReadonlySet<string>
 ): string[] {
   const refs = unique(values.map((value) => validateIdentity(value, /^[a-zA-Z][a-zA-Z0-9._:-]*$/, "risk sourceRef")));
-  if (refs.some((ref) => !sources.has(ref))) {
-    throw new Error("Report risk notes require exact accepted-assertion or reviewed-claim references.");
+  if (refs.some((ref) => !sources.has(ref) && !(allowedEvidenceIds?.has(ref) === true))) {
+    throw new Error("Report risk notes require exact accepted-assertion, reviewed-claim, or selected-evidence references.");
   }
   return refs;
 }

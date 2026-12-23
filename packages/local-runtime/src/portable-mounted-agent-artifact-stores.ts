@@ -1674,7 +1674,9 @@ function isPlannerRepairInvocationRequest(
 ): value is ModelInvocationCursor & { readonly invocationId: string; readonly terminalEventId: string } {
   return (binding.runType === "investigation-planner" ||
     binding.runType === "contradiction-finder" ||
-    binding.runType === "prr-negotiation") &&
+    binding.runType === "prr-negotiation" ||
+    binding.runType === "timeline-builder" ||
+    binding.runType === "report-builder") &&
     value?.requestedEventId !== undefined &&
     value.invocationId !== undefined &&
     value.terminalEventId !== undefined &&
@@ -1885,7 +1887,8 @@ function normalizeBinding(value: BindPortableMountedAgentHandoffInput): RunBindi
   const preliminaryRunType = requiredAgentSpecialistRunType(preliminary.runType);
   const hasInvestigationId = Object.hasOwn(preliminary, "investigationId");
   const permitsOptionalInvestigationId = preliminaryRunType === "timeline-builder" ||
-    preliminaryRunType === "contradiction-finder";
+    preliminaryRunType === "contradiction-finder" ||
+    preliminaryRunType === "report-builder";
   const record = exactOwnDataRecord(value,
     preliminaryRunType === "investigation-planner" || (permitsOptionalInvestigationId && hasInvestigationId)
       ? ["taskId", "attemptId", "approvedRunId", "runType", "retryGeneration", "investigationId"]
