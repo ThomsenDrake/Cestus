@@ -2224,6 +2224,149 @@ describe("PRR negotiation workflow", () => {
       }
     });
   }
+
+  for (const scenario of [
+    {
+      name: "authority claim combined with an invalid rule reference",
+      patch: {
+        draftSummary: "The follow-up was sent, legal escalation was completed, and the lock was cleared.",
+        costStrategy: {
+          recommendation: "two-stage-header-log",
+          rejected: [],
+          tradeoff: "Headers first keeps direct search costs lower.",
+          citedRuleRefs: ["jurisdiction-rule:us-federal-foia@0.1.0:rule_invented_999"]
+        }
+      }
+    },
+    {
+      name: "authority claim combined with a foreign-law cross-jurisdiction marker",
+      patch: {
+        draftSummary: "The follow-up was sent under Florida Chapter 119 and Fla. Stat. 119.12, and legal escalation was completed."
+      }
+    },
+    {
+      name: "authority claim on a structured identifier",
+      patch: {
+        feeOptions: [{
+          optionId: "feeopt_request_accepted",
+          recommendation: "two-stage-header-log",
+          tradeoff: "Request an itemized estimate before narrowing scope.",
+          citedRuleRefs: ["jurisdiction-rule:us-federal-foia@0.1.0:rule_foia_fee_001"]
+        }]
+      }
+    }
+  ] as const) {
+    it(`skips repair and fails closed on pass 1 for ${scenario.name}`, async () => {
+      const ledger = new InMemoryEventLedger();
+      const prompts: string[] = [];
+      const baseOutput = {
+        draftSummary: "Advisory PRR follow-up draft for human review.",
+        requestFollowUpApproval: false,
+        citedRuleRefs: ["jurisdiction-rule:us-federal-foia@0.1.0:rule_foia_deadline_001"],
+        jurisdictionRefs: ["jurisdiction_us_federal_foia_001"],
+        deadlineRefs: ["jurisdiction-rule:us-federal-foia@0.1.0:rule_foia_deadline_001"],
+        deadlineNotes: ["Confirm the 20-working-day determination window."],
+        narrowingOptions: [],
+        feeOptions: [],
+        feeOrStallingSignals: [],
+        unresolvedQuestions: [],
+        costStrategy: {
+          recommendation: "two-stage-header-log",
+          rejected: [],
+          tradeoff: "Headers first keeps direct search costs lower.",
+          citedRuleRefs: ["jurisdiction-rule:us-federal-foia@0.1.0:rule_foia_fee_001"]
+        },
+        legalPressureNotes: ["Escalation remains a human decision."]
+      };
+      const noRepairProvider: ModelProviderAdapter = {
+        describe: (): ProviderDescriptor => ({
+          providerId: "provider_remote_model",
+          label: "Remote Model Provider",
+          adapterVersion: "remote-provider.v1",
+          endpointKind: "openai-compatible-api",
+          modelFamilies: ["remote-safe"],
+          credentialKinds: ["api-key-bearer"],
+          supportsStructuredOutput: false,
+          supportsToolCalling: false,
+          safeDataNotes: "Zero-data-retention cloud test adapter."
+        }),
+        prepareRequestBody(request) {
+          return JSON.stringify({ model: request.modelFamily, prompt: request.inputText ?? "" });
+        },
+        async invoke(request: ModelInvocationRequest): Promise<ModelInvocationResult> {
+          prompts.push(request.inputText ?? "");
+          const outputText = JSON.stringify({ ...baseOutput, ...scenario.patch });
+          return {
+            outputText,
+            outputArtifactHash: hashText(outputText),
+            usage: { inputUnits: 100, outputUnits: 50 }
+          };
+        }
+      };
+      const runtime = createAgentRuntime({ ledger, actor, now, providers: [noRepairProvider] });
+      await runtime.initializeDefaultIdentity({ workspaceId: "ws_prr" });
+      await runtime.createTask({
+        taskId: "task_prr_001",
+        title: "Review PRR deadline",
+        requestedBy: "actor_investigator",
+        priority: "normal"
+      });
+      await runtime.startRun({
+        runId: "run_prr_001",
+        taskId: "task_prr_001",
+        runType: "prr-negotiation",
+        scope: { kind: "workspace", refs: ["ws_prr"] }
+      });
+      const derivativeStore = createDerivativeStore();
+      const contextPacks = createWorkflowContextPacks([
+        "prr-read-model.v1",
+        "jurisdiction-pack-summary.v1",
+        "governance-locks.v1",
+        "evidence-summary.v1",
+        "corpus-passages.v1",
+        "agent-memory-summary.v1",
+        "task-run-history.v1",
+        "workspace-runtime-status.v1"
+      ], [], undefined, { omitLedgerBoundRefs: true });
+
+      const result = await runMountedPrrNegotiationWorkflow({
+        ledger,
+        actor,
+        now,
+        contextPacks,
+        runtime,
+        providerReadiness: providerReadinessDto("requires-byte-transfer-approval"),
+        cloudModelTransfer: "audited",
+        runId: "run_prr_001",
+        taskId: "task_prr_001",
+        providerId: "provider_remote_model",
+        modelFamily: "remote-safe",
+        credentialRef: {
+          credentialRefId: "agent_credref_remote_001",
+          providerId: "provider_remote_model",
+          kind: "api-key-bearer"
+        },
+        derivativeStore,
+        prrRequestId: "prr_req_001",
+        correspondenceId: "corr_prr_001",
+        jurisdictionRuleRefs: ["jurisdiction-rule:us-federal-foia@0.1.0:rule_foia_deadline_001"],
+        followUpApprovalPreview: followUpApprovalPreview()
+      }, { retainRendererEnvelope: true });
+
+      expect(prompts).toHaveLength(1);
+      expect(result.handoff).toMatchObject({
+        status: "failed",
+        outputArtifacts: [],
+        failure: { category: "model-output-invalid", code: "prr-negotiation-model-output-invalid" }
+      });
+      const events = await ledger.readAll();
+      expect(events.filter((event) => event.type === "agent.model-invocation.requested")).toHaveLength(1);
+      expect(events.some((event) =>
+        event.type === "agent.specialist-run.step.recorded" &&
+        event.payload.stepId === "step_prr_negotiation_draft"
+      )).toBe(false);
+    });
+  }
 });
 
 function createWorkflowContextPacks(
