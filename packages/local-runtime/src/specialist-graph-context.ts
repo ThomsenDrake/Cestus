@@ -8,6 +8,11 @@ import { extractionMediaType } from "../../ontology/src/extraction-contracts.js"
 import { buildGovernanceProjection } from "../../ontology/src/governance-projection.js";
 import { restrictedExportTags } from "../../ontology/src/governance-policy.js";
 import {
+  buildConflictSeedQueries,
+  findAdvisoryConflictSeeds,
+  type AdvisoryConflictKind
+} from "../../ontology/src/helix-conflict-seeds.js";
+import {
   resolveLocalEmbeddingProviderFromEnv,
   type LocalEmbeddingProvider
 } from "../../ontology/src/helix-embeddings.js";
@@ -72,6 +77,131 @@ export interface MountedContextBuildReadSnapshot {
   readonly restrictionCache: MountedModelInputRestrictionCache;
   readonly restriction?: MountedModelInputRestriction | undefined;
   readonly readSourceArtifact: (contentHash: ContentHash) => Promise<Buffer>;
+  readonly conflictSeedQueries?: readonly string[] | undefined;
+}
+
+const contextBuildConflictSeedQueries = new WeakMap<MountedContextBuildReadSnapshot, readonly string[]>();
+interface CachedMountedConflictSeeds {
+  readonly sourceRevision: number;
+  readonly sourceLogDigest: string;
+  readonly queries: readonly string[];
+}
+const clientConflictSeedCache = new WeakMap<object, Map<string, CachedMountedConflictSeeds>>();
+const CLIENT_CONFLICT_SEED_CACHE_MAX = 16;
+const CONFLICT_SEED_FETCH_LIMIT = 12;
+const CONFLICT_SEED_QUERY_LIMIT = 6;
+const CONFLICT_SEED_MAX_QUERY_LENGTH = 160;
+
+function conflictSeedScopeKey(
+  databaseName: string,
+  workspaceId: string,
+  evidence: readonly { readonly evidenceId: string; readonly contentHash: ContentHash }[]
+): string {
+  const bindings = evidence
+    .map((item) => `${item.evidenceId}:${item.contentHash}`)
+    .sort()
+    .join("\0");
+  return `${databaseName}\0${workspaceId}\0${bindings}`;
+}
+
+function storeConflictSeedCache(
+  owner: object,
+  scopeKey: string,
+  entry: CachedMountedConflictSeeds | undefined
+): void {
+  let map = clientConflictSeedCache.get(owner);
+  if (entry === undefined) {
+    map?.delete(scopeKey);
+    return;
+  }
+  if (map === undefined) {
+    map = new Map();
+    clientConflictSeedCache.set(owner, map);
+  }
+  map.delete(scopeKey);
+  map.set(scopeKey, entry);
+  while (map.size > CLIENT_CONFLICT_SEED_CACHE_MAX) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+}
+
+function readValidConflictSeedCache(
+  owner: object,
+  scopeKey: string,
+  currentEvents: readonly KnowledgeEvent[]
+): readonly string[] | undefined {
+  const map = clientConflictSeedCache.get(owner);
+  const entry = map?.get(scopeKey);
+  if (entry === undefined) return undefined;
+  if (currentEvents.length < entry.sourceRevision) {
+    map!.delete(scopeKey);
+    return undefined;
+  }
+  const prefix = ledgerWatermarkFromEvents(currentEvents.slice(0, entry.sourceRevision));
+  if (
+    prefix.revision !== entry.sourceRevision ||
+    prefix.logDigest !== entry.sourceLogDigest ||
+    currentEvents.slice(entry.sourceRevision).some((event) => !isSpecialistGraphTailEvent(event))
+  ) {
+    map!.delete(scopeKey);
+    return undefined;
+  }
+  return entry.queries;
+}
+
+function conflictKindsForRunType(runType: string | undefined): readonly AdvisoryConflictKind[] | undefined {
+  if (runType === "timeline-builder") return ["date-divergence"];
+  if (runType === "contradiction-finder") return ["quantitative-divergence", "date-divergence"];
+  return undefined;
+}
+
+async function readAdvisoryConflictSeedQueries(
+  scope: InvestigativeReadScope,
+  runType: string | undefined,
+  withheldPassage: (text: string | undefined) => boolean
+): Promise<readonly string[]> {
+  const conflictKinds = conflictKindsForRunType(runType);
+  if (conflictKinds === undefined) return Object.freeze([]);
+  let result: Awaited<ReturnType<typeof findAdvisoryConflictSeeds>>;
+  try {
+    result = await findAdvisoryConflictSeeds(scope, {
+      conflictKinds,
+      limit: CONFLICT_SEED_FETCH_LIMIT
+    });
+  } catch (error) {
+    if (
+      error instanceof Error &&
+      (error.message === "Invalid bounded Helix result." ||
+        error.message === "Unexpected Helix binding: hubs")
+    ) {
+      return Object.freeze([]);
+    }
+    throw error;
+  }
+  if (result.seeds.length === 0) return Object.freeze([]);
+  const orderedSeeds = runType === "contradiction-finder"
+    ? [...result.seeds].sort((left, right) =>
+        Number(right.conflictKind === "quantitative-divergence") -
+        Number(left.conflictKind === "quantitative-divergence")
+      )
+    : result.seeds;
+  const built = buildConflictSeedQueries(orderedSeeds, {
+    maxQueries: CONFLICT_SEED_QUERY_LIMIT * 2,
+    maxQueryLength: CONFLICT_SEED_MAX_QUERY_LENGTH
+  });
+  const queries: string[] = [];
+  const seen = new Set<string>();
+  for (const item of built) {
+    const normalized = item.queryText.replace(/\s+/g, " ").trim();
+    if (normalized.length === 0 || withheldPassage(normalized)) continue;
+    const key = normalized.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    queries.push(normalized);
+    if (queries.length >= CONFLICT_SEED_QUERY_LIMIT) break;
+  }
+  return Object.freeze(queries);
 }
 
 export interface MountedSpecialistGraph {
@@ -114,6 +244,7 @@ export interface MountedSpecialistGraphContext {
   readonly incompleteDateEvidenceIds: ReadonlySet<string>;
   readonly boundedDateEvidenceIds: ReadonlySet<string>;
   readonly comparisons: readonly Awaited<ReturnType<typeof compareInvestigativeTabularSnapshots>>[];
+  readonly conflictSeedQueries?: readonly string[] | undefined;
   readonly assertCurrent: (events: readonly KnowledgeEvent[]) => void;
 }
 
@@ -127,6 +258,7 @@ export function bindSpecialistReads(scope: InvestigativeReadScope) {
     helix_traverse_neighborhood: bind(readInvestigativeNeighborhood),
     helix_traverse_neighborhood_batch: bind(readInvestigativeNeighborhoodBatch),
     helix_find_structural_gaps: bind(findInvestigativeGaps),
+    helix_find_advisory_conflict_seeds: bind(findAdvisoryConflictSeeds),
     helix_compare_tabular_snapshots: bind(compareInvestigativeTabularSnapshots),
     helix_query_date_window: bind(queryInvestigativeDateWindow),
     helix_query_top_amounts: bind(queryInvestigativeTopAmounts)
@@ -259,6 +391,8 @@ type MountedCorpusPassageInput = MountedSpecialistReadInput & {
   readonly evidence: readonly { evidenceId: string; contentHash: ContentHash }[];
   readonly restrictionCache?: MountedModelInputRestrictionCache;
   readonly contextBuildSnapshot?: MountedContextBuildReadSnapshot | undefined;
+  readonly runType?: string | undefined;
+  readonly conflictSeedQueries?: readonly string[] | undefined;
 };
 
 export function createMountedCorpusPassageBatchSearch(input: MountedCorpusPassageInput & {
@@ -360,6 +494,7 @@ export function createMountedCorpusPassageBatchSearch(input: MountedCorpusPassag
           contentHash: hit.contentHash,
           text: hit.quote,
           ...(locator.length <= 500 ? { locator } : {}),
+          ...(hit.retrieval === undefined ? {} : { retrieval: hit.retrieval }),
           score: hit.score
         });
       }
@@ -441,6 +576,48 @@ export function createMountedCorpusPassagesSource(input: MountedCorpusPassageInp
     },
     readModelInputRestriction: readRestriction,
     readWithheldEvidenceIds: async (events, evidenceIds) => (await readRestriction(events, evidenceIds)).withheldEvidenceIds,
+    readConflictSeedQueries: async (events, evidenceIds) => {
+      if (input.conflictSeedQueries !== undefined) return input.conflictSeedQueries;
+      const fromContextBuild = input.contextBuildSnapshot?.conflictSeedQueries ??
+        (input.contextBuildSnapshot === undefined ? undefined : contextBuildConflictSeedQueries.get(input.contextBuildSnapshot));
+      if (fromContextBuild !== undefined) return fromContextBuild;
+      const workspace = input.handle.mountedWorkspace;
+      if (!workspace || evidenceIds.length === 0) return [];
+      if (input.runType === undefined || conflictKindsForRunType(input.runType) !== undefined) {
+        const scopeKey = conflictSeedScopeKey(input.graph.databaseName ?? workspace.workspaceId, workspace.workspaceId, input.evidence);
+        const cached =
+          readValidConflictSeedCache(input.graph.client, scopeKey, events) ??
+          readValidConflictSeedCache(input.handle.ledger, scopeKey, events);
+        if (cached !== undefined) {
+          if (cached.length === 0) return [];
+          const restriction = await readRestriction(events, evidenceIds);
+          return Object.freeze(cached.filter((query) => !restriction.isWithheldPassage(query)));
+        }
+      }
+      if (conflictKindsForRunType(input.runType) === undefined) return [];
+      const restriction = await readRestriction(events, evidenceIds);
+      const governance = activeBuild?.events === events && activeBuild.governance !== undefined
+        ? activeBuild.governance
+        : buildGovernanceProjection(events);
+      const baseScope = mountedSpecialistReadScope(input, workspace, events, evidenceIds, modelInputPolicy, {
+        extractionCache: restrictionCache.verifiedExtractions,
+        ...(activeBuild?.events === events && activeBuild.readSourceArtifact !== undefined
+          ? { readSourceArtifact: activeBuild.readSourceArtifact }
+          : {})
+      });
+      const readSnapshot = await beginInvestigativeReadSnapshot(baseScope, {
+        extractionCache: restrictionCache.verifiedExtractions,
+        precomputedEvents: events,
+        precomputedGovernance: governance
+      });
+      const queries = await readAdvisoryConflictSeedQueries(
+        { ...baseScope, readSnapshot },
+        input.runType,
+        (text) => text !== undefined && restriction.isWithheldPassage(text)
+      );
+      await verifyInvestigativeReadSnapshot(baseScope, readSnapshot);
+      return queries;
+    },
     searchPassagesBatch: createMountedCorpusPassageBatchSearch({
       ...input,
       contextBuildSnapshot: undefined,
@@ -597,14 +774,31 @@ export async function readMountedSpecialistGraph(input: {
       comparisonEvidenceIds.add(current.evidenceId);
     }
   }
-  const [bridges, gaps, passages, comparisons, documentary] = await Promise.all([
+  const [bridges, gaps, passages, comparisons, documentary, conflictSeedQueries] = await Promise.all([
     tools.helix_cross_agency_bridges({ kinds: ["person", "organization", "facility", "contract", "address", "date"], limit: 8, acceptedOnly: true }),
     input.planner ? tools.helix_find_structural_gaps({ kind: "missing-grounded-date", limit: 8 }) : undefined,
     tools.helix_search_passages({ text: input.searchText, limit: 8 }),
     Promise.all([...comparisonInputs.values()].map(query => tools.helix_compare_tabular_snapshots(query))),
     input.planner ? Promise.all((["roster-agency-without-production", "agreement-without-invoice", "county-na-blindspots"] as const)
-      .map(async kind => ({ kind, result: await tools.helix_find_structural_gaps({ kind, limit: 8 }) }))) : []
+      .map(async kind => ({ kind, result: await tools.helix_find_structural_gaps({ kind, limit: 8 }) }))) : [],
+    readAdvisoryConflictSeedQueries(scope, input.runType, withheldPassage)
   ]);
+  const conflictScopeKey = conflictSeedScopeKey(input.graph.databaseName ?? workspace.workspaceId, workspace.workspaceId, input.evidence);
+  if (conflictKindsForRunType(input.runType) !== undefined) {
+    if (input.contextBuildSnapshot !== undefined) {
+      contextBuildConflictSeedQueries.set(input.contextBuildSnapshot, conflictSeedQueries);
+    }
+    const cacheEntry: CachedMountedConflictSeeds = {
+      sourceRevision: source.revision,
+      sourceLogDigest: source.logDigest,
+      queries: conflictSeedQueries
+    };
+    storeConflictSeedCache(input.graph.client, conflictScopeKey, cacheEntry);
+    storeConflictSeedCache(input.handle.ledger, conflictScopeKey, cacheEntry);
+  } else {
+    storeConflictSeedCache(input.graph.client, conflictScopeKey, undefined);
+    storeConflictSeedCache(input.handle.ledger, conflictScopeKey, undefined);
+  }
   const relevanceScores = scoreNeighborhoodCandidates({
     evidenceIds,
     events,
@@ -816,6 +1010,7 @@ export async function readMountedSpecialistGraph(input: {
     incompleteDateEvidenceIds,
     boundedDateEvidenceIds,
     comparisons,
+    conflictSeedQueries,
     passageHitCount: allowedPassages.length,
     totalEvidenceCount,
     omittedEvidenceCount,
