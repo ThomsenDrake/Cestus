@@ -12,7 +12,11 @@ import {
   validateProductionSpecialistProviderOutput,
   type ReportBuilderPacketDraftOutput
 } from "./production-specialist-output-contracts.js";
-import type { ProductionSpecialistRepairIssue } from "./production-specialist-prompts.js";
+import {
+  isProductionSpecialistPromptArtifactRendererVerified,
+  type ProductionSpecialistRepairIssue
+} from "./production-specialist-prompts.js";
+import { assertAgentSecretSafeText } from "./secret-safety.js";
 import type { PromptArtifactEnvelope } from "./prompt-artifacts.js";
 import {
   assembleLocalReportPacket,
@@ -149,10 +153,18 @@ export async function runReportBuilderWorkflow(
 
   const invocationId = `inv_${input.runId}_report_builder`;
   const firstInvocation = await invokeSpecialistModel(input, prepared, invocationId);
-  const first = checkReportModelOutput(firstInvocation.outputText);
+  const first = checkReportModelOutput(
+    firstInvocation.outputText,
+    input.packetInput,
+    input.withheldEvidenceIds
+  );
   let checked = first;
   const invocationEventIds = [...firstInvocation.eventIds];
-  if (first.kind === "repairable" && input.providerTransferApproval === undefined) {
+  if (
+    first.kind === "repairable" &&
+    input.providerTransferApproval === undefined &&
+    isProductionSpecialistPromptArtifactRendererVerified(prepared.promptArtifact)
+  ) {
     const repair = await invokeSpecialistModelRepairTurn(
       input,
       prepared,
@@ -164,11 +176,18 @@ export async function runReportBuilderWorkflow(
       }
     );
     invocationEventIds.push(...repair.eventIds);
-    checked = applyReportRepair(first, repair.outputText);
+    checked = applyReportRepair(
+      first,
+      repair.outputText,
+      input.packetInput,
+      input.withheldEvidenceIds
+    );
   }
   const invocation = { eventIds: Object.freeze([...invocationEventIds]) };
   if (checked.kind !== "valid") {
-    return await failedModelOutputResult(input, prepared, invocation.eventIds);
+    return checked.failureKind === "grounding"
+      ? await failedGroundingResult(input, prepared, invocation.eventIds)
+      : await failedModelOutputResult(input, prepared, invocation.eventIds);
   }
 
   let packet: LocalReportPacket;
@@ -809,34 +828,121 @@ function outputPersistedResult(input: {
   );
 }
 
+type ReportOutputFailureKind = "schema" | "grounding";
+
 type ReportOutputCheck =
   | { readonly kind: "valid"; readonly output: ReportBuilderPacketDraftOutput }
-  | { readonly kind: "repairable"; readonly json: Record<string, unknown>; readonly issues: readonly ProductionSpecialistRepairIssue[] }
-  | { readonly kind: "invalid" };
+  | {
+      readonly kind: "repairable";
+      readonly json: Record<string, unknown>;
+      readonly issues: readonly ProductionSpecialistRepairIssue[];
+      readonly failureKind: ReportOutputFailureKind;
+    }
+  | { readonly kind: "invalid"; readonly failureKind: ReportOutputFailureKind };
 
 const authorityClaimIssue = /must not claim authority, an external effect, or accepted ontology truth$/;
+const canonicalReferenceIssue = /^provider output reference must be a canonical identifier or sha256 hash$/;
+const reportCanonicalRefArrayFields = new Set([
+  "outlineRefs",
+  "draftSectionRefs",
+  "citationMapRefs",
+  "governancePolicyRefs",
+  "exportPublicationApprovalRefs"
+]);
 
-function checkReportModelOutput(outputText: string): ReportOutputCheck {
+function checkReportModelOutput(
+  outputText: string,
+  packetInput: ReportBuilderCloudPacketBaseInput,
+  withheldEvidenceIds?: ReadonlySet<string>
+): ReportOutputCheck {
   let json: unknown;
   try {
     json = JSON.parse(boundedJsonObject(outputText));
   } catch {
-    return { kind: "invalid" };
+    return { kind: "invalid", failureKind: "schema" };
   }
-  return checkReportOutputValue(json);
+  return checkReportOutputValue(json, packetInput, withheldEvidenceIds);
 }
 
-function checkReportOutputValue(json: unknown): ReportOutputCheck {
-  if (json === null || typeof json !== "object" || Array.isArray(json)) return { kind: "invalid" };
+function checkReportOutputValue(
+  json: unknown,
+  packetInput: ReportBuilderCloudPacketBaseInput,
+  withheldEvidenceIds?: ReadonlySet<string>
+): ReportOutputCheck {
+  if (json === null || typeof json !== "object" || Array.isArray(json)) {
+    return { kind: "invalid", failureKind: "schema" };
+  }
   const record = json as Record<string, unknown>;
   try {
     const validated = validateProductionSpecialistProviderOutput({ runType: "report-builder", value: json });
-    if (validated.runType !== "report-builder") return { kind: "invalid" };
+    if (validated.runType !== "report-builder") return { kind: "invalid", failureKind: "schema" };
+    const scopeIssues = reportEvidenceScopeIssues(
+      validated.value.includedEvidenceIds,
+      validated.value.excludedEvidenceIds,
+      packetInput,
+      withheldEvidenceIds
+    );
+    if (scopeIssues.length > 0) {
+      return { kind: "repairable", json: record, issues: scopeIssues, failureKind: "grounding" };
+    }
     return { kind: "valid", output: validated.value };
   } catch (error) {
-    const issues = reportRepairIssues(record, error);
-    return issues === undefined ? { kind: "invalid" } : { kind: "repairable", json: record, issues };
+    const schemaIssues = reportRepairIssues(record, error);
+    if (schemaIssues === undefined) return { kind: "invalid", failureKind: "schema" };
+    const included = stringArrayField(record.includedEvidenceIds);
+    const excluded = stringArrayField(record.excludedEvidenceIds);
+    const scopeIssues = included !== undefined && excluded !== undefined
+      ? reportEvidenceScopeIssues(included, excluded, packetInput, withheldEvidenceIds)
+      : [];
+    const combined = [...schemaIssues, ...scopeIssues];
+    if (combined.length === 0 || combined.length > 48) {
+      return { kind: "invalid", failureKind: "schema" };
+    }
+    return { kind: "repairable", json: record, issues: combined, failureKind: "schema" };
   }
+}
+
+function reportEvidenceScopeIssues(
+  includedEvidenceIds: readonly string[],
+  excludedEvidenceIds: readonly string[],
+  packetInput: ReportBuilderCloudPacketBaseInput,
+  withheldEvidenceIds?: ReadonlySet<string>
+): readonly ProductionSpecialistRepairIssue[] {
+  const requestedSet = new Set(packetInput.requestedEvidenceIds);
+  const ledgerWithheld = modelInputWithheldEvidenceIds(
+    packetInput.governanceEvents,
+    packetInput.requestedEvidenceIds
+  );
+  let includedFailed = false;
+  let excludedFailed = false;
+  const includedSet = new Set<string>();
+  for (const evidenceId of includedEvidenceIds) {
+    if (!requestedSet.has(evidenceId) || ledgerWithheld.has(evidenceId) || withheldEvidenceIds?.has(evidenceId) === true) {
+      includedFailed = true;
+    }
+    includedSet.add(evidenceId);
+  }
+  for (const evidenceId of excludedEvidenceIds) {
+    if (!requestedSet.has(evidenceId)) {
+      excludedFailed = true;
+    }
+    if (includedSet.has(evidenceId)) {
+      includedFailed = true;
+      excludedFailed = true;
+    }
+  }
+  const issues: ProductionSpecialistRepairIssue[] = [];
+  if (includedFailed) {
+    issues.push({ path: "includedEvidenceIds", rule: "report-evidence-scope" });
+  }
+  if (excludedFailed) {
+    issues.push({ path: "excludedEvidenceIds", rule: "report-evidence-scope" });
+  }
+  return issues;
+}
+
+function stringArrayField(value: unknown): readonly string[] | undefined {
+  return Array.isArray(value) && value.every((item) => typeof item === "string") ? value : undefined;
 }
 
 function reportRepairIssues(
@@ -852,44 +958,91 @@ function reportRepairIssues(
       !issue.path.every((segment) => typeof segment === "string" || typeof segment === "number")) {
       return undefined;
     }
-    if (!authorityClaimIssue.test(issue.message)) return undefined;
     const segments = issue.path as readonly (string | number)[];
+    let rule: "authority-claim" | "canonical-reference" | undefined;
+    if (authorityClaimIssue.test(issue.message)) {
+      rule = "authority-claim";
+    } else if (
+      canonicalReferenceIssue.test(issue.message) &&
+      typeof segments[0] === "string" &&
+      reportCanonicalRefArrayFields.has(segments[0])
+    ) {
+      rule = "canonical-reference";
+    }
+    if (rule === undefined) return undefined;
     const previousText = repairableText(valueAtPath(json, segments));
     if (previousText === undefined) return undefined;
+    try {
+      assertAgentSecretSafeText(previousText, "report repair previous text");
+    } catch {
+      return undefined;
+    }
     const path = segments.join(".");
-    issues.set(path, { path, rule: "authority-claim", previousText });
+    issues.set(path, { path, rule, previousText });
   }
   return issues.size === 0 || issues.size > 48 ? undefined : [...issues.values()];
 }
 
 function applyReportRepair(
   first: Extract<ReportOutputCheck, { readonly kind: "repairable" }>,
-  outputText: string
+  outputText: string,
+  packetInput: ReportBuilderCloudPacketBaseInput,
+  withheldEvidenceIds?: ReadonlySet<string>
 ): ReportOutputCheck {
   let reply: unknown;
   try {
     reply = JSON.parse(boundedJsonObject(outputText));
   } catch {
-    return { kind: "invalid" };
+    return { kind: "invalid", failureKind: first.failureKind };
   }
-  if (reply === null || typeof reply !== "object" || Array.isArray(reply)) return { kind: "invalid" };
-  const { repairs, ...unknownFields } = reply as Record<string, unknown>;
-  if (Object.keys(unknownFields).length > 0 || !Array.isArray(repairs)) return { kind: "invalid" };
-  const textPaths = new Set(first.issues.map((issue) => issue.path));
+  if (reply === null || typeof reply !== "object" || Array.isArray(reply)) {
+    return { kind: "invalid", failureKind: first.failureKind };
+  }
+  const replyRecord = reply as Record<string, unknown>;
+  const textPaths = new Set(
+    first.issues
+      .filter((issue) => issue.rule !== "report-evidence-scope")
+      .map((issue) => issue.path)
+  );
+  const scopeFields = new Set(
+    first.issues
+      .filter((issue) => issue.rule === "report-evidence-scope")
+      .map((issue) => issue.path)
+  );
+  const allowedTopLevelKeys = new Set(["repairs", ...scopeFields]);
+  for (const key of Object.keys(replyRecord)) {
+    if (!allowedTopLevelKeys.has(key)) return { kind: "invalid", failureKind: first.failureKind };
+  }
+  const { repairs } = replyRecord;
+  if (!Array.isArray(repairs)) return { kind: "invalid", failureKind: first.failureKind };
   const merged = structuredClone(first.json);
   const repaired = new Set<string>();
   for (const item of repairs as readonly unknown[]) {
-    if (item === null || typeof item !== "object" || Array.isArray(item)) return { kind: "invalid" };
+    if (item === null || typeof item !== "object" || Array.isArray(item)) {
+      return { kind: "invalid", failureKind: first.failureKind };
+    }
     const { path, text, ...extra } = item as Record<string, unknown>;
     if (Object.keys(extra).length > 0 || typeof path !== "string" || typeof text !== "string" ||
       !textPaths.has(path) || repaired.has(path)) {
-      return { kind: "invalid" };
+      return { kind: "invalid", failureKind: first.failureKind };
     }
-    if (!setValueAtPath(merged, path.split("."), text)) return { kind: "invalid" };
+    if (!setValueAtPath(merged, path.split("."), text)) {
+      return { kind: "invalid", failureKind: first.failureKind };
+    }
     repaired.add(path);
   }
-  const checked = checkReportOutputValue(merged);
-  return checked.kind === "valid" ? checked : { kind: "invalid" };
+  if (repaired.size !== textPaths.size) {
+    return { kind: "invalid", failureKind: first.failureKind };
+  }
+  for (const field of scopeFields) {
+    const updated = stringArrayField(replyRecord[field]);
+    if (updated === undefined) return { kind: "invalid", failureKind: first.failureKind };
+    merged[field] = [...updated];
+  }
+  const checked = checkReportOutputValue(merged, packetInput, withheldEvidenceIds);
+  return checked.kind === "valid"
+    ? checked
+    : { kind: "invalid", failureKind: checked.failureKind };
 }
 
 function repairableText(value: unknown): string | undefined {

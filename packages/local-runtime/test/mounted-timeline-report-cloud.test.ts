@@ -1391,4 +1391,699 @@ describe("mounted timeline-builder and report-builder cloud + cold-start workflo
     expect(exportEval.markdown).toBeUndefined();
     expect(exportEval.reasons.join(" ")).toMatch(/restricted and has no explicit human opt-in/);
   }, 20_000);
+
+  it("deterministically selects the latest valid prior timeline and contradiction runs for report-builder without investigationId while preserving post-quarantine withholding and investigation isolation", async () => {
+    vi.stubEnv("CESTUS_AGENT_MISTRAL_MODEL", "mistral-5-flash");
+    vi.stubEnv("CESTUS_AGENT_MISTRAL_API_KEY", "disposable-multi-prior-key");
+    const fixture = await createFoiaCorpusFixture({ docCount: 3, includeWithheldDocs: false });
+    const ev01Hash = fixture.evidenceHashes.get("ev_foia_01")!;
+    const ev02Hash = fixture.evidenceHashes.get("ev_foia_02")!;
+    const ev03Hash = fixture.evidenceHashes.get("ev_foia_03")!;
+
+    const allEvents = await fixture.handle.ledger.readAll();
+    const ingested01 = allEvents.find((event): event is KnowledgeEventOf<"evidence.ingested"> =>
+      event.type === "evidence.ingested" && event.payload.evidenceId === "ev_foia_01"
+    )!;
+    const ingested03 = allEvents.find((event): event is KnowledgeEventOf<"evidence.ingested"> =>
+      event.type === "evidence.ingested" && event.payload.evidenceId === "ev_foia_03"
+    )!;
+
+    for (const [assertionId, evidenceId, ingestedId, objectText, quote] of [
+      [
+        "as_multi_01",
+        "ev_foia_01",
+        ingested01.id,
+        "120000",
+        "County procurement log entry dated 2025-04-15 records contract award PO-2025-441 for regional transit audit."
+      ],
+      [
+        "as_multi_03",
+        "ev_foia_03",
+        ingested03.id,
+        "240000",
+        "FOIA release file 3 records routine procurement schedule line item 3"
+      ]
+    ] as const) {
+      const proposed = await fixture.handle.ledger.append({
+        type: "assertion.proposed",
+        version: 1,
+        streamId: `assertion_${assertionId}`,
+        context: {
+          actor: fixture.operator,
+          occurredAt: fixture.now(),
+          causationId: ingestedId,
+          correlationId: `corr_${assertionId}`,
+          coreVersion: "0.1.0",
+          packVersions: { core: "0.1.0" }
+        },
+        payload: {
+          assertionId,
+          evidenceId,
+          predicate: "contract_total_usd",
+          object: objectText,
+          confidence: 0.98,
+          reviewState: "proposed",
+          grounding: {
+            claimKind: "documented-fact",
+            sourceActor: null,
+            asOfDate: "2025-04-15",
+            quote,
+            startUtf16: 0,
+            endUtf16: quote.length
+          }
+        }
+      });
+      await fixture.handle.ledger.append({
+        type: "assertion.accepted",
+        version: 1,
+        streamId: `assertion_${assertionId}`,
+        context: {
+          actor: fixture.operator,
+          occurredAt: fixture.now(),
+          causationId: proposed.id,
+          correlationId: `corr_${assertionId}`,
+          coreVersion: "0.1.0",
+          packVersions: { core: "0.1.0" }
+        },
+        payload: {
+          assertionId,
+          acceptedBy: fixture.operator.id,
+          rationale: "Verified for multi-run deterministic selection regression."
+        }
+      });
+    }
+
+    const timelineReplies = [
+      {
+        timelineItems: [
+          {
+            itemId: "timeline_v1_01",
+            date: "2025-04-15",
+            precision: "day",
+            evidenceRefs: ["ev_foia_01"],
+            assertionRefs: [],
+            prrEventRefs: [],
+            contentHashRefs: [ev01Hash],
+            summary: "STALE_TIMELINE_FIRST_RUN_MARKER for PO-2025-441.",
+            uncertaintyCategories: [],
+            uncertaintyNotes: [],
+            uncertaintySourceRefs: [],
+            passageCitations: []
+          }
+        ],
+        omissionReasons: [],
+        omittedSources: [],
+        unresolvedPrompts: []
+      },
+      {
+        timelineItems: [
+          {
+            itemId: "timeline_v2_01",
+            date: "2025-04-15",
+            precision: "day",
+            evidenceRefs: ["ev_foia_01"],
+            assertionRefs: [],
+            prrEventRefs: [],
+            contentHashRefs: [ev01Hash],
+            summary: "LATEST_TIMELINE_SECOND_RUN_MARKER for PO-2025-441.",
+            uncertaintyCategories: [],
+            uncertaintyNotes: [],
+            uncertaintySourceRefs: [],
+            passageCitations: []
+          },
+          {
+            itemId: "timeline_v2_02",
+            date: "2025-05-02",
+            precision: "day",
+            evidenceRefs: ["ev_foia_02"],
+            assertionRefs: [],
+            prrEventRefs: [],
+            contentHashRefs: [ev02Hash],
+            summary: "POST_QUARANTINE_TIMELINE_WITHHELD_MARKER for ev_foia_02.",
+            uncertaintyCategories: [],
+            uncertaintyNotes: [],
+            uncertaintySourceRefs: [],
+            passageCitations: []
+          }
+        ],
+        omissionReasons: [],
+        omittedSources: [],
+        unresolvedPrompts: []
+      },
+      {
+        timelineItems: [
+          {
+            itemId: "timeline_other_inv_01",
+            date: "2025-04-15",
+            precision: "day",
+            evidenceRefs: ["ev_foia_01", "ev_foia_03"],
+            assertionRefs: [],
+            prrEventRefs: [],
+            contentHashRefs: [ev01Hash, ev03Hash],
+            summary: "FOREIGN_INVESTIGATION_TIMELINE_MARKER that must never leak across investigations.",
+            uncertaintyCategories: [],
+            uncertaintyNotes: [],
+            uncertaintySourceRefs: [],
+            passageCitations: []
+          }
+        ],
+        omissionReasons: [],
+        omittedSources: [],
+        unresolvedPrompts: []
+      }
+    ];
+    let tbCall = 0;
+    vi.stubGlobal("fetch", vi.fn(async () => {
+      const reply = timelineReplies[tbCall]!;
+      tbCall += 1;
+      fixture.advanceClock(1_000);
+      return new Response(JSON.stringify({
+        choices: [{ message: { role: "assistant", content: JSON.stringify(reply) } }],
+        usage: { prompt_tokens: 220, completion_tokens: 90 }
+      }), { status: 200 });
+    }));
+
+    await fixture.createTask("task_tb_multi_1", "First unscoped timeline run");
+    const tb1 = await handleAgentHttpRoute({
+      request: {
+        method: "POST",
+        url: "/api/agent/tasks/task_tb_multi_1/sourced-investigation",
+        body: JSON.stringify({
+          runId: "run_tb_multi_1",
+          runType: "timeline-builder",
+          evidenceIds: fixture.selectedEvidenceIds
+        })
+      },
+      handle: fixture.handle,
+      actor: fixture.operator,
+      now: fixture.now,
+      supervision: fixture.supervision
+    });
+    expect(tb1?.status, tb1?.body).toBe(200);
+
+    fixture.advanceClock(360_000);
+    await fixture.createTask("task_tb_multi_2", "Second unscoped timeline run");
+    const tb2 = await handleAgentHttpRoute({
+      request: {
+        method: "POST",
+        url: "/api/agent/tasks/task_tb_multi_2/sourced-investigation",
+        body: JSON.stringify({
+          runId: "run_tb_multi_2",
+          runType: "timeline-builder",
+          evidenceIds: fixture.selectedEvidenceIds
+        })
+      },
+      handle: fixture.handle,
+      actor: fixture.operator,
+      now: fixture.now,
+      supervision: fixture.supervision
+    });
+    expect(tb2?.status, tb2?.body).toBe(200);
+
+    fixture.advanceClock(360_000);
+    await fixture.createTask("task_tb_inv_a", "Foreign investigation timeline run");
+    const tbInvA = await handleAgentHttpRoute({
+      request: {
+        method: "POST",
+        url: "/api/agent/tasks/task_tb_inv_a/sourced-investigation",
+        body: JSON.stringify({
+          runId: "run_tb_inv_a",
+          runType: "timeline-builder",
+          investigationId: "inv_isolated_A",
+          evidenceIds: fixture.selectedEvidenceIds
+        })
+      },
+      handle: fixture.handle,
+      actor: fixture.operator,
+      now: fixture.now,
+      supervision: fixture.supervision
+    });
+    expect(tbInvA?.status, tbInvA?.body).toBe(200);
+
+    const contradictionPassageCitations = [
+      {
+        passageId: fixture.passageIdByEvidence.get("ev_foia_01")!,
+        quote: "contract award PO-2025-441 for regional transit audit"
+      },
+      {
+        passageId: fixture.passageIdByEvidence.get("ev_foia_03")!,
+        quote: "FOIA release file 3 records routine procurement schedule line item 3"
+      }
+    ];
+    const contradictionReplies = [
+      {
+        candidates: [
+          {
+            candidateId: "contradiction_multi_1",
+            comparedSourceRefs: ["ev_foia_01", "ev_foia_03"],
+            evidenceIds: ["ev_foia_01", "ev_foia_03"],
+            evidenceContentHashes: [ev01Hash, ev03Hash],
+            assertionIds: [],
+            timelineItemIds: [],
+            prrEventRefs: [],
+            category: "quantitative-conflict",
+            confidence: 0.72,
+            confidenceCaveat: "Requires analyst verification of contract scope.",
+            rationale: "STALE_CONTRADICTION_FIRST_RUN_MARKER comparing contract totals.",
+            uncertaintyRefs: [],
+            alternativeExplanations: ["Totals may reflect separate fiscal years."],
+            requestedFollowupEvidence: ["Request full itemized procurement ledger."],
+            requiredReviewerAction: "review",
+            passageCitations: contradictionPassageCitations
+          }
+        ]
+      },
+      {
+        candidates: [
+          {
+            candidateId: "contradiction_multi_2",
+            comparedSourceRefs: ["ev_foia_01", "ev_foia_03"],
+            evidenceIds: ["ev_foia_01", "ev_foia_03"],
+            evidenceContentHashes: [ev01Hash, ev03Hash],
+            assertionIds: [],
+            timelineItemIds: [],
+            prrEventRefs: [],
+            category: "quantitative-conflict",
+            confidence: 0.85,
+            confidenceCaveat: "Requires analyst verification of contract scope.",
+            rationale: "LATEST_CONTRADICTION_SECOND_RUN_MARKER comparing contract totals.",
+            uncertaintyRefs: [],
+            alternativeExplanations: ["Totals may reflect separate fiscal years."],
+            requestedFollowupEvidence: ["Request full itemized procurement ledger."],
+            requiredReviewerAction: "review",
+            passageCitations: contradictionPassageCitations
+          }
+        ]
+      }
+    ];
+    let cfCall = 0;
+    vi.stubGlobal("fetch", vi.fn(async () => {
+      const reply = contradictionReplies[cfCall]!;
+      cfCall += 1;
+      fixture.advanceClock(1_000);
+      return new Response(JSON.stringify({
+        choices: [{ message: { role: "assistant", content: JSON.stringify(reply) } }],
+        usage: { prompt_tokens: 210, completion_tokens: 80 }
+      }), { status: 200 });
+    }));
+
+    fixture.advanceClock(360_000);
+    await fixture.createTask("task_cf_multi_1", "First unscoped contradiction run");
+    const cf1 = await handleAgentHttpRoute({
+      request: {
+        method: "POST",
+        url: "/api/agent/tasks/task_cf_multi_1/sourced-investigation",
+        body: JSON.stringify({
+          runId: "run_cf_multi_1",
+          runType: "contradiction-finder",
+          evidenceIds: fixture.selectedEvidenceIds
+        })
+      },
+      handle: fixture.handle,
+      actor: fixture.operator,
+      now: fixture.now,
+      supervision: fixture.supervision
+    });
+    expect(cf1?.status, cf1?.body).toBe(200);
+
+    fixture.advanceClock(360_000);
+    await fixture.createTask("task_cf_multi_2", "Second unscoped contradiction run");
+    const cf2 = await handleAgentHttpRoute({
+      request: {
+        method: "POST",
+        url: "/api/agent/tasks/task_cf_multi_2/sourced-investigation",
+        body: JSON.stringify({
+          runId: "run_cf_multi_2",
+          runType: "contradiction-finder",
+          evidenceIds: fixture.selectedEvidenceIds
+        })
+      },
+      handle: fixture.handle,
+      actor: fixture.operator,
+      now: fixture.now,
+      supervision: fixture.supervision
+    });
+    expect(cf2?.status, cf2?.body).toBe(200);
+
+    await new GovernanceService({
+      ledger: fixture.handle.ledger,
+      actor: fixture.operator
+    }).quarantineEvidence({
+      evidenceId: "ev_foia_02",
+      quarantineId: "quarantine_multi_prior_02",
+      quarantinedBy: fixture.operator.id,
+      reason: "Verify post-quarantine withholding across latest multi-run timeline selection.",
+      lockLevel: "workflow"
+    });
+
+    fixture.advanceClock(360_000);
+    const rbWireBodies: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      rbWireBodies.push(typeof init?.body === "string" ? init.body : "");
+      fixture.advanceClock(1_000);
+      return new Response(JSON.stringify({
+        choices: [{
+          message: {
+            role: "assistant",
+            content: JSON.stringify({
+              reportPacketId: "packet_multi_prior_01",
+              outlineRefs: ["section_summary"],
+              draftSectionRefs: ["section_summary"],
+              citationMapRefs: ["citation_map_01"],
+              includedEvidenceIds: ["ev_foia_01", "ev_foia_03"],
+              excludedEvidenceIds: [],
+              governancePolicyRefs: ["policy_default"],
+              sensitiveOptInRequirements: [],
+              legalReviewFlags: [],
+              exportPublicationApprovalRefs: ["approval_export_01"],
+              packetSummary: "Report assembled deterministically from the latest valid timeline and contradiction runs.",
+              passageCitations: []
+            })
+          }
+        }],
+        usage: { prompt_tokens: 260, completion_tokens: 90 }
+      }), { status: 200 });
+    }));
+
+    await fixture.createTask("task_rb_multi_prior", "Report after multiple timelines and contradictions");
+    const rbRes = await handleAgentHttpRoute({
+      request: {
+        method: "POST",
+        url: "/api/agent/tasks/task_rb_multi_prior/sourced-investigation",
+        body: JSON.stringify({
+          runId: "run_rb_multi_prior",
+          runType: "report-builder",
+          evidenceIds: fixture.selectedEvidenceIds
+        })
+      },
+      handle: fixture.handle,
+      actor: fixture.operator,
+      now: fixture.now,
+      supervision: fixture.supervision
+    });
+    expect(rbRes?.status, rbRes?.body).toBe(200);
+    expect(rbWireBodies).toHaveLength(1);
+    expect(rbWireBodies[0]).toContain("LATEST_TIMELINE_SECOND_RUN_MARKER");
+    expect(rbWireBodies[0]).not.toContain("STALE_TIMELINE_FIRST_RUN_MARKER");
+    expect(rbWireBodies[0]).not.toContain("POST_QUARANTINE_TIMELINE_WITHHELD_MARKER");
+    expect(rbWireBodies[0]).not.toContain("FOREIGN_INVESTIGATION_TIMELINE_MARKER");
+    expect(rbWireBodies[0]).toContain("LATEST_CONTRADICTION_SECOND_RUN_MARKER");
+    expect(rbWireBodies[0]).not.toContain("STALE_CONTRADICTION_FIRST_RUN_MARKER");
+
+    fixture.advanceClock(360_000);
+    const rbInvBWireBodies: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      rbInvBWireBodies.push(typeof init?.body === "string" ? init.body : "");
+      fixture.advanceClock(1_000);
+      return new Response(JSON.stringify({
+        choices: [{
+          message: {
+            role: "assistant",
+            content: JSON.stringify({
+              reportPacketId: "packet_inv_b_01",
+              outlineRefs: ["section_summary"],
+              draftSectionRefs: ["section_summary"],
+              citationMapRefs: ["citation_map_01"],
+              includedEvidenceIds: ["ev_foia_01"],
+              excludedEvidenceIds: ["ev_foia_03"],
+              governancePolicyRefs: ["policy_default"],
+              sensitiveOptInRequirements: [],
+              legalReviewFlags: [],
+              exportPublicationApprovalRefs: ["approval_export_01"],
+              packetSummary: "Report scoped to inv_isolated_B must not pull inv_isolated_A timelines.",
+              passageCitations: []
+            })
+          }
+        }],
+        usage: { prompt_tokens: 240, completion_tokens: 80 }
+      }), { status: 200 });
+    }));
+    await fixture.createTask("task_rb_inv_b", "Report scoped to isolated investigation B");
+    const rbInvB = await handleAgentHttpRoute({
+      request: {
+        method: "POST",
+        url: "/api/agent/tasks/task_rb_inv_b/sourced-investigation",
+        body: JSON.stringify({
+          runId: "run_rb_inv_b",
+          runType: "report-builder",
+          investigationId: "inv_isolated_B",
+          evidenceIds: fixture.selectedEvidenceIds
+        })
+      },
+      handle: fixture.handle,
+      actor: fixture.operator,
+      now: fixture.now,
+      supervision: fixture.supervision
+    });
+    expect(rbInvB?.status, rbInvB?.body).toBe(200);
+    expect(rbInvBWireBodies).toHaveLength(1);
+    expect(rbInvBWireBodies[0]).not.toContain("FOREIGN_INVESTIGATION_TIMELINE_MARKER");
+  }, 25_000);
+
+  it("executes a bounded 1-turn audited repair loop for report-builder on scope/governance verification mismatch and non-canonical refs without leaking withheld evidence", async () => {
+    vi.stubEnv("CESTUS_AGENT_MISTRAL_MODEL", "mistral-5-flash");
+    vi.stubEnv("CESTUS_AGENT_MISTRAL_API_KEY", "disposable-rb-scope-repair-key");
+    const fixture = await createFoiaCorpusFixture({ docCount: 6, includeWithheldDocs: true });
+    const taskId = "task_rb_scope_repair_001";
+    const runId = "run_rb_scope_repair_001";
+    await fixture.createTask(taskId, "Repair report-builder scope and non-canonical governance ref");
+
+    let fetchCount = 0;
+    const wireBodies: string[] = [];
+    const reqAuditsVerified: boolean[] = [];
+
+    const firstTurnReply = {
+      reportPacketId: "packet_scope_repair_01",
+      outlineRefs: ["section_summary"],
+      draftSectionRefs: ["section_summary"],
+      citationMapRefs: ["citation_map_01"],
+      includedEvidenceIds: ["ev_foia_01", "ev_quarantined_q1", "ev_out_of_scope_999"],
+      excludedEvidenceIds: ["ev_foia_01", "ev_out_of_scope_888"],
+      governancePolicyRefs: ["PRR-2025-01"],
+      sensitiveOptInRequirements: ["Separate human approval is required before any export."],
+      legalReviewFlags: ["Review county procurement contract terms before publication."],
+      exportPublicationApprovalRefs: ["approval_export_01"],
+      packetSummary: "Draft report packet covering procurement award PO-2025-441 and invoice batch INV-8840.",
+      passageCitations: [
+        {
+          passageId: fixture.passageIdByEvidence.get("ev_foia_01")!,
+          quote: "contract award PO-2025-441 for regional transit audit"
+        }
+      ]
+    };
+
+    const repairTurnReply = {
+      repairs: [
+        { path: "governancePolicyRefs.0", text: "policy_default" }
+      ],
+      includedEvidenceIds: ["ev_foia_01", "ev_foia_02"],
+      excludedEvidenceIds: ["ev_foia_03"]
+    };
+
+    const modelFetch = vi.fn(async (_url: unknown, init?: { body?: string }) => {
+      fetchCount += 1;
+      const bodyText = String(init?.body ?? "");
+      wireBodies.push(bodyText);
+      const eventsBeforeSend = await fixture.handle.ledger.readAll();
+      const expectedInvocationId = fetchCount === 1
+        ? `inv_${runId}_report_builder`
+        : `inv_${runId}_report_builder_repair`;
+      const reqEvent = eventsBeforeSend.find((event): event is KnowledgeEventOf<"agent.model-invocation.requested"> =>
+        event.type === "agent.model-invocation.requested" &&
+        event.payload.runId === runId &&
+        event.payload.invocationId === expectedInvocationId
+      );
+      reqAuditsVerified.push(
+        reqEvent !== undefined &&
+        reqEvent.payload.requestBodyHash === sha256Hex(bodyText) &&
+        reqEvent.payload.requestBodySizeBytes === Buffer.byteLength(bodyText, "utf8") &&
+        reqEvent.payload.safetyClass === "policy-authorized"
+      );
+      fixture.advanceClock(2_000);
+      return new Response(JSON.stringify({
+        choices: [{
+          message: {
+            role: "assistant",
+            content: JSON.stringify(fetchCount === 1 ? firstTurnReply : repairTurnReply)
+          }
+        }],
+        usage: { prompt_tokens: 420, completion_tokens: 140 }
+      }), { status: 200 });
+    });
+    vi.stubGlobal("fetch", modelFetch);
+
+    const response = await handleAgentHttpRoute({
+      request: {
+        method: "POST",
+        url: `/api/agent/tasks/${taskId}/sourced-investigation`,
+        body: JSON.stringify({
+          runId,
+          runType: "report-builder",
+          evidenceIds: fixture.selectedEvidenceIds
+        })
+      },
+      handle: fixture.handle,
+      actor: fixture.operator,
+      now: fixture.now,
+      supervision: fixture.supervision
+    });
+
+    expect(response?.status, response?.body).toBe(200);
+    expect(fetchCount).toBe(2);
+    expect(reqAuditsVerified).toEqual([true, true]);
+    for (const wireText of wireBodies) {
+      for (const sentinel of fixture.leakedSentinels) {
+        expect(wireText).not.toContain(sentinel);
+      }
+    }
+    expect(wireBodies[1]!.split("Repair turn:")[1]).not.toContain("ev_quarantined_q1");
+    expect(wireBodies[1]!.split("Repair turn:")[1]).not.toContain("ev_cred_q4");
+
+    const body = JSON.parse(response!.body) as {
+      recorded: {
+        handoff: {
+          status: string;
+          outputArtifacts: readonly { artifactKind: string; artifactHash: `sha256:${string}` }[];
+        };
+      };
+      cockpit: {
+        selectedRun?: { runId: string; handoff?: { status: string } };
+      };
+    };
+    expect(body.recorded.handoff.status).toBe("ready-for-review");
+    expect(body.cockpit.selectedRun?.runId).toBe(runId);
+    expect(body.cockpit.selectedRun?.handoff?.status).toBe("ready-for-review");
+    const packetRef = body.recorded.handoff.outputArtifacts.find((item) => item.artifactKind === "report-outline");
+    expect(packetRef).toBeDefined();
+    const packet = await readManifestArtifact(fixture.handle, packetRef!.artifactHash) as LocalReportPacket;
+    const summaryRiskNote = packet.riskNotes.find((note) =>
+      note.summary.includes("procurement award PO-2025-441")
+    );
+    expect(summaryRiskNote?.sourceRefs).toEqual(["ev_foia_01", "ev_foia_02"]);
+    expect(packet.passageCitations?.map((item) => item.evidenceId)).toEqual(["ev_foia_01"]);
+    expect(packet.publicSafePreview.includedEvidence.map((item) => item.evidenceRef)).not.toContain("ev_quarantined_q1");
+    expect(packet.excludedEvidenceList.map((item) => item.evidenceRef)).toContain("ev_quarantined_q1");
+  }, 20_000);
+
+  it("fails report-builder closed after one repair turn when scope mismatch persists and fails closed with zero repair turns on secret-unsafe text", async () => {
+    vi.stubEnv("CESTUS_AGENT_MISTRAL_MODEL", "mistral-5-flash");
+    vi.stubEnv("CESTUS_AGENT_MISTRAL_API_KEY", "disposable-rb-fail-closed-key");
+    const fixture = await createFoiaCorpusFixture({ docCount: 4, includeWithheldDocs: true });
+
+    let persistentFetchCount = 0;
+    vi.stubGlobal("fetch", vi.fn(async () => {
+      persistentFetchCount += 1;
+      fixture.advanceClock(1_000);
+      const reply = persistentFetchCount === 1
+        ? {
+            reportPacketId: "packet_persistent_mismatch",
+            outlineRefs: ["section_summary"],
+            draftSectionRefs: ["section_summary"],
+            citationMapRefs: ["citation_map_01"],
+            includedEvidenceIds: ["ev_quarantined_q1"],
+            excludedEvidenceIds: [],
+            governancePolicyRefs: ["policy_default"],
+            sensitiveOptInRequirements: [],
+            legalReviewFlags: [],
+            exportPublicationApprovalRefs: ["approval_export_01"],
+            packetSummary: "Attempt to include quarantined record.",
+            passageCitations: []
+          }
+        : {
+            repairs: [],
+            includedEvidenceIds: ["ev_quarantined_q1"],
+            excludedEvidenceIds: []
+          };
+      return new Response(JSON.stringify({
+        choices: [{ message: { role: "assistant", content: JSON.stringify(reply) } }],
+        usage: { prompt_tokens: 200, completion_tokens: 60 }
+      }), { status: 200 });
+    }));
+
+    await fixture.createTask("task_rb_persist_mismatch", "Fail closed after one repair turn");
+    const persistRes = await handleAgentHttpRoute({
+      request: {
+        method: "POST",
+        url: "/api/agent/tasks/task_rb_persist_mismatch/sourced-investigation",
+        body: JSON.stringify({
+          runId: "run_rb_persist_mismatch",
+          runType: "report-builder",
+          evidenceIds: fixture.selectedEvidenceIds
+        })
+      },
+      handle: fixture.handle,
+      actor: fixture.operator,
+      now: fixture.now,
+      supervision: fixture.supervision
+    });
+    expect(persistRes?.status, persistRes?.body).toBe(409);
+    expect(persistentFetchCount).toBe(2);
+    expect(JSON.parse(persistRes!.body)).toMatchObject({
+      diagnostic: {
+        category: "model-output-invalid",
+        message: expect.stringMatching(/after one repair turn/i)
+      }
+    });
+    const eventsAfterPersist = await fixture.handle.ledger.readAll();
+    expect(buildAgentProjection(eventsAfterPersist).tasks.get("task_rb_persist_mismatch")?.status).toBe("failed");
+    expect(eventsAfterPersist.some((event) =>
+      event.type === "agent.specialist-handoff.recorded" && event.payload.runId === "run_rb_persist_mismatch"
+    )).toBe(false);
+
+    fixture.advanceClock(360_000);
+    let secretFetchCount = 0;
+    vi.stubGlobal("fetch", vi.fn(async () => {
+      secretFetchCount += 1;
+      fixture.advanceClock(1_000);
+      return new Response(JSON.stringify({
+        choices: [{
+          message: {
+            role: "assistant",
+            content: JSON.stringify({
+              reportPacketId: "packet_unsafe_text",
+              outlineRefs: ["section_summary"],
+              draftSectionRefs: ["section_summary"],
+              citationMapRefs: ["citation_map_01"],
+              includedEvidenceIds: ["ev_foia_01"],
+              excludedEvidenceIds: [],
+              governancePolicyRefs: ["policy_default"],
+              sensitiveOptInRequirements: [],
+              legalReviewFlags: [],
+              exportPublicationApprovalRefs: ["approval_export_01"],
+              packetSummary: "Summary mentioning CESTUS_SYNTHETIC_API_KEY env var.",
+              passageCitations: []
+            })
+          }
+        }],
+        usage: { prompt_tokens: 200, completion_tokens: 60 }
+      }), { status: 200 });
+    }));
+
+    await fixture.createTask("task_rb_unsafe_text", "Fail closed with zero repair turns on unsafe output text");
+    const unsafeRes = await handleAgentHttpRoute({
+      request: {
+        method: "POST",
+        url: "/api/agent/tasks/task_rb_unsafe_text/sourced-investigation",
+        body: JSON.stringify({
+          runId: "run_rb_unsafe_text",
+          runType: "report-builder",
+          evidenceIds: fixture.selectedEvidenceIds
+        })
+      },
+      handle: fixture.handle,
+      actor: fixture.operator,
+      now: fixture.now,
+      supervision: fixture.supervision
+    });
+    expect(unsafeRes?.status, unsafeRes?.body).toBe(409);
+    expect(secretFetchCount).toBe(1);
+    expect(["model-output-invalid", "provider-unavailable"]).toContain(
+      JSON.parse(unsafeRes!.body).diagnostic.category
+    );
+    const eventsAfterUnsafe = await fixture.handle.ledger.readAll();
+    expect(buildAgentProjection(eventsAfterUnsafe).tasks.get("task_rb_unsafe_text")?.status).toBe("failed");
+    expect(eventsAfterUnsafe.some((event) =>
+      event.type === "agent.specialist-handoff.recorded" && event.payload.runId === "run_rb_unsafe_text"
+    )).toBe(false);
+  }, 20_000);
 });

@@ -540,7 +540,12 @@ export function renderProductionSpecialistPrompt(
   return artifact;
 }
 
-export type ProductionSpecialistRepairRule = "authority-claim" | "claims-required" | "sourced-narrative";
+export type ProductionSpecialistRepairRule =
+  | "authority-claim"
+  | "claims-required"
+  | "sourced-narrative"
+  | "report-evidence-scope"
+  | "canonical-reference";
 
 export interface ProductionSpecialistRepairIssue {
   readonly path: string;
@@ -551,10 +556,13 @@ export interface ProductionSpecialistRepairIssue {
 const productionSpecialistRepairRules: Readonly<Record<ProductionSpecialistRepairRule, string>> = Object.freeze({
   "authority-claim": "must not claim authority, an external effect, or accepted ontology truth",
   "claims-required": "must include at least one claim that quotes an offered corpus passage",
-  "sourced-narrative": "must remain source-descriptive and use typed reviewer action fields instead of governed authority morphology"
+  "sourced-narrative": "must remain source-descriptive and use typed reviewer action fields instead of governed authority morphology",
+  "report-evidence-scope": "must contain only exact selected ev_... identifiers from the verified context, must exclude governance-withheld evidence from includedEvidenceIds, and must not overlap between includedEvidenceIds and excludedEvidenceIds",
+  "canonical-reference": "must be a canonical identifier containing '_', ':', or '.' (or a sha256:<64 lowercase hex> hash)"
 });
 
 const repairIssuePath = /^[a-zA-Z]+(?:\.(?:0|[1-9][0-9]{0,2}|[a-zA-Z]+)){0,3}$/;
+const reportEvidenceScopePaths = new Set(["includedEvidenceIds", "excludedEvidenceIds"]);
 
 export function productionSpecialistRepairRuleText(rule: ProductionSpecialistRepairRule): string {
   return productionSpecialistRepairRules[rule];
@@ -585,33 +593,60 @@ export function deriveProductionSpecialistRepairPrompt(input: {
       (issue.rule === "sourced-narrative" &&
         source.manifest.runType !== "contradiction-finder" &&
         source.manifest.runType !== "timeline-builder") ||
+      (issue.rule === "report-evidence-scope" &&
+        (source.manifest.runType !== "report-builder" || !reportEvidenceScopePaths.has(issue.path))) ||
+      (issue.rule === "canonical-reference" && source.manifest.runType !== "report-builder") ||
       (issue.rule === "claims-required") !== (issue.path === "claims") ||
       (issue.previousText !== undefined && issue.previousText.length > 10_000))) {
     throw new Error("Repair turn issues must name bounded specialist output fields and registered rules");
   }
-  const textPaths = input.issues.filter((issue) => issue.rule === "authority-claim" || issue.rule === "sourced-narrative").map((issue) => issue.path);
+  const textPaths = input.issues
+    .filter((issue) =>
+      issue.rule === "authority-claim" ||
+      issue.rule === "sourced-narrative" ||
+      issue.rule === "canonical-reference"
+    )
+    .map((issue) => issue.path);
   const claimsListed = input.issues.some((issue) => issue.rule === "claims-required");
+  const reportScopeFields = input.issues
+    .filter((issue) => issue.rule === "report-evidence-scope")
+    .map((issue) => issue.path);
   const isPlanner = source.manifest.runType === "investigation-planner";
   const isPrrNegotiation = source.manifest.runType === "prr-negotiation";
+  const isReportBuilder = source.manifest.runType === "report-builder";
+  const replyShapeFields = [
+    "\"repairs\":[{\"path\":\"<listed field>\",\"text\":\"<replacement text>\"}]",
+    ...(claimsListed ? ["\"claims\":[]"] : []),
+    ...reportScopeFields.map((field) => `${JSON.stringify(field)}:[]`)
+  ];
   const section = [
     "Repair turn: your previous JSON output was checked and only the fields listed below failed. Every other field is kept exactly as you returned it.",
-    ...input.issues.map((issue) => issue.rule === "claims-required"
-      ? `Field claims failed the rule: claims ${productionSpecialistRepairRules[issue.rule]}.`
-      : `Field ${issue.path} failed the rule: ${issue.path} ${productionSpecialistRepairRules[issue.rule]}. Previous text: ${JSON.stringify(issue.previousText ?? "")}`),
-    claimsListed
-      ? "Return exactly one JSON object and nothing else, shaped {\"repairs\":[{\"path\":\"<listed field>\",\"text\":\"<replacement text>\"}],\"claims\":[]}."
-      : "Return exactly one JSON object and nothing else, shaped {\"repairs\":[{\"path\":\"<listed field>\",\"text\":\"<replacement text>\"}]}.",
+    ...input.issues.map((issue) =>
+      issue.rule === "claims-required"
+        ? `Field claims failed the rule: claims ${productionSpecialistRepairRules[issue.rule]}.`
+        : issue.rule === "report-evidence-scope"
+          ? `Field ${issue.path} failed the rule: ${issue.path} ${productionSpecialistRepairRules[issue.rule]}.`
+          : `Field ${issue.path} failed the rule: ${issue.path} ${productionSpecialistRepairRules[issue.rule]}. Previous text: ${JSON.stringify(issue.previousText ?? "")}`),
+    `Return exactly one JSON object and nothing else, shaped {${replyShapeFields.join(",")}}.`,
     textPaths.length === 0
       ? "repairs is []."
       : isPlanner
         ? `repairs has one item for each of these fields and no others: ${textPaths.join(", ")}. Each replacement keeps the field's meaning as a plain advisory review note about the evidence or plan, omits authority disclaimers and negated lists, and uses full, entire, or unredacted instead of complete, completed, completion, or recorded.`
         : isPrrNegotiation
           ? `repairs has one item for each of these fields and no others: ${textPaths.join(", ")}. Each replacement keeps the field's meaning as a plain advisory PRR review note for a human reviewer, omits authority disclaimers and negated lists, and uses full, entire, or unredacted instead of complete, completed, completion, or recorded.`
-          : `repairs has one item for each of these fields and no others: ${textPaths.join(", ")}. Each replacement keeps the field's meaning as a plain source-descriptive comparison note for a human reviewer, omits authority disclaimers, negated lists, and words such as accepted, rejected, contested, superseded, relinked, finalized, published, resolved, or authorized, and uses full, entire, or unredacted instead of complete, completed, completion, or recorded.`,
+          : isReportBuilder
+            ? `repairs has one item for each of these fields and no others: ${textPaths.join(", ")}. Each narrative replacement keeps the field's meaning as a plain draft review note for a human reviewer, omits authority disclaimers and negated lists, and uses full, entire, or unredacted instead of complete, completed, completion, or recorded; each reference replacement uses a canonical identifier containing '_', ':', or '.' (or a sha256:<64 lowercase hex> hash).`
+            : `repairs has one item for each of these fields and no others: ${textPaths.join(", ")}. Each replacement keeps the field's meaning as a plain source-descriptive comparison note for a human reviewer, omits authority disclaimers, negated lists, and words such as accepted, rejected, contested, superseded, relinked, finalized, published, resolved, or authorized, and uses full, entire, or unredacted instead of complete, completed, completion, or recorded.`,
     ...(isPlanner
       ? [claimsListed
           ? "claims lists at least one claim in the claims shape above, each quoting an offered corpus passage verbatim."
           : "Omit claims."]
+      : []),
+    ...(reportScopeFields.includes("includedEvidenceIds")
+      ? ["includedEvidenceIds lists only non-withheld ev_... identifiers from the verified evidence summary context (or [] if none), with no duplicates and no overlap with excludedEvidenceIds."]
+      : []),
+    ...(reportScopeFields.includes("excludedEvidenceIds")
+      ? ["excludedEvidenceIds lists only selected ev_... identifiers from the verified context that are excluded from the report (or [] if none), with no duplicates and no overlap with includedEvidenceIds."]
       : [])
   ].join("\n");
   const text = `${source.text}\n\n${section}`;
