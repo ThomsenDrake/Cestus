@@ -27,16 +27,16 @@ export function projectIngestionProducers(events: readonly KnowledgeEvent[]) {
       if (!agency) agencies.set(producer.agencyId, { producer, registration: event });
       byCollection.set(sourceCollectionId, producer);
       attributions.set(sourceCollectionId, event);
-    } else if (event.type === "ingestion.evidence.linked" && registrations.has(event.payload.sourceCollectionId)) {
+    } else if (event.type === "ingestion.evidence.linked") {
       links.push(event);
     }
   }
   for (const event of links) {
     const { sourceCollectionId, producer } = event.payload;
+    if (!registrations.has(sourceCollectionId)) continue;
     const registered = byCollection.get(sourceCollectionId);
-    if (registered && (producer
-      ? registered.agencyId === producer.agencyId && registered.name === producer.name
-      : attributions.has(sourceCollectionId))) {
+    if (registered && (producer === undefined ||
+      (registered.agencyId === producer.agencyId && registered.name === producer.name))) {
       byLink.set(event.id, agencies.get(registered.agencyId)!.producer);
     }
   }

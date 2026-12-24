@@ -18,6 +18,7 @@ import {
   parseCorpusPassagesPayload,
   planCorpusQueries,
   registerCorpusPassagesContextPack,
+  resolveProducerAgencyByEvidence,
   type CorpusPassageBatchQuery,
   type CorpusPassageSearchHit
 } from "../src/investigative-specialist-tools.js";
@@ -826,5 +827,359 @@ describe("Phase 3 C10: post-withholding boilerplate dedup, contradiction safety,
     const payload = parseCorpusPassagesPayload(resolved.payload);
     expect(payload.queryPlan.bm25).toEqual(expect.arrayContaining(conflictQueries));
     expect(seenQueries.map((q) => q.text)).toEqual(expect.arrayContaining(conflictQueries));
+  });
+
+  it("attributes multi-agency documents via ingestion.source.producer.attributed without PRR cross-contamination or collapse to 0 or 1 agency", async () => {
+    const agencyGroups = [
+      { collectionId: "src_ag_alpha", agencyId: "agency_alpha_sheriff", name: "Alpha County Sheriff", count: 22 },
+      { collectionId: "src_ag_beta", agencyId: "agency_beta_finance", name: "Beta County Finance", count: 4 },
+      { collectionId: "src_ag_gamma", agencyId: "agency_gamma_transit", name: "Gamma Transit Authority", count: 4 },
+      { collectionId: "src_ag_delta", agencyId: "agency_delta_audit", name: "Delta Inspector General", count: 4 }
+    ] as const;
+
+    const docs: Array<{
+      readonly evidenceId: string;
+      readonly ingestionEventId: string;
+      readonly sourceLabel: string;
+      readonly contentHash: `sha256:${string}`;
+      readonly safeNarrative: string;
+      readonly collectionId: string;
+      readonly agencyId: string;
+      readonly agencyName: string;
+    }> = [];
+
+    for (const group of agencyGroups) {
+      for (let idx = 0; idx < group.count; idx += 1) {
+        const evidenceId = `ev_${group.agencyId}_${String(idx).padStart(2, "0")}`;
+        docs.push({
+          evidenceId,
+          ingestionEventId: `evt_ingest_${evidenceId}`,
+          sourceLabel: `${group.agencyId}-record-${idx}.pdf`,
+          contentHash: hashFor(evidenceId),
+          safeNarrative: `${group.name} record ${idx}`,
+          collectionId: group.collectionId,
+          agencyId: group.agencyId,
+          agencyName: group.name
+        });
+      }
+    }
+
+    let seq = 1;
+    const baseEvents: KnowledgeEvent[] = [];
+    for (const doc of docs) {
+      baseEvents.push(makeIngestedEvent(doc.evidenceId, doc.sourceLabel, doc.contentHash, seq));
+      seq += 1;
+    }
+    for (const group of agencyGroups) {
+      const regEventId = `evt_reg_${group.collectionId}`;
+      baseEvents.push({
+        id: regEventId,
+        type: "ingestion.source.registered",
+        version: 1,
+        streamId: `ingestion_source_${group.collectionId}`,
+        sequence: seq,
+        context: makeContext(seq),
+        payload: {
+          sourceCollectionId: group.collectionId,
+          label: group.name,
+          rootUri: `file:///sources/${group.collectionId}`,
+          mode: "read-only"
+        }
+      } as unknown as KnowledgeEvent);
+      seq += 1;
+
+      for (const doc of docs.filter((item) => item.collectionId === group.collectionId)) {
+        baseEvents.push({
+          id: `evt_link_${doc.evidenceId}`,
+          type: "ingestion.evidence.linked",
+          version: 1,
+          streamId: `ingestion_batch_${group.collectionId}`,
+          sequence: seq,
+          context: makeContext(seq),
+          payload: {
+            sourceCollectionId: group.collectionId,
+            importBatchId: `imp_${group.collectionId}`,
+            evidenceId: doc.evidenceId,
+            contentHash: doc.contentHash,
+            occurrenceIds: [`occ_${doc.evidenceId}`]
+          }
+        } as unknown as KnowledgeEvent);
+        seq += 1;
+      }
+
+      baseEvents.push({
+        id: `evt_attr_${group.collectionId}`,
+        type: "ingestion.source.producer.attributed",
+        version: 1,
+        streamId: `ingestion_source_${group.collectionId}`,
+        sequence: seq,
+        context: { ...makeContext(seq), causationId: regEventId },
+        payload: {
+          sourceCollectionId: group.collectionId,
+          producer: { agencyId: group.agencyId, name: group.name },
+          decisionId: `dec_attr_${group.collectionId}`,
+          decisionDigest: hashFor(`digest_${group.collectionId}`),
+          rationale: `Human attribution for ${group.name}`
+        }
+      } as unknown as KnowledgeEvent);
+      seq += 1;
+    }
+
+    const scope = new Map(docs.map((doc) => [doc.evidenceId, doc.contentHash]));
+    const prePrrMap = resolveProducerAgencyByEvidence(baseEvents, scope);
+    expect(prePrrMap.size).toBe(34);
+    expect(new Set(prePrrMap.values())).toEqual(new Set(agencyGroups.map((group) => group.agencyId)));
+
+    const buildPassages = async (events: readonly KnowledgeEvent[], includePrrPack: boolean) => {
+      const registry = createContextPackRegistry();
+      registerSeedPacks(registry, docs);
+      if (includePrrPack) {
+        const prrParser = (value: AgentContextPackJsonValue) => value;
+        Object.defineProperty(prrParser, "cestusContextPackParserId", { value: "prr-read-model.v1" });
+        registerContextPackPayloadParserAuthority(prrParser);
+        registry.register({
+          descriptor: {
+            contextPackId: "prr-read-model.v1",
+            version: 1,
+            label: "prr-read-model.v1",
+            maxBytes: 262_144,
+            requiredProvenanceKinds: ["event"],
+            redactionPolicy: "safe-summary-only",
+            sourceProjection: "synthetic-c10"
+          },
+          parsePayload: prrParser,
+          build: () => ({
+            contextPackId: "prr-read-model.v1",
+            version: 1,
+            generatedAt: now(),
+            payload: {
+              lifecycle: {
+                prrRequestId: "prr_synth_001",
+                agencyName: "Alpha County Sheriff",
+                status: "in-progress"
+              }
+            } as unknown as AgentContextPackJsonValue,
+            safeSummary: "PRR read model",
+            provenanceRefs: ["event:evt_prr_created_01"],
+            sourceEventIds: ["evt_prr_created_01"],
+            sizeBudgetBytes: 262_144
+          })
+        });
+      }
+      registerCorpusPassagesContextPack(registry, {
+        generatedAt: now(),
+        querySeeds: { taskTitle: "Alpha County Sheriff procurement records review" },
+        source: {
+          readEvents: async () => events,
+          searchPassagesBatch: async (queries) =>
+            queries.map((_, idx) =>
+              idx === 0
+                ? docs.map((doc, docIdx) => ({
+                    passageId: `passage:${doc.evidenceId}`,
+                    evidenceId: doc.evidenceId,
+                    contentHash: doc.contentHash,
+                    text: `${doc.agencyName} procurement packet ${docIdx} entry dated 2025-0${(docIdx % 4) + 1}-15 covering vendor invoice $${1000 + docIdx * 25}.`,
+                    score: doc.agencyId === "agency_alpha_sheriff" ? 12 - docIdx * 0.01 : 3.0
+                  }))
+                : []
+            )
+        }
+      });
+      const resolved = await registry.buildResolved(corpusPassagesContextPackId);
+      return parseCorpusPassagesPayload(resolved.payload);
+    };
+
+    const prePrrPayload = await buildPassages(baseEvents, false);
+    const prePrrAgencies = new Set(prePrrPayload.passages.map((p) => prePrrMap.get(p.evidenceId)));
+    expect(prePrrPayload.passages).toHaveLength(32);
+    expect(prePrrAgencies.size).toBe(4);
+    for (const group of agencyGroups.slice(1)) {
+      expect(prePrrPayload.passages.filter((p) => prePrrMap.get(p.evidenceId) === group.agencyId)).toHaveLength(4);
+    }
+
+    const withSyntheticPrrEvents: KnowledgeEvent[] = [
+      ...baseEvents,
+      {
+        id: "evt_prr_created_01",
+        type: "prr.request.created",
+        version: 1,
+        streamId: "prr_prr_synth_001",
+        sequence: seq,
+        context: makeContext(seq),
+        payload: {
+          prrRequestId: "prr_synth_001",
+          agencyName: "Alpha County Sheriff",
+          jurisdiction: "us-federal-foia",
+          subject: "Alpha County Sheriff procurement records",
+          requestedRecordsSummary: "Procurement contracts and invoices"
+        }
+      } as unknown as KnowledgeEvent,
+      {
+        id: "evt_prr_prod_01",
+        type: "prr.production.received",
+        version: 1,
+        streamId: "prr_prr_synth_001",
+        sequence: seq + 1,
+        context: { ...makeContext(seq + 1), causationId: "evt_prr_created_01" },
+        payload: {
+          prrRequestId: "prr_synth_001",
+          productionId: "prod_synth_001",
+          label: "Initial Alpha production",
+          evidenceIds: [docs[0]!.evidenceId]
+        }
+      } as unknown as KnowledgeEvent
+    ];
+
+    const postPrrMap = resolveProducerAgencyByEvidence(withSyntheticPrrEvents, scope);
+    expect(postPrrMap.size).toBe(34);
+    expect(new Set(postPrrMap.values())).toEqual(new Set(agencyGroups.map((group) => group.agencyId)));
+
+    const postPrrPayload = await buildPassages(withSyntheticPrrEvents, true);
+    const postPrrAgencies = new Set(postPrrPayload.passages.map((p) => postPrrMap.get(p.evidenceId)));
+    expect(postPrrPayload.passages).toHaveLength(32);
+    expect(postPrrAgencies.size).toBe(4);
+    for (const group of agencyGroups.slice(1)) {
+      expect(postPrrPayload.passages.filter((p) => postPrrMap.get(p.evidenceId) === group.agencyId)).toHaveLength(4);
+    }
+  });
+
+  it("resolves registered collection producers when link events omit producer and isolates unrelated collection conflicts", () => {
+    const docA = { evidenceId: "ev_reg_a", contentHash: hashFor("ev_reg_a") };
+    const docB = { evidenceId: "ev_attr_b", contentHash: hashFor("ev_attr_b") };
+    const docConflicted = { evidenceId: "ev_conflict_c", contentHash: hashFor("ev_conflict_c") };
+    const events: KnowledgeEvent[] = [
+      makeIngestedEvent(docA.evidenceId, "a.pdf", docA.contentHash, 1),
+      makeIngestedEvent(docB.evidenceId, "b.pdf", docB.contentHash, 2),
+      makeIngestedEvent(docConflicted.evidenceId, "c.pdf", docConflicted.contentHash, 3),
+      {
+        id: "evt_reg_a",
+        type: "ingestion.source.registered",
+        version: 1,
+        streamId: "ingestion_source_src_reg_a",
+        sequence: 10,
+        context: makeContext(10),
+        payload: {
+          sourceCollectionId: "src_reg_a",
+          label: "Agency A",
+          rootUri: "file:///sources/a",
+          mode: "read-only",
+          producer: { agencyId: "agency_a", name: "Agency A" }
+        }
+      } as unknown as KnowledgeEvent,
+      {
+        id: "evt_link_a_no_producer",
+        type: "ingestion.evidence.linked",
+        version: 1,
+        streamId: "ingestion_batch_src_reg_a",
+        sequence: 11,
+        context: makeContext(11),
+        payload: {
+          sourceCollectionId: "src_reg_a",
+          importBatchId: "imp_a",
+          evidenceId: docA.evidenceId,
+          contentHash: docA.contentHash,
+          occurrenceIds: ["occ_a"]
+        }
+      } as unknown as KnowledgeEvent,
+      {
+        id: "evt_reg_b",
+        type: "ingestion.source.registered",
+        version: 1,
+        streamId: "ingestion_source_src_attr_b",
+        sequence: 12,
+        context: makeContext(12),
+        payload: {
+          sourceCollectionId: "src_attr_b",
+          label: "Agency B",
+          rootUri: "file:///sources/b",
+          mode: "read-only"
+        }
+      } as unknown as KnowledgeEvent,
+      {
+        id: "evt_link_b",
+        type: "ingestion.evidence.linked",
+        version: 1,
+        streamId: "ingestion_batch_src_attr_b",
+        sequence: 13,
+        context: makeContext(13),
+        payload: {
+          sourceCollectionId: "src_attr_b",
+          importBatchId: "imp_b",
+          evidenceId: docB.evidenceId,
+          contentHash: docB.contentHash,
+          occurrenceIds: ["occ_b"]
+        }
+      } as unknown as KnowledgeEvent,
+      {
+        id: "evt_attr_b",
+        type: "ingestion.source.producer.attributed",
+        version: 1,
+        streamId: "ingestion_source_src_attr_b",
+        sequence: 14,
+        context: { ...makeContext(14), causationId: "evt_reg_b" },
+        payload: {
+          sourceCollectionId: "src_attr_b",
+          producer: { agencyId: "agency_b", name: "Agency B" },
+          decisionId: "dec_b",
+          decisionDigest: hashFor("dec_b"),
+          rationale: "Attribute Agency B"
+        }
+      } as unknown as KnowledgeEvent,
+      {
+        id: "evt_reg_c_1",
+        type: "ingestion.source.registered",
+        version: 1,
+        streamId: "ingestion_source_src_conflict_c",
+        sequence: 15,
+        context: makeContext(15),
+        payload: {
+          sourceCollectionId: "src_conflict_c",
+          label: "Conflict C",
+          rootUri: "file:///sources/c",
+          mode: "read-only",
+          producer: { agencyId: "agency_c", name: "Agency C" }
+        }
+      } as unknown as KnowledgeEvent,
+      {
+        id: "evt_reg_c_dup",
+        type: "ingestion.source.registered",
+        version: 1,
+        streamId: "ingestion_source_src_conflict_c",
+        sequence: 16,
+        context: makeContext(16),
+        payload: {
+          sourceCollectionId: "src_conflict_c",
+          label: "Conflict C Dup",
+          rootUri: "file:///sources/c",
+          mode: "read-only",
+          producer: { agencyId: "agency_c_other", name: "Agency C Other" }
+        }
+      } as unknown as KnowledgeEvent,
+      {
+        id: "evt_link_c",
+        type: "ingestion.evidence.linked",
+        version: 1,
+        streamId: "ingestion_batch_src_conflict_c",
+        sequence: 17,
+        context: makeContext(17),
+        payload: {
+          sourceCollectionId: "src_conflict_c",
+          importBatchId: "imp_c",
+          evidenceId: docConflicted.evidenceId,
+          contentHash: docConflicted.contentHash,
+          occurrenceIds: ["occ_c"]
+        }
+      } as unknown as KnowledgeEvent
+    ];
+
+    const scope = new Map([
+      [docA.evidenceId, docA.contentHash],
+      [docB.evidenceId, docB.contentHash],
+      [docConflicted.evidenceId, docConflicted.contentHash]
+    ]);
+    const resolved = resolveProducerAgencyByEvidence(events, scope);
+    expect(resolved.get(docA.evidenceId)).toBe("agency_a");
+    expect(resolved.get(docB.evidenceId)).toBe("agency_b");
+    expect(resolved.get(docConflicted.evidenceId)).toBeUndefined();
   });
 });

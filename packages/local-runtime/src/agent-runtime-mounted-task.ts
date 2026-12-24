@@ -2827,21 +2827,15 @@ async function runMountedAdvisoryTaskInternal(
         safeSummary: "No prior timeline draft is selected for this planning pass."
       });
     } else {
+      const filteredTimeline = filterMountedTimelineDraftForModelInput(priorTimelineDraft, currentAdvisoryRestriction);
       registerTimelineDraftSummaryContextPack(contextRegistry, {
         scope: { kind: "task", id: input.taskId },
         generatedAt: operationTimestamp,
         safeSummary: "A prior canonical timeline is bound to the selected planning evidence.",
-        sourceEventIds: priorTimelineDraft.sourceEventIds,
-        items: priorTimelineDraft.items,
-        omissions: priorTimelineDraft.items.length === 0
-          ? ["The prior sourced timeline contains no grounded timeline items."]
-          : [],
-        ...(priorTimelineDraft.items.length === 0 ? {
-          emptyProof: {
-            artifactHash: priorTimelineDraft.artifacts[0]!.contentHash,
-            sourceEventIds: priorTimelineDraft.sourceEventIds
-          }
-        } : {})
+        sourceEventIds: filteredTimeline.sourceEventIds,
+        items: filteredTimeline.items,
+        omissions: filteredTimeline.omissions,
+        ...(filteredTimeline.emptyProof === undefined ? {} : { emptyProof: filteredTimeline.emptyProof })
       });
     }
     const allowedContradictionItems = priorContradictionDraft === undefined
@@ -3112,10 +3106,12 @@ async function runMountedAdvisoryTaskInternal(
       error instanceof Error && error.message.length > 0 ? error.message : undefined
     );
   };
+  let preRunEventIds: ReadonlySet<string> = new Set();
   const mounted = input.runType === "investigation-planner"
     ? await createMountedInvestigationPlannerSpecialistRunner({
         resolve: async () => {
           const prepared = await prepareCommonResolution(issued);
+          preRunEventIds = new Set(prepared.contextEvents.map((event) => event.id));
           return Object.freeze({
             ...prepared.commonResolution,
             investigationId: input.investigationId!,
@@ -3129,6 +3125,7 @@ async function runMountedAdvisoryTaskInternal(
     : await createMountedPrrNegotiationSpecialistRunner({
         resolve: async () => {
           const prepared = await prepareCommonResolution(issued);
+          preRunEventIds = new Set(prepared.contextEvents.map((event) => event.id));
           return Object.freeze({
             ...prepared.commonResolution,
             mountedCorpusRead: graphContext === undefined
@@ -3147,6 +3144,139 @@ async function runMountedAdvisoryTaskInternal(
         }
       }).dispatch({ dispatch, retryGeneration, handoff: issued }).catch(advisoryFailure);
   await authority.revalidate();
+  if (
+    input.runType === "prr-negotiation" &&
+    mounted.result.handoff.status === "waiting-for-approval"
+  ) {
+    const expectedToolRequestId = `toolreq_${input.runId}_followup`;
+    const eventsAfterRun = await input.handle.ledger.readAll();
+    const requestedEvents = eventsAfterRun.filter((event): event is KnowledgeEventOf<"agent.tool.requested"> =>
+      event.type === "agent.tool.requested" &&
+      event.payload.runId === input.runId &&
+      event.payload.toolRequestId === expectedToolRequestId
+    );
+    const requestedEvent = requestedEvents.length === 1 ? requestedEvents[0] : undefined;
+    const draftedExists = eventsAfterRun.some((event) =>
+      event.type === "prr.followup.drafted" &&
+      event.payload.prrRequestId === input.prrRequestId &&
+      event.payload.correspondenceId === input.correspondenceId
+    );
+    const forbiddenExternalEffect = eventsAfterRun.some((event) =>
+      (event.type === "agent.tool.approved" && event.payload.toolRequestId === expectedToolRequestId) ||
+      (event.type === "agent.tool.policy-authorized.v1" && event.payload.toolRequestId === expectedToolRequestId) ||
+      (event.type === "agent.tool.execution.claimed" && event.payload.toolRequestId === expectedToolRequestId) ||
+      (event.type === "agent.tool.completed" && event.payload.toolRequestId === expectedToolRequestId) ||
+      (event.type === "prr.followup.sent" &&
+        event.payload.prrRequestId === input.prrRequestId &&
+        event.payload.correspondenceId === input.correspondenceId) ||
+      (event.type === "prr.legal-escalation.confirmed" &&
+        event.payload.prrRequestId === input.prrRequestId &&
+        !preRunEventIds.has(event.id)) ||
+      (event.type === "agent.specialist-run.completed" && event.payload.runId === input.runId) ||
+      (event.type === "agent.task.orchestration.completed" && event.payload.runId === input.runId)
+    );
+    if (
+      mounted.authorityConsumption !== undefined ||
+      mounted.result.handoff.toolRequestIds.length !== 1 ||
+      mounted.result.handoff.toolRequestIds[0] !== expectedToolRequestId ||
+      !mounted.result.handoff.approvalRequirements.some((req) =>
+        req.approvalClass === "external-message-send" && req.toolRequestId === expectedToolRequestId
+      ) ||
+      requestedEvent === undefined ||
+      requestedEvent.payload.toolId !== "prr.follow-up.execute" ||
+      requestedEvent.payload.requiredApprovalClass !== "external-message-send" ||
+      requestedEvent.payload.sideEffectClass !== "external-message-send" ||
+      !draftedExists ||
+      forbiddenExternalEffect
+    ) {
+      throw mountedConflict("Mounted PRR negotiation follow-up approval state did not verify cleanly.");
+    }
+    await serializeMountedTaskArtifactEffect({
+      handle: input.handle,
+      taskId: input.taskId,
+      effect: async () => {
+        await authority.revalidate();
+        await assertMountedTaskEffectAllowed(input.handle, input.taskId, input.runId, ["running"], ["running"]);
+        const guardedEvents = await input.handle.ledger.readAll();
+        const guardedProjection = buildAgentProjection(guardedEvents);
+        if (guardedProjection.tasks.get(input.taskId)?.status !== "running") {
+          throw mountedConflict("Mounted PRR negotiation task is no longer running.");
+        }
+        const taskStream = guardedEvents.filter((event) => event.streamId === `agent_task_${input.taskId}`);
+        const statusEvent: AppendableKnowledgeEvent<"agent.task.status.changed"> = {
+          type: "agent.task.status.changed",
+          version: 1,
+          streamId: `agent_task_${input.taskId}`,
+          context: agentEventContext(operationNow, `corr_${input.taskId}`, requestedEvent.id),
+          payload: {
+            taskId: input.taskId,
+            status: "waiting-for-approval",
+            changedBy: residentAgentId,
+            reason: "PRR follow-up send requires explicit human approval.",
+            runId: input.runId
+          }
+        };
+        try {
+          if (hasPrecommitGuardedAppend(input.handle.ledger)) {
+            await input.handle.ledger.appendWithPrecommitGuard(
+              statusEvent,
+              {
+                expectedGlobalEventCount: guardedEvents.length,
+                expectedNextSequence: taskStream.length + 1
+              },
+              () => {
+                const currentness = inspectPortableWorkspaceCurrentness(input.handle);
+                if (!currentness.ok) throw new Error(currentness.category ?? "workspace-unavailable");
+              }
+            );
+          } else {
+            await input.handle.ledger.append(statusEvent, {
+              expectedNextSequence: taskStream.length + 1
+            });
+          }
+        } catch (error) {
+          if (error instanceof MountedResidentTaskError) throw error;
+          throw mountedConflict("Mounted PRR negotiation task state changed before approval handoff.");
+        }
+        await authority.revalidate();
+      }
+    });
+    const replay = await authority.withHandoffReadSnapshot({}, async (reader) =>
+      await buildSpecialistHandoffProjection({
+        events: await input.handle.ledger.readAll(),
+        manifestReader: reader,
+        runId: input.runId,
+        taskId: input.taskId
+      })
+    );
+    if (replay.diagnostics.length !== 0) {
+      throw mountedConflict("Mounted PRR negotiation approval-pending replay produced diagnostics.");
+    }
+    const cockpit = buildAgentCockpit({
+      status: await runtime.status(),
+      generatedAt: operationTimestamp,
+      selectedRunId: input.runId,
+      specialistHandoffs: []
+    });
+    if (
+      cockpit.selectedRun?.runId !== input.runId ||
+      !cockpit.selectedRun.pendingApprovalIds.includes(expectedToolRequestId)
+    ) {
+      throw mountedConflict("Mounted PRR negotiation pending follow-up approval is unavailable in the selected run.");
+    }
+    return Object.freeze({
+      state: "waiting-for-approval" as const,
+      approval: Object.freeze({
+        toolRequestId: expectedToolRequestId,
+        toolId: "prr.follow-up.execute" as const,
+        requiredApprovalClass: "external-message-send" as const,
+        previewHash: requireContentHash(requestedEvent.payload.previewHash)
+      }),
+      recorded: Object.freeze({ handoff: mounted.result.handoff }),
+      replay,
+      cockpit
+    });
+  }
   if (mounted.result.handoff.status !== "ready-for-review" || mounted.authorityConsumption === undefined) {
     throw mountedConflict("Mounted advisory did not produce and consume an exact reviewable handoff.");
   }
@@ -3487,21 +3617,15 @@ async function runMountedContradictionCloudTaskInternal(
           safeSummary: "No prior timeline draft is selected for this contradiction review."
         });
       } else {
+        const filteredTimeline = filterMountedTimelineDraftForModelInput(priorTimelineDraft, currentRestriction);
         registerTimelineDraftSummaryContextPack(contextRegistry, {
           scope: { kind: "task", id: input.taskId },
           generatedAt: operationTimestamp,
           safeSummary: "A prior canonical timeline is bound to the selected contradiction evidence.",
-          sourceEventIds: priorTimelineDraft.sourceEventIds,
-          items: priorTimelineDraft.items,
-          omissions: priorTimelineDraft.items.length === 0
-            ? ["The prior sourced timeline contains no grounded timeline items."]
-            : [],
-          ...(priorTimelineDraft.items.length === 0 ? {
-            emptyProof: {
-              artifactHash: priorTimelineDraft.artifacts[0]!.contentHash,
-              sourceEventIds: priorTimelineDraft.sourceEventIds
-            }
-          } : {})
+          sourceEventIds: filteredTimeline.sourceEventIds,
+          items: filteredTimeline.items,
+          omissions: filteredTimeline.omissions,
+          ...(filteredTimeline.emptyProof === undefined ? {} : { emptyProof: filteredTimeline.emptyProof })
         });
       }
 
@@ -5617,6 +5741,57 @@ async function readMountedTimelineDraftContext(
   return draft;
 }
 
+function compareRecordedHandoffLatest(
+  left: KnowledgeEventOf<"agent.specialist-handoff.recorded">,
+  right: KnowledgeEventOf<"agent.specialist-handoff.recorded">
+): number {
+  if (left.sequence !== right.sequence) return right.sequence - left.sequence;
+  const leftTime = Date.parse(left.context.occurredAt);
+  const rightTime = Date.parse(right.context.occurredAt);
+  if (Number.isFinite(leftTime) && Number.isFinite(rightTime) && leftTime !== rightTime) {
+    return rightTime - leftTime;
+  }
+  const occurredOrder = right.context.occurredAt.localeCompare(left.context.occurredAt);
+  if (occurredOrder !== 0) return occurredOrder;
+  const idOrder = right.id.localeCompare(left.id);
+  if (idOrder !== 0) return idOrder;
+  return right.payload.runId.localeCompare(left.payload.runId);
+}
+
+function filterMountedTimelineDraftForModelInput(
+  draft: MountedTimelineDraftContext,
+  modelInputRestriction?: MountedModelInputRestriction
+) {
+  const allowedItems = modelInputRestriction === undefined
+    ? draft.items
+    : draft.items.filter((item) => {
+        const citedIds = draft.itemEvidenceIds?.get(item.itemId) ?? [];
+        return !citedIds.some((evidenceId) => modelInputRestriction.isWithheldEvidence(evidenceId)) &&
+          !textOrEmbeddedQuotesWithheld(item.summary, modelInputRestriction) &&
+          !containsCredentialShapedEvidenceText(item.summary);
+      });
+  const withheldCount = draft.items.length - allowedItems.length;
+  const omissions = withheldCount > 0
+    ? [`${withheldCount} prior timeline item${withheldCount === 1 ? " was" : "s were"} withheld from model input by governance.`]
+    : allowedItems.length === 0
+      ? ["The prior sourced timeline contains no grounded timeline items."]
+      : [];
+  const sourceEventIds = allowedItems.length === 0
+    ? draft.sourceEventIds
+    : [...uniqueStrings(allowedItems.flatMap((item) => item.sourceEventIds))].sort();
+  return {
+    items: allowedItems,
+    sourceEventIds,
+    omissions,
+    ...(allowedItems.length === 0 ? {
+      emptyProof: {
+        artifactHash: draft.artifacts[0]!.contentHash,
+        sourceEventIds
+      }
+    } : {})
+  };
+}
+
 async function readOptionalMountedTimelineDraftContext(
   authority: MountedTaskAuthority,
   events: readonly KnowledgeEvent[],
@@ -5628,7 +5803,10 @@ async function readOptionalMountedTimelineDraftContext(
   );
   if (recordedHandoffs.length === 0) return undefined;
   return await authority.withHandoffReadSnapshot({}, async (reader) => {
-    const relevant: MountedTimelineDraftContext[] = [];
+    const relevant: Array<{
+      readonly recorded: KnowledgeEventOf<"agent.specialist-handoff.recorded">;
+      readonly candidate: MountedTimelineDraftContext;
+    }> = [];
     for (const recorded of recordedHandoffs) {
       const candidate = await replayMountedTimelineDraftCandidate({
         reader,
@@ -5637,12 +5815,13 @@ async function readOptionalMountedTimelineDraftContext(
         recorded,
         ...(investigationId === undefined ? {} : { investigationId })
       });
-      if (candidate !== undefined) relevant.push(candidate);
+      if (candidate !== undefined) relevant.push({ recorded, candidate });
     }
+    if (relevant.length === 0) return undefined;
     if (relevant.length > 1) {
-      throw mountedConflict("Mounted planning found ambiguous replayable timelines for the selected evidence.");
+      relevant.sort((left, right) => compareRecordedHandoffLatest(left.recorded, right.recorded));
     }
-    return relevant[0];
+    return relevant[0]!.candidate;
   });
 }
 
@@ -5658,7 +5837,10 @@ async function readOptionalMountedContradictionDraftContext(
   );
   if (recordedHandoffs.length === 0) return undefined;
   return await authority.withHandoffReadSnapshot({}, async (reader) => {
-    const relevant: MountedContradictionDraftContext[] = [];
+    const relevant: Array<{
+      readonly recorded: KnowledgeEventOf<"agent.specialist-handoff.recorded">;
+      readonly candidate: MountedContradictionDraftContext;
+    }> = [];
     for (const recorded of recordedHandoffs) {
       const candidate = await replayMountedContradictionDraftCandidate({
         reader,
@@ -5668,12 +5850,13 @@ async function readOptionalMountedContradictionDraftContext(
         ...(investigationId === undefined ? {} : { investigationId }),
         ...(modelInputRestriction === undefined ? {} : { modelInputRestriction })
       });
-      if (candidate !== undefined) relevant.push(candidate);
+      if (candidate !== undefined) relevant.push({ recorded, candidate });
     }
+    if (relevant.length === 0) return undefined;
     if (relevant.length > 1) {
-      throw mountedConflict("Mounted planning found ambiguous replayable contradiction dossiers for the selected evidence.");
+      relevant.sort((left, right) => compareRecordedHandoffLatest(left.recorded, right.recorded));
     }
-    return relevant[0];
+    return relevant[0]!.candidate;
   });
 }
 
@@ -5894,6 +6077,15 @@ async function replayMountedTimelineDraftCandidate(input: {
     ...(input.recorded.payload.taskId === undefined ? {} : { taskId: input.recorded.payload.taskId })
   });
   if (isVerifiedSourcedGraphDraft(replay, input.recorded)) return undefined;
+  if (
+    (replay.state === "handoff-recorded" || replay.state === "task-completed") &&
+    replay.diagnostics.length === 0 &&
+    replay.selectedHandoff?.runType === "timeline-builder" &&
+    replay.selectedHandoff.status === "failed" &&
+    replay.selectedHandoff.outputArtifacts.length === 0
+  ) {
+    return undefined;
+  }
   const outputArtifacts = replay.selectedHandoff?.outputArtifacts.filter((artifact) =>
     artifact.artifactKind === "timeline-artifact" && artifact.schemaId === "timeline-builder-handoff.v1"
   ) ?? [];
@@ -6190,7 +6382,6 @@ function mountedDraftInvestigationScopeMatches(input: {
   readonly artifactInvestigationId: unknown;
   readonly requiredInvestigationId?: string;
 }): boolean {
-  if (input.requiredInvestigationId === undefined) return true;
   const runStarts = input.events.filter((event): event is KnowledgeEventOf<"agent.specialist-run.started"> =>
     event.type === "agent.specialist-run.started" && event.payload.runId === input.runId
   );
@@ -6202,11 +6393,14 @@ function mountedDraftInvestigationScopeMatches(input: {
     input.handoffInvestigationId,
     input.artifactInvestigationId
   ];
-  if (durableInvestigationIds.every((value) => value === undefined)) return false;
+  if (durableInvestigationIds.every((value) => value === undefined)) {
+    return input.requiredInvestigationId === undefined;
+  }
   if (durableInvestigationIds.some((value) => typeof value !== "string") ||
     new Set(durableInvestigationIds).size !== 1) {
     throw mountedConflict("Prior sourced investigation scope does not replay exactly.");
   }
+  if (input.requiredInvestigationId === undefined) return false;
   return durableInvestigationIds[0] === input.requiredInvestigationId;
 }
 
@@ -6294,36 +6488,8 @@ function createMountedSourcedInvestigationContextRegistry(input: {
       ...(corpusSnapshot === undefined ? {} : { contextBuildSnapshot: corpusSnapshot })
     })
   });
-  const filterTimelineDraftForModelInput = (draft: MountedTimelineDraftContext) => {
-    const allowedItems = input.modelInputRestriction === undefined
-      ? draft.items
-      : draft.items.filter((item) => {
-          const citedIds = draft.itemEvidenceIds?.get(item.itemId) ?? [];
-          return !citedIds.some((evidenceId) => input.modelInputRestriction!.isWithheldEvidence(evidenceId)) &&
-            !textOrEmbeddedQuotesWithheld(item.summary, input.modelInputRestriction!) &&
-            !containsCredentialShapedEvidenceText(item.summary);
-        });
-    const withheldCount = draft.items.length - allowedItems.length;
-    const omissions = withheldCount > 0
-      ? [`${withheldCount} prior timeline item${withheldCount === 1 ? " was" : "s were"} withheld from model input by governance.`]
-      : allowedItems.length === 0
-        ? ["The prior sourced timeline contains no grounded timeline items."]
-        : [];
-    const sourceEventIds = allowedItems.length === 0
-      ? draft.sourceEventIds
-      : [...uniqueStrings(allowedItems.flatMap((item) => item.sourceEventIds))].sort();
-    return {
-      items: allowedItems,
-      sourceEventIds,
-      omissions,
-      ...(allowedItems.length === 0 ? {
-        emptyProof: {
-          artifactHash: draft.artifacts[0]!.contentHash,
-          sourceEventIds
-        }
-      } : {})
-    };
-  };
+  const filterTimelineDraftForModelInput = (draft: MountedTimelineDraftContext) =>
+    filterMountedTimelineDraftForModelInput(draft, input.modelInputRestriction);
   if (input.runType === "contradiction-finder") {
     if (input.timelineDraft === undefined) {
       throw mountedConflict("Contradiction review requires mounted timeline context.");

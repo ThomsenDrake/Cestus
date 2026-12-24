@@ -1389,6 +1389,92 @@ function addCorpusCandidate(
   existing.score = Math.max(existing.score, score);
 }
 
+export function resolveProducerAgencyByEvidence(
+  events: readonly KnowledgeEvent[],
+  scope: ReadonlyMap<string, string>
+): ReadonlyMap<string, string> {
+  const producerAgencyByEvidence = new Map<string, string>();
+  const recordAgency = (evidenceId: string, agencyKey: string | undefined) => {
+    const trimmed = agencyKey?.trim();
+    if (trimmed === undefined || trimmed.length === 0) return;
+    const existing = producerAgencyByEvidence.get(evidenceId);
+    if (existing === undefined || trimmed.localeCompare(existing) < 0) {
+      producerAgencyByEvidence.set(evidenceId, trimmed);
+    }
+  };
+  let projectedProducers: ReturnType<typeof projectIngestionProducers> | undefined;
+  try {
+    projectedProducers = projectIngestionProducers(events);
+  } catch {
+    projectedProducers = undefined;
+  }
+  if (projectedProducers !== undefined) {
+    for (const event of events) {
+      if (event.type !== "ingestion.evidence.linked" || scope.get(event.payload.evidenceId) !== event.payload.contentHash) {
+        continue;
+      }
+      const linked = projectedProducers.byLink.get(event.id);
+      const collectionProducer = projectedProducers.byCollection.get(event.payload.sourceCollectionId);
+      const payloadProducer = event.payload.producer;
+      const producer = linked ?? (
+        collectionProducer !== undefined &&
+        (payloadProducer === undefined || payloadProducer.agencyId === collectionProducer.agencyId)
+          ? collectionProducer
+          : payloadProducer
+      );
+      recordAgency(event.payload.evidenceId, producer?.agencyId || producer?.name);
+    }
+    return producerAgencyByEvidence;
+  }
+
+  const registrations = new Map<string, KnowledgeEvent & { type: "ingestion.source.registered" }>();
+  const byCollection = new Map<string, { readonly agencyId: string; readonly name: string } | undefined>();
+  const conflictedCollections = new Set<string>();
+  for (const event of events) {
+    if (event.type === "ingestion.source.registered") {
+      const { sourceCollectionId, producer } = event.payload;
+      if (registrations.has(sourceCollectionId)) {
+        conflictedCollections.add(sourceCollectionId);
+        continue;
+      }
+      registrations.set(sourceCollectionId, event);
+      byCollection.set(sourceCollectionId, producer);
+    } else if (event.type === "ingestion.source.producer.attributed") {
+      const { sourceCollectionId, producer } = event.payload;
+      if (conflictedCollections.has(sourceCollectionId)) continue;
+      const registration = registrations.get(sourceCollectionId);
+      const existing = byCollection.get(sourceCollectionId);
+      if (
+        registration === undefined ||
+        (event.context.causationId !== undefined && event.context.causationId !== registration.id) ||
+        (existing !== undefined && existing.agencyId !== producer.agencyId)
+      ) {
+        conflictedCollections.add(sourceCollectionId);
+        continue;
+      }
+      byCollection.set(sourceCollectionId, producer);
+    }
+  }
+  for (const event of events) {
+    if (event.type !== "ingestion.evidence.linked" || scope.get(event.payload.evidenceId) !== event.payload.contentHash) {
+      continue;
+    }
+    const { sourceCollectionId, producer: payloadProducer } = event.payload;
+    if (conflictedCollections.has(sourceCollectionId)) continue;
+    const collectionProducer = byCollection.get(sourceCollectionId);
+    if (
+      collectionProducer !== undefined &&
+      payloadProducer !== undefined &&
+      collectionProducer.agencyId !== payloadProducer.agencyId
+    ) {
+      continue;
+    }
+    const producer = collectionProducer ?? payloadProducer;
+    recordAgency(event.payload.evidenceId, producer?.agencyId || producer?.name);
+  }
+  return producerAgencyByEvidence;
+}
+
 function eligibleCorpusEvidence(
   events: readonly KnowledgeEvent[],
   scope: ReadonlyMap<string, string>,
@@ -1406,19 +1492,13 @@ function eligibleCorpusEvidence(
   const eligible = new Map<string, string>();
   const governanceWithheld = new Set<string>();
   const eligibleLabels = new Map<string, readonly string[]>();
-  const producerAgencyByEvidence = new Map<string, string>();
+  const producerAgencyByEvidence = resolveProducerAgencyByEvidence(events, scope);
   const acceptedYearMonthByEvidence = new Map<string, string>();
   const ingestedAtByEvidence = new Map<string, string>();
   const explicitLabels: Readonly<Record<string, string | readonly string[]>> | undefined =
     seedLabels !== undefined && !Array.isArray(seedLabels)
       ? seedLabels as Readonly<Record<string, string | readonly string[]>>
       : undefined;
-  let projectedProducers: ReturnType<typeof projectIngestionProducers> | undefined;
-  try {
-    projectedProducers = projectIngestionProducers(events);
-  } catch {
-    projectedProducers = undefined;
-  }
   if (events.some((event) => event.type === "knowledge.proposed")) {
     try {
       const knowledge = applyKnowledgeEvents(buildGraphProjection(events), events);
@@ -1453,14 +1533,6 @@ function eligibleCorpusEvidence(
       const ids = linkedOccurrencesByEvidence.get(event.payload.evidenceId) ?? new Set<string>();
       for (const occurrenceId of event.payload.occurrenceIds) ids.add(occurrenceId);
       linkedOccurrencesByEvidence.set(event.payload.evidenceId, ids);
-      const producer = projectedProducers?.byLink.get(event.id) ?? event.payload.producer;
-      const agencyKey = producer?.agencyId || producer?.name;
-      if (agencyKey !== undefined && agencyKey.length > 0) {
-        const existingAgency = producerAgencyByEvidence.get(event.payload.evidenceId);
-        if (existingAgency === undefined || agencyKey.localeCompare(existingAgency) < 0) {
-          producerAgencyByEvidence.set(event.payload.evidenceId, agencyKey);
-        }
-      }
     }
   }
   for (const [evidenceId, contentHash] of scope) {

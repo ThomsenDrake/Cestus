@@ -159,4 +159,38 @@ describe("IngestionSourceRegistry", () => {
     ).rejects.toThrow("already has that label");
     expect(await ledger.readStream("ingestion_source_src_osceola_county")).toHaveLength(1);
   });
+
+  it("projects byLink producer attribution when collection registration carries producer and evidence link omits optional producer", async () => {
+    const ledger = new InMemoryEventLedger();
+    const registry = new IngestionSourceRegistry({ ledger, actor });
+    const producer = { agencyId: "agency_lake_county_sheriff", name: "Lake County Sheriff" };
+    await registry.registerLocalSource({
+      sourceCollectionId: "src_lake_county",
+      label: "Lake County Sheriff",
+      rootUri: "file:///mnt/lake",
+      workspaceUri: "file:///mnt/cestus-workspace",
+      producer
+    });
+    const link = await ledger.append({
+      type: "ingestion.evidence.linked",
+      version: 1,
+      streamId: "ingestion_batch_imp_lake_01",
+      context: { actor, occurredAt: "2026-06-15T12:00:00.000Z", correlationId: "corr_lake_01", coreVersion: "0.1.0", packVersions: { core: "0.1.0", ingestion: "0.1.0" } },
+      payload: {
+        sourceCollectionId: "src_lake_county",
+        importBatchId: "imp_lake_01",
+        evidenceId: "ev_lake_01",
+        contentHash: `sha256:${"a".repeat(64)}`,
+        occurrenceIds: ["occ_lake_01"]
+      }
+    });
+
+    const events = await ledger.readAll();
+    const projection = projectIngestionProducers(events);
+    expect(projection.byCollection.get("src_lake_county")).toEqual(producer);
+    expect(projection.byLink.get(link.id)).toEqual(producer);
+
+    const outOfOrderProjection = projectIngestionProducers([...events].reverse());
+    expect(outOfOrderProjection.byLink.get(link.id)).toEqual(producer);
+  });
 });

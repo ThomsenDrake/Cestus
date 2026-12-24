@@ -6,13 +6,18 @@ import { boundedJsonObject } from "./bounded-json.js";
 import { serializeContextPackPayload, type ContextPackRef } from "./context-packs.js";
 import {
   assertSpecialistHandoffGates,
-  corpusPassagesFromPacks
+  corpusPassagesFromPacks,
+  type CorpusPassagesPayload
 } from "./investigative-specialist-tools.js";
 import {
   validateProductionSpecialistProviderOutput,
   type ReportBuilderPacketDraftOutput
 } from "./production-specialist-output-contracts.js";
-import type { ProductionSpecialistRepairIssue } from "./production-specialist-prompts.js";
+import {
+  isProductionSpecialistPromptArtifactRendererVerified,
+  type ProductionSpecialistRepairIssue
+} from "./production-specialist-prompts.js";
+import { assertAgentSecretSafeText } from "./secret-safety.js";
 import type { PromptArtifactEnvelope } from "./prompt-artifacts.js";
 import {
   assembleLocalReportPacket,
@@ -149,10 +154,19 @@ export async function runReportBuilderWorkflow(
 
   const invocationId = `inv_${input.runId}_report_builder`;
   const firstInvocation = await invokeSpecialistModel(input, prepared, invocationId);
-  const first = checkReportModelOutput(firstInvocation.outputText);
+  const first = checkReportModelOutput(
+    firstInvocation.outputText,
+    input.packetInput,
+    corpus,
+    input.withheldEvidenceIds
+  );
   let checked = first;
   const invocationEventIds = [...firstInvocation.eventIds];
-  if (first.kind === "repairable" && input.providerTransferApproval === undefined) {
+  if (
+    first.kind === "repairable" &&
+    input.providerTransferApproval === undefined &&
+    isProductionSpecialistPromptArtifactRendererVerified(prepared.promptArtifact)
+  ) {
     const repair = await invokeSpecialistModelRepairTurn(
       input,
       prepared,
@@ -164,11 +178,19 @@ export async function runReportBuilderWorkflow(
       }
     );
     invocationEventIds.push(...repair.eventIds);
-    checked = applyReportRepair(first, repair.outputText);
+    checked = applyReportRepair(
+      first,
+      repair.outputText,
+      input.packetInput,
+      corpus,
+      input.withheldEvidenceIds
+    );
   }
   const invocation = { eventIds: Object.freeze([...invocationEventIds]) };
   if (checked.kind !== "valid") {
-    return await failedModelOutputResult(input, prepared, invocation.eventIds);
+    return checked.failureKind === "grounding"
+      ? await failedGroundingResult(input, prepared, invocation.eventIds)
+      : await failedModelOutputResult(input, prepared, invocation.eventIds);
   }
 
   let packet: LocalReportPacket;
@@ -809,34 +831,261 @@ function outputPersistedResult(input: {
   );
 }
 
+type ReportOutputFailureKind = "schema" | "grounding";
+
 type ReportOutputCheck =
   | { readonly kind: "valid"; readonly output: ReportBuilderPacketDraftOutput }
-  | { readonly kind: "repairable"; readonly json: Record<string, unknown>; readonly issues: readonly ProductionSpecialistRepairIssue[] }
-  | { readonly kind: "invalid" };
+  | {
+      readonly kind: "repairable";
+      readonly json: Record<string, unknown>;
+      readonly issues: readonly ProductionSpecialistRepairIssue[];
+      readonly failureKind: ReportOutputFailureKind;
+    }
+  | { readonly kind: "invalid"; readonly failureKind: ReportOutputFailureKind };
 
 const authorityClaimIssue = /must not claim authority, an external effect, or accepted ontology truth$/;
+const canonicalReferenceIssue = /^provider output reference must be a canonical identifier or sha256 hash$/;
+const reportCanonicalRefArrayFields = new Set([
+  "outlineRefs",
+  "draftSectionRefs",
+  "citationMapRefs",
+  "governancePolicyRefs",
+  "exportPublicationApprovalRefs"
+]);
+const reportEvidenceScopeArrayFields = new Set([
+  "includedEvidenceIds",
+  "excludedEvidenceIds"
+]);
+const reportEvidenceScopeFormatIssueCodes = new Set([
+  "invalid_format",
+  "invalid_string",
+  "too_small",
+  "too_big",
+  "custom"
+]);
 
-function checkReportModelOutput(outputText: string): ReportOutputCheck {
+function checkReportModelOutput(
+  outputText: string,
+  packetInput: ReportBuilderCloudPacketBaseInput,
+  corpus: CorpusPassagesPayload | undefined,
+  withheldEvidenceIds?: ReadonlySet<string>
+): ReportOutputCheck {
   let json: unknown;
   try {
     json = JSON.parse(boundedJsonObject(outputText));
   } catch {
-    return { kind: "invalid" };
+    return { kind: "invalid", failureKind: "schema" };
   }
-  return checkReportOutputValue(json);
+  return checkReportOutputValue(json, packetInput, corpus, withheldEvidenceIds);
 }
 
-function checkReportOutputValue(json: unknown): ReportOutputCheck {
-  if (json === null || typeof json !== "object" || Array.isArray(json)) return { kind: "invalid" };
+function checkReportOutputValue(
+  json: unknown,
+  packetInput: ReportBuilderCloudPacketBaseInput,
+  corpus: CorpusPassagesPayload | undefined,
+  withheldEvidenceIds?: ReadonlySet<string>
+): ReportOutputCheck {
+  if (json === null || typeof json !== "object" || Array.isArray(json)) {
+    return { kind: "invalid", failureKind: "schema" };
+  }
   const record = json as Record<string, unknown>;
   try {
     const validated = validateProductionSpecialistProviderOutput({ runType: "report-builder", value: json });
-    if (validated.runType !== "report-builder") return { kind: "invalid" };
+    if (validated.runType !== "report-builder") return { kind: "invalid", failureKind: "schema" };
+    const scopeIssues = reportEvidenceScopeIssues(
+      validated.value.includedEvidenceIds,
+      validated.value.excludedEvidenceIds,
+      record.passageCitations,
+      corpus,
+      packetInput,
+      withheldEvidenceIds
+    );
+    if (scopeIssues.length > 0) {
+      return { kind: "repairable", json: record, issues: scopeIssues, failureKind: "grounding" };
+    }
     return { kind: "valid", output: validated.value };
   } catch (error) {
-    const issues = reportRepairIssues(record, error);
-    return issues === undefined ? { kind: "invalid" } : { kind: "repairable", json: record, issues };
+    const schemaIssues = reportRepairIssues(record, error);
+    if (schemaIssues === undefined) return { kind: "invalid", failureKind: "schema" };
+    const included = stringArrayField(record.includedEvidenceIds);
+    const excluded = stringArrayField(record.excludedEvidenceIds);
+    const scopeIssues = included !== undefined && excluded !== undefined
+      ? reportEvidenceScopeIssues(
+          included,
+          excluded,
+          record.passageCitations,
+          corpus,
+          packetInput,
+          withheldEvidenceIds
+        )
+      : [];
+    const byPath = new Map<string, ProductionSpecialistRepairIssue>();
+    for (const issue of schemaIssues) {
+      if (issue.rule === "report-evidence-scope" && included !== undefined && excluded !== undefined) {
+        const hint = buildSafeEvidenceScopeContextHint(
+          issue.path as "includedEvidenceIds" | "excludedEvidenceIds",
+          included,
+          excluded,
+          record.passageCitations,
+          corpus,
+          packetInput,
+          withheldEvidenceIds
+        );
+        byPath.set(issue.path, hint === undefined ? issue : { ...issue, previousText: hint });
+      } else {
+        byPath.set(issue.path, issue);
+      }
+    }
+    for (const issue of scopeIssues) {
+      byPath.set(issue.path, issue);
+    }
+    const combined = [...byPath.values()];
+    if (combined.length === 0 || combined.length > 48) {
+      return { kind: "invalid", failureKind: "schema" };
+    }
+    return { kind: "repairable", json: record, issues: combined, failureKind: "schema" };
   }
+}
+
+function verifiedCitedNonWithheldEvidenceIds(
+  passageCitations: unknown,
+  corpus: CorpusPassagesPayload | undefined,
+  requestedSet: ReadonlySet<string>,
+  withheldSet: ReadonlySet<string>
+): ReadonlySet<string> {
+  const cited = new Set<string>();
+  if (!Array.isArray(passageCitations) || corpus === undefined) return cited;
+  const passageById = new Map(corpus.passages.map((passage) => [passage.passageId, passage] as const));
+  for (const item of passageCitations) {
+    if (item === null || typeof item !== "object" || Array.isArray(item)) continue;
+    const entry = item as Record<string, unknown>;
+    if (typeof entry.passageId !== "string" || typeof entry.quote !== "string" || entry.quote.length === 0) continue;
+    const passage = passageById.get(entry.passageId);
+    if (passage === undefined) continue;
+    if (!requestedSet.has(passage.evidenceId) || withheldSet.has(passage.evidenceId)) continue;
+    if (passage.text.includes(entry.quote)) {
+      cited.add(passage.evidenceId);
+    }
+  }
+  return cited;
+}
+
+function buildSafeEvidenceScopeContextHint(
+  field: "includedEvidenceIds" | "excludedEvidenceIds",
+  includedEvidenceIds: readonly string[],
+  excludedEvidenceIds: readonly string[],
+  passageCitations: unknown,
+  corpus: CorpusPassagesPayload | undefined,
+  packetInput: ReportBuilderCloudPacketBaseInput,
+  withheldEvidenceIds?: ReadonlySet<string>
+): string | undefined {
+  const requestedSet = new Set(packetInput.requestedEvidenceIds);
+  const withheldSet = new Set([
+    ...modelInputWithheldEvidenceIds(packetInput.governanceEvents, packetInput.requestedEvidenceIds),
+    ...(withheldEvidenceIds ?? [])
+  ]);
+  const includedSet = new Set(includedEvidenceIds);
+  const excludedSet = new Set(excludedEvidenceIds);
+  const validExchangeSafe = (ids: readonly string[]) => {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const id of ids) {
+      if (!requestedSet.has(id) || withheldSet.has(id) || seen.has(id)) continue;
+      seen.add(id);
+      out.push(id);
+    }
+    return out;
+  };
+  const validIncluded = validExchangeSafe(includedEvidenceIds);
+  const validExcluded = validExchangeSafe(excludedEvidenceIds);
+  const parts: string[] = [];
+  if (field === "includedEvidenceIds") {
+    const nonConflicting = validIncluded.filter((id) => !excludedSet.has(id));
+    const overlapping = validIncluded.filter((id) => excludedSet.has(id));
+    const citedValid = [...verifiedCitedNonWithheldEvidenceIds(passageCitations, corpus, requestedSet, withheldSet)]
+      .filter((id) => includedSet.has(id))
+      .sort();
+    if (nonConflicting.length > 0) parts.push(`valid retained IDs: ${JSON.stringify(nonConflicting)}`);
+    if (overlapping.length > 0) parts.push(`overlapping valid IDs to assign to one list only: ${JSON.stringify(overlapping)}`);
+    if (citedValid.length > 0) parts.push(`cited valid IDs to preserve: ${JSON.stringify(citedValid)}`);
+  } else {
+    const nonConflicting = validExcluded.filter((id) => !includedSet.has(id));
+    const overlapping = validExcluded.filter((id) => includedSet.has(id));
+    if (nonConflicting.length > 0) parts.push(`valid retained IDs: ${JSON.stringify(nonConflicting)}`);
+    if (overlapping.length > 0) parts.push(`overlapping valid IDs to assign to one list only: ${JSON.stringify(overlapping)}`);
+  }
+  return parts.length === 0 ? undefined : parts.join("; ");
+}
+
+function reportEvidenceScopeIssues(
+  includedEvidenceIds: readonly string[],
+  excludedEvidenceIds: readonly string[],
+  passageCitations: unknown,
+  corpus: CorpusPassagesPayload | undefined,
+  packetInput: ReportBuilderCloudPacketBaseInput,
+  withheldEvidenceIds?: ReadonlySet<string>
+): readonly ProductionSpecialistRepairIssue[] {
+  const requestedSet = new Set(packetInput.requestedEvidenceIds);
+  const ledgerWithheld = modelInputWithheldEvidenceIds(
+    packetInput.governanceEvents,
+    packetInput.requestedEvidenceIds
+  );
+  let includedFailed = false;
+  let excludedFailed = false;
+  const includedSet = new Set<string>();
+  for (const evidenceId of includedEvidenceIds) {
+    if (!requestedSet.has(evidenceId) || ledgerWithheld.has(evidenceId) || withheldEvidenceIds?.has(evidenceId) === true) {
+      includedFailed = true;
+    }
+    includedSet.add(evidenceId);
+  }
+  for (const evidenceId of excludedEvidenceIds) {
+    if (!requestedSet.has(evidenceId)) {
+      excludedFailed = true;
+    }
+    if (includedSet.has(evidenceId)) {
+      includedFailed = true;
+      excludedFailed = true;
+    }
+  }
+  const issues: ProductionSpecialistRepairIssue[] = [];
+  if (includedFailed) {
+    const hint = buildSafeEvidenceScopeContextHint(
+      "includedEvidenceIds",
+      includedEvidenceIds,
+      excludedEvidenceIds,
+      passageCitations,
+      corpus,
+      packetInput,
+      withheldEvidenceIds
+    );
+    issues.push({
+      path: "includedEvidenceIds",
+      rule: "report-evidence-scope",
+      ...(hint === undefined ? {} : { previousText: hint })
+    });
+  }
+  if (excludedFailed) {
+    const hint = buildSafeEvidenceScopeContextHint(
+      "excludedEvidenceIds",
+      includedEvidenceIds,
+      excludedEvidenceIds,
+      passageCitations,
+      corpus,
+      packetInput,
+      withheldEvidenceIds
+    );
+    issues.push({
+      path: "excludedEvidenceIds",
+      rule: "report-evidence-scope",
+      ...(hint === undefined ? {} : { previousText: hint })
+    });
+  }
+  return issues;
+}
+
+function stringArrayField(value: unknown): readonly string[] | undefined {
+  return Array.isArray(value) && value.every((item) => typeof item === "string") ? value : undefined;
 }
 
 function reportRepairIssues(
@@ -847,49 +1096,138 @@ function reportRepairIssues(
   if (!Array.isArray(zodIssues) || zodIssues.length === 0) return undefined;
   const issues = new Map<string, ProductionSpecialistRepairIssue>();
   for (const issue of zodIssues as readonly { readonly code?: unknown; readonly message?: unknown; readonly path?: unknown }[]) {
-    if (issue.code !== "custom" || typeof issue.message !== "string" ||
+    if (typeof issue.code !== "string" || typeof issue.message !== "string" ||
       !Array.isArray(issue.path) || issue.path.length === 0 ||
       !issue.path.every((segment) => typeof segment === "string" || typeof segment === "number")) {
       return undefined;
     }
-    if (!authorityClaimIssue.test(issue.message)) return undefined;
     const segments = issue.path as readonly (string | number)[];
+    if (
+      segments.length === 2 &&
+      typeof segments[0] === "string" &&
+      reportEvidenceScopeArrayFields.has(segments[0]) &&
+      typeof segments[1] === "number" &&
+      reportEvidenceScopeFormatIssueCodes.has(issue.code)
+    ) {
+      const rawEntry = valueAtPath(json, segments);
+      if (typeof rawEntry !== "string") return undefined;
+      try {
+        assertAgentSecretSafeText(rawEntry, "report repair evidence scope entry");
+      } catch {
+        return undefined;
+      }
+      issues.set(segments[0], { path: segments[0], rule: "report-evidence-scope" });
+      continue;
+    }
+    if (issue.code !== "custom") {
+      return undefined;
+    }
+    let rule: "authority-claim" | "canonical-reference" | undefined;
+    if (authorityClaimIssue.test(issue.message)) {
+      rule = "authority-claim";
+    } else if (
+      canonicalReferenceIssue.test(issue.message) &&
+      typeof segments[0] === "string" &&
+      reportCanonicalRefArrayFields.has(segments[0])
+    ) {
+      rule = "canonical-reference";
+    }
+    if (rule === undefined) return undefined;
     const previousText = repairableText(valueAtPath(json, segments));
     if (previousText === undefined) return undefined;
+    try {
+      assertAgentSecretSafeText(previousText, "report repair previous text");
+    } catch {
+      return undefined;
+    }
     const path = segments.join(".");
-    issues.set(path, { path, rule: "authority-claim", previousText });
+    issues.set(path, { path, rule, previousText });
   }
   return issues.size === 0 || issues.size > 48 ? undefined : [...issues.values()];
 }
 
 function applyReportRepair(
   first: Extract<ReportOutputCheck, { readonly kind: "repairable" }>,
-  outputText: string
+  outputText: string,
+  packetInput: ReportBuilderCloudPacketBaseInput,
+  corpus: CorpusPassagesPayload | undefined,
+  withheldEvidenceIds?: ReadonlySet<string>
 ): ReportOutputCheck {
   let reply: unknown;
   try {
     reply = JSON.parse(boundedJsonObject(outputText));
   } catch {
-    return { kind: "invalid" };
+    return { kind: "invalid", failureKind: first.failureKind };
   }
-  if (reply === null || typeof reply !== "object" || Array.isArray(reply)) return { kind: "invalid" };
-  const { repairs, ...unknownFields } = reply as Record<string, unknown>;
-  if (Object.keys(unknownFields).length > 0 || !Array.isArray(repairs)) return { kind: "invalid" };
-  const textPaths = new Set(first.issues.map((issue) => issue.path));
+  if (reply === null || typeof reply !== "object" || Array.isArray(reply)) {
+    return { kind: "invalid", failureKind: first.failureKind };
+  }
+  const replyRecord = reply as Record<string, unknown>;
+  const textPaths = new Set(
+    first.issues
+      .filter((issue) => issue.rule !== "report-evidence-scope")
+      .map((issue) => issue.path)
+  );
+  const scopeFields = new Set(
+    first.issues
+      .filter((issue) => issue.rule === "report-evidence-scope")
+      .map((issue) => issue.path)
+  );
+  const allowedTopLevelKeys = new Set(["repairs", ...scopeFields]);
+  for (const key of Object.keys(replyRecord)) {
+    if (!allowedTopLevelKeys.has(key)) return { kind: "invalid", failureKind: first.failureKind };
+  }
+  const { repairs } = replyRecord;
+  if (!Array.isArray(repairs)) return { kind: "invalid", failureKind: first.failureKind };
   const merged = structuredClone(first.json);
   const repaired = new Set<string>();
   for (const item of repairs as readonly unknown[]) {
-    if (item === null || typeof item !== "object" || Array.isArray(item)) return { kind: "invalid" };
+    if (item === null || typeof item !== "object" || Array.isArray(item)) {
+      return { kind: "invalid", failureKind: first.failureKind };
+    }
     const { path, text, ...extra } = item as Record<string, unknown>;
     if (Object.keys(extra).length > 0 || typeof path !== "string" || typeof text !== "string" ||
       !textPaths.has(path) || repaired.has(path)) {
-      return { kind: "invalid" };
+      return { kind: "invalid", failureKind: first.failureKind };
     }
-    if (!setValueAtPath(merged, path.split("."), text)) return { kind: "invalid" };
+    if (!setValueAtPath(merged, path.split("."), text)) {
+      return { kind: "invalid", failureKind: first.failureKind };
+    }
     repaired.add(path);
   }
-  const checked = checkReportOutputValue(merged);
-  return checked.kind === "valid" ? checked : { kind: "invalid" };
+  if (repaired.size !== textPaths.size) {
+    return { kind: "invalid", failureKind: first.failureKind };
+  }
+  for (const field of scopeFields) {
+    const updated = stringArrayField(replyRecord[field]);
+    if (updated === undefined) return { kind: "invalid", failureKind: first.failureKind };
+    merged[field] = [...updated];
+  }
+  const checked = checkReportOutputValue(merged, packetInput, corpus, withheldEvidenceIds);
+  if (checked.kind !== "valid") {
+    return { kind: "invalid", failureKind: checked.failureKind };
+  }
+  if (scopeFields.has("includedEvidenceIds")) {
+    const originalIncluded = new Set(stringArrayField(first.json.includedEvidenceIds) ?? []);
+    const requestedSet = new Set(packetInput.requestedEvidenceIds);
+    const withheldSet = new Set([
+      ...modelInputWithheldEvidenceIds(packetInput.governanceEvents, packetInput.requestedEvidenceIds),
+      ...(withheldEvidenceIds ?? [])
+    ]);
+    const citedValidBefore = verifiedCitedNonWithheldEvidenceIds(
+      first.json.passageCitations,
+      corpus,
+      requestedSet,
+      withheldSet
+    );
+    const repairedIncluded = new Set(checked.output.includedEvidenceIds);
+    for (const citedEvidenceId of citedValidBefore) {
+      if (originalIncluded.has(citedEvidenceId) && !repairedIncluded.has(citedEvidenceId)) {
+        return { kind: "invalid", failureKind: "grounding" };
+      }
+    }
+  }
+  return checked;
 }
 
 function repairableText(value: unknown): string | undefined {
