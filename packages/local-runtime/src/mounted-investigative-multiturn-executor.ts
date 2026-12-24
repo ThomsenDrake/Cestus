@@ -16,6 +16,8 @@ import { extractionMediaType, type EvidenceLocator, type ExtractionArtifact } fr
 import { buildGovernanceProjection } from "../../ontology/src/governance-projection.js";
 import {
   canonicalHubDisplayValue,
+  extractIdentifierHubsFromTableCells,
+  extractIdentifierHubsFromText,
   identifierHubKinds,
   identifierHubLabel,
   identifierHubStableKey,
@@ -1179,6 +1181,7 @@ async function loadScopedIdentifierHubEntries(
     });
     const evidenceIdsByHubEngineId = new Map<string, Set<string>>();
     const edgeHubKindByEngineId = new Map<string, string>();
+    const edgeHubKeyByEngineId = new Map<string, string>();
     for (const edge of incidentEdges) {
       if (edge.label !== linkedToHubEdgeLabel) continue;
       if (edge.toEngineId === undefined || edge.fromEngineId === undefined) continue;
@@ -1201,6 +1204,15 @@ async function loadScopedIdentifierHubEntries(
       if (!edgeHubKindByEngineId.has(edge.toEngineId) && typeof edge.properties.hubKind === "string") {
         edgeHubKindByEngineId.set(edge.toEngineId, edge.properties.hubKind);
       }
+      if (!edgeHubKeyByEngineId.has(edge.toEngineId)) {
+        const edgeHubKey =
+          typeof edge.properties.hubKey === "string" && edge.properties.hubKey.length > 0
+            ? edge.properties.hubKey
+            : edge.toStableKey;
+        if (edgeHubKey !== undefined && edgeHubKey.length > 0) {
+          edgeHubKeyByEngineId.set(edge.toEngineId, edgeHubKey);
+        }
+      }
     }
     const candidateHubEngineIds = [...evidenceIdsByHubEngineId.entries()]
       .filter(([, docSet]) => docSet.size >= minDistinctDocuments)
@@ -1209,6 +1221,13 @@ async function loadScopedIdentifierHubEntries(
         const rightAgencyRank = edgeHubKindByEngineId.get(rightId) === "agency" ? 1 : 0;
         if (leftAgencyRank !== rightAgencyRank) return leftAgencyRank - rightAgencyRank;
         if (leftDocs.size !== rightDocs.size) return rightDocs.size - leftDocs.size;
+        const leftKey = edgeHubKeyByEngineId.get(leftId);
+        const rightKey = edgeHubKeyByEngineId.get(rightId);
+        if (leftKey !== undefined && rightKey !== undefined && leftKey !== rightKey) {
+          return leftKey.localeCompare(rightKey);
+        }
+        if (leftKey !== undefined && rightKey === undefined) return -1;
+        if (leftKey === undefined && rightKey !== undefined) return 1;
         return leftId.localeCompare(rightId);
       })
       .slice(0, MAX_SCANNED_HUB_NODES)
@@ -1469,30 +1488,65 @@ function findBestMatchingPassageIndex(
       }
     }
   }
+  const preferredHubKeySet = new Set(selection?.preferredHubKeys ?? []);
   const preferredNeedles = (selection?.preferredHubKeys ?? [])
-    .map((hubKey) => parseExplicitHubSeed(hubKey)?.value.toLowerCase())
+    .map((hubKey) => {
+      const value = parseExplicitHubSeed(hubKey)?.value.toLowerCase();
+      if (value === undefined) return undefined;
+      return value.startsWith("ein:") ? value.slice(4) : value;
+    })
     .filter((value): value is string => value !== undefined && value.length >= 3);
 
   let firstUnofferedClean: number | undefined;
+  let firstSubstringMatch: number | undefined;
   let firstClean: number | undefined;
+  let sawMatchingHubPassage = false;
   for (let index = 0; index < artifact.passages.length; index += 1) {
     const passage = artifact.passages[index]!;
     if (!isClean(passage.text)) continue;
     if (firstClean === undefined) firstClean = index;
     if (selection === undefined) return index;
     const passageId = helixPassageStableKey(selection.evidenceId, selection.extractionId, index);
-    if (selection.alreadyOfferedPassageIds.has(passageId) || selection.seenPassages.has(passageId)) {
-      continue;
+    const alreadySeen =
+      selection.alreadyOfferedPassageIds.has(passageId) || selection.seenPassages.has(passageId);
+
+    if (preferredHubKeySet.size > 0) {
+      let matchesPreferredHub = false;
+      for (const extracted of extractIdentifierHubsFromText(passage.text)) {
+        if (preferredHubKeySet.has(extracted.stableKey)) {
+          matchesPreferredHub = true;
+          break;
+        }
+      }
+      if (
+        !matchesPreferredHub &&
+        (passage.locator.kind === "csv" || passage.locator.kind === "xlsx") &&
+        "cells" in passage.locator
+      ) {
+        for (const extracted of extractIdentifierHubsFromTableCells(passage.locator.cells)) {
+          if (preferredHubKeySet.has(extracted.stableKey)) {
+            matchesPreferredHub = true;
+            break;
+          }
+        }
+      }
+      if (matchesPreferredHub) {
+        sawMatchingHubPassage = true;
+        if (!alreadySeen) return index;
+        continue;
+      }
     }
+    if (alreadySeen) continue;
     if (firstUnofferedClean === undefined) firstUnofferedClean = index;
-    if (preferredNeedles.length > 0) {
+    if (firstSubstringMatch === undefined && preferredNeedles.length > 0) {
       const lowered = passage.text.toLowerCase();
       if (preferredNeedles.some((needle) => lowered.includes(needle))) {
-        return index;
+        firstSubstringMatch = index;
       }
     }
   }
-  return firstUnofferedClean ?? firstClean;
+  if (sawMatchingHubPassage) return undefined;
+  return firstSubstringMatch ?? firstUnofferedClean ?? firstClean;
 }
 
 function extractMatchingSheets(artifact: ExtractionArtifact, sheetFilter: string | undefined): readonly TabularSheet[] {

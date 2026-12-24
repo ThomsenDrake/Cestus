@@ -14,7 +14,7 @@ import type { KnowledgeEventOf } from "../../ontology/src/contracts.js";
 import { extractionMediaType, localExtractorIdentity } from "../../ontology/src/extraction-contracts.js";
 import { activeGovernancePolicyRef } from "../../ontology/src/governance-read-model.js";
 import { GovernanceService } from "../../ontology/src/governance-service.js";
-import { rebuildHelixFromLedger } from "../../ontology/src/helix-adapter.js";
+import { rebuildHelixFromLedger, syncLedgerToHelix } from "../../ontology/src/helix-adapter.js";
 import { createPortableWorkspace } from "../../workspace/src/index.js";
 import { createAgentRuntime } from "../../agent/src/runtime.js";
 import { handleAgentHttpRoute } from "../src/agent-http-routes.js";
@@ -2506,5 +2506,240 @@ describe("mounted HTTP multi-turn investigative loops", () => {
     expect(planPayload.claims[0]!.quote).toBe(unofferedLinkedQuote);
     expect(planPayload.multiTurn.multiDocHubHintsOffered).toBeGreaterThanOrEqual(2);
     expect(planPayload.multiTurn.turnsUsed).toBe(2);
+  });
+
+  it("matches canonicalized slash-separated identifiers on document-level connection_paths passages and breaks >256 tied hub cutoffs by stable hubKey", async () => {
+    const root = mkdtempSync(join(tmpdir(), "cestus-mt-devin-reg-"));
+    tempDirs.push(root);
+    let clockMs = Date.parse("2026-08-20T12:00:00.000Z");
+    const now = () => new Date(clockMs).toISOString();
+    const workspaceId = "ws_mt_devin_reg_01";
+    createPortableWorkspace({
+      rootDir: root,
+      workspaceId,
+      label: "Phase 3B Devin Review Regressions",
+      createdAt: now(),
+      createdBy: "agent_default"
+    });
+    const config = resolveLocalRuntimeConfig({
+      cwd: root,
+      env: { CESTUS_LOCAL_STORAGE: "portable-workspace", CESTUS_WORKSPACE_ROOT: root }
+    });
+    const operator = { id: "actor_reg_op", kind: "human" as const, label: "Regression Operator" };
+    const handle = createSqlitePrrRuntime({
+      config,
+      actor: { id: "actor_reg_sys", kind: "system", label: "Regression Test" },
+      now
+    });
+    handles.push(handle);
+    const mount = handle.mountedWorkspace!;
+    const blobStore = new FileBlobStore(mount.paths.blobRoot);
+    const derivativeStore = new FileBlobStore(mount.paths.derivativeRoot);
+
+    await handle.ledger.append({
+      type: "ingestion.source.registered",
+      version: 1,
+      streamId: "ingestion_source_src_reg",
+      context: {
+        actor: operator,
+        occurredAt: now(),
+        correlationId: "corr_src_reg",
+        coreVersion: "0.1.0",
+        packVersions: { core: "0.1.0", ingestion: "0.1.0" }
+      },
+      payload: {
+        sourceCollectionId: "src_reg",
+        label: "County Procurement Office",
+        producer: { agencyId: "agency_reg", name: "County Procurement Office" },
+        mode: "read-only",
+        adapter: { name: "local-filesystem", version: "1.0.0" },
+        rootUri: "file:///synthetic/src_reg",
+        workspaceUri: "file:///synthetic/workspace"
+      }
+    });
+
+    const evidenceBindings: Array<{ evidenceId: string; contentHash: `sha256:${string}`; ingestionEventId: string }> = [];
+    const ingestDoc = async (doc: {
+      readonly evidenceId: string;
+      readonly label: string;
+      readonly mediaType: "text/plain" | "text/csv";
+      readonly content: string;
+    }) => {
+      const ctx = {
+        actor: operator,
+        occurredAt: now(),
+        correlationId: `corr_${doc.evidenceId}`,
+        coreVersion: "0.1.0",
+        packVersions: { core: "0.1.0", ingestion: "0.1.0" }
+      };
+      const bytes = Buffer.from(doc.content, "utf8");
+      const stored = await blobStore.put(bytes);
+      const occ = await handle.ledger.append({
+        type: "ingestion.occurrence.observed",
+        version: 1,
+        streamId: `ingestion_occurrence_occ_${doc.evidenceId}`,
+        context: ctx,
+        payload: {
+          occurrenceId: `occ_${doc.evidenceId}`,
+          scanBatchId: "scan_reg_01",
+          sourceCollectionId: "src_reg",
+          contentHash: stored.contentHash,
+          sourcePath: `records/${doc.label}`,
+          sizeBytes: stored.sizeBytes,
+          observedAt: now(),
+          status: "new"
+        }
+      });
+      const ing = await handle.ledger.append({
+        type: "evidence.ingested",
+        version: 1,
+        streamId: `evidence_${doc.evidenceId}`,
+        context: { ...ctx, causationId: occ.id },
+        payload: {
+          evidenceId: doc.evidenceId,
+          contentHash: stored.contentHash,
+          mediaType: doc.mediaType,
+          sizeBytes: stored.sizeBytes,
+          source: { kind: doc.mediaType === "text/csv" ? "dataset" : "file", label: doc.label }
+        }
+      });
+      const lnk = await handle.ledger.append({
+        type: "ingestion.evidence.linked",
+        version: 1,
+        streamId: `ingestion_evidence_link_${doc.evidenceId}`,
+        context: { ...ctx, causationId: ing.id },
+        payload: {
+          sourceCollectionId: "src_reg",
+          importBatchId: "imp_reg_01",
+          evidenceId: doc.evidenceId,
+          contentHash: stored.contentHash,
+          occurrenceIds: [`occ_${doc.evidenceId}`]
+        }
+      });
+      const extractionId = `parse_${doc.evidenceId}`;
+      const extracted = await extractDocument({
+        evidenceId: doc.evidenceId,
+        extractionId,
+        sourceContentHash: stored.contentHash,
+        mediaType: doc.mediaType,
+        content: bytes,
+        ...(doc.mediaType === "text/csv" ? { sheetLabel: doc.label } : {})
+      });
+      const deriv = await derivativeStore.put(Buffer.from(JSON.stringify(extracted)));
+      await handle.ledger.append({
+        type: "ingestion.parse.completed",
+        version: 1,
+        streamId: extractionId,
+        context: { ...ctx, causationId: lnk.id },
+        payload: {
+          sourceCollectionId: "src_reg",
+          importBatchId: "imp_reg_01",
+          evidenceId: doc.evidenceId,
+          parseJobId: extractionId,
+          lane: "local",
+          parser: localExtractorIdentity,
+          outputHash: deriv.contentHash,
+          outputMediaType: extractionMediaType,
+          completedAt: now()
+        }
+      });
+      evidenceBindings.push({ evidenceId: doc.evidenceId, contentHash: stored.contentHash, ingestionEventId: ing.id });
+      clockMs += 1_000;
+    };
+
+    const zzzRows = Array.from(
+      { length: 500 },
+      (_, idx) => `ZZZ-${String(idx + 1).padStart(4, "0")}`
+    );
+    await ingestDoc({
+      evidenceId: "ev_zzz_a",
+      label: "zzz_a.csv",
+      mediaType: "text/csv",
+      content: ["ContractNumber", ...zzzRows].join("\n")
+    });
+    await ingestDoc({
+      evidenceId: "ev_zzz_b",
+      label: "zzz_b.csv",
+      mediaType: "text/csv",
+      content: ["ContractNumber", ...zzzRows].join("\n")
+    });
+
+    const transport = new InMemoryHelixGraphTransport();
+    await rebuildHelixFromLedger({
+      databaseName: workspaceId,
+      transport,
+      events: await handle.ledger.readAll(),
+      blobStore,
+      derivativeStore
+    });
+
+    await ingestDoc({
+      evidenceId: "ev_aaa_slash_a",
+      label: "aaa_slash_a.txt",
+      mediaType: "text/plain",
+      content: [
+        "Generic administrative cover sheet with no contract numbers.",
+        "Amendment links Contract Number 18/04/0023 and Contract Number 18/04/0024 and Contract Number AAA-0001."
+      ].join("\n\n")
+    });
+    await ingestDoc({
+      evidenceId: "ev_aaa_slash_b",
+      label: "aaa_slash_b.txt",
+      mediaType: "text/plain",
+      content: "Cross-check ledger notes Contract Number AAA-0001 and Contract Number 18-04-0023."
+    });
+
+    await syncLedgerToHelix({
+      databaseName: workspaceId,
+      transport,
+      events: await handle.ledger.readAll(),
+      blobStore,
+      derivativeStore
+    });
+
+    const hubNodes = await transport.findNodesByLabel(workspaceId, "IdentifierHub");
+    const aaaNode = hubNodes.find((n) => n.stableKey === "hub:contract:aaa-0001");
+    const zzzNodes = hubNodes.filter((n) => n.stableKey.startsWith("hub:contract:zzz-"));
+    expect(aaaNode?.engineId).toBeDefined();
+    expect(zzzNodes.length).toBe(500);
+    const sortedZzzEngineIds = zzzNodes.map((n) => n.engineId!).sort((a, b) => a.localeCompare(b));
+    expect(aaaNode!.engineId!.localeCompare(sortedZzzEngineIds[255]!)).toBeGreaterThan(0);
+    expect(BigInt(aaaNode!.engineId!)).toBeGreaterThan(
+      BigInt(zzzNodes.map((n) => n.engineId!).sort((a, b) => (BigInt(a) < BigInt(b) ? -1 : 1))[255]!)
+    );
+
+    const eventsNow = await handle.ledger.readAll();
+    const executor = createMountedInvestigativeMultiTurnExecutor({
+      handle,
+      graph: { databaseName: workspaceId, client: transport },
+      evidence: evidenceBindings,
+      preparedEvents: eventsNow,
+      restrictionCache: createMountedModelInputRestrictionCache(),
+      revalidateAuthority: async () => undefined,
+      readSourceArtifact: (hash) => blobStore.get(hash),
+      assertTaskRunning: async () => await handle.ledger.readAll()
+    });
+
+    const hints = await executor.listMultiDocHubHints!();
+    expect(hints).toHaveLength(16);
+    expect(hints[0]!.hubKey).toBe("hub:contract:18-04-0023");
+    expect(hints[1]!.hubKey).toBe("hub:contract:aaa-0001");
+
+    const slashPaths = await executor.connectionPaths({
+      kind: "connection_paths",
+      sourceHubKey: "hub:contract:18-04-0023",
+      targetHubKeys: ["hub:contract:18-04-0024"]
+    }, {
+      turnNumber: 1,
+      alreadyOfferedPassageIds: new Set<string>(),
+      remainingPassageBudget: 24,
+      remainingByteBudget: 48 * 1024
+    });
+    expect(slashPaths.paths.length).toBeGreaterThanOrEqual(1);
+    const slashDocPassages = slashPaths.passages.filter((p) => p.evidenceId === "ev_aaa_slash_a");
+    expect(slashDocPassages).toHaveLength(1);
+    expect(slashDocPassages[0]!.passageIndex).toBe(1);
+    expect(slashDocPassages[0]!.text).toContain("Contract Number 18/04/0023");
+    expect(slashDocPassages[0]!.text).not.toContain("Generic administrative cover sheet");
   });
 });
