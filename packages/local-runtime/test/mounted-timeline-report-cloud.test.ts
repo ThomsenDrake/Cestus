@@ -2086,4 +2086,135 @@ describe("mounted timeline-builder and report-builder cloud + cold-start workflo
       event.type === "agent.specialist-handoff.recorded" && event.payload.runId === "run_rb_unsafe_text"
     )).toBe(false);
   }, 20_000);
+
+  it("repairs malformed report evidence IDs via the bounded repair turn without echoing invalid strings and fails closed if repair drops a valid cited source", async () => {
+    vi.stubEnv("CESTUS_AGENT_MISTRAL_MODEL", "mistral-5-flash");
+    vi.stubEnv("CESTUS_AGENT_MISTRAL_API_KEY", "disposable-rb-malformed-id-key");
+    const fixture = await createFoiaCorpusFixture({ docCount: 4, includeWithheldDocs: true });
+
+    let malformedFetchCount = 0;
+    const malformedWires: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (_url: unknown, init?: { body?: string }) => {
+      malformedFetchCount += 1;
+      malformedWires.push(String(init?.body ?? ""));
+      fixture.advanceClock(1_000);
+      const reply = malformedFetchCount === 1
+        ? {
+            reportPacketId: "packet_malformed_id_01",
+            outlineRefs: ["section_summary"],
+            draftSectionRefs: ["section_summary"],
+            citationMapRefs: ["citation_map_01"],
+            includedEvidenceIds: ["procurement log label", "ev_foia_01"],
+            excludedEvidenceIds: [],
+            governancePolicyRefs: ["policy_default"],
+            sensitiveOptInRequirements: [],
+            legalReviewFlags: [],
+            exportPublicationApprovalRefs: ["approval_export_01"],
+            packetSummary: "Draft report packet covering procurement award PO-2025-441.",
+            passageCitations: [
+              {
+                passageId: fixture.passageIdByEvidence.get("ev_foia_01")!,
+                quote: "contract award PO-2025-441 for regional transit audit"
+              }
+            ]
+          }
+        : {
+            repairs: [],
+            includedEvidenceIds: ["ev_foia_01"]
+          };
+      return new Response(JSON.stringify({
+        choices: [{ message: { role: "assistant", content: JSON.stringify(reply) } }],
+        usage: { prompt_tokens: 240, completion_tokens: 80 }
+      }), { status: 200 });
+    }));
+
+    await fixture.createTask("task_rb_malformed_id", "Repair malformed report evidence ID label");
+    const malformedRes = await handleAgentHttpRoute({
+      request: {
+        method: "POST",
+        url: "/api/agent/tasks/task_rb_malformed_id/sourced-investigation",
+        body: JSON.stringify({
+          runId: "run_rb_malformed_id",
+          runType: "report-builder",
+          evidenceIds: fixture.selectedEvidenceIds
+        })
+      },
+      handle: fixture.handle,
+      actor: fixture.operator,
+      now: fixture.now,
+      supervision: fixture.supervision
+    });
+    expect(malformedRes?.status, malformedRes?.body).toBe(200);
+    expect(malformedFetchCount).toBe(2);
+    const repairSuffix = malformedWires[1]!.split("Repair turn:")[1] ?? "";
+    expect(repairSuffix).not.toContain("procurement log label");
+    expect(repairSuffix).not.toContain("ev_quarantined_q1");
+    expect(repairSuffix).toContain("ev_foia_01");
+
+    fixture.advanceClock(360_000);
+    let dropCitationFetchCount = 0;
+    const dropCitationWires: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (_url: unknown, init?: { body?: string }) => {
+      dropCitationFetchCount += 1;
+      dropCitationWires.push(String(init?.body ?? ""));
+      fixture.advanceClock(1_000);
+      const reply = dropCitationFetchCount === 1
+        ? {
+            reportPacketId: "packet_drop_citation_01",
+            outlineRefs: ["section_summary"],
+            draftSectionRefs: ["section_summary"],
+            citationMapRefs: ["citation_map_01"],
+            includedEvidenceIds: ["ev_foia_01", "ev_foia_02", "ev_out_of_scope_999"],
+            excludedEvidenceIds: [],
+            governancePolicyRefs: ["policy_default"],
+            sensitiveOptInRequirements: [],
+            legalReviewFlags: [],
+            exportPublicationApprovalRefs: ["approval_export_01"],
+            packetSummary: "Draft report packet covering award PO-2025-441 and invoice batch INV-8840.",
+            passageCitations: [
+              {
+                passageId: fixture.passageIdByEvidence.get("ev_foia_01")!,
+                quote: "contract award PO-2025-441 for regional transit audit"
+              }
+            ]
+          }
+        : {
+            repairs: [],
+            includedEvidenceIds: ["ev_foia_02"]
+          };
+      return new Response(JSON.stringify({
+        choices: [{ message: { role: "assistant", content: JSON.stringify(reply) } }],
+        usage: { prompt_tokens: 240, completion_tokens: 80 }
+      }), { status: 200 });
+    }));
+
+    await fixture.createTask("task_rb_drop_cited", "Fail closed when repair drops a verified cited source");
+    const dropRes = await handleAgentHttpRoute({
+      request: {
+        method: "POST",
+        url: "/api/agent/tasks/task_rb_drop_cited/sourced-investigation",
+        body: JSON.stringify({
+          runId: "run_rb_drop_cited",
+          runType: "report-builder",
+          evidenceIds: fixture.selectedEvidenceIds
+        })
+      },
+      handle: fixture.handle,
+      actor: fixture.operator,
+      now: fixture.now,
+      supervision: fixture.supervision
+    });
+    expect(dropRes?.status, dropRes?.body).toBe(409);
+    expect(dropCitationFetchCount).toBe(2);
+    const dropRepairSuffix = dropCitationWires[1]!.split("Repair turn:")[1] ?? "";
+    expect(dropRepairSuffix).toContain("cited valid IDs to preserve");
+    expect(dropRepairSuffix).toContain("ev_foia_01");
+    expect(dropRepairSuffix).not.toContain("ev_out_of_scope_999");
+    expect(JSON.parse(dropRes!.body)).toMatchObject({
+      diagnostic: {
+        category: "model-output-invalid",
+        message: expect.stringMatching(/after one repair turn/i)
+      }
+    });
+  }, 20_000);
 });

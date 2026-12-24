@@ -625,7 +625,9 @@ export function deriveProductionSpecialistRepairPrompt(input: {
       issue.rule === "claims-required"
         ? `Field claims failed the rule: claims ${productionSpecialistRepairRules[issue.rule]}.`
         : issue.rule === "report-evidence-scope"
-          ? `Field ${issue.path} failed the rule: ${issue.path} ${productionSpecialistRepairRules[issue.rule]}.`
+          ? issue.previousText !== undefined && issue.previousText.length > 0
+            ? `Field ${issue.path} failed the rule: ${issue.path} ${productionSpecialistRepairRules[issue.rule]}. Verified exchange-safe context: ${issue.previousText}`
+            : `Field ${issue.path} failed the rule: ${issue.path} ${productionSpecialistRepairRules[issue.rule]}.`
           : `Field ${issue.path} failed the rule: ${issue.path} ${productionSpecialistRepairRules[issue.rule]}. Previous text: ${JSON.stringify(issue.previousText ?? "")}`),
     `Return exactly one JSON object and nothing else, shaped {${replyShapeFields.join(",")}}.`,
     textPaths.length === 0
@@ -643,7 +645,7 @@ export function deriveProductionSpecialistRepairPrompt(input: {
           : "Omit claims."]
       : []),
     ...(reportScopeFields.includes("includedEvidenceIds")
-      ? ["includedEvidenceIds lists only non-withheld ev_... identifiers from the verified evidence summary context (or [] if none), with no duplicates and no overlap with excludedEvidenceIds."]
+      ? ["includedEvidenceIds lists only non-withheld ev_... identifiers from the verified evidence summary context (or [] if none), keeping valid non-conflicting selections and every non-withheld evidenceId cited in passageCitations, with no duplicates and no overlap with excludedEvidenceIds."]
       : []),
     ...(reportScopeFields.includes("excludedEvidenceIds")
       ? ["excludedEvidenceIds lists only selected ev_... identifiers from the verified context that are excluded from the report (or [] if none), with no duplicates and no overlap with includedEvidenceIds."]

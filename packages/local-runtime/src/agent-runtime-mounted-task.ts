@@ -3106,10 +3106,12 @@ async function runMountedAdvisoryTaskInternal(
       error instanceof Error && error.message.length > 0 ? error.message : undefined
     );
   };
+  let preRunEventIds: ReadonlySet<string> = new Set();
   const mounted = input.runType === "investigation-planner"
     ? await createMountedInvestigationPlannerSpecialistRunner({
         resolve: async () => {
           const prepared = await prepareCommonResolution(issued);
+          preRunEventIds = new Set(prepared.contextEvents.map((event) => event.id));
           return Object.freeze({
             ...prepared.commonResolution,
             investigationId: input.investigationId!,
@@ -3123,6 +3125,7 @@ async function runMountedAdvisoryTaskInternal(
     : await createMountedPrrNegotiationSpecialistRunner({
         resolve: async () => {
           const prepared = await prepareCommonResolution(issued);
+          preRunEventIds = new Set(prepared.contextEvents.map((event) => event.id));
           return Object.freeze({
             ...prepared.commonResolution,
             mountedCorpusRead: graphContext === undefined
@@ -3167,7 +3170,8 @@ async function runMountedAdvisoryTaskInternal(
         event.payload.prrRequestId === input.prrRequestId &&
         event.payload.correspondenceId === input.correspondenceId) ||
       (event.type === "prr.legal-escalation.confirmed" &&
-        event.payload.prrRequestId === input.prrRequestId) ||
+        event.payload.prrRequestId === input.prrRequestId &&
+        !preRunEventIds.has(event.id)) ||
       (event.type === "agent.specialist-run.completed" && event.payload.runId === input.runId) ||
       (event.type === "agent.task.orchestration.completed" && event.payload.runId === input.runId)
     );
@@ -3187,26 +3191,56 @@ async function runMountedAdvisoryTaskInternal(
     ) {
       throw mountedConflict("Mounted PRR negotiation follow-up approval state did not verify cleanly.");
     }
-    const projectionAfterRun = buildAgentProjection(eventsAfterRun);
-    if (projectionAfterRun.tasks.get(input.taskId)?.status === "running") {
-      const taskStream = await input.handle.ledger.readStream(`agent_task_${input.taskId}`);
-      await input.handle.ledger.append({
-        type: "agent.task.status.changed",
-        version: 1,
-        streamId: `agent_task_${input.taskId}`,
-        context: agentEventContext(operationNow, `corr_${input.taskId}`, requestedEvent.id),
-        payload: {
-          taskId: input.taskId,
-          status: "waiting-for-approval",
-          changedBy: residentAgentId,
-          reason: "PRR follow-up send requires explicit human approval.",
-          runId: input.runId
+    await serializeMountedTaskArtifactEffect({
+      handle: input.handle,
+      taskId: input.taskId,
+      effect: async () => {
+        await authority.revalidate();
+        await assertMountedTaskEffectAllowed(input.handle, input.taskId, input.runId, ["running"], ["running"]);
+        const guardedEvents = await input.handle.ledger.readAll();
+        const guardedProjection = buildAgentProjection(guardedEvents);
+        if (guardedProjection.tasks.get(input.taskId)?.status !== "running") {
+          throw mountedConflict("Mounted PRR negotiation task is no longer running.");
         }
-      } satisfies AppendableKnowledgeEvent<"agent.task.status.changed">, {
-        expectedNextSequence: taskStream.length + 1
-      });
-      await authority.revalidate();
-    }
+        const taskStream = guardedEvents.filter((event) => event.streamId === `agent_task_${input.taskId}`);
+        const statusEvent: AppendableKnowledgeEvent<"agent.task.status.changed"> = {
+          type: "agent.task.status.changed",
+          version: 1,
+          streamId: `agent_task_${input.taskId}`,
+          context: agentEventContext(operationNow, `corr_${input.taskId}`, requestedEvent.id),
+          payload: {
+            taskId: input.taskId,
+            status: "waiting-for-approval",
+            changedBy: residentAgentId,
+            reason: "PRR follow-up send requires explicit human approval.",
+            runId: input.runId
+          }
+        };
+        try {
+          if (hasPrecommitGuardedAppend(input.handle.ledger)) {
+            await input.handle.ledger.appendWithPrecommitGuard(
+              statusEvent,
+              {
+                expectedGlobalEventCount: guardedEvents.length,
+                expectedNextSequence: taskStream.length + 1
+              },
+              () => {
+                const currentness = inspectPortableWorkspaceCurrentness(input.handle);
+                if (!currentness.ok) throw new Error(currentness.category ?? "workspace-unavailable");
+              }
+            );
+          } else {
+            await input.handle.ledger.append(statusEvent, {
+              expectedNextSequence: taskStream.length + 1
+            });
+          }
+        } catch (error) {
+          if (error instanceof MountedResidentTaskError) throw error;
+          throw mountedConflict("Mounted PRR negotiation task state changed before approval handoff.");
+        }
+        await authority.revalidate();
+      }
+    });
     const replay = await authority.withHandoffReadSnapshot({}, async (reader) =>
       await buildSpecialistHandoffProjection({
         events: await input.handle.ledger.readAll(),
