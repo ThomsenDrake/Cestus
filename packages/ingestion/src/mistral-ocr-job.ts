@@ -173,11 +173,12 @@ export async function runApprovedMistralOcr(dependencies: MistralOcrJobDependenc
   if (current?.state === "succeeded") return { ok: true, job: current, networkCalls: 0, eventIds: [] };
   if ((input.workspaceApproval ?? perFile)?.payload.modelAlias !== mistralOcrModel) return { ok: false, error: "blocked" };
   const windows = plan.windows.map((window) => ({ window, windowId: windowIdFor(window), pages: pagesInWindow(window) }));
+  const preflightEvents = await dependencies.ledger.readAll();
   const prepared: Array<{ readonly windowId: string; readonly validated: ValidatedOcrWindow }> = [];
   for (const window of windows) {
     let stored: ValidatedOcrWindow | "pending" | "uncertain";
     try {
-      stored = await readStoredWindow(dependencies, located.evidence.contentHash, window.windowId, window.pages, approvalId, admission.transportMode);
+      stored = await readStoredWindowFromEvents(dependencies, preflightEvents, located.evidence.contentHash, window.windowId, window.pages, approvalId, admission.transportMode);
     } catch {
       if (current === undefined) await parser.createLocalParseJob(parserInput);
       await failJob(dependencies, parser, parserInput, extractionFailureMessages.ocrInvalid);
@@ -261,33 +262,39 @@ export async function runApprovedMistralOcr(dependencies: MistralOcrJobDependenc
       }
       const streamId = `ingestion_ocr_window_${parseJobId}_${window.windowId}`;
       const prior = await dependencies.ledger.readStream(streamId);
-      let currentWindowState: ValidatedOcrWindow | "pending" | "uncertain";
-      try {
-        currentWindowState = await readStoredWindowFromEvents(
-          dependencies,
-          preDispatchEvents,
-          located.evidence.contentHash,
-          window.windowId,
-          window.pages,
-          approvalId,
-          admission.transportMode
-        );
-      } catch {
-        await failJob(dependencies, parser, parserInput, extractionFailureMessages.ocrInvalid, false);
-        return { ok: false, error: "invalid" };
-      }
-      if (currentWindowState === "uncertain") {
-        if (prior.length === 0) {
-          await failJob(dependencies, parser, parserInput, extractionFailureMessages.ocrUncertain, false);
+      const hasNewWindowEvents = preDispatchEvents.slice(preflightEvents.length).some((event) =>
+        (event.type === "ingestion.ocr.window.dispatched" || event.type === "ingestion.ocr.window.stored")
+        && event.payload.contentHash === located.evidence.contentHash
+        && event.payload.windowId === window.windowId);
+      if (hasNewWindowEvents || prior.length > 0) {
+        let currentWindowState: ValidatedOcrWindow | "pending" | "uncertain";
+        try {
+          currentWindowState = await readStoredWindowFromEvents(
+            dependencies,
+            preDispatchEvents,
+            located.evidence.contentHash,
+            window.windowId,
+            window.pages,
+            approvalId,
+            admission.transportMode
+          );
+        } catch {
+          await failJob(dependencies, parser, parserInput, extractionFailureMessages.ocrInvalid, false);
+          return { ok: false, error: "invalid" };
         }
-        return { ok: false, error: "uncertain" };
-      }
-      if (currentWindowState !== "pending") {
-        validated.push({ windowId: window.windowId, validated: currentWindowState });
-        continue;
-      }
-      if (prior.length > 0) {
-        return { ok: false, error: "uncertain" };
+        if (currentWindowState === "uncertain") {
+          if (prior.length === 0) {
+            await failJob(dependencies, parser, parserInput, extractionFailureMessages.ocrUncertain, false);
+          }
+          return { ok: false, error: "uncertain" };
+        }
+        if (currentWindowState !== "pending") {
+          validated.push({ windowId: window.windowId, validated: currentWindowState });
+          continue;
+        }
+        if (prior.length > 0) {
+          return { ok: false, error: "uncertain" };
+        }
       }
       let dispatched: KnowledgeEvent;
       try {
