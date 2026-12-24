@@ -62,7 +62,8 @@ export interface MistralOcrPlan {
   readonly pageCount: number;
   readonly callCount: number;
   readonly windows: readonly OcrWindowPlan[];
-  readonly repeatedTransferBytes: number;
+  readonly repeatedTransferBytes: number | null;
+  readonly maxImageTransferBytes?: number;
   readonly transportMode: OcrTransportMode;
 }
 
@@ -209,6 +210,17 @@ export async function runApprovedMistralOcr(dependencies: MistralOcrJobDependenc
     }
     for (const window of windows) {
       if (validated.some((item) => item.windowId === window.windowId)) continue;
+      const preRenderAuth = recheckAuthorizationBeforeWindow(await dependencies.ledger.readAll(), input, perFile);
+      if (preRenderAuth !== "ok") {
+        await failJob(
+          dependencies,
+          parser,
+          parserInput,
+          preRenderAuth === "blocked" ? extractionFailureMessages.policy : extractionFailureMessages.ocrWorkspaceApproval,
+          false
+        );
+        return { ok: false, error: preRenderAuth };
+      }
       let call: MistralOcrCall;
       if (admission.transportMode === "pdf-page-images") {
         let rendered: RenderedPdfPageImage;
@@ -235,23 +247,79 @@ export async function runApprovedMistralOcr(dependencies: MistralOcrJobDependenc
           ...(admission.mediaType === "application/pdf" ? { pages: window.pages } : {})
         };
       }
+      const preDispatchEvents = await dependencies.ledger.readAll();
+      const preDispatchAuth = recheckAuthorizationBeforeWindow(preDispatchEvents, input, perFile);
+      if (preDispatchAuth !== "ok") {
+        await failJob(
+          dependencies,
+          parser,
+          parserInput,
+          preDispatchAuth === "blocked" ? extractionFailureMessages.policy : extractionFailureMessages.ocrWorkspaceApproval,
+          false
+        );
+        return { ok: false, error: preDispatchAuth };
+      }
       const streamId = `ingestion_ocr_window_${parseJobId}_${window.windowId}`;
       const prior = await dependencies.ledger.readStream(streamId);
-      const dispatched = await dependencies.ledger.append({
-        type: "ingestion.ocr.window.dispatched",
-        version: 1,
-        streamId,
-        context: contextFor(dependencies, `corr_${parseJobId}`, parserActor),
-        payload: {
-          evidenceId: input.evidenceId,
-          contentHash: located.evidence.contentHash,
-          approvalEventId: approvalId,
-          parseJobId,
-          windowId: window.windowId,
-          invocationId: parseJobId,
-          dispatchedAt: (dependencies.now ?? (() => new Date().toISOString()))()
+      let currentWindowState: ValidatedOcrWindow | "pending" | "uncertain";
+      try {
+        currentWindowState = await readStoredWindowFromEvents(
+          dependencies,
+          preDispatchEvents,
+          located.evidence.contentHash,
+          window.windowId,
+          window.pages,
+          approvalId,
+          admission.transportMode
+        );
+      } catch {
+        await failJob(dependencies, parser, parserInput, extractionFailureMessages.ocrInvalid, false);
+        return { ok: false, error: "invalid" };
+      }
+      if (currentWindowState === "uncertain") {
+        if (prior.length === 0) {
+          await failJob(dependencies, parser, parserInput, extractionFailureMessages.ocrUncertain, false);
         }
-      } as AppendableKnowledgeEvent<"ingestion.ocr.window.dispatched">, { expectedNextSequence: prior.length + 1 });
+        return { ok: false, error: "uncertain" };
+      }
+      if (currentWindowState !== "pending") {
+        validated.push({ windowId: window.windowId, validated: currentWindowState });
+        continue;
+      }
+      if (prior.length > 0) {
+        return { ok: false, error: "uncertain" };
+      }
+      let dispatched: KnowledgeEvent;
+      try {
+        dispatched = await dependencies.ledger.append({
+          type: "ingestion.ocr.window.dispatched",
+          version: 1,
+          streamId,
+          context: contextFor(dependencies, `corr_${parseJobId}`, parserActor),
+          payload: {
+            evidenceId: input.evidenceId,
+            contentHash: located.evidence.contentHash,
+            approvalEventId: approvalId,
+            parseJobId,
+            windowId: window.windowId,
+            invocationId: parseJobId,
+            dispatchedAt: (dependencies.now ?? (() => new Date().toISOString()))()
+          }
+        } as AppendableKnowledgeEvent<"ingestion.ocr.window.dispatched">, { expectedNextSequence: 1 });
+      } catch {
+        let raced: ValidatedOcrWindow | "pending" | "uncertain";
+        try {
+          raced = await readStoredWindow(dependencies, located.evidence.contentHash, window.windowId, window.pages, approvalId, admission.transportMode);
+        } catch {
+          await failJob(dependencies, parser, parserInput, extractionFailureMessages.ocrInvalid, false);
+          return { ok: false, error: "invalid" };
+        }
+        if (raced !== "pending" && raced !== "uncertain") {
+          validated.push({ windowId: window.windowId, validated: raced });
+          continue;
+        }
+        return { ok: false, error: "uncertain" };
+      }
       eventIds.push(dispatched.id);
       networkCalls += 1;
       let raw: unknown;
@@ -293,7 +361,7 @@ export async function runApprovedMistralOcr(dependencies: MistralOcrJobDependenc
           pagesProcessed: window.pages.length,
           storedAt: (dependencies.now ?? (() => new Date().toISOString()))()
         }
-      } as AppendableKnowledgeEvent<"ingestion.ocr.window.stored">, { expectedNextSequence: prior.length + 2 });
+      } as AppendableKnowledgeEvent<"ingestion.ocr.window.stored">, { expectedNextSequence: 2 });
       eventIds.push(recorded.id);
       validated.push({ windowId: window.windowId, validated: windowResult });
     }
@@ -394,8 +462,37 @@ async function admit(dependencies: MistralOcrJobDependencies, content: Buffer, m
 }
 
 function planFor(byteCount: number, pageCount: number, windows: readonly OcrWindowPlan[], transportMode: OcrTransportMode): MistralOcrPlan {
-  const repeatedTransferBytes = transportMode === "pdf-document" ? byteCount * windows.length : byteCount;
-  return { byteCount, pageCount, callCount: windows.length, windows, repeatedTransferBytes, transportMode };
+  if (transportMode === "pdf-page-images") {
+    return {
+      byteCount,
+      pageCount,
+      callCount: windows.length,
+      windows,
+      repeatedTransferBytes: null,
+      maxImageTransferBytes: pageCount * mistralOcrLimits.maxImageBytes,
+      transportMode
+    };
+  }
+  return { byteCount, pageCount, callCount: windows.length, windows, repeatedTransferBytes: byteCount * windows.length, transportMode };
+}
+
+function recheckAuthorizationBeforeWindow(
+  events: readonly KnowledgeEvent[],
+  input: { readonly evidenceId: string; readonly workspaceApproval?: ParseEngineEvent },
+  perFile: KnowledgeEventOf<"ingestion.ocr.approved"> | undefined
+): "ok" | "blocked" | "approval" {
+  if (governanceBlocks(events, input.evidenceId)) return "blocked";
+  if (input.workspaceApproval !== undefined) {
+    const engine = latestParseEngine(events, input.workspaceApproval.payload.workspaceId);
+    if (engine.mode !== "mistral-ocr" || !engine.approved || engine.event?.id !== input.workspaceApproval.id) {
+      return "approval";
+    }
+    return "ok";
+  }
+  if (perFile !== undefined && hasOcrRejectionAfter(events, perFile)) {
+    return "approval";
+  }
+  return "ok";
 }
 
 function validateWindowResponse(raw: unknown, pages: readonly number[], transportMode: OcrTransportMode): ValidatedOcrWindow {
@@ -435,7 +532,26 @@ async function readStoredWindow(
   approvalId: string,
   transportMode: OcrTransportMode
 ): Promise<ValidatedOcrWindow | "pending" | "uncertain"> {
-  const events = await dependencies.ledger.readAll();
+  return readStoredWindowFromEvents(
+    dependencies,
+    await dependencies.ledger.readAll(),
+    contentHash,
+    windowId,
+    pages,
+    approvalId,
+    transportMode
+  );
+}
+
+async function readStoredWindowFromEvents(
+  dependencies: MistralOcrJobDependencies,
+  events: readonly KnowledgeEvent[],
+  contentHash: string,
+  windowId: string,
+  pages: readonly number[],
+  approvalId: string,
+  transportMode: OcrTransportMode
+): Promise<ValidatedOcrWindow | "pending" | "uncertain"> {
   const storedIndex = events.findLastIndex((event) =>
     event.type === "ingestion.ocr.window.stored" && event.payload.contentHash === contentHash && event.payload.windowId === windowId);
   const stored = events[storedIndex];

@@ -18,6 +18,8 @@ import {
   type CreatePdfPageRenderer,
   type MistralOcrCall
 } from "../src/mistral-ocr.js";
+import { runApprovedMistralOcr } from "../src/mistral-ocr-job.js";
+import { configureParseEngine } from "../src/parse-engine.js";
 import {
   LocalPdfOcrBudgetError,
   parseTesseractVersion,
@@ -532,7 +534,8 @@ describe("Mistral OCR >50 MB PDF pdftoppm page-image fallback", () => {
         byteCount: evidence.sizeBytes,
         pageCount: 3,
         callCount: 3,
-        repeatedTransferBytes: evidence.sizeBytes,
+        repeatedTransferBytes: null,
+        maxImageTransferBytes: 3 * mistralOcrLimits.maxImageBytes,
         transportMode: "pdf-page-images",
         windows: [{ firstPage: 0, lastPage: 0 }, { firstPage: 1, lastPage: 1 }, { firstPage: 2, lastPage: 2 }]
       }
@@ -761,6 +764,17 @@ describe("Mistral OCR >50 MB PDF pdftoppm page-image fallback", () => {
     expect(client.recognize).not.toHaveBeenCalled();
     expect((await workspace.ledger.readAll()).some((event) => event.type === "ingestion.ocr.window.dispatched")).toBe(false);
 
+    const listedJobs = await runtime.listJobs({});
+    expect(listedJobs.ok).toBe(true);
+    if (!listedJobs.ok) throw new Error(listedJobs.error.message);
+    const mistralJob = [...buildIngestionProjection(await workspace.ledger.readAll()).parseJobs.values()]
+      .find((job) => job.parser.name === "mistral-ocr")!;
+    expect(listedJobs.jobs.find((job) => job.jobId === mistralJob.parseJobId)?.retryable).toBe(false);
+    expect(await runtime.retryJob({ jobId: mistralJob.parseJobId })).toMatchObject({
+      ok: false,
+      error: { code: "INGESTION_JOB_NOT_RETRYABLE" }
+    });
+
     available = true;
     const recovered = await runtime.runMistralOcr({
       evidenceId: evidence.evidenceId,
@@ -769,6 +783,97 @@ describe("Mistral OCR >50 MB PDF pdftoppm page-image fallback", () => {
     });
     expect(recovered).toMatchObject({ ok: true, networkCalls: 2 });
     expect(closeCalls).toBe(2);
+  });
+
+  it("prevents duplicate OCR dispatches when two processes race to render the same >50 MB PDF page", async () => {
+    const { workspace, runtime, evidence } = await setupOversizedPdfWorkspace({ pageCount: 1 });
+    const approved = await runtime.approveMistralOcr({
+      evidenceId: evidence.evidenceId,
+      contentHash: evidence.contentHash,
+      approvedBy: actor.id,
+      regionRetention: disclosure
+    });
+    if (!approved.ok) throw new Error(approved.error.message);
+    const approvalEventId = approved.eventIds[0]!;
+
+    let arrived = 0;
+    let notifyFirstRendering!: () => void;
+    const firstRendering = new Promise<void>((resolve) => { notifyFirstRendering = resolve; });
+    let releaseSecondRender!: () => void;
+    const secondRenderGate = new Promise<void>((resolve) => { releaseSecondRender = resolve; });
+    let notifyBothRendered!: () => void;
+    const bothRendered = new Promise<void>((resolve) => { notifyBothRendered = resolve; });
+    let releaseFirstNetwork!: () => void;
+    const firstNetworkGate = new Promise<void>((resolve) => { releaseFirstNetwork = resolve; });
+
+    const sharedTransport = createFakeImageOcrTransport();
+    const originalRecognize = sharedTransport.recognize.getMockImplementation()!;
+    sharedTransport.recognize.mockImplementation(async (call) => {
+      releaseSecondRender();
+      await firstNetworkGate;
+      return originalRecognize(call);
+    });
+
+    const racingRenderer: CreatePdfPageRenderer = async () => ({
+      renderPage: async () => {
+        arrived += 1;
+        const myTurn = arrived;
+        if (arrived === 1) notifyFirstRendering();
+        if (arrived === 2) notifyBothRendered();
+        await bothRendered;
+        if (myTurn === 2) await secondRenderGate;
+        return { mediaType: "image/jpeg" as const, bytes: validJpegBytes };
+      },
+      close: async () => {}
+    });
+
+    const deps = {
+      ledger: workspace.ledger,
+      blobStore: workspace.blobStore,
+      derivativeStore: workspace.derivativeStore,
+      human: actor,
+      transport: sharedTransport,
+      countPdfPages: async () => 1,
+      createPdfPageRenderer: racingRenderer
+    };
+
+    const runOne = runApprovedMistralOcr(deps, { evidenceId: evidence.evidenceId, approvalEventId, acknowledgedCallCount: 1 });
+    await firstRendering;
+    const runTwo = runApprovedMistralOcr(deps, { evidenceId: evidence.evidenceId, approvalEventId, acknowledgedCallCount: 1 });
+    const secondResult = await runTwo;
+    expect(secondResult).toEqual({ ok: false, error: "uncertain" });
+    releaseFirstNetwork();
+    const firstResult = await runOne;
+    expect(firstResult).toMatchObject({ ok: true, networkCalls: 1 });
+    expect(sharedTransport.recognize).toHaveBeenCalledTimes(1);
+    expect((await workspace.ledger.readAll()).filter((event) => event.type === "ingestion.ocr.window.dispatched")).toHaveLength(1);
+  });
+
+  it("stops uploading remaining >50 MB PDF pages immediately if workspace OCR approval is revoked mid-job", async () => {
+    const { workspace, runtime, client, renderedPages } = await setupOversizedPdfWorkspace({ pageCount: 3 });
+    expect(await runtime.configureParseEngine({ engine: "mistral-ocr", approvedBy: actor.id, regionRetention: disclosure }))
+      .toMatchObject({ ok: true, engine: "mistral-ocr", approved: true });
+
+    const originalRecognize = client.recognize.getMockImplementation()!;
+    client.recognize.mockImplementationOnce(async (call) => {
+      const response = await originalRecognize(call);
+      await configureParseEngine({
+        ledger: workspace.ledger,
+        human: actor,
+        workspaceId: workspace.workspaceId,
+        engine: "poppler-with-approval"
+      });
+      return response;
+    });
+
+    expect(await runtime.runParseJobs({})).toMatchObject({ ok: true });
+    expect(client.recognize).toHaveBeenCalledTimes(1);
+    expect(renderedPages).toEqual([0]);
+    const events = await workspace.ledger.readAll();
+    expect(events.filter((event) => event.type === "ingestion.ocr.window.dispatched")).toHaveLength(1);
+    expect(events.filter((event) => event.type === "ingestion.ocr.window.stored")).toHaveLength(1);
+    const mistralJob = [...buildIngestionProjection(events).parseJobs.values()].find((job) => job.parser.name === "mistral-ocr");
+    expect(mistralJob).toMatchObject({ state: "failed", retryable: false, message: extractionFailureMessages.ocrWorkspaceApproval });
   });
 
   it("fails closed when a rendered page image exceeds maxImageBytes without dispatching", async () => {

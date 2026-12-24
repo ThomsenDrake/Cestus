@@ -562,7 +562,7 @@ export function createIngestionRuntime(input: CreateIngestionRuntimeInput) {
           const before = await workspace.workspace.ledger.readAll();
           const projection = buildIngestionProjection(before);
           const job = projection.parseJobs.get(command.jobId);
-          if (job === undefined || job.lane !== "local" || job.state !== "failed" || !job.retryable || !job.createdEventId || !projection.evidenceById.has(job.evidenceId)) return jobNotRetryableError();
+          if (job === undefined || job.lane !== "local" || job.parser.name !== localExtractorIdentity.name || job.state !== "failed" || !job.retryable || !job.createdEventId || !projection.evidenceById.has(job.evidenceId)) return jobNotRetryableError();
           const engine = latestParseEngine(before, workspace.workspace.workspaceId);
           const mediaType = projection.evidenceById.get(job.evidenceId)?.mediaType ?? "";
           if (engine.mode === "mistral-ocr" && isWorkspaceOcrMedia(mediaType)) {
@@ -1223,7 +1223,7 @@ function parseJobsForProjection(
       kind: job.lane === "provider" ? "provider-parse" as const : "local-parse" as const,
       state: parseJobState(job),
       ...(job.coverageStatus === undefined ? {} : { coverageStatus: job.coverageStatus }),
-      retryable: job.lane === "local" && job.state === "failed" && job.retryable === true && job.createdEventId !== undefined && projection.evidenceById.has(job.evidenceId),
+      retryable: job.lane === "local" && job.parser.name === localExtractorIdentity.name && job.state === "failed" && job.retryable === true && job.createdEventId !== undefined && projection.evidenceById.has(job.evidenceId),
       ...(job.message === undefined ? {} : { message: job.message }),
       sourceCollectionId: job.sourceCollectionId,
       importBatchId: job.importBatchId,
