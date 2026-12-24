@@ -14,7 +14,7 @@ import type { KnowledgeEventOf } from "../../ontology/src/contracts.js";
 import { extractionMediaType, localExtractorIdentity } from "../../ontology/src/extraction-contracts.js";
 import { activeGovernancePolicyRef } from "../../ontology/src/governance-read-model.js";
 import { GovernanceService } from "../../ontology/src/governance-service.js";
-import { rebuildHelixFromLedger } from "../../ontology/src/helix-adapter.js";
+import { rebuildHelixFromLedger, syncLedgerToHelix } from "../../ontology/src/helix-adapter.js";
 import { createPortableWorkspace } from "../../workspace/src/index.js";
 import { createAgentRuntime } from "../../agent/src/runtime.js";
 import { handleAgentHttpRoute } from "../src/agent-http-routes.js";
@@ -66,6 +66,13 @@ async function readManifestArtifact(
 
 async function createMountedMultiTurnFixture(options?: {
   readonly enableEmbeddings?: boolean;
+  readonly extraTextDocs?: readonly {
+    readonly evidenceId: string;
+    readonly sourceCollectionId: string;
+    readonly label: string;
+    readonly passages: readonly string[];
+    readonly includeInTask?: boolean;
+  }[];
 }) {
   const root = mkdtempSync(join(tmpdir(), "cestus-mt-mounted-"));
   tempDirs.push(root);
@@ -475,6 +482,12 @@ async function createMountedMultiTurnFixture(options?: {
     "ev_cred_06",
     "ev_embedded_restricted_08"
   ];
+  for (const extraDoc of options?.extraTextDocs ?? []) {
+    await ingestTextDoc(extraDoc);
+    if (extraDoc.includeInTask !== false) {
+      selectedEvidenceIds.push(extraDoc.evidenceId);
+    }
+  }
 
   const embeddingProvider = options?.enableEmbeddings === true
     ? {
@@ -1949,5 +1962,784 @@ describe("mounted HTTP multi-turn investigative loops", () => {
     expect(scopedPaths.paths[0]!.hubKeys).toContain("hub:vendor:vid-harbor-19");
     expect(scopedPaths.paths[0]!.hubKeys).not.toContain("hub:vendor:vid-harbor-1");
     expect(scopedPaths.paths[0]!.evidenceIds).toEqual(["ev_hub_selected"]);
+  });
+
+  it("scopes listMultiDocHubHints strictly to eligible Document->LINKED_TO_HUB edges, enforces security and ordering, and resolves exact hubKeys in connection_paths", async () => {
+    const root = mkdtempSync(join(tmpdir(), "cestus-mt-hub-hints-"));
+    tempDirs.push(root);
+    let clockMs = Date.parse("2026-08-18T12:00:00.000Z");
+    const now = () => new Date(clockMs).toISOString();
+    const workspaceId = "ws_mt_hub_hints_01";
+    createPortableWorkspace({
+      rootDir: root,
+      workspaceId,
+      label: "Multi-Doc Hub Hints Mounted Test",
+      createdAt: now(),
+      createdBy: "agent_default"
+    });
+    const config = resolveLocalRuntimeConfig({
+      cwd: root,
+      env: { CESTUS_LOCAL_STORAGE: "portable-workspace", CESTUS_WORKSPACE_ROOT: root }
+    });
+    const operator = { id: "actor_hub_op", kind: "human" as const, label: "Hub Operator" };
+    const handle = createSqlitePrrRuntime({
+      config,
+      actor: { id: "actor_hub_sys", kind: "system", label: "Hub Test" },
+      now
+    });
+    handles.push(handle);
+    const mount = handle.mountedWorkspace!;
+    const blobStore = new FileBlobStore(mount.paths.blobRoot);
+    const derivativeStore = new FileBlobStore(mount.paths.derivativeRoot);
+    const governance = new GovernanceService({ ledger: handle.ledger, actor: operator });
+
+    const registerSource = async (sourceCollectionId: string, agencyId: string, name: string) => {
+      await handle.ledger.append({
+        type: "ingestion.source.registered",
+        version: 1,
+        streamId: `ingestion_source_${sourceCollectionId}`,
+        context: {
+          actor: operator,
+          occurredAt: now(),
+          correlationId: `corr_${sourceCollectionId}`,
+          coreVersion: "0.1.0",
+          packVersions: { core: "0.1.0", ingestion: "0.1.0" }
+        },
+        payload: {
+          sourceCollectionId,
+          label: name,
+          producer: { agencyId, name },
+          mode: "read-only",
+          adapter: { name: "local-filesystem", version: "1.0.0" },
+          rootUri: `file:///synthetic/${sourceCollectionId}`,
+          workspaceUri: "file:///synthetic/workspace"
+        }
+      });
+    };
+    await registerSource("src_proc", "agency_proc", "County Procurement Office");
+    await registerSource("src_fin", "agency_fin", "County Finance Department");
+
+    const evidenceBindings: Array<{ evidenceId: string; contentHash: `sha256:${string}`; ingestionEventId: string }> = [];
+    const ingestDoc = async (doc: {
+      readonly evidenceId: string;
+      readonly sourceCollectionId: string;
+      readonly label: string;
+      readonly mediaType: "text/plain" | "text/csv";
+      readonly content: string;
+      readonly selected: boolean;
+    }) => {
+      const ctx = {
+        actor: operator,
+        occurredAt: now(),
+        correlationId: `corr_${doc.evidenceId}`,
+        coreVersion: "0.1.0",
+        packVersions: { core: "0.1.0", ingestion: "0.1.0" }
+      };
+      const bytes = Buffer.from(doc.content, "utf8");
+      const stored = await blobStore.put(bytes);
+      const occ = await handle.ledger.append({
+        type: "ingestion.occurrence.observed",
+        version: 1,
+        streamId: `ingestion_occurrence_occ_${doc.evidenceId}`,
+        context: ctx,
+        payload: {
+          occurrenceId: `occ_${doc.evidenceId}`,
+          scanBatchId: "scan_hub_01",
+          sourceCollectionId: doc.sourceCollectionId,
+          contentHash: stored.contentHash,
+          sourcePath: `records/${doc.label}`,
+          sizeBytes: stored.sizeBytes,
+          observedAt: now(),
+          status: "new"
+        }
+      });
+      const ing = await handle.ledger.append({
+        type: "evidence.ingested",
+        version: 1,
+        streamId: `evidence_${doc.evidenceId}`,
+        context: { ...ctx, causationId: occ.id },
+        payload: {
+          evidenceId: doc.evidenceId,
+          contentHash: stored.contentHash,
+          mediaType: doc.mediaType,
+          sizeBytes: stored.sizeBytes,
+          source: { kind: doc.mediaType === "text/csv" ? "dataset" : "file", label: doc.label }
+        }
+      });
+      const lnk = await handle.ledger.append({
+        type: "ingestion.evidence.linked",
+        version: 1,
+        streamId: `ingestion_evidence_link_${doc.evidenceId}`,
+        context: { ...ctx, causationId: ing.id },
+        payload: {
+          sourceCollectionId: doc.sourceCollectionId,
+          importBatchId: "imp_hub_01",
+          evidenceId: doc.evidenceId,
+          contentHash: stored.contentHash,
+          occurrenceIds: [`occ_${doc.evidenceId}`]
+        }
+      });
+      const extractionId = `parse_${doc.evidenceId}`;
+      const extracted = await extractDocument({
+        evidenceId: doc.evidenceId,
+        extractionId,
+        sourceContentHash: stored.contentHash,
+        mediaType: doc.mediaType,
+        content: bytes,
+        ...(doc.mediaType === "text/csv" ? { sheetLabel: doc.label } : {})
+      });
+      const deriv = await derivativeStore.put(Buffer.from(JSON.stringify(extracted)));
+      await handle.ledger.append({
+        type: "ingestion.parse.completed",
+        version: 1,
+        streamId: extractionId,
+        context: { ...ctx, causationId: lnk.id },
+        payload: {
+          sourceCollectionId: doc.sourceCollectionId,
+          importBatchId: "imp_hub_01",
+          evidenceId: doc.evidenceId,
+          parseJobId: extractionId,
+          lane: "local",
+          parser: localExtractorIdentity,
+          outputHash: deriv.contentHash,
+          outputMediaType: extractionMediaType,
+          completedAt: now()
+        }
+      });
+      if (doc.selected) {
+        evidenceBindings.push({ evidenceId: doc.evidenceId, contentHash: stored.contentHash, ingestionEventId: ing.id });
+      }
+      clockMs += 1_000;
+    };
+
+    const restrictedOverlapSegment =
+      "Confidential quarantined witness intake log segment exceeding forty normalized chars for Contract Number 18-77-0001.";
+    const restrictedVendorHubName =
+      "Restricted Confidential Detainee Transport Logistics Corporation";
+
+    await ingestDoc({
+      evidenceId: "ev_elig_01",
+      sourceCollectionId: "src_proc",
+      label: "contract_18_04_0023_a.csv",
+      mediaType: "text/csv",
+      content: [
+        "ContractNumber,PRRNumber,Agency,VendorName",
+        "18-04-0023,PRR-163721,County Procurement Office,Harbor Logistics",
+        "18-99-0001,PRR-163721,County Procurement Office,Harbor Logistics",
+        `18-04-0023,PRR-163721,County Procurement Office,${restrictedVendorHubName}`
+      ].join("\n"),
+      selected: true
+    });
+    await ingestDoc({
+      evidenceId: "ev_elig_02",
+      sourceCollectionId: "src_fin",
+      label: "contract_18_04_0023_b.csv",
+      mediaType: "text/csv",
+      content: [
+        "ContractNumber,PRRNumber,Agency,VendorName",
+        "18-04-0023,PRR-163721,County Procurement Office,Harbor Logistics",
+        "18-04-0023,PRR-163721,County Procurement Office,Coastal Freight",
+        `18-04-0023,PRR-163721,County Procurement Office,${restrictedVendorHubName}`
+      ].join("\n"),
+      selected: true
+    });
+    await ingestDoc({
+      evidenceId: "ev_elig_03",
+      sourceCollectionId: "src_fin",
+      label: "agency_only_03.csv",
+      mediaType: "text/csv",
+      content: [
+        "ContractNumber,Agency,VendorName",
+        "18-04-0023,County Procurement Office,Harbor Logistics",
+        "18-55-0001,County Procurement Office,Solo Vendor"
+      ].join("\n"),
+      selected: true
+    });
+    await ingestDoc({
+      evidenceId: "ev_quar_hub",
+      sourceCollectionId: "src_fin",
+      label: "quarantined_hub.txt",
+      mediaType: "text/plain",
+      content: [
+        restrictedOverlapSegment,
+        restrictedVendorHubName,
+        "Contract Number 18-99-0001 quarantined linkage."
+      ].join("\n\n"),
+      selected: true
+    });
+    await governance.quarantineEvidence({
+      evidenceId: "ev_quar_hub",
+      quarantineId: "quarantine_hub_01",
+      quarantinedBy: operator.id,
+      reason: "Quarantined witness record.",
+      lockLevel: "workflow"
+    });
+    await ingestDoc({
+      evidenceId: "ev_tomb_hub",
+      sourceCollectionId: "src_fin",
+      label: "tombstoned_hub.txt",
+      mediaType: "text/plain",
+      content: "Contract Number 18-99-0001 tombstoned draft.",
+      selected: true
+    });
+    await governance.tombstoneEvidence({
+      evidenceId: "ev_tomb_hub",
+      tombstoneId: "tombstone_hub_01",
+      tombstonedBy: operator.id,
+      reason: "Tombstoned draft."
+    });
+    await ingestDoc({
+      evidenceId: "ev_cred_tag_hub",
+      sourceCollectionId: "src_fin",
+      label: "cred_tag_hub.txt",
+      mediaType: "text/plain",
+      content: "Contract Number 18-99-0001 credential risk tagged record.",
+      selected: true
+    });
+    await governance.classifyEvidence({
+      evidenceId: "ev_cred_tag_hub",
+      policy: activeGovernancePolicyRef(await handle.ledger.readAll()),
+      classifier: { actorId: operator.id, kind: "human", label: operator.label },
+      tags: [{ tag: "credential_risk", confidence: 1, rationale: "Credential risk." }]
+    });
+    await ingestDoc({
+      evidenceId: "ev_overlap_40_hub",
+      sourceCollectionId: "src_fin",
+      label: "overlap_40_hub.txt",
+      mediaType: "text/plain",
+      content: `${restrictedOverlapSegment}\n\nContract Number 18-99-0001 overlapping restricted doc.`,
+      selected: true
+    });
+    await ingestDoc({
+      evidenceId: "ev_untagged_cred_hub",
+      sourceCollectionId: "src_fin",
+      label: "untagged_cred_hub.txt",
+      mediaType: "text/plain",
+      content: "Contract Number 18-99-0001 header Bearer fixture-token-12345 leaked in file.",
+      selected: true
+    });
+    await ingestDoc({
+      evidenceId: "ev_out_of_scope_hub",
+      sourceCollectionId: "src_fin",
+      label: "out_of_scope_hub.txt",
+      mediaType: "text/plain",
+      content: "Contract Number 18-99-0001 out of scope unselected document.",
+      selected: false
+    });
+
+    const transport = new InMemoryHelixGraphTransport();
+    await rebuildHelixFromLedger({
+      databaseName: workspaceId,
+      transport,
+      events: await handle.ledger.readAll(),
+      blobStore,
+      derivativeStore
+    });
+
+    const serializedReads: string[] = [];
+    const spyingClient: HelixReadClient = {
+      executeRead: async (query) => {
+        serializedReads.push(
+          JSON.stringify(query, (_key, value) => (typeof value === "bigint" ? value.toString() : value))
+        );
+        return await transport.executeRead(query);
+      }
+    };
+
+    const eventsNow = await handle.ledger.readAll();
+    const executor = createMountedInvestigativeMultiTurnExecutor({
+      handle,
+      graph: { databaseName: workspaceId, client: spyingClient },
+      evidence: evidenceBindings,
+      preparedEvents: eventsNow,
+      restrictionCache: createMountedModelInputRestrictionCache(),
+      revalidateAuthority: async () => undefined,
+      readSourceArtifact: (hash) => blobStore.get(hash),
+      assertTaskRunning: async () => await handle.ledger.readAll()
+    });
+
+    const hints = await executor.listMultiDocHubHints!();
+    expect(hints.map((h) => ({ hubKey: h.hubKey, hubKind: h.hubKind, distinctDocumentCount: h.distinctDocumentCount }))).toEqual([
+      { hubKey: "hub:contract:18-04-0023", hubKind: "contract", distinctDocumentCount: 3 },
+      { hubKey: "hub:vendor:harbor logistics", hubKind: "vendor", distinctDocumentCount: 3 },
+      { hubKey: "hub:prr:prr-163721", hubKind: "prr", distinctDocumentCount: 2 },
+      { hubKey: "hub:agency:county procurement office", hubKind: "agency", distinctDocumentCount: 3 }
+    ]);
+    expect(hints.some((h) => h.hubKey === "hub:contract:18-99-0001")).toBe(false);
+    expect(hints.some((h) => h.hubKey === "hub:contract:18-55-0001")).toBe(false);
+    expect(hints.some((h) => h.hubKey === "hub:contract:18-77-0001")).toBe(false);
+    expect(hints.some((h) => h.displayValue.toLowerCase().includes("detainee transport logistics"))).toBe(false);
+
+    expect(serializedReads.some((q) => q.includes('"IdentifierHub"'))).toBe(false);
+
+    const baseCtx = {
+      turnNumber: 1,
+      alreadyOfferedPassageIds: new Set<string>(),
+      remainingPassageBudget: 24,
+      remainingByteBudget: 48 * 1024
+    };
+    const contractPaths = await executor.connectionPaths({
+      kind: "connection_paths",
+      sourceHubKey: "hub:contract:18-04-0023",
+      targetHubKinds: ["agency", "prr", "contract"]
+    }, baseCtx);
+    expect(contractPaths.paths.length).toBeGreaterThanOrEqual(1);
+    expect(contractPaths.paths.some((p) => p.hubKeys.includes("hub:prr:prr-163721"))).toBe(true);
+    expect(contractPaths.passages.length).toBeGreaterThanOrEqual(1);
+
+    const prrPaths = await executor.connectionPaths({
+      kind: "connection_paths",
+      sourceHubKey: "hub:prr:prr-163721",
+      targetHubKinds: ["agency", "prr", "contract"]
+    }, baseCtx);
+    expect(prrPaths.paths.length).toBeGreaterThanOrEqual(1);
+    expect(prrPaths.paths.some((p) => p.hubKeys.includes("hub:contract:18-04-0023"))).toBe(true);
+    expect(prrPaths.passages.length).toBeGreaterThanOrEqual(1);
+  });
+
+  it("runs end-to-end investigation-planner multi-turn over HTTP using a Turn-1 hub hint to invoke connection_paths and cite the returned follow-up passage verbatim", async () => {
+    vi.stubEnv("CESTUS_AGENT_MISTRAL_MODEL", "mistral-5-flash");
+    vi.stubEnv("CESTUS_AGENT_MISTRAL_API_KEY", "disposable-mt-planner-hub-key");
+    const unofferedLinkedQuote =
+      "Agreement 18-04-0023 under Public Records Request PRR-163721 remitted voucher VCH-9081 for $129.40.";
+    const fixture = await createMountedMultiTurnFixture({
+      extraTextDocs: [
+        {
+          evidenceId: "ev_contract_18_04_0023",
+          sourceCollectionId: "src_procurement",
+          label: "Agreement_18_04_0023_Master.txt",
+          passages: [
+            "Master agreement 18-04-0023 schedules quarterly reconciliation at $80.00.",
+            "Public Records Request PRR-163721 tracking index references agreement 18-04-0023."
+          ]
+        },
+        {
+          evidenceId: "ev_prr_linked_10",
+          sourceCollectionId: "src_finance",
+          label: "PRR_163721_Response_Packet.txt",
+          passages: [
+            "PRR production cover sheet section 01.",
+            "PRR production cover sheet section 02.",
+            "PRR production cover sheet section 03.",
+            "PRR production cover sheet section 04.",
+            "PRR production cover sheet section 05.",
+            unofferedLinkedQuote,
+            "PRR production cover sheet section 07.",
+            "PRR production cover sheet section 08.",
+            "PRR production cover sheet section 09.",
+            "PRR production cover sheet section 10.",
+            "PRR production cover sheet section 11."
+          ]
+        }
+      ]
+    });
+    await fixture.createTask("task_mt_planner_hub_01", "Investigate IGSA-24-0991 daily bed-rate discrepancies");
+    const runId = "run_mt_planner_hub_01";
+
+    let fetchTurn = 0;
+    const wireBodies: string[] = [];
+    const promptTexts: string[] = [];
+    const reqBeforeSendFlags: boolean[] = [];
+    let observedTurn1Hints: readonly {
+      hubKey: string;
+      hubKind: string;
+      displayValue: string;
+      distinctDocumentCount: number;
+    }[] = [];
+    let observedTurn2Pack: {
+      results: readonly { kind: string; paths?: readonly { hubKeys: readonly string[] }[] }[];
+      passages: readonly { passageId: string; evidenceId: string; text: string }[];
+    } | undefined;
+
+    vi.stubGlobal("fetch", vi.fn(async (_url: unknown, init?: { readonly body?: unknown }) => {
+      fetchTurn += 1;
+      const rawBody = typeof init?.body === "string" ? init.body : "";
+      wireBodies.push(rawBody);
+      const bodyHash = sha256Hex(rawBody);
+      const eventsNow = await fixture.handle.ledger.readAll();
+      reqBeforeSendFlags.push(eventsNow.some(
+        (event): event is KnowledgeEventOf<"agent.model-invocation.requested"> =>
+          event.type === "agent.model-invocation.requested" &&
+          event.payload.runId === runId &&
+          event.payload.requestBodyHash === bodyHash &&
+          event.payload.safetyClass === "policy-authorized"
+      ));
+      fixture.advanceClock(2_000);
+
+      const parsedRequest = JSON.parse(rawBody) as { messages: readonly { role: string; content: string }[] };
+      const promptText = parsedRequest.messages.map((m) => m.content).join("\n");
+      promptTexts.push(promptText);
+
+      if (fetchTurn === 1) {
+        const indexLine = promptText.split("\n").find((line) => line.startsWith("Multi-Doc Hub Index: "));
+        if (indexLine !== undefined) {
+          observedTurn1Hints = JSON.parse(indexLine.slice("Multi-Doc Hub Index: ".length));
+        }
+        const contractHint = observedTurn1Hints.find((h) => h.hubKey === "hub:contract:18-04-0023");
+
+        return new Response(JSON.stringify({
+          choices: [{
+            message: {
+              role: "assistant",
+              content: JSON.stringify({
+                action: "investigate",
+                rationale: "Traverse Turn-1 multi-doc hub hint hub:contract:18-04-0023 to linked PRR, agency, and contract hubs.",
+                queries: [{
+                  kind: "connection_paths",
+                  sourceHubKey: contractHint?.hubKey ?? "hub:contract:18-04-0023",
+                  targetHubKinds: ["agency", "prr", "contract"]
+                }]
+              })
+            }
+          }],
+          usage: { prompt_tokens: 410, completion_tokens: 120 }
+        }), { status: 200 });
+      }
+
+      const packLine = promptText.split("\n").find((line) => line.startsWith("Follow-up Turn 1 Pack: "));
+      if (packLine !== undefined) {
+        observedTurn2Pack = JSON.parse(packLine.slice("Follow-up Turn 1 Pack: ".length));
+      }
+      const returnedPassage =
+        observedTurn2Pack?.passages.find((p) => p.evidenceId === "ev_prr_linked_10") ??
+        observedTurn2Pack?.passages[0];
+      const linkedEvidenceRefs = [...new Set(["ev_contract_18_04_0023", ...(returnedPassage === undefined ? [] : [returnedPassage.evidenceId])])];
+
+      return new Response(JSON.stringify({
+        choices: [{
+          message: {
+            role: "assistant",
+            content: JSON.stringify({
+              planSummary: "Review the linked Contract 18-04-0023 and PRR-163721 billing records surfaced by hub traversal.",
+              objectiveRefs: ["inv_mt_hub_plan_01"],
+              gapIds: ["gap_hub_amendment_01"],
+              prioritizedGaps: [{
+                gapId: "gap_hub_amendment_01",
+                priority: "high",
+                linkedEvidenceRefs,
+                timelineRefs: [],
+                contradictionRefs: [],
+                rationale: "Hub traversal surfaced linked PRR-163721 voucher VCH-9081 billing $129.40 per bed under Contract 18-04-0023.",
+                dependencyRefs: ["inv_mt_hub_plan_01"]
+              }],
+              taskCandidates: [{
+                taskId: "task_hub_amendment_01",
+                summary: "Obtain any signed rate amendment for Contract 18-04-0023 across procurement and finance.",
+                priorityRationale: "Grounded in follow-up passage returned by connection_paths.",
+                linkedRefs: ["gap_hub_amendment_01", ...(returnedPassage === undefined ? [] : [returnedPassage.evidenceId])],
+                approvalRequirements: ["human-review"]
+              }],
+              prrDrafts: [],
+              safeNextSteps: ["Verify PRR-163721 voucher VCH-9081 against Contract 18-04-0023 base rates."],
+              claims: returnedPassage === undefined ? [] : [{
+                claimId: "claim_hub_path_01",
+                statement: "PRR-163721 packet links Contract 18-04-0023 to voucher VCH-9081 at $129.40 per bed.",
+                passageId: returnedPassage.passageId,
+                quote: returnedPassage.text
+              }]
+            })
+          }
+        }],
+        usage: { prompt_tokens: 680, completion_tokens: 220 }
+      }), { status: 200 });
+    }));
+
+    const response = await handleAgentHttpRoute({
+      request: {
+        method: "POST",
+        url: "/api/agent/tasks/task_mt_planner_hub_01/sourced-investigation",
+        body: JSON.stringify({
+          runId,
+          runType: "investigation-planner",
+          investigationId: "inv_mt_hub_plan_01",
+          maxFollowUpTurns: 2
+        })
+      },
+      handle: fixture.handle,
+      actor: fixture.operator,
+      now: fixture.now,
+      supervision: fixture.supervision
+    });
+
+    expect(observedTurn1Hints.some((h) => h.hubKey === "hub:contract:18-04-0023" && h.distinctDocumentCount === 2)).toBe(true);
+    expect(observedTurn1Hints.some((h) => h.hubKey === "hub:prr:prr-163721" && h.distinctDocumentCount === 2)).toBe(true);
+    expect(promptTexts[0]).not.toContain(unofferedLinkedQuote);
+    expect(promptTexts[0]).toContain("Before deferring an open question, missing rate/date/billing detail, or cross-document contract/PRR/agency link as a gap or taskCandidate");
+    expect(observedTurn2Pack?.results[0]?.kind).toBe("connection_paths");
+    expect((observedTurn2Pack?.results[0]?.paths ?? []).length).toBeGreaterThanOrEqual(1);
+    expect((observedTurn2Pack?.passages ?? []).some((p) => p.text === unofferedLinkedQuote)).toBe(true);
+    expect(response?.status, response?.body).toBe(200);
+    expect(reqBeforeSendFlags).toEqual([true, true]);
+    for (const rawBody of wireBodies) {
+      for (const sentinel of fixture.leakedSentinels) {
+        expect(rawBody).not.toContain(sentinel);
+      }
+    }
+    const body = JSON.parse(response!.body) as {
+      recorded: { handoff: { status: string; outputArtifacts: readonly { artifactKind: string; artifactHash: `sha256:${string}` }[] } };
+      multiTurn: {
+        turnsUsed: number;
+        followUpTurnsUsed: number;
+        multiDocHubHintsOffered: number;
+        newPassagesOffered: number;
+        queriesExecuted: readonly { turn: number; kind: string; returnedCount: number }[];
+        stoppedReason: string;
+      };
+    };
+    expect(body.recorded.handoff.status).toBe("ready-for-review");
+    expect(body.multiTurn.turnsUsed).toBe(2);
+    expect(body.multiTurn.followUpTurnsUsed).toBe(1);
+    expect(body.multiTurn.multiDocHubHintsOffered).toBeGreaterThanOrEqual(2);
+    expect(body.multiTurn.newPassagesOffered).toBeGreaterThanOrEqual(1);
+    expect(body.multiTurn.queriesExecuted).toHaveLength(1);
+    expect(body.multiTurn.queriesExecuted[0]!.kind).toBe("connection_paths");
+    expect(body.multiTurn.queriesExecuted[0]!.returnedCount).toBeGreaterThanOrEqual(1);
+    expect(body.multiTurn.stoppedReason).toBe("final-output");
+
+    const planRef = body.recorded.handoff.outputArtifacts.find((a) => a.artifactKind === "investigation-plan-artifact")!;
+    const planPayload = await readManifestArtifact(fixture.handle, planRef.artifactHash) as {
+      claims: readonly { claimId: string; passageId: string; quote: string }[];
+      multiTurn: { multiDocHubHintsOffered: number; turnsUsed: number };
+    };
+    expect(planPayload.claims).toHaveLength(1);
+    expect(planPayload.claims[0]!.claimId).toBe("claim_hub_path_01");
+    expect(planPayload.claims[0]!.quote).toBe(unofferedLinkedQuote);
+    expect(planPayload.multiTurn.multiDocHubHintsOffered).toBeGreaterThanOrEqual(2);
+    expect(planPayload.multiTurn.turnsUsed).toBe(2);
+  });
+
+  it("matches canonicalized slash-separated identifiers on document-level connection_paths passages and breaks >256 tied hub cutoffs by stable hubKey", async () => {
+    const root = mkdtempSync(join(tmpdir(), "cestus-mt-devin-reg-"));
+    tempDirs.push(root);
+    let clockMs = Date.parse("2026-08-20T12:00:00.000Z");
+    const now = () => new Date(clockMs).toISOString();
+    const workspaceId = "ws_mt_devin_reg_01";
+    createPortableWorkspace({
+      rootDir: root,
+      workspaceId,
+      label: "Phase 3B Devin Review Regressions",
+      createdAt: now(),
+      createdBy: "agent_default"
+    });
+    const config = resolveLocalRuntimeConfig({
+      cwd: root,
+      env: { CESTUS_LOCAL_STORAGE: "portable-workspace", CESTUS_WORKSPACE_ROOT: root }
+    });
+    const operator = { id: "actor_reg_op", kind: "human" as const, label: "Regression Operator" };
+    const handle = createSqlitePrrRuntime({
+      config,
+      actor: { id: "actor_reg_sys", kind: "system", label: "Regression Test" },
+      now
+    });
+    handles.push(handle);
+    const mount = handle.mountedWorkspace!;
+    const blobStore = new FileBlobStore(mount.paths.blobRoot);
+    const derivativeStore = new FileBlobStore(mount.paths.derivativeRoot);
+
+    await handle.ledger.append({
+      type: "ingestion.source.registered",
+      version: 1,
+      streamId: "ingestion_source_src_reg",
+      context: {
+        actor: operator,
+        occurredAt: now(),
+        correlationId: "corr_src_reg",
+        coreVersion: "0.1.0",
+        packVersions: { core: "0.1.0", ingestion: "0.1.0" }
+      },
+      payload: {
+        sourceCollectionId: "src_reg",
+        label: "County Procurement Office",
+        producer: { agencyId: "agency_reg", name: "County Procurement Office" },
+        mode: "read-only",
+        adapter: { name: "local-filesystem", version: "1.0.0" },
+        rootUri: "file:///synthetic/src_reg",
+        workspaceUri: "file:///synthetic/workspace"
+      }
+    });
+
+    const evidenceBindings: Array<{ evidenceId: string; contentHash: `sha256:${string}`; ingestionEventId: string }> = [];
+    const ingestDoc = async (doc: {
+      readonly evidenceId: string;
+      readonly label: string;
+      readonly mediaType: "text/plain" | "text/csv";
+      readonly content: string;
+    }) => {
+      const ctx = {
+        actor: operator,
+        occurredAt: now(),
+        correlationId: `corr_${doc.evidenceId}`,
+        coreVersion: "0.1.0",
+        packVersions: { core: "0.1.0", ingestion: "0.1.0" }
+      };
+      const bytes = Buffer.from(doc.content, "utf8");
+      const stored = await blobStore.put(bytes);
+      const occ = await handle.ledger.append({
+        type: "ingestion.occurrence.observed",
+        version: 1,
+        streamId: `ingestion_occurrence_occ_${doc.evidenceId}`,
+        context: ctx,
+        payload: {
+          occurrenceId: `occ_${doc.evidenceId}`,
+          scanBatchId: "scan_reg_01",
+          sourceCollectionId: "src_reg",
+          contentHash: stored.contentHash,
+          sourcePath: `records/${doc.label}`,
+          sizeBytes: stored.sizeBytes,
+          observedAt: now(),
+          status: "new"
+        }
+      });
+      const ing = await handle.ledger.append({
+        type: "evidence.ingested",
+        version: 1,
+        streamId: `evidence_${doc.evidenceId}`,
+        context: { ...ctx, causationId: occ.id },
+        payload: {
+          evidenceId: doc.evidenceId,
+          contentHash: stored.contentHash,
+          mediaType: doc.mediaType,
+          sizeBytes: stored.sizeBytes,
+          source: { kind: doc.mediaType === "text/csv" ? "dataset" : "file", label: doc.label }
+        }
+      });
+      const lnk = await handle.ledger.append({
+        type: "ingestion.evidence.linked",
+        version: 1,
+        streamId: `ingestion_evidence_link_${doc.evidenceId}`,
+        context: { ...ctx, causationId: ing.id },
+        payload: {
+          sourceCollectionId: "src_reg",
+          importBatchId: "imp_reg_01",
+          evidenceId: doc.evidenceId,
+          contentHash: stored.contentHash,
+          occurrenceIds: [`occ_${doc.evidenceId}`]
+        }
+      });
+      const extractionId = `parse_${doc.evidenceId}`;
+      const extracted = await extractDocument({
+        evidenceId: doc.evidenceId,
+        extractionId,
+        sourceContentHash: stored.contentHash,
+        mediaType: doc.mediaType,
+        content: bytes,
+        ...(doc.mediaType === "text/csv" ? { sheetLabel: doc.label } : {})
+      });
+      const deriv = await derivativeStore.put(Buffer.from(JSON.stringify(extracted)));
+      await handle.ledger.append({
+        type: "ingestion.parse.completed",
+        version: 1,
+        streamId: extractionId,
+        context: { ...ctx, causationId: lnk.id },
+        payload: {
+          sourceCollectionId: "src_reg",
+          importBatchId: "imp_reg_01",
+          evidenceId: doc.evidenceId,
+          parseJobId: extractionId,
+          lane: "local",
+          parser: localExtractorIdentity,
+          outputHash: deriv.contentHash,
+          outputMediaType: extractionMediaType,
+          completedAt: now()
+        }
+      });
+      evidenceBindings.push({ evidenceId: doc.evidenceId, contentHash: stored.contentHash, ingestionEventId: ing.id });
+      clockMs += 1_000;
+    };
+
+    const zzzRows = Array.from(
+      { length: 500 },
+      (_, idx) => `ZZZ-${String(idx + 1).padStart(4, "0")}`
+    );
+    await ingestDoc({
+      evidenceId: "ev_zzz_a",
+      label: "zzz_a.csv",
+      mediaType: "text/csv",
+      content: ["ContractNumber", ...zzzRows].join("\n")
+    });
+    await ingestDoc({
+      evidenceId: "ev_zzz_b",
+      label: "zzz_b.csv",
+      mediaType: "text/csv",
+      content: ["ContractNumber", ...zzzRows].join("\n")
+    });
+
+    const transport = new InMemoryHelixGraphTransport();
+    await rebuildHelixFromLedger({
+      databaseName: workspaceId,
+      transport,
+      events: await handle.ledger.readAll(),
+      blobStore,
+      derivativeStore
+    });
+
+    await ingestDoc({
+      evidenceId: "ev_aaa_slash_a",
+      label: "aaa_slash_a.txt",
+      mediaType: "text/plain",
+      content: [
+        "Generic administrative cover sheet with no contract numbers.",
+        "Amendment links Contract Number 18/04/0023 and Contract Number 18/04/0024 and Contract Number AAA-0001."
+      ].join("\n\n")
+    });
+    await ingestDoc({
+      evidenceId: "ev_aaa_slash_b",
+      label: "aaa_slash_b.txt",
+      mediaType: "text/plain",
+      content: "Cross-check ledger notes Contract Number AAA-0001 and Contract Number 18-04-0023."
+    });
+
+    await syncLedgerToHelix({
+      databaseName: workspaceId,
+      transport,
+      events: await handle.ledger.readAll(),
+      blobStore,
+      derivativeStore
+    });
+
+    const hubNodes = await transport.findNodesByLabel(workspaceId, "IdentifierHub");
+    const aaaNode = hubNodes.find((n) => n.stableKey === "hub:contract:aaa-0001");
+    const zzzNodes = hubNodes.filter((n) => n.stableKey.startsWith("hub:contract:zzz-"));
+    expect(aaaNode?.engineId).toBeDefined();
+    expect(zzzNodes.length).toBe(500);
+    const sortedZzzEngineIds = zzzNodes.map((n) => n.engineId!).sort((a, b) => a.localeCompare(b));
+    expect(aaaNode!.engineId!.localeCompare(sortedZzzEngineIds[255]!)).toBeGreaterThan(0);
+    expect(BigInt(aaaNode!.engineId!)).toBeGreaterThan(
+      BigInt(zzzNodes.map((n) => n.engineId!).sort((a, b) => (BigInt(a) < BigInt(b) ? -1 : 1))[255]!)
+    );
+
+    const eventsNow = await handle.ledger.readAll();
+    const executor = createMountedInvestigativeMultiTurnExecutor({
+      handle,
+      graph: { databaseName: workspaceId, client: transport },
+      evidence: evidenceBindings,
+      preparedEvents: eventsNow,
+      restrictionCache: createMountedModelInputRestrictionCache(),
+      revalidateAuthority: async () => undefined,
+      readSourceArtifact: (hash) => blobStore.get(hash),
+      assertTaskRunning: async () => await handle.ledger.readAll()
+    });
+
+    const hints = await executor.listMultiDocHubHints!();
+    expect(hints).toHaveLength(16);
+    expect(hints[0]!.hubKey).toBe("hub:contract:18-04-0023");
+    expect(hints[1]!.hubKey).toBe("hub:contract:aaa-0001");
+
+    const slashPaths = await executor.connectionPaths({
+      kind: "connection_paths",
+      sourceHubKey: "hub:contract:18-04-0023",
+      targetHubKeys: ["hub:contract:18-04-0024"]
+    }, {
+      turnNumber: 1,
+      alreadyOfferedPassageIds: new Set<string>(),
+      remainingPassageBudget: 24,
+      remainingByteBudget: 48 * 1024
+    });
+    expect(slashPaths.paths.length).toBeGreaterThanOrEqual(1);
+    const slashDocPassages = slashPaths.passages.filter((p) => p.evidenceId === "ev_aaa_slash_a");
+    expect(slashDocPassages).toHaveLength(1);
+    expect(slashDocPassages[0]!.passageIndex).toBe(1);
+    expect(slashDocPassages[0]!.text).toContain("Contract Number 18/04/0023");
+    expect(slashDocPassages[0]!.text).not.toContain("Generic administrative cover sheet");
   });
 });

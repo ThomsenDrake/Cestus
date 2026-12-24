@@ -15,8 +15,12 @@ import { containsCredentialShapedEvidenceText } from "../../ontology/src/credent
 import { extractionMediaType, type EvidenceLocator, type ExtractionArtifact } from "../../ontology/src/extraction-contracts.js";
 import { buildGovernanceProjection } from "../../ontology/src/governance-projection.js";
 import {
+  canonicalHubDisplayValue,
+  extractIdentifierHubsFromTableCells,
+  extractIdentifierHubsFromText,
   identifierHubKinds,
   identifierHubLabel,
+  identifierHubStableKey,
   linkedToHubEdgeLabel,
   normalizeIdentifierHubValue,
   type IdentifierHubKind
@@ -51,10 +55,14 @@ import {
   MAX_INVESTIGATIVE_PASSAGE_SEARCH_LIMIT,
   MAX_INVESTIGATIVE_PASSAGE_TEXT_CHARACTERS,
   MAX_INVESTIGATIVE_TABULAR_ROWS,
+  sanitizeMultiDocHubHints,
   type InvestigativeConnectionPathSummary,
   type InvestigativeConnectionPathsQuery,
   type InvestigativeConnectionPathsResult,
   type InvestigativeFollowUpPassage,
+  type InvestigativeMultiDocHubHint,
+  type InvestigativeMultiTurnQueryExecutor,
+  type InvestigativeQueryExecutionContext,
   type InvestigativeSearchPassagesQuery,
   type InvestigativeSearchPassagesResult,
   type InvestigativeTabularCellSummary,
@@ -63,10 +71,6 @@ import {
   type InvestigativeTabularLookupResult,
   type InvestigativeTabularRowSummary
 } from "../../agent/src/investigative-multiturn-contracts.js";
-import type {
-  InvestigativeMultiTurnQueryExecutor,
-  InvestigativeQueryExecutionContext
-} from "../../agent/src/investigative-multiturn-loop.js";
 import { resolveProducerAgencyByEvidence } from "../../agent/src/investigative-specialist-tools.js";
 import { isAgentSecretSafeText } from "../../agent/src/secret-safety.js";
 import {
@@ -377,7 +381,11 @@ export function createMountedInvestigativeMultiTurnExecutor(
       });
     }
 
-    const hubs = await loadScopedIdentifierHubs(readScope, state.eligibleEvidenceIds);
+    const hubs = await loadScopedIdentifierHubs(
+      readScope,
+      state.eligibleEvidenceIds,
+      state.selectedHashByEvidence
+    );
     const sourceSeeds = resolveConnectionSeedCandidates(query.sourceHubKey, query.sourceQuery, hubs, state.events, state.producerAgencyByEvidence);
     if (sourceSeeds.length === 0) {
       await verifyInvestigativeReadSnapshot(baseScope, readSnapshot);
@@ -402,7 +410,10 @@ export function createMountedInvestigativeMultiTurnExecutor(
       });
     }
 
-    const maxHops = Math.min(MAX_INVESTIGATIVE_CONNECTION_HOPS, Math.max(1, query.maxHops ?? 3));
+    const maxHops = Math.min(
+      MAX_INVESTIGATIVE_CONNECTION_HOPS,
+      Math.max(1, query.maxHops ?? MAX_INVESTIGATIVE_CONNECTION_HOPS)
+    );
     const maxPaths = Math.min(MAX_INVESTIGATIVE_CONNECTION_PATHS, Math.max(1, query.maxPaths ?? 5));
 
     const collectedRawPaths: InvestigativeConnectionPath[] = [];
@@ -472,7 +483,13 @@ export function createMountedInvestigativeMultiTurnExecutor(
           omittedCount += 1;
           continue;
         }
-        const matchedIndex = findBestMatchingPassageIndex(loaded.artifact, ref.locator, state.restriction);
+        const matchedIndex = findBestMatchingPassageIndex(loaded.artifact, ref.locator, state.restriction, {
+          evidenceId: ref.evidenceId,
+          extractionId: extractionRef.extractionId,
+          alreadyOfferedPassageIds: context.alreadyOfferedPassageIds,
+          seenPassages,
+          preferredHubKeys: checked.hubKeys
+        });
         if (matchedIndex === undefined) continue;
         const rawPassage = loaded.artifact.passages[matchedIndex]!;
         const passageId = helixPassageStableKey(ref.evidenceId, extractionRef.extractionId, matchedIndex);
@@ -867,6 +884,91 @@ export function createMountedInvestigativeMultiTurnExecutor(
     });
   };
 
+  const listMultiDocHubHints = async (): Promise<readonly InvestigativeMultiDocHubHint[]> => {
+    const state = await prepareLiveQueryState();
+    if (
+      input.graph === undefined ||
+      input.handle.mountedWorkspace === undefined ||
+      state.eligibleEvidenceIds.length === 0
+    ) {
+      return Object.freeze([]);
+    }
+    const baseScope = buildReadScope(state, state.eligibleEvidenceIds);
+    const readSnapshot = await beginInvestigativeReadSnapshot(baseScope, {
+      extractionCache: input.restrictionCache.verifiedExtractions,
+      precomputedEvents: state.events,
+      precomputedGovernance: state.governance
+    });
+    const readScope: InvestigativeReadScope = { ...baseScope, readSnapshot };
+    if (!readSnapshot.hasIdentifierHubs) {
+      await verifyInvestigativeReadSnapshot(baseScope, readSnapshot);
+      return Object.freeze([]);
+    }
+    const latestExtractions = indexLatestExtractions(state.events);
+    const derivativeStore = state.derivativeRoot === undefined ? undefined : new FileBlobStore(state.derivativeRoot);
+    const cleanEvidenceIds: string[] = [];
+    for (const evidenceId of state.eligibleEvidenceIds) {
+      const extractionRef = latestExtractions.get(evidenceId);
+      if (extractionRef !== undefined) {
+        if (derivativeStore === undefined) continue;
+        const loaded = await loadVerifiedExtraction(derivativeStore, extractionRef.outputHash, input.restrictionCache);
+        if (
+          loaded === undefined ||
+          loaded.textHasCredential ||
+          state.restriction.isWithheldDocumentText(loaded.artifact.text)
+        ) {
+          continue;
+        }
+      }
+      cleanEvidenceIds.push(evidenceId);
+    }
+    const scopedEntries = await loadScopedIdentifierHubEntries(
+      readScope,
+      cleanEvidenceIds,
+      state.selectedHashByEvidence,
+      { minDistinctDocuments: 2 }
+    );
+    await verifyInvestigativeReadSnapshot(baseScope, readSnapshot);
+    const candidates: InvestigativeMultiDocHubHint[] = [];
+    for (const { node, distinctDocumentCount } of scopedEntries) {
+      if (distinctDocumentCount < 2) continue;
+      if (
+        node.label !== identifierHubLabel ||
+        node.databaseName !== readScope.databaseName ||
+        node.properties._db !== readScope.databaseName ||
+        node.properties.derivedAdvisory !== true
+      ) {
+        continue;
+      }
+      const hubKind = node.properties.hubKind;
+      const normalizedValue = node.properties.normalizedValue;
+      if (
+        typeof hubKind !== "string" ||
+        !identifierHubKinds.includes(hubKind as IdentifierHubKind) ||
+        typeof normalizedValue !== "string" ||
+        normalizedValue.length === 0
+      ) {
+        continue;
+      }
+      const typedKind = hubKind as IdentifierHubKind;
+      if (node.stableKey !== identifierHubStableKey(typedKind, normalizedValue)) {
+        continue;
+      }
+      const rawDisplay = node.properties.displayValue;
+      const displayValue =
+        typeof rawDisplay === "string" && rawDisplay.trim().length > 0
+          ? rawDisplay.trim()
+          : canonicalHubDisplayValue(typedKind, normalizedValue);
+      candidates.push({
+        hubKey: node.stableKey,
+        hubKind: typedKind,
+        displayValue,
+        distinctDocumentCount
+      });
+    }
+    return sanitizeMultiDocHubHints(candidates, state.restriction.isWithheldPassage);
+  };
+
   return Object.freeze({
     beforeTurn: async () => {
       await input.revalidateAuthority();
@@ -876,6 +978,7 @@ export function createMountedInvestigativeMultiTurnExecutor(
     searchPassages,
     connectionPaths,
     tabularLookup,
+    listMultiDocHubHints,
     ...(input.onFollowUpPassagesOffered === undefined
       ? {}
       : { onFollowUpPassagesOffered: input.onFollowUpPassagesOffered })
@@ -1024,15 +1127,23 @@ async function loadVerifiedExtraction(
   }
 }
 
-async function loadScopedIdentifierHubs(
+interface ScopedIdentifierHubEntry {
+  readonly node: StoredHelixNode;
+  readonly distinctDocumentCount: number;
+}
+
+async function loadScopedIdentifierHubEntries(
   scope: InvestigativeReadScope,
-  eligibleEvidenceIds: readonly string[]
-): Promise<readonly StoredHelixNode[]> {
+  eligibleEvidenceIds: readonly string[],
+  selectedHashByEvidence?: ReadonlyMap<string, ContentHash>,
+  options?: { readonly minDistinctDocuments?: number }
+): Promise<readonly ScopedIdentifierHubEntry[]> {
   const graph = scope.readSnapshot?.graph;
   if (graph === undefined || eligibleEvidenceIds.length === 0) return [];
   const docEngineIds: string[] = [];
-  const seenDocIds = new Set<string>();
+  const evidenceIdByDocEngineId = new Map<string, string>();
   const batchChunkSize = Math.max(1, Math.min(24, HELIX_MAX_FILTER_POINT_READS));
+  const minDistinctDocuments = Math.max(1, options?.minDistinctDocuments ?? 1);
   try {
     for (let offset = 0; offset < eligibleEvidenceIds.length; offset += batchChunkSize) {
       const slice = eligibleEvidenceIds.slice(offset, offset + batchChunkSize);
@@ -1047,13 +1158,17 @@ async function loadScopedIdentifierHubs(
         );
       }
       const result = await scope.client.executeRead<Record<string, unknown>>(batch.returning(bindingNames));
-      for (const name of bindingNames) {
+      for (let idx = 0; idx < bindingNames.length; idx += 1) {
+        const name = bindingNames[idx]!;
+        const evidenceId = slice[idx]!;
+        const expectedHash = selectedHashByEvidence?.get(evidenceId);
         const nodes = storedNodesFromReadRows(result[name], scope.databaseName, "Document");
         for (const node of nodes) {
-          if (node.engineId !== undefined && !seenDocIds.has(node.engineId)) {
-            seenDocIds.add(node.engineId);
-            docEngineIds.push(node.engineId);
-          }
+          if (node.engineId === undefined || evidenceIdByDocEngineId.has(node.engineId)) continue;
+          if (node.stableKey !== `doc:${evidenceId}`) continue;
+          if (expectedHash !== undefined && node.properties.contentHash !== expectedHash) continue;
+          evidenceIdByDocEngineId.set(node.engineId, evidenceId);
+          docEngineIds.push(node.engineId);
         }
       }
     }
@@ -1064,27 +1179,85 @@ async function loadScopedIdentifierHubs(
       direction: "out",
       chunkSize: HELIX_MAX_FILTER_POINT_READS
     });
-    const hubEngineIds: string[] = [];
-    const seenHubIds = new Set<string>();
+    const evidenceIdsByHubEngineId = new Map<string, Set<string>>();
+    const edgeHubKindByEngineId = new Map<string, string>();
+    const edgeHubKeyByEngineId = new Map<string, string>();
     for (const edge of incidentEdges) {
       if (edge.label !== linkedToHubEdgeLabel) continue;
-      if (edge.toEngineId === undefined || seenHubIds.has(edge.toEngineId)) continue;
-      seenHubIds.add(edge.toEngineId);
-      hubEngineIds.push(edge.toEngineId);
-      if (hubEngineIds.length >= MAX_SCANNED_HUB_NODES) break;
+      if (edge.toEngineId === undefined || edge.fromEngineId === undefined) continue;
+      const evidenceId = evidenceIdByDocEngineId.get(edge.fromEngineId);
+      if (evidenceId === undefined) continue;
+      const expectedHash = selectedHashByEvidence?.get(evidenceId);
+      if (
+        expectedHash !== undefined &&
+        edge.properties.contentHash !== undefined &&
+        edge.properties.contentHash !== expectedHash
+      ) {
+        continue;
+      }
+      let docSet = evidenceIdsByHubEngineId.get(edge.toEngineId);
+      if (docSet === undefined) {
+        docSet = new Set<string>();
+        evidenceIdsByHubEngineId.set(edge.toEngineId, docSet);
+      }
+      docSet.add(evidenceId);
+      if (!edgeHubKindByEngineId.has(edge.toEngineId) && typeof edge.properties.hubKind === "string") {
+        edgeHubKindByEngineId.set(edge.toEngineId, edge.properties.hubKind);
+      }
+      if (!edgeHubKeyByEngineId.has(edge.toEngineId)) {
+        const edgeHubKey =
+          typeof edge.properties.hubKey === "string" && edge.properties.hubKey.length > 0
+            ? edge.properties.hubKey
+            : edge.toStableKey;
+        if (edgeHubKey !== undefined && edgeHubKey.length > 0) {
+          edgeHubKeyByEngineId.set(edge.toEngineId, edgeHubKey);
+        }
+      }
     }
-    if (hubEngineIds.length === 0) return [];
+    const candidateHubEngineIds = [...evidenceIdsByHubEngineId.entries()]
+      .filter(([, docSet]) => docSet.size >= minDistinctDocuments)
+      .sort(([leftId, leftDocs], [rightId, rightDocs]) => {
+        const leftAgencyRank = edgeHubKindByEngineId.get(leftId) === "agency" ? 1 : 0;
+        const rightAgencyRank = edgeHubKindByEngineId.get(rightId) === "agency" ? 1 : 0;
+        if (leftAgencyRank !== rightAgencyRank) return leftAgencyRank - rightAgencyRank;
+        if (leftDocs.size !== rightDocs.size) return rightDocs.size - leftDocs.size;
+        const leftKey = edgeHubKeyByEngineId.get(leftId);
+        const rightKey = edgeHubKeyByEngineId.get(rightId);
+        if (leftKey !== undefined && rightKey !== undefined && leftKey !== rightKey) {
+          return leftKey.localeCompare(rightKey);
+        }
+        if (leftKey !== undefined && rightKey === undefined) return -1;
+        if (leftKey === undefined && rightKey !== undefined) return 1;
+        return leftId.localeCompare(rightId);
+      })
+      .slice(0, MAX_SCANNED_HUB_NODES)
+      .map(([engineId]) => engineId);
+    if (candidateHubEngineIds.length === 0) return [];
     const fetched = await readNodesByPointIds(scope.client, {
       databaseName: scope.databaseName,
-      engineIds: hubEngineIds,
+      engineIds: candidateHubEngineIds,
       chunkSize: HELIX_MAX_FILTER_POINT_READS
     });
     return fetched
-      .filter((node) => node.label === identifierHubLabel && node.databaseName === scope.databaseName)
-      .sort((a, b) => a.stableKey.localeCompare(b.stableKey));
+      .filter((node) => node.label === identifierHubLabel && node.databaseName === scope.databaseName && node.engineId !== undefined)
+      .map((node) => ({
+        node,
+        distinctDocumentCount: evidenceIdsByHubEngineId.get(node.engineId!)?.size ?? 0
+      }))
+      .filter((entry) => entry.distinctDocumentCount >= minDistinctDocuments)
+      .sort((a, b) => a.node.stableKey.localeCompare(b.node.stableKey));
   } catch {
     return [];
   }
+}
+
+async function loadScopedIdentifierHubs(
+  scope: InvestigativeReadScope,
+  eligibleEvidenceIds: readonly string[],
+  selectedHashByEvidence?: ReadonlyMap<string, ContentHash>
+): Promise<readonly StoredHelixNode[]> {
+  const entries = await loadScopedIdentifierHubEntries(scope, eligibleEvidenceIds, selectedHashByEvidence);
+  return entries.map((entry) => entry.node);
 }
 
 function parseExplicitHubSeed(rawKey: string): { readonly hubKind: IdentifierHubKind; readonly value: string } | undefined {
@@ -1102,6 +1275,20 @@ function findMatchingHubNodes(
   hubs: readonly StoredHelixNode[],
   maxMatches: number
 ): readonly { readonly hubKind: IdentifierHubKind; readonly value: string }[] {
+  const trimmed = rawQuery.trim();
+  const exactScoped = hubs.find((node) => node.stableKey === trimmed);
+  if (exactScoped !== undefined) {
+    const hubKind = exactScoped.properties.hubKind;
+    const normalizedValue = exactScoped.properties.normalizedValue;
+    if (
+      typeof hubKind === "string" &&
+      identifierHubKinds.includes(hubKind as IdentifierHubKind) &&
+      typeof normalizedValue === "string" &&
+      normalizedValue.length > 0
+    ) {
+      return [{ hubKind: hubKind as IdentifierHubKind, value: normalizedValue }];
+    }
+  }
   const explicit = parseExplicitHubSeed(rawQuery);
   if (explicit !== undefined) return [explicit];
   const needle = rawQuery.trim().toLowerCase();
@@ -1194,7 +1381,10 @@ function resolveConnectionTargets(
       pushHubFilter({ hubKind: parsed.hubKind, value: parsed.value });
     }
   }
-  for (const kind of query.targetHubKinds ?? []) {
+  const orderedKinds = [...(query.targetHubKinds ?? [])].sort(
+    (left, right) => (left === "agency" ? 1 : 0) - (right === "agency" ? 1 : 0)
+  );
+  for (const kind of orderedKinds) {
     pushHubFilter({ hubKind: kind });
   }
   if (query.targetQuery !== undefined) {
@@ -1273,33 +1463,90 @@ function sanitizeConnectionPath(
 function findBestMatchingPassageIndex(
   artifact: ExtractionArtifact,
   locator: EvidenceLocator | undefined,
-  restriction: MountedModelInputRestriction
+  restriction: MountedModelInputRestriction,
+  selection?: {
+    readonly evidenceId: string;
+    readonly extractionId: string;
+    readonly alreadyOfferedPassageIds: ReadonlySet<string>;
+    readonly seenPassages: ReadonlySet<string>;
+    readonly preferredHubKeys: readonly string[];
+  }
 ): number | undefined {
+  const isClean = (text: string): boolean =>
+    text.length > 0 &&
+    text.length <= MAX_INVESTIGATIVE_PASSAGE_TEXT_CHARACTERS &&
+    !restriction.isWithheldPassage(text) &&
+    !containsCredentialShapedEvidenceText(text) &&
+    isAgentSecretSafeText(text);
+
   if (locator !== undefined) {
     const targetJson = JSON.stringify(locator);
     for (let index = 0; index < artifact.passages.length; index += 1) {
       const passage = artifact.passages[index]!;
-      if (JSON.stringify(passage.locator) === targetJson &&
-        !restriction.isWithheldPassage(passage.text) &&
-        !containsCredentialShapedEvidenceText(passage.text) &&
-        isAgentSecretSafeText(passage.text)) {
+      if (JSON.stringify(passage.locator) === targetJson && isClean(passage.text)) {
         return index;
       }
     }
   }
+  const preferredHubKeySet = new Set(selection?.preferredHubKeys ?? []);
+  const preferredNeedles = (selection?.preferredHubKeys ?? [])
+    .map((hubKey) => {
+      const value = parseExplicitHubSeed(hubKey)?.value.toLowerCase();
+      if (value === undefined) return undefined;
+      return value.startsWith("ein:") ? value.slice(4) : value;
+    })
+    .filter((value): value is string => value !== undefined && value.length >= 3);
+
+  let firstUnofferedClean: number | undefined;
+  let firstSubstringMatch: number | undefined;
+  let firstClean: number | undefined;
+  let sawMatchingHubPassage = false;
   for (let index = 0; index < artifact.passages.length; index += 1) {
     const passage = artifact.passages[index]!;
-    if (
-      passage.text.length > 0 &&
-      passage.text.length <= MAX_INVESTIGATIVE_PASSAGE_TEXT_CHARACTERS &&
-      !restriction.isWithheldPassage(passage.text) &&
-      !containsCredentialShapedEvidenceText(passage.text) &&
-      isAgentSecretSafeText(passage.text)
-    ) {
-      return index;
+    if (!isClean(passage.text)) continue;
+    if (firstClean === undefined) firstClean = index;
+    if (selection === undefined) return index;
+    const passageId = helixPassageStableKey(selection.evidenceId, selection.extractionId, index);
+    const alreadySeen =
+      selection.alreadyOfferedPassageIds.has(passageId) || selection.seenPassages.has(passageId);
+
+    if (preferredHubKeySet.size > 0) {
+      let matchesPreferredHub = false;
+      for (const extracted of extractIdentifierHubsFromText(passage.text)) {
+        if (preferredHubKeySet.has(extracted.stableKey)) {
+          matchesPreferredHub = true;
+          break;
+        }
+      }
+      if (
+        !matchesPreferredHub &&
+        (passage.locator.kind === "csv" || passage.locator.kind === "xlsx") &&
+        "cells" in passage.locator
+      ) {
+        for (const extracted of extractIdentifierHubsFromTableCells(passage.locator.cells)) {
+          if (preferredHubKeySet.has(extracted.stableKey)) {
+            matchesPreferredHub = true;
+            break;
+          }
+        }
+      }
+      if (matchesPreferredHub) {
+        sawMatchingHubPassage = true;
+        if (!alreadySeen) return index;
+        continue;
+      }
+    }
+    if (alreadySeen) continue;
+    if (firstUnofferedClean === undefined) firstUnofferedClean = index;
+    if (firstSubstringMatch === undefined && preferredNeedles.length > 0) {
+      const lowered = passage.text.toLowerCase();
+      if (preferredNeedles.some((needle) => lowered.includes(needle))) {
+        firstSubstringMatch = index;
+      }
     }
   }
-  return undefined;
+  if (sawMatchingHubPassage) return undefined;
+  return firstSubstringMatch ?? firstUnofferedClean ?? firstClean;
 }
 
 function extractMatchingSheets(artifact: ExtractionArtifact, sheetFilter: string | undefined): readonly TabularSheet[] {
