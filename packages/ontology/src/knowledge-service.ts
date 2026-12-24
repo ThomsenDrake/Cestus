@@ -782,19 +782,23 @@ export class KnowledgeService {
           if (before) assertTableMapping(before, command.bindings, command.keyColumns);
           const diff = diffTabularSnapshots(before, after, command.keyColumns);
           const schemaId = dto.schema?.schemaId ?? investigationVocabulary.schemaId;
-          const cite = (row: TabularRow) => {
+          const cite = (row: TabularRow, column?: number) => {
             const snapshot = prior && before?.rows.includes(row) ? prior : current;
-            if (row.text.length > 10_000) throw new TableMappingError("A mapped row exceeds the citation limit.");
+            const target =
+              column !== undefined && row.chunks !== undefined
+                ? (row.chunks.find((chunk) => chunk.cells.some((cell) => cell.column === column)) ?? row)
+                : row;
+            if (target.text.length > 10_000) throw new TableMappingError("A mapped row exceeds the citation limit.");
             return {
               workspaceId: this.options.workspaceId,
               evidenceId: snapshot.evidenceId,
               sourceContentHash: snapshot.artifact.sourceContentHash as `sha256:${string}`,
               extractionId: snapshot.artifact.extractionId,
               extractionContentHash: snapshot.extractionContentHash,
-              locator: row.locator,
+              locator: target.locator,
               provenanceEventIds: [...snapshot.provenanceEventIds],
-              quote: row.text,
-              passageIndex: row.passageIndex
+              quote: target.text,
+              passageIndex: target.passageIndex
             };
           };
           const planned = planTableMappingProposals({

@@ -29,10 +29,28 @@ const tableLocatorFields = {
   ...tableHeaderFields,
   row: positiveInt,
   omittedColumns: z.array(positiveInt).max(1024),
-  cells: z.array(tableCellSchema).max(1024)
+  cells: z.array(tableCellSchema).max(1024),
+  chunkIndex: positiveInt.optional(),
+  chunkCount: positiveInt.optional()
 };
-const tableSpan = (locator: { columnStart: number; columnEnd: number; row: number; headerRow: number }) =>
-  locator.columnEnd >= locator.columnStart && locator.row > locator.headerRow;
+const tableSpan = (locator: {
+  columnStart: number;
+  columnEnd: number;
+  row: number;
+  headerRow: number;
+  chunkIndex?: number | undefined;
+  chunkCount?: number | undefined;
+}) => {
+  if (locator.columnEnd < locator.columnStart || locator.row <= locator.headerRow) return false;
+  if (locator.chunkIndex === undefined && locator.chunkCount === undefined) return true;
+  return (
+    locator.chunkIndex !== undefined &&
+    locator.chunkCount !== undefined &&
+    locator.chunkCount > 1 &&
+    locator.chunkIndex >= 1 &&
+    locator.chunkIndex <= locator.chunkCount
+  );
+};
 const legacyCsvLocatorSchema = z.object({ kind: z.literal("csv"), row: positiveInt, column: positiveInt }).strict();
 const rowCsvLocatorSchema = z.object({ kind: z.literal("csv"), ...tableLocatorFields }).strict().refine(tableSpan, "Table span is invalid.");
 const legacyXlsxLocatorSchema = z.object({
@@ -143,7 +161,7 @@ export type ExtractionArtifact = z.infer<typeof extractionArtifactSchema>;
 export type EvidenceLocator = z.infer<typeof evidenceLocatorSchema>;
 export type ExtractedTableHeader = z.infer<typeof tableHeaderSchema>;
 export const extractionMediaType = "application/vnd.cestus.extraction+json";
-export const localExtractorIdentity = { name: "cestus-local-extraction", version: "1.3.0" } as const;
+export const localExtractorIdentity = { name: "cestus-local-extraction", version: "1.4.0" } as const;
 export const mistralOcrParserIdentity = { name: "mistral-ocr", version: "1.0.0" } as const;
 export const mistralOcrEndpoint = "https://api.mistral.ai/v1/ocr" as const;
 export const mistralOcrModelAlias = "mistral-ocr-latest" as const;

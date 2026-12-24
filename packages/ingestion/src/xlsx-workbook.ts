@@ -1,9 +1,17 @@
 import { strFromU8, unzipSync } from "fflate";
 
+export interface XlsxSheetCell {
+  readonly row: number;
+  readonly column: number;
+  readonly text: string;
+  readonly unformattedNumeric?: boolean;
+}
+
 export interface XlsxSheetGrid {
   readonly name: string;
-  readonly cells: readonly { readonly row: number; readonly column: number; readonly text: string }[];
+  readonly cells: readonly XlsxSheetCell[];
   readonly omitted: readonly { readonly row: number; readonly column: number }[];
+  readonly date1904?: boolean;
 }
 
 const maxEntries = 200;
@@ -31,7 +39,7 @@ export function readXlsxSheets(content: Buffer): XlsxSheetGrid[] {
   const relationships = textAt(entries, "xl/_rels/workbook.xml.rels");
   if (workbook === undefined || relationships === undefined) throw new XlsxReadError("unsupported");
   const shared = sharedStrings(textAt(entries, "xl/sharedStrings.xml") ?? "");
-  const dateStyles = dateStyleIndexes(textAt(entries, "xl/styles.xml"));
+  const styleFormats = parseStyleFormats(textAt(entries, "xl/styles.xml"));
   const date1904 = /<workbookPr\b[^>]*\bdate1904="(?:1|true)"/i.test(workbook);
   const sheets = [...workbook.matchAll(/<sheet\b[^>]*\/?>/g)].map((match) => {
     const tag = match[0] ?? "";
@@ -46,7 +54,7 @@ export function readXlsxSheets(content: Buffer): XlsxSheetGrid[] {
     const sheetPath = target === undefined ? undefined : normalizeSheetPath(target);
     const xml = sheetPath === undefined ? undefined : textAt(entries, sheetPath);
     if (xml === undefined) throw new XlsxReadError("unsupported");
-    const cells: { row: number; column: number; text: string }[] = [];
+    const cells: XlsxSheetCell[] = [];
     const omitted: { row: number; column: number }[] = [];
     const open = /<c\b([^>]*?)(\/?)>/g;
     for (let match = open.exec(xml); match !== null; match = open.exec(xml)) {
@@ -65,7 +73,9 @@ export function readXlsxSheets(content: Buffer): XlsxSheetGrid[] {
       const row = Number(reference[2]);
       if (row > 100_001) throw new XlsxReadError("limit");
       const type = /(?:^|\s)t="([^"]+)"/.exec(attributes)?.[1];
-      const style = Number(/(?:^|\s)s="(\d+)"/.exec(attributes)?.[1] ?? "");
+      const styleMatch = /(?:^|\s)s="(\d+)"/.exec(attributes);
+      const hasStyle = styleMatch !== null;
+      const style = hasStyle ? Number(styleMatch[1]) : -1;
       const formula = /<f\b[^>]*\/>/.test(body) || /<f\b[^>]*>[\s\S]*?<\/f>/.test(body);
       const cached = /<v\b[^>]*>([\s\S]*?)<\/v>/.exec(body);
       const inline = /<is\b[^>]*>([\s\S]*?)<\/is>/.exec(body);
@@ -76,12 +86,24 @@ export function readXlsxSheets(content: Buffer): XlsxSheetGrid[] {
       }
       if (cached !== null || inline !== null) {
         let text = cachedText(type, cached?.[1], inline?.[1], shared);
-        if (dateStyles.has(style) && (type === undefined || type === "n")) text = excelSerialToIso(text, date1904) ?? text;
+        const isNumeric = type === undefined || type === "n";
+        let convertedDate = false;
+        if (isNumeric && hasStyle && styleFormats.dateStyles.has(style)) {
+          const iso = excelSerialToIso(text, date1904);
+          if (iso !== undefined) {
+            text = iso;
+            convertedDate = true;
+          }
+        }
         if (text.length === 0) continue;
-        cells.push({ row, column, text });
+        const unformattedNumeric =
+          isNumeric &&
+          !convertedDate &&
+          (!hasStyle || (!styleFormats.dateStyles.has(style) && !styleFormats.nonGeneralStyles.has(style)));
+        cells.push(unformattedNumeric ? { row, column, text, unformattedNumeric: true } : { row, column, text });
       }
     }
-    return { name: sheet.name, cells, omitted };
+    return { name: sheet.name, cells, omitted, date1904 };
   });
 }
 
@@ -107,24 +129,50 @@ function sharedStrings(xml: string): string[] {
 }
 
 const builtInDateFormatIds = new Set([14, 15, 16, 17, 22, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 50, 51, 52, 53, 54, 55, 56, 57, 58]);
+const nonDateHeaderGuardPattern = /(?:[%$€£]|\b(?:days|hours|minutes|seconds|months|years|duration|age|count|qty|quantity|amount|cost|fee|rate|price|total|sum|budget|usd|dollar|dollars|id|code|zip|postal|phone|fax|num|number|no|format|diff|delta|percent|pct|score|rank|index|row|line)\b)/i;
+const explicitDateHeaderPattern = /\b(?:date|dates|dob|dated|date_of_birth|birthdate)\b/i;
+const standaloneDateEventHeaderPattern = /^(?:signed|executed|effective|expir(?:es|ed|ation)|renewed|amended|terminated|booked|released|filed|received|issued)(?:\s+(?:on|at))?$/i;
 
-function dateStyleIndexes(styles: string | undefined): Set<number> {
-  const indexes = new Set<number>();
-  if (styles === undefined) return indexes;
+interface ParsedStyleFormats {
+  readonly dateStyles: Set<number>;
+  readonly nonGeneralStyles: Set<number>;
+}
+
+function parseStyleFormats(styles: string | undefined): ParsedStyleFormats {
+  const dateStyles = new Set<number>();
+  const nonGeneralStyles = new Set<number>();
+  if (styles === undefined) return { dateStyles, nonGeneralStyles };
   const custom = new Map<number, string>();
   for (const format of styles.matchAll(/<numFmt\b([^>]*)\/?>/g)) {
     const id = Number(/(?:^|\s)numFmtId="(\d+)"/.exec(format[1] ?? "")?.[1]);
     const code = /(?:^|\s)formatCode="([^"]*)"/.exec(format[1] ?? "")?.[1];
     if (Number.isInteger(id) && code !== undefined) custom.set(id, decodeXml(code));
   }
+  const baseStyleNumFmts: number[] = [];
+  const styleFormats = /<cellStyleXfs\b[^>]*>([\s\S]*?)<\/cellStyleXfs>/.exec(styles)?.[1] ?? "";
+  for (const format of styleFormats.matchAll(/<xf\b([^>]*)\/?>/g)) {
+    const id = Number(/(?:^|\s)numFmtId="(\d+)"/.exec(format[1] ?? "")?.[1] ?? "0");
+    baseStyleNumFmts.push(Number.isInteger(id) ? id : 0);
+  }
   const cellFormats = /<cellXfs\b[^>]*>([\s\S]*?)<\/cellXfs>/.exec(styles)?.[1] ?? "";
   for (const [index, format] of [...cellFormats.matchAll(/<xf\b([^>]*)\/?>/g)].entries()) {
-    const id = Number(/(?:^|\s)numFmtId="(\d+)"/.exec(format[1] ?? "")?.[1]);
+    const attrs = format[1] ?? "";
+    const numFmtIdRaw = /(?:^|\s)numFmtId="(\d+)"/.exec(attrs)?.[1];
+    const applyRaw = /(?:^|\s)applyNumberFormat="(0|1|true|false)"/i.exec(attrs)?.[1]?.toLowerCase();
+    const xfIdRaw = /(?:^|\s)xfId="(\d+)"/.exec(attrs)?.[1];
+    const explicitId = numFmtIdRaw === undefined ? undefined : Number(numFmtIdRaw);
+    const inheritedId = xfIdRaw === undefined ? undefined : baseStyleNumFmts[Number(xfIdRaw)];
+    const inheritFromBase = applyRaw === "0" || applyRaw === "false" || explicitId === undefined;
+    const id = inheritFromBase && inheritedId !== undefined ? inheritedId : (explicitId ?? 0);
     const code = custom.get(id);
     const customDate = code !== undefined && isDateFormatCode(code);
-    if (customDate || (code === undefined && builtInDateFormatIds.has(id))) indexes.add(index);
+    if (customDate || (code === undefined && builtInDateFormatIds.has(id))) {
+      dateStyles.add(index);
+    } else if (id !== 0) {
+      nonGeneralStyles.add(index);
+    }
   }
-  return indexes;
+  return { dateStyles, nonGeneralStyles };
 }
 
 function isDateFormatCode(code: string): boolean {
@@ -133,10 +181,26 @@ function isDateFormatCode(code: string): boolean {
     .replace(/\[[^\]]*\]/g, "")
     .replace(/\\./g, "")
     .replace(/\b(?:USD|CAD|JPY)\b/gi, "");
-  return /(?:yyyy|yy|dd|mmm|m\/d|d\/m)/i.test(stripped);
+  return /(?:yyyy|yy|dd|mmm|m\/d|d\/m|m-d|d-m)/i.test(stripped);
 }
 
-function excelSerialToIso(raw: string, date1904: boolean): string | undefined {
+export function isDateColumnHeader(header: string): boolean {
+  const trimmed = header.trim();
+  if (trimmed.length === 0) return false;
+  if (nonDateHeaderGuardPattern.test(trimmed)) return false;
+  return explicitDateHeaderPattern.test(trimmed) || standaloneDateEventHeaderPattern.test(trimmed);
+}
+
+export function isPlausibleHeaderInferredExcelDateSerial(raw: string, date1904: boolean): boolean {
+  if (!/^[1-9]\d*(?:\.\d+)?$/.test(raw)) return false;
+  const whole = Math.floor(Number(raw));
+  if (!Number.isSafeInteger(whole)) return false;
+  const minSerial = date1904 ? 16_802 : 18_264;
+  const maxSerial = date1904 ? 71_953 : 73_415;
+  return whole >= minSerial && whole <= maxSerial;
+}
+
+export function excelSerialToIso(raw: string, date1904: boolean): string | undefined {
   if (!/^\d+(?:\.\d+)?$/.test(raw)) return undefined;
   const whole = Math.floor(Number(raw));
   if (!Number.isSafeInteger(whole) || whole < 0 || whole > 2_958_465) return undefined;

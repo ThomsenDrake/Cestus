@@ -552,7 +552,9 @@ export async function planHelixReplayFromLedger(
 
     // Historical passages remain canonical citation targets; the workspace shows the latest completion.
     completed.sort((a, b) => a.ordinal - b.ordinal);
+    const latestCompletedJobId = completed.at(-1)?.event.payload.parseJobId;
     for (const extraction of completed) {
+      const isLatestExtraction = extraction.event.payload.parseJobId === latestCompletedJobId;
       const extractionStableKey = `extraction:${evidenceId}:${extraction.event.payload.parseJobId}`;
       const stored = checkpoint && extraction.ordinal < checkpoint.revision
         ? checkpoint.extractions.get(extractionStableKey) : undefined;
@@ -648,6 +650,7 @@ export async function planHelixReplayFromLedger(
         !hubExcludedEvidenceIds.has(evidenceId) &&
         !containsCredentialShapedEvidenceText(artifact.text);
       const artifactSafeForEmbedding =
+        isLatestExtraction &&
         embeddingProvider !== undefined &&
         embeddingRestrictions !== undefined &&
         artifact !== undefined &&

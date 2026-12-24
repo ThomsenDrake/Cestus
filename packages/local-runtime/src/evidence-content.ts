@@ -6,6 +6,7 @@ import { extractionArtifactSchema, extractionMediaType, type ExtractionArtifact 
 import { knowledgeCitationSchema, type KnowledgeCitation } from "../../ontology/src/knowledge-contracts.js";
 import type { MountedWorkspace } from "../../ingestion/src/mount-contract.js";
 import { buildEvidenceItem, buildEvidenceWorkspaceDto, type EvidenceItemDto } from "../../ingestion/src/read-api.js";
+import { isXlsxWorkbookBytes } from "../../ingestion/src/media-type.js";
 import { readXlsxSheets } from "../../ingestion/src/xlsx-workbook.js";
 import { type ActorRef, type EvidenceDerivation, type KnowledgeEvent, type KnowledgeEventOf } from "../../ontology/src/contracts.js";
 import { containsCredentialShapedEvidenceText, credentialShapedEvidenceRegions } from "../../ontology/src/evidence-service.js";
@@ -189,7 +190,7 @@ export async function readEvidenceOriginal(workspace: MountedWorkspace, actor: A
   const item = authorizeEvidence(events, evidenceId, actor);
   const bytes = await workspace.blobStore.get(item.contentHash as Hash);
   if ((item.mediaType?.startsWith("text/") || item.mediaType === "application/csv") && containsCredentialShapedEvidenceText(bytes.toString("utf8"))) throw new EvidenceContentError(403, "Original requires credential-risk review.");
-  if (item.mediaType === xlsxMediaType) {
+  if (item.mediaType === xlsxMediaType || (item.mediaType === "application/octet-stream" && isXlsxWorkbookBytes(bytes))) {
     let sheets: ReturnType<typeof readXlsxSheets>;
     try { sheets = readXlsxSheets(bytes); }
     catch { throw new EvidenceContentError(403, "Workbook original could not be screened for credential risk."); }

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { strToU8, zipSync } from "fflate";
-import { extractDocument, ExtractionFailure } from "../src/extraction.js";
+import { extractDocument, ExtractionFailure, MAX_TABLE_ROW_PASSAGE_CHARS } from "../src/extraction.js";
 import { syntheticPdf } from "./fixtures/synthetic-pdf.js";
 import { diffTabularSnapshots, tabularSheetFromArtifact } from "../../ontology/src/knowledge-table.js";
 const base = { evidenceId: "ev_test", extractionId: "parse_test", sourceContentHash: `sha256:${"a".repeat(64)}` };
@@ -193,5 +193,123 @@ describe("bounded actual local extraction", () => {
     const header = Array.from({ length: 200 }, (_, n) => `${n}-${"h".repeat(497 - String(n).length)}`).join(",");
     const content = Buffer.from(`${header}\n${Array.from({ length: 1000 }, () => "Ada").join("\n")}`);
     await expect(extractDocument({ ...base, mediaType: "text/csv", sheetLabel: "wide.csv", content })).rejects.toMatchObject({ code: "limit" });
+  });
+
+  it("decodes header-indicated Excel serial dates in 1900 and 1904 workbooks without corrupting contract numbers, zip codes, or amounts", async () => {
+    const buildWorkbook = (date1904: boolean) => Buffer.from(zipSync({
+      "xl/workbook.xml": strToU8(
+        `<?xml version="1.0"?><workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">${date1904 ? '<workbookPr date1904="1"/>' : ""}<sheets><sheet name="Agreements" sheetId="1" r:id="rId1"/></sheets></workbook>`
+      ),
+      "xl/_rels/workbook.xml.rels": strToU8(
+        `<?xml version="1.0"?><Relationships><Relationship Id="rId1" Type="worksheet" Target="worksheets/sheet1.xml"/></Relationships>`
+      ),
+      "xl/styles.xml": strToU8(
+        `<?xml version="1.0"?><styleSheet><numFmts count="1"><numFmt numFmtId="164" formatCode="USD #,##0.00"/></numFmts><cellXfs count="2"><xf numFmtId="0"/><xf numFmtId="164"/></cellXfs></styleSheet>`
+      ),
+      "xl/worksheets/sheet1.xml": strToU8(
+        `<?xml version="1.0"?><worksheet><sheetData>` +
+        `<row r="1">` +
+        `<c r="A1" t="inlineStr"><is><t>Agency</t></is></c>` +
+        `<c r="B1" t="inlineStr"><is><t>Contract Number</t></is></c>` +
+        `<c r="C1" t="inlineStr"><is><t>Zip Code</t></is></c>` +
+        `<c r="D1" t="inlineStr"><is><t>Amount</t></is></c>` +
+        `<c r="E1" t="inlineStr"><is><t>Signed Date</t></is></c>` +
+        `<c r="F1" t="inlineStr"><is><t>Effective Date</t></is></c>` +
+        `</row>` +
+        `<row r="2">` +
+        `<c r="A2" t="inlineStr"><is><t>Orange County</t></is></c>` +
+        `<c r="B2" s="0"><v>45721</v></c>` +
+        `<c r="C2" s="0"><v>32801</v></c>` +
+        `<c r="D2" s="0"><v>45721</v></c>` +
+        `<c r="E2" s="0"><v>45721</v></c>` +
+        `<c r="F2" s="1"><v>45721</v></c>` +
+        `</row>` +
+        `</sheetData></worksheet>`
+      )
+    }));
+
+    const result1900 = await extractDocument({
+      ...base,
+      mediaType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+      content: buildWorkbook(false)
+    });
+    expect(result1900.passages).toHaveLength(1);
+    expect(result1900.passages[0]!.text).toBe(
+      "Agency: Orange County\nContract Number: 45721\nZip Code: 32801\nAmount: 45721\nSigned Date: 2025-03-05\nEffective Date: 45721"
+    );
+
+    const result1904 = await extractDocument({
+      ...base,
+      mediaType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+      content: buildWorkbook(true)
+    });
+    expect(result1904.passages[0]!.text).toContain("Signed Date: 2029-03-06");
+    expect(result1904.passages[0]!.text).toContain("Contract Number: 45721");
+    expect(result1904.passages[0]!.text).toContain("Zip Code: 32801");
+  });
+
+  it("extracts valid OOXML workbooks recorded as application/octet-stream while still rejecting non-workbook zips", async () => {
+    const workbook = Buffer.from(zipSync({
+      "xl/workbook.xml": strToU8(`<?xml version="1.0"?><workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Roster" sheetId="1" r:id="rId1"/></sheets></workbook>`),
+      "xl/_rels/workbook.xml.rels": strToU8(`<?xml version="1.0"?><Relationships><Relationship Id="rId1" Type="worksheet" Target="worksheets/sheet1.xml"/></Relationships>`),
+      "xl/worksheets/sheet1.xml": strToU8(`<?xml version="1.0"?><worksheet><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Agency</t></is></c><c r="B1" t="inlineStr"><is><t>Signed Date</t></is></c></row><row r="2"><c r="A2" t="inlineStr"><is><t>Seminole County</t></is></c><c r="B2"><v>45721</v></c></row></sheetData></worksheet>`)
+    }));
+    const extracted = await extractDocument({ ...base, mediaType: "application/octet-stream", content: workbook });
+    expect(extracted.format).toBe("xlsx");
+    expect(extracted.passages).toHaveLength(1);
+    expect(extracted.passages[0]!.text).toBe("Agency: Seminole County\nSigned Date: 2025-03-05");
+
+    const plainZip = Buffer.from(zipSync({ "notes.txt": strToU8("hello") }));
+    await expect(
+      extractDocument({ ...base, mediaType: "application/octet-stream", content: plainZip })
+    ).rejects.toMatchObject({ code: "unsupported" });
+  });
+
+  it("chunks oversized spreadsheet rows cleanly at <=1200 chars while preserving verbatim cells and tabular diff compatibility", async () => {
+    const longNarrative = Array.from({ length: 180 }, (_, index) => `Detention clause segment ${index}`).join(" ");
+    const buildSheet = (status: string) => Buffer.from(zipSync({
+      "xl/workbook.xml": strToU8(`<?xml version="1.0"?><workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Notes" sheetId="1" r:id="rId1"/></sheets></workbook>`),
+      "xl/_rels/workbook.xml.rels": strToU8(`<?xml version="1.0"?><Relationships><Relationship Id="rId1" Type="worksheet" Target="worksheets/sheet1.xml"/></Relationships>`),
+      "xl/worksheets/sheet1.xml": strToU8(
+        `<?xml version="1.0"?><worksheet><sheetData>` +
+        `<row r="1"><c r="A1" t="inlineStr"><is><t>id</t></is></c><c r="B1" t="inlineStr"><is><t>status</t></is></c><c r="C1" t="inlineStr"><is><t>narrative</t></is></c></row>` +
+        `<row r="2"><c r="A2" t="inlineStr"><is><t>ROW-1</t></is></c><c r="B2" t="inlineStr"><is><t>${status}</t></is></c><c r="C2" t="inlineStr"><is><t>${longNarrative}</t></is></c></row>` +
+        `</sheetData></worksheet>`
+      )
+    }));
+
+    const beforeArtifact = await extractDocument({
+      ...base,
+      mediaType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+      content: buildSheet("active")
+    });
+    expect(beforeArtifact.passages.length).toBeGreaterThan(2);
+    for (let index = 0; index < beforeArtifact.passages.length; index += 1) {
+      const passage = beforeArtifact.passages[index]!;
+      expect(passage.text.length).toBeLessThanOrEqual(MAX_TABLE_ROW_PASSAGE_CHARS);
+      expect(passage.locator).toMatchObject({
+        kind: "xlsx",
+        sheet: "Notes",
+        row: 2,
+        chunkIndex: index + 1,
+        chunkCount: beforeArtifact.passages.length
+      });
+      if (passage.locator.kind === "xlsx" && "cells" in passage.locator) {
+        expect(passage.text).toBe(passage.locator.cells.map((cell) => `${cell.header}: ${cell.value}`).join("\n"));
+      }
+    }
+
+    const afterArtifact = await extractDocument({
+      ...base,
+      mediaType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+      content: buildSheet("renewed")
+    });
+    const beforeSheet = tabularSheetFromArtifact(beforeArtifact, "Notes", 1);
+    const afterSheet = tabularSheetFromArtifact(afterArtifact, "Notes", 1);
+    expect(beforeSheet.rows).toHaveLength(1);
+    expect(afterSheet.rows).toHaveLength(1);
+    const diff = diffTabularSnapshots(beforeSheet, afterSheet, [1]);
+    expect(diff.changed).toHaveLength(1);
+    expect(diff.changed[0]!.cells).toEqual([{ column: 2, header: "status", before: "active", after: "renewed" }]);
   });
 });

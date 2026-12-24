@@ -36,6 +36,7 @@ export interface LoopbackEmbeddingProviderOptions {
   readonly modelId: string;
   readonly dimensions: number;
   readonly maxBatchSize?: number;
+  readonly maxInputChars?: number;
   readonly timeoutMs?: number;
   readonly fetchImpl?: typeof fetch;
 }
@@ -57,11 +58,58 @@ export interface EmbeddingCacheStats {
 
 const ALLOWED_LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
 const DEFAULT_MAX_BATCH_SIZE = 32;
+export const DEFAULT_LOCAL_EMBEDDING_MAX_INPUT_CHARS = 1_200;
+const MAX_PAYLOAD_TOO_LARGE_TRUNCATION_ATTEMPTS = 6;
 const DEFAULT_TIMEOUT_MS = 30_000;
 const CACHE_KEY_HEX_PATTERN = /^[0-9a-f]{64}$/;
 const CACHE_MAGIC = Buffer.from("CEV1", "ascii");
 const CACHE_FORMAT_VERSION = 1;
 const CACHE_HEADER_BYTES = 16;
+
+class EmbeddingPayloadTooLargeError extends Error {
+  constructor() {
+    super("Local embedding endpoint returned HTTP 413.");
+    this.name = "EmbeddingPayloadTooLargeError";
+  }
+}
+
+function isHighSurrogateCodeUnit(code: number): boolean {
+  return code >= 0xd800 && code <= 0xdbff;
+}
+
+function safeUtf16SliceEnd(text: string, maxChars: number): number {
+  let end = Math.min(text.length, maxChars);
+  if (end > 1 && end < text.length && isHighSurrogateCodeUnit(text.charCodeAt(end - 1))) {
+    end -= 1;
+  }
+  return end;
+}
+
+export function truncateEmbeddingInputText(text: string, maxChars: number): string {
+  if (!Number.isSafeInteger(maxChars) || maxChars < 1) {
+    throw new HelixEmbeddingError(
+      "invalid_embedding_config",
+      "Embedding maxInputChars must be a positive safe integer."
+    );
+  }
+  if (text.length <= maxChars) {
+    return text;
+  }
+  const hardEnd = safeUtf16SliceEnd(text, maxChars);
+  const minBoundary = Math.floor(hardEnd * 0.8);
+  let cut = hardEnd;
+  for (let index = hardEnd - 1; index >= minBoundary; index -= 1) {
+    if (/\s/.test(text[index]!)) {
+      cut = index;
+      break;
+    }
+  }
+  const trimmed = text.slice(0, cut).trimEnd();
+  if (trimmed.length > 0) {
+    return trimmed;
+  }
+  return text.slice(0, hardEnd);
+}
 
 export function assertLoopbackEmbeddingUrl(rawUrl: string): URL {
   if (typeof rawUrl !== "string" || rawUrl.trim().length === 0) {
@@ -194,6 +242,7 @@ export class LoopbackHttpEmbeddingProvider implements LocalEmbeddingProvider {
   readonly modelId: string;
   readonly dimensions: number;
   readonly endpointUrl: string;
+  readonly maxInputChars: number;
   private readonly maxBatchSize: number;
   private readonly timeoutMs: number;
   private readonly fetchImpl: typeof fetch;
@@ -206,6 +255,13 @@ export class LoopbackHttpEmbeddingProvider implements LocalEmbeddingProvider {
       throw new HelixEmbeddingError(
         "invalid_embedding_config",
         "Embedding maxBatchSize must be a positive safe integer."
+      );
+    }
+    const maxInputChars = options.maxInputChars ?? DEFAULT_LOCAL_EMBEDDING_MAX_INPUT_CHARS;
+    if (!Number.isSafeInteger(maxInputChars) || maxInputChars < 1) {
+      throw new HelixEmbeddingError(
+        "invalid_embedding_config",
+        "Embedding maxInputChars must be a positive safe integer."
       );
     }
     const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
@@ -225,6 +281,7 @@ export class LoopbackHttpEmbeddingProvider implements LocalEmbeddingProvider {
     this.modelId = options.modelId.trim();
     this.dimensions = options.dimensions;
     this.endpointUrl = resolved.toString();
+    this.maxInputChars = maxInputChars;
     this.maxBatchSize = maxBatchSize;
     this.timeoutMs = timeoutMs;
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch;
@@ -234,13 +291,61 @@ export class LoopbackHttpEmbeddingProvider implements LocalEmbeddingProvider {
     if (texts.length === 0) {
       return Object.freeze([]);
     }
+    const boundedTexts = texts.map((text) => truncateEmbeddingInputText(text, this.maxInputChars));
     const allVectors: Float32Array[] = [];
-    for (let offset = 0; offset < texts.length; offset += this.maxBatchSize) {
-      const chunk = texts.slice(offset, offset + this.maxBatchSize);
-      const chunkVectors = await this.embedSingleChunk(chunk);
+    for (let offset = 0; offset < boundedTexts.length; offset += this.maxBatchSize) {
+      const chunk = boundedTexts.slice(offset, offset + this.maxBatchSize);
+      const chunkVectors = await this.embedChunkWithPayloadFallback(chunk);
       allVectors.push(...chunkVectors);
     }
     return Object.freeze(allVectors);
+  }
+
+  private async embedChunkWithPayloadFallback(chunk: readonly string[]): Promise<readonly Float32Array[]> {
+    try {
+      return await this.embedSingleChunk(chunk);
+    } catch (error) {
+      if (!(error instanceof EmbeddingPayloadTooLargeError)) {
+        throw error;
+      }
+      if (chunk.length > 1) {
+        const midpoint = Math.floor(chunk.length / 2);
+        const left = await this.embedChunkWithPayloadFallback(chunk.slice(0, midpoint));
+        const right = await this.embedChunkWithPayloadFallback(chunk.slice(midpoint));
+        return Object.freeze([...left, ...right]);
+      }
+      return await this.embedSingleItemWithProgressiveTruncation(chunk[0]!);
+    }
+  }
+
+  private async embedSingleItemWithProgressiveTruncation(initialText: string): Promise<readonly Float32Array[]> {
+    let current = initialText;
+    for (let attempt = 0; attempt < MAX_PAYLOAD_TOO_LARGE_TRUNCATION_ATTEMPTS; attempt += 1) {
+      const nextLimit = Math.floor(current.length * 0.5);
+      if (nextLimit < 1 || nextLimit >= current.length) {
+        break;
+      }
+      let shrunk = truncateEmbeddingInputText(current, nextLimit);
+      if (shrunk.length >= current.length) {
+        const hardEnd = safeUtf16SliceEnd(current, nextLimit);
+        shrunk = hardEnd < current.length && hardEnd > 0 ? current.slice(0, hardEnd) : "";
+      }
+      if (shrunk.length === 0 || shrunk.length >= current.length) {
+        break;
+      }
+      current = shrunk;
+      try {
+        return await this.embedSingleChunk([current]);
+      } catch (error) {
+        if (!(error instanceof EmbeddingPayloadTooLargeError)) {
+          throw error;
+        }
+      }
+    }
+    throw new HelixEmbeddingError(
+      "embedding_endpoint_error",
+      "Local embedding endpoint returned HTTP 413 after bounded progressive truncation fallback."
+    );
   }
 
   private async embedSingleChunk(chunk: readonly string[]): Promise<readonly Float32Array[]> {
@@ -284,6 +389,9 @@ export class LoopbackHttpEmbeddingProvider implements LocalEmbeddingProvider {
 
       if (!response.ok) {
         await cancelResponseBodyQuietly(response);
+        if (response.status === 413) {
+          throw new EmbeddingPayloadTooLargeError();
+        }
         throw new HelixEmbeddingError(
           "embedding_endpoint_error",
           `Local embedding endpoint returned HTTP ${response.status}.`
@@ -403,12 +511,14 @@ export function resolveLocalEmbeddingProviderFromEnv(
     DEFAULT_LOCAL_EMBEDDING_DIMENSIONS;
   const timeoutMs = parseOptionalPositiveIntEnv(env, "CESTUS_EMBEDDINGS_TIMEOUT_MS");
   const maxBatchSize = parseOptionalPositiveIntEnv(env, "CESTUS_EMBEDDINGS_BATCH_SIZE");
+  const maxInputChars = parseOptionalPositiveIntEnv(env, "CESTUS_EMBEDDINGS_MAX_INPUT_CHARS");
   return createLoopbackEmbeddingProvider({
     baseUrl,
     modelId,
     dimensions,
     ...(timeoutMs === undefined ? {} : { timeoutMs }),
     ...(maxBatchSize === undefined ? {} : { maxBatchSize }),
+    ...(maxInputChars === undefined ? {} : { maxInputChars }),
     ...(fetchImpl === undefined ? {} : { fetchImpl })
   });
 }

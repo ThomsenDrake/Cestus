@@ -79,7 +79,7 @@ describe("approved Mistral OCR", () => {
     const { workspace, runtime, client } = await imported("scan.pdf", syntheticPdf([{ imageOnly: true }]));
     await runtime.runParseJobs({});
     const local = [...buildIngestionProjection(await workspace.ledger.readAll()).parseJobs.values()][0]!;
-    expect(local.parser).toMatchObject({ name: "cestus-local-extraction", version: "1.3.0" });
+    expect(local.parser).toMatchObject({ name: "cestus-local-extraction", version: "1.4.0" });
     expect(local.coverageStatus).toBe("partial");
     const evidence = buildIngestionProjection(await workspace.ledger.readAll()).evidenceById.get(local.evidenceId)!;
     const approved = await runtime.approveMistralOcr({ evidenceId: evidence.evidenceId, contentHash: evidence.contentHash, approvedBy: actor.id, regionRetention: disclosure });
