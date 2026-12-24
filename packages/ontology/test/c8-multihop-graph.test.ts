@@ -3052,6 +3052,9 @@ describe("C8 Devin Review regression coverage", () => {
       { header: "Contract Number", value: "2026-234" },
       { header: "Agreement ID", value: "j-b18-m-039" },
       { header: "IGSA", value: "igsa-25-45721" },
+      { header: "Contract Number", value: "ＰＯ－２０２５－４４１" },
+      { header: "MOA", value: "Ｌｉｎｋ" },
+      { header: "Vendor", value: "Ｎ／Ａ" },
       { header: "Vendor", value: "Active Logistics LLC" },
       { header: "Agency", value: "Link Transit Authority" },
       { header: "Facility", value: "North Annex" }
@@ -3062,9 +3065,11 @@ describe("C8 Devin Review regression coverage", () => {
       "hub:contract:2026-234",
       "hub:contract:igsa-25-45721",
       "hub:contract:j-b18-m-039",
+      "hub:contract:po-2025-441",
       "hub:facility:north annex",
       "hub:vendor:active logistics llc"
     ]);
+    expect(extractIdentifierHubsFromText("Contract Number: 2025 | Signed Date: 2025-02-01")).toEqual([]);
   });
 
   it("skips single-doc nationwide agency hubs before endpoint hydration and prevents contract hub starvation in findAdvisoryConflictSeeds", async () => {
@@ -3175,5 +3180,87 @@ describe("C8 Devin Review regression coverage", () => {
     expect(agencyOnly.seeds).toEqual([]);
     expect(totalEndpointHydrationCalls).toBe(0);
     expect(passagePointHydrations).toBe(0);
+  });
+
+  it("prevents bare 4-digit contract years from creating hubs or false conflicts and bumps HELIX_IDENTIFIER_HUBS_VERSION to reject stale pre-pruning indexes", async () => {
+    expect(HELIX_IDENTIFIER_HUBS_VERSION).toBeGreaterThanOrEqual(3);
+    const ledger = new InMemoryEventLedger();
+    const { blobStore, derivativeStore } = makeStores("cestus-c8-year-version-");
+    const transport = new InMemoryHelixGraphTransport();
+
+    await seedSchemaAndAgency(ledger, "src_yr_a", "agency_yr_a", "Year County A", true);
+    await seedSchemaAndAgency(ledger, "src_yr_b", "agency_yr_b", "Year County B", false);
+
+    await ingestCsvDoc({
+      ledger,
+      blobStore,
+      derivativeStore,
+      sourceCollectionId: "src_yr_a",
+      evidenceId: "ev_yr_a",
+      headers: ["Contract Number", "MOA", "Signed Date"],
+      rows: [["2025", "Link Pending", "2025-01-10"]]
+    });
+    await ingestCsvDoc({
+      ledger,
+      blobStore,
+      derivativeStore,
+      sourceCollectionId: "src_yr_b",
+      evidenceId: "ev_yr_b",
+      headers: ["Contract Number", "MOA", "Signed Date"],
+      rows: [["2025", "Link Pending", "2025-08-20"]]
+    });
+
+    await rebuildHelixFromLedger({
+      transport,
+      databaseName: workspaceId,
+      events: await ledger.readAll(),
+      blobStore,
+      derivativeStore
+    });
+
+    const writer = createCestusHelixWriter(transport, workspaceId);
+    const hubs = await writer.findNodesByLabel(identifierHubLabel);
+    expect(hubs.some((node) => node.stableKey === "hub:contract:2025")).toBe(false);
+    expect(hubs.some((node) => node.stableKey === "hub:contract:link-pending")).toBe(false);
+
+    const scope = makeScope({
+      client: transport,
+      databaseName: workspaceId,
+      ledger,
+      blobStore,
+      derivativeStore
+    });
+    const yearSeeds = await findAdvisoryConflictSeeds(scope, { hubKinds: ["contract"] });
+    expect(yearSeeds.seeds).toEqual([]);
+
+    const projectionMarkers = await writer.findNodesByLabel(investigativeProjectionLabel);
+    expect(projectionMarkers[0]?.properties.identifierHubsVersion).toBe(HELIX_IDENTIFIER_HUBS_VERSION);
+
+    const staleTransport = new InMemoryHelixGraphTransport();
+    const staleEvents = await ledger.readAll();
+    const staleWriter = createCestusHelixWriter(staleTransport, workspaceId);
+    await staleWriter.appendNode({
+      label: investigativeProjectionLabel,
+      stableKey: investigativeProjectionKey,
+      provenance: { sourceId: workspaceId, sourceEventId: staleEvents[0]!.id, authorityId: staleEvents[0]!.id },
+      properties: { identifierHubsVersion: 2 }
+    });
+    const staleWm = ledgerWatermarkFromEvents(staleEvents);
+    await staleWriter.appendWatermark({
+      revision: staleWm.revision,
+      lastAuthorityId: staleWm.lastEventId,
+      logDigest: staleWm.logDigest,
+      provenance: { sourceId: workspaceId, sourceEventId: staleWm.lastEventId, authorityId: staleWm.lastEventId }
+    });
+    const staleScope = makeScope({
+      client: staleTransport,
+      databaseName: workspaceId,
+      ledger,
+      blobStore,
+      derivativeStore
+    });
+    await expect(findAdvisoryConflictSeeds(staleScope, { hubKinds: ["contract"] })).rejects.toThrow(
+      /identifier hubs require an explicit ledger rebuild/i
+    );
   });
 });

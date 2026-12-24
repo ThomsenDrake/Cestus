@@ -1263,7 +1263,7 @@ function applyReportRepair(
       ...(withheldEvidenceIds ?? [])
     ]);
     const citedValidBefore = verifiedCitedNonWithheldEvidenceIds(
-      repairsPassageCitations ? checked.output.passageCitations : first.json.passageCitations,
+      first.json.passageCitations,
       corpus,
       requestedSet,
       withheldSet

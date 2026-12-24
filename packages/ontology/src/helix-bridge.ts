@@ -13,7 +13,7 @@ import { partialDateSchema } from "./knowledge-dates.js";
 export const investigativeBridgeLabel = "InvestigativeBridge";
 export const investigativeProjectionLabel = "InvestigativeProjection";
 export const investigativeProjectionKey = "investigative:v4";
-export const HELIX_IDENTIFIER_HUBS_VERSION = 2;
+export const HELIX_IDENTIFIER_HUBS_VERSION = 3;
 export const identifierHubLabel = "IdentifierHub";
 export const linkedToHubEdgeLabel = "LINKED_TO_HUB";
 export const identifierHubAuthorityId = "derived:identifier-hub";
@@ -227,20 +227,22 @@ export function hubKindForPredicate(
   return undefined;
 }
 
-function isNonIdentifierHubValue(trimmed: string): boolean {
+function isNonIdentifierHubValue(raw: string): boolean {
+  const normalized = raw.normalize("NFKC").trim();
   return (
-    PLACEHOLDER_VALUE_PATTERN.test(trimmed) ||
-    BARE_URL_OR_URI_PATTERN.test(trimmed) ||
-    EMAIL_VALUE_PATTERN.test(trimmed)
+    PLACEHOLDER_VALUE_PATTERN.test(normalized) ||
+    BARE_URL_OR_URI_PATTERN.test(normalized) ||
+    EMAIL_VALUE_PATTERN.test(normalized)
   );
 }
 
 function isValidContractTableCellValue(value: string): boolean {
+  const normalized = value.normalize("NFKC").trim().replace(/[‐‑‒–—−]/gu, "-");
   return (
-    HAS_DIGIT_PATTERN.test(value) &&
-    !ISO_DATE_STRICT_PATTERN.test(value) &&
-    !FOUR_DIGIT_YEAR_PATTERN.test(value) &&
-    !CURRENCY_PREFIXED_VALUE_PATTERN.test(value)
+    HAS_DIGIT_PATTERN.test(normalized) &&
+    !ISO_DATE_STRICT_PATTERN.test(normalized) &&
+    !FOUR_DIGIT_YEAR_PATTERN.test(normalized) &&
+    !CURRENCY_PREFIXED_VALUE_PATTERN.test(normalized)
   );
 }
 
@@ -429,7 +431,12 @@ export function extractIdentifierHubsFromText(text: string): readonly ExtractedI
   }
   for (const match of text.matchAll(TEXT_CONTRACT_LABELED_PATTERN)) {
     const token = match[1];
-    if (token !== undefined && HAS_DIGIT_PATTERN.test(token) && !ISO_DATE_STRICT_PATTERN.test(token)) {
+    if (
+      token !== undefined &&
+      HAS_DIGIT_PATTERN.test(token) &&
+      !ISO_DATE_STRICT_PATTERN.test(token) &&
+      !FOUR_DIGIT_YEAR_PATTERN.test(token)
+    ) {
       appendExtractedHub(collected, "contract", token);
     }
   }

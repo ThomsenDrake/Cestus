@@ -278,6 +278,9 @@ describe("queued local extraction through ingestion runtime", () => {
     );
     const third = await runtime.reparseWorkbooks({ sourceCollectionId: "src_wb" });
     expect(third.ok).toBe(true);
+    if (!third.ok) throw new Error("Expected corrupt workbook reparse call to return ok");
+    expect(third.upgradedEvidenceIds).toEqual([]);
+    expect(third.failedEvidenceIds).toEqual(["ev_a_corrupt_xlsx"]);
     const afterCorrupt = buildIngestionProjection(await workspace.ledger.readAll());
     const failedCorruptJob = [...afterCorrupt.parseJobs.values()].find(
       (job) => job.evidenceId === "ev_a_corrupt_xlsx" && job.parser.version === "1.4.0"
@@ -329,7 +332,7 @@ describe("queued local extraction through ingestion runtime", () => {
       coreVersion: "0.1.0",
       packVersions: { core: "0.1.0" }
     };
-    const seedPdf = async (evidenceId: string, text: string) => {
+    const seedPdf = async (evidenceId: string, text: string, sizeBytesOverride?: number) => {
       const blob = await workspace.blobStore.put(syntheticPdf([text]));
       await workspace.ledger.append({
         type: "evidence.ingested",
@@ -341,7 +344,7 @@ describe("queued local extraction through ingestion runtime", () => {
           source: { kind: "file", label: `${evidenceId}.pdf` },
           contentHash: blob.contentHash,
           mediaType: "application/pdf",
-          sizeBytes: blob.sizeBytes
+          sizeBytes: sizeBytesOverride ?? blob.sizeBytes
         }
       });
       await workspace.ledger.append({
@@ -360,7 +363,8 @@ describe("queued local extraction through ingestion runtime", () => {
       return blob;
     };
 
-    const legacyLimitBlob = await seedPdf("ev_pdf_legacy_limit", "Legacy 32 MiB limit failure PDF");
+    const legacyLimitBlob = await seedPdf("ev_pdf_legacy_limit", "Legacy 32 MiB limit failure PDF", 35 * 1024 * 1024);
+    await seedPdf("ev_pdf_legacy_pagelimit", "Legacy 20 MiB 501-page PDF", 20 * 1024 * 1024);
     const olderVersionBlob = await seedPdf("ev_pdf_older_version", "Older extractor version PDF");
     await seedPdf("ev_pdf_current_corrupt", "Current extractor non-retryable failure PDF");
     const currentOkBlob = await seedPdf("ev_pdf_current_ok", "Already current PDF");
@@ -390,6 +394,32 @@ describe("queued local extraction through ingestion runtime", () => {
         evidenceId: legacyLimitJob.evidenceId,
         lane: "local",
         parser: legacyLimitJob.parser,
+        failedAt: "2026-08-05T12:01:00.000Z",
+        message: "Document exceeds local extraction limits (32 MiB input or table passages, 8 MiB text, 500 PDF pages, 100000 passages or spreadsheet rows).",
+        retryable: false
+      }
+    });
+
+    const legacyPageLimitJob = {
+      parseJobId: "parse_imp_pdfs_extraction_v2_legacy_pagelimit",
+      sourceCollectionId: "src_pdfs",
+      importBatchId: "imp_pdfs",
+      evidenceId: "ev_pdf_legacy_pagelimit",
+      parser: { name: "cestus-local-extraction", version: "1.4.0" }
+    };
+    const legacyPageLimitCreated = await parser.createLocalParseJob(legacyPageLimitJob);
+    await workspace.ledger.append({
+      type: "ingestion.parse.failed",
+      version: 1,
+      streamId: legacyPageLimitCreated.streamId,
+      context: { ...context, causationId: legacyPageLimitCreated.id },
+      payload: {
+        parseJobId: legacyPageLimitJob.parseJobId,
+        sourceCollectionId: legacyPageLimitJob.sourceCollectionId,
+        importBatchId: legacyPageLimitJob.importBatchId,
+        evidenceId: legacyPageLimitJob.evidenceId,
+        lane: "local",
+        parser: legacyPageLimitJob.parser,
         failedAt: "2026-08-05T12:01:00.000Z",
         message: "Document exceeds local extraction limits (32 MiB input or table passages, 8 MiB text, 500 PDF pages, 100000 passages or spreadsheet rows).",
         retryable: false
@@ -490,10 +520,12 @@ describe("queued local extraction through ingestion runtime", () => {
     expect(pdfRun.ok).toBe(true);
     if (!pdfRun.ok) throw new Error("Expected PDF reparse to succeed");
     expect(pdfRun.upgradedEvidenceIds).toEqual(["ev_pdf_legacy_limit", "ev_pdf_older_version"]);
+    expect(pdfRun.failedEvidenceIds).toEqual([]);
     expect(pdfRun.skippedEvidenceIds).toEqual([
       "ev_pdf_current_corrupt",
       "ev_pdf_current_limit",
       "ev_pdf_current_ok",
+      "ev_pdf_legacy_pagelimit",
       "ev_pdf_mistral_ocr",
       "ev_pdf_quarantined",
       "ev_pdf_tombstoned"
@@ -532,11 +564,13 @@ describe("queued local extraction through ingestion runtime", () => {
     expect(secondPdfRun).toMatchObject({
       ok: true,
       upgradedEvidenceIds: [],
+      failedEvidenceIds: [],
       skippedEvidenceIds: [
         "ev_pdf_current_corrupt",
         "ev_pdf_current_limit",
         "ev_pdf_current_ok",
         "ev_pdf_legacy_limit",
+        "ev_pdf_legacy_pagelimit",
         "ev_pdf_mistral_ocr",
         "ev_pdf_older_version",
         "ev_pdf_quarantined",

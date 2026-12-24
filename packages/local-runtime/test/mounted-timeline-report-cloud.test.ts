@@ -2440,5 +2440,47 @@ describe("mounted timeline-builder and report-builder cloud + cold-start workflo
     });
     expect(unsafeRes?.status, unsafeRes?.body).toBe(409);
     expect(secretOverCapCount).toBe(1);
+
+    fixture.advanceClock(360_000);
+    let jointDropCount = 0;
+    vi.stubGlobal("fetch", vi.fn(async () => {
+      jointDropCount += 1;
+      fixture.advanceClock(1_000);
+      const reply = jointDropCount === 1
+        ? {
+            ...baseReply,
+            reportPacketId: "packet_joint_drop_01",
+            includedEvidenceIds: [...nonWithheldIds.slice(0, 19), "ev_out_of_scope_999"],
+            passageCitations: oversized35
+          }
+        : {
+            repairs: [],
+            includedEvidenceIds: nonWithheldIds.slice(1, 19),
+            passageCitations: grounded19.slice(1)
+          };
+      return new Response(JSON.stringify({
+        choices: [{ message: { role: "assistant", content: JSON.stringify(reply) } }],
+        usage: { prompt_tokens: 300, completion_tokens: 150 }
+      }), { status: 200 });
+    }));
+
+    await fixture.createTask("task_rb_joint_drop", "Fail closed when joint repair drops cited included source");
+    const jointDropRes = await handleAgentHttpRoute({
+      request: {
+        method: "POST",
+        url: "/api/agent/tasks/task_rb_joint_drop/sourced-investigation",
+        body: JSON.stringify({
+          runId: "run_rb_joint_drop",
+          runType: "report-builder",
+          evidenceIds: fixture.selectedEvidenceIds
+        })
+      },
+      handle: fixture.handle,
+      actor: fixture.operator,
+      now: fixture.now,
+      supervision: fixture.supervision
+    });
+    expect(jointDropRes?.status, jointDropRes?.body).toBe(409);
+    expect(jointDropCount).toBe(2);
   }, 30_000);
 });
