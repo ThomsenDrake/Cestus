@@ -16,8 +16,20 @@ import {
   residentStatutoryReview,
   specialistOutputCrossContaminated,
   verifyCorpusClaims,
+  type CorpusPassage,
+  type CorpusPassagesPayload,
   type CorpusReadBinding
 } from "./investigative-specialist-tools.js";
+import {
+  parseMaxFollowUpTurns,
+  type InvestigativeFollowUpPassage,
+  type InvestigativeMultiTurnTelemetry
+} from "./investigative-multiturn-contracts.js";
+import {
+  followUpPassageToCorpusPassage,
+  runInvestigativeMultiTurnLoop,
+  type InvestigativeMultiTurnQueryExecutor
+} from "./investigative-multiturn-loop.js";
 import { investigationHarnessReadTool } from "./investigation-harness.js";
 import type { PromptArtifactEnvelope } from "./prompt-artifacts.js";
 import type { ProductionSpecialistRepairIssue } from "./production-specialist-prompts.js";
@@ -44,6 +56,16 @@ import type { MountedSpecialistHandoffAuthorityWitness } from "./specialist-hand
 import type { SpecialistHandoffReadback } from "./specialist-handoff-projection.js";
 import { taskOrchestrationStreamId } from "./task-orchestrator-events.js";
 
+export interface InvestigationPlannerMultiTurnLimits {
+  readonly maxCumulativePassages?: number | undefined;
+  readonly maxCumulativeBytes?: number | undefined;
+  readonly wallClockBudgetMs?: number | undefined;
+  readonly nowMs?: (() => number) | undefined;
+  readonly allowedEvidenceIds?: ReadonlySet<string> | undefined;
+  readonly withheldEvidenceIds?: ReadonlySet<string> | undefined;
+  readonly isWithheldPassage?: ((text: string) => boolean) | undefined;
+}
+
 export interface RunInvestigationPlannerWorkflowInput extends SpecialistRunnerBaseInput {
   readonly investigationId?: string;
   /** Exact mounted artifact capability for durable handoff dependencies and outputs. */
@@ -53,6 +75,9 @@ export interface RunInvestigationPlannerWorkflowInput extends SpecialistRunnerBa
   readonly mountedCorpusRead?: Omit<CorpusReadBinding, "hits">;
   /** False when a failed run cannot be retried on the same task, as in the mounted runtime. */
   readonly retryableFailures?: boolean;
+  readonly maxFollowUpTurns?: number | undefined;
+  readonly multiTurnQueryExecutor?: InvestigativeMultiTurnQueryExecutor | undefined;
+  readonly multiTurnLimits?: InvestigationPlannerMultiTurnLimits | undefined;
 }
 
 export interface InvestigationPlannerWorkflowDiagnostic {
@@ -70,6 +95,7 @@ export interface RunInvestigationPlannerWorkflowResult {
   readonly eventIds: readonly string[];
   /** Present only after the authority-bound V2 lifecycle has replayed completely. */
   readonly readback?: SpecialistHandoffReadback | undefined;
+  readonly multiTurn?: InvestigativeMultiTurnTelemetry | undefined;
 }
 
 export async function runInvestigationPlannerWorkflow(
@@ -140,6 +166,7 @@ export async function runInvestigationPlannerWorkflow(
   }
 
   const invocationId = `inv_${input.runId}_investigation_planner`;
+  const maxFollowUpTurns = parseMaxFollowUpTurns(input.maxFollowUpTurns);
   const corpus = corpusPassagesFromPacks(prepared.promptArtifact.resolvedContextPacks ?? []);
   if (corpus === undefined) {
     return blockedHandoff(input, "Corpus passages must be bound to the planner prompt before planning.", prepared.contextPackRefs);
@@ -147,44 +174,111 @@ export async function runInvestigationPlannerWorkflow(
   if (corpus.status === "unbound" && input.mountedCorpusRead === undefined) {
     return blockedHandoff(input, "A local corpus reader is required before planning.");
   }
-  const corpusRead = corpus.status === "bound"
-    ? { harnessToolId: input.mountedCorpusRead?.harnessToolId ?? investigationHarnessReadTool.toolId, helixReportHitCount: corpus.passages.length }
+  if (maxFollowUpTurns >= 1 && (input.multiTurnQueryExecutor === undefined || input.providerTransferApproval !== undefined)) {
+    return blockedHandoff(
+      input,
+      "Multi-turn investigation planning requires a read-only local query executor and cannot run under single-prompt byte-transfer approval.",
+      prepared.contextPackRefs
+    );
+  }
+
+  let outputText: string;
+  let followUpPassages: readonly InvestigativeFollowUpPassage[] = [];
+  let multiTurnTelemetry: InvestigativeMultiTurnTelemetry | undefined;
+  let repairSourcePrompt: PromptArtifactEnvelope = prepared.promptArtifact;
+  let repairBaseInvocationId = invocationId;
+  const invocationEventIds: string[] = [];
+
+  const persistDerivedPrompt = async (promptArtifact: PromptArtifactEnvelope): Promise<void> => {
+    if (materialStore !== handoffStore) await persistRepairPrompt(materialStore, promptArtifact);
+    await persistRepairPrompt(handoffStore, promptArtifact);
+  };
+
+  if (maxFollowUpTurns === 0) {
+    const firstInvocation = await invokeSpecialistModel(input, prepared, invocationId);
+    outputText = firstInvocation.outputText;
+    invocationEventIds.push(...firstInvocation.eventIds);
+  } else {
+    const loopResult = await runInvestigativeMultiTurnLoop({
+      runnerInput: input,
+      prepared,
+      invocationId,
+      maxFollowUpTurns,
+      initialPassages: corpus.status === "bound" ? corpus.passages : [],
+      queryExecutor: input.multiTurnQueryExecutor!,
+      persistPrompt: persistDerivedPrompt,
+      ...(input.multiTurnLimits?.allowedEvidenceIds === undefined ? {} : { allowedEvidenceIds: input.multiTurnLimits.allowedEvidenceIds }),
+      ...(input.multiTurnLimits?.withheldEvidenceIds === undefined ? {} : { withheldEvidenceIds: input.multiTurnLimits.withheldEvidenceIds }),
+      ...(input.multiTurnLimits?.isWithheldPassage === undefined ? {} : { isWithheldPassage: input.multiTurnLimits.isWithheldPassage }),
+      ...(input.multiTurnLimits?.maxCumulativePassages === undefined ? {} : { maxCumulativePassages: input.multiTurnLimits.maxCumulativePassages }),
+      ...(input.multiTurnLimits?.maxCumulativeBytes === undefined ? {} : { maxCumulativeBytes: input.multiTurnLimits.maxCumulativeBytes }),
+      ...(input.multiTurnLimits?.wallClockBudgetMs === undefined ? {} : { wallClockBudgetMs: input.multiTurnLimits.wallClockBudgetMs }),
+      ...(input.multiTurnLimits?.nowMs === undefined ? {} : { nowMs: input.multiTurnLimits.nowMs })
+    });
+    invocationEventIds.push(...loopResult.eventIds);
+    multiTurnTelemetry = loopResult.telemetry;
+    if (loopResult.kind === "cancelled") {
+      return withMultiTurnTelemetry(
+        blockedHandoff(input, loopResult.reason, prepared.contextPackRefs),
+        multiTurnTelemetry
+      );
+    }
+    if (loopResult.kind === "invalid-envelope") {
+      return withMultiTurnTelemetry(
+        await failedModelOutputResult(input, prepared, handoffStore, sourceEventIds, invocationEventIds),
+        multiTurnTelemetry
+      );
+    }
+    outputText = loopResult.outputText;
+    followUpPassages = loopResult.followUpPassages;
+    repairSourcePrompt = loopResult.finalPromptArtifact;
+    repairBaseInvocationId = loopResult.finalInvocationId;
+  }
+
+  const effectiveCorpus = mergePlannerCorpusPassages(corpus, followUpPassages);
+  const corpusRead = effectiveCorpus.status === "bound"
+    ? { harnessToolId: input.mountedCorpusRead?.harnessToolId ?? investigationHarnessReadTool.toolId, helixReportHitCount: effectiveCorpus.passages.length }
     : input.mountedCorpusRead!;
-  const firstInvocation = await invokeSpecialistModel(input, prepared, invocationId);
-  const claimsRequired = corpus.status === "bound" && corpus.passages.length > 0;
-  const first = checkPlannerModelOutput(firstInvocation.outputText, claimsRequired);
+  const claimsRequired = effectiveCorpus.status === "bound" && effectiveCorpus.passages.length > 0;
+  const first = checkPlannerModelOutput(outputText, claimsRequired);
   let checked = first;
-  const invocationEventIds = [...firstInvocation.eventIds];
   if (first.kind === "repairable" && input.providerTransferApproval === undefined) {
     const repair = await invokeSpecialistModelRepairTurn(
       input,
       prepared,
-      `${invocationId}_repair`,
+      `${repairBaseInvocationId}_repair`,
       first.issues,
-      async (promptArtifact) => {
-        if (materialStore !== handoffStore) await persistRepairPrompt(materialStore, promptArtifact);
-        await persistRepairPrompt(handoffStore, promptArtifact);
-      }
+      persistDerivedPrompt,
+      repairSourcePrompt
     );
     invocationEventIds.push(...repair.eventIds);
     checked = applyPlannerRepair(first, repair.outputText, claimsRequired);
   }
   const invocation = { eventIds: Object.freeze([...invocationEventIds]) };
   if (checked.kind !== "valid") {
-    return await failedModelOutputResult(input, prepared, handoffStore, sourceEventIds, invocation.eventIds);
+    return withMultiTurnTelemetry(
+      await failedModelOutputResult(input, prepared, handoffStore, sourceEventIds, invocation.eventIds),
+      multiTurnTelemetry
+    );
   }
   const output = checked.output;
-  if (!investigationPlannerReferencesAreExact(input, prepared, output)) {
-    return await failedPlannerReferenceResult(input, prepared, invocation.eventIds);
+  if (!investigationPlannerReferencesAreExact(input, prepared, output, followUpPassages)) {
+    return withMultiTurnTelemetry(
+      await failedPlannerReferenceResult(input, prepared, invocation.eventIds),
+      multiTurnTelemetry
+    );
   }
   const resolvedPacks = prepared.promptArtifact.resolvedContextPacks ?? [];
   if (specialistOutputCrossContaminated(jurisdictionPackName(resolvedPacks), output)) {
-    return await failedPlannerReferenceResult(input, prepared, invocation.eventIds);
+    return withMultiTurnTelemetry(
+      await failedPlannerReferenceResult(input, prepared, invocation.eventIds),
+      multiTurnTelemetry
+    );
   }
-  const verifiedClaims = verifyCorpusClaims(output.claims, corpus);
+  const verifiedClaims = verifyCorpusClaims(output.claims, effectiveCorpus);
   const claims = verifiedClaims.claims;
   const claimAudit = {
-    offeredPassageCount: corpus.status === "bound" ? corpus.passages.length : 0,
+    offeredPassageCount: effectiveCorpus.status === "bound" ? effectiveCorpus.passages.length : 0,
     citedClaimCount: claims.length,
     droppedClaimCount: verifiedClaims.droppedClaimCount
   };
@@ -234,6 +328,7 @@ export async function runInvestigationPlannerWorkflow(
     ...(output.contentHashRefs.length === 0 ? {} : { contentHashRefs: [...output.contentHashRefs] }),
     ...(claims.length === 0 ? {} : { claims: claims.map((claim) => ({ ...claim })) }),
     ...(claimAudit.offeredPassageCount === 0 && claimAudit.droppedClaimCount === 0 ? {} : { claimAudit }),
+    ...(multiTurnTelemetry === undefined ? {} : { multiTurn: multiTurnTelemetry }),
     corpusRead: { harnessToolId: corpusRead.harnessToolId, helixReportHitCount: corpusRead.helixReportHitCount },
     sourceEventIds: [...sourceEventIds],
     contextPackRefs: prepared.contextPackRefs,
@@ -332,7 +427,37 @@ export async function runInvestigationPlannerWorkflow(
     sourceEventIds,
     relatedEventIds: [...invocation.eventIds]
   });
-  return await recordDurableHandoff({ input, handoffStore, material, eventIds: invocation.eventIds });
+  return withMultiTurnTelemetry(
+    await recordDurableHandoff({ input, handoffStore, material, eventIds: invocation.eventIds }),
+    multiTurnTelemetry
+  );
+}
+
+function withMultiTurnTelemetry(
+  result: RunInvestigationPlannerWorkflowResult,
+  multiTurn: InvestigativeMultiTurnTelemetry | undefined
+): RunInvestigationPlannerWorkflowResult {
+  if (multiTurn === undefined) return result;
+  return Object.freeze({ ...result, multiTurn });
+}
+
+function mergePlannerCorpusPassages(
+  base: CorpusPassagesPayload,
+  followUpPassages: readonly InvestigativeFollowUpPassage[]
+): CorpusPassagesPayload {
+  if (followUpPassages.length === 0) return base;
+  const seen = new Set(base.passages.map((passage) => passage.passageId));
+  const merged: CorpusPassage[] = [...base.passages];
+  for (const followUp of followUpPassages) {
+    if (seen.has(followUp.passageId)) continue;
+    seen.add(followUp.passageId);
+    merged.push(followUpPassageToCorpusPassage(followUp));
+  }
+  return {
+    ...base,
+    status: "bound",
+    passages: merged
+  };
 }
 
 async function hasAuthoritativeInvestigationPlannerAttempt(
@@ -963,12 +1088,19 @@ async function persistRepairPrompt(store: SpecialistHandoffManifestStore, prompt
 function investigationPlannerReferencesAreExact(
   input: RunInvestigationPlannerWorkflowInput,
   prepared: PreparedSpecialistRun,
-  output: PlannerModelOutput
+  output: PlannerModelOutput,
+  followUpPassages: readonly InvestigativeFollowUpPassage[] = []
 ): boolean {
   const resolved = prepared.promptArtifact.resolvedContextPacks ?? [];
   const contextRefs = new Set<string>([input.taskId, input.investigationId ?? ""]);
   for (const pack of resolved) collectContextStrings(pack.payload, contextRefs);
-  const evidenceRefs = contextFieldValues(resolved, "evidence-summary.v1", "evidenceId");
+  const evidenceRefs = new Set(contextFieldValues(resolved, "evidence-summary.v1", "evidenceId"));
+  for (const passage of followUpPassages) {
+    evidenceRefs.add(passage.evidenceId);
+    contextRefs.add(passage.evidenceId);
+    contextRefs.add(passage.contentHash);
+    contextRefs.add(passage.passageId);
+  }
   const timelineRefs = contextFieldValues(resolved, "timeline-draft-summary.v1", "itemId");
   const contradictionRefs = contextFieldValues(resolved, "contradiction-candidate-summary.v1", "candidateId");
   const objectiveRefs = new Set(output.objectiveRefs);

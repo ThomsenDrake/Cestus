@@ -191,6 +191,9 @@ import {
   sourcedGraphReviewDraftKind,
   sourcedGraphReviewDraftSchema
 } from "./mounted-sourced-graph-completion.js";
+import { createMountedInvestigativeMultiTurnExecutor } from "./mounted-investigative-multiturn-executor.js";
+import { parseMaxFollowUpTurns } from "../../agent/src/investigative-multiturn-contracts.js";
+import type { ResidentSourcedInvestigationExecutionControl } from "./wake-supervisor-runtime.js";
 
 const mountedTaskSchemaVersion = "agent-mounted-task-result.v1" as const;
 const mountedTaskAdmissionSchemaVersion = "agent-mounted-task-admission.v1" as const;
@@ -882,6 +885,8 @@ interface RunMountedAdvisoryTaskInput {
   readonly prrRequestId?: string;
   readonly correspondenceId?: string;
   readonly jurisdictionRuleRefs?: readonly string[];
+  readonly maxFollowUpTurns?: number | undefined;
+  readonly ensureLeaseFresh?: (() => Promise<void>) | undefined;
   readonly operator?: ActorRef;
   readonly beforePromptArtifactWriteForTest?: (() => void | Promise<void>) | undefined;
 }
@@ -983,7 +988,8 @@ export function createMountedSourcedInvestigationExecutionPort(input: {
   return Object.freeze({
     async execute(
       task: ResidentSourcedInvestigationTask,
-      acquireHandoff: () => Promise<FactoryPortableMountedAgentHandoffProducerResultV1>
+      acquireHandoff: () => Promise<FactoryPortableMountedAgentHandoffProducerResultV1>,
+      control?: ResidentSourcedInvestigationExecutionControl
     ) {
       if (task.runType === "investigation-planner") {
         return await runMountedAdvisoryTaskInternal({
@@ -994,6 +1000,8 @@ export function createMountedSourcedInvestigationExecutionPort(input: {
           runId: task.runId,
           runType: task.runType,
           investigationId: task.investigationId,
+          ...(task.maxFollowUpTurns === undefined ? {} : { maxFollowUpTurns: task.maxFollowUpTurns }),
+          ...(control === undefined ? {} : { ensureLeaseFresh: control.ensureLeaseFresh }),
           ...(input.operator === undefined ? {} : { operator: input.operator }),
           ...(input.beforePromptArtifactWriteForTest === undefined ? {} : {
             beforePromptArtifactWriteForTest: input.beforePromptArtifactWriteForTest
@@ -1032,11 +1040,18 @@ export function createMountedSourcedInvestigationExecutionPort(input: {
           runId: task.runId,
           ...(task.investigationId === undefined ? {} : { investigationId: task.investigationId }),
           evidenceIds: task.evidenceIds,
+          ...(task.maxFollowUpTurns === undefined ? {} : { maxFollowUpTurns: task.maxFollowUpTurns }),
+          ...(control === undefined ? {} : { ensureLeaseFresh: control.ensureLeaseFresh }),
           ...(input.operator === undefined ? {} : { operator: input.operator }),
           ...(input.beforePromptArtifactWriteForTest === undefined ? {} : {
             beforePromptArtifactWriteForTest: input.beforePromptArtifactWriteForTest
           })
         }, { acquireHandoff, model });
+      }
+      if (task.runType === "contradiction-finder" && (task.maxFollowUpTurns ?? 0) > 0) {
+        throw mountedConflict(
+          "Multi-turn contradiction review requires a mounted Helix specialist graph and configured cloud specialist provider."
+        );
       }
       if (
         (task.runType === "timeline-builder" || task.runType === "report-builder") &&
@@ -2927,6 +2942,7 @@ async function runMountedAdvisoryTaskInternal(
     throw mountedConflict("Mounted advisory prompt readback did not match its exact context.");
   }
 
+  const offeredPassagesForFence = [...preparedModelInputPassages(contextPacks), ...preparedSourceSegments];
   const executionLedger = revalidatingMountedLedger(input.handle, authority, {
     taskId: input.taskId,
     runId: input.runId,
@@ -2935,7 +2951,7 @@ async function runMountedAdvisoryTaskInternal(
   }, {
     evidenceIds: evidence.map((binding) => binding.evidenceId),
     preparedEvents: contextEvents,
-    preparedPassages: [...preparedModelInputPassages(contextPacks), ...preparedSourceSegments],
+    preparedPassages: offeredPassagesForFence,
     restrictionCache,
     preparedRestriction: currentAdvisoryRestriction,
     ...(input.specialistGraph !== undefined && input.handle.mountedWorkspace !== undefined
@@ -3033,7 +3049,16 @@ async function runMountedAdvisoryTaskInternal(
     ...(auditedCloudAdvice ? { cloudModelTransfer: "audited" as const } : {}),
     mountedPromptReadbackWitness: promptReadback.witness
   });
-    return Object.freeze({ commonResolution, prrRequestEvent, contextEvents, promptArtifact, evidence });
+    return Object.freeze({
+      commonResolution,
+      prrRequestEvent,
+      contextEvents,
+      currentEvents,
+      currentAdvisoryRestriction,
+      offeredPassagesForFence,
+      promptArtifact,
+      evidence
+    });
   };
   const advisoryLabel = input.runType === "investigation-planner" ? "planner" : "PRR advice";
   const issued = await factoryIssued.acquireHandoff().catch((error: unknown) => {
@@ -3107,18 +3132,60 @@ async function runMountedAdvisoryTaskInternal(
     );
   };
   let preRunEventIds: ReadonlySet<string> = new Set();
+  const plannerMaxFollowUpTurns = input.runType === "investigation-planner"
+    ? parseMaxFollowUpTurns(input.maxFollowUpTurns)
+    : 0;
   const mounted = input.runType === "investigation-planner"
     ? await createMountedInvestigationPlannerSpecialistRunner({
         resolve: async () => {
           const prepared = await prepareCommonResolution(issued);
           preRunEventIds = new Set(prepared.contextEvents.map((event) => event.id));
+          const multiTurnQueryExecutor = plannerMaxFollowUpTurns >= 1
+            ? createMountedInvestigativeMultiTurnExecutor({
+                handle: input.handle,
+                graph: input.specialistGraph,
+                evidence: prepared.evidence.map((binding) => ({
+                  evidenceId: binding.evidenceId,
+                  contentHash: binding.contentHash,
+                  ingestionEventId: binding.evidenceEventId
+                })),
+                preparedEvents: prepared.currentEvents,
+                restrictionCache,
+                revalidateAuthority: authority.revalidate,
+                readSourceArtifact: authority.readSourceArtifact,
+                assertTaskRunning: () => assertMountedTaskEffectAllowed(
+                  input.handle,
+                  input.taskId,
+                  input.runId,
+                  ["running"],
+                  ["running"]
+                ),
+                onBeforeTurn: input.ensureLeaseFresh,
+                onFollowUpPassagesOffered: (passages) => {
+                  for (const passage of passages) {
+                    prepared.offeredPassagesForFence.push(passage.text);
+                  }
+                }
+              })
+            : undefined;
           return Object.freeze({
             ...prepared.commonResolution,
             investigationId: input.investigationId!,
             retryableFailures: false,
             mountedCorpusRead: graphContext === undefined
               ? { harnessToolId: "investigation.harness.read", helixReportHitCount: 0 }
-              : { harnessToolId: "helix_search_passages", helixReportHitCount: graphContext.passageHitCount }
+              : { harnessToolId: "helix_search_passages", helixReportHitCount: graphContext.passageHitCount },
+            ...(plannerMaxFollowUpTurns === 0
+              ? {}
+              : {
+                  maxFollowUpTurns: plannerMaxFollowUpTurns,
+                  multiTurnQueryExecutor,
+                  multiTurnLimits: {
+                    allowedEvidenceIds: new Set(prepared.evidence.map((binding) => binding.evidenceId)),
+                    withheldEvidenceIds: prepared.currentAdvisoryRestriction.withheldEvidenceIds,
+                    isWithheldPassage: (text: string) => prepared.currentAdvisoryRestriction.isWithheldPassage(text)
+                  }
+                })
           });
         }
       }).dispatch({ dispatch, retryGeneration, handoff: issued }).catch(advisoryFailure)
@@ -3301,10 +3368,12 @@ async function runMountedAdvisoryTaskInternal(
   if (cockpit.selectedRun?.runId !== input.runId || cockpit.selectedRun.handoff === undefined) {
     throw mountedConflict("Mounted advisory handoff is unavailable in the selected run.");
   }
+  const plannerMultiTurn = "multiTurn" in mounted.result ? mounted.result.multiTurn : undefined;
   return Object.freeze({
     recorded: Object.freeze({ handoff: mounted.result.handoff }),
     replay,
-    cockpit
+    cockpit,
+    ...(plannerMultiTurn === undefined ? {} : { multiTurn: plannerMultiTurn })
   });
 }
 
@@ -3356,6 +3425,8 @@ async function runMountedContradictionCloudTaskInternal(
     readonly runId: string;
     readonly investigationId?: string;
     readonly evidenceIds: readonly string[];
+    readonly maxFollowUpTurns?: number | undefined;
+    readonly ensureLeaseFresh?: (() => Promise<void>) | undefined;
     readonly operator?: ActorRef;
     readonly beforePromptArtifactWriteForTest?: (() => void | Promise<void>) | undefined;
   },
@@ -3672,6 +3743,7 @@ async function runMountedContradictionCloudTaskInternal(
         throw mountedConflict("Mounted contradiction prompt readback did not match its exact context.");
       }
 
+      const offeredPassagesForFence = [...preparedModelInputPassages(contextPacks), ...preparedSourceSegments];
       const executionLedger = revalidatingMountedLedger(input.handle, authority, {
         taskId: input.taskId,
         runId: input.runId,
@@ -3680,7 +3752,7 @@ async function runMountedContradictionCloudTaskInternal(
       }, {
         evidenceIds: evidence.map((binding) => binding.evidenceId),
         preparedEvents: contextEvents,
-        preparedPassages: [...preparedModelInputPassages(contextPacks), ...preparedSourceSegments],
+        preparedPassages: offeredPassagesForFence,
         restrictionCache,
         ...(input.handle.mountedWorkspace !== undefined
           ? {
@@ -3711,6 +3783,35 @@ async function runMountedContradictionCloudTaskInternal(
         now: input.now,
         providers: [factoryIssued.model.provider]
       });
+      const contradictionMaxFollowUpTurns = parseMaxFollowUpTurns(input.maxFollowUpTurns);
+      const multiTurnQueryExecutor = contradictionMaxFollowUpTurns >= 1
+        ? createMountedInvestigativeMultiTurnExecutor({
+            handle: input.handle,
+            graph: input.specialistGraph,
+            evidence: evidence.map((binding) => ({
+              evidenceId: binding.evidenceId,
+              contentHash: binding.contentHash,
+              ingestionEventId: binding.evidenceEventId
+            })),
+            preparedEvents: contextEvents,
+            restrictionCache,
+            revalidateAuthority: authority.revalidate,
+            readSourceArtifact: authority.readSourceArtifact,
+            assertTaskRunning: () => assertMountedTaskEffectAllowed(
+              input.handle,
+              input.taskId,
+              input.runId,
+              ["running"],
+              ["running"]
+            ),
+            onBeforeTurn: input.ensureLeaseFresh,
+            onFollowUpPassagesOffered: (passages) => {
+              for (const passage of passages) {
+                offeredPassagesForFence.push(passage.text);
+              }
+            }
+          })
+        : undefined;
       return Object.freeze({
         ledger: executionLedger,
         actor: residentActor,
@@ -3730,7 +3831,25 @@ async function runMountedContradictionCloudTaskInternal(
         mountedPromptReadbackWitness: promptReadback.witness,
         ...(input.investigationId === undefined ? {} : { investigationId: input.investigationId }),
         withheldEvidenceIds: currentRestriction.withheldEvidenceIds,
-        retryableFailures: false
+        retryableFailures: false,
+        ...(contradictionMaxFollowUpTurns === 0
+          ? {}
+          : {
+              maxFollowUpTurns: contradictionMaxFollowUpTurns,
+              multiTurnQueryExecutor,
+              multiTurnLimits: {
+                allowedEvidenceIds: new Set(evidence.map((binding) => binding.evidenceId)),
+                isWithheldPassage: (text: string) => currentRestriction.isWithheldPassage(text)
+              },
+              additionalEvidenceById: new Map(evidence.map((binding) => [
+                binding.evidenceId,
+                {
+                  evidenceId: binding.evidenceId,
+                  contentHash: binding.contentHash,
+                  ingestionEventId: binding.evidenceEventId
+                }
+              ]))
+            })
       });
     }
   }).dispatch({ dispatch, retryGeneration, handoff: issued }).catch(contradictionFailure);
@@ -3766,7 +3885,8 @@ async function runMountedContradictionCloudTaskInternal(
   return Object.freeze({
     recorded: Object.freeze({ handoff: mounted.result.handoff }),
     replay,
-    cockpit
+    cockpit,
+    ...(mounted.result.multiTurn === undefined ? {} : { multiTurn: mounted.result.multiTurn })
   });
 }
 

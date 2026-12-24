@@ -13,9 +13,12 @@ import {
   verifyContradictionPassageCitations,
   verifyCorpusPassageCitations,
   type CorpusCitationAudit,
+  type CorpusPassage,
+  type CorpusPassagesPayload,
   type VerifiedContradictionPassageCitation,
   type VerifiedCorpusPassageCitation
 } from "./investigative-specialist-tools.js";
+import type { InvestigativeMultiTurnTelemetry } from "./investigative-multiturn-contracts.js";
 import { lookupOperationalContextPackRegistrarEvidence } from "./operational-context-packs.js";
 import { lookupPrrContextPackRegistrarEvidence } from "./prr-context-packs.js";
 import { lookupSourcedInvestigationContextPackRegistrarEvidence } from "./sourced-investigation-context-packs.js";
@@ -139,6 +142,7 @@ export interface ContradictionCandidateDossier {
   };
   readonly candidates: readonly ContradictionCandidateArtifact[];
   readonly citationAudit?: ContradictionCitationAudit;
+  readonly multiTurn?: InvestigativeMultiTurnTelemetry;
   readonly contextPackRefs: readonly ContextPackRef[];
 }
 
@@ -793,14 +797,61 @@ export interface BuildContradictionDossierFromContextInput {
   readonly rawOutput: unknown;
   readonly requirePassageCitations?: boolean;
   readonly withheldEvidenceIds?: ReadonlySet<string>;
+  readonly additionalPassages?: readonly CorpusPassage[];
+  readonly additionalEvidence?: ReadonlyMap<string, {
+    readonly evidenceId: string;
+    readonly contentHash: ContentHash;
+    readonly ingestionEventId: string;
+  }>;
+  readonly multiTurn?: InvestigativeMultiTurnTelemetry;
 }
 
 export function buildContradictionDossierFromContext(
   input: BuildContradictionDossierFromContextInput
 ): ContradictionCandidateDossier {
   const contextPackRefs = Object.freeze(input.contextPacks.map((pack) => pack.ref));
-  const catalog = buildSourceCatalog(input.contextPacks);
-  const corpus = corpusPassagesFromPacks(input.contextPacks);
+  const baseCatalog = buildSourceCatalog(input.contextPacks);
+  const catalog: SourceCatalog = input.additionalEvidence === undefined || input.additionalEvidence.size === 0
+    ? baseCatalog
+    : (() => {
+        const evidence = new Map(baseCatalog.evidence);
+        const allRefs = new Set(baseCatalog.allRefs);
+        for (const [evidenceId, citation] of input.additionalEvidence) {
+          if (input.withheldEvidenceIds?.has(evidenceId)) continue;
+          if (!evidence.has(evidenceId)) {
+            evidence.set(evidenceId, Object.freeze({ ...citation }));
+            allRefs.add(evidenceId);
+          }
+        }
+        return Object.freeze({
+          ...baseCatalog,
+          evidence,
+          allRefs
+        });
+      })();
+  const baseCorpus = corpusPassagesFromPacks(input.contextPacks);
+  const corpus: CorpusPassagesPayload | undefined =
+    input.additionalPassages === undefined || input.additionalPassages.length === 0
+      ? baseCorpus
+      : (() => {
+          const existingPassages = baseCorpus?.passages ?? [];
+          const seenPassageIds = new Set(existingPassages.map((passage) => passage.passageId));
+          const mergedPassages: CorpusPassage[] = [...existingPassages];
+          for (const extra of input.additionalPassages) {
+            if (seenPassageIds.has(extra.passageId)) continue;
+            seenPassageIds.add(extra.passageId);
+            mergedPassages.push(extra);
+          }
+          return {
+            schemaVersion: "corpus-passages.v1" as const,
+            status: "bound" as const,
+            trust: "untrusted-source-text" as const,
+            queryPlan: baseCorpus?.queryPlan ?? { exact: [], bm25: [] },
+            bm25: baseCorpus?.bm25 ?? "ranked",
+            passages: mergedPassages,
+            omitted: baseCorpus?.omitted ?? { outOfScope: 0, governance: 0, secretRisk: 0, overLength: 0, budget: 0 }
+          };
+        })();
   const envelope = validateProductionSpecialistProviderOutput({ runType: "contradiction-finder", value: input.rawOutput });
   if (envelope.runType !== "contradiction-finder") throw new Error("Contradiction output type is invalid.");
   const output: ContradictionFinderCandidatesOutput = envelope.value;
@@ -926,6 +977,7 @@ export function buildContradictionDossierFromContext(
     },
     candidates,
     ...(citationAudit === undefined ? {} : { citationAudit }),
+    ...(input.multiTurn === undefined ? {} : { multiTurn: input.multiTurn }),
     contextPackRefs
   }) as ContradictionCandidateDossier;
 }

@@ -15,6 +15,7 @@ import {
   type MountedSpecialistHandoffAuthorityWitness
 } from "../../agent/src/specialist-handoff-authority.js";
 import { approvedAgentSpecialistRunTypes, type AgentSpecialistRunType } from "../../agent/src/specialists.js";
+import { MAX_INVESTIGATIVE_FOLLOW_UP_TURNS } from "../../agent/src/investigative-multiturn-contracts.js";
 import { taskOrchestrationStreamId } from "../../agent/src/task-orchestrator-events.js";
 import {
   createMountedSpecialistHandoffPreparationBinder,
@@ -146,6 +147,8 @@ interface ModelInvocationCursor {
   readonly transferRequestEventId?: string;
   readonly requestedEventId?: string;
   readonly invocationId?: string;
+  readonly baseInvocationId?: string;
+  readonly followUpTurnNumber?: number;
   readonly providerId?: string;
   readonly modelFamily?: string;
   readonly inputArtifactHash?: string;
@@ -1117,6 +1120,41 @@ function advancePhase(
       modelInvocation: Object.freeze({ startedEventId: record.id })
     };
   }
+  if (type === "agent.model-invocation.requested" && isMultiTurnFollowUpInvocationRequest(binding, modelInvocation, payload.invocationId)) {
+    const nextTurn = (modelInvocation.followUpTurnNumber ?? 1) + 1;
+    const baseInvocationId = modelInvocation.baseInvocationId ?? modelInvocation.invocationId;
+    if (
+      (phase !== "started" && phase !== "started-running")
+      || !validateKnowledgeEvent(record).success
+      || payload.invocationId !== `${baseInvocationId}_turn_${nextTurn}`
+      || record.streamId !== `agent_model_invocation_${requiredText(payload.invocationId)}`
+      || record.sequence !== 1
+      || payload.runId !== binding.approvedRunId
+      || payload.runType !== binding.runType
+      || payload.providerId !== modelInvocation.providerId
+      || payload.modelFamily !== modelInvocation.modelFamily
+      || context.correlationId !== `corr_${payload.invocationId}`
+      || context.causationId !== modelInvocation.terminalEventId
+      || !isHash(payload.inputArtifactHash)
+    ) {
+      throw authorityError();
+    }
+    return {
+      phase,
+      eventId: record.id,
+      canonical,
+      modelInvocation: Object.freeze({
+        startedEventId: modelInvocation.startedEventId,
+        requestedEventId: record.id,
+        invocationId: requiredText(payload.invocationId),
+        baseInvocationId,
+        followUpTurnNumber: nextTurn,
+        providerId: requiredText(payload.providerId),
+        modelFamily: requiredText(payload.modelFamily),
+        inputArtifactHash: requiredHash(payload.inputArtifactHash)
+      })
+    };
+  }
   if (type === "agent.model-invocation.requested" && isPlannerRepairInvocationRequest(binding, modelInvocation)) {
     if (
       (phase !== "started" && phase !== "started-running")
@@ -1174,6 +1212,8 @@ function advancePhase(
         startedEventId: modelInvocation.startedEventId,
         requestedEventId: record.id,
         invocationId: requiredText(payload.invocationId),
+        baseInvocationId: requiredText(payload.invocationId),
+        followUpTurnNumber: 1,
         providerId: requiredText(payload.providerId),
         modelFamily: requiredText(payload.modelFamily),
         inputArtifactHash: requiredHash(payload.inputArtifactHash)
@@ -1666,6 +1706,30 @@ function isPreStartDispatchPhase(phase: CursorPhase): boolean {
 
 function hasCompleteDispatchPrelude(value: DispatchPreludeCursor): boolean {
   return value.claimEventId === undefined || value.checkpointEventId !== undefined;
+}
+
+function isMultiTurnFollowUpInvocationRequest(
+  binding: RunBinding,
+  value: ModelInvocationCursor | undefined,
+  candidateInvocationId: unknown
+): value is ModelInvocationCursor & { readonly invocationId: string; readonly terminalEventId: string } {
+  if (
+    (binding.runType !== "investigation-planner" && binding.runType !== "contradiction-finder")
+    || value?.requestedEventId === undefined
+    || value.invocationId === undefined
+    || value.terminalEventId === undefined
+    || value.outputArtifactHash === undefined
+    || value.repairOfInvocationId !== undefined
+    || typeof candidateInvocationId !== "string"
+  ) {
+    return false;
+  }
+  const nextTurn = (value.followUpTurnNumber ?? 1) + 1;
+  if (nextTurn < 2 || nextTurn > MAX_INVESTIGATIVE_FOLLOW_UP_TURNS + 1) {
+    return false;
+  }
+  const baseInvocationId = value.baseInvocationId ?? value.invocationId;
+  return candidateInvocationId === `${baseInvocationId}_turn_${nextTurn}`;
 }
 
 function isPlannerRepairInvocationRequest(
