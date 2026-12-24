@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { buildGovernanceProjection } from "../../ontology/src/governance-projection.js";
 import { extractDocument, ExtractionFailure, extractionFailureMessages, type PdfToolRunner } from "./extraction.js";
 import { isXlsxWorkbookBytes, xlsxMediaType } from "./media-type.js";
-import { localExtractorIdentity } from "../../ontology/src/extraction-contracts.js";
+import { localExtractorIdentity, mistralOcrParserIdentity } from "../../ontology/src/extraction-contracts.js";
 import {
   countPdfPagesWithPoppler,
   createMistralOcrHttpTransport,
@@ -114,6 +114,7 @@ export interface ListIngestionJobsInput {
 export interface ReparseWorkbooksInput {
   readonly sourceCollectionId?: string;
   readonly evidenceId?: string;
+  readonly includePdfs?: boolean;
 }
 
 export interface ListIngestionSourcesInput {}
@@ -600,10 +601,24 @@ export function createIngestionRuntime(input: CreateIngestionRuntimeInput) {
                 isWorkbook = false;
               }
             }
-            if (!isWorkbook) continue;
-            const existingJobs = [...projection.parseJobs.values()].filter(
-              (job) => job.evidenceId === evidence.evidenceId && job.lane === "local"
+            const isPdf = command.includePdfs === true && evidence.mediaType === "application/pdf";
+            if (!isWorkbook && !isPdf) continue;
+            const allEvidenceJobs = [...projection.parseJobs.values()].filter(
+              (job) => job.evidenceId === evidence.evidenceId
             );
+            if (isPdf) {
+              const hasMistralOcrJob = allEvidenceJobs.some(
+                (job) =>
+                  job.lane === "provider" ||
+                  job.parser.name === mistralOcrParserIdentity.name ||
+                  job.message === extractionFailureMessages.ocrSupersedesLocal
+              );
+              if (hasMistralOcrJob) {
+                skippedEvidenceIds.push(evidence.evidenceId);
+                continue;
+              }
+            }
+            const existingJobs = allEvidenceJobs.filter((job) => job.lane === "local");
             const alreadyCurrent = existingJobs.some(
               (job) =>
                 job.state === "succeeded" &&
@@ -611,6 +626,24 @@ export function createIngestionRuntime(input: CreateIngestionRuntimeInput) {
                 job.parser.version === localExtractorIdentity.version
             );
             if (alreadyCurrent) {
+              skippedEvidenceIds.push(evidence.evidenceId);
+              continue;
+            }
+            if (existingJobs.some((job) => job.state === "running")) {
+              skippedEvidenceIds.push(evidence.evidenceId);
+              continue;
+            }
+            if (
+              isPdf &&
+              existingJobs.some(
+                (job) =>
+                  job.state === "failed" &&
+                  !job.retryable &&
+                  job.parser.name === localExtractorIdentity.name &&
+                  job.parser.version === localExtractorIdentity.version &&
+                  !isLegacyPdfInputLimitFailure(job.message)
+              )
+            ) {
               skippedEvidenceIds.push(evidence.evidenceId);
               continue;
             }
@@ -946,6 +979,10 @@ function localParseJobId(importBatchId: string, contentHash: string): string {
 function localUpgradeParseJobId(importBatchId: string, contentHash: string, version: string): string {
   const versionToken = version.replace(/[^a-zA-Z0-9]+/g, "_");
   return `parse_${importBatchId}_upgrade_v${versionToken}_${contentHash.replace("sha256:", "")}`;
+}
+
+function isLegacyPdfInputLimitFailure(message: string | undefined): boolean {
+  return message !== undefined && message.includes("32 MiB input");
 }
 
 async function projectionFor(workspace: MountedWorkspace): Promise<IngestionProjection> {

@@ -364,6 +364,56 @@ describe("ingestion CLI command handlers", () => {
     });
   });
 
+  it("passes includePdfs when --pdfs is supplied to reparse and validates boolean --pdfs=<value>", async () => {
+    const reparseWorkbooks = vi.fn(async () => ({
+      ok: true,
+      upgradedEvidenceIds: ["ev_pdf_1"],
+      skippedEvidenceIds: [],
+      jobs: [],
+      eventIds: ["evt_reparse_pdf_completed"]
+    }));
+    const mountResolver = {
+      resolve: vi.fn(async () => ({
+        ok: true as const,
+        workspace: fakeMountedWorkspaceForCli()
+      }))
+    };
+
+    const withFlag = await handleIngestionCommand({
+      command: "reparse",
+      argv: ["--workspace", "/Volumes/Cestus", "--source-id", "src_drive_001", "--pdfs"],
+      mountResolver,
+      runtimeFactory: () => fakeRuntimeForCli({ reparseWorkbooks })
+    });
+    expect(reparseWorkbooks).toHaveBeenLastCalledWith({
+      sourceCollectionId: "src_drive_001",
+      includePdfs: true
+    });
+    expect(JSON.parse(withFlag)).toMatchObject({ ok: true, upgradedEvidenceIds: ["ev_pdf_1"] });
+
+    const withFalse = await handleIngestionCommand({
+      command: "reparse",
+      argv: ["--workspace", "/Volumes/Cestus", "--pdfs=false", "--source-id", "src_drive_001"],
+      mountResolver,
+      runtimeFactory: () => fakeRuntimeForCli({ reparseWorkbooks })
+    });
+    expect(reparseWorkbooks).toHaveBeenLastCalledWith({
+      sourceCollectionId: "src_drive_001"
+    });
+    expect(JSON.parse(withFalse)).toMatchObject({ ok: true });
+
+    const invalid = await handleIngestionCommand({
+      command: "reparse",
+      argv: ["--workspace", "/Volumes/Cestus", "--pdfs=maybe"],
+      mountResolver,
+      runtimeFactory: () => fakeRuntimeForCli({ reparseWorkbooks })
+    });
+    expect(JSON.parse(invalid)).toMatchObject({
+      ok: false,
+      error: { code: "INGESTION_CLI_INVALID_ARGUMENTS" }
+    });
+  });
+
   it("delegates update-source to runtime.updateSource with optional rationale", async () => {
     const updateSource = vi.fn(async () => ({
       ok: true,

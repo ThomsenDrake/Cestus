@@ -3,11 +3,12 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { strToU8, zipSync } from "fflate";
 import { createIngestionRuntime } from "../src/runtime.js";
+import { extractionFailureMessages, type PdfToolRunner } from "../src/extraction.js";
 import { buildIngestionProjection } from "../src/projection.js";
 import { buildEvidenceWorkspaceDto } from "../src/read-api.js";
 import { LocalParseService } from "../src/parser.js";
 import { syntheticPdf } from "./fixtures/synthetic-pdf.js";
-import { extractionArtifactSchema } from "../../ontology/src/extraction-contracts.js";
+import { extractionArtifactSchema, mistralOcrParserIdentity } from "../../ontology/src/extraction-contracts.js";
 import { GovernanceService } from "../../ontology/src/governance-service.js";
 import { createFakeMountedWorkspace } from "./runtime-test-helpers.js";
 const actor = { id: "actor_extraction_test", kind: "human" as const, label: "Extraction test" };
@@ -296,5 +297,252 @@ describe("queued local extraction through ingestion runtime", () => {
     if (!fourth.ok) throw new Error("Expected rerun after non-retryable failure to succeed");
     expect(fourth.upgradedEvidenceIds).toEqual(["ev_z_later_xlsx"]);
     expect(fourth.skippedEvidenceIds).toContain("ev_a_corrupt_xlsx");
+  });
+
+  it("upgrades legacy-limit-failed and older-extractor-version PDFs when includePdfs is true while preserving default workbook-only behavior and skipping current non-retryable, Mistral OCR, and quarantined/tombstoned PDFs", async () => {
+    const workspace = createFakeMountedWorkspace();
+    roots.push(workspace.rootDir);
+    const mockPdfTools: PdfToolRunner = async (tool, args) => {
+      if (tool === "pdfinfo") return { stdout: "Pages:          1\nEncrypted:      no\n", stderr: "" };
+      if (tool === "pdftotext" && args[0] === "-v") return { stdout: "", stderr: "pdftotext version 24.08.0\n" };
+      if (tool === "pdftotext") return { stdout: "Upgraded PDF body text.\f", stderr: "" };
+      throw new Error(`Unexpected PDF tool ${tool}`);
+    };
+    const runtime = createIngestionRuntime({
+      mountedWorkspace: workspace,
+      actor,
+      localExtraction: { runPdfTool: mockPdfTools }
+    });
+    const sourceRoot = join(workspace.rootDir, "pdf_source");
+    mkdirSync(sourceRoot);
+    await runtime.registerSource({
+      sourceCollectionId: "src_pdfs",
+      label: "PDF Upgrade Source",
+      rootUri: `file://${sourceRoot}`,
+      sourceRoot
+    });
+
+    const context = {
+      actor,
+      occurredAt: "2026-08-05T12:00:00.000Z",
+      correlationId: "corr_reparse_pdfs_test",
+      coreVersion: "0.1.0",
+      packVersions: { core: "0.1.0" }
+    };
+    const seedPdf = async (evidenceId: string, text: string) => {
+      const blob = await workspace.blobStore.put(syntheticPdf([text]));
+      await workspace.ledger.append({
+        type: "evidence.ingested",
+        version: 1,
+        streamId: `evidence_${evidenceId}`,
+        context,
+        payload: {
+          evidenceId,
+          source: { kind: "file", label: `${evidenceId}.pdf` },
+          contentHash: blob.contentHash,
+          mediaType: "application/pdf",
+          sizeBytes: blob.sizeBytes
+        }
+      });
+      await workspace.ledger.append({
+        type: "ingestion.evidence.linked",
+        version: 1,
+        streamId: "ingestion_source_src_pdfs",
+        context,
+        payload: {
+          sourceCollectionId: "src_pdfs",
+          importBatchId: "imp_pdfs",
+          evidenceId,
+          contentHash: blob.contentHash,
+          occurrenceIds: [`occ_${evidenceId}`]
+        }
+      });
+      return blob;
+    };
+
+    const legacyLimitBlob = await seedPdf("ev_pdf_legacy_limit", "Legacy 32 MiB limit failure PDF");
+    const olderVersionBlob = await seedPdf("ev_pdf_older_version", "Older extractor version PDF");
+    await seedPdf("ev_pdf_current_corrupt", "Current extractor non-retryable failure PDF");
+    const currentOkBlob = await seedPdf("ev_pdf_current_ok", "Already current PDF");
+    await seedPdf("ev_pdf_mistral_ocr", "Mistral OCR parsed PDF");
+    await seedPdf("ev_pdf_quarantined", "Quarantined PDF");
+    await seedPdf("ev_pdf_tombstoned", "Tombstoned PDF");
+
+    const parser = new LocalParseService({ ledger: workspace.ledger, derivativeStore: workspace.derivativeStore, actor });
+
+    const legacyLimitJob = {
+      parseJobId: "parse_imp_pdfs_extraction_v2_legacy_limit",
+      sourceCollectionId: "src_pdfs",
+      importBatchId: "imp_pdfs",
+      evidenceId: "ev_pdf_legacy_limit",
+      parser: { name: "cestus-local-extraction", version: "1.4.0" }
+    };
+    const legacyLimitCreated = await parser.createLocalParseJob(legacyLimitJob);
+    await workspace.ledger.append({
+      type: "ingestion.parse.failed",
+      version: 1,
+      streamId: legacyLimitCreated.streamId,
+      context: { ...context, causationId: legacyLimitCreated.id },
+      payload: {
+        parseJobId: legacyLimitJob.parseJobId,
+        sourceCollectionId: legacyLimitJob.sourceCollectionId,
+        importBatchId: legacyLimitJob.importBatchId,
+        evidenceId: legacyLimitJob.evidenceId,
+        lane: "local",
+        parser: legacyLimitJob.parser,
+        failedAt: "2026-08-05T12:01:00.000Z",
+        message: "Document exceeds local extraction limits (32 MiB input or table passages, 8 MiB text, 500 PDF pages, 100000 passages or spreadsheet rows).",
+        retryable: false
+      }
+    });
+
+    await seedPdf("ev_pdf_current_limit", "Current 200 MiB limit failure PDF");
+    const currentLimitJob = {
+      parseJobId: "parse_imp_pdfs_extraction_v2_current_limit",
+      sourceCollectionId: "src_pdfs",
+      importBatchId: "imp_pdfs",
+      evidenceId: "ev_pdf_current_limit",
+      parser: { name: "cestus-local-extraction", version: "1.4.0" }
+    };
+    await parser.createLocalParseJob(currentLimitJob);
+    await parser.failParseJob({ ...currentLimitJob, message: extractionFailureMessages.limit, retryable: false });
+
+    const olderVersionJob = {
+      parseJobId: "parse_imp_pdfs_extraction_v2_older",
+      sourceCollectionId: "src_pdfs",
+      importBatchId: "imp_pdfs",
+      evidenceId: "ev_pdf_older_version",
+      parser: { name: "cestus-local-extraction", version: "1.3.0" }
+    };
+    await parser.createLocalParseJob(olderVersionJob);
+    await parser.failParseJob({ ...olderVersionJob, message: extractionFailureMessages.scan, retryable: false });
+
+    const currentCorruptJob = {
+      parseJobId: "parse_imp_pdfs_extraction_v2_corrupt",
+      sourceCollectionId: "src_pdfs",
+      importBatchId: "imp_pdfs",
+      evidenceId: "ev_pdf_current_corrupt",
+      parser: { name: "cestus-local-extraction", version: "1.4.0" }
+    };
+    await parser.createLocalParseJob(currentCorruptJob);
+    await parser.failParseJob({ ...currentCorruptJob, message: extractionFailureMessages.invalidPdf, retryable: false });
+
+    const currentOkJob = {
+      parseJobId: "parse_imp_pdfs_extraction_v2_ok",
+      sourceCollectionId: "src_pdfs",
+      importBatchId: "imp_pdfs",
+      evidenceId: "ev_pdf_current_ok",
+      parser: { name: "cestus-local-extraction", version: "1.4.0" }
+    };
+    await parser.createLocalParseJob(currentOkJob);
+    await parser.completeExtraction(
+      currentOkJob,
+      extractionArtifactSchema.parse({
+        schemaVersion: "evidence-extraction.v1",
+        extractionId: currentOkJob.parseJobId,
+        evidenceId: "ev_pdf_current_ok",
+        sourceContentHash: currentOkBlob.contentHash,
+        extractor: { name: "cestus-local-extraction", version: "1.4.0", engine: "poppler-pdftotext", engineVersion: "24.08.0" },
+        format: "pdf",
+        text: "Existing current PDF text",
+        passages: [{ locator: { kind: "pdf", page: 1, block: 1, start: 0, end: 25 }, text: "Existing current PDF text" }]
+      })
+    );
+
+    await workspace.ledger.append({
+      type: "ingestion.parse.job.created",
+      version: 1,
+      streamId: "ingestion_parse_mistral_ocr_1",
+      context,
+      payload: {
+        parseJobId: "parse_imp_pdfs_mistral_ocr_1",
+        sourceCollectionId: "src_pdfs",
+        importBatchId: "imp_pdfs",
+        evidenceId: "ev_pdf_mistral_ocr",
+        lane: "provider",
+        parser: { ...mistralOcrParserIdentity },
+        state: "queued"
+      }
+    });
+
+    const governance = new GovernanceService({ ledger: workspace.ledger, actor });
+    await governance.quarantineEvidence({
+      evidenceId: "ev_pdf_quarantined",
+      quarantineId: "quarantine_pdf_1",
+      quarantinedBy: actor.id,
+      reason: "Held for legal review",
+      lockLevel: "all"
+    });
+    await governance.tombstoneEvidence({
+      evidenceId: "ev_pdf_tombstoned",
+      tombstoneId: "tombstone_pdf_1",
+      tombstonedBy: actor.id,
+      reason: "Removed under retention policy"
+    });
+
+    const defaultRun = await runtime.reparseWorkbooks({ sourceCollectionId: "src_pdfs" });
+    expect(defaultRun.ok).toBe(true);
+    if (!defaultRun.ok) throw new Error("Expected default reparse to succeed");
+    expect(defaultRun.upgradedEvidenceIds).toEqual([]);
+    expect(defaultRun.eventIds).toEqual([]);
+
+    const pdfRun = await runtime.reparseWorkbooks({ sourceCollectionId: "src_pdfs", includePdfs: true });
+    expect(pdfRun.ok).toBe(true);
+    if (!pdfRun.ok) throw new Error("Expected PDF reparse to succeed");
+    expect(pdfRun.upgradedEvidenceIds).toEqual(["ev_pdf_legacy_limit", "ev_pdf_older_version"]);
+    expect(pdfRun.skippedEvidenceIds).toEqual([
+      "ev_pdf_current_corrupt",
+      "ev_pdf_current_limit",
+      "ev_pdf_current_ok",
+      "ev_pdf_mistral_ocr",
+      "ev_pdf_quarantined",
+      "ev_pdf_tombstoned"
+    ]);
+
+    const afterFirst = buildIngestionProjection(await workspace.ledger.readAll());
+    expect(
+      [...afterFirst.parseJobs.values()].some(
+        (job) =>
+          job.evidenceId === "ev_pdf_legacy_limit" &&
+          job.parseJobId.includes("_upgrade_v1_4_0_") &&
+          job.state === "succeeded"
+      )
+    ).toBe(true);
+    expect(
+      [...afterFirst.parseJobs.values()].some(
+        (job) =>
+          job.evidenceId === "ev_pdf_older_version" &&
+          job.parseJobId.includes("_upgrade_v1_4_0_") &&
+          job.state === "succeeded"
+      )
+    ).toBe(true);
+    expect(
+      [...afterFirst.parseJobs.values()].filter((job) => job.evidenceId === "ev_pdf_current_corrupt")
+    ).toHaveLength(1);
+    expect(
+      [...afterFirst.parseJobs.values()].filter((job) => job.evidenceId === "ev_pdf_mistral_ocr")
+    ).toHaveLength(1);
+
+    const legacyHashCheck = await workspace.blobStore.get(legacyLimitBlob.contentHash);
+    expect(legacyHashCheck.byteLength).toBeGreaterThan(0);
+    const olderHashCheck = await workspace.blobStore.get(olderVersionBlob.contentHash);
+    expect(olderHashCheck.byteLength).toBeGreaterThan(0);
+
+    const secondPdfRun = await runtime.reparseWorkbooks({ sourceCollectionId: "src_pdfs", includePdfs: true });
+    expect(secondPdfRun).toMatchObject({
+      ok: true,
+      upgradedEvidenceIds: [],
+      skippedEvidenceIds: [
+        "ev_pdf_current_corrupt",
+        "ev_pdf_current_limit",
+        "ev_pdf_current_ok",
+        "ev_pdf_legacy_limit",
+        "ev_pdf_mistral_ocr",
+        "ev_pdf_older_version",
+        "ev_pdf_quarantined",
+        "ev_pdf_tombstoned"
+      ],
+      eventIds: []
+    });
   });
 });

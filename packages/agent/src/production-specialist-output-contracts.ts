@@ -767,6 +767,8 @@ const normalizedDate = safeText("timeline date").superRefine((value, ctx) => {
   }
 });
 
+export const MAX_CORPUS_PASSAGE_CITATIONS = 32;
+
 const corpusPassageCitationsSchema = (label: string) => z.array(z.object({
   passageId: z.string().min(1).max(200).superRefine((value, ctx) => {
     try {
@@ -783,7 +785,7 @@ const corpusPassageCitationsSchema = (label: string) => z.array(z.object({
     }
   }),
   startUtf16: z.number().int().nonnegative().optional()
-}).strict()).max(16).default([]);
+}).strict()).max(MAX_CORPUS_PASSAGE_CITATIONS).default([]);
 
 const prrNegotiationReviewOutputSchema = z.object({
   draftSummary: investigativeText("PRR negotiation draft summary"),

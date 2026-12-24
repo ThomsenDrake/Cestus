@@ -545,7 +545,8 @@ export type ProductionSpecialistRepairRule =
   | "claims-required"
   | "sourced-narrative"
   | "report-evidence-scope"
-  | "canonical-reference";
+  | "canonical-reference"
+  | "report-passage-citations";
 
 export interface ProductionSpecialistRepairIssue {
   readonly path: string;
@@ -558,7 +559,8 @@ const productionSpecialistRepairRules: Readonly<Record<ProductionSpecialistRepai
   "claims-required": "must include at least one claim that quotes an offered corpus passage",
   "sourced-narrative": "must remain source-descriptive and use typed reviewer action fields instead of governed authority morphology",
   "report-evidence-scope": "must contain only exact selected ev_... identifiers from the verified context, must exclude governance-withheld evidence from includedEvidenceIds, and must not overlap between includedEvidenceIds and excludedEvidenceIds",
-  "canonical-reference": "must be a canonical identifier containing '_', ':', or '.' (or a sha256:<64 lowercase hex> hash)"
+  "canonical-reference": "must be a canonical identifier containing '_', ':', or '.' (or a sha256:<64 lowercase hex> hash)",
+  "report-passage-citations": "must contain at most 32 verbatim corpus passage citations from offered non-withheld Corpus passage blocks"
 });
 
 const repairIssuePath = /^[a-zA-Z]+(?:\.(?:0|[1-9][0-9]{0,2}|[a-zA-Z]+)){0,3}$/;
@@ -595,8 +597,11 @@ export function deriveProductionSpecialistRepairPrompt(input: {
         source.manifest.runType !== "timeline-builder") ||
       (issue.rule === "report-evidence-scope" &&
         (source.manifest.runType !== "report-builder" || !reportEvidenceScopePaths.has(issue.path))) ||
+      (issue.rule === "report-passage-citations" &&
+        (source.manifest.runType !== "report-builder" || issue.path !== "passageCitations")) ||
       (issue.rule === "canonical-reference" && source.manifest.runType !== "report-builder") ||
       (issue.rule === "claims-required") !== (issue.path === "claims") ||
+      (issue.rule === "report-passage-citations") !== (issue.path === "passageCitations") ||
       (issue.previousText !== undefined && issue.previousText.length > 10_000))) {
     throw new Error("Repair turn issues must name bounded specialist output fields and registered rules");
   }
@@ -611,20 +616,22 @@ export function deriveProductionSpecialistRepairPrompt(input: {
   const reportScopeFields = input.issues
     .filter((issue) => issue.rule === "report-evidence-scope")
     .map((issue) => issue.path);
+  const reportPassageCitationsListed = input.issues.some((issue) => issue.rule === "report-passage-citations");
   const isPlanner = source.manifest.runType === "investigation-planner";
   const isPrrNegotiation = source.manifest.runType === "prr-negotiation";
   const isReportBuilder = source.manifest.runType === "report-builder";
   const replyShapeFields = [
     "\"repairs\":[{\"path\":\"<listed field>\",\"text\":\"<replacement text>\"}]",
     ...(claimsListed ? ["\"claims\":[]"] : []),
-    ...reportScopeFields.map((field) => `${JSON.stringify(field)}:[]`)
+    ...reportScopeFields.map((field) => `${JSON.stringify(field)}:[]`),
+    ...(reportPassageCitationsListed ? ["\"passageCitations\":[]"] : [])
   ];
   const section = [
     "Repair turn: your previous JSON output was checked and only the fields listed below failed. Every other field is kept exactly as you returned it.",
     ...input.issues.map((issue) =>
       issue.rule === "claims-required"
         ? `Field claims failed the rule: claims ${productionSpecialistRepairRules[issue.rule]}.`
-        : issue.rule === "report-evidence-scope"
+        : issue.rule === "report-evidence-scope" || issue.rule === "report-passage-citations"
           ? issue.previousText !== undefined && issue.previousText.length > 0
             ? `Field ${issue.path} failed the rule: ${issue.path} ${productionSpecialistRepairRules[issue.rule]}. Verified exchange-safe context: ${issue.previousText}`
             : `Field ${issue.path} failed the rule: ${issue.path} ${productionSpecialistRepairRules[issue.rule]}.`
@@ -649,6 +656,9 @@ export function deriveProductionSpecialistRepairPrompt(input: {
       : []),
     ...(reportScopeFields.includes("excludedEvidenceIds")
       ? ["excludedEvidenceIds lists only selected ev_... identifiers from the verified context that are excluded from the report (or [] if none), with no duplicates and no overlap with includedEvidenceIds."]
+      : []),
+    ...(reportPassageCitationsListed
+      ? ["passageCitations lists at most 32 objects shaped {\"passageId\":\"string\",\"quote\":\"string\"} (optional nonnegative integer startUtf16), keeping only grounded verbatim quotes from offered non-withheld Corpus passage blocks for includedEvidenceIds."]
       : [])
   ].join("\n");
   const text = `${source.text}\n\n${section}`;
