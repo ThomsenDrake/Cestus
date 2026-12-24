@@ -8,6 +8,7 @@ import type {
   ImportApprovedInput,
   IngestionDiagnosticsInput,
   ListIngestionJobsInput,
+  RecomposeMistralOcrInput,
   RegisterSourceInput,
   ReparseWorkbooksInput,
   RetryIngestionJobInput,
@@ -39,6 +40,7 @@ export const ingestionOperationalCommands = [
   "approve-provider",
   "approve-mistral-ocr",
   "run-mistral-ocr",
+  "recompose-ocr",
   "configure-parse-engine",
   "diagnostics"
 ] as const;
@@ -109,6 +111,7 @@ export interface IngestionCliRuntime {
   approveProviderParsing(input: ApproveProviderParsingInput): Promise<unknown> | unknown;
   approveMistralOcr?(input: ApproveMistralOcrCommand): Promise<unknown> | unknown;
   runMistralOcr?(input: RunMistralOcrCommand): Promise<unknown> | unknown;
+  recomposeMistralOcr?(input: RecomposeMistralOcrInput): Promise<unknown> | unknown;
   configureParseEngine?(input: ConfigureParseEngineCommand): Promise<unknown> | unknown;
   diagnostics(input: IngestionDiagnosticsInput): Promise<unknown> | unknown;
 }
@@ -212,6 +215,7 @@ export function formatIngestionCliUsage(executableName = "cestus-ingest"): strin
     "  approve-provider    Approve an outbound provider parse batch.",
     "  approve-mistral-ocr Approve one evidence file's exact bytes for Mistral OCR.",
     "  run-mistral-ocr     Run an approved Mistral OCR job. A completed job does not call the network.",
+    "  recompose-ocr       Recompose Mistral OCR extractions from stored window derivatives without network calls.",
     "  configure-parse-engine",
     "                      Set the workspace PDF and image parse engine. Latest ledger event wins.",
     "  diagnostics         Inspect ingestion diagnostics.",
@@ -380,6 +384,9 @@ async function callRuntime(
     case "run-mistral-ocr":
       if (runtime.runMistralOcr === undefined) throw new Error("Ingestion runtime does not expose runMistralOcr.");
       return runtime.runMistralOcr(runMistralOcrInput(argv));
+    case "recompose-ocr":
+      if (runtime.recomposeMistralOcr === undefined) throw new Error("Ingestion runtime does not expose recomposeMistralOcr.");
+      return runtime.recomposeMistralOcr(recomposeOcrInput(argv));
     case "configure-parse-engine":
       if (runtime.configureParseEngine === undefined) throw new Error("Ingestion runtime does not expose configureParseEngine.");
       return runtime.configureParseEngine(configureParseEngineInput(argv));
@@ -563,6 +570,16 @@ function runMistralOcrInput(argv: ParsedArgv): RunMistralOcrCommand {
   };
 }
 
+function recomposeOcrInput(argv: ParsedArgv): RecomposeMistralOcrInput {
+  const sourceCollectionId = optionValue(argv, "source-id");
+  const evidenceId = optionValue(argv, "evidence");
+
+  return {
+    ...(sourceCollectionId === undefined ? {} : { sourceCollectionId }),
+    ...(evidenceId === undefined ? {} : { evidenceId })
+  };
+}
+
 function configureParseEngineInput(argv: ParsedArgv): ConfigureParseEngineCommand {
   const engine = requiredOption(argv, "engine");
   if (engine !== "mistral-ocr" && engine !== "poppler-with-approval") {
@@ -688,6 +705,7 @@ const ingestionRuntimeCommands = [
   "approve-provider",
   "approve-mistral-ocr",
   "run-mistral-ocr",
+  "recompose-ocr",
   "configure-parse-engine",
   "diagnostics"
 ] as const;

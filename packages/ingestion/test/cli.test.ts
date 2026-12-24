@@ -414,6 +414,41 @@ describe("ingestion CLI command handlers", () => {
     });
   });
 
+  it("delegates the recompose-ocr command to runtime.recomposeMistralOcr with optional source-id and evidence filters", async () => {
+    const recomposeMistralOcr = vi.fn(async () => ({
+      ok: true,
+      recomposedEvidenceIds: ["ev_ocr_1"],
+      skippedEvidenceIds: [],
+      jobs: [],
+      eventIds: ["evt_recompose_completed"]
+    }));
+    const mountResolver = {
+      resolve: vi.fn(async () => ({
+        ok: true as const,
+        workspace: fakeMountedWorkspaceForCli()
+      }))
+    };
+
+    const output = await handleIngestionCommand({
+      command: "recompose-ocr",
+      argv: ["--workspace", "/Volumes/Cestus", "--source-id", "src_drive_001", "--evidence", "ev_ocr_1"],
+      mountResolver,
+      runtimeFactory: () => fakeRuntimeForCli({ recomposeMistralOcr })
+    });
+
+    expect(recomposeMistralOcr).toHaveBeenCalledWith({
+      sourceCollectionId: "src_drive_001",
+      evidenceId: "ev_ocr_1"
+    });
+    expect(JSON.parse(output)).toEqual({
+      ok: true,
+      recomposedEvidenceIds: ["ev_ocr_1"],
+      skippedEvidenceIds: [],
+      jobs: [],
+      eventIds: ["evt_recompose_completed"]
+    });
+  });
+
   it("delegates update-source to runtime.updateSource with optional rationale", async () => {
     const updateSource = vi.fn(async () => ({
       ok: true,
