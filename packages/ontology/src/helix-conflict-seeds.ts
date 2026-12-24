@@ -14,10 +14,13 @@ import {
 import type { KnowledgeEvent } from "./contracts.js";
 import { containsCredentialShapedEvidenceText } from "./evidence-service.js";
 import { extractionMediaType } from "./extraction-contracts.js";
+import { mergeTabularRowCellsLossless, tabularRowChunkGroupKey } from "./knowledge-table.js";
 import {
   buildConflictSeedQueries,
   canonicalHubDisplayValue,
   dateFieldGroupForLabel,
+  extractIdentifierHubsFromTableCells,
+  extractIdentifierHubsFromText,
   extractStructuredMetricsFromTableCells,
   identifierHubKinds,
   identifierHubLabel,
@@ -302,6 +305,35 @@ export async function findAdvisoryConflictSeeds(
         }
         if ((passage.locator.kind !== "csv" && passage.locator.kind !== "xlsx") || !("cells" in passage.locator)) {
           continue;
+        }
+        const chunkGroupKey = tabularRowChunkGroupKey(passage.locator);
+        if (chunkGroupKey !== undefined) {
+          const siblings = entry.artifact.passages.filter(
+            (candidate) => tabularRowChunkGroupKey(candidate.locator) === chunkGroupKey
+          );
+          const mergedCells = mergeTabularRowCellsLossless(
+            siblings.flatMap((sibling) =>
+              "cells" in sibling.locator
+                ? [{ chunkIndex: "chunkIndex" in sibling.locator ? sibling.locator.chunkIndex : undefined, cells: sibling.locator.cells }]
+                : []
+            )
+          );
+          const reassembledLines = mergedCells.map((cell) => `${cell.header}: ${cell.value}`).join("\n");
+          const reassembledValues = mergedCells.map((cell) => cell.value).join(" ");
+          if (
+            siblings.some((sibling) => containsCredentialShapedEvidenceText(sibling.text)) ||
+            containsCredentialShapedEvidenceText(reassembledLines) ||
+            containsCredentialShapedEvidenceText(reassembledValues)
+          ) {
+            continue;
+          }
+          const rowHubs = [
+            ...extractIdentifierHubsFromTableCells(mergedCells),
+            ...siblings.flatMap((sibling) => extractIdentifierHubsFromText(sibling.text))
+          ];
+          if (!rowHubs.some((candidate) => candidate.stableKey === hub.stableKey)) {
+            continue;
+          }
         }
         const metrics = extractStructuredMetricsFromTableCells(passage.locator.cells);
         const quote = passage.text.length <= 2_000 ? passage.text : undefined;

@@ -704,9 +704,19 @@ node packages/ingestion/bin/cestus-ingest.mjs ingest run-mistral-ocr \
    passage stable keys and span hashes match the previous rebuild. Rebuild
    reads the stored derivative and does not call Mistral.
 
-`.xlsx` files are not OCR. After `parse`, a workbook's passages are cached
-cells. A formula without a cached value is an empty cell. A file that is not a
-workbook remains `ingestion.parse.failed` with the unsupported message.
+`.xlsx` files are not OCR. After `parse`, a workbook's passages are header-bound
+data rows built from cached cells (including valid OOXML workbooks recorded as
+`application/octet-stream`), with Excel serial dates decoded to ISO dates and
+long rows chunked into bounded passages. A formula without a cached value is an
+empty cell. A file that is not a workbook remains `ingestion.parse.failed` with
+the unsupported message. To append upgraded row-level extractions for legacy
+cell-level workbooks or previously unparsed `application/octet-stream` workbooks
+without rewriting ledger history, run:
+
+```bash
+node packages/ingestion/bin/cestus-ingest.mjs ingest reparse \
+  --workspace /srv/cestus/i4-workspace
+```
 
 ## Optional Local Embedding Sidecar (`--profile embeddings`, Phase 2 C5)
 
@@ -726,8 +736,15 @@ run the optional loopback-only embedding sidecar profile on the T5600.
   T5600 to a third-party embedding API.
 - **Zero telemetry & offline default:** The `embeddings` Compose service sets
   `DO_NOT_TRACK=1`, `HF_HUB_DISABLE_TELEMETRY=1`, `HF_HUB_OFFLINE=1`, and
-  `TRANSFORMERS_OFFLINE=1`, and publishes only `127.0.0.1:8082` (configurable
+  `TRANSFORMERS_OFFLINE=1`, enables `--auto-truncate` on the TEI sidecar so
+  passages exceeding a model's 512-token context window never abort batch
+  embedding with HTTP `413`, and publishes only `127.0.0.1:8082` (configurable
   via `HELIX_EMBEDDINGS_HOST_PORT`).
+- **Client-side token-safe truncation & HTTP 413 fallback:** `LoopbackHttpEmbeddingProvider`
+  proactively bounds each embedding input to `CESTUS_EMBEDDINGS_MAX_INPUT_CHARS`
+  (default `1200` characters) before calling `/v1/embeddings`, and if the
+  endpoint still returns HTTP `413`, binary-splits failing batches and applies
+  bounded per-item progressive truncation without aborting the rebuild.
 - **Clean-only embedding & withholding parity:** Tombstoned, quarantined,
   `credential_risk`, content-matched withheld, and credential-shaped passages
   are never sent to `embedBatch` and never receive a `Passage.embedding` vector.
@@ -792,6 +809,8 @@ you explicitly export the loopback embedding endpoint:
 export CESTUS_EMBEDDINGS_BASE_URL="http://127.0.0.1:8082"
 export CESTUS_EMBEDDINGS_MODEL="BAAI/bge-small-en-v1.5"
 export CESTUS_EMBEDDINGS_DIMENSIONS="384"
+# Optional: override client-side per-input truncation ceiling (defaults to 1200 chars)
+# export CESTUS_EMBEDDINGS_MAX_INPUT_CHARS="1200"
 # Optional: override derived cache path (defaults to <workspace>/projections/embeddings-cache)
 # export CESTUS_EMBEDDINGS_CACHE_DIR="/var/lib/cestus-embeddings-cache"
 ```

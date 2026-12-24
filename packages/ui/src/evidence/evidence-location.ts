@@ -2,7 +2,12 @@ import type { EvidenceLocator } from "../../../ontology/src/extraction-contracts
 
 export function locatorLabel(locator: EvidenceLocator) {
   if ((locator.kind === "csv" || locator.kind === "xlsx") && "headerRow" in locator) {
-    return `Sheet ${locator.sheet}, row ${locator.row}, headers ${locator.headers.join(", ")}`;
+    const headers = locator.headers ?? locator.cells.map((cell) => cell.header);
+    const chunkSuffix =
+      locator.chunkIndex !== undefined && locator.chunkCount !== undefined
+        ? `, chunk ${locator.chunkIndex}/${locator.chunkCount}`
+        : "";
+    return `Sheet ${locator.sheet}, row ${locator.row}${chunkSuffix}, headers ${headers.join(", ")}`;
   }
   if (locator.kind === "csv") return `Row ${locator.row}, cell ${locator.column}`;
   if (locator.kind === "xlsx") return `Sheet ${locator.sheet}, row ${locator.row}, column ${locator.column}`;

@@ -2,11 +2,13 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ReadBatch } from "@helix-db/helix-db";
+import { strToU8, zipSync } from "fflate";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   InMemoryHelixGraphTransport,
   type HelixReadClient
 } from "../../helix-contrib/src/index.js";
+import { extractDocument } from "../../ingestion/src/extraction.js";
 import { FileBlobStore } from "../src/blob-store.js";
 import type { AppendableKnowledgeEvent } from "../src/contracts.js";
 import { InMemoryEventLedger } from "../src/event-ledger.js";
@@ -29,6 +31,7 @@ import {
   canonicalHubDisplayValue,
   extractIdentifierHubsFromTableCells,
   extractIdentifierHubsFromText,
+  extractStructuredMetricsFromTableCells,
   identifierHubLabel,
   identifierHubStableKey,
   investigativeProjectionKey,
@@ -2795,5 +2798,201 @@ describe("C8 Devin Review regression coverage", () => {
     expect(ref75k?.contentHash).toBe(docLedgerAmt.contentHash);
     expect(ref75k?.quote).toContain("USD 75000");
     expect(harborSeeds.seeds[0]!.evidenceRefs.every((ref) => ref.evidenceId !== "ev_d168_sched")).toBe(true);
+  });
+
+  it("preserves C8 IdentifierHub mining and structured date/numeric conflict seeds from row-level XLSX extractions with decoded Excel serial dates", async () => {
+    const buildXlsx = (signedSerial: number, rate: string) => Buffer.from(zipSync({
+      "xl/workbook.xml": strToU8(`<?xml version="1.0"?><workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="287g" sheetId="1" r:id="rId1"/></sheets></workbook>`),
+      "xl/_rels/workbook.xml.rels": strToU8(`<?xml version="1.0"?><Relationships><Relationship Id="rId1" Type="worksheet" Target="worksheets/sheet1.xml"/></Relationships>`),
+      "xl/worksheets/sheet1.xml": strToU8(
+        `<?xml version="1.0"?><worksheet><sheetData>` +
+        `<row r="1">` +
+        `<c r="A1" t="inlineStr"><is><t>Agency</t></is></c>` +
+        `<c r="B1" t="inlineStr"><is><t>Contract Number</t></is></c>` +
+        `<c r="C1" t="inlineStr"><is><t>Zip Code</t></is></c>` +
+        `<c r="D1" t="inlineStr"><is><t>Signed Date</t></is></c>` +
+        `<c r="E1" t="inlineStr"><is><t>Per Diem Rate</t></is></c>` +
+        `</row>` +
+        `<row r="2">` +
+        `<c r="A2" t="inlineStr"><is><t>Orange County</t></is></c>` +
+        `<c r="B2" t="inlineStr"><is><t>IGSA-25-45721</t></is></c>` +
+        `<c r="C2"><v>32801</v></c>` +
+        `<c r="D2"><v>${signedSerial}</v></c>` +
+        `<c r="E2" t="inlineStr"><is><t>${rate}</t></is></c>` +
+        `</row>` +
+        `</sheetData></worksheet>`
+      )
+    }));
+
+    const ledger = new InMemoryEventLedger();
+    const { blobStore, derivativeStore } = makeStores("cestus-c8-xlsx-rows-");
+    const transport = new InMemoryHelixGraphTransport();
+
+    await seedSchemaAndAgency(ledger, "src_xlsx_a", "agency_xlsx_a", "Orange County Sheriff", true);
+    await seedSchemaAndAgency(ledger, "src_xlsx_b", "agency_xlsx_b", "ICE Field Office");
+
+    const ingestXlsx = async (
+      evidenceId: string,
+      sourceCollectionId: string,
+      mediaType: string,
+      bytes: Buffer
+    ) => {
+      const stored = await blobStore.put(bytes);
+      const extractionId = `parse_${evidenceId}`;
+      const artifact = await extractDocument({
+        evidenceId,
+        extractionId,
+        sourceContentHash: stored.contentHash,
+        content: bytes,
+        mediaType
+      });
+      const storedArtifact = await derivativeStore.put(Buffer.from(JSON.stringify(artifact), "utf8"));
+      await ledger.append({
+        type: "evidence.ingested",
+        version: 1,
+        streamId: `evidence_${evidenceId}`,
+        context: ctx(`corr_ing_${evidenceId}`),
+        payload: {
+          evidenceId,
+          source: { kind: "file", label: `${evidenceId}.xlsx` },
+          contentHash: stored.contentHash,
+          mediaType,
+          sizeBytes: stored.sizeBytes
+        }
+      });
+      await ledger.append({
+        type: "ingestion.evidence.linked",
+        version: 1,
+        streamId: `ingestion_source_${sourceCollectionId}`,
+        context: ctx(`corr_link_${evidenceId}`),
+        payload: {
+          sourceCollectionId,
+          importBatchId: `imp_${sourceCollectionId}`,
+          evidenceId,
+          contentHash: stored.contentHash,
+          occurrenceIds: [`occ_${evidenceId}`]
+        }
+      });
+      await ledger.append({
+        type: "ingestion.parse.completed",
+        version: 1,
+        streamId: `parse_${extractionId}`,
+        context: ctx(`corr_parse_${evidenceId}`),
+        payload: {
+          parseJobId: extractionId,
+          sourceCollectionId,
+          importBatchId: `imp_${sourceCollectionId}`,
+          evidenceId,
+          lane: "local",
+          parser: { ...localExtractorIdentity },
+          outputHash: storedArtifact.contentHash,
+          outputMediaType: extractionMediaType,
+          completedAt: "2026-08-05T12:00:05.000Z"
+        }
+      });
+      return artifact;
+    };
+
+    const artifactA = await ingestXlsx(
+      "ev_xlsx_c8_a",
+      "src_xlsx_a",
+      "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+      buildXlsx(45721, "$112.50")
+    );
+    const artifactB = await ingestXlsx(
+      "ev_xlsx_c8_b",
+      "src_xlsx_b",
+      "application/octet-stream",
+      buildXlsx(45735, "$128.00")
+    );
+
+    const rowA = artifactA.passages[0]!;
+    expect(rowA.locator.kind === "xlsx" && "cells" in rowA.locator).toBe(true);
+    if (rowA.locator.kind === "xlsx" && "cells" in rowA.locator) {
+      expect(rowA.locator.cells.find((cell) => cell.header === "Zip Code")?.value).toBe("32801");
+      expect(rowA.locator.cells.find((cell) => cell.header === "Signed Date")?.value).toBe("2025-03-05");
+      expect(extractIdentifierHubsFromTableCells(rowA.locator.cells).map((hub) => hub.stableKey)).toEqual([
+        "hub:agency:orange county",
+        "hub:contract:igsa-25-45721"
+      ]);
+      expect(extractStructuredMetricsFromTableCells(rowA.locator.cells)).toEqual([
+        expect.objectContaining({ kind: "date", isoDate: "2025-03-05" }),
+        expect.objectContaining({ kind: "numeric", numericAmount: 112.5, unit: "usd/day" })
+      ]);
+    }
+    expect(artifactB.format).toBe("xlsx");
+
+    await rebuildHelixFromLedger({
+      transport,
+      databaseName: workspaceId,
+      events: await ledger.readAll(),
+      blobStore,
+      derivativeStore
+    });
+
+    const scope = makeScope({
+      client: transport,
+      databaseName: workspaceId,
+      ledger,
+      blobStore,
+      derivativeStore
+    });
+    const seeds = await findAdvisoryConflictSeeds(scope, {
+      hubKeys: [identifierHubStableKey("contract", "igsa-25-45721")]
+    });
+    expect(seeds.seeds).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          conflictKind: "date-divergence",
+          values: ["2025-03-05", "2025-03-19"]
+        }),
+        expect.objectContaining({
+          conflictKind: "quantitative-divergence",
+          values: [112.5, 128]
+        })
+      ])
+    );
+
+    const longNotes = Array.from({ length: 170 }, (_, index) => `Amendment narrative clause ${index}.`).join(" ");
+    const buildSplitRowXlsx = (contractNo: string, notes: string, rate: string) => Buffer.from(zipSync({
+      "xl/workbook.xml": strToU8(`<?xml version="1.0"?><workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="SplitRates" sheetId="1" r:id="rId1"/></sheets></workbook>`),
+      "xl/_rels/workbook.xml.rels": strToU8(`<?xml version="1.0"?><Relationships><Relationship Id="rId1" Type="worksheet" Target="worksheets/sheet1.xml"/></Relationships>`),
+      "xl/worksheets/sheet1.xml": strToU8(
+        `<?xml version="1.0"?><worksheet><sheetData>` +
+        `<row r="1"><c r="A1" t="inlineStr"><is><t>Contract Number</t></is></c><c r="B1" t="inlineStr"><is><t>Notes</t></is></c><c r="C1" t="inlineStr"><is><t>Per Diem Rate</t></is></c></row>` +
+        `<row r="2"><c r="A2" t="inlineStr"><is><t>${contractNo}</t></is></c><c r="B2" t="inlineStr"><is><t>${notes}</t></is></c><c r="C2" t="inlineStr"><is><t>${rate}</t></is></c></row>` +
+        `</sheetData></worksheet>`
+      )
+    }));
+
+    const splitArtA = await ingestXlsx(
+      "ev_xlsx_split_a",
+      "src_xlsx_a",
+      "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+      buildSplitRowXlsx("IGSA-25-SPLIT-9", longNotes, "$140.00")
+    );
+    expect(splitArtA.passages.length).toBeGreaterThan(2);
+    await ingestXlsx(
+      "ev_xlsx_split_b",
+      "src_xlsx_b",
+      "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+      buildSplitRowXlsx("IGSA-25-SPLIT-9", "Short schedule", "$165.00")
+    );
+    await rebuildHelixFromLedger({
+      transport,
+      databaseName: workspaceId,
+      events: await ledger.readAll(),
+      blobStore,
+      derivativeStore
+    });
+    const splitSeeds = await findAdvisoryConflictSeeds(scope, {
+      hubKeys: [identifierHubStableKey("contract", "igsa-25-split-9")]
+    });
+    expect(splitSeeds.seeds).toEqual([
+      expect.objectContaining({
+        conflictKind: "quantitative-divergence",
+        values: [140, 165]
+      })
+    ]);
   });
 });

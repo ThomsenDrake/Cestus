@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { buildGovernanceProjection } from "../../ontology/src/governance-projection.js";
 import { extractDocument, ExtractionFailure, extractionFailureMessages, type PdfToolRunner } from "./extraction.js";
+import { isXlsxWorkbookBytes, xlsxMediaType } from "./media-type.js";
 import { localExtractorIdentity } from "../../ontology/src/extraction-contracts.js";
 import {
   countPdfPagesWithPoppler,
@@ -108,6 +109,11 @@ export interface ImportApprovedInput {
 
 export interface ListIngestionJobsInput {
   readonly sourceCollectionId?: string;
+}
+
+export interface ReparseWorkbooksInput {
+  readonly sourceCollectionId?: string;
+  readonly evidenceId?: string;
 }
 
 export interface ListIngestionSourcesInput {}
@@ -534,6 +540,126 @@ export function createIngestionRuntime(input: CreateIngestionRuntimeInput) {
       });
     },
 
+    async reparseWorkbooks(command: ReparseWorkbooksInput = {}): Promise<IngestionRuntimeResult<IngestionJobListDto & {
+      upgradedEvidenceIds: string[];
+      skippedEvidenceIds: string[];
+      eventIds: string[];
+    }>> {
+      const mounted = requireMountedWorkspace(input.mountedWorkspace, "write");
+      if (!mounted.ok) return mounted;
+      const workspace = mounted.workspace;
+      if (!workspace.capabilities.canWriteDerivatives) return workspaceNotWritableError();
+      return withExtractionLock(workspace, async () => {
+        try {
+          const before = await workspace.ledger.readAll();
+          const projection = buildIngestionProjection(before);
+          if (command.sourceCollectionId !== undefined && !projection.sources.has(command.sourceCollectionId)) {
+            return sourceNotRegisteredError(command.sourceCollectionId);
+          }
+          const governance = buildGovernanceProjection(before);
+          const linksByEvidenceId = new Map<string, { sourceCollectionId: string; importBatchId: string }>();
+          for (const link of projection.evidenceLinks.values()) {
+            if (command.sourceCollectionId !== undefined && link.sourceCollectionId !== command.sourceCollectionId) {
+              continue;
+            }
+            if (!linksByEvidenceId.has(link.evidenceId)) {
+              linksByEvidenceId.set(link.evidenceId, {
+                sourceCollectionId: link.sourceCollectionId,
+                importBatchId: link.importBatchId
+              });
+            }
+          }
+          const upgradedEvidenceIds: string[] = [];
+          const skippedEvidenceIds: string[] = [];
+          const parser = localParser(workspace);
+          const sortedEvidence = [...projection.evidenceById.values()].sort((left, right) =>
+            left.evidenceId.localeCompare(right.evidenceId)
+          );
+          for (const evidence of sortedEvidence) {
+            if (command.evidenceId !== undefined && evidence.evidenceId !== command.evidenceId) {
+              continue;
+            }
+            const link = linksByEvidenceId.get(evidence.evidenceId);
+            if (link === undefined) continue;
+            const evidenceGov = governance.evidenceGovernance.get(evidence.evidenceId);
+            if (evidenceGov?.tombstoned || evidenceGov?.quarantined) {
+              skippedEvidenceIds.push(evidence.evidenceId);
+              continue;
+            }
+            let isWorkbook = evidence.mediaType === xlsxMediaType;
+            if (!isWorkbook && evidence.mediaType === "application/octet-stream") {
+              try {
+                const bytes = await workspace.blobStore.get(evidence.contentHash as `sha256:${string}`);
+                if (
+                  `sha256:${createHash("sha256").update(bytes).digest("hex")}` === evidence.contentHash &&
+                  isXlsxWorkbookBytes(bytes)
+                ) {
+                  isWorkbook = true;
+                }
+              } catch {
+                isWorkbook = false;
+              }
+            }
+            if (!isWorkbook) continue;
+            const existingJobs = [...projection.parseJobs.values()].filter(
+              (job) => job.evidenceId === evidence.evidenceId && job.lane === "local"
+            );
+            const alreadyCurrent = existingJobs.some(
+              (job) =>
+                job.state === "succeeded" &&
+                job.parser.name === localExtractorIdentity.name &&
+                job.parser.version === localExtractorIdentity.version
+            );
+            if (alreadyCurrent) {
+              skippedEvidenceIds.push(evidence.evidenceId);
+              continue;
+            }
+            const parseJobId = localUpgradeParseJobId(link.importBatchId, evidence.contentHash, localExtractorIdentity.version);
+            const existingUpgrade = projection.parseJobs.get(parseJobId);
+            if (existingUpgrade === undefined) {
+              await parser.createLocalParseJob({
+                parseJobId,
+                sourceCollectionId: link.sourceCollectionId,
+                importBatchId: link.importBatchId,
+                evidenceId: evidence.evidenceId,
+                parser: localExtractorIdentity
+              });
+            } else if (
+              existingUpgrade.state === "succeeded" ||
+              existingUpgrade.state === "running" ||
+              (existingUpgrade.state === "failed" && !existingUpgrade.retryable)
+            ) {
+              skippedEvidenceIds.push(evidence.evidenceId);
+              continue;
+            }
+            await executeLocalParse(workspace, {
+              parseJobId,
+              sourceCollectionId: link.sourceCollectionId,
+              importBatchId: link.importBatchId,
+              evidenceId: evidence.evidenceId,
+              lane: "local",
+              parser: localExtractorIdentity,
+              state: "queued"
+            }, input.localExtraction);
+            upgradedEvidenceIds.push(evidence.evidenceId);
+          }
+          const after = await workspace.ledger.readAll();
+          const addedEventIds = eventIdsAddedAfter(before, after);
+          const helixSync = addedEventIds.length > 0 ? await runAfterLedgerCommit(input.afterLedgerCommit, workspace) : undefined;
+          return {
+            ok: true as const,
+            upgradedEvidenceIds,
+            skippedEvidenceIds,
+            jobs: jobsForProjection(buildIngestionProjection(after), command.sourceCollectionId),
+            eventIds: addedEventIds,
+            ...(helixSync === undefined ? {} : { helixSync })
+          };
+        } catch {
+          return runtimeInternalError("jobs");
+        }
+      });
+    },
+
     async listJobs(command: ListIngestionJobsInput): Promise<IngestionRuntimeResult<IngestionJobListDto>> {
       const workspace = requireMountedWorkspace(input.mountedWorkspace, "read");
       if (!workspace.ok) {
@@ -815,6 +941,11 @@ async function createLocalParseJobsForImport(
 
 function localParseJobId(importBatchId: string, contentHash: string): string {
   return `parse_${importBatchId}_extraction_v2_${contentHash.replace("sha256:", "")}`;
+}
+
+function localUpgradeParseJobId(importBatchId: string, contentHash: string, version: string): string {
+  const versionToken = version.replace(/[^a-zA-Z0-9]+/g, "_");
+  return `parse_${importBatchId}_upgrade_v${versionToken}_${contentHash.replace("sha256:", "")}`;
 }
 
 async function projectionFor(workspace: MountedWorkspace): Promise<IngestionProjection> {

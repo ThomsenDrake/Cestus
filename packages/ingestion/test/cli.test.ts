@@ -329,6 +329,41 @@ describe("ingestion CLI command handlers", () => {
     });
   });
 
+  it("delegates the reparse command to runtime.reparseWorkbooks with optional source-id and evidence filters", async () => {
+    const reparseWorkbooks = vi.fn(async () => ({
+      ok: true,
+      upgradedEvidenceIds: ["ev_wb_1"],
+      skippedEvidenceIds: [],
+      jobs: [],
+      eventIds: ["evt_reparse_completed"]
+    }));
+    const mountResolver = {
+      resolve: vi.fn(async () => ({
+        ok: true as const,
+        workspace: fakeMountedWorkspaceForCli()
+      }))
+    };
+
+    const output = await handleIngestionCommand({
+      command: "reparse",
+      argv: ["--workspace", "/Volumes/Cestus", "--source-id", "src_drive_001", "--evidence", "ev_wb_1"],
+      mountResolver,
+      runtimeFactory: () => fakeRuntimeForCli({ reparseWorkbooks })
+    });
+
+    expect(reparseWorkbooks).toHaveBeenCalledWith({
+      sourceCollectionId: "src_drive_001",
+      evidenceId: "ev_wb_1"
+    });
+    expect(JSON.parse(output)).toEqual({
+      ok: true,
+      upgradedEvidenceIds: ["ev_wb_1"],
+      skippedEvidenceIds: [],
+      jobs: [],
+      eventIds: ["evt_reparse_completed"]
+    });
+  });
+
   it("delegates update-source to runtime.updateSource with optional rationale", async () => {
     const updateSource = vi.fn(async () => ({
       ok: true,

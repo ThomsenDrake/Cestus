@@ -6,6 +6,8 @@ import { extractionArtifactSchema, extractionMediaType, type ExtractionArtifact 
 import { knowledgeCitationSchema, type KnowledgeCitation } from "../../ontology/src/knowledge-contracts.js";
 import type { MountedWorkspace } from "../../ingestion/src/mount-contract.js";
 import { buildEvidenceItem, buildEvidenceWorkspaceDto, type EvidenceItemDto } from "../../ingestion/src/read-api.js";
+import { isXlsxWorkbookBytes } from "../../ingestion/src/media-type.js";
+import { mergeTabularRowCellsLossless, tabularRowChunkGroupKey } from "../../ontology/src/knowledge-table.js";
 import { readXlsxSheets } from "../../ingestion/src/xlsx-workbook.js";
 import { type ActorRef, type EvidenceDerivation, type KnowledgeEvent, type KnowledgeEventOf } from "../../ontology/src/contracts.js";
 import { containsCredentialShapedEvidenceText, credentialShapedEvidenceRegions } from "../../ontology/src/evidence-service.js";
@@ -151,9 +153,26 @@ async function readContentFromSnapshot(workspace: MountedWorkspace, events: read
         screenHeader(names.join(" "));
       }
     }
+    const chunkGroups = new Map<string, { chunkIndex?: number | undefined; cells: readonly { column: number; header: string; value: string }[] }[]>();
     for (const { locator } of extraction.passages) {
-      if ((locator.kind !== "csv" && locator.kind !== "xlsx") || !("headers" in locator)) continue;
-      screenTableHeader(locator);
+      if ((locator.kind !== "csv" && locator.kind !== "xlsx") || !("headerRow" in locator)) continue;
+      if (locator.headers !== undefined) {
+        screenTableHeader({ sheet: locator.sheet, headers: locator.headers, columnStart: locator.columnStart });
+      }
+      const groupKey = tabularRowChunkGroupKey(locator);
+      if (groupKey !== undefined) {
+        const list = chunkGroups.get(groupKey) ?? [];
+        list.push({ chunkIndex: locator.chunkIndex, cells: locator.cells });
+        chunkGroups.set(groupKey, list);
+      }
+    }
+    for (const chunks of chunkGroups.values()) {
+      const merged = mergeTabularRowCellsLossless(chunks);
+      const reassembledLines = merged.map((cell) => `${cell.header}: ${cell.value}`).join("\n");
+      const reassembledValues = merged.map((cell) => cell.value).join(" ");
+      if (containsCredentialShapedEvidenceText(reassembledLines) || containsCredentialShapedEvidenceText(reassembledValues)) {
+        throw new EvidenceContentError(403, "Content requires credential-risk review before reading or search.");
+      }
     }
     extractionHash = selected.payload.outputHash as Hash;
   }
@@ -189,7 +208,7 @@ export async function readEvidenceOriginal(workspace: MountedWorkspace, actor: A
   const item = authorizeEvidence(events, evidenceId, actor);
   const bytes = await workspace.blobStore.get(item.contentHash as Hash);
   if ((item.mediaType?.startsWith("text/") || item.mediaType === "application/csv") && containsCredentialShapedEvidenceText(bytes.toString("utf8"))) throw new EvidenceContentError(403, "Original requires credential-risk review.");
-  if (item.mediaType === xlsxMediaType) {
+  if (item.mediaType === xlsxMediaType || (item.mediaType === "application/octet-stream" && isXlsxWorkbookBytes(bytes))) {
     let sheets: ReturnType<typeof readXlsxSheets>;
     try { sheets = readXlsxSheets(bytes); }
     catch { throw new EvidenceContentError(403, "Workbook original could not be screened for credential risk."); }

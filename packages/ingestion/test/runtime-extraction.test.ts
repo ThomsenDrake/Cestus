@@ -1,12 +1,14 @@
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { strToU8, zipSync } from "fflate";
 import { createIngestionRuntime } from "../src/runtime.js";
 import { buildIngestionProjection } from "../src/projection.js";
 import { buildEvidenceWorkspaceDto } from "../src/read-api.js";
 import { LocalParseService } from "../src/parser.js";
 import { syntheticPdf } from "./fixtures/synthetic-pdf.js";
 import { extractionArtifactSchema } from "../../ontology/src/extraction-contracts.js";
+import { GovernanceService } from "../../ontology/src/governance-service.js";
 import { createFakeMountedWorkspace } from "./runtime-test-helpers.js";
 const actor = { id: "actor_extraction_test", kind: "human" as const, label: "Extraction test" };
 const roots: string[] = [];
@@ -57,7 +59,7 @@ describe("queued local extraction through ingestion runtime", () => {
     const projection = buildIngestionProjection(await workspace.ledger.readAll());
     const originalJob = [...projection.parseJobs.values()].find((job) => projection.evidenceById.get(job.evidenceId)?.mediaType === "application/pdf")!;
     expect(originalJob.parseJobId).toContain("_extraction_v2_");
-    expect(originalJob.parser.version).toBe("1.3.0");
+    expect(originalJob.parser.version).toBe("1.4.0");
     expect(originalJob).toMatchObject({ state: "succeeded", coverageStatus: "partial" });
     expect(await runtime.readReview({ sourceCollectionId: "src_test" })).toMatchObject({ ok: true, review: { parseJobs: expect.arrayContaining([expect.objectContaining({ parseJobId: originalJob.parseJobId, coverageStatus: "partial" })]) } });
     expect(await runtime.listJobs({ sourceCollectionId: "src_test" })).toMatchObject({ ok: true, jobs: expect.arrayContaining([expect.objectContaining({ jobId: originalJob.parseJobId, state: "succeeded", coverageStatus: "partial" })]) });
@@ -90,7 +92,7 @@ describe("queued local extraction through ingestion runtime", () => {
     await importVersion(runtime, "upgraded");
     await runtime.runParseJobs({});
     const updated = [...buildIngestionProjection(await workspace.ledger.readAll()).parseJobs.values()].find((job) => job.importBatchId === "imp_upgraded")!;
-    expect(updated).toMatchObject({ parser: { version: "1.3.0" }, state: "succeeded" });
+    expect(updated).toMatchObject({ parser: { version: "1.4.0" }, state: "succeeded" });
   });
   it("leaves completed legacy artifacts and citation identities unchanged after upgrading extraction", async () => {
     const { workspace, runtime } = await prepared();
@@ -106,7 +108,7 @@ describe("queued local extraction through ingestion runtime", () => {
     expect(await workspace.derivativeStore.get(completion.payload.outputHash as `sha256:${string}`)).toEqual(originalBytes);
     const all = buildIngestionProjection(await workspace.ledger.readAll());
     expect(all.parseJobs.get(legacy.parseJobId)).toMatchObject({ state: "succeeded", parser: { version: "1.0.0" }, outputHash: completion.payload.outputHash });
-    expect(all.parseJobs.get(current.parseJobId)).toMatchObject({ state: "succeeded", parser: { version: "1.3.0" } });
+    expect(all.parseJobs.get(current.parseJobId)).toMatchObject({ state: "succeeded", parser: { version: "1.4.0" } });
     expect((await workspace.ledger.readAll()).filter((event) => event.type === "ingestion.parse.completed" && event.payload.parseJobId === legacy.parseJobId)).toHaveLength(1);
   });
   it("keeps interrupted jobs failed until explicit retry, then creates exactly one result", async () => {
@@ -130,5 +132,169 @@ describe("queued local extraction through ingestion runtime", () => {
     expect((await workspace.ledger.readAll()).some((event) => event.type === "ingestion.parse.completed")).toBe(false);
     const blocked = createIngestionRuntime({ mountedWorkspace: { ...workspace, capabilities: { ...workspace.capabilities, canWriteDerivatives: false } }, actor });
     expect(await blocked.runParseJobs({})).toMatchObject({ ok: false, error: { code: "INGESTION_WORKSPACE_NOT_WRITABLE" } });
+  });
+  it("appends upgraded row-level extractions for legacy cell-level and octet-stream workbooks idempotently while skipping quarantined items", async () => {
+    const workspace = createFakeMountedWorkspace();
+    roots.push(workspace.rootDir);
+    const sourceRoot = join(workspace.rootDir, "workbooks");
+    mkdirSync(sourceRoot);
+    const runtime = createIngestionRuntime({ mountedWorkspace: workspace, actor });
+    await runtime.registerSource({ sourceCollectionId: "src_wb", label: "Workbooks", rootUri: `file://${sourceRoot}`, sourceRoot });
+
+    const makeWorkbook = (agency: string, serial: number) => Buffer.from(zipSync({
+      "xl/workbook.xml": strToU8(`<?xml version="1.0"?><workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Agreements" sheetId="1" r:id="rId1"/></sheets></workbook>`),
+      "xl/_rels/workbook.xml.rels": strToU8(`<?xml version="1.0"?><Relationships><Relationship Id="rId1" Type="worksheet" Target="worksheets/sheet1.xml"/></Relationships>`),
+      "xl/worksheets/sheet1.xml": strToU8(`<?xml version="1.0"?><worksheet><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Agency</t></is></c><c r="B1" t="inlineStr"><is><t>Signed Date</t></is></c></row><row r="2"><c r="A2" t="inlineStr"><is><t>${agency}</t></is></c><c r="B2"><v>${serial}</v></c></row></sheetData></worksheet>`)
+    }));
+
+    const legacyBlob = await workspace.blobStore.put(makeWorkbook("Orange County", 45721));
+    const octetBlob = await workspace.blobStore.put(makeWorkbook("Osceola County", 45694));
+    const quarantinedBlob = await workspace.blobStore.put(makeWorkbook("Quarantined County", 45700));
+    const context = {
+      actor,
+      occurredAt: "2026-08-05T12:00:00.000Z",
+      correlationId: "corr_reparse_test",
+      coreVersion: "0.1.0",
+      packVersions: { core: "0.1.0" }
+    };
+
+    const seedEvidence = async (evidenceId: string, label: string, contentHash: `sha256:${string}`, mediaType: string, sizeBytes: number) => {
+      await workspace.ledger.append({
+        type: "evidence.ingested",
+        version: 1,
+        streamId: `evidence_${evidenceId}`,
+        context,
+        payload: { evidenceId, source: { kind: "file", label }, contentHash, mediaType, sizeBytes }
+      });
+      await workspace.ledger.append({
+        type: "ingestion.evidence.linked",
+        version: 1,
+        streamId: "ingestion_source_src_wb",
+        context,
+        payload: {
+          sourceCollectionId: "src_wb",
+          importBatchId: "imp_wb",
+          evidenceId,
+          contentHash,
+          occurrenceIds: [`occ_${evidenceId}`]
+        }
+      });
+    };
+
+    await seedEvidence("ev_legacy_xlsx", "legacy.xlsx", legacyBlob.contentHash, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", legacyBlob.sizeBytes);
+    await seedEvidence("ev_octet_xlsx", "download_001", octetBlob.contentHash, "application/octet-stream", octetBlob.sizeBytes);
+    await seedEvidence("ev_quarantined_xlsx", "restricted.xlsx", quarantinedBlob.contentHash, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", quarantinedBlob.sizeBytes);
+
+    const parser = new LocalParseService({ ledger: workspace.ledger, derivativeStore: workspace.derivativeStore, actor });
+    const legacyJob = {
+      parseJobId: "parse_imp_wb_legacy_v1",
+      sourceCollectionId: "src_wb",
+      importBatchId: "imp_wb",
+      evidenceId: "ev_legacy_xlsx",
+      parser: { name: "cestus-local-extraction", version: "1.1.0" }
+    };
+    await parser.createLocalParseJob(legacyJob);
+    const legacyArtifact = extractionArtifactSchema.parse({
+      schemaVersion: "evidence-extraction.v1",
+      extractionId: legacyJob.parseJobId,
+      evidenceId: "ev_legacy_xlsx",
+      sourceContentHash: legacyBlob.contentHash,
+      extractor: legacyJob.parser,
+      format: "xlsx",
+      text: "Orange County\n\n45721",
+      passages: [
+        { locator: { kind: "xlsx", sheet: 1, row: 2, column: 1, valueView: "cached" }, text: "Orange County" },
+        { locator: { kind: "xlsx", sheet: 1, row: 2, column: 2, valueView: "cached" }, text: "45721" }
+      ]
+    });
+    const legacyDone = await parser.completeExtraction(legacyJob, legacyArtifact);
+    const legacyBytesBefore = await workspace.derivativeStore.get(legacyDone.payload.outputHash as `sha256:${string}`);
+
+    const failedOctetJob = {
+      parseJobId: "parse_imp_wb_octet_failed",
+      sourceCollectionId: "src_wb",
+      importBatchId: "imp_wb",
+      evidenceId: "ev_octet_xlsx",
+      parser: { name: "cestus-local-extraction", version: "1.3.0" }
+    };
+    await parser.createLocalParseJob(failedOctetJob);
+    await parser.failParseJob({ ...failedOctetJob, message: "unsupported", retryable: false });
+
+    const governance = new GovernanceService({ ledger: workspace.ledger, actor });
+    await governance.quarantineEvidence({
+      evidenceId: "ev_quarantined_xlsx",
+      quarantineId: "quarantine_wb_1",
+      quarantinedBy: actor.id,
+      reason: "Held for legal review",
+      lockLevel: "all"
+    });
+
+    const first = await runtime.reparseWorkbooks({ sourceCollectionId: "src_wb" });
+    expect(first.ok).toBe(true);
+    if (!first.ok) throw new Error("Expected reparseWorkbooks to succeed");
+    expect(first.upgradedEvidenceIds).toEqual(["ev_legacy_xlsx", "ev_octet_xlsx"]);
+    expect(first.skippedEvidenceIds).toEqual(["ev_quarantined_xlsx"]);
+
+    expect(await workspace.derivativeStore.get(legacyDone.payload.outputHash as `sha256:${string}`)).toEqual(legacyBytesBefore);
+
+    const afterProjection = buildIngestionProjection(await workspace.ledger.readAll());
+    const upgradedLegacyJob = [...afterProjection.parseJobs.values()].find(
+      (job) => job.evidenceId === "ev_legacy_xlsx" && job.parser.version === "1.4.0"
+    )!;
+    const upgradedOctetJob = [...afterProjection.parseJobs.values()].find(
+      (job) => job.evidenceId === "ev_octet_xlsx" && job.parser.version === "1.4.0"
+    )!;
+    expect(upgradedLegacyJob.state).toBe("succeeded");
+    expect(upgradedOctetJob.state).toBe("succeeded");
+
+    const upgradedLegacyArtifact = extractionArtifactSchema.parse(
+      JSON.parse((await workspace.derivativeStore.get(upgradedLegacyJob.outputHash as `sha256:${string}`)).toString("utf8"))
+    );
+    expect(upgradedLegacyArtifact.passages).toHaveLength(1);
+    expect(upgradedLegacyArtifact.passages[0]!.text).toBe("Agency: Orange County\nSigned Date: 2025-03-05");
+
+    const upgradedOctetArtifact = extractionArtifactSchema.parse(
+      JSON.parse((await workspace.derivativeStore.get(upgradedOctetJob.outputHash as `sha256:${string}`)).toString("utf8"))
+    );
+    expect(upgradedOctetArtifact.format).toBe("xlsx");
+    expect(upgradedOctetArtifact.passages[0]!.text).toBe("Agency: Osceola County\nSigned Date: 2025-02-06");
+
+    const second = await runtime.reparseWorkbooks({ sourceCollectionId: "src_wb" });
+    expect(second).toMatchObject({
+      ok: true,
+      upgradedEvidenceIds: [],
+      skippedEvidenceIds: ["ev_legacy_xlsx", "ev_octet_xlsx", "ev_quarantined_xlsx"],
+      eventIds: []
+    });
+
+    const corruptBlob = await workspace.blobStore.put(Buffer.from("not-a-valid-xlsx-file"));
+    await seedEvidence(
+      "ev_a_corrupt_xlsx",
+      "corrupt.xlsx",
+      corruptBlob.contentHash,
+      "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+      corruptBlob.sizeBytes
+    );
+    const third = await runtime.reparseWorkbooks({ sourceCollectionId: "src_wb" });
+    expect(third.ok).toBe(true);
+    const afterCorrupt = buildIngestionProjection(await workspace.ledger.readAll());
+    const failedCorruptJob = [...afterCorrupt.parseJobs.values()].find(
+      (job) => job.evidenceId === "ev_a_corrupt_xlsx" && job.parser.version === "1.4.0"
+    );
+    expect(failedCorruptJob).toMatchObject({ state: "failed", retryable: false });
+
+    const laterGoodBlob = await workspace.blobStore.put(makeWorkbook("Volusia County", 45740));
+    await seedEvidence(
+      "ev_z_later_xlsx",
+      "later.xlsx",
+      laterGoodBlob.contentHash,
+      "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+      laterGoodBlob.sizeBytes
+    );
+    const fourth = await runtime.reparseWorkbooks({ sourceCollectionId: "src_wb" });
+    expect(fourth.ok).toBe(true);
+    if (!fourth.ok) throw new Error("Expected rerun after non-retryable failure to succeed");
+    expect(fourth.upgradedEvidenceIds).toEqual(["ev_z_later_xlsx"]);
+    expect(fourth.skippedEvidenceIds).toContain("ev_a_corrupt_xlsx");
   });
 });

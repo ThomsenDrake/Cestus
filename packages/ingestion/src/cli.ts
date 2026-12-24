@@ -9,6 +9,7 @@ import type {
   IngestionDiagnosticsInput,
   ListIngestionJobsInput,
   RegisterSourceInput,
+  ReparseWorkbooksInput,
   RetryIngestionJobInput,
   RunMistralOcrCommand,
   UpdateSourceInput
@@ -31,6 +32,7 @@ export const ingestionOperationalCommands = [
   "approve-import",
   "import",
   "parse",
+  "reparse",
   "jobs",
   "list-jobs",
   "retry",
@@ -101,6 +103,7 @@ export interface IngestionCliRuntime {
   approveRawImport(input: ApproveRawImportInput): Promise<unknown> | unknown;
   importApproved(input: ImportApprovedInput): Promise<unknown> | unknown;
   runParseJobs?(input: ListIngestionJobsInput): Promise<unknown> | unknown;
+  reparseWorkbooks?(input: ReparseWorkbooksInput): Promise<unknown> | unknown;
   listJobs(input: ListIngestionJobsInput): Promise<unknown> | unknown;
   retryJob(input: RetryIngestionJobInput): Promise<unknown> | unknown;
   approveProviderParsing(input: ApproveProviderParsingInput): Promise<unknown> | unknown;
@@ -203,6 +206,7 @@ export function formatIngestionCliUsage(executableName = "cestus-ingest"): strin
     "  approve-import      Approve a dry-run batch for raw import (batch id must start with imp_).",
     "  import              Import approved unique evidence blobs.",
     "  parse               Run queued local extraction/parse jobs.",
+    "  reparse             Append upgraded local row-level extractions for outdated or sniffed workbooks.",
     "  jobs                List ingestion jobs.",
     "  retry               Retry a failed ingestion job.",
     "  approve-provider    Approve an outbound provider parse batch.",
@@ -358,6 +362,11 @@ async function callRuntime(
         throw new Error("Ingestion runtime does not expose runParseJobs.");
       }
       return runtime.runParseJobs(optionalSourceInput(argv));
+    case "reparse":
+      if (runtime.reparseWorkbooks === undefined) {
+        throw new Error("Ingestion runtime does not expose reparseWorkbooks.");
+      }
+      return runtime.reparseWorkbooks(reparseInput(argv));
     case "jobs":
     case "list-jobs":
       return runtime.listJobs(optionalSourceInput(argv));
@@ -519,6 +528,16 @@ function optionalSourceInput(argv: ParsedArgv): ListIngestionJobsInput & Ingesti
   return sourceCollectionId === undefined ? {} : { sourceCollectionId };
 }
 
+function reparseInput(argv: ParsedArgv): ReparseWorkbooksInput {
+  const sourceCollectionId = optionValue(argv, "source-id");
+  const evidenceId = optionValue(argv, "evidence");
+
+  return {
+    ...(sourceCollectionId === undefined ? {} : { sourceCollectionId }),
+    ...(evidenceId === undefined ? {} : { evidenceId })
+  };
+}
+
 function retryInput(argv: ParsedArgv): RetryIngestionJobInput {
   return {
     jobId: requiredOption(argv, "job")
@@ -660,6 +679,7 @@ const ingestionRuntimeCommands = [
   "approve-import",
   "import",
   "parse",
+  "reparse",
   "jobs",
   "list-jobs",
   "retry",

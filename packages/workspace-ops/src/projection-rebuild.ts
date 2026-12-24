@@ -74,7 +74,8 @@ export function createHelixProjectionBuilder(
             documents: rebuilt.documents,
             hiddenEvidenceIds: rebuilt.hiddenEvidenceIds,
             ...(rebuilt.embeddingModelId === undefined ? {} : { embeddingModelId: rebuilt.embeddingModelId }),
-            ...(rebuilt.embeddingDimensions === undefined ? {} : { embeddingDimensions: rebuilt.embeddingDimensions })
+            ...(rebuilt.embeddingDimensions === undefined ? {} : { embeddingDimensions: rebuilt.embeddingDimensions }),
+            ...(rebuilt.embeddingMaxInputChars === undefined ? {} : { embeddingMaxInputChars: rebuilt.embeddingMaxInputChars })
           },
           null,
           2

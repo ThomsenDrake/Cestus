@@ -26,13 +26,38 @@ const tableHeaderSchema = z.object({
     column >= header.columnStart && column <= header.columnEnd && (index === 0 || column > columns[index - 1]!.column)) ?? true,
   "Declared headers do not match the table span.");
 const tableLocatorFields = {
-  ...tableHeaderFields,
+  sheet: z.string().min(1).max(500),
+  headerRow: positiveInt,
+  columnStart: positiveInt,
+  columnEnd: positiveInt,
+  headers: z.array(z.string().min(1).max(500)).min(1).max(1024).optional(),
   row: positiveInt,
   omittedColumns: z.array(positiveInt).max(1024),
-  cells: z.array(tableCellSchema).max(1024)
+  cells: z.array(tableCellSchema).max(1024),
+  chunkIndex: positiveInt.optional(),
+  chunkCount: positiveInt.optional()
 };
-const tableSpan = (locator: { columnStart: number; columnEnd: number; row: number; headerRow: number }) =>
-  locator.columnEnd >= locator.columnStart && locator.row > locator.headerRow;
+const tableSpan = (locator: {
+  columnStart: number;
+  columnEnd: number;
+  headers?: readonly string[] | undefined;
+  row: number;
+  headerRow: number;
+  chunkIndex?: number | undefined;
+  chunkCount?: number | undefined;
+}) => {
+  if (locator.columnEnd < locator.columnStart || locator.row <= locator.headerRow) return false;
+  if (locator.chunkIndex === undefined && locator.chunkCount === undefined) {
+    return locator.headers !== undefined;
+  }
+  return (
+    locator.chunkIndex !== undefined &&
+    locator.chunkCount !== undefined &&
+    locator.chunkCount > 1 &&
+    locator.chunkIndex >= 1 &&
+    locator.chunkIndex <= locator.chunkCount
+  );
+};
 const legacyCsvLocatorSchema = z.object({ kind: z.literal("csv"), row: positiveInt, column: positiveInt }).strict();
 const rowCsvLocatorSchema = z.object({ kind: z.literal("csv"), ...tableLocatorFields }).strict().refine(tableSpan, "Table span is invalid.");
 const legacyXlsxLocatorSchema = z.object({
@@ -153,6 +178,21 @@ export const extractionArtifactSchema = z.object({
     if (new Set(artifact.tableHeaders.map(header => header.sheet)).size !== artifact.tableHeaders.length)
       ctx.addIssue({ code: "custom", message: "Each extracted sheet has one header." });
   }
+  for (const passage of artifact.passages) {
+    const locator = passage.locator;
+    if ((locator.kind === "csv" || locator.kind === "xlsx") && "headerRow" in locator && locator.headers === undefined) {
+      const matchedHeader = artifact.tableHeaders?.find(
+        (header) =>
+          header.sheet === locator.sheet &&
+          header.headerRow === locator.headerRow &&
+          header.columnStart === locator.columnStart &&
+          header.columnEnd === locator.columnEnd
+      );
+      if (matchedHeader === undefined) {
+        ctx.addIssue({ code: "custom", message: "Chunked table locators without inline headers require a matching tableHeaders entry." });
+      }
+    }
+  }
   if (artifact.format === "image") {
     if (artifact.pdfCoverage !== undefined) ctx.addIssue({ code: "custom", message: "Image derivatives do not use PDF page coverage." });
     if (artifact.pageConfidence?.length !== 1 || artifact.pageConfidence[0]?.page !== 1) ctx.addIssue({ code: "custom", message: "An image derivative records confidence for page 1." });
@@ -180,7 +220,7 @@ export type ExtractionArtifact = z.infer<typeof extractionArtifactSchema>;
 export type EvidenceLocator = z.infer<typeof evidenceLocatorSchema>;
 export type ExtractedTableHeader = z.infer<typeof tableHeaderSchema>;
 export const extractionMediaType = "application/vnd.cestus.extraction+json";
-export const localExtractorIdentity = { name: "cestus-local-extraction", version: "1.3.0" } as const;
+export const localExtractorIdentity = { name: "cestus-local-extraction", version: "1.4.0" } as const;
 export const mistralOcrParserIdentity = { name: "mistral-ocr", version: "1.0.0" } as const;
 export const mistralOcrEndpoint = "https://api.mistral.ai/v1/ocr" as const;
 export const mistralOcrModelAlias = "mistral-ocr-latest" as const;

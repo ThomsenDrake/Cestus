@@ -20,7 +20,7 @@ import {
   stableIngestionError,
   type IngestionRuntimeError
 } from "./runtime-types.js";
-import { ingestionMediaTypeForPath } from "./media-type.js";
+import { resolveIngestionMediaType } from "./media-type.js";
 
 const archiveLimits = {
   maxEntries: 10000,
@@ -124,7 +124,7 @@ export function materializeApprovedOccurrences(
       occurrenceId: occurrence.occurrenceId,
       content: currentItem.content,
       sourcePath: currentItem.materializedSourcePath,
-      mediaType: ingestionMediaTypeForPath(currentItem.mediaTypePath)
+      mediaType: resolveIngestionMediaType(currentItem.mediaTypePath, currentItem.content)
     });
   }
 
