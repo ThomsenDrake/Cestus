@@ -1,10 +1,18 @@
 import { createHash } from "node:crypto";
 import { buildGovernanceProjection } from "../../ontology/src/governance-projection.js";
-import { extractDocument, ExtractionFailure, extractionFailureMessages } from "./extraction.js";
+import { extractDocument, ExtractionFailure, extractionFailureMessages, type PdfToolRunner } from "./extraction.js";
 import { localExtractorIdentity } from "../../ontology/src/extraction-contracts.js";
-import { countPdfPagesWithPoppler, createMistralOcrHttpTransport, isWorkspaceOcrMedia, type MistralOcrTransport } from "./mistral-ocr.js";
+import {
+  countPdfPagesWithPoppler,
+  createMistralOcrHttpTransport,
+  createPopplerPdfPageRenderer,
+  isWorkspaceOcrMedia,
+  type CreatePdfPageRenderer,
+  type MistralOcrTransport
+} from "./mistral-ocr.js";
 import { approveMistralOcr, runApprovedMistralOcr, runWorkspaceMistralOcr, type MistralOcrPlan, type MistralOcrRefusal } from "./mistral-ocr-job.js";
 import { configureParseEngine, latestParseEngine, type ParseEngineMode } from "./parse-engine.js";
+import type { LocalPdfOcrConfig } from "./pdf-local-ocr.js";
 import { fileURLToPath } from "node:url";
 import type { z } from "zod";
 import {
@@ -52,9 +60,15 @@ export interface CreateIngestionRuntimeInput {
   readonly actor: ActorRef;
   readonly providerRegistry?: Readonly<Record<string, unknown>>;
   readonly afterLedgerCommit?: (workspace: MountedWorkspace) => Promise<IngestionHelixSyncStatus>;
+  readonly localExtraction?: {
+    readonly maxPdfInputBytes?: number;
+    readonly localOcr?: LocalPdfOcrConfig;
+    readonly runPdfTool?: PdfToolRunner;
+  };
   readonly mistralOcr?: {
     readonly transport?: MistralOcrTransport;
     readonly countPdfPages?: (content: Buffer) => Promise<number>;
+    readonly createPdfPageRenderer?: CreatePdfPageRenderer;
     readonly now?: () => string;
   };
 }
@@ -506,7 +520,7 @@ export function createIngestionRuntime(input: CreateIngestionRuntimeInput) {
             }
             if (job.state === "running") {
               await localParser(workspace).failParseJob({ ...parseInputFor(job), message: extractionFailureMessages.interrupted, retryable: true });
-            } else if (job.state === "queued") await executeLocalParse(workspace, job);
+            } else if (job.state === "queued") await executeLocalParse(workspace, job, input.localExtraction);
           }
           const after = await workspace.ledger.readAll();
           const helixSync = await runAfterLedgerCommit(input.afterLedgerCommit, workspace);
@@ -555,7 +569,7 @@ export function createIngestionRuntime(input: CreateIngestionRuntimeInput) {
             if (input.actor.kind !== "human") return ocrRefusal("approval");
             await settleWorkspaceOcrJob(workspace.workspace, job);
           } else {
-            await executeLocalParse(workspace.workspace, job);
+            await executeLocalParse(workspace.workspace, job, input.localExtraction);
           }
           const after = await workspace.workspace.ledger.readAll();
           return { ok: true as const, job: jobsForProjection(buildIngestionProjection(after)).find((candidate) => candidate.jobId === command.jobId)!, review: await reviewFor(workspace.workspace, job.sourceCollectionId), eventIds: eventIdsAddedAfter(before, after) };
@@ -708,7 +722,11 @@ function localParser(workspace: MountedWorkspace): LocalParseService {
 function parseInputFor(job: IngestionParseJobSummary) {
   return { parseJobId: job.parseJobId, sourceCollectionId: job.sourceCollectionId, importBatchId: job.importBatchId, evidenceId: job.evidenceId, parser: job.parser };
 }
-async function executeLocalParse(workspace: MountedWorkspace, job: IngestionParseJobSummary): Promise<void> {
+async function executeLocalParse(
+  workspace: MountedWorkspace,
+  job: IngestionParseJobSummary,
+  localExtraction?: CreateIngestionRuntimeInput["localExtraction"]
+): Promise<void> {
   const parser = localParser(workspace);
   const input = parseInputFor(job);
   const projection = await projectionFor(workspace);
@@ -728,7 +746,10 @@ async function executeLocalParse(workspace: MountedWorkspace, job: IngestionPars
       : undefined;
     const artifact = await extractDocument({
       evidenceId: job.evidenceId, extractionId: job.parseJobId, sourceContentHash: evidence.contentHash,
-      mediaType: evidence.mediaType, content, ...(sheetLabel === undefined ? {} : { sheetLabel })
+      mediaType: evidence.mediaType, content, ...(sheetLabel === undefined ? {} : { sheetLabel }),
+      ...(localExtraction?.maxPdfInputBytes === undefined ? {} : { maxPdfInputBytes: localExtraction.maxPdfInputBytes }),
+      ...(localExtraction?.localOcr === undefined ? {} : { localOcr: localExtraction.localOcr }),
+      ...(localExtraction?.runPdfTool === undefined ? {} : { runPdfTool: localExtraction.runPdfTool })
     });
     await assertLocalProcessingAllowed(workspace, job.evidenceId);
     await parser.completeExtraction(input, artifact);
@@ -919,6 +940,7 @@ function mistralDependencies(workspace: MountedWorkspace, input: CreateIngestion
     human: { id: actor.id, kind: actor.kind, label: actor.label },
     transport: input.mistralOcr?.transport ?? createMistralOcrHttpTransport(),
     countPdfPages: input.mistralOcr?.countPdfPages ?? countPdfPagesWithPoppler,
+    createPdfPageRenderer: input.mistralOcr?.createPdfPageRenderer ?? createPopplerPdfPageRenderer,
     ...(input.mistralOcr?.now === undefined ? {} : { now: input.mistralOcr.now })
   };
 }
@@ -932,13 +954,13 @@ function ocrRefusal(error: MistralOcrRefusal): IngestionRuntimeResult<never> {
     });
   }
   const message = error === "limit"
-    ? "Mistral OCR was not sent. The file is outside the 50 MiB, 20 MiB image, or 1000 page cap."
+    ? "Mistral OCR was not sent. The file is outside the 200 MiB PDF, 20 MiB image, or 1000 page cap."
     : error === "invalid-pdf"
       ? "Mistral OCR was not sent. The PDF is corrupt, incomplete, or encrypted."
       : error === "timeout"
-        ? "Mistral OCR was not sent. Page counting exceeded its time limit."
+        ? "Mistral OCR was not sent. Local PDF processing exceeded its time limit."
         : error === "unavailable"
-          ? "Mistral OCR was not sent. Local PDF page counting is unavailable."
+          ? "Mistral OCR was not sent. Local PDF tools (pdfinfo/pdftoppm) are unavailable."
           : error === "unconfigured"
             ? "Mistral OCR was not sent. Set MISTRAL_API_KEY in the environment for the approved job."
             : error === "storage"

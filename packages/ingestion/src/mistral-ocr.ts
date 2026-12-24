@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
@@ -14,6 +14,7 @@ import {
 
 export const mistralOcrLimits = {
   maxPdfBytes: 50_000_000,
+  maxFallbackPdfBytes: 200 * 1024 * 1024,
   maxImageBytes: 20_000_000,
   maxPages: 1_000,
   windowPages: 50,
@@ -39,7 +40,20 @@ export interface OcrWindowPlan {
 }
 
 export type OcrMediaType = "application/pdf" | "image/png" | "image/jpeg" | "image/webp" | "image/tiff";
+export type OcrTransportMode = "pdf-document" | "pdf-page-images" | "image";
 export const mistralImageMediaTypes = ["image/png", "image/jpeg", "image/webp", "image/tiff"] as const;
+
+export interface RenderedPdfPageImage {
+  readonly mediaType: "image/jpeg" | "image/png";
+  readonly bytes: Buffer;
+}
+
+export interface PdfPageRenderer {
+  renderPage(pageIndex: number): Promise<RenderedPdfPageImage>;
+  close(): Promise<void>;
+}
+
+export type CreatePdfPageRenderer = (content: Buffer) => Promise<PdfPageRenderer>;
 
 export function isWorkspaceOcrMedia(mediaType: string): boolean {
   return mediaType === "application/pdf" || (mistralImageMediaTypes as readonly string[]).includes(mediaType);
@@ -62,7 +76,7 @@ export class MistralOcrResponseError extends Error {
   }
 }
 
-export function planOcrWindows(pageCount: number, windowPages = mistralOcrLimits.windowPages): OcrWindowPlan[] {
+export function planOcrWindows(pageCount: number, windowPages: number = mistralOcrLimits.windowPages): OcrWindowPlan[] {
   if (!Number.isInteger(pageCount) || pageCount < 1 || pageCount > mistralOcrLimits.maxPages) throw new Error("OCR page count is outside the supported range.");
   if (!Number.isInteger(windowPages) || windowPages < 1 || windowPages > mistralOcrLimits.windowPages) throw new Error("OCR windows must contain at most 50 pages.");
   const windows: OcrWindowPlan[] = [];
@@ -83,16 +97,24 @@ export function windowIdFor(window: OcrWindowPlan): string {
 }
 
 export function assessOcrAdmission(input: { readonly byteLength: number; readonly pageCount: number; readonly mediaType: string }):
-  | { readonly ok: true; readonly mediaType: OcrMediaType; readonly windows: readonly OcrWindowPlan[] }
+  | { readonly ok: true; readonly mediaType: OcrMediaType; readonly transportMode: OcrTransportMode; readonly windows: readonly OcrWindowPlan[] }
   | { readonly ok: false; readonly reason: "media" | "limit" } {
   if (!isWorkspaceOcrMedia(input.mediaType)) {
     return { ok: false, reason: "media" };
   }
-  const maxBytes = input.mediaType === "application/pdf" ? mistralOcrLimits.maxPdfBytes : mistralOcrLimits.maxImageBytes;
-  if (!Number.isInteger(input.byteLength) || input.byteLength < 1 || input.byteLength > maxBytes) return { ok: false, reason: "limit" };
+  if (!Number.isInteger(input.byteLength) || input.byteLength < 1) return { ok: false, reason: "limit" };
   if (!Number.isInteger(input.pageCount) || input.pageCount < 1 || input.pageCount > mistralOcrLimits.maxPages) return { ok: false, reason: "limit" };
-  if (input.mediaType !== "application/pdf" && input.pageCount !== 1) return { ok: false, reason: "limit" };
-  return { ok: true, mediaType: input.mediaType as OcrMediaType, windows: planOcrWindows(input.pageCount) };
+  if (input.mediaType === "application/pdf") {
+    if (input.byteLength <= mistralOcrLimits.maxPdfBytes) {
+      return { ok: true, mediaType: "application/pdf", transportMode: "pdf-document", windows: planOcrWindows(input.pageCount) };
+    }
+    if (input.byteLength <= mistralOcrLimits.maxFallbackPdfBytes) {
+      return { ok: true, mediaType: "application/pdf", transportMode: "pdf-page-images", windows: planOcrWindows(input.pageCount, 1) };
+    }
+    return { ok: false, reason: "limit" };
+  }
+  if (input.byteLength > mistralOcrLimits.maxImageBytes || input.pageCount !== 1) return { ok: false, reason: "limit" };
+  return { ok: true, mediaType: input.mediaType as OcrMediaType, transportMode: "image", windows: planOcrWindows(1) };
 }
 
 export function imageBytesMatch(mediaType: OcrMediaType, bytes: Uint8Array): boolean {
@@ -409,6 +431,19 @@ export function composeMistralOcrArtifact(input: {
   });
 }
 
+export function validateMistralOcrPageImageResponse(raw: unknown, pageIndex: number): ValidatedOcrWindow {
+  if (!Number.isInteger(pageIndex) || pageIndex < 0 || pageIndex >= mistralOcrLimits.maxPages) {
+    throw new MistralOcrResponseError("pages");
+  }
+  const validated = validateMistralOcrResponse(raw, [0]);
+  const page = validated.pages[0];
+  if (page === undefined) throw new MistralOcrResponseError("pages");
+  return {
+    model: validated.model,
+    pages: [{ ...page, index: pageIndex }]
+  };
+}
+
 export async function countPdfPagesWithPoppler(content: Buffer): Promise<number> {
   if (!content.subarray(0, 8).toString("ascii").startsWith("%PDF-") || !/%%EOF\s*$/.test(content.subarray(-2048).toString("latin1"))) throw new Error("invalid-pdf");
   const directory = await mkdtemp(join(tmpdir(), "cestus-mistral-ocr-"));
@@ -430,4 +465,96 @@ export async function countPdfPagesWithPoppler(content: Buffer): Promise<number>
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
+}
+
+const popplerPageRenderProfiles = [
+  { dpi: 200, gray: false },
+  { dpi: 150, gray: false },
+  { dpi: 100, gray: false },
+  { dpi: 100, gray: true },
+  { dpi: 72, gray: true }
+] as const;
+
+export type PopplerRenderCommand = (args: readonly string[]) => Promise<void>;
+
+function runPopplerPdftoppm(args: readonly string[]): Promise<void> {
+  return new Promise((resolve, reject) => {
+    execFile(
+      "pdftoppm",
+      [...args],
+      { timeout: 60_000, maxBuffer: 1_000_000, encoding: "utf8", env: { PATH: process.env.PATH, LC_ALL: "C" } },
+      (error) => {
+        if (error) {
+          const failed = error as NodeJS.ErrnoException & { killed?: boolean };
+          reject(new Error(failed.code === "ENOENT" ? "unavailable" : failed.killed ? "timeout" : "invalid-pdf"));
+        } else resolve();
+      }
+    );
+  });
+}
+
+export async function createPopplerPdfPageRenderer(
+  content: Buffer,
+  options?: { readonly runPdftoppm?: PopplerRenderCommand; readonly maxImageBytes?: number }
+): Promise<PdfPageRenderer> {
+  if (!content.subarray(0, 8).toString("ascii").startsWith("%PDF-") || !/%%EOF\s*$/.test(content.subarray(-2048).toString("latin1"))) {
+    throw new Error("invalid-pdf");
+  }
+  const runPdftoppm = options?.runPdftoppm ?? runPopplerPdftoppm;
+  const maxImageBytes = options?.maxImageBytes ?? mistralOcrLimits.maxImageBytes;
+  const directory = await mkdtemp(join(tmpdir(), "cestus-mistral-ocr-pages-"));
+  const pdfPath = join(directory, "original.pdf");
+  try {
+    await writeFile(pdfPath, content, { mode: 0o600, flag: "wx" });
+  } catch (error) {
+    await rm(directory, { recursive: true, force: true });
+    throw error;
+  }
+  let closed = false;
+  let attemptCounter = 0;
+  return {
+    async renderPage(pageIndex: number): Promise<RenderedPdfPageImage> {
+      if (closed) throw new Error("invalid-pdf");
+      if (!Number.isInteger(pageIndex) || pageIndex < 0 || pageIndex >= mistralOcrLimits.maxPages) {
+        throw new Error("limit");
+      }
+      const page = pageIndex + 1;
+      for (const profile of popplerPageRenderProfiles) {
+        attemptCounter += 1;
+        const outputPrefix = join(directory, `page-${page}-${attemptCounter}`);
+        const imagePath = `${outputPrefix}.jpg`;
+        const args = [
+          "-jpeg",
+          ...(profile.gray ? ["-gray"] : []),
+          "-r",
+          String(profile.dpi),
+          "-f",
+          String(page),
+          "-l",
+          String(page),
+          "-singlefile",
+          pdfPath,
+          outputPrefix
+        ];
+        try {
+          await runPdftoppm(args);
+          const bytes = await readFile(imagePath);
+          if (bytes.length < 1 || !imageBytesMatch("image/jpeg", bytes)) {
+            throw new Error("invalid-pdf");
+          }
+          if (bytes.length <= maxImageBytes) {
+            return { mediaType: "image/jpeg", bytes };
+          }
+        } finally {
+          await rm(imagePath, { force: true }).catch(() => undefined);
+        }
+      }
+      throw new Error("limit");
+    },
+    async close(): Promise<void> {
+      if (closed) return;
+      closed = true;
+      await rm(directory, { recursive: true, force: true });
+    }
+  };
 }
