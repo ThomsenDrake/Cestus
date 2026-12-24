@@ -10,6 +10,7 @@ import {
   type CorpusPassagesPayload
 } from "./investigative-specialist-tools.js";
 import {
+  MAX_CORPUS_PASSAGE_CITATIONS,
   validateProductionSpecialistProviderOutput,
   type ReportBuilderPacketDraftOutput
 } from "./production-specialist-output-contracts.js";
@@ -1119,6 +1120,37 @@ function reportRepairIssues(
       issues.set(segments[0], { path: segments[0], rule: "report-evidence-scope" });
       continue;
     }
+    if (
+      segments.length === 1 &&
+      segments[0] === "passageCitations" &&
+      issue.code === "too_big"
+    ) {
+      const rawCitations = json.passageCitations;
+      if (!Array.isArray(rawCitations) || rawCitations.length <= MAX_CORPUS_PASSAGE_CITATIONS) {
+        return undefined;
+      }
+      for (const entry of rawCitations) {
+        if (entry === null || typeof entry !== "object" || Array.isArray(entry)) {
+          return undefined;
+        }
+        const recordEntry = entry as Record<string, unknown>;
+        if (typeof recordEntry.passageId !== "string" || typeof recordEntry.quote !== "string") {
+          return undefined;
+        }
+        try {
+          assertAgentSecretSafeText(recordEntry.passageId, "report repair passage citation identifier");
+          assertAgentSecretSafeText(recordEntry.quote, "report repair passage citation quote");
+        } catch {
+          return undefined;
+        }
+      }
+      issues.set("passageCitations", {
+        path: "passageCitations",
+        rule: "report-passage-citations",
+        previousText: `emitted ${rawCitations.length} passageCitations; maximum allowed is ${MAX_CORPUS_PASSAGE_CITATIONS}`
+      });
+      continue;
+    }
     if (issue.code !== "custom") {
       return undefined;
     }
@@ -1165,7 +1197,10 @@ function applyReportRepair(
   const replyRecord = reply as Record<string, unknown>;
   const textPaths = new Set(
     first.issues
-      .filter((issue) => issue.rule !== "report-evidence-scope")
+      .filter((issue) =>
+        issue.rule !== "report-evidence-scope" &&
+        issue.rule !== "report-passage-citations"
+      )
       .map((issue) => issue.path)
   );
   const scopeFields = new Set(
@@ -1173,7 +1208,14 @@ function applyReportRepair(
       .filter((issue) => issue.rule === "report-evidence-scope")
       .map((issue) => issue.path)
   );
-  const allowedTopLevelKeys = new Set(["repairs", ...scopeFields]);
+  const repairsPassageCitations = first.issues.some(
+    (issue) => issue.rule === "report-passage-citations"
+  );
+  const allowedTopLevelKeys = new Set([
+    "repairs",
+    ...scopeFields,
+    ...(repairsPassageCitations ? ["passageCitations"] : [])
+  ]);
   for (const key of Object.keys(replyRecord)) {
     if (!allowedTopLevelKeys.has(key)) return { kind: "invalid", failureKind: first.failureKind };
   }
@@ -1202,6 +1244,12 @@ function applyReportRepair(
     const updated = stringArrayField(replyRecord[field]);
     if (updated === undefined) return { kind: "invalid", failureKind: first.failureKind };
     merged[field] = [...updated];
+  }
+  if (repairsPassageCitations) {
+    if (!Array.isArray(replyRecord.passageCitations)) {
+      return { kind: "invalid", failureKind: first.failureKind };
+    }
+    merged.passageCitations = structuredClone(replyRecord.passageCitations);
   }
   const checked = checkReportOutputValue(merged, packetInput, corpus, withheldEvidenceIds);
   if (checked.kind !== "valid") {

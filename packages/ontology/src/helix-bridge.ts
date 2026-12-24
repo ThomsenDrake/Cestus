@@ -13,7 +13,7 @@ import { partialDateSchema } from "./knowledge-dates.js";
 export const investigativeBridgeLabel = "InvestigativeBridge";
 export const investigativeProjectionLabel = "InvestigativeProjection";
 export const investigativeProjectionKey = "investigative:v4";
-export const HELIX_IDENTIFIER_HUBS_VERSION = 2;
+export const HELIX_IDENTIFIER_HUBS_VERSION = 3;
 export const identifierHubLabel = "IdentifierHub";
 export const linkedToHubEdgeLabel = "LINKED_TO_HUB";
 export const identifierHubAuthorityId = "derived:identifier-hub";
@@ -103,7 +103,12 @@ export interface BuildConflictSeedQueriesOptions {
   readonly conflictKinds?: readonly AdvisoryConflictKind[] | undefined;
 }
 
-const PLACEHOLDER_VALUE_PATTERN = /^(?:n\s*\/\s*a|na|none|null|unknown|tbd|unspecified|pending|-+)$/i;
+const PLACEHOLDER_VALUE_PATTERN =
+  /^(?:n\s*\/\s*a|n\.a\.?|na|none|null|nil|unknown|tbd|tba|unspecified|pending|not[\s_-]+(?:applicable|available|provided|specified|disclosed|listed|found)|available|unavailable|yes|no|y|n|true|false|link|link[\s_-]+pending|pending[\s_-]+link|click[\s_-]+here|see[\s_-]+link|view[\s_-]+link|view|download|attached|see[\s_-]+attached|on[\s_-]+file|requested|in[\s_-]+progress|coming[\s_-]+soon|blank|empty|redacted|withheld|omitted|various|multiple|other|same|ditto|[-_—–.]+)$/i;
+const BARE_URL_OR_URI_PATTERN = /^(?:(?:https?|ftp):\/\/|mailto:|www\.)/i;
+const EMAIL_VALUE_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const CURRENCY_PREFIXED_VALUE_PATTERN = /^[$€£]/;
+const FOUR_DIGIT_YEAR_PATTERN = /^\d{4}$/;
 const EIN_PATTERN = /^(?:(?:ein|fein|tax[\s._-]*id)\s*[:#-]?\s*)?(\d{2})[-\s]?(\d{7})$/i;
 const CODE_LIKE_PATTERN = /^[a-z]{1,8}[-_][a-z0-9][a-z0-9_-]*$/;
 const HAS_DIGIT_PATTERN = /\d/;
@@ -222,16 +227,36 @@ export function hubKindForPredicate(
   return undefined;
 }
 
+function isNonIdentifierHubValue(raw: string): boolean {
+  const normalized = raw.normalize("NFKC").trim();
+  return (
+    PLACEHOLDER_VALUE_PATTERN.test(normalized) ||
+    BARE_URL_OR_URI_PATTERN.test(normalized) ||
+    EMAIL_VALUE_PATTERN.test(normalized)
+  );
+}
+
+function isValidContractTableCellValue(value: string): boolean {
+  const normalized = value.normalize("NFKC").trim().replace(/[‐‑‒–—−]/gu, "-");
+  return (
+    HAS_DIGIT_PATTERN.test(normalized) &&
+    !ISO_DATE_STRICT_PATTERN.test(normalized) &&
+    !FOUR_DIGIT_YEAR_PATTERN.test(normalized) &&
+    !CURRENCY_PREFIXED_VALUE_PATTERN.test(normalized)
+  );
+}
+
 export function normalizeIdentifierHubValue(hubKind: IdentifierHubKind, raw: string): string {
   if (typeof raw !== "string") return "";
   const trimmed = raw.normalize("NFKC").trim();
   if (trimmed.length === 0 || trimmed.length > 200) return "";
-  if (PLACEHOLDER_VALUE_PATTERN.test(trimmed)) return "";
+  if (isNonIdentifierHubValue(trimmed)) return "";
   if (containsCredentialShapedEvidenceText(trimmed)) return "";
 
   const dashFolded = trimmed.replace(/[‐‑‒–—−]/gu, "-");
   switch (hubKind) {
     case "contract": {
+      if (CURRENCY_PREFIXED_VALUE_PATTERN.test(dashFolded) || ISO_DATE_STRICT_PATTERN.test(dashFolded)) return "";
       const stripped = dashFolded.replace(CONTRACT_LABEL_PREFIX_PATTERN, "").trim();
       const candidate = stripped.length >= 2 && HAS_DIGIT_PATTERN.test(stripped) ? stripped : dashFolded;
       const normalized = candidate
@@ -406,7 +431,12 @@ export function extractIdentifierHubsFromText(text: string): readonly ExtractedI
   }
   for (const match of text.matchAll(TEXT_CONTRACT_LABELED_PATTERN)) {
     const token = match[1];
-    if (token !== undefined && HAS_DIGIT_PATTERN.test(token) && !ISO_DATE_STRICT_PATTERN.test(token)) {
+    if (
+      token !== undefined &&
+      HAS_DIGIT_PATTERN.test(token) &&
+      !ISO_DATE_STRICT_PATTERN.test(token) &&
+      !FOUR_DIGIT_YEAR_PATTERN.test(token)
+    ) {
       appendExtractedHub(collected, "contract", token);
     }
   }
@@ -465,7 +495,7 @@ export function extractIdentifierHubsFromTableCells(
     const value = cell.value.trim();
     if (header.length === 0 || value.length === 0) continue;
     if (containsCredentialShapedEvidenceText(value) || containsCredentialShapedEvidenceText(header)) continue;
-    if (PLACEHOLDER_VALUE_PATTERN.test(value)) continue;
+    if (isNonIdentifierHubValue(value)) continue;
     if (
       AMOUNT_HEADER_PATTERN.test(header) ||
       DATE_HEADER_PATTERN.test(header) ||
@@ -482,14 +512,18 @@ export function extractIdentifierHubsFromTableCells(
     } else if (ADDRESS_HEADER_PATTERN.test(header)) {
       appendExtractedHub(collected, "address", value);
     } else if (EXPLICIT_CONTRACT_ID_HEADER_PATTERN.test(header)) {
-      appendExtractedHub(collected, "contract", value);
+      if (isValidContractTableCellValue(value)) {
+        appendExtractedHub(collected, "contract", value);
+      }
     } else if (
       CONTRACT_HEADER_PATTERN.test(header) &&
       !FACILITY_HEADER_PATTERN.test(header) &&
       !VENDOR_HEADER_PATTERN.test(header) &&
       !AGENCY_HEADER_PATTERN.test(header)
     ) {
-      appendExtractedHub(collected, "contract", value);
+      if (isValidContractTableCellValue(value)) {
+        appendExtractedHub(collected, "contract", value);
+      }
     } else if (FACILITY_HEADER_PATTERN.test(header)) {
       appendExtractedHub(collected, "facility", value);
     } else if (VENDOR_HEADER_PATTERN.test(header)) {

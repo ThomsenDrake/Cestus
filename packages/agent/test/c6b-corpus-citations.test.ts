@@ -20,10 +20,14 @@ import {
   issueMountedProductionPromptReadback
 } from "../src/production-prompt-readback.js";
 import {
+  deriveProductionSpecialistRepairPrompt,
   productionSpecialistPromptRegistrationFor,
   renderProductionSpecialistPrompt
 } from "../src/production-specialist-prompts.js";
-import { validateProductionSpecialistProviderOutput } from "../src/production-specialist-output-contracts.js";
+import {
+  MAX_CORPUS_PASSAGE_CITATIONS,
+  validateProductionSpecialistProviderOutput
+} from "../src/production-specialist-output-contracts.js";
 import { serializePromptArtifactEnvelope } from "../src/prompt-artifacts.js";
 import { FakeModelProvider } from "../src/provider.js";
 import { runPrrNegotiationWorkflow } from "../src/prr-negotiation-workflow.js";
@@ -1072,6 +1076,112 @@ describe("Phase 1 C6b corpus passages prompts and verbatim citation verification
 
     expect(contaminatedAdvice.result.handoff.status).toBe("failed");
     expect(contaminatedAdvice.result.handoff.outputArtifacts).toEqual([]);
+  });
+
+  it("allows up to 32 passageCitations in corpusPassageCitationsSchema, rejects >32 with too_big, and scopes report-passage-citations repair rule to report-builder", async () => {
+    expect(MAX_CORPUS_PASSAGE_CITATIONS).toBe(32);
+    const makeCitations = (count: number) =>
+      Array.from({ length: count }, (_, index) => ({
+        passageId: `passage:ev_doc_${index}:ext_001:0`,
+        quote: `Verified procurement record excerpt number ${index}.`
+      }));
+
+    const baseReport = {
+      reportPacketId: "packet_cap_32",
+      outlineRefs: ["section_summary"],
+      draftSectionRefs: ["section_summary"],
+      citationMapRefs: ["citation_map_01"],
+      includedEvidenceIds: ["ev_doc_0"],
+      excludedEvidenceIds: [],
+      governancePolicyRefs: ["policy_default"],
+      sensitiveOptInRequirements: [],
+      legalReviewFlags: [],
+      exportPublicationApprovalRefs: ["approval_export_01"],
+      packetSummary: "Draft report packet covering multi-document procurement records."
+    };
+
+    const with19 = validateProductionSpecialistProviderOutput({
+      runType: "report-builder",
+      value: { ...baseReport, passageCitations: makeCitations(19) }
+    });
+    expect(with19.runType === "report-builder" && with19.value.passageCitations.length).toBe(19);
+
+    const with32 = validateProductionSpecialistProviderOutput({
+      runType: "report-builder",
+      value: { ...baseReport, passageCitations: makeCitations(32) }
+    });
+    expect(with32.runType === "report-builder" && with32.value.passageCitations.length).toBe(32);
+
+    expect(() =>
+      validateProductionSpecialistProviderOutput({
+        runType: "report-builder",
+        value: { ...baseReport, passageCitations: makeCitations(33) }
+      })
+    ).toThrow(/32/);
+
+    const registration = productionSpecialistPromptRegistrationFor("report-builder");
+    const registry = createContextPackRegistry();
+    for (const requirement of registration.contextRequirements) {
+      if (requirement.requirementMode !== "always") continue;
+      const parser = (payload: AgentContextPackJsonValue) => payload;
+      Object.defineProperty(parser, "cestusContextPackParserId", { value: requirement.contextPackId });
+      registerContextPackPayloadParserAuthority(parser);
+      registry.register({
+        descriptor: {
+          contextPackId: requirement.contextPackId,
+          version: 1,
+          label: `C6b ${requirement.contextPackId}`,
+          maxBytes: 65_536,
+          requiredProvenanceKinds: ["event-id"],
+          redactionPolicy: "safe-summary",
+          sourceProjection: "agent.test"
+        },
+        parsePayload: parser,
+        build: () => buildResolvedContextPack({
+          contextPackId: requirement.contextPackId,
+          version: 1,
+          generatedAt: "2026-12-23T00:00:00.000Z",
+          payload: samplePackPayload(requirement.contextPackId),
+          safeSummary: `Verified ${requirement.contextPackId}.`,
+          provenanceRefs: ["evt_c6b_001"]
+        })
+      });
+    }
+    const resolvedContextPacks = await Promise.all(
+      registration.contextRequirements
+        .filter((req) => req.requirementMode === "always")
+        .map((req) => registry.buildResolved(req.contextPackId))
+    );
+    const rbPrompt = renderProductionSpecialistPrompt({
+      runType: "report-builder",
+      runId: "run_rb_cap_repair",
+      taskId: "task_rb_cap_repair",
+      generatedAt: "2026-12-23T00:00:00.000Z",
+      scope: { kind: "report-packet", refs: ["ev_c6b_001"] },
+      resolvedContextPacks
+    });
+
+    const repairPrompt = deriveProductionSpecialistRepairPrompt({
+      source: rbPrompt,
+      issues: [{
+        path: "passageCitations",
+        rule: "report-passage-citations",
+        previousText: "emitted 35 passageCitations; maximum allowed is 32"
+      }]
+    });
+    expect(repairPrompt.text).toContain("passageCitations");
+    expect(repairPrompt.text).toContain("emitted 35 passageCitations; maximum allowed is 32");
+    expect(repairPrompt.text).toContain("\"passageCitations\":[]");
+
+    expect(() =>
+      deriveProductionSpecialistRepairPrompt({
+        source: rbPrompt,
+        issues: [{
+          path: "includedEvidenceIds",
+          rule: "report-passage-citations"
+        }]
+      })
+    ).toThrow(/bounded specialist output fields/);
   });
 });
 

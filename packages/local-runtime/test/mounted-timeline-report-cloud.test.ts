@@ -2217,4 +2217,270 @@ describe("mounted timeline-builder and report-builder cloud + cold-start workflo
       }
     });
   }, 20_000);
+
+  it("accepts 19 grounded report-builder passageCitations directly, repairs >32 passageCitations via 1 audited turn, and fails closed on persistent >32, ungrounded/withheld citations, or secret-unsafe text", async () => {
+    vi.stubEnv("CESTUS_AGENT_MISTRAL_MODEL", "mistral-5-flash");
+    vi.stubEnv("CESTUS_AGENT_MISTRAL_API_KEY", "disposable-rb-citations-cap-key");
+    const fixture = await createFoiaCorpusFixture({ docCount: 19, includeWithheldDocs: true });
+
+    const nonWithheldIds = fixture.selectedEvidenceIds.filter((id) => id.startsWith("ev_foia_"));
+    expect(nonWithheldIds.length).toBeGreaterThanOrEqual(19);
+    const quoteForDocIndex = (docNumber: number) =>
+      docNumber === 1
+        ? "contract award PO-2025-441 for regional transit audit"
+        : docNumber === 2
+          ? "invoice batch INV-8840 for Harbor Logistics"
+          : `FOIA release file ${docNumber} records routine procurement schedule line item ${docNumber}`;
+    const grounded19 = nonWithheldIds.slice(0, 19).map((evidenceId, index) => ({
+      passageId: fixture.passageIdByEvidence.get(evidenceId)!,
+      quote: quoteForDocIndex(index + 1)
+    }));
+    const baseReply = {
+      reportPacketId: "packet_cap_19_direct",
+      outlineRefs: ["section_summary"],
+      draftSectionRefs: ["section_summary"],
+      citationMapRefs: ["citation_map_01"],
+      includedEvidenceIds: nonWithheldIds.slice(0, 19),
+      excludedEvidenceIds: [],
+      governancePolicyRefs: ["policy_default"],
+      sensitiveOptInRequirements: [],
+      legalReviewFlags: [],
+      exportPublicationApprovalRefs: ["approval_export_01"],
+      packetSummary: "Draft report packet covering 19 procurement records."
+    };
+
+    let directFetchCount = 0;
+    vi.stubGlobal("fetch", vi.fn(async () => {
+      directFetchCount += 1;
+      fixture.advanceClock(1_000);
+      return new Response(JSON.stringify({
+        choices: [{ message: { role: "assistant", content: JSON.stringify({ ...baseReply, passageCitations: grounded19 }) } }],
+        usage: { prompt_tokens: 400, completion_tokens: 200 }
+      }), { status: 200 });
+    }));
+
+    await fixture.createTask("task_rb_19_citations", "Accept 19 grounded citations directly");
+    const directRes = await handleAgentHttpRoute({
+      request: {
+        method: "POST",
+        url: "/api/agent/tasks/task_rb_19_citations/sourced-investigation",
+        body: JSON.stringify({
+          runId: "run_rb_19_citations",
+          runType: "report-builder",
+          evidenceIds: fixture.selectedEvidenceIds
+        })
+      },
+      handle: fixture.handle,
+      actor: fixture.operator,
+      now: fixture.now,
+      supervision: fixture.supervision
+    });
+    expect(directRes?.status, directRes?.body).toBe(200);
+    expect(directFetchCount).toBe(1);
+    const directBody = JSON.parse(directRes!.body) as {
+      recorded: { handoff: { status: string; outputArtifacts: readonly { artifactKind: string; artifactHash: `sha256:${string}` }[] } };
+    };
+    const directPacketRef = directBody.recorded.handoff.outputArtifacts.find((item) => item.artifactKind === "report-outline")!;
+    const directPacket = await readManifestArtifact(fixture.handle, directPacketRef.artifactHash) as LocalReportPacket;
+    expect(directPacket.passageCitations).toHaveLength(19);
+    expect(directPacket.citationAudit?.droppedCitationCount).toBe(0);
+
+    fixture.advanceClock(360_000);
+    const oversized35 = Array.from({ length: 35 }, (_, index) => {
+      const docIndex = index % 19;
+      const evidenceId = nonWithheldIds[docIndex]!;
+      return {
+        passageId: fixture.passageIdByEvidence.get(evidenceId)!,
+        quote: index < 19
+          ? quoteForDocIndex(docIndex + 1)
+          : docIndex === 0
+            ? "regional transit audit"
+            : docIndex === 1
+              ? "Harbor Logistics"
+              : "municipal archive batch 2025"
+      };
+    });
+    let repairFetchCount = 0;
+    const repairWireBodies: string[] = [];
+    const repairAuditsVerified: boolean[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (_url: unknown, init?: { body?: string }) => {
+      repairFetchCount += 1;
+      const bodyText = String(init?.body ?? "");
+      repairWireBodies.push(bodyText);
+      const eventsBeforeSend = await fixture.handle.ledger.readAll();
+      const expectedInvocationId = repairFetchCount === 1
+        ? "inv_run_rb_35_repair_report_builder"
+        : "inv_run_rb_35_repair_report_builder_repair";
+      const reqEvent = eventsBeforeSend.find((event): event is KnowledgeEventOf<"agent.model-invocation.requested"> =>
+        event.type === "agent.model-invocation.requested" &&
+        event.payload.runId === "run_rb_35_repair" &&
+        event.payload.invocationId === expectedInvocationId
+      );
+      repairAuditsVerified.push(
+        reqEvent !== undefined &&
+        reqEvent.payload.requestBodyHash === sha256Hex(bodyText) &&
+        reqEvent.payload.requestBodySizeBytes === Buffer.byteLength(bodyText, "utf8") &&
+        reqEvent.payload.safetyClass === "policy-authorized"
+      );
+      fixture.advanceClock(1_000);
+      const reply = repairFetchCount === 1
+        ? { ...baseReply, reportPacketId: "packet_cap_35_repair", passageCitations: oversized35 }
+        : {
+            repairs: [],
+            passageCitations: [
+              ...grounded19,
+              { passageId: fixture.passageIdByEvidence.get(nonWithheldIds[0]!)!, quote: "fabricated ungrounded quote not in passage" },
+              { passageId: "passage:ev_quarantined_q1:ext_q1:0", quote: "quarantined excerpt" }
+            ]
+          };
+      return new Response(JSON.stringify({
+        choices: [{ message: { role: "assistant", content: JSON.stringify(reply) } }],
+        usage: { prompt_tokens: 420, completion_tokens: 180 }
+      }), { status: 200 });
+    }));
+
+    await fixture.createTask("task_rb_35_repair", "Repair >32 passageCitations via 1 audited turn");
+    const repairRes = await handleAgentHttpRoute({
+      request: {
+        method: "POST",
+        url: "/api/agent/tasks/task_rb_35_repair/sourced-investigation",
+        body: JSON.stringify({
+          runId: "run_rb_35_repair",
+          runType: "report-builder",
+          evidenceIds: fixture.selectedEvidenceIds
+        })
+      },
+      handle: fixture.handle,
+      actor: fixture.operator,
+      now: fixture.now,
+      supervision: fixture.supervision
+    });
+    expect(repairRes?.status, repairRes?.body).toBe(200);
+    expect(repairFetchCount).toBe(2);
+    expect(repairAuditsVerified).toEqual([true, true]);
+    const repairSuffix = repairWireBodies[1]!.split("Repair turn:")[1] ?? "";
+    expect(repairSuffix).toContain("emitted 35 passageCitations; maximum allowed is 32");
+    expect(repairSuffix).not.toContain("ev_quarantined_q1");
+    expect(repairSuffix).not.toContain("ev_cred_q4");
+    const repairBody = JSON.parse(repairRes!.body) as {
+      recorded: { handoff: { status: string; outputArtifacts: readonly { artifactKind: string; artifactHash: `sha256:${string}` }[] } };
+    };
+    const repairPacketRef = repairBody.recorded.handoff.outputArtifacts.find((item) => item.artifactKind === "report-outline")!;
+    const repairPacket = await readManifestArtifact(fixture.handle, repairPacketRef.artifactHash) as LocalReportPacket;
+    expect(repairPacket.passageCitations).toHaveLength(19);
+    expect(repairPacket.passageCitations?.every((item) => item.evidenceId !== "ev_quarantined_q1")).toBe(true);
+    expect(repairPacket.citationAudit?.droppedCitationCount).toBe(2);
+
+    fixture.advanceClock(360_000);
+    let persistentOverCapCount = 0;
+    vi.stubGlobal("fetch", vi.fn(async () => {
+      persistentOverCapCount += 1;
+      fixture.advanceClock(1_000);
+      const reply = persistentOverCapCount === 1
+        ? { ...baseReply, reportPacketId: "packet_cap_35_still_big", passageCitations: oversized35 }
+        : { repairs: [], passageCitations: oversized35 };
+      return new Response(JSON.stringify({
+        choices: [{ message: { role: "assistant", content: JSON.stringify(reply) } }],
+        usage: { prompt_tokens: 300, completion_tokens: 150 }
+      }), { status: 200 });
+    }));
+
+    await fixture.createTask("task_rb_35_persist", "Fail closed when >32 passageCitations persists");
+    const persistRes = await handleAgentHttpRoute({
+      request: {
+        method: "POST",
+        url: "/api/agent/tasks/task_rb_35_persist/sourced-investigation",
+        body: JSON.stringify({
+          runId: "run_rb_35_persist",
+          runType: "report-builder",
+          evidenceIds: fixture.selectedEvidenceIds
+        })
+      },
+      handle: fixture.handle,
+      actor: fixture.operator,
+      now: fixture.now,
+      supervision: fixture.supervision
+    });
+    expect(persistRes?.status, persistRes?.body).toBe(409);
+    expect(persistentOverCapCount).toBe(2);
+
+    fixture.advanceClock(360_000);
+    let secretOverCapCount = 0;
+    const secretOversized = [
+      ...oversized35.slice(0, 34),
+      {
+        passageId: fixture.passageIdByEvidence.get(nonWithheldIds[0]!)!,
+        quote: "Excerpt referencing CESTUS_SYNTHETIC_API_KEY env var."
+      }
+    ];
+    vi.stubGlobal("fetch", vi.fn(async () => {
+      secretOverCapCount += 1;
+      fixture.advanceClock(1_000);
+      return new Response(JSON.stringify({
+        choices: [{ message: { role: "assistant", content: JSON.stringify({ ...baseReply, reportPacketId: "packet_cap_35_secret", passageCitations: secretOversized }) } }],
+        usage: { prompt_tokens: 300, completion_tokens: 150 }
+      }), { status: 200 });
+    }));
+
+    await fixture.createTask("task_rb_35_unsafe", "Fail closed with zero repair turns on unsafe >32 citations");
+    const unsafeRes = await handleAgentHttpRoute({
+      request: {
+        method: "POST",
+        url: "/api/agent/tasks/task_rb_35_unsafe/sourced-investigation",
+        body: JSON.stringify({
+          runId: "run_rb_35_unsafe",
+          runType: "report-builder",
+          evidenceIds: fixture.selectedEvidenceIds
+        })
+      },
+      handle: fixture.handle,
+      actor: fixture.operator,
+      now: fixture.now,
+      supervision: fixture.supervision
+    });
+    expect(unsafeRes?.status, unsafeRes?.body).toBe(409);
+    expect(secretOverCapCount).toBe(1);
+
+    fixture.advanceClock(360_000);
+    let jointDropCount = 0;
+    vi.stubGlobal("fetch", vi.fn(async () => {
+      jointDropCount += 1;
+      fixture.advanceClock(1_000);
+      const reply = jointDropCount === 1
+        ? {
+            ...baseReply,
+            reportPacketId: "packet_joint_drop_01",
+            includedEvidenceIds: [...nonWithheldIds.slice(0, 19), "ev_out_of_scope_999"],
+            passageCitations: oversized35
+          }
+        : {
+            repairs: [],
+            includedEvidenceIds: nonWithheldIds.slice(1, 19),
+            passageCitations: grounded19.slice(1)
+          };
+      return new Response(JSON.stringify({
+        choices: [{ message: { role: "assistant", content: JSON.stringify(reply) } }],
+        usage: { prompt_tokens: 300, completion_tokens: 150 }
+      }), { status: 200 });
+    }));
+
+    await fixture.createTask("task_rb_joint_drop", "Fail closed when joint repair drops cited included source");
+    const jointDropRes = await handleAgentHttpRoute({
+      request: {
+        method: "POST",
+        url: "/api/agent/tasks/task_rb_joint_drop/sourced-investigation",
+        body: JSON.stringify({
+          runId: "run_rb_joint_drop",
+          runType: "report-builder",
+          evidenceIds: fixture.selectedEvidenceIds
+        })
+      },
+      handle: fixture.handle,
+      actor: fixture.operator,
+      now: fixture.now,
+      supervision: fixture.supervision
+    });
+    expect(jointDropRes?.status, jointDropRes?.body).toBe(409);
+    expect(jointDropCount).toBe(2);
+  }, 30_000);
 });

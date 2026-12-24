@@ -206,7 +206,7 @@ export function formatIngestionCliUsage(executableName = "cestus-ingest"): strin
     "  approve-import      Approve a dry-run batch for raw import (batch id must start with imp_).",
     "  import              Import approved unique evidence blobs.",
     "  parse               Run queued local extraction/parse jobs.",
-    "  reparse             Append upgraded local row-level extractions for outdated or sniffed workbooks.",
+    "  reparse             Append upgraded local extractions for outdated or sniffed workbooks (add --pdfs to include PDFs).",
     "  jobs                List ingestion jobs.",
     "  retry               Retry a failed ingestion job.",
     "  approve-provider    Approve an outbound provider parse batch.",
@@ -531,10 +531,12 @@ function optionalSourceInput(argv: ParsedArgv): ListIngestionJobsInput & Ingesti
 function reparseInput(argv: ParsedArgv): ReparseWorkbooksInput {
   const sourceCollectionId = optionValue(argv, "source-id");
   const evidenceId = optionValue(argv, "evidence");
+  const includePdfs = booleanFlag(argv, "pdfs");
 
   return {
     ...(sourceCollectionId === undefined ? {} : { sourceCollectionId }),
-    ...(evidenceId === undefined ? {} : { evidenceId })
+    ...(evidenceId === undefined ? {} : { evidenceId }),
+    ...(includePdfs ? { includePdfs: true } : {})
   };
 }
 
@@ -717,6 +719,8 @@ interface ParsedArgv {
   readonly options: ReadonlyMap<string, readonly string[]>;
 }
 
+const booleanOptionNames = new Set(["pdfs"]);
+
 function parseArgv(argv: readonly string[]): ParsedArgv {
   const options = new Map<string, string[]>();
 
@@ -732,6 +736,18 @@ function parseArgv(argv: readonly string[]): ParsedArgv {
       continue;
     }
 
+    if (booleanOptionNames.has(rawName)) {
+      if (inlineValue === undefined) {
+        pushOption(options, rawName, "true");
+        continue;
+      }
+      if (inlineValue !== "true" && inlineValue !== "false") {
+        throw new Error(`Option --${rawName} must be a boolean flag (true or false).`);
+      }
+      pushOption(options, rawName, inlineValue);
+      continue;
+    }
+
     const value = inlineValue ?? argv[index + 1];
     if (value === undefined || value.length === 0 || value.startsWith("--")) {
       throw new Error(`Missing value for ingestion CLI option --${rawName}.`);
@@ -744,6 +760,10 @@ function parseArgv(argv: readonly string[]): ParsedArgv {
   }
 
   return { options };
+}
+
+function booleanFlag(argv: ParsedArgv, name: string): boolean {
+  return optionValue(argv, name) === "true";
 }
 
 function pushOption(options: Map<string, string[]>, name: string, value: string): void {

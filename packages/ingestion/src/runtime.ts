@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto";
 import { buildGovernanceProjection } from "../../ontology/src/governance-projection.js";
-import { extractDocument, ExtractionFailure, extractionFailureMessages, type PdfToolRunner } from "./extraction.js";
+import { extractDocument, ExtractionFailure, extractionFailureMessages, localExtractionLimits, type PdfToolRunner } from "./extraction.js";
 import { isXlsxWorkbookBytes, xlsxMediaType } from "./media-type.js";
-import { localExtractorIdentity } from "../../ontology/src/extraction-contracts.js";
+import { localExtractorIdentity, mistralOcrParserIdentity } from "../../ontology/src/extraction-contracts.js";
 import {
   countPdfPagesWithPoppler,
   createMistralOcrHttpTransport,
@@ -114,6 +114,7 @@ export interface ListIngestionJobsInput {
 export interface ReparseWorkbooksInput {
   readonly sourceCollectionId?: string;
   readonly evidenceId?: string;
+  readonly includePdfs?: boolean;
 }
 
 export interface ListIngestionSourcesInput {}
@@ -542,6 +543,7 @@ export function createIngestionRuntime(input: CreateIngestionRuntimeInput) {
 
     async reparseWorkbooks(command: ReparseWorkbooksInput = {}): Promise<IngestionRuntimeResult<IngestionJobListDto & {
       upgradedEvidenceIds: string[];
+      failedEvidenceIds: string[];
       skippedEvidenceIds: string[];
       eventIds: string[];
     }>> {
@@ -570,7 +572,9 @@ export function createIngestionRuntime(input: CreateIngestionRuntimeInput) {
             }
           }
           const upgradedEvidenceIds: string[] = [];
+          const failedEvidenceIds: string[] = [];
           const skippedEvidenceIds: string[] = [];
+          const effectiveMaxPdfInputBytes = input.localExtraction?.maxPdfInputBytes ?? localExtractionLimits.maxPdfInputBytes;
           const parser = localParser(workspace);
           const sortedEvidence = [...projection.evidenceById.values()].sort((left, right) =>
             left.evidenceId.localeCompare(right.evidenceId)
@@ -600,10 +604,24 @@ export function createIngestionRuntime(input: CreateIngestionRuntimeInput) {
                 isWorkbook = false;
               }
             }
-            if (!isWorkbook) continue;
-            const existingJobs = [...projection.parseJobs.values()].filter(
-              (job) => job.evidenceId === evidence.evidenceId && job.lane === "local"
+            const isPdf = command.includePdfs === true && evidence.mediaType === "application/pdf";
+            if (!isWorkbook && !isPdf) continue;
+            const allEvidenceJobs = [...projection.parseJobs.values()].filter(
+              (job) => job.evidenceId === evidence.evidenceId
             );
+            if (isPdf) {
+              const hasMistralOcrJob = allEvidenceJobs.some(
+                (job) =>
+                  job.lane === "provider" ||
+                  job.parser.name === mistralOcrParserIdentity.name ||
+                  job.message === extractionFailureMessages.ocrSupersedesLocal
+              );
+              if (hasMistralOcrJob) {
+                skippedEvidenceIds.push(evidence.evidenceId);
+                continue;
+              }
+            }
+            const existingJobs = allEvidenceJobs.filter((job) => job.lane === "local");
             const alreadyCurrent = existingJobs.some(
               (job) =>
                 job.state === "succeeded" &&
@@ -611,6 +629,24 @@ export function createIngestionRuntime(input: CreateIngestionRuntimeInput) {
                 job.parser.version === localExtractorIdentity.version
             );
             if (alreadyCurrent) {
+              skippedEvidenceIds.push(evidence.evidenceId);
+              continue;
+            }
+            if (existingJobs.some((job) => job.state === "running")) {
+              skippedEvidenceIds.push(evidence.evidenceId);
+              continue;
+            }
+            if (
+              isPdf &&
+              existingJobs.some(
+                (job) =>
+                  job.state === "failed" &&
+                  !job.retryable &&
+                  job.parser.name === localExtractorIdentity.name &&
+                  job.parser.version === localExtractorIdentity.version &&
+                  !isEligibleLegacyPdfInputLimitFailure(job.message, evidence.sizeBytes, effectiveMaxPdfInputBytes)
+              )
+            ) {
               skippedEvidenceIds.push(evidence.evidenceId);
               continue;
             }
@@ -632,7 +668,7 @@ export function createIngestionRuntime(input: CreateIngestionRuntimeInput) {
               skippedEvidenceIds.push(evidence.evidenceId);
               continue;
             }
-            await executeLocalParse(workspace, {
+            const succeeded = await executeLocalParse(workspace, {
               parseJobId,
               sourceCollectionId: link.sourceCollectionId,
               importBatchId: link.importBatchId,
@@ -641,7 +677,11 @@ export function createIngestionRuntime(input: CreateIngestionRuntimeInput) {
               parser: localExtractorIdentity,
               state: "queued"
             }, input.localExtraction);
-            upgradedEvidenceIds.push(evidence.evidenceId);
+            if (succeeded) {
+              upgradedEvidenceIds.push(evidence.evidenceId);
+            } else {
+              failedEvidenceIds.push(evidence.evidenceId);
+            }
           }
           const after = await workspace.ledger.readAll();
           const addedEventIds = eventIdsAddedAfter(before, after);
@@ -649,6 +689,7 @@ export function createIngestionRuntime(input: CreateIngestionRuntimeInput) {
           return {
             ok: true as const,
             upgradedEvidenceIds,
+            failedEvidenceIds,
             skippedEvidenceIds,
             jobs: jobsForProjection(buildIngestionProjection(after), command.sourceCollectionId),
             eventIds: addedEventIds,
@@ -852,12 +893,12 @@ async function executeLocalParse(
   workspace: MountedWorkspace,
   job: IngestionParseJobSummary,
   localExtraction?: CreateIngestionRuntimeInput["localExtraction"]
-): Promise<void> {
+): Promise<boolean> {
   const parser = localParser(workspace);
   const input = parseInputFor(job);
   const projection = await projectionFor(workspace);
   const current = projection.parseJobs.get(job.parseJobId);
-  if (current?.state === "succeeded") return;
+  if (current?.state === "succeeded") return true;
   await parser.startParseJob(input);
   try {
     if (job.parser.name !== localExtractorIdentity.name || job.parser.version !== localExtractorIdentity.version) throw new ExtractionFailure("version");
@@ -879,10 +920,12 @@ async function executeLocalParse(
     });
     await assertLocalProcessingAllowed(workspace, job.evidenceId);
     await parser.completeExtraction(input, artifact);
+    return true;
   } catch (error) {
     // A persisted completion wins if the caller was interrupted after ledger append.
-    if ((await projectionFor(workspace)).parseJobs.get(job.parseJobId)?.state === "succeeded") return;
+    if ((await projectionFor(workspace)).parseJobs.get(job.parseJobId)?.state === "succeeded") return true;
     await parser.failParseJob({ ...input, message: error instanceof ExtractionFailure ? error.message : extractionFailureMessages.interrupted, retryable: error instanceof ExtractionFailure ? error.retryable : true });
+    return false;
   }
 }
 
@@ -946,6 +989,19 @@ function localParseJobId(importBatchId: string, contentHash: string): string {
 function localUpgradeParseJobId(importBatchId: string, contentHash: string, version: string): string {
   const versionToken = version.replace(/[^a-zA-Z0-9]+/g, "_");
   return `parse_${importBatchId}_upgrade_v${versionToken}_${contentHash.replace("sha256:", "")}`;
+}
+
+function isEligibleLegacyPdfInputLimitFailure(
+  message: string | undefined,
+  sizeBytes: number,
+  effectiveMaxPdfInputBytes: number
+): boolean {
+  return (
+    message !== undefined &&
+    message.includes("32 MiB input") &&
+    sizeBytes > localExtractionLimits.maxNonPdfInputBytes &&
+    sizeBytes <= effectiveMaxPdfInputBytes
+  );
 }
 
 async function projectionFor(workspace: MountedWorkspace): Promise<IngestionProjection> {

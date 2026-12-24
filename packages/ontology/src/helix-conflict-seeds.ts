@@ -80,6 +80,15 @@ const ALL_CONFLICT_KINDS: readonly AdvisoryConflictKind[] = Object.freeze([
   "date-divergence"
 ]);
 
+const CONFLICT_SEED_HUB_KIND_ORDER: readonly IdentifierHubKind[] = Object.freeze([
+  "contract",
+  "vendor",
+  "facility",
+  "prr",
+  "address",
+  "agency"
+]);
+
 const MAX_SCANNED_HUBS = 512;
 const MAX_REFS_PER_SEED = 50;
 
@@ -168,6 +177,13 @@ export async function findAdvisoryConflictSeeds(
       return { seeds: [], totalCount: 0, omittedCount: 0, truncated: hubScanTruncated };
     }
 
+    const knowledge = eventIndex.getKnowledge();
+    const acceptedProposalsByAssertionId = new Map<string, ReviewedKnowledgeProposal>();
+    for (const proposal of knowledge.proposals) {
+      if (proposal.workspaceId !== scope.workspaceId || proposal.reviewState !== "accepted") continue;
+      acceptedProposalsByAssertionId.set(proposal.assertionId, proposal);
+    }
+
     const incomingEdges = await readIncidentEdgesByPointIds(scope.client, {
       databaseName: scope.databaseName,
       nodeEngineIds: [...hubsByEngineId.keys()],
@@ -176,8 +192,8 @@ export async function findAdvisoryConflictSeeds(
       chunkSize: HELIX_MAX_FILTER_POINT_READS
     });
 
-    const candidateEdges: StoredHelixEdge[] = [];
-    const endpointIds = new Set<string>();
+    const edgesByHub = new Map<string, StoredHelixEdge[]>();
+    const candidateDocsByHub = new Map<string, Set<string>>();
     for (const edge of incomingEdges) {
       if (
         edge.databaseName !== scope.databaseName ||
@@ -192,18 +208,55 @@ export async function findAdvisoryConflictSeeds(
       if (sourceKind !== "assertion" && sourceKind !== "occurrence" && sourceKind !== "tabular-row") {
         continue;
       }
-      const hasMetrics =
-        edge.properties.numericAmount !== undefined ||
-        edge.properties.isoDate !== undefined ||
-        typeof edge.properties.tabularMetricsJson === "string";
-      if (!hasMetrics) continue;
+      if (!edgeMatchesConflictKinds(edge, conflictKindSet)) continue;
 
       const edgeEvidenceId = stringProp(edge.properties.evidenceId) ?? stringProp(edge.properties.sourceId);
       if (edgeEvidenceId === undefined || graph.hidden.has(edgeEvidenceId)) continue;
       if (selectedEvidenceSet !== undefined && !selectedEvidenceSet.has(edgeEvidenceId)) continue;
 
-      candidateEdges.push(edge);
-      endpointIds.add(edge.fromEngineId);
+      let hubEdges = edgesByHub.get(edge.toEngineId);
+      if (hubEdges === undefined) {
+        hubEdges = [];
+        edgesByHub.set(edge.toEngineId, hubEdges);
+      }
+      hubEdges.push(edge);
+
+      let docKeys = candidateDocsByHub.get(edge.toEngineId);
+      if (docKeys === undefined) {
+        docKeys = new Set<string>();
+        candidateDocsByHub.set(edge.toEngineId, docKeys);
+      }
+      if (sourceKind === "tabular-row") {
+        docKeys.add(hashProp(edge.properties.contentHash) ?? edgeEvidenceId);
+      } else {
+        const edgeAssertionId = stringProp(edge.properties.assertionId);
+        const proposal =
+          edgeAssertionId === undefined ? undefined : acceptedProposalsByAssertionId.get(edgeAssertionId);
+        if (proposal !== undefined) {
+          for (const citation of proposal.evidence) {
+            if (graph.hidden.has(citation.evidenceId)) continue;
+            if (selectedEvidenceSet !== undefined && !selectedEvidenceSet.has(citation.evidenceId)) continue;
+            if (isValidContentHash(citation.sourceContentHash)) {
+              docKeys.add(citation.sourceContentHash);
+            }
+          }
+        } else {
+          docKeys.add(hashProp(edge.properties.contentHash) ?? edgeEvidenceId);
+        }
+      }
+    }
+
+    const candidateEdges: StoredHelixEdge[] = [];
+    const endpointIds = new Set<string>();
+    for (const [hubEngineId, hubEdges] of edgesByHub.entries()) {
+      const docKeys = candidateDocsByHub.get(hubEngineId);
+      if (docKeys === undefined || docKeys.size < minDistinctDocuments) {
+        continue;
+      }
+      for (const edge of hubEdges) {
+        candidateEdges.push(edge);
+        endpointIds.add(edge.fromEngineId!);
+      }
     }
 
     if (candidateEdges.length === 0) {
@@ -224,12 +277,10 @@ export async function findAdvisoryConflictSeeds(
 
     const cache = scope.extractionCache ?? snapshot.extractionCache ?? createVerifiedExtractionCache();
     const producerByEvidence = indexProducersByEvidence(events);
-    const knowledge = eventIndex.getKnowledge();
-    const acceptedProposalsByAssertionId = new Map<string, ReviewedKnowledgeProposal>();
-    for (const proposal of knowledge.proposals) {
-      if (proposal.workspaceId !== scope.workspaceId || proposal.reviewState !== "accepted") continue;
-      acceptedProposalsByAssertionId.set(proposal.assertionId, proposal);
-    }
+    const chunkGroupsByExtraction = new Map<
+      ContentHash,
+      Map<string, readonly { readonly locator: KnowledgeCitation["locator"]; readonly text: string }[]>
+    >();
 
     const grouped = new Map<string, VerifiedObservation[]>();
     const seenObsKeys = new Set<string>();
@@ -308,9 +359,20 @@ export async function findAdvisoryConflictSeeds(
         }
         const chunkGroupKey = tabularRowChunkGroupKey(passage.locator);
         if (chunkGroupKey !== undefined) {
-          const siblings = entry.artifact.passages.filter(
-            (candidate) => tabularRowChunkGroupKey(candidate.locator) === chunkGroupKey
-          );
+          let groups = chunkGroupsByExtraction.get(extractionContentHash);
+          if (groups === undefined) {
+            const built = new Map<string, { readonly locator: KnowledgeCitation["locator"]; readonly text: string }[]>();
+            for (const candidate of entry.artifact.passages) {
+              const key = tabularRowChunkGroupKey(candidate.locator);
+              if (key === undefined) continue;
+              const list = built.get(key);
+              if (list !== undefined) list.push(candidate);
+              else built.set(key, [candidate]);
+            }
+            groups = built;
+            chunkGroupsByExtraction.set(extractionContentHash, groups);
+          }
+          const siblings = groups.get(chunkGroupKey) ?? [];
           const mergedCells = mergeTabularRowCellsLossless(
             siblings.flatMap((sibling) =>
               "cells" in sibling.locator
@@ -884,6 +946,20 @@ function verifyHubNode(raw: StoredHelixNode): VerifiedHubRecord | undefined {
   };
 }
 
+function edgeMatchesConflictKinds(
+  edge: StoredHelixEdge,
+  conflictKindSet: ReadonlySet<AdvisoryConflictKind>
+): boolean {
+  const hasNumeric = edge.properties.numericAmount !== undefined;
+  const hasDate = edge.properties.isoDate !== undefined;
+  const hasTabularJson = typeof edge.properties.tabularMetricsJson === "string";
+  if (!hasNumeric && !hasDate && !hasTabularJson) return false;
+  if (conflictKindSet.has("quantitative-divergence") && hasNumeric) return true;
+  if (conflictKindSet.has("date-divergence") && hasDate) return true;
+  if (hasTabularJson && !hasNumeric && !hasDate) return true;
+  return false;
+}
+
 async function readIndexedHubs(
   scope: InvestigativeReadScope,
   graph: InvestigativeReadSnapshot["graph"],
@@ -926,44 +1002,80 @@ async function readIndexedHubs(
     return { hubs: [...byKey.values()], truncated };
   }
 
-  let afterStableKey: string | undefined;
-  while (true) {
-    const remaining = MAX_SCANNED_HUBS - byKey.size;
-    if (remaining <= 0) {
-      truncated = true;
-      break;
-    }
-    const fetchLimit = Math.min(HELIX_MAX_FILTER_POINT_READS, remaining + 1);
-    let traversal = graph.start(identifierHubLabel);
-    if (hubKinds !== undefined) {
-      traversal = traversal.where(
-        hubKinds.length === 1 ? Predicate.eq("hubKind", hubKinds[0]!) : Predicate.isIn("hubKind", [...hubKinds])
-      );
-    }
-    if (afterStableKey !== undefined) {
-      traversal = traversal.where(Predicate.gt("stableKey", afterStableKey));
-    }
-    const batch = readBatch()
-      .varAs("hubs", traversal.dedup().orderBy("stableKey", Order.Asc).limit(fetchLimit).valueMap())
+  if (hubKinds === undefined) {
+    const firstBatch = readBatch()
+      .varAs(
+        "hubs",
+        graph
+          .start(identifierHubLabel)
+          .dedup()
+          .orderBy("stableKey", Order.Asc)
+          .limit(HELIX_MAX_FILTER_POINT_READS)
+          .valueMap()
+      )
       .returning(["hubs"]);
-    const result = await scope.client.executeRead<Record<string, unknown>>(batch);
-    const page = decodeHubNodes(result.hubs, scope.databaseName, fetchLimit);
-    if (page.length === 0) break;
-    if (byKey.size + page.length > MAX_SCANNED_HUBS) {
-      for (const row of page.slice(0, MAX_SCANNED_HUBS - byKey.size)) {
-        byKey.set(row.stableKey, row);
+    const firstResult = await scope.client.executeRead<Record<string, unknown>>(firstBatch);
+    const firstPage = decodeHubNodes(firstResult.hubs, scope.databaseName, HELIX_MAX_FILTER_POINT_READS);
+    if (firstPage.length < HELIX_MAX_FILTER_POINT_READS) {
+      return { hubs: firstPage, truncated: false };
+    }
+  }
+
+  const orderedKinds =
+    hubKinds === undefined
+      ? CONFLICT_SEED_HUB_KIND_ORDER
+      : CONFLICT_SEED_HUB_KIND_ORDER.filter((kind) => hubKinds.includes(kind));
+
+  for (const kind of orderedKinds) {
+    let afterStableKey: string | undefined;
+    while (true) {
+      const remaining = MAX_SCANNED_HUBS - byKey.size;
+      if (remaining <= 0) {
+        const probeBatch = readBatch()
+          .varAs(
+            "hubs",
+            graph
+              .start(identifierHubLabel)
+              .where(Predicate.eq("hubKind", kind))
+              .dedup()
+              .orderBy("stableKey", Order.Asc)
+              .limit(1)
+              .valueMap()
+          )
+          .returning(["hubs"]);
+        const probeResult = await scope.client.executeRead<Record<string, unknown>>(probeBatch);
+        const probePage = decodeHubNodes(probeResult.hubs, scope.databaseName, 1);
+        if (probePage.length > 0) truncated = true;
+        break;
       }
-      truncated = true;
-      break;
+      const fetchLimit = Math.min(HELIX_MAX_FILTER_POINT_READS, remaining + 1);
+      let traversal = graph.start(identifierHubLabel).where(Predicate.eq("hubKind", kind));
+      if (afterStableKey !== undefined) {
+        traversal = traversal.where(Predicate.gt("stableKey", afterStableKey));
+      }
+      const batch = readBatch()
+        .varAs("hubs", traversal.dedup().orderBy("stableKey", Order.Asc).limit(fetchLimit).valueMap())
+        .returning(["hubs"]);
+      const result = await scope.client.executeRead<Record<string, unknown>>(batch);
+      const page = decodeHubNodes(result.hubs, scope.databaseName, fetchLimit);
+      if (page.length === 0) break;
+      if (byKey.size + page.length > MAX_SCANNED_HUBS) {
+        for (const row of page.slice(0, MAX_SCANNED_HUBS - byKey.size)) {
+          byKey.set(row.stableKey, row);
+        }
+        truncated = true;
+        break;
+      }
+      for (const row of page) byKey.set(row.stableKey, row);
+      if (page.length < fetchLimit) break;
+      const lastKey = page.at(-1)!.stableKey;
+      if (afterStableKey !== undefined && lastKey <= afterStableKey) {
+        truncated = true;
+        break;
+      }
+      afterStableKey = lastKey;
     }
-    for (const row of page) byKey.set(row.stableKey, row);
-    if (page.length < fetchLimit) break;
-    const lastKey = page.at(-1)!.stableKey;
-    if (afterStableKey !== undefined && lastKey <= afterStableKey) {
-      truncated = true;
-      break;
-    }
-    afterStableKey = lastKey;
+    if (truncated) break;
   }
 
   return { hubs: [...byKey.values()], truncated };
