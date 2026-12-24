@@ -11,7 +11,15 @@ import {
   type CreatePdfPageRenderer,
   type MistralOcrTransport
 } from "./mistral-ocr.js";
-import { approveMistralOcr, runApprovedMistralOcr, runWorkspaceMistralOcr, type MistralOcrPlan, type MistralOcrRefusal } from "./mistral-ocr-job.js";
+import {
+  approveMistralOcr,
+  recomposeMistralOcrEvidence,
+  runApprovedMistralOcr,
+  runWorkspaceMistralOcr,
+  type MistralOcrPlan,
+  type MistralOcrRefusal,
+  type RecomposeMistralOcrFailureReason
+} from "./mistral-ocr-job.js";
 import { configureParseEngine, latestParseEngine, type ParseEngineMode } from "./parse-engine.js";
 import type { LocalPdfOcrConfig } from "./pdf-local-ocr.js";
 import { fileURLToPath } from "node:url";
@@ -136,6 +144,11 @@ export interface RunMistralOcrCommand {
   readonly evidenceId: string;
   readonly approvalEventId: string;
   readonly acknowledgedCallCount: number;
+}
+
+export interface RecomposeMistralOcrInput {
+  readonly sourceCollectionId?: string;
+  readonly evidenceId?: string;
 }
 
 export interface ConfigureParseEngineCommand {
@@ -865,6 +878,92 @@ export function createIngestionRuntime(input: CreateIngestionRuntimeInput) {
       });
     },
 
+    async recomposeMistralOcr(command: RecomposeMistralOcrInput = {}): Promise<IngestionRuntimeResult<IngestionJobListDto & {
+      recomposedEvidenceIds: string[];
+      skippedEvidenceIds: string[];
+      eventIds: string[];
+    }>> {
+      const mounted = requireMountedWorkspace(input.mountedWorkspace, "write");
+      if (!mounted.ok) return mounted;
+      const workspace = mounted.workspace;
+      if (!workspace.capabilities.canWriteDerivatives) return workspaceNotWritableError();
+      return withExtractionLock(workspace, async () => {
+        try {
+          const before = await workspace.ledger.readAll();
+          const projection = buildIngestionProjection(before);
+          if (command.sourceCollectionId !== undefined && !projection.sources.has(command.sourceCollectionId)) {
+            return sourceNotRegisteredError(command.sourceCollectionId);
+          }
+          const linkedEvidenceIds = new Set<string>();
+          for (const link of projection.evidenceLinks.values()) {
+            if (command.sourceCollectionId !== undefined && link.sourceCollectionId !== command.sourceCollectionId) {
+              continue;
+            }
+            linkedEvidenceIds.add(link.evidenceId);
+          }
+          const sortedEvidence = [...projection.evidenceById.values()].sort((left, right) =>
+            left.evidenceId.localeCompare(right.evidenceId)
+          );
+          const recomposedEvidenceIds: string[] = [];
+          const skippedEvidenceIds: string[] = [];
+          const failures: Array<{ readonly evidenceId: string; readonly reason: RecomposeMistralOcrFailureReason }> = [];
+          for (const evidence of sortedEvidence) {
+            if (command.evidenceId !== undefined && evidence.evidenceId !== command.evidenceId) {
+              continue;
+            }
+            if (!linkedEvidenceIds.has(evidence.evidenceId)) {
+              continue;
+            }
+            const result = await recomposeMistralOcrEvidence(
+              {
+                ledger: workspace.ledger,
+                blobStore: workspace.blobStore,
+                derivativeStore: workspace.derivativeStore
+              },
+              { evidenceId: evidence.evidenceId, workspaceId: workspace.workspaceId }
+            );
+            if (!result.ok) {
+              failures.push({ evidenceId: evidence.evidenceId, reason: result.reason });
+              continue;
+            }
+            if (result.status === "recomposed") {
+              recomposedEvidenceIds.push(evidence.evidenceId);
+            } else if (result.reason !== "no-ocr-job") {
+              skippedEvidenceIds.push(evidence.evidenceId);
+            }
+          }
+          const after = await workspace.ledger.readAll();
+          const addedEventIds = eventIdsAddedAfter(before, after);
+          const helixSync = addedEventIds.length > 0 ? await runAfterLedgerCommit(input.afterLedgerCommit, workspace) : undefined;
+          if (failures.length > 0) {
+            return stableIngestionError({
+              code: "INGESTION_OCR_SEND_BLOCKED",
+              message: `Mistral OCR recomposition failed integrity or validation checks for ${failures.length} evidence item${failures.length === 1 ? "" : "s"}.`,
+              allowedRepairActions: [
+                "verify canonical blobs and stored OCR window derivatives match their ledger hashes",
+                "inspect failed evidence diagnostics before retrying recompose-ocr"
+              ],
+              diagnostics: failures.map((failure) => ({
+                severity: "error" as const,
+                category: "ingestion.ocr.recompose",
+                message: recomposeFailureMessage(failure.evidenceId, failure.reason)
+              }))
+            });
+          }
+          return {
+            ok: true as const,
+            recomposedEvidenceIds,
+            skippedEvidenceIds,
+            jobs: jobsForProjection(buildIngestionProjection(after), command.sourceCollectionId),
+            eventIds: addedEventIds,
+            ...(helixSync === undefined ? {} : { helixSync })
+          };
+        } catch {
+          return runtimeInternalError("ocr");
+        }
+      });
+    },
+
     async diagnostics(command: IngestionDiagnosticsInput): Promise<IngestionRuntimeResult<IngestionDiagnosticsDto>> {
       const workspace = requireMountedWorkspace(input.mountedWorkspace, "read");
       if (!workspace.ok) {
@@ -1104,6 +1203,22 @@ function completionFor(
     && completion.scanBatchId === input.scanBatchId
     ? completion
     : undefined;
+}
+
+function recomposeFailureMessage(evidenceId: string, reason: RecomposeMistralOcrFailureReason): string {
+  if (reason === "hash-mismatch") {
+    return `Stored canonical or OCR window bytes failed SHA-256 integrity verification for ${evidenceId}.`;
+  }
+  if (reason === "missing-window") {
+    return `Required stored OCR window derivative event is missing for ${evidenceId}.`;
+  }
+  if (reason === "storage") {
+    return `Stored canonical or OCR window bytes are unavailable for ${evidenceId}.`;
+  }
+  if (reason === "approval") {
+    return `Original OCR window approval provenance could not be verified for ${evidenceId}.`;
+  }
+  return `Stored OCR window response failed schema or composition validation for ${evidenceId}.`;
 }
 
 function mistralLocalFailureMessage(error: MistralOcrRefusal): string {

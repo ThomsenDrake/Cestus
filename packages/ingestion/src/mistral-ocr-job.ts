@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { buildGovernanceProjection } from "../../ontology/src/governance-projection.js";
 import {
+  extractionArtifactSchema,
   mistralOcrEndpoint,
   mistralOcrModel,
   mistralOcrParserIdentity
@@ -9,7 +10,7 @@ import type { AppendableKnowledgeEvent, KnowledgeEvent, KnowledgeEventOf } from 
 import type { EventLedger } from "../../ontology/src/event-ledger.js";
 import { extractionFailureMessages } from "./extraction.js";
 import type { WorkspaceBlobStore } from "./mount-contract.js";
-import { hasOcrRejectionAfter, mistralOcrParseJobId } from "./ocr-approval.js";
+import { hasOcrRejectionAfter, mistralOcrParseJobId, mistralOcrVersionedResumeJobId } from "./ocr-approval.js";
 import {
   assessOcrAdmission,
   composeMistralOcrArtifact,
@@ -159,7 +160,18 @@ export async function runApprovedMistralOcr(dependencies: MistralOcrJobDependenc
   ) return { ok: false, error: "approval" };
 
   const approvalId = input.workspaceApproval?.id ?? perFile!.id;
-  const parseJobId = mistralOcrParseJobId(input.evidenceId, approvalId);
+  const baseParseJobId = mistralOcrParseJobId(input.evidenceId, approvalId);
+  const initialProjection = buildIngestionProjection(await dependencies.ledger.readAll());
+  const baseJob = initialProjection.parseJobs.get(baseParseJobId);
+  if (baseJob?.state === "failed" && baseJob.retryable === false) return { ok: false, error: "invalid" };
+  if (baseJob?.state === "succeeded") return { ok: true, job: baseJob, networkCalls: 0, eventIds: [] };
+  const useVersionedSuccessor =
+    baseJob !== undefined &&
+    baseJob.parser.name === mistralOcrParserIdentity.name &&
+    baseJob.parser.version !== mistralOcrParserIdentity.version;
+  const parseJobId = useVersionedSuccessor
+    ? mistralOcrVersionedResumeJobId(baseParseJobId, mistralOcrParserIdentity.version)
+    : baseParseJobId;
   const parserInput = {
     parseJobId,
     sourceCollectionId: located.link.sourceCollectionId,
@@ -168,7 +180,7 @@ export async function runApprovedMistralOcr(dependencies: MistralOcrJobDependenc
     parser: { ...mistralOcrParserIdentity }
   };
   const parser = new LocalParseService({ ledger: dependencies.ledger, derivativeStore: dependencies.derivativeStore, actor: parserActor });
-  const current = buildIngestionProjection(await dependencies.ledger.readAll()).parseJobs.get(parseJobId);
+  const current = useVersionedSuccessor ? initialProjection.parseJobs.get(parseJobId) : baseJob;
   if (current?.state === "failed" && current.retryable === false) return { ok: false, error: "invalid" };
   if (current?.state === "succeeded") return { ok: true, job: current, networkCalls: 0, eventIds: [] };
   if ((input.workspaceApproval ?? perFile)?.payload.modelAlias !== mistralOcrModel) return { ok: false, error: "blocked" };
@@ -565,6 +577,7 @@ async function readStoredWindowFromEvents(
   if (stored?.type === "ingestion.ocr.window.stored") {
     const bytes = await dependencies.derivativeStore.get(stored.payload.responseHash as ContentHash);
     try {
+      if (sha256(bytes) !== stored.payload.responseHash) throw new Error("storage");
       const validated = validateWindowResponse(JSON.parse(bytes.toString("utf8")) as unknown, pages, transportMode);
       if (validated.model === mistralOcrModel) return validated;
     } catch (error) {
@@ -629,4 +642,371 @@ function sha256(content: Buffer): ContentHash {
 
 export function isOcrApprovalEvent(event: KnowledgeEvent): event is KnowledgeEventOf<"ingestion.ocr.approved"> {
   return event.type === "ingestion.ocr.approved";
+}
+
+export interface RecomposeMistralOcrDependencies {
+  readonly ledger: EventLedger;
+  readonly blobStore: WorkspaceBlobStore;
+  readonly derivativeStore: WorkspaceBlobStore;
+}
+
+export type RecomposeMistralOcrFailureReason =
+  | "hash-mismatch"
+  | "storage"
+  | "missing-window"
+  | "invalid"
+  | "approval";
+
+export type RecomposeMistralOcrSkipReason =
+  | "no-ocr-job"
+  | "already-current"
+  | "governance-blocked"
+  | "approval-revoked"
+  | "non-retryable-failure";
+
+export type RecomposeMistralOcrEvidenceResult =
+  | {
+      readonly ok: true;
+      readonly status: "recomposed";
+      readonly job: IngestionParseJobSummary;
+      readonly originalParseJobId: string;
+      readonly windowsReused: number;
+      readonly eventIds: readonly string[];
+    }
+  | {
+      readonly ok: true;
+      readonly status: "skipped";
+      readonly reason: RecomposeMistralOcrSkipReason;
+    }
+  | {
+      readonly ok: false;
+      readonly reason: RecomposeMistralOcrFailureReason;
+    };
+
+export function mistralOcrRecomposeParseJobId(originalParseJobId: string, parserVersion: string): string {
+  const versionToken = parserVersion.replace(/[^a-zA-Z0-9]+/g, "_");
+  const digest = createHash("sha256").update(`${originalParseJobId}\n${parserVersion}`).digest("hex").slice(0, 24);
+  return `parse_ocr_recompose_v${versionToken}_${digest}`;
+}
+
+function findAuthoritativeStoredWindow(
+  eventsUpToCompletion: readonly KnowledgeEvent[],
+  originalParseJobId: string,
+  contentHash: string,
+  windowId: string
+): KnowledgeEventOf<"ingestion.ocr.window.stored"> | undefined {
+  for (let index = eventsUpToCompletion.length - 1; index >= 0; index -= 1) {
+    const event = eventsUpToCompletion[index]!;
+    if (
+      event.type === "ingestion.ocr.window.stored" &&
+      event.payload.parseJobId === originalParseJobId &&
+      event.payload.contentHash === contentHash &&
+      event.payload.windowId === windowId
+    ) {
+      return event;
+    }
+  }
+  for (let index = eventsUpToCompletion.length - 1; index >= 0; index -= 1) {
+    const event = eventsUpToCompletion[index]!;
+    if (
+      event.type === "ingestion.ocr.window.stored" &&
+      event.payload.contentHash === contentHash &&
+      event.payload.windowId === windowId
+    ) {
+      return event;
+    }
+  }
+  return undefined;
+}
+
+function findJobApprovalEvent(
+  events: readonly KnowledgeEvent[],
+  evidenceId: string,
+  contentHash: string,
+  parseJobId: string
+): KnowledgeEventOf<"ingestion.ocr.approved"> | KnowledgeEventOf<"ingestion.parse-engine.configured"> | undefined {
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index]!;
+    if (
+      (event.type === "ingestion.ocr.approved" && event.payload.evidenceId === evidenceId && event.payload.contentHash === contentHash) ||
+      (event.type === "ingestion.parse-engine.configured" && event.payload.engine === "mistral-ocr")
+    ) {
+      if (mistralOcrParseJobId(evidenceId, event.id) === parseJobId) {
+        return event;
+      }
+    }
+  }
+  return undefined;
+}
+
+function verifyStoredWindowApproval(
+  events: readonly KnowledgeEvent[],
+  stored: KnowledgeEventOf<"ingestion.ocr.window.stored">,
+  originalParseJobId: string,
+  evidenceId: string,
+  contentHash: string,
+  workspaceId?: string
+): "ok" | "revoked" | "invalid" {
+  const approvalEvent = events.find((event) => event.id === stored.payload.approvalEventId);
+  if (approvalEvent === undefined) return "invalid";
+  if (approvalEvent.type === "ingestion.ocr.approved") {
+    if (
+      approvalEvent.payload.evidenceId !== stored.payload.evidenceId ||
+      approvalEvent.payload.contentHash !== contentHash ||
+      approvalEvent.payload.endpoint !== mistralOcrEndpoint ||
+      approvalEvent.context.actor.kind !== "human" ||
+      approvalEvent.payload.approvedBy !== approvalEvent.context.actor.id
+    ) {
+      return "invalid";
+    }
+    if (stored.payload.parseJobId === originalParseJobId && hasOcrRejectionAfter(events, approvalEvent)) {
+      return "revoked";
+    }
+  } else if (approvalEvent.type === "ingestion.parse-engine.configured") {
+    if (
+      (workspaceId !== undefined && approvalEvent.payload.workspaceId !== workspaceId) ||
+      approvalEvent.payload.engine !== "mistral-ocr" ||
+      approvalEvent.payload.endpoint !== mistralOcrEndpoint ||
+      approvalEvent.context.actor.kind !== "human" ||
+      approvalEvent.payload.regionRetention === undefined ||
+      approvalEvent.payload.regionRetention.trim().length === 0
+    ) {
+      return "invalid";
+    }
+  } else {
+    return "invalid";
+  }
+  if (stored.payload.parseJobId !== originalParseJobId) {
+    const jobApproval = findJobApprovalEvent(events, evidenceId, contentHash, originalParseJobId);
+    if (jobApproval === undefined) return "invalid";
+    if (jobApproval.type === "ingestion.ocr.approved") {
+      if (
+        jobApproval.payload.endpoint !== mistralOcrEndpoint ||
+        jobApproval.context.actor.kind !== "human" ||
+        jobApproval.payload.approvedBy !== jobApproval.context.actor.id
+      ) {
+        return "invalid";
+      }
+      if (hasOcrRejectionAfter(events, jobApproval)) return "revoked";
+    } else if (
+      (workspaceId !== undefined && jobApproval.payload.workspaceId !== workspaceId) ||
+      jobApproval.payload.endpoint !== mistralOcrEndpoint ||
+      jobApproval.context.actor.kind !== "human" ||
+      jobApproval.payload.regionRetention === undefined ||
+      jobApproval.payload.regionRetention.trim().length === 0
+    ) {
+      return "invalid";
+    }
+  }
+  return "ok";
+}
+
+export async function recomposeMistralOcrEvidence(
+  dependencies: RecomposeMistralOcrDependencies,
+  input: { readonly evidenceId: string; readonly workspaceId?: string }
+): Promise<RecomposeMistralOcrEvidenceResult> {
+  const events = await dependencies.ledger.readAll();
+  const completedEvents = events.filter(
+    (event): event is KnowledgeEventOf<"ingestion.parse.completed"> =>
+      event.type === "ingestion.parse.completed" &&
+      event.payload.evidenceId === input.evidenceId &&
+      event.payload.lane === "local" &&
+      event.payload.parser.name === mistralOcrParserIdentity.name
+  );
+  if (completedEvents.length === 0) {
+    return { ok: true, status: "skipped", reason: "no-ocr-job" };
+  }
+  if (governanceBlocks(events, input.evidenceId)) {
+    return { ok: true, status: "skipped", reason: "governance-blocked" };
+  }
+  if (completedEvents.some((event) => event.payload.parser.version === mistralOcrParserIdentity.version)) {
+    return { ok: true, status: "skipped", reason: "already-current" };
+  }
+  const projection = buildIngestionProjection(events);
+  const latestCompleted = completedEvents.at(-1)!;
+  const latestCompletedIndex = events.lastIndexOf(latestCompleted);
+  const eventsUpToCompletion = latestCompletedIndex >= 0 ? events.slice(0, latestCompletedIndex + 1) : events;
+  const originalJob = projection.parseJobs.get(latestCompleted.payload.parseJobId);
+  if (originalJob === undefined || originalJob.state !== "succeeded" || originalJob.outputHash === undefined) {
+    return { ok: false, reason: "storage" };
+  }
+  const recomposeJobId = mistralOcrRecomposeParseJobId(originalJob.parseJobId, mistralOcrParserIdentity.version);
+  const existingRecompose = projection.parseJobs.get(recomposeJobId);
+  if (existingRecompose?.state === "succeeded") {
+    return { ok: true, status: "skipped", reason: "already-current" };
+  }
+  if (existingRecompose?.state === "failed" && !existingRecompose.retryable) {
+    return { ok: true, status: "skipped", reason: "non-retryable-failure" };
+  }
+  const evidenceEvent = events.find(
+    (event): event is KnowledgeEventOf<"evidence.ingested"> =>
+      event.type === "evidence.ingested" && event.payload.evidenceId === input.evidenceId
+  );
+  if (evidenceEvent === undefined) {
+    return { ok: false, reason: "storage" };
+  }
+  let sourceBytes: Buffer;
+  try {
+    sourceBytes = await dependencies.blobStore.get(evidenceEvent.payload.contentHash as ContentHash);
+  } catch {
+    return { ok: false, reason: "storage" };
+  }
+  if (sha256(sourceBytes) !== evidenceEvent.payload.contentHash || sourceBytes.length !== evidenceEvent.payload.sizeBytes) {
+    return { ok: false, reason: "hash-mismatch" };
+  }
+  let originalArtifactBytes: Buffer;
+  try {
+    originalArtifactBytes = await dependencies.derivativeStore.get(originalJob.outputHash as ContentHash);
+  } catch {
+    return { ok: false, reason: "storage" };
+  }
+  if (sha256(originalArtifactBytes) !== originalJob.outputHash) {
+    return { ok: false, reason: "hash-mismatch" };
+  }
+  let originalArtifact: ReturnType<typeof extractionArtifactSchema.parse>;
+  try {
+    originalArtifact = extractionArtifactSchema.parse(JSON.parse(originalArtifactBytes.toString("utf8")));
+  } catch {
+    return { ok: false, reason: "invalid" };
+  }
+  if (
+    originalArtifact.evidenceId !== input.evidenceId ||
+    originalArtifact.sourceContentHash !== evidenceEvent.payload.contentHash ||
+    originalArtifact.extractionId !== originalJob.parseJobId
+  ) {
+    return { ok: false, reason: "invalid" };
+  }
+  const pageCount = originalArtifact.pageConfidence?.length ?? originalArtifact.pdfCoverage?.pages.length;
+  if (pageCount === undefined || pageCount < 1) {
+    return { ok: false, reason: "invalid" };
+  }
+  const admission = assessOcrAdmission({
+    byteLength: sourceBytes.length,
+    pageCount,
+    mediaType: evidenceEvent.payload.mediaType
+  });
+  if (!admission.ok) {
+    return { ok: false, reason: "invalid" };
+  }
+  const expectedWindows = admission.windows.map((window) => ({
+    windowId: windowIdFor(window),
+    pages: pagesInWindow(window)
+  }));
+  const validatedWindows: Array<{ readonly windowId: string; readonly validated: ValidatedOcrWindow }> = [];
+  const apiKey = process.env.MISTRAL_API_KEY;
+  for (const expectedWindow of expectedWindows) {
+    const storedEvent = findAuthoritativeStoredWindow(
+      eventsUpToCompletion,
+      originalJob.parseJobId,
+      evidenceEvent.payload.contentHash,
+      expectedWindow.windowId
+    );
+    if (storedEvent === undefined) {
+      return { ok: false, reason: "missing-window" };
+    }
+    if (storedEvent.payload.pagesProcessed !== expectedWindow.pages.length) {
+      return { ok: false, reason: "invalid" };
+    }
+    const approvalStatus = verifyStoredWindowApproval(
+      events,
+      storedEvent,
+      originalJob.parseJobId,
+      input.evidenceId,
+      evidenceEvent.payload.contentHash,
+      input.workspaceId
+    );
+    if (approvalStatus === "revoked") {
+      return { ok: true, status: "skipped", reason: "approval-revoked" };
+    }
+    if (approvalStatus !== "ok") {
+      return { ok: false, reason: "approval" };
+    }
+    let rawBytes: Buffer;
+    try {
+      rawBytes = await dependencies.derivativeStore.get(storedEvent.payload.responseHash as ContentHash);
+    } catch {
+      return { ok: false, reason: "storage" };
+    }
+    if (sha256(rawBytes) !== storedEvent.payload.responseHash) {
+      return { ok: false, reason: "hash-mismatch" };
+    }
+    let raw: unknown;
+    try {
+      raw = JSON.parse(rawBytes.toString("utf8")) as unknown;
+    } catch {
+      return { ok: false, reason: "invalid" };
+    }
+    if (typeof apiKey === "string" && apiKey.length > 0 && (rawBytes.includes(apiKey) || valueContainsSecret(raw, apiKey))) {
+      return { ok: false, reason: "invalid" };
+    }
+    let validated: ValidatedOcrWindow;
+    try {
+      validated = validateWindowResponse(raw, expectedWindow.pages, admission.transportMode);
+    } catch {
+      return { ok: false, reason: "invalid" };
+    }
+    if (validated.model !== storedEvent.payload.concreteModel) {
+      return { ok: false, reason: "invalid" };
+    }
+    validatedWindows.push({ windowId: expectedWindow.windowId, validated });
+  }
+  let artifact: ReturnType<typeof composeMistralOcrArtifact>;
+  try {
+    artifact = composeMistralOcrArtifact({
+      evidenceId: input.evidenceId,
+      extractionId: recomposeJobId,
+      sourceContentHash: evidenceEvent.payload.contentHash,
+      kind: admission.mediaType === "application/pdf" ? "pdf" : "image",
+      invocationId: originalJob.parseJobId,
+      windows: validatedWindows
+    });
+  } catch {
+    return { ok: false, reason: "invalid" };
+  }
+  if (typeof apiKey === "string" && apiKey.length > 0 && JSON.stringify(artifact).includes(apiKey)) {
+    return { ok: false, reason: "invalid" };
+  }
+  if (governanceBlocks(await dependencies.ledger.readAll(), input.evidenceId)) {
+    return { ok: true, status: "skipped", reason: "governance-blocked" };
+  }
+  const parser = new LocalParseService({
+    ledger: dependencies.ledger,
+    derivativeStore: dependencies.derivativeStore,
+    actor: parserActor
+  });
+  const parserInput = {
+    parseJobId: recomposeJobId,
+    sourceCollectionId: originalJob.sourceCollectionId,
+    importBatchId: originalJob.importBatchId,
+    evidenceId: input.evidenceId,
+    parser: { ...mistralOcrParserIdentity }
+  };
+  const eventIds: string[] = [];
+  try {
+    if (existingRecompose === undefined) {
+      eventIds.push((await parser.createLocalParseJob(parserInput)).id);
+    }
+    if (existingRecompose === undefined || existingRecompose.state !== "running") {
+      await parser.startParseJob(parserInput);
+    }
+    eventIds.push((await parser.completeExtraction(parserInput, artifact)).id);
+  } catch (error) {
+    const latestAfterRace = buildIngestionProjection(await dependencies.ledger.readAll()).parseJobs.get(recomposeJobId);
+    if (latestAfterRace?.state === "succeeded") {
+      return { ok: true, status: "skipped", reason: "already-current" };
+    }
+    throw error;
+  }
+  const job = buildIngestionProjection(await dependencies.ledger.readAll()).parseJobs.get(recomposeJobId);
+  if (job === undefined) {
+    return { ok: false, reason: "storage" };
+  }
+  return {
+    ok: true,
+    status: "recomposed",
+    job,
+    originalParseJobId: originalJob.parseJobId,
+    windowsReused: validatedWindows.length,
+    eventIds
+  };
 }

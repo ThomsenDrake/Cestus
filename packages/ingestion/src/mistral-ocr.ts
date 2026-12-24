@@ -302,6 +302,316 @@ function pageDimensions(dimensions: { width?: number | undefined; height?: numbe
   return { width: dimensions.width, height: dimensions.height };
 }
 
+interface RawPageTable {
+  readonly id: string;
+  readonly content: string;
+  readonly format: "markdown" | "html";
+  readonly word_confidence_scores?: readonly {
+    readonly confidence: number;
+    readonly start_index: number;
+    readonly text?: string | undefined;
+  }[] | undefined;
+}
+
+interface NormalizedPageTable {
+  readonly id: string;
+  readonly format: "markdown" | "html";
+  readonly trimmed: string;
+  readonly leadingTrimOffset: number;
+  readonly wordConfidenceScores: readonly { readonly confidence: number; readonly start_index: number }[];
+}
+
+interface PlaceholderTokenEntry {
+  readonly token: string;
+  readonly tableIndex: number;
+}
+
+interface PlaceholderMatch {
+  readonly start: number;
+  readonly end: number;
+  readonly tableIndex: number;
+}
+
+interface TableReplacementSpan {
+  readonly rawStart: number;
+  readonly rawEnd: number;
+  readonly resolvedStart: number;
+  readonly resolvedEnd: number;
+  readonly tableIndex: number;
+  readonly contentStart: number | undefined;
+  readonly contentEnd: number | undefined;
+}
+
+interface InsertedTableSpan {
+  readonly tableIndex: number;
+  readonly contentStart: number;
+  readonly contentEnd: number;
+  readonly content: string;
+  readonly rawStart: number | undefined;
+  readonly rawEnd: number | undefined;
+}
+
+interface ResolvedPageMarkdown {
+  readonly markdown: string;
+  readonly replacements: readonly TableReplacementSpan[];
+  readonly tableSpans: readonly InsertedTableSpan[];
+}
+
+function buildTablePlaceholderIndex(tables: readonly RawPageTable[]): {
+  readonly normalized: readonly NormalizedPageTable[];
+  readonly tokens: readonly PlaceholderTokenEntry[];
+  readonly byId: ReadonlyMap<string, number>;
+} {
+  const exactIds = new Set(tables.map((table) => table.id));
+  const normalized: NormalizedPageTable[] = tables.map((table) => {
+    const trimmed = table.content.trim();
+    const leadingTrimOffset = table.content.length - table.content.trimStart().length;
+    return {
+      id: table.id,
+      format: table.format,
+      trimmed,
+      leadingTrimOffset,
+      wordConfidenceScores: table.word_confidence_scores ?? []
+    };
+  });
+  const byId = new Map<string, number>();
+  const tokenToTableIndex = new Map<string, number>();
+  const addToken = (token: string, tableIndex: number) => {
+    if (!tokenToTableIndex.has(token)) tokenToTableIndex.set(token, tableIndex);
+  };
+  normalized.forEach((table, tableIndex) => {
+    if (table.id.length === 0) return;
+    if (!byId.has(table.id)) byId.set(table.id, tableIndex);
+    const id = table.id;
+    addToken(`![${id}](${id})`, tableIndex);
+    addToken(`[${id}](${id})`, tableIndex);
+    if (id.endsWith(".md") || id.endsWith(".html")) {
+      const stem = id.slice(0, id.lastIndexOf("."));
+      if (stem.length > 0) {
+        addToken(`![${stem}](${id})`, tableIndex);
+        addToken(`[${stem}](${id})`, tableIndex);
+        if (!exactIds.has(stem)) {
+          if (!byId.has(stem)) byId.set(stem, tableIndex);
+          addToken(`![${stem}](${stem})`, tableIndex);
+          addToken(`[${stem}](${stem})`, tableIndex);
+        }
+      }
+    } else {
+      const withExt = `${id}${table.format === "html" ? ".html" : ".md"}`;
+      addToken(`![${id}](${withExt})`, tableIndex);
+      addToken(`[${id}](${withExt})`, tableIndex);
+      if (!exactIds.has(withExt)) {
+        if (!byId.has(withExt)) byId.set(withExt, tableIndex);
+        addToken(`![${withExt}](${withExt})`, tableIndex);
+        addToken(`[${withExt}](${withExt})`, tableIndex);
+      }
+    }
+  });
+  const tokens = [...tokenToTableIndex.entries()]
+    .map(([token, tableIndex]) => ({ token, tableIndex }))
+    .sort((left, right) => (right.token.length - left.token.length) || (left.tableIndex - right.tableIndex));
+  return { normalized, tokens, byId };
+}
+
+function findLiteralPlaceholderMatches(source: string, tokens: readonly PlaceholderTokenEntry[]): PlaceholderMatch[] {
+  if (tokens.length === 0 || !source.includes("](")) return [];
+  const nextPositions = tokens.map((entry) => source.indexOf(entry.token, 0));
+  const matches: PlaceholderMatch[] = [];
+  let cursor = 0;
+  while (true) {
+    let bestIndex = -1;
+    let bestPosition = Number.POSITIVE_INFINITY;
+    for (let index = 0; index < tokens.length; index += 1) {
+      const position = nextPositions[index]!;
+      if (position < 0) continue;
+      if (position < bestPosition) {
+        bestPosition = position;
+        bestIndex = index;
+      } else if (position === bestPosition && bestIndex >= 0) {
+        const candidate = tokens[index]!;
+        const current = tokens[bestIndex]!;
+        if (candidate.token.length > current.token.length ||
+          (candidate.token.length === current.token.length && candidate.tableIndex < current.tableIndex)) {
+          bestIndex = index;
+        }
+      }
+    }
+    if (bestIndex < 0) break;
+    const matched = tokens[bestIndex]!;
+    const end = bestPosition + matched.token.length;
+    matches.push({ start: bestPosition, end, tableIndex: matched.tableIndex });
+    cursor = end;
+    for (let index = 0; index < tokens.length; index += 1) {
+      const position = nextPositions[index]!;
+      if (position >= 0 && position < cursor) {
+        nextPositions[index] = source.indexOf(tokens[index]!.token, cursor);
+      }
+    }
+  }
+  return matches;
+}
+
+function countTrailingNewlines(value: string, previousCount: number): number {
+  let count = 0;
+  let index = value.length - 1;
+  while (index >= 0) {
+    const ch = value[index]!;
+    if (ch === "\n") {
+      count += 1;
+      index -= 1;
+      if (index >= 0 && value[index] === "\r") index -= 1;
+    } else {
+      return count;
+    }
+  }
+  return previousCount + count;
+}
+
+function leadingBoundaryForTable(outputLength: number, trailingNewlines: number): string {
+  if (outputLength === 0 || trailingNewlines >= 2) return "";
+  if (trailingNewlines === 1) return "\n";
+  return "\n\n";
+}
+
+function trailingBoundaryForTable(rest: string): string {
+  if (rest.length === 0) return "";
+  if (rest.startsWith("\n\n") || rest.startsWith("\r\n\r\n") || rest.startsWith("\n\r\n") || rest.startsWith("\r\n\n")) return "";
+  if (rest.startsWith("\n") || rest.startsWith("\r\n")) return "\n";
+  return "\n\n";
+}
+
+function resolveMarkdownTables(
+  source: string,
+  index: ReturnType<typeof buildTablePlaceholderIndex>,
+  appendUnreferenced: boolean
+): ResolvedPageMarkdown {
+  const matches = findLiteralPlaceholderMatches(source, index.tokens);
+  const chunks: string[] = [];
+  let outputLength = 0;
+  let trailingNewlines = 0;
+  const appendChunk = (chunk: string) => {
+    if (chunk.length === 0) return;
+    chunks.push(chunk);
+    outputLength += chunk.length;
+    trailingNewlines = countTrailingNewlines(chunk, trailingNewlines);
+  };
+  const referenced = new Set<number>();
+  const replacements: TableReplacementSpan[] = [];
+  const tableSpans: InsertedTableSpan[] = [];
+  let rawCursor = 0;
+  for (const match of matches) {
+    if (match.start > rawCursor) appendChunk(source.slice(rawCursor, match.start));
+    const resolvedStart = outputLength;
+    const table = index.normalized[match.tableIndex]!;
+    referenced.add(match.tableIndex);
+    let contentStart: number | undefined;
+    let contentEnd: number | undefined;
+    if (table.trimmed.length > 0) {
+      appendChunk(leadingBoundaryForTable(outputLength, trailingNewlines));
+      contentStart = outputLength;
+      appendChunk(table.trimmed);
+      contentEnd = outputLength;
+      tableSpans.push({
+        tableIndex: match.tableIndex,
+        contentStart,
+        contentEnd,
+        content: table.trimmed,
+        rawStart: match.start,
+        rawEnd: match.end
+      });
+      appendChunk(trailingBoundaryForTable(source.slice(match.end)));
+    }
+    const resolvedEnd = outputLength;
+    replacements.push({
+      rawStart: match.start,
+      rawEnd: match.end,
+      resolvedStart,
+      resolvedEnd,
+      tableIndex: match.tableIndex,
+      contentStart,
+      contentEnd
+    });
+    rawCursor = match.end;
+  }
+  if (rawCursor < source.length) appendChunk(source.slice(rawCursor));
+  if (appendUnreferenced) {
+    index.normalized.forEach((table, tableIndex) => {
+      if (referenced.has(tableIndex) || table.trimmed.length === 0) return;
+      appendChunk(leadingBoundaryForTable(outputLength, trailingNewlines));
+      const contentStart = outputLength;
+      appendChunk(table.trimmed);
+      const contentEnd = outputLength;
+      tableSpans.push({
+        tableIndex,
+        contentStart,
+        contentEnd,
+        content: table.trimmed,
+        rawStart: undefined,
+        rawEnd: undefined
+      });
+    });
+  }
+  return { markdown: chunks.join(""), replacements, tableSpans };
+}
+
+function translateRawOffset(
+  rawOffset: number,
+  replacements: readonly TableReplacementSpan[],
+  boundary: "start" | "end"
+): number {
+  let delta = 0;
+  for (const replacement of replacements) {
+    if (replacement.rawEnd < rawOffset || (replacement.rawEnd === rawOffset && boundary === "end")) {
+      delta += (replacement.resolvedEnd - replacement.resolvedStart) - (replacement.rawEnd - replacement.rawStart);
+    } else if (replacement.rawStart < rawOffset && rawOffset < replacement.rawEnd) {
+      return boundary === "start" ? replacement.resolvedStart : replacement.resolvedEnd;
+    } else if (replacement.rawStart === rawOffset && boundary === "start") {
+      return replacement.resolvedStart;
+    } else {
+      break;
+    }
+  }
+  return rawOffset + delta;
+}
+
+function remapWordConfidences(
+  pageWords: readonly { readonly confidence: number; readonly start_index: number }[],
+  resolved: ResolvedPageMarkdown,
+  normalizedTables: readonly NormalizedPageTable[],
+  prefixLength: number
+): { readonly confidence: number; readonly startIndex: number }[] {
+  const mapped: { readonly confidence: number; readonly startIndex: number }[] = [];
+  for (const word of pageWords) {
+    let insideReplacement = false;
+    let delta = 0;
+    for (const replacement of resolved.replacements) {
+      if (word.start_index >= replacement.rawStart && word.start_index < replacement.rawEnd) {
+        insideReplacement = true;
+        break;
+      }
+      if (replacement.rawEnd <= word.start_index) {
+        delta += (replacement.resolvedEnd - replacement.resolvedStart) - (replacement.rawEnd - replacement.rawStart);
+      } else {
+        break;
+      }
+    }
+    if (!insideReplacement) {
+      mapped.push({ confidence: word.confidence, startIndex: prefixLength + word.start_index + delta });
+    }
+  }
+  for (const span of resolved.tableSpans) {
+    const table = normalizedTables[span.tableIndex]!;
+    for (const word of table.wordConfidenceScores) {
+      const adjusted = word.start_index - table.leadingTrimOffset;
+      if (adjusted >= 0 && adjusted < span.content.length) {
+        mapped.push({ confidence: word.confidence, startIndex: prefixLength + span.contentStart + adjusted });
+      }
+    }
+  }
+  mapped.sort((left, right) => left.startIndex - right.startIndex);
+  return mapped;
+}
+
 export function validateMistralOcrResponse(raw: unknown, expectedPages: readonly number[]): ValidatedOcrWindow {
   rejectEmbeddedImages(raw);
   const parsed = providerResponseSchema.safeParse(raw);
@@ -314,27 +624,170 @@ export function validateMistralOcrResponse(raw: unknown, expectedPages: readonly
   if (expectedPages.some((page) => !indexes.includes(page))) throw new MistralOcrResponseError("pages");
   const pages = [...parsed.data.pages].sort((left, right) => left.index - right.index).map((page): ValidatedOcrPage => {
     if (Buffer.byteLength(page.markdown) > mistralOcrLimits.maxMarkdownBytesPerPage) throw new MistralOcrResponseError("limit");
-    const words = page.confidence_scores?.word_confidence_scores ?? [];
-    if (words.length > mistralOcrLimits.maxWordConfidencePerWindow) throw new MistralOcrResponseError("limit");
+    const rawWords = page.confidence_scores?.word_confidence_scores ?? [];
+    if (rawWords.length > mistralOcrLimits.maxWordConfidencePerWindow) throw new MistralOcrResponseError("limit");
+    const tableIndex = buildTablePlaceholderIndex(page.tables ?? []);
+    const resolved = resolveMarkdownTables(page.markdown, tableIndex, true);
     const header = page.header ?? "";
     const footer = page.footer ?? "";
     const prefix = header.length > 0 ? `${header}\n` : "";
     const suffix = footer.length > 0 ? `\n${footer}` : "";
-    const canonical = `${prefix}${page.markdown}${suffix}`;
-    let cursor = 0;
-    const pieces: Array<{ blockType: OcrBlockType; content: string; box: NormalizedBlock["box"] }> = [];
-    if (header.length > 0) pieces.push({ blockType: "header", content: header, box: null });
-    const providerBlocks = page.blocks.length > 0 || page.markdown.trim().length === 0 ? page.blocks : [{ type: "text" as const, content: page.markdown }];
-    for (const block of providerBlocks) pieces.push({ blockType: block.type, content: block.content, box: boxFrom(block) });
-    if (footer.length > 0) pieces.push({ blockType: "footer", content: footer, box: null });
-    const blocks = pieces.map((piece) => {
-      const at = piece.content.length === 0 ? cursor : canonical.indexOf(piece.content, cursor);
-      if (piece.content.length > 0 && at < 0) throw new MistralOcrResponseError("schema");
-      const charStart = piece.content.length === 0 ? cursor : at;
-      const charEnd = charStart + piece.content.length;
-      cursor = charEnd;
-      return { ...piece, charStart, charEnd };
-    });
+    const canonical = `${prefix}${resolved.markdown}${suffix}`;
+    if (Buffer.byteLength(canonical) > mistralOcrLimits.maxMarkdownBytesPerPage) throw new MistralOcrResponseError("limit");
+    const words = remapWordConfidences(rawWords, resolved, tableIndex.normalized, prefix.length);
+    if (words.length > mistralOcrLimits.maxWordConfidencePerWindow) throw new MistralOcrResponseError("limit");
+    const bodyStart = prefix.length;
+    const bodyEnd = bodyStart + resolved.markdown.length;
+    const blocks: NormalizedBlock[] = [];
+    if (header.length > 0) {
+      blocks.push({ blockType: "header", content: header, box: null, charStart: 0, charEnd: header.length });
+    }
+    const bodyBlocks: NormalizedBlock[] = [];
+    if (page.blocks.length === 0) {
+      if (resolved.markdown.trim().length > 0) {
+        bodyBlocks.push({ blockType: "text", content: resolved.markdown, box: null, charStart: bodyStart, charEnd: bodyEnd });
+      }
+    } else {
+      let rawCursor = 0;
+      const usedTableSpans = new Set<number>();
+      const claimTableSpan = (tableIdx: number | undefined, trimmedContent: string | undefined): InsertedTableSpan | undefined => {
+        let fallbackIndex = -1;
+        for (let spanIndex = 0; spanIndex < resolved.tableSpans.length; spanIndex += 1) {
+          if (usedTableSpans.has(spanIndex)) continue;
+          const span = resolved.tableSpans[spanIndex]!;
+          if (tableIdx !== undefined && span.tableIndex !== tableIdx) continue;
+          if (trimmedContent !== undefined && span.content !== trimmedContent) continue;
+          if (span.rawStart !== undefined && span.rawStart >= rawCursor) {
+            usedTableSpans.add(spanIndex);
+            return span;
+          }
+          if (fallbackIndex < 0) fallbackIndex = spanIndex;
+        }
+        if (fallbackIndex >= 0) {
+          usedTableSpans.add(fallbackIndex);
+          return resolved.tableSpans[fallbackIndex]!;
+        }
+        return undefined;
+      };
+      for (const block of page.blocks) {
+        const box = boxFrom(block);
+        const blockTableIdx = block.type === "table" && block.table_id !== undefined
+          ? tableIndex.byId.get(block.table_id)
+          : undefined;
+        const trimmedBlockContent = block.content.trim();
+        const isExplicitTableRef = blockTableIdx !== undefined && (
+          trimmedBlockContent.length === 0 ||
+          trimmedBlockContent === block.table_id
+        );
+        if (isExplicitTableRef) {
+          const table = tableIndex.normalized[blockTableIdx]!;
+          if (table.trimmed.length === 0) {
+            const pos = bodyStart + translateRawOffset(rawCursor, resolved.replacements, "end");
+            bodyBlocks.push({ blockType: block.type, content: "", box, charStart: pos, charEnd: pos });
+            continue;
+          }
+          const claimed = claimTableSpan(blockTableIdx, undefined);
+          if (claimed === undefined) throw new MistralOcrResponseError("schema");
+          bodyBlocks.push({
+            blockType: block.type,
+            content: claimed.content,
+            box,
+            charStart: bodyStart + claimed.contentStart,
+            charEnd: bodyStart + claimed.contentEnd
+          });
+          continue;
+        }
+        if (block.content.length === 0) {
+          const pos = bodyStart + translateRawOffset(rawCursor, resolved.replacements, "end");
+          bodyBlocks.push({ blockType: block.type, content: "", box, charStart: pos, charEnd: pos });
+          continue;
+        }
+        const rawAt = page.markdown.indexOf(block.content, rawCursor);
+        if (rawAt >= 0) {
+          const rawEnd = rawAt + block.content.length;
+          rawCursor = rawEnd;
+          const overlapping = resolved.replacements.filter(
+            (replacement) => replacement.rawStart < rawEnd && replacement.rawEnd > rawAt
+          );
+          if (overlapping.length === 0) {
+            const resolvedStart = translateRawOffset(rawAt, resolved.replacements, "end");
+            const charStart = bodyStart + resolvedStart;
+            const charEnd = charStart + block.content.length;
+            bodyBlocks.push({ blockType: block.type, content: block.content, box, charStart, charEnd });
+            continue;
+          }
+          const firstOverlap = overlapping[0]!;
+          const lastOverlap = overlapping.at(-1)!;
+          if (overlapping.length === 1 && firstOverlap.rawStart === rawAt && firstOverlap.rawEnd === rawEnd) {
+            if (firstOverlap.contentStart !== undefined && firstOverlap.contentEnd !== undefined) {
+              const spanIndex = resolved.tableSpans.findIndex(
+                (span) => span.contentStart === firstOverlap.contentStart && span.contentEnd === firstOverlap.contentEnd
+              );
+              if (spanIndex >= 0) usedTableSpans.add(spanIndex);
+              bodyBlocks.push({
+                blockType: block.type,
+                content: resolved.markdown.slice(firstOverlap.contentStart, firstOverlap.contentEnd),
+                box,
+                charStart: bodyStart + firstOverlap.contentStart,
+                charEnd: bodyStart + firstOverlap.contentEnd
+              });
+            } else {
+              const pos = bodyStart + firstOverlap.resolvedStart;
+              bodyBlocks.push({ blockType: block.type, content: "", box, charStart: pos, charEnd: pos });
+            }
+            continue;
+          }
+          const resolvedStart = firstOverlap.rawStart === rawAt && firstOverlap.contentStart !== undefined
+            ? firstOverlap.contentStart
+            : translateRawOffset(rawAt, resolved.replacements, "end");
+          const resolvedEnd = lastOverlap.rawEnd === rawEnd && lastOverlap.contentEnd !== undefined
+            ? lastOverlap.contentEnd
+            : translateRawOffset(rawEnd, resolved.replacements, "start");
+          const content = resolved.markdown.slice(resolvedStart, resolvedEnd);
+          resolved.tableSpans.forEach((span, spanIndex) => {
+            if (span.contentStart >= resolvedStart && span.contentEnd <= resolvedEnd) usedTableSpans.add(spanIndex);
+          });
+          bodyBlocks.push({
+            blockType: block.type,
+            content,
+            box,
+            charStart: bodyStart + resolvedStart,
+            charEnd: bodyStart + resolvedEnd
+          });
+          continue;
+        }
+        if (block.type === "table" && trimmedBlockContent.length > 0) {
+          const claimed = claimTableSpan(blockTableIdx, trimmedBlockContent);
+          if (claimed !== undefined) {
+            if (claimed.rawEnd !== undefined && claimed.rawEnd > rawCursor) rawCursor = claimed.rawEnd;
+            bodyBlocks.push({
+              blockType: block.type,
+              content: claimed.content,
+              box,
+              charStart: bodyStart + claimed.contentStart,
+              charEnd: bodyStart + claimed.contentEnd
+            });
+            continue;
+          }
+        }
+        throw new MistralOcrResponseError("schema");
+      }
+      resolved.tableSpans.forEach((span, spanIndex) => {
+        if (usedTableSpans.has(spanIndex)) return;
+        const absStart = bodyStart + span.contentStart;
+        const absEnd = bodyStart + span.contentEnd;
+        const covered = bodyBlocks.some((block) => block.charStart <= absStart && block.charEnd >= absEnd);
+        if (!covered) {
+          bodyBlocks.push({ blockType: "table", content: span.content, box: null, charStart: absStart, charEnd: absEnd });
+        }
+      });
+      bodyBlocks.sort((left, right) => left.charStart - right.charStart);
+    }
+    blocks.push(...bodyBlocks);
+    if (footer.length > 0) {
+      blocks.push({ blockType: "footer", content: footer, box: null, charStart: canonical.length - footer.length, charEnd: canonical.length });
+    }
+    if (blocks.length > mistralOcrLimits.maxBlocksPerPage) throw new MistralOcrResponseError("limit");
     const confidence = page.confidence_scores?.average_page_confidence_score ?? (words.length === 0 ? undefined : words.reduce((sum, word) => sum + word.confidence, 0) / words.length);
     if (confidence === undefined || confidence < 0 || confidence > 1) throw new MistralOcrResponseError("schema");
     return {
@@ -342,7 +795,7 @@ export function validateMistralOcrResponse(raw: unknown, expectedPages: readonly
       markdown: canonical,
       confidence,
       dimensions: pageDimensions(page.dimensions),
-      words: words.map((word) => ({ confidence: word.confidence, startIndex: word.start_index + prefix.length })),
+      words,
       blocks
     };
   });

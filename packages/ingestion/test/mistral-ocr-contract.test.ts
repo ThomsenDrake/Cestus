@@ -2,6 +2,7 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { execFileSync } from "node:child_process";
 import { describe, expect, it, vi } from "vitest";
+import { containsCredentialShapedEvidenceText } from "../../ontology/src/credential-text.js";
 import { extractionArtifactSchema, mistralOcrEndpoint } from "../../ontology/src/extraction-contracts.js";
 import {
   assessOcrAdmission,
@@ -103,7 +104,7 @@ describe("Mistral OCR contract", () => {
       windows: [{ windowId: "win_0_0", validated }]
     });
     expect(extractionArtifactSchema.parse(artifact)).toMatchObject({
-      extractor: { name: "mistral-ocr", version: "1.0.0", engine: "mistral-ocr-2505", engineVersion: "mistral-ocr-2505" },
+      extractor: { name: "mistral-ocr", version: "1.1.0", engine: "mistral-ocr-2505", engineVersion: "mistral-ocr-2505" },
       pageConfidence: [{ page: 1, confidence: 0.91 }],
       passages: [{ locator: { kind: "pdf", page: 1, block: 1, start: 0, end: "Detainer received.".length }, text: "Detainer received." }]
     });
@@ -163,10 +164,285 @@ describe("Mistral OCR contract", () => {
     expect(artifact.ocrBlocks?.[0]?.dimensions).toBeNull();
     expect(artifact.passages[0]?.text).toBe("Detainer received.");
     expect(artifact.passages[0]?.locator).toMatchObject({ kind: "pdf", page: 1 });
+    expect(artifact.passages[1]?.text).toBe("| Housing | 5 |");
+    expect(artifact.text).toContain("| Housing | 5 |");
     const emptyDimensions = structuredClone(recorded) as { pages: Array<{ dimensions: unknown; hyperlinks?: string[] }> };
     emptyDimensions.pages[0]!.dimensions = {};
     emptyDimensions.pages[0]!.hyperlinks = ["https://example.invalid/record"];
     expect(validateMistralOcrResponse(emptyDimensions, [0]).pages[0]?.dimensions).toBeNull();
+  });
+
+  it("inlines [tbl-N.md](tbl-N.md) placeholders cleanly with newline boundaries, dollar safety, and remapped word offsets", () => {
+    const tableContent = "| Date | Charge | Notes |\n| --- | --- | --- |\n| 2026-01-15 | $1,250.00 | $& $$ $1 per diem |";
+    const raw = {
+      model: "mistral-ocr-2512",
+      document_annotation: null,
+      usage_info: { pages_processed: 1, doc_size_bytes: 4096 },
+      pages: [{
+        index: 0,
+        markdown: "Invoice summary:[tbl-0.md](tbl-0.md)Approved for payment.",
+        header: "County Sheriff Billing",
+        footer: "Page 1 of 1",
+        dimensions: { dpi: 200, width: 1700, height: 2200 },
+        images: [],
+        blocks: [],
+        tables: [{
+          id: "tbl-0.md",
+          content: `\n${tableContent}\n`,
+          format: "markdown" as const,
+          word_confidence_scores: [
+            { confidence: 0.94, start_index: 3, text: "Date" },
+            { confidence: 0.97, start_index: 53, text: "$1,250.00" }
+          ]
+        }],
+        confidence_scores: {
+          average_page_confidence_score: 0.95,
+          word_confidence_scores: [
+            { confidence: 0.91, start_index: 0, text: "Invoice" },
+            { confidence: 0.92, start_index: 16, text: "[tbl-0.md](tbl-0.md)" },
+            { confidence: 0.96, start_index: 36, text: "Approved" }
+          ]
+        }
+      }]
+    };
+    const validated = validateMistralOcrResponse(raw, [0]);
+    const page = validated.pages[0]!;
+    expect(page.markdown).not.toContain("[tbl-0.md](tbl-0.md)");
+    expect(page.markdown).toContain(`Invoice summary:\n\n${tableContent}\n\nApproved for payment.`);
+    const artifact = composeMistralOcrArtifact({
+      evidenceId: "ev_invoice_001",
+      extractionId: "parse_ocr_invoice_001",
+      sourceContentHash: `sha256:${"ab".repeat(32)}`,
+      kind: "pdf",
+      invocationId: "parse_ocr_invoice_001",
+      windows: [{ windowId: "win_0_0", validated }]
+    });
+    expect(extractionArtifactSchema.parse(artifact)).toBeTruthy();
+    expect(artifact.text).toContain("$1,250.00");
+    expect(artifact.text).toContain("$& $$ $1 per diem");
+    expect(artifact.text).not.toContain("[tbl-0.md](tbl-0.md)");
+    const bodyBlock = artifact.ocrBlocks!.find((block) => block.blockType === "text")!;
+    expect(bodyBlock.wordConfidence).toEqual([0.91, 0.94, 0.97, 0.96]);
+    expect(bodyBlock.wordRange).toEqual({ start: 0, end: 4 });
+  });
+
+  it("appends unreferenced page.tables in order, handles duplicate placeholders, skips empty tables, and handles regex metacharacters in table.id", () => {
+    const weirdId = "tbl-[0].(a+b)*$1?.md";
+    const raw = {
+      model: "mistral-ocr-2512",
+      document_annotation: null,
+      usage_info: { pages_processed: 1, doc_size_bytes: 2048 },
+      pages: [{
+        index: 0,
+        markdown: `Start\n\n[${weirdId}](${weirdId})\n\nRepeated:\n[${weirdId}](${weirdId})\n\n[tbl-empty.md](tbl-empty.md)`,
+        dimensions: null,
+        images: [],
+        blocks: [
+          { type: "text" as const, content: "Start" },
+          { type: "text" as const, content: "Repeated:" }
+        ],
+        tables: [
+          { id: weirdId, content: "| Metric | Value |\n|---|---|\n| Beds | 42 |", format: "markdown" as const },
+          { id: "tbl-empty.md", content: "   \n\t  ", format: "markdown" as const },
+          { id: "tbl-orphan-1.md", content: "| Orphan 1 | A |", format: "markdown" as const },
+          { id: "tbl-orphan-2.md", content: "| Orphan 2 | B |", format: "markdown" as const }
+        ],
+        confidence_scores: {
+          average_page_confidence_score: 0.9,
+          word_confidence_scores: [{ confidence: 0.9, start_index: 0, text: "Start" }]
+        }
+      }]
+    };
+    const validated = validateMistralOcrResponse(raw, [0]);
+    const artifact = composeMistralOcrArtifact({
+      evidenceId: "ev_meta_001",
+      extractionId: "parse_ocr_meta_001",
+      sourceContentHash: `sha256:${"cd".repeat(32)}`,
+      kind: "pdf",
+      invocationId: "parse_ocr_meta_001",
+      windows: [{ windowId: "win_0_0", validated }]
+    });
+    expect(extractionArtifactSchema.parse(artifact)).toBeTruthy();
+    expect(artifact.text).not.toContain(weirdId);
+    expect(artifact.text).not.toContain("tbl-empty.md");
+    expect(artifact.passages.map((passage) => passage.text)).toEqual([
+      "Start",
+      "| Metric | Value |\n|---|---|\n| Beds | 42 |",
+      "Repeated:",
+      "| Metric | Value |\n|---|---|\n| Beds | 42 |",
+      "| Orphan 1 | A |",
+      "| Orphan 2 | B |"
+    ]);
+    expect(artifact.text.indexOf("| Orphan 1 | A |")).toBeLessThan(artifact.text.indexOf("| Orphan 2 | B |"));
+  });
+
+  it("extracts table-only pages and preserves table block boxes when provider blocks reference table_id", () => {
+    const raw = {
+      model: "mistral-ocr-2512",
+      document_annotation: null,
+      usage_info: { pages_processed: 2, doc_size_bytes: 2048 },
+      pages: [
+        {
+          index: 0,
+          markdown: "",
+          dimensions: null,
+          images: [],
+          blocks: [],
+          tables: [{ id: "tbl-0.md", content: "| Solo | 99 |", format: "markdown" as const }],
+          confidence_scores: { average_page_confidence_score: 0.88, word_confidence_scores: [] }
+        },
+        {
+          index: 1,
+          markdown: "Summary\n\n[tbl-1](tbl-1.md)",
+          dimensions: { dpi: 200, width: 1700, height: 2200 },
+          images: [],
+          blocks: [
+            { type: "text" as const, content: "Summary", top_left_x: 10, top_left_y: 10, bottom_right_x: 200, bottom_right_y: 40 },
+            { type: "table" as const, table_id: "tbl-1", content: "", top_left_x: 10, top_left_y: 60, bottom_right_x: 900, bottom_right_y: 400 }
+          ],
+          tables: [{ id: "tbl-1", content: "| Row | Amount |\n|---|---|\n| 1 | $50 |", format: "markdown" as const }],
+          confidence_scores: { average_page_confidence_score: 0.92, word_confidence_scores: [] }
+        }
+      ]
+    };
+    const validated = validateMistralOcrResponse(raw, [0, 1]);
+    const artifact = composeMistralOcrArtifact({
+      evidenceId: "ev_tbl_only",
+      extractionId: "parse_ocr_tbl_only",
+      sourceContentHash: `sha256:${"ef".repeat(32)}`,
+      kind: "pdf",
+      invocationId: "parse_ocr_tbl_only",
+      windows: [{ windowId: "win_0_1", validated }]
+    });
+    expect(extractionArtifactSchema.parse(artifact)).toBeTruthy();
+    expect(artifact.pdfCoverage).toEqual({
+      status: "complete",
+      pages: [
+        { page: 1, status: "text-extracted" },
+        { page: 2, status: "text-extracted" }
+      ]
+    });
+    expect(artifact.passages.map((passage) => passage.text)).toEqual([
+      "| Solo | 99 |",
+      "Summary",
+      "| Row | Amount |\n|---|---|\n| 1 | $50 |"
+    ]);
+    const tableBlock = artifact.ocrBlocks!.find((block) => block.page === 1 && block.blockType === "table");
+    expect(tableBlock?.box).toEqual({ x0: 10, y0: 60, x1: 900, y1: 400 });
+  });
+
+  it("ensures credential-shaped text inside page.tables is inlined and caught by credential screening", () => {
+    const raw = {
+      model: "mistral-ocr-2512",
+      document_annotation: null,
+      usage_info: { pages_processed: 1, doc_size_bytes: 1024 },
+      pages: [{
+        index: 0,
+        markdown: "Access log\n\n[tbl-0.md](tbl-0.md)",
+        dimensions: null,
+        images: [],
+        blocks: [],
+        tables: [{
+          id: "tbl-0.md",
+          content: "| Field | Value |\n|---|---|\n| Authorization | Bearer fixture-authorization-value |",
+          format: "markdown" as const
+        }],
+        confidence_scores: { average_page_confidence_score: 0.93, word_confidence_scores: [] }
+      }]
+    };
+    const validated = validateMistralOcrResponse(raw, [0]);
+    const artifact = composeMistralOcrArtifact({
+      evidenceId: "ev_cred_tbl",
+      extractionId: "parse_ocr_cred_tbl",
+      sourceContentHash: `sha256:${"12".repeat(32)}`,
+      kind: "pdf",
+      invocationId: "parse_ocr_cred_tbl",
+      windows: [{ windowId: "win_0_0", validated }]
+    });
+    expect(containsCredentialShapedEvidenceText(artifact.text)).toBe(true);
+    expect(artifact.passages.some((passage) => containsCredentialShapedEvidenceText(passage.text))).toBe(true);
+  });
+
+  it("binds prose blocks after a table to their original markdown spans even when table cells repeat prose text", () => {
+    const raw = {
+      model: "mistral-ocr-2512",
+      document_annotation: null,
+      usage_info: { pages_processed: 1, doc_size_bytes: 1024 },
+      pages: [{
+        index: 0,
+        markdown: "Intro\n\n[tbl-0.md](tbl-0.md)\n\nTotal",
+        dimensions: null,
+        images: [],
+        blocks: [
+          { type: "text" as const, content: "Intro" },
+          { type: "text" as const, content: "Total" }
+        ],
+        tables: [{
+          id: "tbl-0.md",
+          content: "| Item | Amount |\n|---|---|\n| Total | $50 |",
+          format: "markdown" as const
+        }],
+        confidence_scores: { average_page_confidence_score: 0.94, word_confidence_scores: [] }
+      }]
+    };
+    const validated = validateMistralOcrResponse(raw, [0]);
+    const artifact = composeMistralOcrArtifact({
+      evidenceId: "ev_repeat_cell",
+      extractionId: "parse_ocr_repeat_cell",
+      sourceContentHash: `sha256:${"34".repeat(32)}`,
+      kind: "pdf",
+      invocationId: "parse_ocr_repeat_cell",
+      windows: [{ windowId: "win_0_0", validated }]
+    });
+    expect(extractionArtifactSchema.parse(artifact)).toBeTruthy();
+    expect(artifact.passages.map((passage) => passage.text)).toEqual([
+      "Intro",
+      "| Item | Amount |\n|---|---|\n| Total | $50 |",
+      "Total"
+    ]);
+    expect(artifact.text).toContain("$50");
+  });
+
+  it("recovers an unlinked table block appearing before prose without invalidating subsequent prose blocks", () => {
+    const raw = {
+      model: "mistral-ocr-2512",
+      document_annotation: null,
+      usage_info: { pages_processed: 1, doc_size_bytes: 1024 },
+      pages: [{
+        index: 0,
+        markdown: "Summary\n\nNotes",
+        dimensions: { dpi: 200, width: 1700, height: 2200 },
+        images: [],
+        blocks: [
+          { type: "text" as const, content: "Summary", top_left_x: 10, top_left_y: 10, bottom_right_x: 200, bottom_right_y: 40 },
+          { type: "table" as const, table_id: "tbl-0.md", content: "", top_left_x: 10, top_left_y: 50, bottom_right_x: 800, bottom_right_y: 300 },
+          { type: "text" as const, content: "Notes", top_left_x: 10, top_left_y: 320, bottom_right_x: 200, bottom_right_y: 350 }
+        ],
+        tables: [{
+          id: "tbl-0.md",
+          content: "| Facility | Charge |\n|---|---|\n| Jail | $125 |",
+          format: "markdown" as const
+        }],
+        confidence_scores: { average_page_confidence_score: 0.93, word_confidence_scores: [] }
+      }]
+    };
+    const validated = validateMistralOcrResponse(raw, [0]);
+    const artifact = composeMistralOcrArtifact({
+      evidenceId: "ev_unlinked_tbl",
+      extractionId: "parse_ocr_unlinked_tbl",
+      sourceContentHash: `sha256:${"56".repeat(32)}`,
+      kind: "pdf",
+      invocationId: "parse_ocr_unlinked_tbl",
+      windows: [{ windowId: "win_0_0", validated }]
+    });
+    expect(extractionArtifactSchema.parse(artifact)).toBeTruthy();
+    expect(artifact.passages.map((passage) => passage.text)).toEqual([
+      "Summary",
+      "Notes",
+      "| Facility | Charge |\n|---|---|\n| Jail | $125 |"
+    ]);
+    const tableBlock = artifact.ocrBlocks!.find((block) => block.blockType === "table");
+    expect(tableBlock?.box).toEqual({ x0: 10, y0: 50, x1: 800, y1: 300 });
   });
 
   it("rejects an alias-only model, a missing page, and response image bytes", () => {
