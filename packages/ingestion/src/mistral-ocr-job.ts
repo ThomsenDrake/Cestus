@@ -10,7 +10,7 @@ import type { AppendableKnowledgeEvent, KnowledgeEvent, KnowledgeEventOf } from 
 import type { EventLedger } from "../../ontology/src/event-ledger.js";
 import { extractionFailureMessages } from "./extraction.js";
 import type { WorkspaceBlobStore } from "./mount-contract.js";
-import { hasOcrRejectionAfter, mistralOcrParseJobId } from "./ocr-approval.js";
+import { hasOcrRejectionAfter, mistralOcrParseJobId, mistralOcrVersionedResumeJobId } from "./ocr-approval.js";
 import {
   assessOcrAdmission,
   composeMistralOcrArtifact,
@@ -160,7 +160,18 @@ export async function runApprovedMistralOcr(dependencies: MistralOcrJobDependenc
   ) return { ok: false, error: "approval" };
 
   const approvalId = input.workspaceApproval?.id ?? perFile!.id;
-  const parseJobId = mistralOcrParseJobId(input.evidenceId, approvalId);
+  const baseParseJobId = mistralOcrParseJobId(input.evidenceId, approvalId);
+  const initialProjection = buildIngestionProjection(await dependencies.ledger.readAll());
+  const baseJob = initialProjection.parseJobs.get(baseParseJobId);
+  if (baseJob?.state === "failed" && baseJob.retryable === false) return { ok: false, error: "invalid" };
+  if (baseJob?.state === "succeeded") return { ok: true, job: baseJob, networkCalls: 0, eventIds: [] };
+  const useVersionedSuccessor =
+    baseJob !== undefined &&
+    baseJob.parser.name === mistralOcrParserIdentity.name &&
+    baseJob.parser.version !== mistralOcrParserIdentity.version;
+  const parseJobId = useVersionedSuccessor
+    ? mistralOcrVersionedResumeJobId(baseParseJobId, mistralOcrParserIdentity.version)
+    : baseParseJobId;
   const parserInput = {
     parseJobId,
     sourceCollectionId: located.link.sourceCollectionId,
@@ -169,7 +180,7 @@ export async function runApprovedMistralOcr(dependencies: MistralOcrJobDependenc
     parser: { ...mistralOcrParserIdentity }
   };
   const parser = new LocalParseService({ ledger: dependencies.ledger, derivativeStore: dependencies.derivativeStore, actor: parserActor });
-  const current = buildIngestionProjection(await dependencies.ledger.readAll()).parseJobs.get(parseJobId);
+  const current = useVersionedSuccessor ? initialProjection.parseJobs.get(parseJobId) : baseJob;
   if (current?.state === "failed" && current.retryable === false) return { ok: false, error: "invalid" };
   if (current?.state === "succeeded") return { ok: true, job: current, networkCalls: 0, eventIds: [] };
   if ((input.workspaceApproval ?? perFile)?.payload.modelAlias !== mistralOcrModel) return { ok: false, error: "blocked" };
@@ -679,13 +690,13 @@ export function mistralOcrRecomposeParseJobId(originalParseJobId: string, parser
 }
 
 function findAuthoritativeStoredWindow(
-  events: readonly KnowledgeEvent[],
+  eventsUpToCompletion: readonly KnowledgeEvent[],
   originalParseJobId: string,
   contentHash: string,
   windowId: string
 ): KnowledgeEventOf<"ingestion.ocr.window.stored"> | undefined {
-  for (let index = events.length - 1; index >= 0; index -= 1) {
-    const event = events[index]!;
+  for (let index = eventsUpToCompletion.length - 1; index >= 0; index -= 1) {
+    const event = eventsUpToCompletion[index]!;
     if (
       event.type === "ingestion.ocr.window.stored" &&
       event.payload.parseJobId === originalParseJobId &&
@@ -695,19 +706,34 @@ function findAuthoritativeStoredWindow(
       return event;
     }
   }
-  for (let index = events.length - 1; index >= 0; index -= 1) {
-    const event = events[index]!;
+  for (let index = eventsUpToCompletion.length - 1; index >= 0; index -= 1) {
+    const event = eventsUpToCompletion[index]!;
     if (
       event.type === "ingestion.ocr.window.stored" &&
       event.payload.contentHash === contentHash &&
       event.payload.windowId === windowId
     ) {
-      const wasRejected = events.slice(index + 1).some((later) =>
-        later.type === "ingestion.parse.failed" &&
-        later.payload.parseJobId === event.payload.parseJobId &&
-        later.payload.message === extractionFailureMessages.ocrInvalid
-      );
-      if (!wasRejected) return event;
+      return event;
+    }
+  }
+  return undefined;
+}
+
+function findJobApprovalEvent(
+  events: readonly KnowledgeEvent[],
+  evidenceId: string,
+  contentHash: string,
+  parseJobId: string
+): KnowledgeEventOf<"ingestion.ocr.approved"> | KnowledgeEventOf<"ingestion.parse-engine.configured"> | undefined {
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index]!;
+    if (
+      (event.type === "ingestion.ocr.approved" && event.payload.evidenceId === evidenceId && event.payload.contentHash === contentHash) ||
+      (event.type === "ingestion.parse-engine.configured" && event.payload.engine === "mistral-ocr")
+    ) {
+      if (mistralOcrParseJobId(evidenceId, event.id) === parseJobId) {
+        return event;
+      }
     }
   }
   return undefined;
@@ -716,6 +742,8 @@ function findAuthoritativeStoredWindow(
 function verifyStoredWindowApproval(
   events: readonly KnowledgeEvent[],
   stored: KnowledgeEventOf<"ingestion.ocr.window.stored">,
+  originalParseJobId: string,
+  evidenceId: string,
   contentHash: string,
   workspaceId?: string
 ): "ok" | "revoked" | "invalid" {
@@ -731,9 +759,10 @@ function verifyStoredWindowApproval(
     ) {
       return "invalid";
     }
-    return hasOcrRejectionAfter(events, approvalEvent) ? "revoked" : "ok";
-  }
-  if (approvalEvent.type === "ingestion.parse-engine.configured") {
+    if (stored.payload.parseJobId === originalParseJobId && hasOcrRejectionAfter(events, approvalEvent)) {
+      return "revoked";
+    }
+  } else if (approvalEvent.type === "ingestion.parse-engine.configured") {
     if (
       (workspaceId !== undefined && approvalEvent.payload.workspaceId !== workspaceId) ||
       approvalEvent.payload.engine !== "mistral-ocr" ||
@@ -744,9 +773,32 @@ function verifyStoredWindowApproval(
     ) {
       return "invalid";
     }
-    return "ok";
+  } else {
+    return "invalid";
   }
-  return "invalid";
+  if (stored.payload.parseJobId !== originalParseJobId) {
+    const jobApproval = findJobApprovalEvent(events, evidenceId, contentHash, originalParseJobId);
+    if (jobApproval === undefined) return "invalid";
+    if (jobApproval.type === "ingestion.ocr.approved") {
+      if (
+        jobApproval.payload.endpoint !== mistralOcrEndpoint ||
+        jobApproval.context.actor.kind !== "human" ||
+        jobApproval.payload.approvedBy !== jobApproval.context.actor.id
+      ) {
+        return "invalid";
+      }
+      if (hasOcrRejectionAfter(events, jobApproval)) return "revoked";
+    } else if (
+      (workspaceId !== undefined && jobApproval.payload.workspaceId !== workspaceId) ||
+      jobApproval.payload.endpoint !== mistralOcrEndpoint ||
+      jobApproval.context.actor.kind !== "human" ||
+      jobApproval.payload.regionRetention === undefined ||
+      jobApproval.payload.regionRetention.trim().length === 0
+    ) {
+      return "invalid";
+    }
+  }
+  return "ok";
 }
 
 export async function recomposeMistralOcrEvidence(
@@ -772,6 +824,8 @@ export async function recomposeMistralOcrEvidence(
   }
   const projection = buildIngestionProjection(events);
   const latestCompleted = completedEvents.at(-1)!;
+  const latestCompletedIndex = events.lastIndexOf(latestCompleted);
+  const eventsUpToCompletion = latestCompletedIndex >= 0 ? events.slice(0, latestCompletedIndex + 1) : events;
   const originalJob = projection.parseJobs.get(latestCompleted.payload.parseJobId);
   if (originalJob === undefined || originalJob.state !== "succeeded" || originalJob.outputHash === undefined) {
     return { ok: false, reason: "storage" };
@@ -781,7 +835,7 @@ export async function recomposeMistralOcrEvidence(
   if (existingRecompose?.state === "succeeded") {
     return { ok: true, status: "skipped", reason: "already-current" };
   }
-  if (existingRecompose?.state === "running" || (existingRecompose?.state === "failed" && !existingRecompose.retryable)) {
+  if (existingRecompose?.state === "failed" && !existingRecompose.retryable) {
     return { ok: true, status: "skipped", reason: "non-retryable-failure" };
   }
   const evidenceEvent = events.find(
@@ -842,7 +896,7 @@ export async function recomposeMistralOcrEvidence(
   const apiKey = process.env.MISTRAL_API_KEY;
   for (const expectedWindow of expectedWindows) {
     const storedEvent = findAuthoritativeStoredWindow(
-      events,
+      eventsUpToCompletion,
       originalJob.parseJobId,
       evidenceEvent.payload.contentHash,
       expectedWindow.windowId
@@ -853,7 +907,14 @@ export async function recomposeMistralOcrEvidence(
     if (storedEvent.payload.pagesProcessed !== expectedWindow.pages.length) {
       return { ok: false, reason: "invalid" };
     }
-    const approvalStatus = verifyStoredWindowApproval(events, storedEvent, evidenceEvent.payload.contentHash, input.workspaceId);
+    const approvalStatus = verifyStoredWindowApproval(
+      events,
+      storedEvent,
+      originalJob.parseJobId,
+      input.evidenceId,
+      evidenceEvent.payload.contentHash,
+      input.workspaceId
+    );
     if (approvalStatus === "revoked") {
       return { ok: true, status: "skipped", reason: "approval-revoked" };
     }
@@ -921,11 +982,21 @@ export async function recomposeMistralOcrEvidence(
     parser: { ...mistralOcrParserIdentity }
   };
   const eventIds: string[] = [];
-  if (existingRecompose === undefined) {
-    eventIds.push((await parser.createLocalParseJob(parserInput)).id);
+  try {
+    if (existingRecompose === undefined) {
+      eventIds.push((await parser.createLocalParseJob(parserInput)).id);
+    }
+    if (existingRecompose === undefined || existingRecompose.state !== "running") {
+      await parser.startParseJob(parserInput);
+    }
+    eventIds.push((await parser.completeExtraction(parserInput, artifact)).id);
+  } catch (error) {
+    const latestAfterRace = buildIngestionProjection(await dependencies.ledger.readAll()).parseJobs.get(recomposeJobId);
+    if (latestAfterRace?.state === "succeeded") {
+      return { ok: true, status: "skipped", reason: "already-current" };
+    }
+    throw error;
   }
-  await parser.startParseJob(parserInput);
-  eventIds.push((await parser.completeExtraction(parserInput, artifact)).id);
   const job = buildIngestionProjection(await dependencies.ledger.readAll()).parseJobs.get(recomposeJobId);
   if (job === undefined) {
     return { ok: false, reason: "storage" };

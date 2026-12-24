@@ -337,6 +337,9 @@ interface TableReplacementSpan {
   readonly rawEnd: number;
   readonly resolvedStart: number;
   readonly resolvedEnd: number;
+  readonly tableIndex: number;
+  readonly contentStart: number | undefined;
+  readonly contentEnd: number | undefined;
 }
 
 interface InsertedTableSpan {
@@ -344,6 +347,8 @@ interface InsertedTableSpan {
   readonly contentStart: number;
   readonly contentEnd: number;
   readonly content: string;
+  readonly rawStart: number | undefined;
+  readonly rawEnd: number | undefined;
 }
 
 interface ResolvedPageMarkdown {
@@ -499,16 +504,33 @@ function resolveMarkdownTables(
     const resolvedStart = outputLength;
     const table = index.normalized[match.tableIndex]!;
     referenced.add(match.tableIndex);
+    let contentStart: number | undefined;
+    let contentEnd: number | undefined;
     if (table.trimmed.length > 0) {
       appendChunk(leadingBoundaryForTable(outputLength, trailingNewlines));
-      const contentStart = outputLength;
+      contentStart = outputLength;
       appendChunk(table.trimmed);
-      const contentEnd = outputLength;
-      tableSpans.push({ tableIndex: match.tableIndex, contentStart, contentEnd, content: table.trimmed });
+      contentEnd = outputLength;
+      tableSpans.push({
+        tableIndex: match.tableIndex,
+        contentStart,
+        contentEnd,
+        content: table.trimmed,
+        rawStart: match.start,
+        rawEnd: match.end
+      });
       appendChunk(trailingBoundaryForTable(source.slice(match.end)));
     }
     const resolvedEnd = outputLength;
-    replacements.push({ rawStart: match.start, rawEnd: match.end, resolvedStart, resolvedEnd });
+    replacements.push({
+      rawStart: match.start,
+      rawEnd: match.end,
+      resolvedStart,
+      resolvedEnd,
+      tableIndex: match.tableIndex,
+      contentStart,
+      contentEnd
+    });
     rawCursor = match.end;
   }
   if (rawCursor < source.length) appendChunk(source.slice(rawCursor));
@@ -519,10 +541,37 @@ function resolveMarkdownTables(
       const contentStart = outputLength;
       appendChunk(table.trimmed);
       const contentEnd = outputLength;
-      tableSpans.push({ tableIndex, contentStart, contentEnd, content: table.trimmed });
+      tableSpans.push({
+        tableIndex,
+        contentStart,
+        contentEnd,
+        content: table.trimmed,
+        rawStart: undefined,
+        rawEnd: undefined
+      });
     });
   }
   return { markdown: chunks.join(""), replacements, tableSpans };
+}
+
+function translateRawOffset(
+  rawOffset: number,
+  replacements: readonly TableReplacementSpan[],
+  boundary: "start" | "end"
+): number {
+  let delta = 0;
+  for (const replacement of replacements) {
+    if (replacement.rawEnd < rawOffset || (replacement.rawEnd === rawOffset && boundary === "end")) {
+      delta += (replacement.resolvedEnd - replacement.resolvedStart) - (replacement.rawEnd - replacement.rawStart);
+    } else if (replacement.rawStart < rawOffset && rawOffset < replacement.rawEnd) {
+      return boundary === "start" ? replacement.resolvedStart : replacement.resolvedEnd;
+    } else if (replacement.rawStart === rawOffset && boundary === "start") {
+      return replacement.resolvedStart;
+    } else {
+      break;
+    }
+  }
+  return rawOffset + delta;
 }
 
 function remapWordConfidences(
@@ -599,53 +648,139 @@ export function validateMistralOcrResponse(raw: unknown, expectedPages: readonly
         bodyBlocks.push({ blockType: "text", content: resolved.markdown, box: null, charStart: bodyStart, charEnd: bodyEnd });
       }
     } else {
-      let cursor = bodyStart;
+      let rawCursor = 0;
+      const usedTableSpans = new Set<number>();
+      const claimTableSpan = (tableIdx: number | undefined, trimmedContent: string | undefined): InsertedTableSpan | undefined => {
+        let fallbackIndex = -1;
+        for (let spanIndex = 0; spanIndex < resolved.tableSpans.length; spanIndex += 1) {
+          if (usedTableSpans.has(spanIndex)) continue;
+          const span = resolved.tableSpans[spanIndex]!;
+          if (tableIdx !== undefined && span.tableIndex !== tableIdx) continue;
+          if (trimmedContent !== undefined && span.content !== trimmedContent) continue;
+          if (span.rawStart !== undefined && span.rawStart >= rawCursor) {
+            usedTableSpans.add(spanIndex);
+            return span;
+          }
+          if (fallbackIndex < 0) fallbackIndex = spanIndex;
+        }
+        if (fallbackIndex >= 0) {
+          usedTableSpans.add(fallbackIndex);
+          return resolved.tableSpans[fallbackIndex]!;
+        }
+        return undefined;
+      };
       for (const block of page.blocks) {
         const box = boxFrom(block);
-        let content = block.content;
-        if (block.type === "table" && block.table_id !== undefined) {
-          const tableIdx = tableIndex.byId.get(block.table_id);
-          if (tableIdx !== undefined && (content.trim().length === 0 || content.trim() === block.table_id)) {
-            content = tableIndex.normalized[tableIdx]!.trimmed;
-          } else if (tableIndex.tokens.length > 0) {
-            content = resolveMarkdownTables(content, tableIndex, false).markdown;
+        const blockTableIdx = block.type === "table" && block.table_id !== undefined
+          ? tableIndex.byId.get(block.table_id)
+          : undefined;
+        const trimmedBlockContent = block.content.trim();
+        const isExplicitTableRef = blockTableIdx !== undefined && (
+          trimmedBlockContent.length === 0 ||
+          trimmedBlockContent === block.table_id
+        );
+        if (isExplicitTableRef) {
+          const table = tableIndex.normalized[blockTableIdx]!;
+          if (table.trimmed.length === 0) {
+            const pos = bodyStart + translateRawOffset(rawCursor, resolved.replacements, "end");
+            bodyBlocks.push({ blockType: block.type, content: "", box, charStart: pos, charEnd: pos });
+            continue;
           }
-        } else if (tableIndex.tokens.length > 0) {
-          content = resolveMarkdownTables(content, tableIndex, false).markdown;
-        }
-        if (content.length === 0) {
-          bodyBlocks.push({ blockType: block.type, content: "", box, charStart: cursor, charEnd: cursor });
+          const claimed = claimTableSpan(blockTableIdx, undefined);
+          if (claimed === undefined) throw new MistralOcrResponseError("schema");
+          bodyBlocks.push({
+            blockType: block.type,
+            content: claimed.content,
+            box,
+            charStart: bodyStart + claimed.contentStart,
+            charEnd: bodyStart + claimed.contentEnd
+          });
           continue;
         }
-        let foundContent = content;
-        let at = canonical.indexOf(foundContent, cursor);
-        if ((at < 0 || at + foundContent.length > bodyEnd) && (block.type === "table" || foundContent !== block.content)) {
-          const trimmedBlock = foundContent.trim();
-          if (trimmedBlock.length > 0) {
-            const trimmedAt = canonical.indexOf(trimmedBlock, cursor);
-            if (trimmedAt >= 0 && trimmedAt + trimmedBlock.length <= bodyEnd) {
-              foundContent = trimmedBlock;
-              at = trimmedAt;
+        if (block.content.length === 0) {
+          const pos = bodyStart + translateRawOffset(rawCursor, resolved.replacements, "end");
+          bodyBlocks.push({ blockType: block.type, content: "", box, charStart: pos, charEnd: pos });
+          continue;
+        }
+        const rawAt = page.markdown.indexOf(block.content, rawCursor);
+        if (rawAt >= 0) {
+          const rawEnd = rawAt + block.content.length;
+          rawCursor = rawEnd;
+          const overlapping = resolved.replacements.filter(
+            (replacement) => replacement.rawStart < rawEnd && replacement.rawEnd > rawAt
+          );
+          if (overlapping.length === 0) {
+            const resolvedStart = translateRawOffset(rawAt, resolved.replacements, "end");
+            const charStart = bodyStart + resolvedStart;
+            const charEnd = charStart + block.content.length;
+            bodyBlocks.push({ blockType: block.type, content: block.content, box, charStart, charEnd });
+            continue;
+          }
+          const firstOverlap = overlapping[0]!;
+          const lastOverlap = overlapping.at(-1)!;
+          if (overlapping.length === 1 && firstOverlap.rawStart === rawAt && firstOverlap.rawEnd === rawEnd) {
+            if (firstOverlap.contentStart !== undefined && firstOverlap.contentEnd !== undefined) {
+              const spanIndex = resolved.tableSpans.findIndex(
+                (span) => span.contentStart === firstOverlap.contentStart && span.contentEnd === firstOverlap.contentEnd
+              );
+              if (spanIndex >= 0) usedTableSpans.add(spanIndex);
+              bodyBlocks.push({
+                blockType: block.type,
+                content: resolved.markdown.slice(firstOverlap.contentStart, firstOverlap.contentEnd),
+                box,
+                charStart: bodyStart + firstOverlap.contentStart,
+                charEnd: bodyStart + firstOverlap.contentEnd
+              });
+            } else {
+              const pos = bodyStart + firstOverlap.resolvedStart;
+              bodyBlocks.push({ blockType: block.type, content: "", box, charStart: pos, charEnd: pos });
             }
+            continue;
+          }
+          const resolvedStart = firstOverlap.rawStart === rawAt && firstOverlap.contentStart !== undefined
+            ? firstOverlap.contentStart
+            : translateRawOffset(rawAt, resolved.replacements, "end");
+          const resolvedEnd = lastOverlap.rawEnd === rawEnd && lastOverlap.contentEnd !== undefined
+            ? lastOverlap.contentEnd
+            : translateRawOffset(rawEnd, resolved.replacements, "start");
+          const content = resolved.markdown.slice(resolvedStart, resolvedEnd);
+          resolved.tableSpans.forEach((span, spanIndex) => {
+            if (span.contentStart >= resolvedStart && span.contentEnd <= resolvedEnd) usedTableSpans.add(spanIndex);
+          });
+          bodyBlocks.push({
+            blockType: block.type,
+            content,
+            box,
+            charStart: bodyStart + resolvedStart,
+            charEnd: bodyStart + resolvedEnd
+          });
+          continue;
+        }
+        if (block.type === "table" && trimmedBlockContent.length > 0) {
+          const claimed = claimTableSpan(blockTableIdx, trimmedBlockContent);
+          if (claimed !== undefined) {
+            if (claimed.rawEnd !== undefined && claimed.rawEnd > rawCursor) rawCursor = claimed.rawEnd;
+            bodyBlocks.push({
+              blockType: block.type,
+              content: claimed.content,
+              box,
+              charStart: bodyStart + claimed.contentStart,
+              charEnd: bodyStart + claimed.contentEnd
+            });
+            continue;
           }
         }
-        if (at < 0 || at + foundContent.length > bodyEnd) throw new MistralOcrResponseError("schema");
-        const charStart = at;
-        const charEnd = charStart + foundContent.length;
-        cursor = charEnd;
-        bodyBlocks.push({ blockType: block.type, content: foundContent, box, charStart, charEnd });
+        throw new MistralOcrResponseError("schema");
       }
-      for (const span of resolved.tableSpans) {
+      resolved.tableSpans.forEach((span, spanIndex) => {
+        if (usedTableSpans.has(spanIndex)) return;
         const absStart = bodyStart + span.contentStart;
         const absEnd = bodyStart + span.contentEnd;
         const covered = bodyBlocks.some((block) => block.charStart <= absStart && block.charEnd >= absEnd);
         if (!covered) {
-          const overlaps = bodyBlocks.some((block) => block.charStart < absEnd && block.charEnd > absStart);
-          if (!overlaps) {
-            bodyBlocks.push({ blockType: "table", content: span.content, box: null, charStart: absStart, charEnd: absEnd });
-          }
+          bodyBlocks.push({ blockType: "table", content: span.content, box: null, charStart: absStart, charEnd: absEnd });
         }
-      }
+      });
       bodyBlocks.sort((left, right) => left.charStart - right.charStart);
     }
     blocks.push(...bodyBlocks);

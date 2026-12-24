@@ -12,6 +12,7 @@ import { createIngestionRuntime } from "../src/runtime.js";
 import { extractionFailureMessages } from "../src/extraction.js";
 import { buildIngestionProjection } from "../src/projection.js";
 import { composeMistralOcrArtifact, validateMistralOcrResponse, type MistralOcrCall } from "../src/mistral-ocr.js";
+import { mistralOcrRecomposeParseJobId } from "../src/mistral-ocr-job.js";
 import { mistralOcrParseJobId } from "../src/ocr-approval.js";
 import { LocalParseService } from "../src/parser.js";
 import { syntheticPdf } from "./fixtures/synthetic-pdf.js";
@@ -879,5 +880,324 @@ describe("approved Mistral OCR", () => {
     expect(artifact.text).not.toContain("[tbl-50.md](tbl-50.md)");
     expect(artifact.ocrBlocks?.some((block) => block.windowId === "win_50_50" && block.invocationId === legacyParseJobId)).toBe(true);
     expect(fetchSpy).toHaveBeenCalledTimes(0);
+  });
+
+  it("recomposes a completed job that reused a valid window from a prior failed job, and resumes interrupted recompositions", async () => {
+    const fetchSpy = vi.fn(() => {
+      throw new Error("unexpected network call");
+    });
+    vi.stubGlobal("fetch", fetchSpy);
+    const workspace = createFakeMountedWorkspace();
+    roots.push(workspace.rootDir);
+    const sourceRoot = join(workspace.rootDir, "source");
+    mkdirSync(sourceRoot);
+    writeFileSync(join(sourceRoot, "reused.pdf"), syntheticPdf(Array.from({ length: 51 }, () => ({ imageOnly: true }))));
+    const runtime = createIngestionRuntime({
+      mountedWorkspace: workspace,
+      actor,
+      mistralOcr: {
+        transport: transport(),
+        countPdfPages: async (content) => content.toString("latin1").match(/\/Type\s*\/Page(?!s)/g)?.length ?? 0
+      }
+    });
+    await runtime.registerSource({ sourceCollectionId: "src_reused", label: "Reused", rootUri: `file://${sourceRoot}`, sourceRoot });
+    await runtime.dryRunScan({ sourceCollectionId: "src_reused", scanBatchId: "scan_reused" });
+    await runtime.approveRawImport({ sourceCollectionId: "src_reused", scanBatchId: "scan_reused", importBatchId: "imp_reused", approvedBy: actor.id });
+    await runtime.importApproved({ sourceCollectionId: "src_reused", scanBatchId: "scan_reused", importBatchId: "imp_reused" });
+    const evidence = [...buildIngestionProjection(await workspace.ledger.readAll()).evidenceById.values()][0]!;
+
+    const firstApproval = await runtime.approveMistralOcr({
+      evidenceId: evidence.evidenceId,
+      contentHash: evidence.contentHash,
+      approvedBy: actor.id,
+      regionRetention: disclosure
+    });
+    if (!firstApproval.ok) throw new Error(firstApproval.error.message);
+    const firstApprovalId = firstApproval.eventIds[0]!;
+    const failedJobId = mistralOcrParseJobId(evidence.evidenceId, firstApprovalId);
+    const parser = new LocalParseService({
+      ledger: workspace.ledger,
+      derivativeStore: workspace.derivativeStore,
+      actor: { id: "actor_local_parser", kind: "system", label: "Local Parser" }
+    });
+    const failedJobInput = {
+      parseJobId: failedJobId,
+      sourceCollectionId: "src_reused",
+      importBatchId: "imp_reused",
+      evidenceId: evidence.evidenceId,
+      parser: { name: "mistral-ocr", version: "1.0.0" }
+    };
+    await parser.createLocalParseJob(failedJobInput);
+    await parser.startParseJob(failedJobInput);
+    const win0Raw = {
+      model: "mistral-ocr-2512",
+      document_annotation: null,
+      usage_info: { pages_processed: 50, doc_size_bytes: evidence.sizeBytes },
+      pages: Array.from({ length: 50 }, (_, index) => ({
+        index,
+        markdown: index === 0 ? "Window 1\n\n[tbl-0.md](tbl-0.md)" : `Page ${index}`,
+        dimensions: null,
+        images: [],
+        blocks: [],
+        tables: index === 0 ? [{ id: "tbl-0.md", content: "| Reused Window | $1,111.00 |", format: "markdown" }] : [],
+        confidence_scores: { average_page_confidence_score: 0.92, word_confidence_scores: [] }
+      }))
+    };
+    const storedWin0 = await workspace.derivativeStore.put(Buffer.from(JSON.stringify(win0Raw), "utf8"));
+    const ctx = {
+      actor: { id: "actor_local_parser", kind: "system" as const, label: "Local Parser" },
+      occurredAt: "2026-08-05T12:00:00.000Z",
+      correlationId: `corr_${failedJobId}`,
+      coreVersion: "0.1.0",
+      packVersions: { core: "0.1.0", ingestion: "0.1.0" }
+    };
+    const win0Dispatched = await workspace.ledger.append({
+      type: "ingestion.ocr.window.dispatched",
+      version: 1,
+      streamId: `ingestion_ocr_window_${failedJobId}_win_0_49`,
+      context: ctx,
+      payload: {
+        evidenceId: evidence.evidenceId,
+        contentHash: evidence.contentHash,
+        approvalEventId: firstApprovalId,
+        parseJobId: failedJobId,
+        windowId: "win_0_49",
+        invocationId: failedJobId,
+        dispatchedAt: "2026-08-05T12:00:01.000Z"
+      }
+    });
+    await workspace.ledger.append({
+      type: "ingestion.ocr.window.stored",
+      version: 1,
+      streamId: `ingestion_ocr_window_${failedJobId}_win_0_49`,
+      context: { ...ctx, causationId: win0Dispatched.id },
+      payload: {
+        evidenceId: evidence.evidenceId,
+        contentHash: evidence.contentHash,
+        approvalEventId: firstApprovalId,
+        parseJobId: failedJobId,
+        windowId: "win_0_49",
+        invocationId: failedJobId,
+        responseHash: storedWin0.contentHash,
+        concreteModel: "mistral-ocr-2512",
+        pagesProcessed: 50,
+        storedAt: "2026-08-05T12:00:02.000Z"
+      }
+    });
+    await parser.failParseJob({ ...failedJobInput, message: extractionFailureMessages.ocrInvalid, retryable: false });
+
+    const secondApproval = await runtime.approveMistralOcr({
+      evidenceId: evidence.evidenceId,
+      contentHash: evidence.contentHash,
+      approvedBy: actor.id,
+      regionRetention: disclosure
+    });
+    if (!secondApproval.ok) throw new Error(secondApproval.error.message);
+    const secondApprovalId = secondApproval.eventIds[0]!;
+    const completedJobId = mistralOcrParseJobId(evidence.evidenceId, secondApprovalId);
+    const completedJobInput = {
+      parseJobId: completedJobId,
+      sourceCollectionId: "src_reused",
+      importBatchId: "imp_reused",
+      evidenceId: evidence.evidenceId,
+      parser: { name: "mistral-ocr", version: "1.0.0" }
+    };
+    await parser.createLocalParseJob(completedJobInput);
+    await parser.startParseJob(completedJobInput);
+    const win1Raw = {
+      model: "mistral-ocr-2512",
+      document_annotation: null,
+      usage_info: { pages_processed: 1, doc_size_bytes: evidence.sizeBytes },
+      pages: [{
+        index: 50,
+        markdown: "Window 2\n\n[tbl-50.md](tbl-50.md)",
+        dimensions: null,
+        images: [],
+        blocks: [],
+        tables: [{ id: "tbl-50.md", content: "| Second Window | $2,222.00 |", format: "markdown" }],
+        confidence_scores: { average_page_confidence_score: 0.93, word_confidence_scores: [] }
+      }]
+    };
+    const storedWin1 = await workspace.derivativeStore.put(Buffer.from(JSON.stringify(win1Raw), "utf8"));
+    const win1Dispatched = await workspace.ledger.append({
+      type: "ingestion.ocr.window.dispatched",
+      version: 1,
+      streamId: `ingestion_ocr_window_${completedJobId}_win_50_50`,
+      context: { ...ctx, correlationId: `corr_${completedJobId}` },
+      payload: {
+        evidenceId: evidence.evidenceId,
+        contentHash: evidence.contentHash,
+        approvalEventId: secondApprovalId,
+        parseJobId: completedJobId,
+        windowId: "win_50_50",
+        invocationId: completedJobId,
+        dispatchedAt: "2026-08-05T12:01:01.000Z"
+      }
+    });
+    await workspace.ledger.append({
+      type: "ingestion.ocr.window.stored",
+      version: 1,
+      streamId: `ingestion_ocr_window_${completedJobId}_win_50_50`,
+      context: { ...ctx, correlationId: `corr_${completedJobId}`, causationId: win1Dispatched.id },
+      payload: {
+        evidenceId: evidence.evidenceId,
+        contentHash: evidence.contentHash,
+        approvalEventId: secondApprovalId,
+        parseJobId: completedJobId,
+        windowId: "win_50_50",
+        invocationId: completedJobId,
+        responseHash: storedWin1.contentHash,
+        concreteModel: "mistral-ocr-2512",
+        pagesProcessed: 1,
+        storedAt: "2026-08-05T12:01:02.000Z"
+      }
+    });
+    await parser.completeExtraction(completedJobInput, extractionArtifactSchema.parse({
+      schemaVersion: "evidence-extraction.v1",
+      extractionId: completedJobId,
+      evidenceId: evidence.evidenceId,
+      sourceContentHash: evidence.contentHash,
+      extractor: { name: "mistral-ocr", version: "1.0.0", engine: "mistral-ocr-2512", engineVersion: "mistral-ocr-2512" },
+      format: "pdf",
+      text: "Window 1\n\n[tbl-0.md](tbl-0.md)",
+      pdfCoverage: {
+        status: "complete",
+        pages: Array.from({ length: 51 }, (_, index) => ({ page: index + 1, status: "text-extracted" as const }))
+      },
+      pageConfidence: Array.from({ length: 51 }, (_, index) => ({ page: index + 1, confidence: 0.92 })),
+      passages: Array.from({ length: 51 }, (_, index) => ({
+        locator: { kind: "pdf" as const, page: index + 1, block: 1, start: 0, end: 10 },
+        text: index === 0 ? "Window 1\n\n[tbl-0.md](tbl-0.md)" : index === 50 ? "Window 2\n\n[tbl-50.md](tbl-50.md)" : `Page ${index}`
+      }))
+    }));
+
+    const interruptedJobId = mistralOcrRecomposeParseJobId(completedJobId, mistralOcrParserIdentity.version);
+    const interruptedJobInput = {
+      parseJobId: interruptedJobId,
+      sourceCollectionId: "src_reused",
+      importBatchId: "imp_reused",
+      evidenceId: evidence.evidenceId,
+      parser: { ...mistralOcrParserIdentity }
+    };
+    await parser.createLocalParseJob(interruptedJobInput);
+    await parser.startParseJob(interruptedJobInput);
+
+    const resumed = await runtime.recomposeMistralOcr({ sourceCollectionId: "src_reused" });
+    expect(resumed).toMatchObject({ ok: true, recomposedEvidenceIds: [evidence.evidenceId], skippedEvidenceIds: [] });
+    const latestJob = buildIngestionProjection(await workspace.ledger.readAll()).parseJobs.get(interruptedJobId)!;
+    expect(latestJob.state).toBe("succeeded");
+    const artifact = extractionArtifactSchema.parse(
+      JSON.parse((await workspace.derivativeStore.get(latestJob.outputHash as `sha256:${string}`)).toString("utf8"))
+    );
+    expect(artifact.text).toContain("$1,111.00");
+    expect(artifact.text).toContain("$2,222.00");
+    expect(fetchSpy).toHaveBeenCalledTimes(0);
+  });
+
+  it("resumes an unfinished 1.0.0 Mistral OCR job under the same approval without resending stored windows", async () => {
+    const { workspace, runtime, client } = await imported("resume-v1.pdf", syntheticPdf([{ imageOnly: true }]));
+    const evidence = [...buildIngestionProjection(await workspace.ledger.readAll()).evidenceById.values()][0]!;
+    const approved = await runtime.approveMistralOcr({
+      evidenceId: evidence.evidenceId,
+      contentHash: evidence.contentHash,
+      approvedBy: actor.id,
+      regionRetention: disclosure
+    });
+    if (!approved.ok) throw new Error(approved.error.message);
+    const approvalEventId = approved.eventIds[0]!;
+    const baseJobId = mistralOcrParseJobId(evidence.evidenceId, approvalEventId);
+
+    const parser = new LocalParseService({
+      ledger: workspace.ledger,
+      derivativeStore: workspace.derivativeStore,
+      actor: { id: "actor_local_parser", kind: "system", label: "Local Parser" }
+    });
+    const unfinishedV1 = {
+      parseJobId: baseJobId,
+      sourceCollectionId: "src_test",
+      importBatchId: "imp_one",
+      evidenceId: evidence.evidenceId,
+      parser: { name: "mistral-ocr", version: "1.0.0" }
+    };
+    await parser.createLocalParseJob(unfinishedV1);
+    await parser.startParseJob(unfinishedV1);
+
+    const rawWindow = {
+      model: "mistral-ocr-2512",
+      document_annotation: null,
+      usage_info: { pages_processed: 1, doc_size_bytes: evidence.sizeBytes },
+      pages: [{
+        index: 0,
+        markdown: "Resumed\n\n[tbl-0.md](tbl-0.md)",
+        dimensions: null,
+        images: [],
+        blocks: [],
+        tables: [{ id: "tbl-0.md", content: "| Resumed | $3,333.00 |", format: "markdown" }],
+        confidence_scores: { average_page_confidence_score: 0.95, word_confidence_scores: [] }
+      }]
+    };
+    const storedWindow = await workspace.derivativeStore.put(Buffer.from(JSON.stringify(rawWindow), "utf8"));
+    const ctx = {
+      actor: { id: "actor_local_parser", kind: "system" as const, label: "Local Parser" },
+      occurredAt: "2026-08-05T12:00:00.000Z",
+      correlationId: `corr_${baseJobId}`,
+      coreVersion: "0.1.0",
+      packVersions: { core: "0.1.0", ingestion: "0.1.0" }
+    };
+    const dispatched = await workspace.ledger.append({
+      type: "ingestion.ocr.window.dispatched",
+      version: 1,
+      streamId: `ingestion_ocr_window_${baseJobId}_win_0_0`,
+      context: ctx,
+      payload: {
+        evidenceId: evidence.evidenceId,
+        contentHash: evidence.contentHash,
+        approvalEventId,
+        parseJobId: baseJobId,
+        windowId: "win_0_0",
+        invocationId: baseJobId,
+        dispatchedAt: "2026-08-05T12:00:01.000Z"
+      }
+    });
+    await workspace.ledger.append({
+      type: "ingestion.ocr.window.stored",
+      version: 1,
+      streamId: `ingestion_ocr_window_${baseJobId}_win_0_0`,
+      context: { ...ctx, causationId: dispatched.id },
+      payload: {
+        evidenceId: evidence.evidenceId,
+        contentHash: evidence.contentHash,
+        approvalEventId,
+        parseJobId: baseJobId,
+        windowId: "win_0_0",
+        invocationId: baseJobId,
+        responseHash: storedWindow.contentHash,
+        concreteModel: "mistral-ocr-2512",
+        pagesProcessed: 1,
+        storedAt: "2026-08-05T12:00:02.000Z"
+      }
+    });
+
+    const resumed = await runtime.runMistralOcr({
+      evidenceId: evidence.evidenceId,
+      approvalEventId,
+      acknowledgedCallCount: 1
+    });
+    expect(resumed).toMatchObject({ ok: true, networkCalls: 0 });
+    if (!resumed.ok) throw new Error(resumed.error.message);
+    expect(resumed.job.parser).toEqual({ name: "mistral-ocr", version: "1.1.0" });
+    expect(client.recognize).toHaveBeenCalledTimes(0);
+    const artifact = extractionArtifactSchema.parse(
+      JSON.parse((await workspace.derivativeStore.get(resumed.job.outputHash as `sha256:${string}`)).toString("utf8"))
+    );
+    expect(artifact.text).toContain("$3,333.00");
+
+    const rerun = await runtime.runMistralOcr({
+      evidenceId: evidence.evidenceId,
+      approvalEventId,
+      acknowledgedCallCount: 1
+    });
+    expect(rerun).toMatchObject({ ok: true, networkCalls: 0, job: { parseJobId: resumed.job.parseJobId }, eventIds: [] });
+    expect(client.recognize).toHaveBeenCalledTimes(0);
   });
 });

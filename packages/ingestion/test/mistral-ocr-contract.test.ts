@@ -363,6 +363,88 @@ describe("Mistral OCR contract", () => {
     expect(artifact.passages.some((passage) => containsCredentialShapedEvidenceText(passage.text))).toBe(true);
   });
 
+  it("binds prose blocks after a table to their original markdown spans even when table cells repeat prose text", () => {
+    const raw = {
+      model: "mistral-ocr-2512",
+      document_annotation: null,
+      usage_info: { pages_processed: 1, doc_size_bytes: 1024 },
+      pages: [{
+        index: 0,
+        markdown: "Intro\n\n[tbl-0.md](tbl-0.md)\n\nTotal",
+        dimensions: null,
+        images: [],
+        blocks: [
+          { type: "text" as const, content: "Intro" },
+          { type: "text" as const, content: "Total" }
+        ],
+        tables: [{
+          id: "tbl-0.md",
+          content: "| Item | Amount |\n|---|---|\n| Total | $50 |",
+          format: "markdown" as const
+        }],
+        confidence_scores: { average_page_confidence_score: 0.94, word_confidence_scores: [] }
+      }]
+    };
+    const validated = validateMistralOcrResponse(raw, [0]);
+    const artifact = composeMistralOcrArtifact({
+      evidenceId: "ev_repeat_cell",
+      extractionId: "parse_ocr_repeat_cell",
+      sourceContentHash: `sha256:${"34".repeat(32)}`,
+      kind: "pdf",
+      invocationId: "parse_ocr_repeat_cell",
+      windows: [{ windowId: "win_0_0", validated }]
+    });
+    expect(extractionArtifactSchema.parse(artifact)).toBeTruthy();
+    expect(artifact.passages.map((passage) => passage.text)).toEqual([
+      "Intro",
+      "| Item | Amount |\n|---|---|\n| Total | $50 |",
+      "Total"
+    ]);
+    expect(artifact.text).toContain("$50");
+  });
+
+  it("recovers an unlinked table block appearing before prose without invalidating subsequent prose blocks", () => {
+    const raw = {
+      model: "mistral-ocr-2512",
+      document_annotation: null,
+      usage_info: { pages_processed: 1, doc_size_bytes: 1024 },
+      pages: [{
+        index: 0,
+        markdown: "Summary\n\nNotes",
+        dimensions: { dpi: 200, width: 1700, height: 2200 },
+        images: [],
+        blocks: [
+          { type: "text" as const, content: "Summary", top_left_x: 10, top_left_y: 10, bottom_right_x: 200, bottom_right_y: 40 },
+          { type: "table" as const, table_id: "tbl-0.md", content: "", top_left_x: 10, top_left_y: 50, bottom_right_x: 800, bottom_right_y: 300 },
+          { type: "text" as const, content: "Notes", top_left_x: 10, top_left_y: 320, bottom_right_x: 200, bottom_right_y: 350 }
+        ],
+        tables: [{
+          id: "tbl-0.md",
+          content: "| Facility | Charge |\n|---|---|\n| Jail | $125 |",
+          format: "markdown" as const
+        }],
+        confidence_scores: { average_page_confidence_score: 0.93, word_confidence_scores: [] }
+      }]
+    };
+    const validated = validateMistralOcrResponse(raw, [0]);
+    const artifact = composeMistralOcrArtifact({
+      evidenceId: "ev_unlinked_tbl",
+      extractionId: "parse_ocr_unlinked_tbl",
+      sourceContentHash: `sha256:${"56".repeat(32)}`,
+      kind: "pdf",
+      invocationId: "parse_ocr_unlinked_tbl",
+      windows: [{ windowId: "win_0_0", validated }]
+    });
+    expect(extractionArtifactSchema.parse(artifact)).toBeTruthy();
+    expect(artifact.passages.map((passage) => passage.text)).toEqual([
+      "Summary",
+      "Notes",
+      "| Facility | Charge |\n|---|---|\n| Jail | $125 |"
+    ]);
+    const tableBlock = artifact.ocrBlocks!.find((block) => block.blockType === "table");
+    expect(tableBlock?.box).toEqual({ x0: 10, y0: 50, x1: 800, y1: 300 });
+  });
+
   it("rejects an alias-only model, a missing page, and response image bytes", () => {
     const alias = structuredClone(recorded) as { model: string };
     alias.model = "mistral-ocr-latest";
