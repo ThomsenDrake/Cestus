@@ -2953,14 +2953,20 @@ const ingestionOcrApprovedPayloadSchema = z.object({
   modelAlias: z.enum([mistralOcrModelAlias, mistralOcrModel]),
   regionRetention: secretSafeTextSchema.max(2_000),
   mediaType: z.enum(["application/pdf", "image/png", "image/jpeg", "image/webp", "image/tiff"]),
-  byteCount: z.number().int().positive().max(50_000_000),
+  byteCount: z.number().int().positive().max(200 * 1024 * 1024),
   pageCount: z.number().int().positive().max(1_000),
-  callCount: z.number().int().positive().max(20),
-  windows: z.array(ocrWindowPlanSchema).min(1).max(20)
+  callCount: z.number().int().positive().max(1_000),
+  windows: z.array(ocrWindowPlanSchema).min(1).max(1_000)
 }).strict().superRefine((payload, ctx) => {
   if (payload.callCount !== payload.windows.length) ctx.addIssue({ code: "custom", message: "OCR call count must match the window plan." });
   const covered = payload.windows.reduce((sum, window) => sum + (window.lastPage - window.firstPage + 1), 0);
   if (covered !== payload.pageCount) ctx.addIssue({ code: "custom", message: "OCR windows must cover every page once." });
+  if (payload.mediaType === "application/pdf" && payload.byteCount <= 50_000_000 && payload.windows.length > 20) {
+    ctx.addIssue({ code: "custom", message: "Direct PDF OCR uses at most 20 windows." });
+  }
+  if (payload.mediaType === "application/pdf" && payload.byteCount > 50_000_000 && payload.windows.some((window) => window.firstPage !== window.lastPage)) {
+    ctx.addIssue({ code: "custom", message: "PDFs over 50 MB use single-page image OCR windows." });
+  }
   if (payload.mediaType !== "application/pdf" && (payload.pageCount !== 1 || payload.byteCount > 20_000_000)) {
     ctx.addIssue({ code: "custom", message: "An OCR image is one page and at most 20 MiB." });
   }
