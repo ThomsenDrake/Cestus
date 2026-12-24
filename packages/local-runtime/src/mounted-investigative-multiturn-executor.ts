@@ -1,7 +1,10 @@
 import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
-import { Order, readBatch } from "@helix-db/helix-db";
+import { Predicate, readBatch } from "@helix-db/helix-db";
 import {
+  HELIX_MAX_FILTER_POINT_READS,
+  readIncidentEdgesByPointIds,
+  readNodesByPointIds,
   storedNodesFromReadRows,
   type ContentHash,
   type StoredHelixNode
@@ -14,6 +17,7 @@ import { buildGovernanceProjection } from "../../ontology/src/governance-project
 import {
   identifierHubKinds,
   identifierHubLabel,
+  linkedToHubEdgeLabel,
   normalizeIdentifierHubValue,
   type IdentifierHubKind
 } from "../../ontology/src/helix-bridge.js";
@@ -33,9 +37,11 @@ import {
 import { helixPassageStableKey } from "../../ontology/src/helix-knowledge-replay.js";
 import { projectIngestionProducers } from "../../ontology/src/ingestion-producer.js";
 import {
+  TABULAR_COMPARISON_MAX_INDEXED_ROWS,
   diffTabularSnapshotsBounded,
   tabularSheetFromArtifact,
   type TabularRow,
+  type TabularRowChunk,
   type TabularSheet
 } from "../../ontology/src/knowledge-table.js";
 import { modelInputRestrictedEvidenceIds } from "../../ontology/src/model-input-restriction.js";
@@ -371,9 +377,9 @@ export function createMountedInvestigativeMultiTurnExecutor(
       });
     }
 
-    const hubs = await loadScopedIdentifierHubs(readScope);
-    const sourceSeed = resolveConnectionSeed(query.sourceHubKey, query.sourceQuery, hubs, state.events);
-    if (sourceSeed === undefined) {
+    const hubs = await loadScopedIdentifierHubs(readScope, state.eligibleEvidenceIds);
+    const sourceSeeds = resolveConnectionSeedCandidates(query.sourceHubKey, query.sourceQuery, hubs, state.events, state.producerAgencyByEvidence);
+    if (sourceSeeds.length === 0) {
       await verifyInvestigativeReadSnapshot(baseScope, readSnapshot);
       return Object.freeze({
         kind: "connection_paths" as const,
@@ -384,7 +390,7 @@ export function createMountedInvestigativeMultiTurnExecutor(
       });
     }
 
-    const resolvedTargets = resolveConnectionTargets(query, hubs, state.events);
+    const resolvedTargets = resolveConnectionTargets(query, hubs, state.events, state.producerAgencyByEvidence);
     if (resolvedTargets.target === undefined && (resolvedTargets.targetHubs === undefined || resolvedTargets.targetHubs.length === 0)) {
       await verifyInvestigativeReadSnapshot(baseScope, readSnapshot);
       return Object.freeze({
@@ -399,16 +405,33 @@ export function createMountedInvestigativeMultiTurnExecutor(
     const maxHops = Math.min(MAX_INVESTIGATIVE_CONNECTION_HOPS, Math.max(1, query.maxHops ?? 3));
     const maxPaths = Math.min(MAX_INVESTIGATIVE_CONNECTION_PATHS, Math.max(1, query.maxPaths ?? 5));
 
-    let rawResult: Awaited<ReturnType<typeof findInvestigativeConnectionPaths>>;
-    try {
-      rawResult = await findInvestigativeConnectionPaths(readScope, {
-        source: sourceSeed,
-        ...(resolvedTargets.target === undefined ? {} : { target: resolvedTargets.target }),
-        ...(resolvedTargets.targetHubs === undefined ? {} : { targetHubs: resolvedTargets.targetHubs }),
-        maxHops,
-        limit: maxPaths
-      });
-    } catch {
+    const collectedRawPaths: InvestigativeConnectionPath[] = [];
+    const seenRawPathIds = new Set<string>();
+    let rawOmittedCount = 0;
+    let hadSuccessfulLookup = false;
+    for (const sourceSeed of sourceSeeds) {
+      if (collectedRawPaths.length >= maxPaths) break;
+      try {
+        const candidateResult = await findInvestigativeConnectionPaths(readScope, {
+          source: sourceSeed,
+          ...(resolvedTargets.target === undefined ? {} : { target: resolvedTargets.target }),
+          ...(resolvedTargets.targetHubs === undefined ? {} : { targetHubs: resolvedTargets.targetHubs }),
+          maxHops,
+          limit: maxPaths - collectedRawPaths.length
+        });
+        hadSuccessfulLookup = true;
+        rawOmittedCount += candidateResult.omittedCount;
+        for (const path of candidateResult.paths) {
+          if (seenRawPathIds.has(path.pathId)) continue;
+          seenRawPathIds.add(path.pathId);
+          collectedRawPaths.push(path);
+          if (collectedRawPaths.length >= maxPaths) break;
+        }
+      } catch {
+        continue;
+      }
+    }
+    if (!hadSuccessfulLookup) {
       await verifyInvestigativeReadSnapshot(baseScope, readSnapshot);
       return Object.freeze({
         kind: "connection_paths" as const,
@@ -418,6 +441,7 @@ export function createMountedInvestigativeMultiTurnExecutor(
         note: "Connection path lookup could not resolve the requested hub endpoints."
       });
     }
+    const rawResult = { paths: collectedRawPaths, omittedCount: rawOmittedCount };
 
     await verifyInvestigativeReadSnapshot(baseScope, readSnapshot);
 
@@ -513,68 +537,97 @@ export function createMountedInvestigativeMultiTurnExecutor(
     const seenPassageIds = new Set<string>();
     let usedPassageBytes = 0;
 
-    const tryRecordRowPassage = (
+    const tryRecordRowChunks = (
       evidenceId: string,
       extractionId: string,
       row: TabularRow,
       sheetName: string,
       headerRow: number,
-      collectRowSummary: boolean
-    ): { readonly passageId: string; readonly recorded: boolean } => {
-      const contentHash = state.selectedHashByEvidence.get(evidenceId);
-      if (contentHash === undefined) return { passageId: "", recorded: false };
-      const passageId = helixPassageStableKey(evidenceId, extractionId, row.passageIndex);
-      if (!isTabularRowClean(row, passageId, evidenceId, state.restriction)) {
-        omittedCount += 1;
-        return { passageId, recorded: false };
+      collectRowSummary: boolean,
+      options?: {
+        readonly filterByQuery?: boolean;
+        readonly requiredColumns?: ReadonlySet<number>;
       }
-      const locator = safeLocatorString(row.locator);
+    ): {
+      readonly chunks: readonly { readonly passageId: string; readonly chunk: TabularRowChunk }[];
+      readonly passageIdByColumn: ReadonlyMap<number, string>;
+    } => {
+      const contentHash = state.selectedHashByEvidence.get(evidenceId);
+      if (contentHash === undefined) return { chunks: [], passageIdByColumn: new Map() };
+      const allChunks = tabularRowChunks(row);
+      const selectedChunks = allChunks.filter((chunk) => {
+        if (options?.requiredColumns !== undefined && options.requiredColumns.size > 0) {
+          return chunk.cells.some((cell) => options.requiredColumns!.has(cell.column));
+        }
+        if (options?.filterByQuery === true && (query.columnQuery !== undefined || query.valueQuery !== undefined)) {
+          return chunkMatchesTabularFilters(chunk, query.columnQuery, query.valueQuery);
+        }
+        return true;
+      });
       const agency = safeAgencyLabel(state.producerAgencyByEvidence.get(evidenceId), state.restriction);
-      const alreadyOffered = context.alreadyOfferedPassageIds.has(passageId) || seenPassageIds.has(passageId);
-      let passageAvailable = alreadyOffered;
-      if (!alreadyOffered && passages.length < context.remainingPassageBudget) {
-        const candidate: InvestigativeFollowUpPassage = Object.freeze({
-          passageId,
-          evidenceId,
-          contentHash,
-          passageIndex: row.passageIndex,
-          ...(locator === undefined ? {} : { locator }),
-          ...(agency === undefined ? {} : { agency }),
-          matchedBy: Object.freeze(["exact"] as const),
-          retrievalMode: "tabular" as const,
-          textSha256: sha256Text(row.text),
-          text: row.text
-        });
-        const candidateBytes = Buffer.byteLength(JSON.stringify(candidate), "utf8");
-        if (usedPassageBytes + candidateBytes <= context.remainingByteBudget) {
-          usedPassageBytes += candidateBytes;
-          seenPassageIds.add(passageId);
-          passages.push(candidate);
-          passageAvailable = true;
-        } else {
+      const recordedChunks: Array<{ readonly passageId: string; readonly chunk: TabularRowChunk }> = [];
+      const passageIdByColumn = new Map<number, string>();
+
+      for (const chunk of selectedChunks) {
+        const passageId = helixPassageStableKey(evidenceId, extractionId, chunk.passageIndex);
+        if (!isTabularChunkClean(chunk, passageId, evidenceId, state.restriction)) {
           omittedCount += 1;
+          continue;
+        }
+        const locator = safeLocatorString(chunk.locator);
+        const alreadyOffered = context.alreadyOfferedPassageIds.has(passageId) || seenPassageIds.has(passageId);
+        let passageAvailable = alreadyOffered;
+        if (!alreadyOffered && passages.length < context.remainingPassageBudget) {
+          const candidate: InvestigativeFollowUpPassage = Object.freeze({
+            passageId,
+            evidenceId,
+            contentHash,
+            passageIndex: chunk.passageIndex,
+            ...(locator === undefined ? {} : { locator }),
+            ...(agency === undefined ? {} : { agency }),
+            matchedBy: Object.freeze(["exact"] as const),
+            retrievalMode: "tabular" as const,
+            textSha256: sha256Text(chunk.text),
+            text: chunk.text
+          });
+          const candidateBytes = Buffer.byteLength(JSON.stringify(candidate), "utf8");
+          if (usedPassageBytes + candidateBytes <= context.remainingByteBudget) {
+            usedPassageBytes += candidateBytes;
+            seenPassageIds.add(passageId);
+            passages.push(candidate);
+            passageAvailable = true;
+          } else {
+            omittedCount += 1;
+          }
+        }
+        if (!passageAvailable) continue;
+        recordedChunks.push({ passageId, chunk });
+        for (const cell of chunk.cells) {
+          if (!passageIdByColumn.has(cell.column)) {
+            passageIdByColumn.set(cell.column, passageId);
+          }
+        }
+        if (collectRowSummary && rows.length < limit) {
+          rows.push(Object.freeze({
+            evidenceId,
+            contentHash,
+            sheet: sheetName,
+            headerRow,
+            row: row.row,
+            passageId,
+            passageIndex: chunk.passageIndex,
+            ...(locator === undefined ? {} : { locator }),
+            ...(agency === undefined ? {} : { agency }),
+            cells: Object.freeze(chunk.cells.map((cell) => Object.freeze({
+              column: cell.column,
+              header: cell.header,
+              value: cell.value
+            }))),
+            quote: chunk.text
+          }));
         }
       }
-      if (collectRowSummary && passageAvailable && rows.length < limit) {
-        rows.push(Object.freeze({
-          evidenceId,
-          contentHash,
-          sheet: sheetName,
-          headerRow,
-          row: row.row,
-          passageId,
-          passageIndex: row.passageIndex,
-          ...(locator === undefined ? {} : { locator }),
-          ...(agency === undefined ? {} : { agency }),
-          cells: Object.freeze(row.cells.map((cell) => Object.freeze({
-            column: cell.column,
-            header: cell.header,
-            value: cell.value
-          }))),
-          quote: row.text
-        }));
-      }
-      return { passageId, recorded: passageAvailable };
+      return { chunks: recordedChunks, passageIdByColumn };
     };
 
     let diffSummary: InvestigativeTabularDiffSummary | undefined;
@@ -643,54 +696,99 @@ export function createMountedInvestigativeMultiTurnExecutor(
         });
       }
       try {
-        const diff = diffTabularSnapshotsBounded(sheetPair.beforeSheet, sheetPair.afterSheet, keyColumns, { limit });
+        const hasFilter = query.columnQuery !== undefined || query.valueQuery !== undefined;
+        const diffRetentionLimit = hasFilter
+          ? Math.min(
+              TABULAR_COMPARISON_MAX_INDEXED_ROWS,
+              Math.max(limit, sheetPair.beforeSheet.rows.length, sheetPair.afterSheet.rows.length)
+            )
+          : limit;
+        const diff = diffTabularSnapshotsBounded(
+          sheetPair.beforeSheet,
+          sheetPair.afterSheet,
+          keyColumns,
+          { limit: diffRetentionLimit }
+        );
         const addedRows: InvestigativeTabularDiffSummary["addedRows"][number][] = [];
         const removedRows: InvestigativeTabularDiffSummary["removedRows"][number][] = [];
         const changedRows: InvestigativeTabularDiffSummary["changedRows"][number][] = [];
+        let matchedAddedTotal = 0;
+        let matchedRemovedTotal = 0;
+        let matchedChangedTotal = 0;
 
         for (const item of diff.added) {
           if (!rowMatchesTabularFilters(item.row, query.columnQuery, query.valueQuery)) continue;
-          const res = tryRecordRowPassage(afterId, afterRef.extractionId, item.row, sheetPair.afterSheet.sheet, sheetPair.afterSheet.headerRow, true);
-          if (!res.recorded) continue;
-          addedRows.push(Object.freeze({
-            key: item.key,
-            row: item.row.row,
-            passageId: res.passageId,
-            cells: Object.freeze(item.row.cells.map((cell) => Object.freeze({ column: cell.column, header: cell.header, value: cell.value })))
-          }));
+          matchedAddedTotal += 1;
+          if (addedRows.length >= limit) continue;
+          const res = tryRecordRowChunks(afterId, afterRef.extractionId, item.row, sheetPair.afterSheet.sheet, sheetPair.afterSheet.headerRow, true, { filterByQuery: true });
+          for (const entry of res.chunks) {
+            if (addedRows.length >= limit) break;
+            addedRows.push(Object.freeze({
+              key: item.key,
+              row: item.row.row,
+              passageId: entry.passageId,
+              cells: Object.freeze(entry.chunk.cells.map((cell) => Object.freeze({ column: cell.column, header: cell.header, value: cell.value })))
+            }));
+          }
         }
         for (const item of diff.removed) {
           if (!rowMatchesTabularFilters(item.row, query.columnQuery, query.valueQuery)) continue;
-          const res = tryRecordRowPassage(beforeId, beforeRef.extractionId, item.row, sheetPair.beforeSheet.sheet, sheetPair.beforeSheet.headerRow, true);
-          if (!res.recorded) continue;
-          removedRows.push(Object.freeze({
-            key: item.key,
-            row: item.row.row,
-            passageId: res.passageId,
-            cells: Object.freeze(item.row.cells.map((cell) => Object.freeze({ column: cell.column, header: cell.header, value: cell.value })))
-          }));
+          matchedRemovedTotal += 1;
+          if (removedRows.length >= limit) continue;
+          const res = tryRecordRowChunks(beforeId, beforeRef.extractionId, item.row, sheetPair.beforeSheet.sheet, sheetPair.beforeSheet.headerRow, true, { filterByQuery: true });
+          for (const entry of res.chunks) {
+            if (removedRows.length >= limit) break;
+            removedRows.push(Object.freeze({
+              key: item.key,
+              row: item.row.row,
+              passageId: entry.passageId,
+              cells: Object.freeze(entry.chunk.cells.map((cell) => Object.freeze({ column: cell.column, header: cell.header, value: cell.value })))
+            }));
+          }
         }
         for (const item of diff.changed) {
           const matches =
             rowMatchesTabularFilters(item.before, query.columnQuery, query.valueQuery) ||
             rowMatchesTabularFilters(item.after, query.columnQuery, query.valueQuery);
           if (!matches) continue;
-          const beforeRes = tryRecordRowPassage(beforeId, beforeRef.extractionId, item.before, sheetPair.beforeSheet.sheet, sheetPair.beforeSheet.headerRow, true);
-          const afterRes = tryRecordRowPassage(afterId, afterRef.extractionId, item.after, sheetPair.afterSheet.sheet, sheetPair.afterSheet.headerRow, true);
-          if (!beforeRes.recorded || !afterRes.recorded) continue;
-          changedRows.push(Object.freeze({
-            key: item.key,
-            beforeRow: item.before.row,
-            afterRow: item.after.row,
-            beforePassageId: beforeRes.passageId,
-            afterPassageId: afterRes.passageId,
-            changes: Object.freeze(item.cells.map((cell) => Object.freeze({
+          matchedChangedTotal += 1;
+          if (changedRows.length >= limit) continue;
+          const relevantCols = new Set(item.cells.map((cell) => cell.column));
+          const beforeRes = tryRecordRowChunks(beforeId, beforeRef.extractionId, item.before, sheetPair.beforeSheet.sheet, sheetPair.beforeSheet.headerRow, true, { requiredColumns: relevantCols });
+          const afterRes = tryRecordRowChunks(afterId, afterRef.extractionId, item.after, sheetPair.afterSheet.sheet, sheetPair.afterSheet.headerRow, true, { requiredColumns: relevantCols });
+          const groupedChanges = new Map<string, {
+            readonly beforePassageId: string;
+            readonly afterPassageId: string;
+            readonly changes: Array<{ readonly column: number; readonly header: string; readonly before: string; readonly after: string }>;
+          }>();
+          for (const cell of item.cells) {
+            const beforePassageId = beforeRes.passageIdByColumn.get(cell.column);
+            const afterPassageId = afterRes.passageIdByColumn.get(cell.column);
+            if (beforePassageId === undefined || afterPassageId === undefined) continue;
+            const pairKey = `${beforePassageId}\0${afterPassageId}`;
+            let group = groupedChanges.get(pairKey);
+            if (group === undefined) {
+              group = { beforePassageId, afterPassageId, changes: [] };
+              groupedChanges.set(pairKey, group);
+            }
+            group.changes.push(Object.freeze({
               column: cell.column,
               header: cell.header,
               before: cell.before,
               after: cell.after
-            })))
-          }));
+            }));
+          }
+          for (const group of groupedChanges.values()) {
+            if (changedRows.length >= limit) break;
+            changedRows.push(Object.freeze({
+              key: item.key,
+              beforeRow: item.before.row,
+              afterRow: item.after.row,
+              beforePassageId: group.beforePassageId,
+              afterPassageId: group.afterPassageId,
+              changes: Object.freeze(group.changes)
+            }));
+          }
         }
 
         diffSummary = Object.freeze({
@@ -698,11 +796,13 @@ export function createMountedInvestigativeMultiTurnExecutor(
           afterEvidenceId: afterId,
           sheet: sheetPair.afterSheet.sheet,
           headerRow: sheetPair.afterSheet.headerRow,
-          totalAdded: diff.totalAdded,
-          totalRemoved: diff.totalRemoved,
-          totalChanged: diff.totalChanged,
+          totalAdded: hasFilter ? matchedAddedTotal : diff.totalAdded,
+          totalRemoved: hasFilter ? matchedRemovedTotal : diff.totalRemoved,
+          totalChanged: hasFilter ? matchedChangedTotal : diff.totalChanged,
           sampled: diff.sampled,
-          truncated: diff.truncated,
+          truncated: hasFilter
+            ? diff.truncated || matchedAddedTotal > addedRows.length || matchedRemovedTotal > removedRows.length || matchedChangedTotal > changedRows.length
+            : diff.truncated,
           addedRows: Object.freeze(addedRows),
           removedRows: Object.freeze(removedRows),
           changedRows: Object.freeze(changedRows)
@@ -754,7 +854,7 @@ export function createMountedInvestigativeMultiTurnExecutor(
         for (const row of sheet.rows) {
           if (rows.length >= limit) break;
           if (!rowMatchesTabularFilters(row, query.columnQuery, query.valueQuery)) continue;
-          tryRecordRowPassage(evidenceId, extractionRef.extractionId, row, sheet.sheet, sheet.headerRow, true);
+          tryRecordRowChunks(evidenceId, extractionRef.extractionId, row, sheet.sheet, sheet.headerRow, true, { filterByQuery: true });
         }
       }
     }
@@ -796,14 +896,26 @@ function isPassageCleanForModelInput(
   return true;
 }
 
-function isTabularRowClean(
-  row: TabularRow,
+function tabularRowChunks(row: TabularRow): readonly TabularRowChunk[] {
+  if (row.chunks !== undefined && row.chunks.length > 0) {
+    return row.chunks;
+  }
+  return [{
+    passageIndex: row.passageIndex,
+    text: row.text,
+    cells: row.cells,
+    locator: row.locator
+  }];
+}
+
+function isTabularChunkClean(
+  chunk: TabularRowChunk,
   passageId: string,
   evidenceId: string,
   restriction: MountedModelInputRestriction
 ): boolean {
-  if (!isPassageCleanForModelInput(row.text, passageId, evidenceId, restriction)) return false;
-  for (const cell of row.cells) {
+  if (!isPassageCleanForModelInput(chunk.text, passageId, evidenceId, restriction)) return false;
+  for (const cell of chunk.cells) {
     if (
       restriction.isWithheldPassage(cell.header) ||
       restriction.isWithheldPassage(cell.value) ||
@@ -816,6 +928,28 @@ function isTabularRowClean(
     }
   }
   return true;
+}
+
+function chunkMatchesTabularFilters(
+  chunk: TabularRowChunk,
+  columnQuery: string | undefined,
+  valueQuery: string | undefined
+): boolean {
+  const colNeedle = columnQuery?.trim().toLowerCase();
+  const valNeedle = valueQuery?.trim().toLowerCase();
+  if (colNeedle === undefined && valNeedle === undefined) return true;
+  if (colNeedle !== undefined && valNeedle !== undefined) {
+    return chunk.cells.some(
+      (cell) => cell.header.toLowerCase().includes(colNeedle) && cell.value.toLowerCase().includes(valNeedle)
+    );
+  }
+  if (colNeedle !== undefined) {
+    return chunk.cells.some((cell) => cell.header.toLowerCase().includes(colNeedle));
+  }
+  return (
+    chunk.text.toLowerCase().includes(valNeedle!) ||
+    chunk.cells.some((cell) => cell.value.toLowerCase().includes(valNeedle!))
+  );
 }
 
 function safeLocatorString(locator: EvidenceLocator | undefined): string | undefined {
@@ -890,23 +1024,64 @@ async function loadVerifiedExtraction(
   }
 }
 
-async function loadScopedIdentifierHubs(scope: InvestigativeReadScope): Promise<readonly StoredHelixNode[]> {
+async function loadScopedIdentifierHubs(
+  scope: InvestigativeReadScope,
+  eligibleEvidenceIds: readonly string[]
+): Promise<readonly StoredHelixNode[]> {
   const graph = scope.readSnapshot?.graph;
-  if (graph === undefined) return [];
-  const batch = readBatch()
-    .varAs(
-      "hubs",
-      graph
-        .start(identifierHubLabel)
-        .dedup()
-        .orderBy("stableKey", Order.Asc)
-        .limit(MAX_SCANNED_HUB_NODES)
-        .valueMap()
-    )
-    .returning(["hubs"]);
+  if (graph === undefined || eligibleEvidenceIds.length === 0) return [];
+  const docEngineIds: string[] = [];
+  const seenDocIds = new Set<string>();
+  const batchChunkSize = Math.max(1, Math.min(24, HELIX_MAX_FILTER_POINT_READS));
   try {
-    const result = await scope.client.executeRead<Record<string, unknown>>(batch);
-    return storedNodesFromReadRows(result.hubs, scope.databaseName, identifierHubLabel);
+    for (let offset = 0; offset < eligibleEvidenceIds.length; offset += batchChunkSize) {
+      const slice = eligibleEvidenceIds.slice(offset, offset + batchChunkSize);
+      let batch = readBatch();
+      const bindingNames: string[] = [];
+      for (let idx = 0; idx < slice.length; idx += 1) {
+        const name = `doc_${idx}`;
+        bindingNames.push(name);
+        batch = batch.varAs(
+          name,
+          graph.start("Document").where(Predicate.eq("stableKey", `doc:${slice[idx]!}`)).limit(1).valueMap()
+        );
+      }
+      const result = await scope.client.executeRead<Record<string, unknown>>(batch.returning(bindingNames));
+      for (const name of bindingNames) {
+        const nodes = storedNodesFromReadRows(result[name], scope.databaseName, "Document");
+        for (const node of nodes) {
+          if (node.engineId !== undefined && !seenDocIds.has(node.engineId)) {
+            seenDocIds.add(node.engineId);
+            docEngineIds.push(node.engineId);
+          }
+        }
+      }
+    }
+    if (docEngineIds.length === 0) return [];
+    const incidentEdges = await readIncidentEdgesByPointIds(scope.client, {
+      databaseName: scope.databaseName,
+      nodeEngineIds: docEngineIds,
+      direction: "out",
+      chunkSize: HELIX_MAX_FILTER_POINT_READS
+    });
+    const hubEngineIds: string[] = [];
+    const seenHubIds = new Set<string>();
+    for (const edge of incidentEdges) {
+      if (edge.label !== linkedToHubEdgeLabel) continue;
+      if (edge.toEngineId === undefined || seenHubIds.has(edge.toEngineId)) continue;
+      seenHubIds.add(edge.toEngineId);
+      hubEngineIds.push(edge.toEngineId);
+      if (hubEngineIds.length >= MAX_SCANNED_HUB_NODES) break;
+    }
+    if (hubEngineIds.length === 0) return [];
+    const fetched = await readNodesByPointIds(scope.client, {
+      databaseName: scope.databaseName,
+      engineIds: hubEngineIds,
+      chunkSize: HELIX_MAX_FILTER_POINT_READS
+    });
+    return fetched
+      .filter((node) => node.label === identifierHubLabel && node.databaseName === scope.databaseName)
+      .sort((a, b) => a.stableKey.localeCompare(b.stableKey));
   } catch {
     return [];
   }
@@ -922,15 +1097,16 @@ function parseExplicitHubSeed(rawKey: string): { readonly hubKind: IdentifierHub
   return { hubKind, value };
 }
 
-function findMatchingHubNode(
+function findMatchingHubNodes(
   rawQuery: string,
-  hubs: readonly StoredHelixNode[]
-): { readonly hubKind: IdentifierHubKind; readonly value: string } | undefined {
+  hubs: readonly StoredHelixNode[],
+  maxMatches: number
+): readonly { readonly hubKind: IdentifierHubKind; readonly value: string }[] {
   const explicit = parseExplicitHubSeed(rawQuery);
-  if (explicit !== undefined) return explicit;
+  if (explicit !== undefined) return [explicit];
   const needle = rawQuery.trim().toLowerCase();
-  if (needle.length === 0) return undefined;
-  let bestMatch: { readonly hubKind: IdentifierHubKind; readonly value: string; readonly score: number } | undefined;
+  if (needle.length === 0) return [];
+  const scored: Array<{ readonly hubKind: IdentifierHubKind; readonly value: string; readonly stableKey: string; readonly score: number }> = [];
   for (const node of hubs) {
     const hubKind = node.properties.hubKind;
     const normalizedValue = node.properties.normalizedValue;
@@ -943,69 +1119,96 @@ function findMatchingHubNode(
     if (candidateNormalized.length > 0 && normalizedValue === candidateNormalized) score = 100;
     else if (node.stableKey.toLowerCase() === needle || displayLower === needle) score = 90;
     else if (candidateNormalized.length >= 3 && (normalizedValue.includes(candidateNormalized) || candidateNormalized.includes(normalizedValue))) score = 60;
-    else if (displayLower.includes(needle) || needle.includes(displayLower)) score = 40;
-    if (score > 0 && (bestMatch === undefined || score > bestMatch.score)) {
-      bestMatch = { hubKind: hubKind as IdentifierHubKind, value: normalizedValue, score };
+    else if (displayLower.includes(needle) || (displayLower.length >= 3 && needle.includes(displayLower))) score = 40;
+    if (score > 0) {
+      scored.push({
+        hubKind: hubKind as IdentifierHubKind,
+        value: normalizedValue,
+        stableKey: node.stableKey,
+        score
+      });
     }
   }
-  return bestMatch === undefined ? undefined : { hubKind: bestMatch.hubKind, value: bestMatch.value };
+  scored.sort((a, b) => b.score - a.score || a.stableKey.localeCompare(b.stableKey));
+  return scored.slice(0, maxMatches).map(({ hubKind, value }) => ({ hubKind, value }));
 }
 
-function resolveConnectionSeed(
+function resolveConnectionSeedCandidates(
   sourceHubKey: string | undefined,
   sourceQuery: string | undefined,
   hubs: readonly StoredHelixNode[],
-  events: readonly KnowledgeEvent[]
-): ConnectionSeedRef | undefined {
+  events: readonly KnowledgeEvent[],
+  producerAgencyByEvidence: ReadonlyMap<string, string>
+): readonly ConnectionSeedRef[] {
+  const candidates: ConnectionSeedRef[] = [];
+  const seen = new Set<string>();
+  const pushCandidate = (seed: ConnectionSeedRef) => {
+    const key = JSON.stringify(seed);
+    if (seen.has(key)) return;
+    seen.add(key);
+    candidates.push(seed);
+  };
   if (sourceHubKey !== undefined) {
-    const parsed = findMatchingHubNode(sourceHubKey, hubs);
-    if (parsed !== undefined) {
-      return { kind: "hub", hubKind: parsed.hubKind, value: parsed.value };
+    for (const parsed of findMatchingHubNodes(sourceHubKey, hubs, 4)) {
+      pushCandidate({ kind: "hub", hubKind: parsed.hubKind, value: parsed.value });
     }
   }
   if (sourceQuery !== undefined) {
-    const matchedHub = findMatchingHubNode(sourceQuery, hubs);
-    if (matchedHub !== undefined) {
-      return { kind: "hub", hubKind: matchedHub.hubKind, value: matchedHub.value };
+    for (const matchedHub of findMatchingHubNodes(sourceQuery, hubs, 4)) {
+      pushCandidate({ kind: "hub", hubKind: matchedHub.hubKind, value: matchedHub.value });
     }
+    const eligibleAgencyIds = new Set(producerAgencyByEvidence.values());
     const agencyNeedle = normalizeAgencyLookup(sourceQuery);
     for (const { producer } of projectIngestionProducers(events).agencies.values()) {
+      if (!eligibleAgencyIds.has(producer.agencyId)) continue;
       if (
         normalizeAgencyLookup(producer.name).includes(agencyNeedle) ||
         normalizeAgencyLookup(producer.agencyId) === agencyNeedle
       ) {
-        return { kind: "agency", producerAgencyId: producer.agencyId };
+        pushCandidate({ kind: "agency", producerAgencyId: producer.agencyId });
       }
     }
   }
-  return undefined;
+  return candidates.slice(0, 4);
 }
 
 function resolveConnectionTargets(
   query: InvestigativeConnectionPathsQuery,
   hubs: readonly StoredHelixNode[],
-  events: readonly KnowledgeEvent[]
+  events: readonly KnowledgeEvent[],
+  producerAgencyByEvidence: ReadonlyMap<string, string>
 ): {
   readonly target?: ConnectionSeedRef | undefined;
   readonly targetHubs?: readonly ConnectionTargetHubFilter[] | undefined;
 } {
   const targetHubs: ConnectionTargetHubFilter[] = [];
+  const seenHubFilter = new Set<string>();
+  const pushHubFilter = (filter: ConnectionTargetHubFilter) => {
+    const key = `${filter.hubKind}:${filter.value ?? "*"}`;
+    if (seenHubFilter.has(key)) return;
+    seenHubFilter.add(key);
+    targetHubs.push(filter);
+  };
   for (const key of query.targetHubKeys ?? []) {
-    const parsed = findMatchingHubNode(key, hubs);
-    if (parsed !== undefined) {
-      targetHubs.push({ hubKind: parsed.hubKind, value: parsed.value });
+    for (const parsed of findMatchingHubNodes(key, hubs, 4)) {
+      pushHubFilter({ hubKind: parsed.hubKind, value: parsed.value });
     }
   }
   for (const kind of query.targetHubKinds ?? []) {
-    targetHubs.push({ hubKind: kind });
+    pushHubFilter({ hubKind: kind });
+  }
+  if (query.targetQuery !== undefined) {
+    for (const matchedHub of findMatchingHubNodes(query.targetQuery, hubs, 8)) {
+      pushHubFilter({ hubKind: matchedHub.hubKind, value: matchedHub.value });
+    }
   }
   if (targetHubs.length > 0) {
     return { targetHubs };
   }
   if (query.targetQuery !== undefined) {
-    const targetSeed = resolveConnectionSeed(undefined, query.targetQuery, hubs, events);
-    if (targetSeed !== undefined) {
-      return { target: targetSeed };
+    const targetSeeds = resolveConnectionSeedCandidates(undefined, query.targetQuery, hubs, events, producerAgencyByEvidence);
+    if (targetSeeds.length > 0) {
+      return { target: targetSeeds[0]! };
     }
   }
   return {};
@@ -1168,11 +1371,16 @@ function resolveComparisonKeyColumns(
   beforeSheet: TabularSheet,
   afterSheet: TabularSheet
 ): readonly number[] | undefined {
-  for (const event of events) {
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index]!;
     if (
       event.type === "knowledge.table.source_changed" &&
       event.payload.prior.evidenceId === beforeEvidenceId &&
       event.payload.current.evidenceId === afterEvidenceId &&
+      event.payload.prior.sheet === beforeSheet.sheet &&
+      event.payload.prior.headerRow === beforeSheet.headerRow &&
+      event.payload.current.sheet === afterSheet.sheet &&
+      event.payload.current.headerRow === afterSheet.headerRow &&
       event.payload.keyColumns !== undefined &&
       event.payload.keyColumns.length > 0
     ) {

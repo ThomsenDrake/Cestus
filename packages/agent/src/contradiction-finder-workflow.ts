@@ -180,6 +180,7 @@ export async function runContradictionFinderWorkflow(
   let followUpPassages: readonly InvestigativeFollowUpPassage[] = [];
   let multiTurnTelemetry: InvestigativeMultiTurnTelemetry | undefined;
   let repairSourcePrompt: PromptArtifactEnvelope = prepared.promptArtifact;
+  let repairBaseInvocationId = invocationId;
   const invocationEventIds: string[] = [];
 
   const persistDerivedPrompt = async (promptArtifact: PromptArtifactEnvelope): Promise<void> => {
@@ -225,6 +226,7 @@ export async function runContradictionFinderWorkflow(
     outputText = loopResult.outputText;
     followUpPassages = loopResult.followUpPassages;
     repairSourcePrompt = loopResult.finalPromptArtifact;
+    repairBaseInvocationId = loopResult.finalInvocationId;
   }
 
   const first = checkContradictionModelOutput(outputText);
@@ -233,7 +235,7 @@ export async function runContradictionFinderWorkflow(
     const repair = await invokeSpecialistModelRepairTurn(
       input,
       prepared,
-      `${invocationId}_repair`,
+      `${repairBaseInvocationId}_repair`,
       first.issues,
       persistDerivedPrompt,
       repairSourcePrompt

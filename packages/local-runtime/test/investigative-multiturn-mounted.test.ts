@@ -24,6 +24,8 @@ import {
 } from "../src/agent-runtime-factory.js";
 import { createMountedSourcedInvestigationExecutionPort } from "../src/agent-runtime-mounted-task.js";
 import { resolveLocalRuntimeConfig } from "../src/config.js";
+import { createMountedInvestigativeMultiTurnExecutor } from "../src/mounted-investigative-multiturn-executor.js";
+import { createMountedModelInputRestrictionCache } from "../src/mounted-model-input-restriction.js";
 import { createSqlitePrrRuntime, type LocalRuntimeHandle } from "../src/runtime-factory.js";
 import type { MountedSpecialistGraph } from "../src/specialist-graph-context.js";
 import {
@@ -1334,5 +1336,618 @@ describe("mounted HTTP multi-turn investigative loops", () => {
     expect(response?.status).toBe(409);
     expect(wireBodies).toHaveLength(1);
     expect(wireBodies[0]).not.toContain("ZETA-77663");
+  });
+
+  it("completes mounted repair turns after a follow-up turn for both investigation-planner and contradiction-finder", async () => {
+    vi.stubEnv("CESTUS_AGENT_MISTRAL_MODEL", "mistral-5-flash");
+    vi.stubEnv("CESTUS_AGENT_MISTRAL_API_KEY", "disposable-mt-repair-key");
+    const fixture = await createMountedMultiTurnFixture();
+
+    await fixture.createTask("task_mt_ip_repair_01", "Plan follow-up review with repair after Turn 2");
+    const plannerRunId = "run_mt_ip_repair_01";
+    let plannerTurn = 0;
+    vi.stubGlobal("fetch", vi.fn(async () => {
+      plannerTurn += 1;
+      fixture.advanceClock(1_500);
+      if (plannerTurn === 1) {
+        return new Response(JSON.stringify({
+          choices: [{
+            message: {
+              role: "assistant",
+              content: JSON.stringify({
+                action: "investigate",
+                rationale: "Pull deep appendix passage before drafting plan.",
+                queries: [{ kind: "search_passages", query: "ZETA-77663 surcharge disbursement", limit: 4 }]
+              })
+            }
+          }],
+          usage: { prompt_tokens: 300, completion_tokens: 80 }
+        }), { status: 200 });
+      }
+      if (plannerTurn === 2) {
+        return new Response(JSON.stringify({
+          choices: [{
+            message: {
+              role: "assistant",
+              content: JSON.stringify({
+                planSummary: "Review transit item ZETA-77663 surcharge disbursement.",
+                objectiveRefs: ["inv_mt_ip_repair_01"],
+                gapIds: ["gap_repair_01"],
+                prioritizedGaps: [{
+                  gapId: "gap_repair_01",
+                  priority: "high",
+                  linkedEvidenceRefs: ["ev_contract_01", "ev_appendix_03"],
+                  timelineRefs: [],
+                  contradictionRefs: [],
+                  rationale: "Transit item ZETA-77663 shows $117.33 surcharge disbursement.",
+                  hypothesis: "Unproduced amendment may explain the surcharge.",
+                  dependencyRefs: ["inv_mt_ip_repair_01"]
+                }],
+                taskCandidates: [{
+                  taskId: "task_repair_followup_01",
+                  summary: "Inspect surcharge disbursement records.",
+                  priorityRationale: "Direct amount difference.",
+                  linkedRefs: ["gap_repair_01", "ev_appendix_03"],
+                  approvalRequirements: ["human-review"]
+                }],
+                prrDrafts: [],
+                safeNextSteps: ["Review County Finance surcharge records."],
+                claims: []
+              })
+            }
+          }],
+          usage: { prompt_tokens: 450, completion_tokens: 180 }
+        }), { status: 200 });
+      }
+      return new Response(JSON.stringify({
+        choices: [{
+          message: {
+            role: "assistant",
+            content: JSON.stringify({
+              claims: [{
+                claimId: "claim_repair_01",
+                statement: "Transit item ZETA-77663 confirms surcharge disbursement of $117.33.",
+                passageId: "passage:ev_appendix_03:parse_ev_appendix_03:5",
+                quote: "ZETA-77663 confirms surcharge disbursement of $117.33"
+              }]
+            })
+          }
+        }],
+        usage: { prompt_tokens: 500, completion_tokens: 90 }
+      }), { status: 200 });
+    }));
+
+    const plannerResp = await handleAgentHttpRoute({
+      request: {
+        method: "POST",
+        url: "/api/agent/tasks/task_mt_ip_repair_01/sourced-investigation",
+        body: JSON.stringify({
+          runId: plannerRunId,
+          runType: "investigation-planner",
+          investigationId: "inv_mt_ip_repair_01",
+          maxFollowUpTurns: 2
+        })
+      },
+      handle: fixture.handle,
+      actor: fixture.operator,
+      now: fixture.now,
+      supervision: fixture.supervision
+    });
+    expect(plannerResp?.status, plannerResp?.body).toBe(200);
+    expect(plannerTurn).toBe(3);
+    const plannerEvents = await fixture.handle.ledger.readAll();
+    const plannerInvocations = plannerEvents
+      .filter((e): e is KnowledgeEventOf<"agent.model-invocation.requested"> =>
+        e.type === "agent.model-invocation.requested" && e.payload.runId === plannerRunId)
+      .map((e) => e.payload.invocationId);
+    expect(plannerInvocations).toHaveLength(3);
+    expect(plannerInvocations[1]).toBe(`${plannerInvocations[0]}_turn_2`);
+    expect(plannerInvocations[2]).toBe(`${plannerInvocations[0]}_turn_2_repair`);
+
+    fixture.advanceClock(6 * 60 * 1000);
+    await fixture.createTask("task_mt_cf_repair_01", "Contradiction follow-up review with repair after Turn 2");
+    const cfRunId = "run_mt_cf_repair_01";
+    let cfTurn = 0;
+    vi.stubGlobal("fetch", vi.fn(async () => {
+      cfTurn += 1;
+      fixture.advanceClock(1_500);
+      if (cfTurn === 1) {
+        return new Response(JSON.stringify({
+          choices: [{
+            message: {
+              role: "assistant",
+              content: JSON.stringify({
+                action: "investigate",
+                rationale: "Pull deep appendix passage before drafting contradiction.",
+                queries: [{ kind: "search_passages", query: "ZETA-77663 surcharge disbursement", limit: 4 }]
+              })
+            }
+          }],
+          usage: { prompt_tokens: 300, completion_tokens: 80 }
+        }), { status: 200 });
+      }
+      if (cfTurn === 2) {
+        return new Response(JSON.stringify({
+          choices: [{
+            message: {
+              role: "assistant",
+              content: JSON.stringify({
+                candidates: [{
+                  candidateId: "contradiction_repair_01",
+                  comparedSourceRefs: ["ev_appendix_03", "ev_contract_01"],
+                  evidenceIds: ["ev_appendix_03", "ev_contract_01"],
+                  evidenceContentHashes: [
+                    fixture.evidenceHashes.get("ev_contract_01")!,
+                    fixture.evidenceHashes.get("ev_appendix_03")!
+                  ].sort(),
+                  assertionIds: [],
+                  timelineItemIds: [],
+                  prrEventRefs: [],
+                  category: "quantitative-conflict",
+                  confidence: 0.9,
+                  confidenceCaveat: "An unproduced amendment could explain the surcharge.",
+                  rationale: "Contract rate was accepted as $82.50 while transit item ZETA-77663 shows $117.33.",
+                  uncertaintyRefs: ["ev_appendix_03", "ev_contract_01"],
+                  alternativeExplanations: ["A later amendment may have changed the rate."],
+                  requestedFollowupEvidence: ["Executed rate amendment."],
+                  requiredReviewerAction: "review",
+                  passageCitations: [
+                    { passageId: "passage:ev_contract_01:parse_ev_contract_01:0", quote: "daily base rate of $82.50 per bed" },
+                    { passageId: "passage:ev_appendix_03:parse_ev_appendix_03:5", quote: "ZETA-77663 confirms surcharge disbursement of $117.33" }
+                  ]
+                }]
+              })
+            }
+          }],
+          usage: { prompt_tokens: 500, completion_tokens: 200 }
+        }), { status: 200 });
+      }
+      return new Response(JSON.stringify({
+        choices: [{
+          message: {
+            role: "assistant",
+            content: JSON.stringify({
+              repairs: [{
+                path: "candidates.0.rationale",
+                text: "Contract lists $82.50 per bed while transit item ZETA-77663 states $117.33 surcharge disbursement."
+              }]
+            })
+          }
+        }],
+        usage: { prompt_tokens: 520, completion_tokens: 90 }
+      }), { status: 200 });
+    }));
+
+    const cfResp = await handleAgentHttpRoute({
+      request: {
+        method: "POST",
+        url: "/api/agent/tasks/task_mt_cf_repair_01/sourced-investigation",
+        body: JSON.stringify({
+          runId: cfRunId,
+          runType: "contradiction-finder",
+          investigationId: "inv_mt_cf_repair_01",
+          evidenceIds: fixture.selectedEvidenceIds,
+          maxFollowUpTurns: 2
+        })
+      },
+      handle: fixture.handle,
+      actor: fixture.operator,
+      now: fixture.now,
+      supervision: fixture.supervision
+    });
+    expect(cfResp?.status, cfResp?.body).toBe(200);
+    expect(cfTurn).toBe(3);
+    const cfEvents = await fixture.handle.ledger.readAll();
+    const cfInvocations = cfEvents
+      .filter((e): e is KnowledgeEventOf<"agent.model-invocation.requested"> =>
+        e.type === "agent.model-invocation.requested" && e.payload.runId === cfRunId)
+      .map((e) => e.payload.invocationId);
+    expect(cfInvocations).toHaveLength(3);
+    expect(cfInvocations[1]).toBe(`${cfInvocations[0]}_turn_2`);
+    expect(cfInvocations[2]).toBe(`${cfInvocations[0]}_turn_2_repair`);
+  });
+
+  it("handles filtered table diffs, split workbook row chunk citations, sheet-scoped key columns, and scoped hub resolution", async () => {
+    const root = mkdtempSync(join(tmpdir(), "cestus-mt-exec-reg-"));
+    tempDirs.push(root);
+    const now = () => "2026-08-16T12:00:00.000Z";
+    const workspaceId = "ws_mt_exec_reg_01";
+    createPortableWorkspace({
+      rootDir: root,
+      workspaceId,
+      label: "Executor Regression Corpus",
+      createdAt: now(),
+      createdBy: "agent_default"
+    });
+    const config = resolveLocalRuntimeConfig({
+      cwd: root,
+      env: { CESTUS_LOCAL_STORAGE: "portable-workspace", CESTUS_WORKSPACE_ROOT: root }
+    });
+    const operator = { id: "actor_reg_op", kind: "human" as const, label: "Regression Operator" };
+    const handle = createSqlitePrrRuntime({
+      config,
+      actor: { id: "actor_reg_test", kind: "system", label: "Regression Test" },
+      now
+    });
+    handles.push(handle);
+
+    const mount = handle.mountedWorkspace!;
+    const blobStore = new FileBlobStore(mount.paths.blobRoot);
+    const derivativeStore = new FileBlobStore(mount.paths.derivativeRoot);
+    const ctx = (corr: string) => ({
+      actor: operator,
+      occurredAt: now(),
+      correlationId: corr,
+      coreVersion: "0.1.0",
+      packVersions: { core: "0.1.0", ingestion: "0.1.0", knowledge: "0.1.0" }
+    });
+
+    await handle.ledger.append({
+      type: "ingestion.source.registered",
+      version: 1,
+      streamId: "ingestion_source_src_reg",
+      context: ctx("corr_src_reg"),
+      payload: {
+        sourceCollectionId: "src_reg",
+        label: "County Records",
+        producer: { agencyId: "agency_reg", name: "County Records" },
+        mode: "read-only",
+        adapter: { name: "local-filesystem", version: "1.0.0" },
+        rootUri: "file:///synthetic/src_reg",
+        workspaceUri: "file:///synthetic/workspace"
+      }
+    });
+
+    const evidenceBindings: Array<{ evidenceId: string; contentHash: `sha256:${string}`; ingestionEventId: string }> = [];
+    const ingestWithArtifact = async (
+      evidenceId: string,
+      label: string,
+      mediaType: string,
+      sourceBytes: Buffer,
+      artifact: Record<string, unknown>,
+      includeInScope = true
+    ) => {
+      const stored = await blobStore.put(sourceBytes);
+      const occ = await handle.ledger.append({
+        type: "ingestion.occurrence.observed",
+        version: 1,
+        streamId: `ingestion_occurrence_occ_${evidenceId}`,
+        context: ctx(`corr_${evidenceId}`),
+        payload: {
+          occurrenceId: `occ_${evidenceId}`,
+          scanBatchId: "scan_reg_1",
+          sourceCollectionId: "src_reg",
+          contentHash: stored.contentHash,
+          sourcePath: `reg/${label}`,
+          sizeBytes: stored.sizeBytes,
+          observedAt: now(),
+          status: "new"
+        }
+      });
+      const ing = await handle.ledger.append({
+        type: "evidence.ingested",
+        version: 1,
+        streamId: `evidence_${evidenceId}`,
+        context: { ...ctx(`corr_${evidenceId}`), causationId: occ.id },
+        payload: {
+          evidenceId,
+          contentHash: stored.contentHash,
+          mediaType,
+          sizeBytes: stored.sizeBytes,
+          source: { kind: "dataset", label }
+        }
+      });
+      const linked = await handle.ledger.append({
+        type: "ingestion.evidence.linked",
+        version: 1,
+        streamId: `ingestion_evidence_link_${evidenceId}`,
+        context: { ...ctx(`corr_${evidenceId}`), causationId: ing.id },
+        payload: {
+          sourceCollectionId: "src_reg",
+          importBatchId: "imp_reg_1",
+          evidenceId,
+          contentHash: stored.contentHash,
+          occurrenceIds: [`occ_${evidenceId}`]
+        }
+      });
+      const derivative = await derivativeStore.put(Buffer.from(JSON.stringify({
+        ...artifact,
+        sourceContentHash: stored.contentHash
+      })));
+      await handle.ledger.append({
+        type: "ingestion.parse.completed",
+        version: 1,
+        streamId: `parse_${evidenceId}`,
+        context: { ...ctx(`corr_${evidenceId}`), causationId: linked.id },
+        payload: {
+          sourceCollectionId: "src_reg",
+          importBatchId: "imp_reg_1",
+          evidenceId,
+          parseJobId: `parse_${evidenceId}`,
+          lane: "local",
+          parser: localExtractorIdentity,
+          outputHash: derivative.contentHash,
+          outputMediaType: extractionMediaType,
+          completedAt: now()
+        }
+      });
+      if (includeInScope) {
+        evidenceBindings.push({ evidenceId, contentHash: stored.contentHash, ingestionEventId: ing.id });
+      }
+      return { sourceContentHash: stored.contentHash, extractionContentHash: derivative.contentHash, provenanceEventId: ing.id };
+    };
+
+    const csvBefore = Buffer.from([
+      "ContractId,DailyRate",
+      "IGSA-24-0001,$80.00",
+      "IGSA-24-0002,$82.00",
+      "IGSA-24-0003,$85.00"
+    ].join("\n"), "utf8");
+    const csvAfter = Buffer.from([
+      "ContractId,DailyRate",
+      "IGSA-24-0001,$90.00",
+      "IGSA-24-0002,$95.00",
+      "IGSA-24-0003,$114.00"
+    ].join("\n"), "utf8");
+    const exBefore = await extractDocument({
+      evidenceId: "ev_filt_before",
+      extractionId: "parse_ev_filt_before",
+      sourceContentHash: sha256Hex(csvBefore),
+      mediaType: "text/csv",
+      content: csvBefore,
+      sheetLabel: "rates.csv"
+    });
+    const exAfter = await extractDocument({
+      evidenceId: "ev_filt_after",
+      extractionId: "parse_ev_filt_after",
+      sourceContentHash: sha256Hex(csvAfter),
+      mediaType: "text/csv",
+      content: csvAfter,
+      sheetLabel: "rates.csv"
+    });
+    await ingestWithArtifact("ev_filt_before", "rates_before.csv", "text/csv", csvBefore, exBefore as unknown as Record<string, unknown>);
+    await ingestWithArtifact("ev_filt_after", "rates_after.csv", "text/csv", csvAfter, exAfter as unknown as Record<string, unknown>);
+
+    const splitChunk0Text = "VendorId: VID-WIDE-1\nFacilityCode: FAC-WIDE-1";
+    const splitChunk1Text = "ContractId: IGSA-24-7777\nDailyRate: $114.00";
+    await ingestWithArtifact("ev_wide_split", "wide.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", Buffer.from("wide-workbook-bytes"), {
+      schemaVersion: "evidence-extraction.v1",
+      extractionId: "parse_ev_wide_split",
+      evidenceId: "ev_wide_split",
+      extractor: localExtractorIdentity,
+      format: "xlsx",
+      text: `${splitChunk0Text}\n\n${splitChunk1Text}`,
+      tableHeaders: [{
+        sheet: "WideSheet",
+        headerRow: 1,
+        columnStart: 1,
+        columnEnd: 4,
+        headers: ["VendorId", "FacilityCode", "ContractId", "DailyRate"],
+        incompleteRows: false
+      }],
+      passages: [
+        {
+          locator: {
+            kind: "xlsx",
+            sheet: "WideSheet",
+            headerRow: 1,
+            row: 2,
+            columnStart: 1,
+            columnEnd: 4,
+            headers: ["VendorId", "FacilityCode", "ContractId", "DailyRate"],
+            omittedColumns: [],
+            chunkIndex: 1,
+            chunkCount: 2,
+            cells: [
+              { column: 1, header: "VendorId", value: "VID-WIDE-1" },
+              { column: 2, header: "FacilityCode", value: "FAC-WIDE-1" }
+            ]
+          },
+          text: splitChunk0Text
+        },
+        {
+          locator: {
+            kind: "xlsx",
+            sheet: "WideSheet",
+            headerRow: 1,
+            row: 2,
+            columnStart: 1,
+            columnEnd: 4,
+            headers: ["VendorId", "FacilityCode", "ContractId", "DailyRate"],
+            omittedColumns: [],
+            chunkIndex: 2,
+            chunkCount: 2,
+            cells: [
+              { column: 3, header: "ContractId", value: "IGSA-24-7777" },
+              { column: 4, header: "DailyRate", value: "$114.00" }
+            ]
+          },
+          text: splitChunk1Text
+        }
+      ]
+    });
+
+    const wbBeforeHash = await ingestWithArtifact("ev_wb_before", "wb_q1.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", Buffer.from("wb-before"), {
+      schemaVersion: "evidence-extraction.v1",
+      extractionId: "parse_ev_wb_before",
+      evidenceId: "ev_wb_before",
+      extractor: localExtractorIdentity,
+      format: "xlsx",
+      text: "Invoices and Rates Q1",
+      tableHeaders: [
+        { sheet: "Invoices", headerRow: 1, columnStart: 1, columnEnd: 2, headers: ["InvoiceId", "Amount"], incompleteRows: false },
+        { sheet: "Rates", headerRow: 1, columnStart: 1, columnEnd: 3, headers: ["VendorName", "RateCode", "DailyRate"], incompleteRows: false }
+      ],
+      passages: [
+        {
+          locator: { kind: "xlsx", sheet: "Invoices", headerRow: 1, row: 2, columnStart: 1, columnEnd: 2, headers: ["InvoiceId", "Amount"], omittedColumns: [], cells: [{ column: 1, header: "InvoiceId", value: "INV-1" }, { column: 2, header: "Amount", value: "$100" }] },
+          text: "InvoiceId: INV-1\nAmount: $100"
+        },
+        {
+          locator: { kind: "xlsx", sheet: "Rates", headerRow: 1, row: 2, columnStart: 1, columnEnd: 3, headers: ["VendorName", "RateCode", "DailyRate"], omittedColumns: [], cells: [{ column: 1, header: "VendorName", value: "Harbor" }, { column: 2, header: "RateCode", value: "RC-A" }, { column: 3, header: "DailyRate", value: "$80.00" }] },
+          text: "VendorName: Harbor\nRateCode: RC-A\nDailyRate: $80.00"
+        },
+        {
+          locator: { kind: "xlsx", sheet: "Rates", headerRow: 1, row: 3, columnStart: 1, columnEnd: 3, headers: ["VendorName", "RateCode", "DailyRate"], omittedColumns: [], cells: [{ column: 1, header: "VendorName", value: "Harbor" }, { column: 2, header: "RateCode", value: "RC-B" }, { column: 3, header: "DailyRate", value: "$85.00" }] },
+          text: "VendorName: Harbor\nRateCode: RC-B\nDailyRate: $85.00"
+        }
+      ]
+    });
+    const wbAfterHash = await ingestWithArtifact("ev_wb_after", "wb_q2.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", Buffer.from("wb-after"), {
+      schemaVersion: "evidence-extraction.v1",
+      extractionId: "parse_ev_wb_after",
+      evidenceId: "ev_wb_after",
+      extractor: localExtractorIdentity,
+      format: "xlsx",
+      text: "Invoices and Rates Q2",
+      tableHeaders: [
+        { sheet: "Invoices", headerRow: 1, columnStart: 1, columnEnd: 2, headers: ["InvoiceId", "Amount"], incompleteRows: false },
+        { sheet: "Rates", headerRow: 1, columnStart: 1, columnEnd: 3, headers: ["VendorName", "RateCode", "DailyRate"], incompleteRows: false }
+      ],
+      passages: [
+        {
+          locator: { kind: "xlsx", sheet: "Invoices", headerRow: 1, row: 2, columnStart: 1, columnEnd: 2, headers: ["InvoiceId", "Amount"], omittedColumns: [], cells: [{ column: 1, header: "InvoiceId", value: "INV-1" }, { column: 2, header: "Amount", value: "$120" }] },
+          text: "InvoiceId: INV-1\nAmount: $120"
+        },
+        {
+          locator: { kind: "xlsx", sheet: "Rates", headerRow: 1, row: 2, columnStart: 1, columnEnd: 3, headers: ["VendorName", "RateCode", "DailyRate"], omittedColumns: [], cells: [{ column: 1, header: "VendorName", value: "Harbor" }, { column: 2, header: "RateCode", value: "RC-A" }, { column: 3, header: "DailyRate", value: "$80.00" }] },
+          text: "VendorName: Harbor\nRateCode: RC-A\nDailyRate: $80.00"
+        },
+        {
+          locator: { kind: "xlsx", sheet: "Rates", headerRow: 1, row: 3, columnStart: 1, columnEnd: 3, headers: ["VendorName", "RateCode", "DailyRate"], omittedColumns: [], cells: [{ column: 1, header: "VendorName", value: "Harbor" }, { column: 2, header: "RateCode", value: "RC-B" }, { column: 3, header: "DailyRate", value: "$119.00" }] },
+          text: "VendorName: Harbor\nRateCode: RC-B\nDailyRate: $119.00"
+        }
+      ]
+    });
+    await handle.ledger.append({
+      type: "knowledge.table.source_changed",
+      version: 2,
+      streamId: "knowledge_table_change_invoices_1",
+      context: ctx("corr_wb_change_inv"),
+      payload: {
+        kind: "row-removed",
+        decisionId: "dec_inv_1",
+        workspaceId,
+        prior: {
+          evidenceId: "ev_wb_before",
+          extractionId: "parse_ev_wb_before",
+          sourceContentHash: wbBeforeHash.sourceContentHash,
+          extractionContentHash: wbBeforeHash.extractionContentHash,
+          provenanceEventIds: [wbBeforeHash.provenanceEventId],
+          sheet: "Invoices",
+          headerRow: 1,
+          passageIndex: 0
+        },
+        priorRow: 2,
+        current: {
+          evidenceId: "ev_wb_after",
+          extractionId: "parse_ev_wb_after",
+          sourceContentHash: wbAfterHash.sourceContentHash,
+          extractionContentHash: wbAfterHash.extractionContentHash,
+          provenanceEventIds: [wbAfterHash.provenanceEventId],
+          sheet: "Invoices",
+          headerRow: 1
+        },
+        keyColumns: [1]
+      }
+    });
+
+    await ingestWithArtifact("ev_hub_unselected", "unselected_harbor.txt", "text/plain", Buffer.from("Vendor ID VID-HARBOR-1 unrelated unselected doc."), {
+      schemaVersion: "evidence-extraction.v1",
+      extractionId: "parse_ev_hub_unselected",
+      evidenceId: "ev_hub_unselected",
+      extractor: localExtractorIdentity,
+      format: "text",
+      text: "Vendor ID VID-HARBOR-1 unrelated unselected doc.",
+      passages: [{ locator: { kind: "text", block: 1, start: 0, end: 48 }, text: "Vendor ID VID-HARBOR-1 unrelated unselected doc." }]
+    }, false);
+    await ingestWithArtifact("ev_hub_selected", "selected_harbor_logistics.txt", "text/plain", Buffer.from("Contract Number IGSA-24-8888 awarded to Vendor ID VID-HARBOR-19."), {
+      schemaVersion: "evidence-extraction.v1",
+      extractionId: "parse_ev_hub_selected",
+      evidenceId: "ev_hub_selected",
+      extractor: localExtractorIdentity,
+      format: "text",
+      text: "Contract Number IGSA-24-8888 awarded to Vendor ID VID-HARBOR-19.",
+      passages: [{ locator: { kind: "text", block: 1, start: 0, end: 64 }, text: "Contract Number IGSA-24-8888 awarded to Vendor ID VID-HARBOR-19." }]
+    }, true);
+
+    const transport = new InMemoryHelixGraphTransport();
+    await rebuildHelixFromLedger({
+      databaseName: workspaceId,
+      transport,
+      events: await handle.ledger.readAll(),
+      blobStore,
+      derivativeStore
+    });
+
+    const eventsNow = await handle.ledger.readAll();
+    const executor = createMountedInvestigativeMultiTurnExecutor({
+      handle,
+      graph: { databaseName: workspaceId, client: transport },
+      evidence: evidenceBindings,
+      preparedEvents: eventsNow,
+      restrictionCache: createMountedModelInputRestrictionCache(),
+      revalidateAuthority: async () => undefined,
+      readSourceArtifact: (hash) => blobStore.get(hash),
+      assertTaskRunning: async () => await handle.ledger.readAll()
+    });
+    const baseCtx = {
+      turnNumber: 1,
+      alreadyOfferedPassageIds: new Set<string>(),
+      remainingPassageBudget: 24,
+      remainingByteBudget: 48 * 1024
+    };
+
+    const filteredDiff = await executor.tabularLookup({
+      kind: "tabular_lookup",
+      compareEvidenceIds: ["ev_filt_before", "ev_filt_after"],
+      columnQuery: "DailyRate",
+      valueQuery: "114",
+      limit: 1
+    }, baseCtx);
+    expect(filteredDiff.diff?.changedRows).toHaveLength(1);
+    expect(filteredDiff.diff?.changedRows[0]!.key).toBe("IGSA-24-0003");
+    expect(filteredDiff.diff?.totalChanged).toBe(1);
+    expect(filteredDiff.diff?.truncated).toBe(false);
+
+    const splitLookup = await executor.tabularLookup({
+      kind: "tabular_lookup",
+      evidenceIds: ["ev_wide_split"],
+      columnQuery: "DailyRate",
+      valueQuery: "114",
+      limit: 4
+    }, baseCtx);
+    expect(splitLookup.rows).toHaveLength(1);
+    expect(splitLookup.rows[0]!.passageId).toBe("passage:ev_wide_split:parse_ev_wide_split:1");
+    expect(splitLookup.rows[0]!.cells.map((c) => c.header)).toEqual(["ContractId", "DailyRate"]);
+    expect(splitLookup.passages).toHaveLength(1);
+    expect(splitLookup.passages[0]!.passageId).toBe("passage:ev_wide_split:parse_ev_wide_split:1");
+    expect(splitLookup.passages[0]!.text).toContain("$114.00");
+
+    const ratesDiff = await executor.tabularLookup({
+      kind: "tabular_lookup",
+      compareEvidenceIds: ["ev_wb_before", "ev_wb_after"],
+      sheet: "Rates",
+      limit: 4
+    }, baseCtx);
+    expect(ratesDiff.diff?.changedRows).toHaveLength(1);
+    expect(ratesDiff.diff?.changedRows[0]!.key).toBe("RC-B");
+    expect(ratesDiff.diff?.changedRows[0]!.changes[0]).toMatchObject({
+      header: "DailyRate",
+      before: "$85.00",
+      after: "$119.00"
+    });
+
+    const scopedPaths = await executor.connectionPaths({
+      kind: "connection_paths",
+      sourceQuery: "VID-HARBOR-1",
+      targetHubKeys: ["hub:contract:igsa-24-8888"],
+      maxHops: 3,
+      maxPaths: 5
+    }, baseCtx);
+    expect(scopedPaths.paths.length).toBeGreaterThanOrEqual(1);
+    expect(scopedPaths.paths[0]!.hubKeys).toContain("hub:vendor:vid-harbor-19");
+    expect(scopedPaths.paths[0]!.hubKeys).not.toContain("hub:vendor:vid-harbor-1");
+    expect(scopedPaths.paths[0]!.evidenceIds).toEqual(["ev_hub_selected"]);
   });
 });

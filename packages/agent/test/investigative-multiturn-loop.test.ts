@@ -1265,4 +1265,268 @@ describe("bounded multi-turn workflows", () => {
     expect(scripted.receivedPrompts).toHaveLength(2);
     expect(scripted.receivedPrompts[1]).toContain("Final turn (wall-clock-budget)");
   });
+
+  it("stops dispatching remaining queries in a batch once wall-clock deadline expires mid-turn", async () => {
+    const setup = await setupWorkflowLedger("investigation-planner");
+    const { registry } = buildContextRegistryForRun(
+      "investigation-planner",
+      setup.taskId,
+      setup.investigationId,
+      setup.sourceEventIds,
+      [{ passageId: "passage:ev_contract_01:pj1:0", evidenceId: "ev_contract_01", contentHash: defaultEv1Hash, text: "Contract IGSA-24-0099 sets base rate $80.00." }]
+    );
+    const { witness } = await buildPromptReadbackWitness(
+      "investigation-planner",
+      setup.taskId,
+      setup.runId,
+      { kind: "investigation", refs: [setup.investigationId] },
+      registry
+    );
+    const handoffStore = createDerivativeStore();
+
+    let syntheticNowMs = 1_000_000;
+    const dispatchedQueries: string[] = [];
+
+    const scripted = createScriptedCloudProvider([
+      JSON.stringify({
+        action: "investigate",
+        rationale: "Run two queries sequentially.",
+        queries: [
+          { kind: "search_passages", query: "first query" },
+          { kind: "search_passages", query: "second query should never start" }
+        ]
+      }),
+      JSON.stringify({
+        planSummary: "Finalize plan using base rate passage.",
+        objectiveRefs: [setup.investigationId],
+        gapIds: ["gap_dl_1"],
+        prioritizedGaps: [{
+          gapId: "gap_dl_1",
+          priority: "medium",
+          linkedEvidenceRefs: ["ev_contract_01"],
+          timelineRefs: [],
+          contradictionRefs: [],
+          rationale: "Base rate noted.",
+          hypothesis: "Further records may exist.",
+          dependencyRefs: [setup.investigationId]
+        }],
+        taskCandidates: [{
+          taskId: "task_dl_followup",
+          summary: "Review base rate record.",
+          priorityRationale: "Grounded in contract passage.",
+          linkedRefs: ["gap_dl_1", "ev_contract_01"],
+          approvalRequirements: ["human-review"]
+        }],
+        prrDrafts: [],
+        safeNextSteps: ["Review contract IGSA-24-0099."],
+        claims: [{
+          claimId: "claim_dl_1",
+          statement: "Contract sets base rate $80.00.",
+          passageId: "passage:ev_contract_01:pj1:0",
+          quote: "sets base rate $80.00"
+        }]
+      })
+    ]);
+    const runtime = createAgentRuntime({
+      ledger: setup.ledger,
+      actor,
+      now,
+      providers: [scripted.provider]
+    });
+
+    const result = await runInvestigationPlannerWorkflow({
+      ledger: setup.ledger,
+      actor,
+      now,
+      contextPacks: registry,
+      scope: { kind: "investigation", refs: [setup.investigationId] },
+      runtime,
+      providerReadiness: cloudReadinessDto(),
+      runId: setup.runId,
+      taskId: setup.taskId,
+      providerId: "provider_cloud_mt",
+      modelFamily: "cloud-mt-model",
+      credentialRef: { credentialRefId: "agent_credref_cloud_mt", providerId: "provider_cloud_mt", kind: "api-key-bearer" },
+      cloudModelTransfer: "audited",
+      mountedPromptReadbackWitness: witness,
+      derivativeStore: handoffStore,
+      handoffStore,
+      handoffAuthorityWitness: setup.handoffAuthorityWitness,
+      investigationId: setup.investigationId,
+      maxFollowUpTurns: 2,
+      multiTurnLimits: {
+        wallClockBudgetMs: 5_000,
+        nowMs: () => syntheticNowMs
+      },
+      multiTurnQueryExecutor: {
+        searchPassages: async (q) => {
+          dispatchedQueries.push(q.query);
+          syntheticNowMs += 10_000;
+          return { kind: "search_passages", query: q.query, retrievalMode: "bm25", passages: [], omittedCount: 0 };
+        },
+        connectionPaths: async () => ({ kind: "connection_paths", paths: [], passages: [], omittedCount: 0 }),
+        tabularLookup: async () => ({ kind: "tabular_lookup", rows: [], passages: [], omittedCount: 0 })
+      }
+    });
+
+    expect(result.handoff.status).toBe("ready-for-review");
+    expect(dispatchedQueries).toEqual(["first query"]);
+    expect(scripted.receivedPrompts).toHaveLength(2);
+    expect(scripted.receivedPrompts[1]).toContain("Final turn (wall-clock-budget)");
+  });
+
+  it("enforces exact serialized byte cap across passages, paths, rows, and tabular diffs without exceeding maxCumulativeBytes", async () => {
+    const setup = await setupWorkflowLedger("investigation-planner");
+    const { registry } = buildContextRegistryForRun(
+      "investigation-planner",
+      setup.taskId,
+      setup.investigationId,
+      setup.sourceEventIds,
+      [{ passageId: "passage:ev_contract_01:pj1:0", evidenceId: "ev_contract_01", contentHash: defaultEv1Hash, text: "Initial contract text $80.00." }]
+    );
+    const { witness } = await buildPromptReadbackWitness(
+      "investigation-planner",
+      setup.taskId,
+      setup.runId,
+      { kind: "investigation", refs: [setup.investigationId] },
+      registry
+    );
+    const handoffStore = createDerivativeStore();
+
+    const smallPassageText = "Row rate $114.00.";
+    const smallPassage: InvestigativeFollowUpPassage = {
+      passageId: "passage:ev_audit_02:pj2:0",
+      evidenceId: "ev_audit_02",
+      contentHash: defaultEv2Hash,
+      passageIndex: 0,
+      matchedBy: ["exact"],
+      retrievalMode: "tabular",
+      textSha256: sha256Text(smallPassageText),
+      text: smallPassageText
+    };
+    const hugeDiffChanges = Array.from({ length: 12 }, (_, idx) => ({
+      key: `ROW-${idx + 1}`,
+      beforeRow: idx + 2,
+      afterRow: idx + 2,
+      beforePassageId: "passage:ev_contract_01:pj1:0",
+      afterPassageId: "passage:ev_audit_02:pj2:0",
+      changes: [{ column: 4, header: "DailyRate", before: "$80.00", after: "$114.00" }]
+    }));
+
+    const tightCapBytes = 750;
+    const scripted = createScriptedCloudProvider([
+      JSON.stringify({
+        action: "investigate",
+        rationale: "Compare snapshots with tight byte cap.",
+        queries: [
+          { kind: "tabular_lookup", compareEvidenceIds: ["ev_contract_01", "ev_audit_02"], limit: 12 }
+        ]
+      }),
+      JSON.stringify({
+        planSummary: "Plan finalized within exact follow-up byte cap.",
+        objectiveRefs: [setup.investigationId],
+        gapIds: ["gap_eb_1"],
+        prioritizedGaps: [{
+          gapId: "gap_eb_1",
+          priority: "medium",
+          linkedEvidenceRefs: ["ev_contract_01"],
+          timelineRefs: [],
+          contradictionRefs: [],
+          rationale: "Rate record noted.",
+          hypothesis: "Rate changed.",
+          dependencyRefs: [setup.investigationId]
+        }],
+        taskCandidates: [{
+          taskId: "task_eb_1",
+          summary: "Check rate table.",
+          priorityRationale: "Grounded in contract passage.",
+          linkedRefs: ["gap_eb_1", "ev_contract_01"],
+          approvalRequirements: ["human-review"]
+        }],
+        prrDrafts: [],
+        safeNextSteps: ["Review rate table."],
+        claims: [{
+          claimId: "claim_eb_1",
+          statement: "Contract lists $80.00.",
+          passageId: "passage:ev_contract_01:pj1:0",
+          quote: "$80.00"
+        }]
+      })
+    ]);
+    const runtime = createAgentRuntime({
+      ledger: setup.ledger,
+      actor,
+      now,
+      providers: [scripted.provider]
+    });
+
+    const result = await runInvestigationPlannerWorkflow({
+      ledger: setup.ledger,
+      actor,
+      now,
+      contextPacks: registry,
+      scope: { kind: "investigation", refs: [setup.investigationId] },
+      runtime,
+      providerReadiness: cloudReadinessDto(),
+      runId: setup.runId,
+      taskId: setup.taskId,
+      providerId: "provider_cloud_mt",
+      modelFamily: "cloud-mt-model",
+      credentialRef: { credentialRefId: "agent_credref_cloud_mt", providerId: "provider_cloud_mt", kind: "api-key-bearer" },
+      cloudModelTransfer: "audited",
+      mountedPromptReadbackWitness: witness,
+      derivativeStore: handoffStore,
+      handoffStore,
+      handoffAuthorityWitness: setup.handoffAuthorityWitness,
+      investigationId: setup.investigationId,
+      maxFollowUpTurns: 2,
+      multiTurnLimits: {
+        maxCumulativeBytes: tightCapBytes
+      },
+      multiTurnQueryExecutor: {
+        searchPassages: async (q) => ({ kind: "search_passages", query: q.query, retrievalMode: "bm25", passages: [], omittedCount: 0 }),
+        connectionPaths: async () => ({ kind: "connection_paths", paths: [], passages: [], omittedCount: 0 }),
+        tabularLookup: async () => ({
+          kind: "tabular_lookup",
+          rows: [{
+            evidenceId: "ev_audit_02",
+            contentHash: defaultEv2Hash,
+            sheet: "rates.csv",
+            headerRow: 1,
+            row: 2,
+            passageId: smallPassage.passageId,
+            passageIndex: 0,
+            cells: [{ column: 1, header: "DailyRate", value: "$114.00" }],
+            quote: smallPassageText
+          }],
+          diff: {
+            beforeEvidenceId: "ev_contract_01",
+            afterEvidenceId: "ev_audit_02",
+            sheet: "rates.csv",
+            headerRow: 1,
+            totalAdded: 0,
+            totalRemoved: 0,
+            totalChanged: hugeDiffChanges.length,
+            sampled: false,
+            truncated: false,
+            addedRows: [],
+            removedRows: [],
+            changedRows: hugeDiffChanges
+          },
+          passages: [smallPassage],
+          omittedCount: 0
+        })
+      }
+    });
+
+    expect(result.handoff.status).toBe("ready-for-review");
+    expect(result.multiTurn?.cumulativeFollowUpBytes).toBeLessThanOrEqual(tightCapBytes);
+    const turn2Prompt = scripted.receivedPrompts[1]!;
+    expect(turn2Prompt).toContain("Do not add evidenceId or contentHash to citation objects");
+    const packLine = turn2Prompt.split("\n").find((line) => line.startsWith("Follow-up Turn 1 Pack: "))!;
+    expect(packLine).toBeDefined();
+    expect(Buffer.byteLength(packLine, "utf8")).toBe(result.multiTurn?.cumulativeFollowUpBytes);
+    expect(Buffer.byteLength(packLine, "utf8")).toBeLessThanOrEqual(tightCapBytes);
+    expect(packLine).not.toContain("ROW-12");
+  });
 });

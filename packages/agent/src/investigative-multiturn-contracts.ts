@@ -341,3 +341,60 @@ export function isValidFollowUpPassageShape(passage: InvestigativeFollowUpPassag
     !containsCredentialShapedEvidenceText(passage.text)
   );
 }
+
+export function serializeInvestigativeTurnEvidencePack(
+  record: InvestigativeTurnEvidenceRecord
+): string {
+  return JSON.stringify({
+    turn: record.turn,
+    rationale: record.rationale,
+    results: record.results.map((result) => {
+      if (result.kind === "search_passages") {
+        return {
+          kind: result.kind,
+          query: result.query,
+          retrievalMode: result.retrievalMode,
+          omittedCount: result.omittedCount,
+          ...(result.note === undefined ? {} : { note: result.note }),
+          returnedPassageIds: result.passages.map((passage) => passage.passageId)
+        };
+      }
+      if (result.kind === "connection_paths") {
+        return {
+          kind: result.kind,
+          omittedCount: result.omittedCount,
+          ...(result.note === undefined ? {} : { note: result.note }),
+          paths: result.paths,
+          returnedPassageIds: result.passages.map((passage) => passage.passageId)
+        };
+      }
+      return {
+        kind: result.kind,
+        omittedCount: result.omittedCount,
+        ...(result.note === undefined ? {} : { note: result.note }),
+        rows: result.rows.map((row) => ({
+          evidenceId: row.evidenceId,
+          contentHash: row.contentHash,
+          sheet: row.sheet,
+          headerRow: row.headerRow,
+          row: row.row,
+          passageId: row.passageId,
+          ...(row.agency === undefined ? {} : { agency: row.agency }),
+          cells: row.cells
+        })),
+        ...(result.diff === undefined ? {} : { diff: result.diff }),
+        returnedPassageIds: result.passages.map((passage) => passage.passageId)
+      };
+    }),
+    passages: record.offeredPassages.map((passage) => ({
+      passageId: passage.passageId,
+      evidenceId: passage.evidenceId,
+      contentHash: passage.contentHash,
+      ...(passage.passageIndex === undefined ? {} : { passageIndex: passage.passageIndex }),
+      ...(passage.locator === undefined ? {} : { locator: passage.locator }),
+      ...(passage.agency === undefined ? {} : { agency: passage.agency }),
+      textSha256: passage.textSha256,
+      text: passage.text
+    }))
+  });
+}

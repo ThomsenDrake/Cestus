@@ -186,6 +186,7 @@ export async function runInvestigationPlannerWorkflow(
   let followUpPassages: readonly InvestigativeFollowUpPassage[] = [];
   let multiTurnTelemetry: InvestigativeMultiTurnTelemetry | undefined;
   let repairSourcePrompt: PromptArtifactEnvelope = prepared.promptArtifact;
+  let repairBaseInvocationId = invocationId;
   const invocationEventIds: string[] = [];
 
   const persistDerivedPrompt = async (promptArtifact: PromptArtifactEnvelope): Promise<void> => {
@@ -231,6 +232,7 @@ export async function runInvestigationPlannerWorkflow(
     outputText = loopResult.outputText;
     followUpPassages = loopResult.followUpPassages;
     repairSourcePrompt = loopResult.finalPromptArtifact;
+    repairBaseInvocationId = loopResult.finalInvocationId;
   }
 
   const effectiveCorpus = mergePlannerCorpusPassages(corpus, followUpPassages);
@@ -244,7 +246,7 @@ export async function runInvestigationPlannerWorkflow(
     const repair = await invokeSpecialistModelRepairTurn(
       input,
       prepared,
-      `${invocationId}_repair`,
+      `${repairBaseInvocationId}_repair`,
       first.issues,
       persistDerivedPrompt,
       repairSourcePrompt

@@ -11,6 +11,7 @@ import {
   isValidFollowUpPassageShape,
   parseInvestigativeFollowUpRequest,
   parseMaxFollowUpTurns,
+  serializeInvestigativeTurnEvidencePack,
   type InvestigativeConnectionPathsQuery,
   type InvestigativeConnectionPathsResult,
   type InvestigativeFollowUpPassage,
@@ -79,6 +80,7 @@ export type RunInvestigativeMultiTurnLoopResult =
   | {
       readonly kind: "final";
       readonly outputText: string;
+      readonly finalInvocationId: string;
       readonly finalPromptArtifact: PromptArtifactEnvelope;
       readonly followUpPassages: readonly InvestigativeFollowUpPassage[];
       readonly eventIds: readonly string[];
@@ -225,6 +227,7 @@ export async function runInvestigativeMultiTurnLoop(
       return Object.freeze({
         kind: "final" as const,
         outputText: invocation.outputText,
+        finalInvocationId: turnInvocationId,
         finalPromptArtifact: promptArtifact,
         followUpPassages: Object.freeze([...followUpPassages]),
         eventIds: Object.freeze([...eventIds]),
@@ -273,10 +276,42 @@ export async function runInvestigativeMultiTurnLoop(
 
     const turnResults: InvestigativeQueryResult[] = [];
     const turnAcceptedPassages: InvestigativeFollowUpPassage[] = [];
+    const maxTurnBytes = Math.max(0, maxCumulativeBytes - cumulativeFollowUpBytes);
+    const serializedTurnPackBytes = (
+      results: readonly InvestigativeQueryResult[],
+      passages: readonly InvestigativeFollowUpPassage[]
+    ): number =>
+      Buffer.byteLength(
+        `Follow-up Turn ${turnNumber} Pack: ${serializeInvestigativeTurnEvidencePack({
+          turn: turnNumber,
+          rationale: parsed.request.rationale,
+          results,
+          offeredPassages: passages
+        })}`,
+        "utf8"
+      );
 
     for (const query of parsed.request.queries) {
+      if (clockMs() - loopStartedAtMs >= wallClockBudgetMs) {
+        break;
+      }
+      if (await input.queryExecutor.isCancelled?.()) {
+        return Object.freeze({
+          kind: "cancelled" as const,
+          reason: "Investigative multi-turn loop was cancelled during follow-up query execution.",
+          eventIds: Object.freeze([...eventIds]),
+          telemetry: buildTelemetry("cancelled")
+        });
+      }
+      const currentTurnUsedBytes =
+        turnResults.length === 0 && turnAcceptedPassages.length === 0
+          ? 0
+          : serializedTurnPackBytes(turnResults, turnAcceptedPassages);
       const currentRemainingPassages = Math.max(0, maxCumulativePassages - followUpPassages.length);
-      const currentRemainingBytes = Math.max(0, maxCumulativeBytes - cumulativeFollowUpBytes);
+      const currentRemainingBytes = Math.max(0, maxTurnBytes - currentTurnUsedBytes);
+      if (currentRemainingBytes <= 0) {
+        break;
+      }
       const context: InvestigativeQueryExecutionContext = Object.freeze({
         turnNumber,
         alreadyOfferedPassageIds: offeredPassageIds,
@@ -290,6 +325,17 @@ export async function runInvestigativeMultiTurnLoop(
           : query.kind === "connection_paths"
             ? await input.queryExecutor.connectionPaths(query, context)
             : await input.queryExecutor.tabularLookup(query, context);
+
+      const maxOmittedForPassages = rawResult.omittedCount + rawResult.passages.length +
+        (rawResult.kind === "connection_paths"
+          ? rawResult.paths.length
+          : rawResult.kind === "tabular_lookup"
+            ? rawResult.rows.length + (rawResult.diff === undefined ? 0 : 1)
+            : 0);
+      const emptyShell = buildEmptyResultShell(rawResult, maxOmittedForPassages);
+      if (serializedTurnPackBytes([...turnResults, emptyShell], turnAcceptedPassages) > maxTurnBytes) {
+        break;
+      }
 
       const acceptedForQuery: InvestigativeFollowUpPassage[] = [];
       let extraOmitted = 0;
@@ -306,35 +352,40 @@ export async function runInvestigativeMultiTurnLoop(
           extraOmitted += 1;
           continue;
         }
-        const passageBytes = Buffer.byteLength(JSON.stringify(candidate), "utf8");
-        if (cumulativeFollowUpBytes + passageBytes > maxCumulativeBytes) {
-          extraOmitted += 1;
-          continue;
-        }
-        offeredPassageIds.add(candidate.passageId);
         const frozenPassage = Object.freeze({
           ...candidate,
           matchedBy: Object.freeze([...candidate.matchedBy])
         });
+        const trialResult = buildEmptyResultShell(
+          rawResult,
+          maxOmittedForPassages,
+          [...acceptedForQuery, frozenPassage]
+        );
+        if (serializedTurnPackBytes([...turnResults, trialResult], [...turnAcceptedPassages, frozenPassage]) > maxTurnBytes) {
+          extraOmitted += 1;
+          continue;
+        }
+        offeredPassageIds.add(frozenPassage.passageId);
         followUpPassages.push(frozenPassage);
         turnAcceptedPassages.push(frozenPassage);
         acceptedForQuery.push(frozenPassage);
-        cumulativeFollowUpBytes += passageBytes;
         if (!initialEvidenceIds.has(frozenPassage.evidenceId)) {
           discoveredEvidenceIds.add(frozenPassage.evidenceId);
         }
       }
 
-      const sanitizedResult = sanitizeQueryResult(
+      const sanitizedResult = sanitizeQueryResultWithExactBudget(
         rawResult,
         acceptedForQuery,
         extraOmitted,
         offeredPassageIds,
         input,
-        Math.max(0, maxCumulativeBytes - cumulativeFollowUpBytes)
+        (trialResult) =>
+          serializedTurnPackBytes([...turnResults, trialResult], turnAcceptedPassages) <= maxTurnBytes
       );
-      const resultMetadataBytes = estimateResultMetadataBytes(sanitizedResult);
-      cumulativeFollowUpBytes = Math.min(maxCumulativeBytes, cumulativeFollowUpBytes + resultMetadataBytes);
+      if (serializedTurnPackBytes([...turnResults, sanitizedResult], turnAcceptedPassages) > maxTurnBytes) {
+        break;
+      }
       turnResults.push(sanitizedResult);
 
       const returnedCount =
@@ -354,14 +405,23 @@ export async function runInvestigativeMultiTurnLoop(
       input.queryExecutor.onFollowUpPassagesOffered?.(turnAcceptedPassages);
     }
 
-    const turnRecord: InvestigativeTurnEvidenceRecord = Object.freeze({
-      turn: turnNumber,
-      rationale: parsed.request.rationale,
-      results: Object.freeze(turnResults),
-      offeredPassages: Object.freeze(turnAcceptedPassages)
-    });
-    assertAgentSecretSafeText(JSON.stringify(turnRecord), "investigative multi-turn follow-up evidence pack");
-    priorTurns.push(turnRecord);
+    if (turnResults.length > 0 || turnAcceptedPassages.length > 0) {
+      const turnRecord: InvestigativeTurnEvidenceRecord = Object.freeze({
+        turn: turnNumber,
+        rationale: parsed.request.rationale,
+        results: Object.freeze(turnResults),
+        offeredPassages: Object.freeze(turnAcceptedPassages)
+      });
+      const exactTurnBytes = serializedTurnPackBytes(turnResults, turnAcceptedPassages);
+      if (cumulativeFollowUpBytes + exactTurnBytes <= maxCumulativeBytes) {
+        assertAgentSecretSafeText(
+          serializeInvestigativeTurnEvidencePack(turnRecord),
+          "investigative multi-turn follow-up evidence pack"
+        );
+        cumulativeFollowUpBytes += exactTurnBytes;
+        priorTurns.push(turnRecord);
+      }
+    }
     followUpTurnsUsed += 1;
   }
 
@@ -385,13 +445,42 @@ function isSafeAllowedFollowUpPassage(
   return true;
 }
 
-function sanitizeQueryResult(
+function buildEmptyResultShell(
+  raw: InvestigativeQueryResult,
+  omittedCount: number,
+  passages: readonly InvestigativeFollowUpPassage[] = []
+): InvestigativeQueryResult {
+  if (raw.kind === "search_passages") {
+    return Object.freeze({
+      ...raw,
+      passages: Object.freeze([...passages]),
+      omittedCount
+    });
+  }
+  if (raw.kind === "connection_paths") {
+    return Object.freeze({
+      ...raw,
+      paths: Object.freeze([]),
+      passages: Object.freeze([...passages]),
+      omittedCount
+    });
+  }
+  return Object.freeze({
+    kind: "tabular_lookup" as const,
+    rows: Object.freeze([]),
+    passages: Object.freeze([...passages]),
+    omittedCount,
+    ...(raw.note === undefined ? {} : { note: raw.note })
+  });
+}
+
+function sanitizeQueryResultWithExactBudget(
   raw: InvestigativeQueryResult,
   acceptedPassages: readonly InvestigativeFollowUpPassage[],
   extraOmitted: number,
   offeredPassageIds: ReadonlySet<string>,
   input: RunInvestigativeMultiTurnLoopInput,
-  remainingMetadataBytes: number
+  fitsBudget: (candidate: InvestigativeQueryResult) => boolean
 ): InvestigativeQueryResult {
   const isEvidenceAllowed = (evidenceId: string): boolean =>
     (input.allowedEvidenceIds === undefined || input.allowedEvidenceIds.has(evidenceId)) &&
@@ -407,7 +496,6 @@ function sanitizeQueryResult(
   if (raw.kind === "connection_paths") {
     const safePaths = [];
     let droppedPaths = 0;
-    let usedBytes = 0;
     for (const path of raw.paths) {
       if (!path.evidenceIds.every(isEvidenceAllowed)) {
         droppedPaths += 1;
@@ -418,12 +506,16 @@ function sanitizeQueryResult(
         droppedPaths += 1;
         continue;
       }
-      const bytes = Buffer.byteLength(serialized, "utf8");
-      if (usedBytes + bytes > remainingMetadataBytes && safePaths.length > 0) {
+      const trial: InvestigativeConnectionPathsResult = Object.freeze({
+        ...raw,
+        paths: Object.freeze([...safePaths, path]),
+        passages: Object.freeze([...acceptedPassages]),
+        omittedCount: raw.omittedCount + extraOmitted + raw.paths.length
+      });
+      if (!fitsBudget(trial)) {
         droppedPaths += 1;
         continue;
       }
-      usedBytes += bytes;
       safePaths.push(path);
     }
     return Object.freeze({
@@ -435,7 +527,6 @@ function sanitizeQueryResult(
   }
   const safeRows = [];
   let droppedRows = 0;
-  let usedBytes = 0;
   for (const row of raw.rows) {
     if (!isEvidenceAllowed(row.evidenceId) || !offeredPassageIds.has(row.passageId)) {
       droppedRows += 1;
@@ -445,33 +536,57 @@ function sanitizeQueryResult(
       droppedRows += 1;
       continue;
     }
-    const bytes = Buffer.byteLength(JSON.stringify(row), "utf8");
-    if (usedBytes + bytes > remainingMetadataBytes && safeRows.length > 0) {
+    const trial: InvestigativeTabularLookupResult = Object.freeze({
+      kind: "tabular_lookup" as const,
+      rows: Object.freeze([...safeRows, row]),
+      passages: Object.freeze([...acceptedPassages]),
+      omittedCount: raw.omittedCount + extraOmitted + raw.rows.length + (raw.diff === undefined ? 0 : 1),
+      ...(raw.note === undefined ? {} : { note: raw.note })
+    });
+    if (!fitsBudget(trial)) {
       droppedRows += 1;
       continue;
     }
-    usedBytes += bytes;
     safeRows.push(row);
   }
-  const safeDiff =
-    raw.diff !== undefined &&
-    isEvidenceAllowed(raw.diff.beforeEvidenceId) &&
-    isEvidenceAllowed(raw.diff.afterEvidenceId) &&
-    input.isWithheldPassage?.(JSON.stringify(raw.diff)) !== true
-      ? raw.diff
-      : undefined;
+  let safeDiff: InvestigativeTabularLookupResult["diff"] | undefined;
+  let droppedDiff = 0;
+  if (raw.diff !== undefined) {
+    const diffSafe =
+      isEvidenceAllowed(raw.diff.beforeEvidenceId) &&
+      isEvidenceAllowed(raw.diff.afterEvidenceId) &&
+      raw.diff.addedRows.every((item) => offeredPassageIds.has(item.passageId)) &&
+      raw.diff.removedRows.every((item) => offeredPassageIds.has(item.passageId)) &&
+      raw.diff.changedRows.every(
+        (item) => offeredPassageIds.has(item.beforePassageId) && offeredPassageIds.has(item.afterPassageId)
+      ) &&
+      input.isWithheldPassage?.(JSON.stringify(raw.diff)) !== true;
+    if (diffSafe) {
+      const trial: InvestigativeTabularLookupResult = Object.freeze({
+        kind: "tabular_lookup" as const,
+        rows: Object.freeze(safeRows),
+        diff: raw.diff,
+        passages: Object.freeze([...acceptedPassages]),
+        omittedCount: raw.omittedCount + extraOmitted + droppedRows,
+        ...(raw.note === undefined ? {} : { note: raw.note })
+      });
+      if (fitsBudget(trial)) {
+        safeDiff = raw.diff;
+      } else {
+        droppedDiff = 1;
+      }
+    } else {
+      droppedDiff = 1;
+    }
+  }
   return Object.freeze({
-    ...raw,
+    kind: "tabular_lookup" as const,
     rows: Object.freeze(safeRows),
-    ...(safeDiff === undefined ? { diff: undefined } : { diff: safeDiff }),
+    ...(safeDiff === undefined ? {} : { diff: safeDiff }),
     passages: Object.freeze([...acceptedPassages]),
-    omittedCount: raw.omittedCount + extraOmitted + droppedRows
+    omittedCount: raw.omittedCount + extraOmitted + droppedRows + droppedDiff,
+    ...(raw.note === undefined ? {} : { note: raw.note })
   });
-}
-
-function estimateResultMetadataBytes(result: InvestigativeQueryResult): number {
-  const { passages: _passages, ...metadataOnly } = result;
-  return Buffer.byteLength(JSON.stringify(metadataOnly), "utf8");
 }
 
 function clampPositiveInt(value: number | undefined, hardMax: number): number {
