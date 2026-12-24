@@ -23,7 +23,9 @@ import {
   MAX_INVESTIGATIVE_PASSAGE_SEARCH_LIMIT,
   MAX_INVESTIGATIVE_QUERIES_PER_TURN,
   MAX_INVESTIGATIVE_TABULAR_ROWS,
+  sanitizeMultiDocHubHints,
   serializeInvestigativeTurnEvidencePack,
+  type InvestigativeMultiDocHubHint,
   type InvestigativeMultiTurnBudgetReason,
   type InvestigativeTurnEvidenceRecord
 } from "./investigative-multiturn-contracts.js";
@@ -701,6 +703,8 @@ export interface DeriveProductionSpecialistMultiTurnPromptInput {
   readonly remainingPassageBudget: number;
   readonly remainingByteBudget: number;
   readonly budgetExhaustedReason?: InvestigativeMultiTurnBudgetReason | undefined;
+  readonly multiDocHubHints?: readonly InvestigativeMultiDocHubHint[] | undefined;
+  readonly isWithheldPassage?: ((text: string) => boolean) | undefined;
   readonly priorTurns: readonly InvestigativeTurnEvidenceRecord[];
 }
 
@@ -751,7 +755,38 @@ export function deriveProductionSpecialistMultiTurnPrompt(
       "Allowed read-only query objects inside queries:",
       `1. {"kind":"search_passages","query":"<search terms>","evidenceIds":["ev_..."],"agency":"<optional agency filter>","limit":1..${MAX_INVESTIGATIVE_PASSAGE_SEARCH_LIMIT}} (evidenceIds, agency, limit optional; Hybrid RRF when embeddings enabled, BM25 fallback otherwise; deduplicated against earlier turns).`,
       `2. {"kind":"connection_paths","sourceHubKey":"hub:<kind>:<value>","sourceQuery":"<entity/contract/vendor/facility/agency/PRR term>","targetHubKeys":["hub:<kind>:<value>"],"targetQuery":"<optional target term>","targetHubKinds":["contract"|"vendor"|"agency"|"facility"|"address"|"prr"],"maxHops":1..${MAX_INVESTIGATIVE_CONNECTION_HOPS},"maxPaths":1..${MAX_INVESTIGATIVE_CONNECTION_PATHS}} (must include sourceHubKey or sourceQuery, and targetHubKeys, targetQuery, or targetHubKinds).`,
-      `3. {"kind":"tabular_lookup","evidenceIds":["ev_..."],"sheet":"<optional sheet>","columnQuery":"<optional column header>","valueQuery":"<optional cell value>","compareEvidenceIds":["ev_before","ev_after"],"limit":1..${MAX_INVESTIGATIVE_TABULAR_ROWS}} (all fields optional; compareEvidenceIds diffs two scoped tabular snapshots).`,
+      `3. {"kind":"tabular_lookup","evidenceIds":["ev_..."],"sheet":"<optional sheet>","columnQuery":"<optional column header>","valueQuery":"<optional cell value>","compareEvidenceIds":["ev_before","ev_after"],"limit":1..${MAX_INVESTIGATIVE_TABULAR_ROWS}} (all fields optional; compareEvidenceIds diffs two scoped tabular snapshots).`
+    );
+    const sanitizedHubHints = sanitizeMultiDocHubHints(
+      input.multiDocHubHints ?? [],
+      input.isWithheldPassage
+    );
+    if (sanitizedHubHints.length > 0) {
+      const safeHintsPayload = escapePromptControlLiterals(
+        JSON.stringify(
+          sanitizedHubHints.map((hint) => ({
+            hubKey: hint.hubKey,
+            hubKind: hint.hubKind,
+            displayValue: hint.displayValue,
+            distinctDocumentCount: hint.distinctDocumentCount
+          }))
+        ),
+        payloadRenderingPolicyMaterial
+      );
+      const hubHintsBlock = [
+        'Multi-document identifier hubs in this scoped workspace (advisory index; pass any exact hubKey as sourceHubKey or targetHubKeys in a connection_paths query, e.g. with targetHubKinds like ["agency","prr","contract"], to traverse cross-document links):',
+        `Multi-Doc Hub Index: ${safeHintsPayload}`
+      ].join("\n");
+      assertAgentSecretSafeText(hubHintsBlock, "rendered production multi-turn hub hints");
+      protocolLines.push(hubHintsBlock);
+    }
+    if (source.manifest.runType === "investigation-planner") {
+      protocolLines.push(
+        "Before deferring an open question, missing rate/date/billing detail, or cross-document contract/PRR/agency link as a gap or taskCandidate, first check whether the mounted corpus already answers or narrows it using search_passages, connection_paths (with any multi-doc hubKey above), or tabular_lookup.",
+        "Only emit your final plan on Turn 1 if the offered passages already resolve the key cross-document leads in scope; otherwise use a bounded follow-up turn to pull unoffered documents, inspect workbook rows, or traverse multi-doc hub connections so prioritizedGaps and taskCandidates distinguish genuine missing records from evidence already in the corpus."
+      );
+    }
+    protocolLines.push(
       "Return ONLY one JSON object (either the investigate envelope or the final specialist JSON output), with no prose outside JSON."
     );
   }

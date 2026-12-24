@@ -11,19 +11,27 @@ import {
   isValidFollowUpPassageShape,
   parseInvestigativeFollowUpRequest,
   parseMaxFollowUpTurns,
+  sanitizeMultiDocHubHints,
   serializeInvestigativeTurnEvidencePack,
   type InvestigativeConnectionPathsQuery,
   type InvestigativeConnectionPathsResult,
   type InvestigativeFollowUpPassage,
+  type InvestigativeMultiDocHubHint,
   type InvestigativeMultiTurnBudgetReason,
+  type InvestigativeMultiTurnQueryExecutor,
   type InvestigativeMultiTurnQueryTrace,
   type InvestigativeMultiTurnTelemetry,
+  type InvestigativeQueryExecutionContext,
   type InvestigativeQueryResult,
   type InvestigativeSearchPassagesQuery,
   type InvestigativeSearchPassagesResult,
   type InvestigativeTabularLookupQuery,
   type InvestigativeTabularLookupResult,
   type InvestigativeTurnEvidenceRecord
+} from "./investigative-multiturn-contracts.js";
+export type {
+  InvestigativeMultiTurnQueryExecutor,
+  InvestigativeQueryExecutionContext
 } from "./investigative-multiturn-contracts.js";
 import { deriveProductionSpecialistMultiTurnPrompt } from "./production-specialist-prompts.js";
 import type { PromptArtifactEnvelope } from "./prompt-artifacts.js";
@@ -33,31 +41,6 @@ import {
   type PreparedSpecialistRun,
   type SpecialistRunnerBaseInput
 } from "./specialist-runner-kernel.js";
-
-export interface InvestigativeQueryExecutionContext {
-  readonly turnNumber: number;
-  readonly alreadyOfferedPassageIds: ReadonlySet<string>;
-  readonly remainingPassageBudget: number;
-  readonly remainingByteBudget: number;
-}
-
-export interface InvestigativeMultiTurnQueryExecutor {
-  readonly searchPassages: (
-    query: InvestigativeSearchPassagesQuery,
-    context: InvestigativeQueryExecutionContext
-  ) => Promise<InvestigativeSearchPassagesResult>;
-  readonly connectionPaths: (
-    query: InvestigativeConnectionPathsQuery,
-    context: InvestigativeQueryExecutionContext
-  ) => Promise<InvestigativeConnectionPathsResult>;
-  readonly tabularLookup: (
-    query: InvestigativeTabularLookupQuery,
-    context: InvestigativeQueryExecutionContext
-  ) => Promise<InvestigativeTabularLookupResult>;
-  readonly beforeTurn?: ((turnNumber: number) => Promise<void>) | undefined;
-  readonly isCancelled?: (() => boolean | Promise<boolean>) | undefined;
-  readonly onFollowUpPassagesOffered?: ((passages: readonly InvestigativeFollowUpPassage[]) => void) | undefined;
-}
 
 export interface RunInvestigativeMultiTurnLoopInput {
   readonly runnerInput: SpecialistRunnerBaseInput;
@@ -149,6 +132,8 @@ export async function runInvestigativeMultiTurnLoop(
   let turnsUsed = 0;
   let followUpTurnsUsed = 0;
   let cumulativeFollowUpBytes = 0;
+  let multiDocHubHints: readonly InvestigativeMultiDocHubHint[] = Object.freeze([]);
+  let multiDocHubHintsLoaded = false;
 
   const buildTelemetry = (
     stoppedReason: InvestigativeMultiTurnTelemetry["stoppedReason"]
@@ -163,6 +148,7 @@ export async function runInvestigativeMultiTurnLoop(
       newPassagesOffered: followUpPassages.length,
       newEvidenceIdsDiscovered: Object.freeze([...discoveredEvidenceIds].sort()),
       cumulativeFollowUpBytes,
+      multiDocHubHintsOffered: multiDocHubHints.length,
       perTurnLatencyMs: Object.freeze([...perTurnLatencyMs]),
       stoppedReason
     });
@@ -195,6 +181,17 @@ export async function runInvestigativeMultiTurnLoop(
               ? "wall-clock-budget"
               : undefined;
 
+    if (
+      !multiDocHubHintsLoaded &&
+      turnNumber === 1 &&
+      budgetExhaustedReason === undefined &&
+      input.queryExecutor.listMultiDocHubHints !== undefined
+    ) {
+      multiDocHubHintsLoaded = true;
+      const rawHubHints = await input.queryExecutor.listMultiDocHubHints();
+      multiDocHubHints = sanitizeMultiDocHubHints(rawHubHints, input.isWithheldPassage);
+    }
+
     const promptArtifact = deriveProductionSpecialistMultiTurnPrompt({
       source: input.prepared.promptArtifact,
       turnNumber,
@@ -203,6 +200,8 @@ export async function runInvestigativeMultiTurnLoop(
       remainingPassageBudget,
       remainingByteBudget,
       ...(budgetExhaustedReason === undefined ? {} : { budgetExhaustedReason }),
+      ...(multiDocHubHints.length === 0 ? {} : { multiDocHubHints }),
+      ...(input.isWithheldPassage === undefined ? {} : { isWithheldPassage: input.isWithheldPassage }),
       priorTurns
     });
 

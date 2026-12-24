@@ -23,9 +23,12 @@ import {
 import { registerContextPackPayloadParserAuthority } from "../src/context-packs.js";
 import {
   INVESTIGATIVE_MULTITURN_PROTOCOL_VERSION,
+  MAX_INVESTIGATIVE_MULTIDOC_HUB_HINTS,
   parseInvestigativeFollowUpRequest,
   parseMaxFollowUpTurns,
-  type InvestigativeFollowUpPassage
+  sanitizeMultiDocHubHints,
+  type InvestigativeFollowUpPassage,
+  type InvestigativeMultiDocHubHint
 } from "../src/investigative-multiturn-contracts.js";
 import type { InvestigativeMultiTurnQueryExecutor } from "../src/investigative-multiturn-loop.js";
 import { registerCorpusPassagesContextPack } from "../src/investigative-specialist-tools.js";
@@ -1528,5 +1531,363 @@ describe("bounded multi-turn workflows", () => {
     expect(Buffer.byteLength(packLine, "utf8")).toBe(result.multiTurn?.cumulativeFollowUpBytes);
     expect(Buffer.byteLength(packLine, "utf8")).toBeLessThanOrEqual(tightCapBytes);
     expect(packLine).not.toContain("ROW-12");
+  });
+
+  it("sanitizes, filters, sorts, and caps multi-doc hub hints fail-closed", () => {
+    const withheldSegment = "Confidential Restricted Vendor Name Exceeding Forty Normalized Chars";
+    const raw: InvestigativeMultiDocHubHint[] = [
+      { hubKey: "hub:agency:county-procurement", hubKind: "agency", displayValue: "County Procurement", distinctDocumentCount: 10 },
+      { hubKey: "hub:contract:one-doc", hubKind: "contract", displayValue: "ONE-DOC", distinctDocumentCount: 1 },
+      { hubKey: "hub:contract:18-04-0023", hubKind: "contract", displayValue: "18-04-0023", distinctDocumentCount: 2 },
+      { hubKey: "hub:contract:18-04-0023", hubKind: "contract", displayValue: "18-04-0023", distinctDocumentCount: 4 },
+      { hubKey: "hub:prr:prr-163721", hubKind: "prr", displayValue: "PRR-163721", distinctDocumentCount: 4 },
+      { hubKey: "hub:vendor:wrong-prefix", hubKind: "contract", displayValue: "WRONG", distinctDocumentCount: 5 },
+      { hubKey: "hub:vendor:withheld", hubKind: "vendor", displayValue: withheldSegment, distinctDocumentCount: 6 },
+      { hubKey: "hub:vendor:sk_live_value", hubKind: "vendor", displayValue: "Bad Token", distinctDocumentCount: 6 },
+      { hubKey: "hub:vendor:bearer-val", hubKind: "vendor", displayValue: "Bearer fixture-token-12345", distinctDocumentCount: 6 }
+    ];
+    const result = sanitizeMultiDocHubHints(raw, (text) => text.includes(withheldSegment));
+    expect(result).toEqual([
+      { hubKey: "hub:contract:18-04-0023", hubKind: "contract", displayValue: "18-04-0023", distinctDocumentCount: 4 },
+      { hubKey: "hub:prr:prr-163721", hubKind: "prr", displayValue: "PRR-163721", distinctDocumentCount: 4 },
+      { hubKey: "hub:agency:county-procurement", hubKind: "agency", displayValue: "County Procurement", distinctDocumentCount: 10 }
+    ]);
+
+    const many = Array.from({ length: 24 }, (_, idx) => ({
+      hubKey: `hub:contract:ctr-${String(idx).padStart(2, "0")}`,
+      hubKind: "contract" as const,
+      displayValue: `CTR-${String(idx).padStart(2, "0")}`,
+      distinctDocumentCount: 2 + (idx % 3)
+    }));
+    const capped = sanitizeMultiDocHubHints(many);
+    expect(capped).toHaveLength(MAX_INVESTIGATIVE_MULTIDOC_HUB_HINTS);
+  });
+
+  it("wires listMultiDocHubHints into Turn 1 prompt and telemetry for planner and contradiction-finder while keeping single-shot untouched", async () => {
+    const setup = await setupWorkflowLedger("investigation-planner");
+    const turn1Text = "Contract 18-04-0023 base terms list $82.50 daily per bed.";
+    const followUpText = "Public Records Request PRR-163721 linked to Contract 18-04-0023 shows County Finance paid $114.00 per bed.";
+    const { registry } = buildContextRegistryForRun(
+      "investigation-planner",
+      setup.taskId,
+      setup.investigationId,
+      setup.sourceEventIds,
+      [{ passageId: "passage:ev_contract_01:pj1:0", evidenceId: "ev_contract_01", contentHash: defaultEv1Hash, text: turn1Text }]
+    );
+    const { witness } = await buildPromptReadbackWitness(
+      "investigation-planner",
+      setup.taskId,
+      setup.runId,
+      { kind: "investigation", refs: [setup.investigationId] },
+      registry
+    );
+
+    const withheldHubText = "Quarantined Forty Character Restricted Facility Name For Withholding Check";
+    let hubHintCalls = 0;
+    const scripted = createScriptedCloudProvider([
+      JSON.stringify({
+        action: "investigate",
+        rationale: "Traverse multi-doc hub hub:contract:18-04-0023 to PRR and agency hubs.",
+        queries: [{
+          kind: "connection_paths",
+          sourceHubKey: "hub:contract:18-04-0023",
+          targetHubKinds: ["agency", "prr", "contract"]
+        }]
+      }),
+      JSON.stringify({
+        planSummary: "Follow up on PRR-163721 billing records tied to Contract 18-04-0023.",
+        objectiveRefs: ["objective_procurement_001"],
+        gapIds: ["gap_rate_amendment_001"],
+        prioritizedGaps: [{
+          gapId: "gap_rate_amendment_001",
+          priority: "high",
+          linkedEvidenceRefs: ["ev_contract_01", "ev_invoice_02"],
+          timelineRefs: ["timeline_mt_001"],
+          contradictionRefs: ["contradiction_mt_001"],
+          rationale: "PRR-163721 finance record shows $114.00 per bed against $82.50 base terms.",
+          dependencyRefs: ["objective_procurement_001"]
+        }],
+        taskCandidates: [{
+          taskId: "task_candidate_prr_001",
+          summary: "Request signed rate amendment for Contract 18-04-0023.",
+          priorityRationale: "Cross-document PRR-163721 link confirms rate discrepancy in corpus.",
+          linkedRefs: ["gap_rate_amendment_001", "ev_invoice_02"],
+          approvalRequirements: []
+        }],
+        prrDrafts: [],
+        safeNextSteps: ["Review PRR-163721 supporting vouchers."],
+        claims: [{
+          claimId: "claim_hub_01",
+          statement: "PRR-163721 linked to Contract 18-04-0023 shows $114.00 per bed.",
+          passageId: "passage:ev_invoice_02:pj2:0",
+          quote: followUpText
+        }]
+      })
+    ]);
+
+    const handoffStore = createDerivativeStore();
+    const runtime = createAgentRuntime({
+      ledger: setup.ledger,
+      actor,
+      now,
+      providers: [scripted.provider]
+    });
+
+    const result = await runInvestigationPlannerWorkflow({
+      ledger: setup.ledger,
+      actor,
+      now,
+      contextPacks: registry,
+      scope: { kind: "investigation", refs: [setup.investigationId] },
+      runtime,
+      providerReadiness: cloudReadinessDto(),
+      runId: setup.runId,
+      taskId: setup.taskId,
+      providerId: "provider_cloud_mt",
+      modelFamily: "cloud-mt-model",
+      credentialRef: {
+        credentialRefId: "agent_credref_cloud_mt",
+        providerId: "provider_cloud_mt",
+        kind: "api-key-bearer"
+      },
+      cloudModelTransfer: "audited",
+      mountedPromptReadbackWitness: witness,
+      derivativeStore: handoffStore,
+      handoffStore,
+      handoffAuthorityWitness: setup.handoffAuthorityWitness,
+      investigationId: setup.investigationId,
+      maxFollowUpTurns: 1,
+      multiTurnLimits: {
+        allowedEvidenceIds: new Set(["ev_contract_01", "ev_invoice_02"]),
+        isWithheldPassage: (text) => text.includes(withheldHubText)
+      },
+      multiTurnQueryExecutor: {
+        listMultiDocHubHints: async () => {
+          hubHintCalls += 1;
+          return [
+            { hubKey: "hub:agency:county-procurement", hubKind: "agency", displayValue: "County Procurement", distinctDocumentCount: 5 },
+            { hubKey: "hub:contract:18-04-0023", hubKind: "contract", displayValue: "18-04-0023", distinctDocumentCount: 2 },
+            { hubKey: "hub:prr:prr-163721", hubKind: "prr", displayValue: "PRR-163721", distinctDocumentCount: 2 },
+            { hubKey: "hub:contract:single-only", hubKind: "contract", displayValue: "SINGLE-ONLY", distinctDocumentCount: 1 },
+            { hubKey: "hub:facility:withheld", hubKind: "facility", displayValue: withheldHubText, distinctDocumentCount: 3 }
+          ];
+        },
+        searchPassages: async (q) => ({ kind: "search_passages", query: q.query, retrievalMode: "bm25", passages: [], omittedCount: 0 }),
+        connectionPaths: async () => ({
+          kind: "connection_paths",
+          paths: [{
+            pathId: "path_18_04_0023",
+            hopCount: 2,
+            viaShortestPath: true,
+            hops: [{
+              hopIndex: 0,
+              edgeLabel: "LINKED_TO_HUB",
+              direction: "in",
+              fromLabel: "18-04-0023",
+              fromKey: "hub:contract:18-04-0023",
+              toLabel: "doc:ev_invoice_02",
+              toKey: "doc:ev_invoice_02",
+              evidenceId: "ev_invoice_02"
+            }],
+            agencies: ["County Finance"],
+            hubKeys: ["hub:contract:18-04-0023", "hub:prr:prr-163721"],
+            evidenceIds: ["ev_invoice_02"]
+          }],
+          passages: [{
+            passageId: "passage:ev_invoice_02:pj2:0",
+            evidenceId: "ev_invoice_02",
+            contentHash: defaultEv2Hash,
+            matchedBy: ["exact"],
+            retrievalMode: "connection-path",
+            textSha256: sha256Text(followUpText),
+            text: followUpText
+          }],
+          omittedCount: 0
+        }),
+        tabularLookup: async () => ({ kind: "tabular_lookup", rows: [], passages: [], omittedCount: 0 })
+      }
+    });
+
+    expect(result.handoff.status).toBe("ready-for-review");
+    expect(hubHintCalls).toBe(1);
+    expect(result.multiTurn?.multiDocHubHintsOffered).toBe(3);
+    expect(result.multiTurn?.turnsUsed).toBe(2);
+    expect(result.multiTurn?.followUpTurnsUsed).toBe(1);
+    expect(result.multiTurn?.queriesExecuted).toEqual([
+      { turn: 1, kind: "connection_paths", returnedCount: 1 }
+    ]);
+
+    const turn1Prompt = scripted.receivedPrompts[0]!;
+    const turn2Prompt = scripted.receivedPrompts[1]!;
+    expect(turn1Prompt).toContain("Multi-Doc Hub Index:");
+    expect(turn1Prompt).toContain("hub:contract:18-04-0023");
+    expect(turn1Prompt).toContain("hub:prr:prr-163721");
+    expect(turn1Prompt).not.toContain("hub:contract:single-only");
+    expect(turn1Prompt).not.toContain(withheldHubText);
+    expect(turn1Prompt).toContain("Before deferring an open question, missing rate/date/billing detail, or cross-document contract/PRR/agency link as a gap or taskCandidate");
+    expect(turn2Prompt).not.toContain("Multi-Doc Hub Index:");
+    expect(turn2Prompt).not.toContain("Before deferring an open question, missing rate/date/billing detail");
+  });
+
+  it("offers multi-doc hub hints to contradiction-finder without the planner nudge and skips hub hints on single-shot", async () => {
+    const cfSetup = await setupWorkflowLedger("contradiction-finder");
+    const ev1Text = "Contract 18-04-0023 base terms list $82.50 per bed.";
+    const { registry: cfRegistry } = buildContextRegistryForRun(
+      "contradiction-finder",
+      cfSetup.taskId,
+      cfSetup.investigationId,
+      cfSetup.sourceEventIds,
+      [{ passageId: "passage:ev_contract_01:pj1:0", evidenceId: "ev_contract_01", contentHash: defaultEv1Hash, text: ev1Text }]
+    );
+    const { witness: cfWitness } = await buildPromptReadbackWitness(
+      "contradiction-finder",
+      cfSetup.taskId,
+      cfSetup.runId,
+      { kind: "investigation", refs: [cfSetup.investigationId] },
+      cfRegistry
+    );
+
+    const cfScripted = createScriptedCloudProvider([
+      JSON.stringify({ candidates: [] })
+    ]);
+    const cfStore = createDerivativeStore();
+    const cfRuntime = createAgentRuntime({
+      ledger: cfSetup.ledger,
+      actor,
+      now,
+      providers: [cfScripted.provider]
+    });
+    const cfResult = await runContradictionFinderWorkflow({
+      ledger: cfSetup.ledger,
+      actor,
+      now,
+      contextPacks: cfRegistry,
+      scope: { kind: "investigation", refs: [cfSetup.investigationId] },
+      runtime: cfRuntime,
+      providerReadiness: cloudReadinessDto(),
+      runId: cfSetup.runId,
+      taskId: cfSetup.taskId,
+      providerId: "provider_cloud_mt",
+      modelFamily: "cloud-mt-model",
+      credentialRef: {
+        credentialRefId: "agent_credref_cloud_mt",
+        providerId: "provider_cloud_mt",
+        kind: "api-key-bearer"
+      },
+      cloudModelTransfer: "audited",
+      mountedPromptReadbackWitness: cfWitness,
+      derivativeStore: cfStore,
+      handoffStore: cfStore,
+      handoffAuthorityWitness: cfSetup.handoffAuthorityWitness,
+      investigationId: cfSetup.investigationId,
+      maxFollowUpTurns: 1,
+      multiTurnQueryExecutor: {
+        listMultiDocHubHints: async () => [
+          { hubKey: "hub:contract:18-04-0023", hubKind: "contract", displayValue: "18-04-0023", distinctDocumentCount: 2 }
+        ],
+        searchPassages: async (q) => ({ kind: "search_passages", query: q.query, retrievalMode: "bm25", passages: [], omittedCount: 0 }),
+        connectionPaths: async () => ({ kind: "connection_paths", paths: [], passages: [], omittedCount: 0 }),
+        tabularLookup: async () => ({ kind: "tabular_lookup", rows: [], passages: [], omittedCount: 0 })
+      }
+    });
+    expect(cfResult.handoff.status).toBe("ready-for-review");
+    expect(cfResult.multiTurn?.multiDocHubHintsOffered).toBe(1);
+    expect(cfScripted.receivedPrompts[0]).toContain("Multi-Doc Hub Index:");
+    expect(cfScripted.receivedPrompts[0]).toContain("hub:contract:18-04-0023");
+    expect(cfScripted.receivedPrompts[0]).not.toContain("Before deferring an open question, missing rate/date/billing detail");
+
+    const ssSetup = await setupWorkflowLedger("investigation-planner");
+    const { registry: ssRegistry } = buildContextRegistryForRun(
+      "investigation-planner",
+      ssSetup.taskId,
+      ssSetup.investigationId,
+      ssSetup.sourceEventIds,
+      [{ passageId: "passage:ev_contract_01:pj1:0", evidenceId: "ev_contract_01", contentHash: defaultEv1Hash, text: ev1Text }]
+    );
+    const { witness: ssWitness } = await buildPromptReadbackWitness(
+      "investigation-planner",
+      ssSetup.taskId,
+      ssSetup.runId,
+      { kind: "investigation", refs: [ssSetup.investigationId] },
+      ssRegistry
+    );
+    let singleShotHubCalls = 0;
+    const ssScripted = createScriptedCloudProvider([
+      JSON.stringify({
+        planSummary: "Single-shot plan.",
+        objectiveRefs: ["objective_procurement_001"],
+        gapIds: ["gap_ss_001"],
+        prioritizedGaps: [{
+          gapId: "gap_ss_001",
+          priority: "medium",
+          linkedEvidenceRefs: ["ev_contract_01"],
+          timelineRefs: ["timeline_mt_001"],
+          contradictionRefs: ["contradiction_mt_001"],
+          rationale: "Single-shot baseline review.",
+          dependencyRefs: ["objective_procurement_001"]
+        }],
+        taskCandidates: [{
+          taskId: "task_ss_001",
+          summary: "Review contract 18-04-0023.",
+          priorityRationale: "Baseline task candidate.",
+          linkedRefs: ["gap_ss_001", "ev_contract_01"],
+          approvalRequirements: []
+        }],
+        prrDrafts: [],
+        safeNextSteps: ["Review contract."],
+        claims: [{
+          claimId: "claim_ss_01",
+          statement: "Contract lists $82.50 per bed.",
+          passageId: "passage:ev_contract_01:pj1:0",
+          quote: ev1Text
+        }]
+      })
+    ]);
+    const ssStore = createDerivativeStore();
+    const ssRuntime = createAgentRuntime({
+      ledger: ssSetup.ledger,
+      actor,
+      now,
+      providers: [ssScripted.provider]
+    });
+    const ssResult = await runInvestigationPlannerWorkflow({
+      ledger: ssSetup.ledger,
+      actor,
+      now,
+      contextPacks: ssRegistry,
+      scope: { kind: "investigation", refs: [ssSetup.investigationId] },
+      runtime: ssRuntime,
+      providerReadiness: cloudReadinessDto(),
+      runId: ssSetup.runId,
+      taskId: ssSetup.taskId,
+      providerId: "provider_cloud_mt",
+      modelFamily: "cloud-mt-model",
+      credentialRef: {
+        credentialRefId: "agent_credref_cloud_mt",
+        providerId: "provider_cloud_mt",
+        kind: "api-key-bearer"
+      },
+      cloudModelTransfer: "audited",
+      mountedPromptReadbackWitness: ssWitness,
+      derivativeStore: ssStore,
+      handoffStore: ssStore,
+      handoffAuthorityWitness: ssSetup.handoffAuthorityWitness,
+      investigationId: ssSetup.investigationId,
+      maxFollowUpTurns: 0,
+      multiTurnQueryExecutor: {
+        listMultiDocHubHints: async () => {
+          singleShotHubCalls += 1;
+          return [{ hubKey: "hub:contract:18-04-0023", hubKind: "contract", displayValue: "18-04-0023", distinctDocumentCount: 2 }];
+        },
+        searchPassages: async (q) => ({ kind: "search_passages", query: q.query, retrievalMode: "bm25", passages: [], omittedCount: 0 }),
+        connectionPaths: async () => ({ kind: "connection_paths", paths: [], passages: [], omittedCount: 0 }),
+        tabularLookup: async () => ({ kind: "tabular_lookup", rows: [], passages: [], omittedCount: 0 })
+      }
+    });
+    expect(ssResult.handoff.status).toBe("ready-for-review");
+    expect(ssResult.multiTurn).toBeUndefined();
+    expect(singleShotHubCalls).toBe(0);
+    expect(ssScripted.receivedPrompts[0]).not.toContain("Multi-Doc Hub Index:");
+    expect(ssScripted.receivedPrompts[0]).not.toContain("Before deferring an open question, missing rate/date/billing detail");
   });
 });

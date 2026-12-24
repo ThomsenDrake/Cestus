@@ -14,6 +14,7 @@ export const MAX_INVESTIGATIVE_CUMULATIVE_FOLLOW_UP_PASSAGES = 24;
 export const MAX_INVESTIGATIVE_CUMULATIVE_FOLLOW_UP_BYTES = 48 * 1024;
 export const DEFAULT_INVESTIGATIVE_WALL_CLOCK_BUDGET_MS = 10 * 60 * 1000;
 export const MAX_INVESTIGATIVE_PASSAGE_TEXT_CHARACTERS = 4000;
+export const MAX_INVESTIGATIVE_MULTIDOC_HUB_HINTS = 16;
 
 export const investigativeIdentifierHubKinds = [
   "contract",
@@ -220,6 +221,39 @@ export type InvestigativeQueryResult =
   | InvestigativeConnectionPathsResult
   | InvestigativeTabularLookupResult;
 
+export interface InvestigativeMultiDocHubHint {
+  readonly hubKey: string;
+  readonly hubKind: InvestigativeIdentifierHubKind;
+  readonly displayValue: string;
+  readonly distinctDocumentCount: number;
+}
+
+export interface InvestigativeQueryExecutionContext {
+  readonly turnNumber: number;
+  readonly alreadyOfferedPassageIds: ReadonlySet<string>;
+  readonly remainingPassageBudget: number;
+  readonly remainingByteBudget: number;
+}
+
+export interface InvestigativeMultiTurnQueryExecutor {
+  readonly searchPassages: (
+    query: InvestigativeSearchPassagesQuery,
+    context: InvestigativeQueryExecutionContext
+  ) => Promise<InvestigativeSearchPassagesResult>;
+  readonly connectionPaths: (
+    query: InvestigativeConnectionPathsQuery,
+    context: InvestigativeQueryExecutionContext
+  ) => Promise<InvestigativeConnectionPathsResult>;
+  readonly tabularLookup: (
+    query: InvestigativeTabularLookupQuery,
+    context: InvestigativeQueryExecutionContext
+  ) => Promise<InvestigativeTabularLookupResult>;
+  readonly listMultiDocHubHints?: (() => Promise<readonly InvestigativeMultiDocHubHint[]>) | undefined;
+  readonly beforeTurn?: ((turnNumber: number) => Promise<void>) | undefined;
+  readonly isCancelled?: (() => boolean | Promise<boolean>) | undefined;
+  readonly onFollowUpPassagesOffered?: ((passages: readonly InvestigativeFollowUpPassage[]) => void) | undefined;
+}
+
 export interface InvestigativeTurnEvidenceRecord {
   readonly turn: number;
   readonly rationale: string;
@@ -258,6 +292,7 @@ export interface InvestigativeMultiTurnTelemetry {
   readonly newPassagesOffered: number;
   readonly newEvidenceIdsDiscovered: readonly string[];
   readonly cumulativeFollowUpBytes: number;
+  readonly multiDocHubHintsOffered: number;
   readonly perTurnLatencyMs: readonly number[];
   readonly stoppedReason: InvestigativeMultiTurnStoppedReason;
 }
@@ -340,6 +375,101 @@ export function isValidFollowUpPassageShape(passage: InvestigativeFollowUpPassag
     isAgentSecretSafeText(passage.text) &&
     !containsCredentialShapedEvidenceText(passage.text)
   );
+}
+
+export function isValidMultiDocHubHint(
+  hint: InvestigativeMultiDocHubHint,
+  isWithheldPassage?: (text: string) => boolean
+): boolean {
+  if (
+    hint === null ||
+    typeof hint !== "object" ||
+    typeof hint.hubKey !== "string" ||
+    typeof hint.hubKind !== "string" ||
+    typeof hint.displayValue !== "string" ||
+    typeof hint.distinctDocumentCount !== "number"
+  ) {
+    return false;
+  }
+  if (!Number.isSafeInteger(hint.distinctDocumentCount) || hint.distinctDocumentCount < 2) {
+    return false;
+  }
+  if (!(investigativeIdentifierHubKinds as readonly string[]).includes(hint.hubKind)) {
+    return false;
+  }
+  const hubKey = hint.hubKey.trim();
+  const displayValue = hint.displayValue.trim();
+  const requiredPrefix = `hub:${hint.hubKind}:`;
+  if (
+    hubKey.length <= requiredPrefix.length ||
+    hubKey.length > 240 ||
+    !hubKey.startsWith(requiredPrefix) ||
+    /[\r\n\0]/.test(hubKey) ||
+    displayValue.length === 0 ||
+    displayValue.length > 200 ||
+    /[\r\n\0]/.test(displayValue)
+  ) {
+    return false;
+  }
+  if (
+    containsCredentialShapedEvidenceText(hubKey) ||
+    containsCredentialShapedEvidenceText(displayValue)
+  ) {
+    return false;
+  }
+  try {
+    assertAgentSecretSafeText(hubKey, "multi-doc hub hint hubKey");
+    assertAgentSecretSafeText(displayValue, "multi-doc hub hint displayValue");
+  } catch {
+    return false;
+  }
+  if (isWithheldPassage !== undefined) {
+    try {
+      if (
+        isWithheldPassage(hubKey) ||
+        isWithheldPassage(displayValue) ||
+        isWithheldPassage(`${hubKey} ${displayValue}`)
+      ) {
+        return false;
+      }
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function sanitizeMultiDocHubHints(
+  hints: readonly InvestigativeMultiDocHubHint[],
+  isWithheldPassage?: (text: string) => boolean,
+  maxHints: number = MAX_INVESTIGATIVE_MULTIDOC_HUB_HINTS
+): readonly InvestigativeMultiDocHubHint[] {
+  const cap = Math.max(0, Math.min(MAX_INVESTIGATIVE_MULTIDOC_HUB_HINTS, Math.floor(maxHints)));
+  if (cap === 0 || hints.length === 0) return Object.freeze([]);
+  const deduped = new Map<string, InvestigativeMultiDocHubHint>();
+  for (const hint of hints) {
+    if (!isValidMultiDocHubHint(hint, isWithheldPassage)) continue;
+    const normalized: InvestigativeMultiDocHubHint = Object.freeze({
+      hubKey: hint.hubKey.trim(),
+      hubKind: hint.hubKind,
+      displayValue: hint.displayValue.trim(),
+      distinctDocumentCount: hint.distinctDocumentCount
+    });
+    const existing = deduped.get(normalized.hubKey);
+    if (existing === undefined || normalized.distinctDocumentCount > existing.distinctDocumentCount) {
+      deduped.set(normalized.hubKey, normalized);
+    }
+  }
+  const sorted = [...deduped.values()].sort((left, right) => {
+    const leftAgencyRank = left.hubKind === "agency" ? 1 : 0;
+    const rightAgencyRank = right.hubKind === "agency" ? 1 : 0;
+    if (leftAgencyRank !== rightAgencyRank) return leftAgencyRank - rightAgencyRank;
+    if (left.distinctDocumentCount !== right.distinctDocumentCount) {
+      return right.distinctDocumentCount - left.distinctDocumentCount;
+    }
+    return left.hubKey.localeCompare(right.hubKey);
+  });
+  return Object.freeze(sorted.slice(0, cap));
 }
 
 export function serializeInvestigativeTurnEvidencePack(
