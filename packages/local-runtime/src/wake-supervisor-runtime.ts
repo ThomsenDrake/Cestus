@@ -108,10 +108,12 @@ export type ResidentSourcedInvestigationTask = ResidentAdmittedLocalTask & (
       readonly runType: "timeline-builder" | "contradiction-finder" | "report-builder";
       readonly investigationId?: string;
       readonly evidenceIds: readonly string[];
+      readonly maxFollowUpTurns?: number;
     }
   | {
       readonly runType: "investigation-planner";
       readonly investigationId: string;
+      readonly maxFollowUpTurns?: number;
     }
   | {
       readonly runType: "prr-negotiation";
@@ -121,10 +123,15 @@ export type ResidentSourcedInvestigationTask = ResidentAdmittedLocalTask & (
     }
 );
 
+export interface ResidentSourcedInvestigationExecutionControl {
+  readonly ensureLeaseFresh: () => Promise<void>;
+}
+
 export interface ResidentSourcedInvestigationExecutionPort {
   execute(
     task: ResidentSourcedInvestigationTask,
-    acquireHandoff: () => Promise<FactoryPortableMountedAgentHandoffProducerResultV1>
+    acquireHandoff: () => Promise<FactoryPortableMountedAgentHandoffProducerResultV1>,
+    control?: ResidentSourcedInvestigationExecutionControl
   ): Promise<unknown>;
 }
 
@@ -545,6 +552,18 @@ export function createResidentSupervisionRuntime(
           let cycleActive = true;
           let leaseRenewedDuringCycle = false;
           let cycleLeaseHeartbeat: MountedWakeLeaseHeartbeat | undefined;
+          const followUpTurns =
+            (task.runType === "investigation-planner" || task.runType === "contradiction-finder") &&
+            typeof task.maxFollowUpTurns === "number" &&
+            Number.isInteger(task.maxFollowUpTurns) &&
+            task.maxFollowUpTurns > 0
+              ? Math.min(3, task.maxFollowUpTurns)
+              : 0;
+          const executionControl: ResidentSourcedInvestigationExecutionControl = Object.freeze({
+            ensureLeaseFresh: async () => {
+              await cycleLeaseHeartbeat?.ensureFresh();
+            }
+          });
           const cycle = execution.execute(task, async () => {
             if (wakeRuntime !== undefined && sourcedHandoffWakeRuntime !== wakeRuntime) {
               await retireExpiredWake(wakeRuntime);
@@ -581,7 +600,7 @@ export function createResidentSupervisionRuntime(
                 task.runType === "contradiction-finder" ||
                 task.runType === "timeline-builder" ||
                 task.runType === "report-builder"
-                ? maximumPlannerRunLeaseRenewalWindowMs
+                ? maximumPlannerRunLeaseRenewalWindowMs + highReasoningChatTurnTimeoutMs * followUpTurns
                 : maximumActiveRunLeaseRenewalWindowMs
             });
             activeSourcedLeaseHeartbeat = cycleLeaseHeartbeat;
@@ -598,7 +617,7 @@ export function createResidentSupervisionRuntime(
               cycleLeaseHeartbeat = undefined;
               throw error;
             }
-          });
+          }, executionControl);
           const trackedCycle = Object.freeze({ taskId: task.taskId, promise: cycle });
           sourcedExecutionCycle = trackedCycle;
           try {

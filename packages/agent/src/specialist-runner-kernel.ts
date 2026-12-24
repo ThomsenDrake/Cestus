@@ -498,6 +498,28 @@ export async function invokeSpecialistModelRepairTurn(
   prepared: PreparedSpecialistRun,
   invocationId: string,
   issues: readonly ProductionSpecialistRepairIssue[],
+  beforeSend: (promptArtifact: PromptArtifactEnvelope) => Promise<void>,
+  sourcePromptArtifact?: PromptArtifactEnvelope
+): Promise<{
+  readonly outputText: string;
+  readonly outputArtifactHash: `sha256:${string}`;
+  readonly eventIds: readonly string[];
+  readonly promptArtifact: PromptArtifactEnvelope;
+}> {
+  const promptArtifact = deriveProductionSpecialistRepairPrompt({
+    source: sourcePromptArtifact ?? prepared.promptArtifact,
+    issues
+  });
+  await beforeSend(promptArtifact);
+  const result = await invokePreparedSpecialistPrompt(input, prepared, invocationId, () => promptArtifact);
+  return Object.freeze({ ...result, promptArtifact });
+}
+
+export async function invokeSpecialistModelDerivedTurn(
+  input: SpecialistRunnerBaseInput,
+  prepared: PreparedSpecialistRun,
+  invocationId: string,
+  promptArtifact: PromptArtifactEnvelope,
   beforeSend: (promptArtifact: PromptArtifactEnvelope) => Promise<void>
 ): Promise<{
   readonly outputText: string;
@@ -505,7 +527,6 @@ export async function invokeSpecialistModelRepairTurn(
   readonly eventIds: readonly string[];
   readonly promptArtifact: PromptArtifactEnvelope;
 }> {
-  const promptArtifact = deriveProductionSpecialistRepairPrompt({ source: prepared.promptArtifact, issues });
   await beforeSend(promptArtifact);
   const result = await invokePreparedSpecialistPrompt(input, prepared, invocationId, () => promptArtifact);
   return Object.freeze({ ...result, promptArtifact });

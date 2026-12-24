@@ -13,6 +13,16 @@ import {
   assertSpecialistHandoffGates,
   corpusPassagesFromPacks
 } from "./investigative-specialist-tools.js";
+import {
+  parseMaxFollowUpTurns,
+  type InvestigativeFollowUpPassage,
+  type InvestigativeMultiTurnTelemetry
+} from "./investigative-multiturn-contracts.js";
+import {
+  followUpPassageToCorpusPassage,
+  runInvestigativeMultiTurnLoop,
+  type InvestigativeMultiTurnQueryExecutor
+} from "./investigative-multiturn-loop.js";
 import type { PromptArtifactEnvelope } from "./prompt-artifacts.js";
 import type { ProductionSpecialistRepairIssue } from "./production-specialist-prompts.js";
 import {
@@ -42,12 +52,31 @@ import type { MountedSpecialistHandoffAuthorityWitness } from "./specialist-hand
 import type { SpecialistHandoffReadback } from "./specialist-handoff-projection.js";
 import { taskOrchestrationStreamId } from "./task-orchestrator-events.js";
 
+export interface ContradictionFinderMultiTurnLimits {
+  readonly maxCumulativePassages?: number | undefined;
+  readonly maxCumulativeBytes?: number | undefined;
+  readonly wallClockBudgetMs?: number | undefined;
+  readonly nowMs?: (() => number) | undefined;
+  readonly allowedEvidenceIds?: ReadonlySet<string> | undefined;
+  readonly isWithheldPassage?: ((text: string) => boolean) | undefined;
+}
+
+export interface ContradictionFinderAdditionalEvidenceCitation {
+  readonly evidenceId: string;
+  readonly contentHash: `sha256:${string}`;
+  readonly ingestionEventId: string;
+}
+
 export interface RunContradictionFinderWorkflowInput extends SpecialistRunnerBaseInput {
   readonly investigationId?: string | undefined;
   readonly handoffStore?: SpecialistHandoffManifestStore;
   readonly handoffAuthorityWitness?: MountedSpecialistHandoffAuthorityWitness | undefined;
   readonly withheldEvidenceIds?: ReadonlySet<string> | undefined;
   readonly retryableFailures?: boolean;
+  readonly maxFollowUpTurns?: number | undefined;
+  readonly multiTurnQueryExecutor?: InvestigativeMultiTurnQueryExecutor | undefined;
+  readonly multiTurnLimits?: ContradictionFinderMultiTurnLimits | undefined;
+  readonly additionalEvidenceById?: ReadonlyMap<string, ContradictionFinderAdditionalEvidenceCitation> | undefined;
 }
 
 export interface ContradictionFinderWorkflowDiagnostic {
@@ -64,6 +93,7 @@ export interface RunContradictionFinderWorkflowResult {
   readonly diagnostics: readonly ContradictionFinderWorkflowDiagnostic[];
   readonly eventIds: readonly string[];
   readonly readback?: SpecialistHandoffReadback | undefined;
+  readonly multiTurn?: InvestigativeMultiTurnTelemetry | undefined;
 }
 
 export async function runContradictionFinderWorkflow(
@@ -137,28 +167,93 @@ export async function runContradictionFinderWorkflow(
   }
 
   const invocationId = `inv_${input.runId}_contradiction_finder`;
-  const firstInvocation = await invokeSpecialistModel(input, prepared, invocationId);
-  const first = checkContradictionModelOutput(firstInvocation.outputText);
+  const maxFollowUpTurns = parseMaxFollowUpTurns(input.maxFollowUpTurns);
+  if (maxFollowUpTurns >= 1 && (input.multiTurnQueryExecutor === undefined || input.providerTransferApproval !== undefined)) {
+    return blockedHandoff(
+      input,
+      "Multi-turn contradiction review requires a read-only local query executor and cannot run under single-prompt byte-transfer approval.",
+      prepared.contextPackRefs
+    );
+  }
+
+  let outputText: string;
+  let followUpPassages: readonly InvestigativeFollowUpPassage[] = [];
+  let multiTurnTelemetry: InvestigativeMultiTurnTelemetry | undefined;
+  let repairSourcePrompt: PromptArtifactEnvelope = prepared.promptArtifact;
+  const invocationEventIds: string[] = [];
+
+  const persistDerivedPrompt = async (promptArtifact: PromptArtifactEnvelope): Promise<void> => {
+    if (materialStore !== handoffStore) await persistRepairPrompt(materialStore, promptArtifact);
+    await persistRepairPrompt(handoffStore, promptArtifact);
+  };
+
+  if (maxFollowUpTurns === 0) {
+    const firstInvocation = await invokeSpecialistModel(input, prepared, invocationId);
+    outputText = firstInvocation.outputText;
+    invocationEventIds.push(...firstInvocation.eventIds);
+  } else {
+    const loopResult = await runInvestigativeMultiTurnLoop({
+      runnerInput: input,
+      prepared,
+      invocationId,
+      maxFollowUpTurns,
+      initialPassages: corpus.status === "bound" ? corpus.passages : [],
+      queryExecutor: input.multiTurnQueryExecutor!,
+      persistPrompt: persistDerivedPrompt,
+      ...(input.multiTurnLimits?.allowedEvidenceIds === undefined ? {} : { allowedEvidenceIds: input.multiTurnLimits.allowedEvidenceIds }),
+      ...(input.withheldEvidenceIds === undefined ? {} : { withheldEvidenceIds: input.withheldEvidenceIds }),
+      ...(input.multiTurnLimits?.isWithheldPassage === undefined ? {} : { isWithheldPassage: input.multiTurnLimits.isWithheldPassage }),
+      ...(input.multiTurnLimits?.maxCumulativePassages === undefined ? {} : { maxCumulativePassages: input.multiTurnLimits.maxCumulativePassages }),
+      ...(input.multiTurnLimits?.maxCumulativeBytes === undefined ? {} : { maxCumulativeBytes: input.multiTurnLimits.maxCumulativeBytes }),
+      ...(input.multiTurnLimits?.wallClockBudgetMs === undefined ? {} : { wallClockBudgetMs: input.multiTurnLimits.wallClockBudgetMs }),
+      ...(input.multiTurnLimits?.nowMs === undefined ? {} : { nowMs: input.multiTurnLimits.nowMs })
+    });
+    invocationEventIds.push(...loopResult.eventIds);
+    multiTurnTelemetry = loopResult.telemetry;
+    if (loopResult.kind === "cancelled") {
+      return withContradictionMultiTurnTelemetry(
+        blockedHandoff(input, loopResult.reason, prepared.contextPackRefs),
+        multiTurnTelemetry
+      );
+    }
+    if (loopResult.kind === "invalid-envelope") {
+      return withContradictionMultiTurnTelemetry(
+        await failedModelOutputResult(input, prepared, invocationEventIds),
+        multiTurnTelemetry
+      );
+    }
+    outputText = loopResult.outputText;
+    followUpPassages = loopResult.followUpPassages;
+    repairSourcePrompt = loopResult.finalPromptArtifact;
+  }
+
+  const first = checkContradictionModelOutput(outputText);
   let checked = first;
-  const invocationEventIds = [...firstInvocation.eventIds];
   if (first.kind === "repairable" && input.providerTransferApproval === undefined) {
     const repair = await invokeSpecialistModelRepairTurn(
       input,
       prepared,
       `${invocationId}_repair`,
       first.issues,
-      async (promptArtifact) => {
-        if (materialStore !== handoffStore) await persistRepairPrompt(materialStore, promptArtifact);
-        await persistRepairPrompt(handoffStore, promptArtifact);
-      }
+      persistDerivedPrompt,
+      repairSourcePrompt
     );
     invocationEventIds.push(...repair.eventIds);
     checked = applyContradictionRepair(first, repair.outputText);
   }
   const invocation = { eventIds: Object.freeze([...invocationEventIds]) };
   if (checked.kind !== "valid") {
-    return await failedModelOutputResult(input, prepared, invocation.eventIds);
+    return withContradictionMultiTurnTelemetry(
+      await failedModelOutputResult(input, prepared, invocation.eventIds),
+      multiTurnTelemetry
+    );
   }
+
+  const additionalPassages = followUpPassages.map(followUpPassageToCorpusPassage);
+  const discoveredAdditionalEvidence = buildDiscoveredAdditionalEvidence(
+    followUpPassages,
+    input.additionalEvidenceById
+  );
 
   let dossier: ContradictionCandidateDossier;
   try {
@@ -168,11 +263,17 @@ export async function runContradictionFinderWorkflow(
       ...(input.investigationId === undefined ? {} : { investigationId: input.investigationId }),
       contextPacks: resolvedPacks,
       rawOutput: checked.output,
-      requirePassageCitations: corpus.status === "bound",
-      ...(input.withheldEvidenceIds === undefined ? {} : { withheldEvidenceIds: input.withheldEvidenceIds })
+      requirePassageCitations: corpus.status === "bound" || additionalPassages.length > 0,
+      ...(input.withheldEvidenceIds === undefined ? {} : { withheldEvidenceIds: input.withheldEvidenceIds }),
+      ...(additionalPassages.length === 0 ? {} : { additionalPassages }),
+      ...(discoveredAdditionalEvidence.size === 0 ? {} : { additionalEvidence: discoveredAdditionalEvidence }),
+      ...(multiTurnTelemetry === undefined ? {} : { multiTurn: multiTurnTelemetry })
     });
   } catch {
-    return await failedGroundingResult(input, prepared, invocation.eventIds);
+    return withContradictionMultiTurnTelemetry(
+      await failedGroundingResult(input, prepared, invocation.eventIds),
+      multiTurnTelemetry
+    );
   }
 
   const outputArtifacts: SpecialistWorkflowOutputArtifactDto[] = [];
@@ -229,7 +330,33 @@ export async function runContradictionFinderWorkflow(
     sourceEventIds,
     relatedEventIds: uniqueStrings([...sourceEventIds, ...invocation.eventIds])
   });
-  return await recordDurableHandoff({ input, handoffStore, material, eventIds: invocation.eventIds });
+  return withContradictionMultiTurnTelemetry(
+    await recordDurableHandoff({ input, handoffStore, material, eventIds: invocation.eventIds }),
+    multiTurnTelemetry
+  );
+}
+
+function withContradictionMultiTurnTelemetry(
+  result: RunContradictionFinderWorkflowResult,
+  multiTurn: InvestigativeMultiTurnTelemetry | undefined
+): RunContradictionFinderWorkflowResult {
+  if (multiTurn === undefined) return result;
+  return Object.freeze({ ...result, multiTurn });
+}
+
+function buildDiscoveredAdditionalEvidence(
+  followUpPassages: readonly InvestigativeFollowUpPassage[],
+  additionalEvidenceById: ReadonlyMap<string, ContradictionFinderAdditionalEvidenceCitation> | undefined
+): ReadonlyMap<string, ContradictionFinderAdditionalEvidenceCitation> {
+  const discovered = new Map<string, ContradictionFinderAdditionalEvidenceCitation>();
+  if (additionalEvidenceById === undefined || followUpPassages.length === 0) return discovered;
+  for (const passage of followUpPassages) {
+    const citation = additionalEvidenceById.get(passage.evidenceId);
+    if (citation !== undefined && citation.contentHash === passage.contentHash) {
+      discovered.set(passage.evidenceId, citation);
+    }
+  }
+  return discovered;
 }
 
 async function hasAuthoritativeContradictionFinderAttempt(

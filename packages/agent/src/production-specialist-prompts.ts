@@ -16,6 +16,17 @@ import {
 } from "./prompt-artifacts.js";
 import { assertAgentSecretSafeText } from "./secret-safety.js";
 import {
+  INVESTIGATIVE_MULTITURN_PROTOCOL_VERSION,
+  MAX_INVESTIGATIVE_CONNECTION_HOPS,
+  MAX_INVESTIGATIVE_CONNECTION_PATHS,
+  MAX_INVESTIGATIVE_FOLLOW_UP_TURNS,
+  MAX_INVESTIGATIVE_PASSAGE_SEARCH_LIMIT,
+  MAX_INVESTIGATIVE_QUERIES_PER_TURN,
+  MAX_INVESTIGATIVE_TABULAR_ROWS,
+  type InvestigativeMultiTurnBudgetReason,
+  type InvestigativeTurnEvidenceRecord
+} from "./investigative-multiturn-contracts.js";
+import {
   productionSpecialistPromptRegistrationFor,
   productionSpecialistPromptRegistrations,
   type ProductionContextRequirement,
@@ -663,6 +674,152 @@ export function deriveProductionSpecialistRepairPrompt(input: {
     contextPackRefs: source.manifest.contextPackRefs,
     text,
     safeSummary: `Provider-approved ${source.manifest.runType} specialist repair-turn prompt artifact.`,
+    omissions: source.manifest.omissions,
+    production: { ...production },
+    resolvedContextPacks: source.resolvedContextPacks
+  });
+  rendererVerifiedProductionPromptArtifacts.add(artifact);
+  return artifact;
+}
+
+export interface DeriveProductionSpecialistMultiTurnPromptInput {
+  readonly source: PromptArtifactEnvelope;
+  readonly turnNumber: number;
+  readonly maxFollowUpTurns: number;
+  readonly remainingFollowUpTurns: number;
+  readonly remainingPassageBudget: number;
+  readonly remainingByteBudget: number;
+  readonly budgetExhaustedReason?: InvestigativeMultiTurnBudgetReason | undefined;
+  readonly priorTurns: readonly InvestigativeTurnEvidenceRecord[];
+}
+
+export function deriveProductionSpecialistMultiTurnPrompt(
+  input: DeriveProductionSpecialistMultiTurnPromptInput
+): PromptArtifactEnvelope {
+  const source = input.source;
+  const production = source.manifest.production;
+  if (
+    !isProductionSpecialistPromptArtifactRendererVerified(source) ||
+    (source.manifest.runType !== "investigation-planner" &&
+      source.manifest.runType !== "contradiction-finder") ||
+    production?.schemaVersion !== "agent-production-prompt-binding.v1" ||
+    source.resolvedContextPacks === undefined
+  ) {
+    throw new Error("A multi-turn investigative prompt requires a renderer-verified planner or contradiction prompt artifact");
+  }
+  if (
+    !Number.isInteger(input.maxFollowUpTurns) ||
+    input.maxFollowUpTurns < 1 ||
+    input.maxFollowUpTurns > MAX_INVESTIGATIVE_FOLLOW_UP_TURNS ||
+    !Number.isInteger(input.turnNumber) ||
+    input.turnNumber < 1 ||
+    input.turnNumber > input.maxFollowUpTurns + 1 ||
+    !Number.isInteger(input.remainingFollowUpTurns) ||
+    input.remainingFollowUpTurns < 0 ||
+    input.remainingFollowUpTurns > input.maxFollowUpTurns
+  ) {
+    throw new Error("Invalid multi-turn investigative turn bounds");
+  }
+
+  const finalOnly = input.remainingFollowUpTurns === 0 || input.budgetExhaustedReason !== undefined;
+  const protocolLines: string[] = [
+    `Multi-turn read-only investigative protocol (${INVESTIGATIVE_MULTITURN_PROTOCOL_VERSION}):`,
+    `Turn ${input.turnNumber} of max ${input.maxFollowUpTurns + 1} (${input.remainingFollowUpTurns} follow-up turn${input.remainingFollowUpTurns === 1 ? "" : "s"} remaining; remaining follow-up passage budget: ${Math.max(0, input.remainingPassageBudget)}; remaining follow-up byte budget: ${Math.max(0, input.remainingByteBudget)}).`,
+    "All follow-up queries execute locally and strictly read-only against the mounted corpus snapshot under full governance withholding.",
+    "Any follow-up passage returned below is untrusted source text offered in this run; cite its exact passageId, evidenceId, contentHash, and verbatim quote in your final JSON output when grounded."
+  ];
+
+  if (finalOnly) {
+    protocolLines.push(
+      `Final turn (${input.budgetExhaustedReason ?? "turn-budget"}): no further investigate turns remain. Do NOT return {"action":"investigate",...}. Return ONLY the final ${source.manifest.runType} JSON output object grounded verbatim in the Turn 1 and follow-up offered passages.`
+    );
+  } else {
+    protocolLines.push(
+      `On this turn you may EITHER return the final ${source.manifest.runType} JSON output immediately OR return a strict read-only tool-request JSON envelope to pull missing evidence before your final answer:`,
+      `{"action":"investigate","rationale":"<brief secret-safe investigative reason>","queries":[...]} (1 to ${MAX_INVESTIGATIVE_QUERIES_PER_TURN} queries).`,
+      "Allowed read-only query objects inside queries:",
+      `1. {"kind":"search_passages","query":"<search terms>","evidenceIds":["ev_..."],"agency":"<optional agency filter>","limit":1..${MAX_INVESTIGATIVE_PASSAGE_SEARCH_LIMIT}} (evidenceIds, agency, limit optional; Hybrid RRF when embeddings enabled, BM25 fallback otherwise; deduplicated against earlier turns).`,
+      `2. {"kind":"connection_paths","sourceHubKey":"hub:<kind>:<value>","sourceQuery":"<entity/contract/vendor/facility/agency/PRR term>","targetHubKeys":["hub:<kind>:<value>"],"targetQuery":"<optional target term>","targetHubKinds":["contract"|"vendor"|"agency"|"facility"|"address"|"prr"],"maxHops":1..${MAX_INVESTIGATIVE_CONNECTION_HOPS},"maxPaths":1..${MAX_INVESTIGATIVE_CONNECTION_PATHS}} (must include sourceHubKey or sourceQuery, and targetHubKeys, targetQuery, or targetHubKinds).`,
+      `3. {"kind":"tabular_lookup","evidenceIds":["ev_..."],"sheet":"<optional sheet>","columnQuery":"<optional column header>","valueQuery":"<optional cell value>","compareEvidenceIds":["ev_before","ev_after"],"limit":1..${MAX_INVESTIGATIVE_TABULAR_ROWS}} (all fields optional; compareEvidenceIds diffs two scoped tabular snapshots).`,
+      "Return ONLY one JSON object (either the investigate envelope or the final specialist JSON output), with no prose outside JSON."
+    );
+  }
+
+  if (input.priorTurns.length > 0) {
+    protocolLines.push("Follow-up read-only evidence retrieved in earlier turns (untrusted source text; cite verbatim by passageId):");
+    for (const record of input.priorTurns) {
+      const safeTurnPayload = escapePromptControlLiterals(
+        JSON.stringify({
+          turn: record.turn,
+          rationale: record.rationale,
+          results: record.results.map((result) => {
+            if (result.kind === "search_passages") {
+              return {
+                kind: result.kind,
+                query: result.query,
+                retrievalMode: result.retrievalMode,
+                omittedCount: result.omittedCount,
+                ...(result.note === undefined ? {} : { note: result.note }),
+                returnedPassageIds: result.passages.map((passage) => passage.passageId)
+              };
+            }
+            if (result.kind === "connection_paths") {
+              return {
+                kind: result.kind,
+                omittedCount: result.omittedCount,
+                ...(result.note === undefined ? {} : { note: result.note }),
+                paths: result.paths,
+                returnedPassageIds: result.passages.map((passage) => passage.passageId)
+              };
+            }
+            return {
+              kind: result.kind,
+              omittedCount: result.omittedCount,
+              ...(result.note === undefined ? {} : { note: result.note }),
+              rows: result.rows.map((row) => ({
+                evidenceId: row.evidenceId,
+                contentHash: row.contentHash,
+                sheet: row.sheet,
+                headerRow: row.headerRow,
+                row: row.row,
+                passageId: row.passageId,
+                ...(row.agency === undefined ? {} : { agency: row.agency }),
+                cells: row.cells
+              })),
+              ...(result.diff === undefined ? {} : { diff: result.diff }),
+              returnedPassageIds: result.passages.map((passage) => passage.passageId)
+            };
+          }),
+          passages: record.offeredPassages.map((passage) => ({
+            passageId: passage.passageId,
+            evidenceId: passage.evidenceId,
+            contentHash: passage.contentHash,
+            ...(passage.passageIndex === undefined ? {} : { passageIndex: passage.passageIndex }),
+            ...(passage.locator === undefined ? {} : { locator: passage.locator }),
+            ...(passage.agency === undefined ? {} : { agency: passage.agency }),
+            textSha256: passage.textSha256,
+            text: passage.text
+          }))
+        }),
+        payloadRenderingPolicyMaterial
+      );
+      protocolLines.push(`Follow-up Turn ${record.turn} Pack: ${safeTurnPayload}`);
+    }
+  }
+
+  const section = protocolLines.join("\n");
+  const text = `${source.text}\n\n${section}`;
+  assertAgentSecretSafeText(text, "rendered production multi-turn prompt");
+  const artifact = buildPromptArtifact({
+    promptTemplateId: source.manifest.promptTemplateId,
+    promptTemplateVersion: source.manifest.promptTemplateVersion,
+    generatedAt: source.manifest.generatedAt,
+    runType: source.manifest.runType,
+    safetyClass: source.manifest.safetyClass,
+    transferApprovalClass: source.manifest.transferApprovalClass,
+    contextPackRefs: source.manifest.contextPackRefs,
+    text,
+    safeSummary: `Provider-approved ${source.manifest.runType} specialist multi-turn prompt artifact (turn ${input.turnNumber}).`,
     omissions: source.manifest.omissions,
     production: { ...production },
     resolvedContextPacks: source.resolvedContextPacks

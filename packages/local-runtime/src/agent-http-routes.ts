@@ -24,6 +24,7 @@ import {
 } from "../../agent/src/index.js";
 import { buildResidentPlanObservationProjectionV2 } from "../../agent/src/plan-observation-projection.js";
 import { sourcedTurnTransferToolId } from "../../agent/src/sourced-investigation-turn-transfer.js";
+import { isValidMaxFollowUpTurns } from "../../agent/src/investigative-multiturn-contracts.js";
 import { sourcedTurnPacketPreviewSchema } from "../../agent/src/approval-cockpit.js";
 import { sourcedGraphGroundingPreviewSchema } from "../../agent/src/sourced-graph-grounding-preview.js";
 import type { ActorRef, AppendableKnowledgeEvent, KnowledgeEvent } from "../../ontology/src/contracts.js";
@@ -1195,10 +1196,12 @@ function mountedSourcedInvestigationInputFromBody(value: Record<string, unknown>
   readonly runType: "timeline-builder" | "contradiction-finder" | "report-builder";
   readonly investigationId?: string;
   readonly evidenceIds: readonly string[];
+  readonly maxFollowUpTurns?: number;
 } | {
   readonly runId: string;
   readonly runType: "investigation-planner";
   readonly investigationId: string;
+  readonly maxFollowUpTurns?: number;
 } | {
   readonly runId: string;
   readonly runType: "prr-negotiation";
@@ -1212,9 +1215,21 @@ function mountedSourcedInvestigationInputFromBody(value: Record<string, unknown>
   if (value.runType === "timeline-builder" || value.runType === "contradiction-finder" ||
     value.runType === "report-builder") {
     const hasInvestigationId = Object.hasOwn(value, "investigationId");
-    if (!hasOnlyKeys(value, hasInvestigationId
-      ? ["runId", "runType", "investigationId", "evidenceIds"]
-      : ["runId", "runType", "evidenceIds"]) ||
+    const hasMaxFollowUpTurns = Object.hasOwn(value, "maxFollowUpTurns");
+    if (hasMaxFollowUpTurns && value.runType !== "contradiction-finder") {
+      return undefined;
+    }
+    if (hasMaxFollowUpTurns && !isValidMaxFollowUpTurns(value.maxFollowUpTurns)) {
+      return undefined;
+    }
+    const allowedKeys = [
+      "runId",
+      "runType",
+      ...(hasInvestigationId ? ["investigationId"] : []),
+      "evidenceIds",
+      ...(hasMaxFollowUpTurns ? ["maxFollowUpTurns"] : [])
+    ];
+    if (!hasOnlyKeys(value, allowedKeys) ||
       (hasInvestigationId && (typeof value.investigationId !== "string" ||
         !/^[a-zA-Z][a-zA-Z0-9._:-]+$/.test(value.investigationId))) ||
       !Array.isArray(value.evidenceIds) || value.evidenceIds.length === 0 ||
@@ -1227,11 +1242,22 @@ function mountedSourcedInvestigationInputFromBody(value: Record<string, unknown>
       runId: value.runId,
       runType: value.runType,
       ...(hasInvestigationId ? { investigationId: value.investigationId as string } : {}),
-      evidenceIds: Object.freeze([...value.evidenceIds] as string[])
+      evidenceIds: Object.freeze([...value.evidenceIds] as string[]),
+      ...(hasMaxFollowUpTurns ? { maxFollowUpTurns: value.maxFollowUpTurns as number } : {})
     });
   }
   if (value.runType === "investigation-planner") {
-    if (!hasOnlyKeys(value, ["runId", "runType", "investigationId"]) ||
+    const hasMaxFollowUpTurns = Object.hasOwn(value, "maxFollowUpTurns");
+    if (hasMaxFollowUpTurns && !isValidMaxFollowUpTurns(value.maxFollowUpTurns)) {
+      return undefined;
+    }
+    const allowedKeys = [
+      "runId",
+      "runType",
+      "investigationId",
+      ...(hasMaxFollowUpTurns ? ["maxFollowUpTurns"] : [])
+    ];
+    if (!hasOnlyKeys(value, allowedKeys) ||
       typeof value.investigationId !== "string" ||
       !/^[a-zA-Z][a-zA-Z0-9._:-]+$/.test(value.investigationId)) {
       return undefined;
@@ -1239,7 +1265,8 @@ function mountedSourcedInvestigationInputFromBody(value: Record<string, unknown>
     return Object.freeze({
       runId: value.runId,
       runType: value.runType,
-      investigationId: value.investigationId
+      investigationId: value.investigationId,
+      ...(hasMaxFollowUpTurns ? { maxFollowUpTurns: value.maxFollowUpTurns as number } : {})
     });
   }
   if (value.runType === "prr-negotiation") {
