@@ -1670,4 +1670,165 @@ describe("Native v0.0.23 RRF hybrid search, BM25 fallback, and C4 quarantine dro
       ]
     ).toHaveLength(4);
   });
+
+  it("namespaces embedding cache keys and projection identity by maxInputChars across rebuilds, syncs, and hybrid queries", async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "cestus-c5-maxchars-"));
+    try {
+      const cache = new ContentAddressedEmbeddingCache(tmpDir);
+      const ledger = new InMemoryEventLedger();
+      const blobStore = new MemoryBlobStore();
+      const derivativeStore = new MemoryBlobStore();
+      const longPassage = Array.from({ length: 160 }, (_, i) => `clause${i} detention`).join(" ");
+      expect(longPassage.length).toBeGreaterThan(1_200);
+
+      const doc = await appendParsedDocument({
+        ledger,
+        blobStore,
+        derivativeStore,
+        evidenceId: "ev_limit_doc",
+        label: "limit.txt",
+        parseJobId: "parse_limit_1",
+        passages: [longPassage]
+      });
+      const parseEvent = (await ledger.readAll()).find(
+        (event) => event.type === "ingestion.parse.completed" && event.payload.evidenceId === "ev_limit_doc"
+      )!;
+
+      const key1200 = computePassageEmbeddingCacheKey({
+        modelId: "BAAI/bge-small-en-v1.5",
+        dimensions: 4,
+        extractionContentHash: "sha256:" + "1".repeat(64),
+        passageIndex: 0,
+        text: longPassage,
+        maxInputChars: 1_200
+      });
+      const key900 = computePassageEmbeddingCacheKey({
+        modelId: "BAAI/bge-small-en-v1.5",
+        dimensions: 4,
+        extractionContentHash: "sha256:" + "1".repeat(64),
+        passageIndex: 0,
+        text: longPassage,
+        maxInputChars: 900
+      });
+      expect(key900).not.toBe(key1200);
+
+      const seenLengths: number[] = [];
+      const mockFetch = vi.fn<typeof fetch>().mockImplementation(async (_url, init) => {
+        const parsed = JSON.parse(String(init?.body ?? "{}")) as { input: string[] };
+        for (const text of parsed.input) seenLengths.push(text.length);
+        return new Response(
+          JSON.stringify({
+            data: parsed.input.map((text, index) => ({
+              index,
+              embedding: [text.length, 1, 0, 0]
+            }))
+          }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      });
+
+      const provider1200 = createLoopbackEmbeddingProvider({
+        baseUrl: "http://127.0.0.1:8082",
+        modelId: "BAAI/bge-small-en-v1.5",
+        dimensions: 4,
+        maxInputChars: 1_200,
+        fetchImpl: mockFetch
+      });
+      const provider900 = createLoopbackEmbeddingProvider({
+        baseUrl: "http://127.0.0.1:8082",
+        modelId: "BAAI/bge-small-en-v1.5",
+        dimensions: 4,
+        maxInputChars: 900,
+        fetchImpl: mockFetch
+      });
+
+      const transport = new InMemoryHelixGraphTransport({ env: helixEnv });
+      const rebuilt1200 = await rebuildHelixFromLedger({
+        transport,
+        databaseName: workspaceId,
+        events: await ledger.readAll(),
+        blobStore,
+        derivativeStore,
+        embeddingProvider: provider1200,
+        embeddingCache: cache
+      });
+      expect(rebuilt1200.embeddingMaxInputChars).toBe(1_200);
+      expect(seenLengths).toHaveLength(1);
+      expect(seenLengths[0]).toBeLessThanOrEqual(1_200);
+      expect(seenLengths[0]).toBeGreaterThan(900);
+
+      await expect(
+        syncLedgerToHelix({
+          transport,
+          databaseName: workspaceId,
+          ledger,
+          blobStore,
+          derivativeStore,
+          embeddingProvider: provider900,
+          embeddingCache: cache
+        })
+      ).rejects.toThrow(/rebuild/i);
+
+      const bm25Client = {
+        async executeRead<R>(batch: Parameters<InMemoryHelixGraphTransport["executeRead"]>[0]): Promise<R> {
+          if (batch.toQueryJson().includes("text_search_nodes")) {
+            return {
+              passages: [
+                {
+                  $id: 91,
+                  $label: "Passage",
+                  $score: 2.0,
+                  _db: workspaceId,
+                  stableKey: "passage:ev_limit_doc:parse_limit_1:0",
+                  evidenceId: "ev_limit_doc",
+                  sourceId: "ev_limit_doc",
+                  contentHash: doc.contentHash,
+                  extractionId: "parse_limit_1",
+                  extractionContentHash: doc.extractionHash,
+                  authorityId: parseEvent.id,
+                  passageIndex: 0,
+                  locator: JSON.stringify({ kind: "text", block: 1, start: 0, end: longPassage.length }),
+                  text: longPassage
+                }
+              ]
+            } as R;
+          }
+          return transport.executeRead<R>(batch);
+        },
+        executeRawRead: transport.executeRawRead.bind(transport)
+      };
+
+      const queryResults = await searchInvestigativePassagesBatch(
+        {
+          client: bm25Client,
+          databaseName: workspaceId,
+          workspaceId,
+          readEvents: () => ledger.readAll(),
+          blobStore,
+          derivativeStore,
+          evidenceIds: ["ev_limit_doc"],
+          authorizeLocalRead: () => {},
+          embeddingProvider: provider900
+        },
+        [{ text: "detention", limit: 2 }]
+      );
+      expect(queryResults[0]?.retrievalMode).toBe("bm25");
+      expect(seenLengths).toHaveLength(1);
+
+      const rebuilt900 = await rebuildHelixFromLedger({
+        transport,
+        databaseName: workspaceId,
+        events: await ledger.readAll(),
+        blobStore,
+        derivativeStore,
+        embeddingProvider: provider900,
+        embeddingCache: cache
+      });
+      expect(rebuilt900.embeddingMaxInputChars).toBe(900);
+      expect(seenLengths).toHaveLength(2);
+      expect(seenLengths[1]).toBeLessThanOrEqual(900);
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

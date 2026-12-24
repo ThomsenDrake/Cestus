@@ -26,7 +26,11 @@ const tableHeaderSchema = z.object({
     column >= header.columnStart && column <= header.columnEnd && (index === 0 || column > columns[index - 1]!.column)) ?? true,
   "Declared headers do not match the table span.");
 const tableLocatorFields = {
-  ...tableHeaderFields,
+  sheet: z.string().min(1).max(500),
+  headerRow: positiveInt,
+  columnStart: positiveInt,
+  columnEnd: positiveInt,
+  headers: z.array(z.string().min(1).max(500)).min(1).max(1024).optional(),
   row: positiveInt,
   omittedColumns: z.array(positiveInt).max(1024),
   cells: z.array(tableCellSchema).max(1024),
@@ -36,13 +40,16 @@ const tableLocatorFields = {
 const tableSpan = (locator: {
   columnStart: number;
   columnEnd: number;
+  headers?: readonly string[] | undefined;
   row: number;
   headerRow: number;
   chunkIndex?: number | undefined;
   chunkCount?: number | undefined;
 }) => {
   if (locator.columnEnd < locator.columnStart || locator.row <= locator.headerRow) return false;
-  if (locator.chunkIndex === undefined && locator.chunkCount === undefined) return true;
+  if (locator.chunkIndex === undefined && locator.chunkCount === undefined) {
+    return locator.headers !== undefined;
+  }
   return (
     locator.chunkIndex !== undefined &&
     locator.chunkCount !== undefined &&
@@ -133,6 +140,21 @@ export const extractionArtifactSchema = z.object({
     if (artifact.format !== "csv" && artifact.format !== "xlsx") ctx.addIssue({ code: "custom", message: "Table headers require a CSV or workbook extraction." });
     if (new Set(artifact.tableHeaders.map(header => header.sheet)).size !== artifact.tableHeaders.length)
       ctx.addIssue({ code: "custom", message: "Each extracted sheet has one header." });
+  }
+  for (const passage of artifact.passages) {
+    const locator = passage.locator;
+    if ((locator.kind === "csv" || locator.kind === "xlsx") && "headerRow" in locator && locator.headers === undefined) {
+      const matchedHeader = artifact.tableHeaders?.find(
+        (header) =>
+          header.sheet === locator.sheet &&
+          header.headerRow === locator.headerRow &&
+          header.columnStart === locator.columnStart &&
+          header.columnEnd === locator.columnEnd
+      );
+      if (matchedHeader === undefined) {
+        ctx.addIssue({ code: "custom", message: "Chunked table locators without inline headers require a matching tableHeaders entry." });
+      }
+    }
   }
   if (artifact.format === "image") {
     if (artifact.pdfCoverage !== undefined) ctx.addIssue({ code: "custom", message: "Image derivatives do not use PDF page coverage." });

@@ -2952,5 +2952,47 @@ describe("C8 Devin Review regression coverage", () => {
         })
       ])
     );
+
+    const longNotes = Array.from({ length: 170 }, (_, index) => `Amendment narrative clause ${index}.`).join(" ");
+    const buildSplitRowXlsx = (contractNo: string, notes: string, rate: string) => Buffer.from(zipSync({
+      "xl/workbook.xml": strToU8(`<?xml version="1.0"?><workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="SplitRates" sheetId="1" r:id="rId1"/></sheets></workbook>`),
+      "xl/_rels/workbook.xml.rels": strToU8(`<?xml version="1.0"?><Relationships><Relationship Id="rId1" Type="worksheet" Target="worksheets/sheet1.xml"/></Relationships>`),
+      "xl/worksheets/sheet1.xml": strToU8(
+        `<?xml version="1.0"?><worksheet><sheetData>` +
+        `<row r="1"><c r="A1" t="inlineStr"><is><t>Contract Number</t></is></c><c r="B1" t="inlineStr"><is><t>Notes</t></is></c><c r="C1" t="inlineStr"><is><t>Per Diem Rate</t></is></c></row>` +
+        `<row r="2"><c r="A2" t="inlineStr"><is><t>${contractNo}</t></is></c><c r="B2" t="inlineStr"><is><t>${notes}</t></is></c><c r="C2" t="inlineStr"><is><t>${rate}</t></is></c></row>` +
+        `</sheetData></worksheet>`
+      )
+    }));
+
+    const splitArtA = await ingestXlsx(
+      "ev_xlsx_split_a",
+      "src_xlsx_a",
+      "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+      buildSplitRowXlsx("IGSA-25-SPLIT-9", longNotes, "$140.00")
+    );
+    expect(splitArtA.passages.length).toBeGreaterThan(2);
+    await ingestXlsx(
+      "ev_xlsx_split_b",
+      "src_xlsx_b",
+      "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+      buildSplitRowXlsx("IGSA-25-SPLIT-9", "Short schedule", "$165.00")
+    );
+    await rebuildHelixFromLedger({
+      transport,
+      databaseName: workspaceId,
+      events: await ledger.readAll(),
+      blobStore,
+      derivativeStore
+    });
+    const splitSeeds = await findAdvisoryConflictSeeds(scope, {
+      hubKeys: [identifierHubStableKey("contract", "igsa-25-split-9")]
+    });
+    expect(splitSeeds.seeds).toEqual([
+      expect.objectContaining({
+        conflictKind: "quantitative-divergence",
+        values: [140, 165]
+      })
+    ]);
   });
 });

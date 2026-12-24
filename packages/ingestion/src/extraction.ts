@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { containsCredentialShapedEvidenceText } from "../../ontology/src/credential-text.js";
 import { extractionArtifactSchema, localExtractorIdentity, type ExtractedTableHeader, type ExtractionArtifact, type PdfCoverage } from "../../ontology/src/extraction-contracts.js";
 import { isXlsxWorkbookBytes, xlsxMediaType } from "./media-type.js";
 import { isWorkspaceOcrMedia } from "./mistral-ocr.js";
@@ -228,8 +229,11 @@ function rowPassages(kind: "csv" | "xlsx", grid: CellGrid, countPassage: (passag
       if (omittedColumns.length) incompleteRows = true;
       continue;
     }
+    const rowHasCredential =
+      containsCredentialShapedEvidenceText(fullText) ||
+      containsCredentialShapedEvidenceText(cells.map((cell) => cell.value).join(" "));
     const chunks =
-      fullText.length <= MAX_TABLE_ROW_PASSAGE_CHARS
+      fullText.length <= MAX_TABLE_ROW_PASSAGE_CHARS || rowHasCredential
         ? [{ cells, text: fullText }]
         : chunkTableRowCells(cells, MAX_TABLE_ROW_PASSAGE_CHARS);
     for (let index = 0; index < chunks.length; index += 1) {
@@ -240,7 +244,7 @@ function rowPassages(kind: "csv" | "xlsx", grid: CellGrid, countPassage: (passag
         row,
         columnStart,
         columnEnd,
-        headers,
+        ...(chunks.length === 1 ? { headers } : {}),
         omittedColumns,
         cells: chunk.cells,
         ...(chunks.length > 1 ? { chunkIndex: index + 1, chunkCount: chunks.length } : {})
@@ -290,17 +294,9 @@ function splitLongCellValue(value: string, budget: number): string[] {
       }
     }
     const splitAt = newlineCut >= 0 ? newlineCut : spaceCut;
-    if (splitAt >= 0) {
-      const head = remaining.slice(0, splitAt).trimEnd();
-      const tail = remaining.slice(splitAt).trimStart();
-      if (head.length > 0) {
-        parts.push(head);
-        remaining = tail;
-        continue;
-      }
-    }
-    parts.push(remaining.slice(0, hardEnd));
-    remaining = remaining.slice(hardEnd);
+    const cut = splitAt >= 0 ? splitAt + 1 : hardEnd;
+    parts.push(remaining.slice(0, cut));
+    remaining = remaining.slice(cut);
   }
   return parts;
 }
@@ -318,7 +314,7 @@ function chunkTableRowCells(
     }
     const valueBudget = Math.max(64, maxChars - cell.header.length - 2);
     for (const part of splitLongCellValue(cell.value, valueBudget)) {
-      if (part.trim().length > 0) {
+      if (part.length > 0) {
         expanded.push({ column: cell.column, header: cell.header, value: part });
       }
     }

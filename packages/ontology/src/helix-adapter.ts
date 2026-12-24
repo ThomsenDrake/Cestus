@@ -77,6 +77,10 @@ import {
   helixEntityLabels
 } from "./helix-schema.js";
 import {
+  mergeTabularRowCellsLossless,
+  tabularRowChunkGroupKey
+} from "./knowledge-table.js";
+import {
   computePassageEmbeddingCacheKey,
   embedBatchValidated,
   validateEmbeddingProviderIdentity,
@@ -189,6 +193,7 @@ export interface HelixRebuildResult {
   readonly hiddenEvidenceIds: readonly string[];
   readonly embeddingModelId?: string;
   readonly embeddingDimensions?: number;
+  readonly embeddingMaxInputChars?: number;
 }
 
 export interface PlanHelixReplayInput {
@@ -645,15 +650,77 @@ export async function planHelixReplayFromLedger(
         }
       });
 
+      const multiChunkRowInfoByKey = new Map<
+        string,
+        {
+          readonly hasCredential: boolean;
+          readonly rowHubs: readonly ReturnType<typeof extractIdentifierHubsFromTableCells>[number][];
+        }
+      >();
+      let artifactHasReassembledCredential = false;
+      if (artifact !== undefined) {
+        const groupedChunks = new Map<
+          string,
+          {
+            readonly chunkIndex?: number | undefined;
+            readonly cells: readonly { readonly column: number; readonly header: string; readonly value: string }[];
+            readonly text: string;
+          }[]
+        >();
+        for (const passage of passages) {
+          const groupKey = tabularRowChunkGroupKey(passage.locator);
+          if (groupKey === undefined || !("cells" in passage.locator)) continue;
+          const list = groupedChunks.get(groupKey) ?? [];
+          list.push({
+            chunkIndex: passage.locator.chunkIndex,
+            cells: passage.locator.cells,
+            text: passage.text
+          });
+          groupedChunks.set(groupKey, list);
+        }
+        for (const [groupKey, chunks] of groupedChunks) {
+          const mergedCells = mergeTabularRowCellsLossless(chunks);
+          const reassembledLines = mergedCells.map((cell) => `${cell.header}: ${cell.value}`).join("\n");
+          const reassembledValues = mergedCells.map((cell) => cell.value).join(" ");
+          const hasCredential =
+            containsCredentialShapedEvidenceText(reassembledLines) ||
+            containsCredentialShapedEvidenceText(reassembledValues) ||
+            chunks.some((chunk) => containsCredentialShapedEvidenceText(chunk.text));
+          if (hasCredential) {
+            artifactHasReassembledCredential = true;
+            multiChunkRowInfoByKey.set(groupKey, { hasCredential: true, rowHubs: [] });
+            continue;
+          }
+          const combinedHubs = new Map<
+            string,
+            ReturnType<typeof extractIdentifierHubsFromTableCells>[number]
+          >();
+          for (const hub of extractIdentifierHubsFromTableCells(mergedCells)) {
+            if (!combinedHubs.has(hub.stableKey)) combinedHubs.set(hub.stableKey, hub);
+          }
+          for (const chunk of chunks) {
+            for (const hub of extractIdentifierHubsFromText(chunk.text)) {
+              if (!combinedHubs.has(hub.stableKey)) combinedHubs.set(hub.stableKey, hub);
+            }
+          }
+          multiChunkRowInfoByKey.set(groupKey, {
+            hasCredential: false,
+            rowHubs: [...combinedHubs.values()]
+          });
+        }
+      }
+
       const artifactSafeForHubs =
         artifact !== undefined &&
         !hubExcludedEvidenceIds.has(evidenceId) &&
+        !artifactHasReassembledCredential &&
         !containsCredentialShapedEvidenceText(artifact.text);
       const artifactSafeForEmbedding =
         isLatestExtraction &&
         embeddingProvider !== undefined &&
         embeddingRestrictions !== undefined &&
         artifact !== undefined &&
+        !artifactHasReassembledCredential &&
         !embeddingRestrictions.restrictedEvidenceIds.has(evidenceId) &&
         !embeddingRestrictions.restrictedSourceContentHashes.has(contentHash) &&
         !containsCredentialShapedEvidenceText(artifact.text) &&
@@ -703,7 +770,10 @@ export async function planHelixReplayFromLedger(
               dimensions: embeddingProvider.dimensions,
               extractionContentHash: extraction.event.payload.outputHash,
               passageIndex,
-              text: passage.text
+              text: passage.text,
+              ...(embeddingProvider.maxInputChars === undefined
+                ? {}
+                : { maxInputChars: embeddingProvider.maxInputChars })
             }),
             text: passage.text
           });
@@ -724,15 +794,22 @@ export async function planHelixReplayFromLedger(
               ? passage.locator.cells
               : undefined;
           const isTabularRow = tabularCells !== undefined;
+          const tabularMetrics =
+            tabularCells !== undefined ? extractStructuredMetricsFromTableCells(tabularCells) : [];
           const tableHubs = tabularCells !== undefined ? extractIdentifierHubsFromTableCells(tabularCells) : [];
           const textHubs = extractIdentifierHubsFromText(passage.text);
           const mergedHubs = new Map<string, (typeof tableHubs)[number]>();
           for (const hub of [...tableHubs, ...textHubs]) {
             if (!mergedHubs.has(hub.stableKey)) mergedHubs.set(hub.stableKey, hub);
           }
+          const groupKey = tabularRowChunkGroupKey(passage.locator);
+          const rowInfo = groupKey === undefined ? undefined : multiChunkRowInfoByKey.get(groupKey);
+          if (rowInfo !== undefined && !rowInfo.hasCredential && tabularMetrics.length > 0) {
+            for (const hub of rowInfo.rowHubs) {
+              if (!mergedHubs.has(hub.stableKey)) mergedHubs.set(hub.stableKey, hub);
+            }
+          }
           if (mergedHubs.size > 0) {
-            const tabularMetrics =
-              tabularCells !== undefined ? extractStructuredMetricsFromTableCells(tabularCells) : [];
             const firstNumeric = tabularMetrics.find((metric) => metric.kind === "numeric");
             const firstDate = tabularMetrics.find((metric) => metric.kind === "date");
             const passageEdgeProps: Record<string, ScalarPropertyValue> = {
@@ -1209,7 +1286,10 @@ export async function planHelixReplayFromLedger(
         ? {}
         : {
             embeddingModelId: embeddingProvider.modelId,
-            embeddingDimensions: embeddingProvider.dimensions
+            embeddingDimensions: embeddingProvider.dimensions,
+            ...(embeddingProvider.maxInputChars === undefined
+              ? {}
+              : { embeddingMaxInputChars: embeddingProvider.maxInputChars })
           })
     }
   });
@@ -1302,6 +1382,7 @@ async function applyLedgerToHelix(input: SyncHelixInput): Promise<HelixSyncResul
     if (current.revision > 0 && input.embeddingProvider !== undefined && marker?.[0] !== undefined) {
       const storedModelId = stringProp(marker[0].properties.embeddingModelId);
       const storedDimensions = numberProp(marker[0].properties.embeddingDimensions);
+      const storedMaxInputChars = numberProp(marker[0].properties.embeddingMaxInputChars);
       if (storedModelId === undefined || storedDimensions === undefined) {
         throw new HelixAppendOnlyError(
           "Helix embedding activation on an existing projection requires an explicit ledger rebuild."
@@ -1309,9 +1390,12 @@ async function applyLedgerToHelix(input: SyncHelixInput): Promise<HelixSyncResul
       }
       if (
         storedModelId !== input.embeddingProvider.modelId ||
-        storedDimensions !== input.embeddingProvider.dimensions
+        storedDimensions !== input.embeddingProvider.dimensions ||
+        storedMaxInputChars !== input.embeddingProvider.maxInputChars
       ) {
-        throw new HelixAppendOnlyError("Helix embedding model or dimensions changed; run an explicit ledger rebuild.");
+        throw new HelixAppendOnlyError(
+          "Helix embedding model, dimensions, or input truncation limit changed; run an explicit ledger rebuild."
+        );
       }
     }
   }
@@ -2023,7 +2107,10 @@ async function rebuildProjection(input: HelixReplayInput): Promise<HelixRebuildR
       ? {}
       : {
           embeddingModelId: input.embeddingProvider.modelId,
-          embeddingDimensions: input.embeddingProvider.dimensions
+          embeddingDimensions: input.embeddingProvider.dimensions,
+          ...(input.embeddingProvider.maxInputChars === undefined
+            ? {}
+            : { embeddingMaxInputChars: input.embeddingProvider.maxInputChars })
         })
   });
 }
@@ -2234,6 +2321,18 @@ async function evictRestrictedEmbeddingCacheEntries(
             text: passage.text
           })
         );
+        if (provider.maxInputChars !== undefined) {
+          keysToEvict.add(
+            computePassageEmbeddingCacheKey({
+              modelId: provider.modelId,
+              dimensions: provider.dimensions,
+              extractionContentHash: event.payload.outputHash,
+              passageIndex,
+              text: passage.text,
+              maxInputChars: provider.maxInputChars
+            })
+          );
+        }
       }
     } catch {
       continue;

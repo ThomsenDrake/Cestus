@@ -67,6 +67,7 @@ export interface InvestigativeReadSnapshot {
   readonly hasIdentifierHubs: boolean;
   readonly embeddingModelId?: string;
   readonly embeddingDimensions?: number;
+  readonly embeddingMaxInputChars?: number;
   readonly events: readonly KnowledgeEvent[];
   readonly head: LedgerWatermarkView;
   readonly projectionHead: LedgerWatermarkView;
@@ -299,6 +300,13 @@ export async function beginInvestigativeReadSnapshot(
     rawEmbeddingDimensions > 0
       ? rawEmbeddingDimensions
       : undefined;
+  const rawEmbeddingMaxInputChars = markers[0]!.properties.embeddingMaxInputChars;
+  const embeddingMaxInputChars =
+    typeof rawEmbeddingMaxInputChars === "number" &&
+    Number.isSafeInteger(rawEmbeddingMaxInputChars) &&
+    rawEmbeddingMaxInputChars > 0
+      ? rawEmbeddingMaxInputChars
+      : undefined;
   const graph = scopedGraph(
     scope.databaseName,
     events,
@@ -314,6 +322,7 @@ export async function beginInvestigativeReadSnapshot(
     hasIdentifierHubs,
     ...(embeddingModelId === undefined ? {} : { embeddingModelId }),
     ...(embeddingDimensions === undefined ? {} : { embeddingDimensions }),
+    ...(embeddingMaxInputChars === undefined ? {} : { embeddingMaxInputChars }),
     events,
     head,
     projectionHead,
@@ -883,7 +892,8 @@ export async function searchInvestigativePassagesBatch(
       validateEmbeddingProviderIdentity(scope.embeddingProvider);
       const embeddingIdentityMatches =
         snapshot.embeddingModelId === scope.embeddingProvider.modelId &&
-        snapshot.embeddingDimensions === scope.embeddingProvider.dimensions;
+        snapshot.embeddingDimensions === scope.embeddingProvider.dimensions &&
+        snapshot.embeddingMaxInputChars === scope.embeddingProvider.maxInputChars;
       if (embeddingIdentityMatches) {
         const distinctTexts = [...new Set(planned.map((entry) => entry.query.text))];
         try {

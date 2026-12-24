@@ -113,3 +113,56 @@ it("maps an extracted workbook through the workspace knowledge service", async (
   });
   expect((await service.read(actor)).tableSourceChanges).toHaveLength(2);
 });
+
+it("maps a split >1200-character string cell end-to-end across contiguous chunk citations", async () => {
+  const workspace = createFakeMountedWorkspace();
+  roots.push(workspace.rootDir);
+  const sourceRoot = join(workspace.rootDir, "split-table");
+  mkdirSync(sourceRoot);
+  const longDescription = Array.from({ length: 130 }, (_, i) => `Clause-${i} governs detention billing.`).join(" ");
+  expect(longDescription.length).toBeGreaterThan(1_500);
+  const workbook = Buffer.from(zipSync({
+    "xl/workbook.xml": strToU8(`<?xml version="1.0"?><workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Contracts" sheetId="1" r:id="rId1"/></sheets></workbook>`),
+    "xl/_rels/workbook.xml.rels": strToU8(`<?xml version="1.0"?><Relationships><Relationship Id="rId1" Type="worksheet" Target="worksheets/sheet1.xml"/></Relationships>`),
+    "xl/worksheets/sheet1.xml": strToU8(
+      `<?xml version="1.0"?><worksheet><sheetData>` +
+      `<row r="1"><c r="A1" t="inlineStr"><is><t>id</t></is></c><c r="B1" t="inlineStr"><is><t>agency</t></is></c><c r="C1" t="inlineStr"><is><t>description</t></is></c></row>` +
+      `<row r="2"><c r="A2" t="inlineStr"><is><t>CTR-1</t></is></c><c r="B2" t="inlineStr"><is><t>Orange County</t></is></c><c r="C2" t="inlineStr"><is><t>${longDescription}</t></is></c></row>` +
+      `</sheetData></worksheet>`
+    )
+  }));
+  writeFileSync(join(sourceRoot, "contracts.xlsx"), workbook);
+  const runtime = createIngestionRuntime({ mountedWorkspace: workspace, actor });
+  await runtime.registerSource({ sourceCollectionId: "src_split", label: "Split Table", rootUri: `file://${sourceRoot}`, sourceRoot });
+  const batch = { sourceCollectionId: "src_split", scanBatchId: "scan_split", importBatchId: "imp_split" };
+  await runtime.dryRunScan(batch);
+  await runtime.approveRawImport({ ...batch, approvedBy: actor.id });
+  await runtime.importApproved(batch);
+  await runtime.runParseJobs({});
+  const completed = (await workspace.ledger.readAll()).find(event => event.type === "ingestion.parse.completed");
+  if (!completed || completed.type !== "ingestion.parse.completed") throw new Error("Expected completed parse job");
+
+  const service = createWorkspaceKnowledgeService(workspace);
+  const proposed = await service.execute({
+    action: "mapTable",
+    decisionId: "map_split_desc",
+    expectedRevision: (await workspace.ledger.readAll()).length,
+    sheet: "Contracts",
+    headerRow: 1,
+    keyColumns: [1],
+    evidenceId: completed.payload.evidenceId,
+    extractionId: completed.payload.parseJobId,
+    bindings: [
+      { column: 2, header: "agency", predicate: "name", kind: "entity", entityType: "organization", valueType: "string" },
+      { column: 3, header: "description", predicate: "description", kind: "fact", valueType: "string" }
+    ]
+  }, actor);
+  const descProposal = proposed.find(
+    event => event.type === "knowledge.proposed" && event.payload.predicate === "description"
+  );
+  expect(descProposal?.type).toBe("knowledge.proposed");
+  if (descProposal?.type === "knowledge.proposed") {
+    expect(descProposal.payload.value).toEqual({ type: "string", value: longDescription });
+    expect(descProposal.payload.evidence.length).toBeGreaterThan(1);
+  }
+});

@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { strToU8, zipSync } from "fflate";
 import { extractDocument, ExtractionFailure, MAX_TABLE_ROW_PASSAGE_CHARS } from "../src/extraction.js";
 import { syntheticPdf } from "./fixtures/synthetic-pdf.js";
+import { containsCredentialShapedEvidenceText } from "../../ontology/src/credential-text.js";
 import { diffTabularSnapshots, tabularSheetFromArtifact } from "../../ontology/src/knowledge-table.js";
 const base = { evidenceId: "ev_test", extractionId: "parse_test", sourceContentHash: `sha256:${"a".repeat(64)}` };
 describe("bounded actual local extraction", () => {
@@ -311,5 +312,90 @@ describe("bounded actual local extraction", () => {
     const diff = diffTabularSnapshots(beforeSheet, afterSheet, [1]);
     expect(diff.changed).toHaveLength(1);
     expect(diff.changed[0]!.cells).toEqual([{ column: 2, header: "status", before: "active", after: "renewed" }]);
+  });
+
+  it("reconstructs split cells losslessly across whitespace and hard-cut boundaries and detects boundary separator edits", async () => {
+    const prefix = "a".repeat(900);
+    const suffix = "b".repeat(500);
+    const withNewline = `${prefix}\n${suffix}`;
+    const withSpace = `${prefix} ${suffix}`;
+    const contiguous = "x".repeat(2_600);
+
+    const makeCsv = (note: string, token: string) =>
+      Buffer.from(`id,note,token\n1,"${note}",${token}\n`);
+
+    const artNewline = await extractDocument({ ...base, mediaType: "text/csv", sheetLabel: "lossless.csv", content: makeCsv(withNewline, contiguous) });
+    const artSpace = await extractDocument({ ...base, mediaType: "text/csv", sheetLabel: "lossless.csv", content: makeCsv(withSpace, contiguous) });
+
+    const sheetNewline = tabularSheetFromArtifact(artNewline, "lossless.csv", 1);
+    const sheetSpace = tabularSheetFromArtifact(artSpace, "lossless.csv", 1);
+    expect(sheetNewline.rows[0]!.cells.find((c) => c.header === "note")?.value).toBe(withNewline);
+    expect(sheetSpace.rows[0]!.cells.find((c) => c.header === "note")?.value).toBe(withSpace);
+    expect(sheetNewline.rows[0]!.cells.find((c) => c.header === "token")?.value).toBe(contiguous);
+
+    const wsDiff = diffTabularSnapshots(sheetNewline, sheetSpace, [1]);
+    expect(wsDiff.changed).toHaveLength(1);
+    expect(wsDiff.changed[0]!.cells).toEqual([
+      { column: 2, header: "note", before: withNewline, after: withSpace }
+    ]);
+
+    const legacyUnchunked = {
+      ...artNewline,
+      passages: [{
+        locator: {
+          kind: "csv" as const,
+          sheet: "lossless.csv",
+          headerRow: 1,
+          row: 2,
+          columnStart: 1,
+          columnEnd: 3,
+          headers: ["id", "note", "token"],
+          omittedColumns: [],
+          cells: [
+            { column: 1, header: "id", value: "1" },
+            { column: 2, header: "note", value: withNewline },
+            { column: 3, header: "token", value: contiguous }
+          ]
+        },
+        text: `id: 1\nnote: ${withNewline}\ntoken: ${contiguous}`
+      }]
+    };
+    const legacyDiff = diffTabularSnapshots(tabularSheetFromArtifact(legacyUnchunked, "lossless.csv", 1), sheetNewline, [1]);
+    expect(legacyDiff.changed).toEqual([]);
+  });
+
+  it("extracts wide 100-column workbooks without exceeding the 32 MiB artifact budget via repeated chunk headers", async () => {
+    const colCount = 100;
+    const rowCount = 2_350;
+    const headers = Array.from({ length: colCount }, (_, i) => `header_${String(i).padStart(3, "0")}`).join(",");
+    const dataRow = Array.from({ length: colCount }, (_, i) => `value_${String(i).padStart(14, "0")}`).join(",");
+    const content = Buffer.from(`${headers}\n${Array.from({ length: rowCount }, () => dataRow).join("\n")}\n`);
+    const result = await extractDocument({ ...base, mediaType: "text/csv", sheetLabel: "wide-export.csv", content });
+    expect(result.tableHeaders?.[0]?.headers).toHaveLength(colCount);
+    expect(result.passages.length).toBeGreaterThan(rowCount);
+    const firstChunk = result.passages[0]!.locator;
+    expect(firstChunk.kind === "csv" && "chunkCount" in firstChunk && firstChunk.headers === undefined).toBe(true);
+  });
+
+  it("never splits a credential-bearing row across chunks in a way that defeats credential screening", async () => {
+    const boundarySecret = `${"a".repeat(1_180)} Bearer fixture-authorization-value`;
+    const workbook = Buffer.from(zipSync({
+      "xl/workbook.xml": strToU8(`<?xml version="1.0"?><workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Secrets" sheetId="1" r:id="rId1"/></sheets></workbook>`),
+      "xl/_rels/workbook.xml.rels": strToU8(`<?xml version="1.0"?><Relationships><Relationship Id="rId1" Type="worksheet" Target="worksheets/sheet1.xml"/></Relationships>`),
+      "xl/worksheets/sheet1.xml": strToU8(
+        `<?xml version="1.0"?><worksheet><sheetData>` +
+        `<row r="1"><c r="A1" t="inlineStr"><is><t>id</t></is></c><c r="B1" t="inlineStr"><is><t>notes</t></is></c></row>` +
+        `<row r="2"><c r="A2" t="inlineStr"><is><t>1</t></is></c><c r="B2" t="inlineStr"><is><t>${boundarySecret}</t></is></c></row>` +
+        `</sheetData></worksheet>`
+      )
+    }));
+    const extracted = await extractDocument({
+      ...base,
+      mediaType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+      content: workbook
+    });
+    expect(extracted.passages).toHaveLength(1);
+    expect(containsCredentialShapedEvidenceText(extracted.text)).toBe(true);
+    expect(containsCredentialShapedEvidenceText(extracted.passages[0]!.text)).toBe(true);
   });
 });

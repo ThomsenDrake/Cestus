@@ -784,22 +784,30 @@ export class KnowledgeService {
           const schemaId = dto.schema?.schemaId ?? investigationVocabulary.schemaId;
           const cite = (row: TabularRow, column?: number) => {
             const snapshot = prior && before?.rows.includes(row) ? prior : current;
-            const target =
-              column !== undefined && row.chunks !== undefined
-                ? (row.chunks.find((chunk) => chunk.cells.some((cell) => cell.column === column)) ?? row)
-                : row;
-            if (target.text.length > 10_000) throw new TableMappingError("A mapped row exceeds the citation limit.");
-            return {
-              workspaceId: this.options.workspaceId,
-              evidenceId: snapshot.evidenceId,
-              sourceContentHash: snapshot.artifact.sourceContentHash as `sha256:${string}`,
-              extractionId: snapshot.artifact.extractionId,
-              extractionContentHash: snapshot.extractionContentHash,
-              locator: target.locator,
-              provenanceEventIds: [...snapshot.provenanceEventIds],
-              quote: target.text,
-              passageIndex: target.passageIndex
+            const buildCitation = (target: { readonly passageIndex: number; readonly text: string; readonly locator: TabularRow["locator"] }) => {
+              if (target.text.length > 10_000) throw new TableMappingError("A mapped row exceeds the citation limit.");
+              return {
+                workspaceId: this.options.workspaceId,
+                evidenceId: snapshot.evidenceId,
+                sourceContentHash: snapshot.artifact.sourceContentHash as `sha256:${string}`,
+                extractionId: snapshot.artifact.extractionId,
+                extractionContentHash: snapshot.extractionContentHash,
+                locator: target.locator,
+                provenanceEventIds: [...snapshot.provenanceEventIds],
+                quote: target.text,
+                passageIndex: target.passageIndex
+              };
             };
+            if (column !== undefined && row.chunks !== undefined) {
+              const matching = row.chunks.filter((chunk) => chunk.cells.some((cell) => cell.column === column));
+              if (matching.length > 1) {
+                return matching.map((chunk) => buildCitation(chunk));
+              }
+              if (matching.length === 1) {
+                return buildCitation(matching[0]!);
+              }
+            }
+            return buildCitation(row);
           };
           const planned = planTableMappingProposals({
             decisionId: command.decisionId, workspaceId: this.options.workspaceId, schemaId,
@@ -883,12 +891,17 @@ export class KnowledgeService {
     const passages = await this.validateCitationAuthority(proposal, actor, snapshot);
     const grounded = (value: KnowledgeValue) => {
       if (value.type === "entity") return;
-      if (!proposal.evidence.some(({ quote, startUtf16 }, index) =>
+      if (proposal.evidence.some(({ quote, startUtf16 }, index) =>
         (value.type !== "date" || !value.normalization || value.normalization.citationIndex === index) &&
-        matchGroundedValue(value, quote, usDateOrder, passages[index] ?? undefined, startUtf16) !== undefined))
-        throw new KnowledgeCommandError(
-          "Proposed value is not grounded in its source quotation.",
-        );
+        matchGroundedValue(value, quote, usDateOrder, passages[index] ?? undefined, startUtf16) !== undefined)) {
+        return;
+      }
+      if (value.type === "string" && isGroundedInContiguousTableCellChunks(value, proposal.evidence, passages, usDateOrder)) {
+        return;
+      }
+      throw new KnowledgeCommandError(
+        "Proposed value is not grounded in its source quotation.",
+      );
     };
     grounded(proposal.value);
     for (const attribute of proposal.attributes ?? [])
@@ -1068,6 +1081,89 @@ function assertTableMapping(sheet: TabularSheet, bindings: readonly TableBinding
   for (const column of keyColumns) {
     if (column < sheet.columnStart || column > sheet.columnEnd) throw new TableMappingError("A row key is outside the stored sheet.");
   }
+}
+
+function isGroundedInContiguousTableCellChunks(
+  value: Extract<KnowledgeValue, { type: "string" }>,
+  citations: readonly KnowledgeCitation[],
+  passages: readonly (void | string)[],
+  usDateOrder: boolean
+): boolean {
+  if (citations.length < 2) return false;
+  const first = citations[0]!;
+  const firstLoc = first.locator;
+  if (
+    (firstLoc.kind !== "csv" && firstLoc.kind !== "xlsx") ||
+    !("headerRow" in firstLoc) ||
+    firstLoc.chunkIndex === undefined ||
+    firstLoc.chunkCount === undefined ||
+    firstLoc.chunkCount <= 1
+  ) {
+    return false;
+  }
+  const candidateColumns = new Set(firstLoc.cells.map((cell) => cell.column));
+  if (candidateColumns.size === 0) return false;
+  for (let index = 0; index < citations.length; index += 1) {
+    const citation = citations[index]!;
+    const loc = citation.locator;
+    const resolvedPassage = passages[index];
+    if (
+      citation.evidenceId !== first.evidenceId ||
+      citation.extractionId !== first.extractionId ||
+      citation.extractionContentHash !== first.extractionContentHash ||
+      loc.kind !== firstLoc.kind ||
+      !("headerRow" in loc) ||
+      loc.sheet !== firstLoc.sheet ||
+      loc.headerRow !== firstLoc.headerRow ||
+      loc.row !== firstLoc.row ||
+      loc.chunkCount !== firstLoc.chunkCount ||
+      loc.chunkIndex !== firstLoc.chunkIndex + index
+    ) {
+      return false;
+    }
+    if (resolvedPassage !== undefined && !resolvedPassage.includes(citation.quote)) {
+      return false;
+    }
+    const colsInChunk = new Set(loc.cells.map((cell) => cell.column));
+    for (const col of [...candidateColumns]) {
+      if (!colsInChunk.has(col)) candidateColumns.delete(col);
+    }
+    if (candidateColumns.size === 0) return false;
+  }
+  for (const column of candidateColumns) {
+    const parts: string[] = [];
+    let valid = true;
+    for (let index = 0; index < citations.length; index += 1) {
+      const citation = citations[index]!;
+      const loc = citation.locator;
+      if ((loc.kind !== "csv" && loc.kind !== "xlsx") || !("cells" in loc)) {
+        valid = false;
+        break;
+      }
+      const matchingCells = loc.cells.filter((cell) => cell.column === column);
+      if (matchingCells.length === 0) {
+        valid = false;
+        break;
+      }
+      for (const cell of matchingCells) {
+        const line = `${cell.header}: ${cell.value}`;
+        const resolvedPassage = passages[index];
+        if (!citation.quote.includes(line) || (resolvedPassage !== undefined && !resolvedPassage.includes(line))) {
+          valid = false;
+          break;
+        }
+        parts.push(cell.value);
+      }
+      if (!valid) break;
+    }
+    if (valid) {
+      const combined = parts.join("");
+      if (matchGroundedValue(value, combined, usDateOrder, combined) !== undefined) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 function pick<T extends object>(

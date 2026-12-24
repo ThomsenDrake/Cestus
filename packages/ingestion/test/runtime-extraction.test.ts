@@ -266,5 +266,35 @@ describe("queued local extraction through ingestion runtime", () => {
       skippedEvidenceIds: ["ev_legacy_xlsx", "ev_octet_xlsx", "ev_quarantined_xlsx"],
       eventIds: []
     });
+
+    const corruptBlob = await workspace.blobStore.put(Buffer.from("not-a-valid-xlsx-file"));
+    await seedEvidence(
+      "ev_a_corrupt_xlsx",
+      "corrupt.xlsx",
+      corruptBlob.contentHash,
+      "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+      corruptBlob.sizeBytes
+    );
+    const third = await runtime.reparseWorkbooks({ sourceCollectionId: "src_wb" });
+    expect(third.ok).toBe(true);
+    const afterCorrupt = buildIngestionProjection(await workspace.ledger.readAll());
+    const failedCorruptJob = [...afterCorrupt.parseJobs.values()].find(
+      (job) => job.evidenceId === "ev_a_corrupt_xlsx" && job.parser.version === "1.4.0"
+    );
+    expect(failedCorruptJob).toMatchObject({ state: "failed", retryable: false });
+
+    const laterGoodBlob = await workspace.blobStore.put(makeWorkbook("Volusia County", 45740));
+    await seedEvidence(
+      "ev_z_later_xlsx",
+      "later.xlsx",
+      laterGoodBlob.contentHash,
+      "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+      laterGoodBlob.sizeBytes
+    );
+    const fourth = await runtime.reparseWorkbooks({ sourceCollectionId: "src_wb" });
+    expect(fourth.ok).toBe(true);
+    if (!fourth.ok) throw new Error("Expected rerun after non-retryable failure to succeed");
+    expect(fourth.upgradedEvidenceIds).toEqual(["ev_z_later_xlsx"]);
+    expect(fourth.skippedEvidenceIds).toContain("ev_a_corrupt_xlsx");
   });
 });

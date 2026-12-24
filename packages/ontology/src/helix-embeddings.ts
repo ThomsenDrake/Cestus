@@ -25,9 +25,12 @@ export class HelixEmbeddingError extends Error {
   }
 }
 
+export const EMBEDDING_INPUT_POLICY_VERSION = "trunc-v1";
+
 export interface LocalEmbeddingProvider {
   readonly modelId: string;
   readonly dimensions: number;
+  readonly maxInputChars?: number;
   embedBatch(texts: readonly string[]): Promise<readonly Float32Array[]>;
 }
 
@@ -47,6 +50,7 @@ export interface PassageEmbeddingCacheKeyInput {
   readonly extractionContentHash: string;
   readonly passageIndex: number;
   readonly text: string;
+  readonly maxInputChars?: number;
 }
 
 export interface EmbeddingCacheStats {
@@ -620,6 +624,18 @@ export function computePassageEmbeddingCacheKey(input: PassageEmbeddingCacheKeyI
       "invalid_embedding_config",
       "Embedding cache key requires a non-negative safe integer passageIndex."
     );
+  }
+  if (input.maxInputChars !== undefined) {
+    const effectiveText = truncateEmbeddingInputText(input.text, input.maxInputChars);
+    const normalizedEffectiveTextHash = createHash("sha256")
+      .update(normalizePassageTextForEmbeddingCache(effectiveText), "utf8")
+      .digest("hex");
+    return createHash("sha256")
+      .update(
+        `${input.modelId.trim()}:${input.dimensions}:${EMBEDDING_INPUT_POLICY_VERSION}:${input.maxInputChars}:${input.extractionContentHash}:${input.passageIndex}:${normalizedEffectiveTextHash}`,
+        "utf8"
+      )
+      .digest("hex");
   }
   const normalizedPassageTextHash = createHash("sha256")
     .update(normalizePassageTextForEmbeddingCache(input.text), "utf8")

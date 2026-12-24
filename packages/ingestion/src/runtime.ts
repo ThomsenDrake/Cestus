@@ -610,7 +610,11 @@ export function createIngestionRuntime(input: CreateIngestionRuntimeInput) {
                 evidenceId: evidence.evidenceId,
                 parser: localExtractorIdentity
               });
-            } else if (existingUpgrade.state === "succeeded") {
+            } else if (
+              existingUpgrade.state === "succeeded" ||
+              existingUpgrade.state === "running" ||
+              (existingUpgrade.state === "failed" && !existingUpgrade.retryable)
+            ) {
               skippedEvidenceIds.push(evidence.evidenceId);
               continue;
             }

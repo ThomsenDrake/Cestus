@@ -86,6 +86,34 @@ export const TABULAR_COMPARISON_MAX_INDEXED_ROWS = 100_000;
 
 export class TableMappingError extends Error {}
 
+export function tabularRowChunkGroupKey(locator: EvidenceLocator): string | undefined {
+  if ((locator.kind !== "csv" && locator.kind !== "xlsx") || !("headerRow" in locator)) {
+    return undefined;
+  }
+  if (locator.chunkCount === undefined || locator.chunkCount <= 1) {
+    return undefined;
+  }
+  return `${locator.kind}\0${locator.sheet}\0${locator.headerRow}\0${locator.row}`;
+}
+
+export function mergeTabularRowCellsLossless(
+  chunks: readonly { readonly chunkIndex?: number | undefined; readonly cells: readonly TableCell[] }[]
+): readonly TableCell[] {
+  const ordered = [...chunks].sort((left, right) => (left.chunkIndex ?? 0) - (right.chunkIndex ?? 0));
+  const merged = new Map<number, { column: number; header: string; value: string }>();
+  for (const chunk of ordered) {
+    for (const cell of chunk.cells) {
+      const prior = merged.get(cell.column);
+      if (prior !== undefined) {
+        prior.value = `${prior.value}${cell.value}`;
+      } else {
+        merged.set(cell.column, { column: cell.column, header: cell.header, value: cell.value });
+      }
+    }
+  }
+  return [...merged.values()].sort((left, right) => left.column - right.column);
+}
+
 export function tabularSheetFromArtifact(artifact: ExtractionArtifact, sheet: string, headerRow: number): TabularSheet {
   const rows: TabularRow[] = [];
   const rowIndexByNumber = new Map<number, number>();
@@ -97,30 +125,34 @@ export function tabularSheetFromArtifact(artifact: ExtractionArtifact, sheet: st
     const locator = passage.locator;
     if (locator.kind !== "csv" && locator.kind !== "xlsx") return;
     if (!("headerRow" in locator) || locator.sheet !== sheet || locator.headerRow !== headerRow) return;
+    const locatorHeaders = locator.headers;
     if (headers === undefined) {
-      headers = locator.headers;
+      if (locatorHeaders === undefined) {
+        throw new TableMappingError("Stored extraction has no verified header for that sheet.");
+      }
+      headers = locatorHeaders;
       columnStart = locator.columnStart;
       columnEnd = locator.columnEnd;
-    } else if (!sameHeaders(headers, locator.headers) || columnStart !== locator.columnStart || columnEnd !== locator.columnEnd) {
+    } else if (
+      (locatorHeaders !== undefined && !sameHeaders(headers, locatorHeaders)) ||
+      columnStart !== locator.columnStart ||
+      columnEnd !== locator.columnEnd
+    ) {
       throw new TableMappingError("Stored table rows do not share one header.");
     }
     const existingIndex = rowIndexByNumber.get(locator.row);
     if (existingIndex !== undefined && locator.chunkCount !== undefined && locator.chunkCount > 1) {
       const existing = rows[existingIndex]!;
-      const mergedCells = existing.cells.map((cell) => ({ ...cell }));
-      for (const cell of locator.cells) {
-        const prior = mergedCells.find((candidate) => candidate.column === cell.column);
-        if (prior !== undefined) {
-          prior.value = `${prior.value} ${cell.value}`;
-        } else {
-          mergedCells.push({ ...cell });
-        }
-      }
-      mergedCells.sort((left, right) => left.column - right.column);
       const priorChunks: TabularRowChunk[] = existing.chunks
         ? [...existing.chunks]
         : [{ passageIndex: existing.passageIndex, text: existing.text, cells: existing.cells, locator: existing.locator }];
       priorChunks.push({ passageIndex, text: passage.text, cells: locator.cells, locator });
+      const mergedCells = mergeTabularRowCellsLossless(
+        priorChunks.map((chunk) => ({
+          chunkIndex: "chunkIndex" in chunk.locator ? chunk.locator.chunkIndex : undefined,
+          cells: chunk.cells
+        }))
+      );
       rows[existingIndex] = {
         row: existing.row,
         passageIndex: existing.passageIndex,
@@ -274,7 +306,7 @@ export function planTableMappingProposals(input: {
   readonly schemaId: string;
   readonly mapping: TableMapping;
   readonly diff: TableDiff;
-  readonly cite: (row: TabularRow, column?: number) => KnowledgeCitation;
+  readonly cite: (row: TabularRow, column?: number) => KnowledgeCitation | readonly KnowledgeCitation[];
   readonly usDateOrder?: boolean;
   readonly rowStart?: number;
   readonly rowEnd?: number;
@@ -306,7 +338,7 @@ export function planTableMappingProposals(input: {
 }
 
 function proposalFor(
-  input: { decisionId: string; workspaceId: string; schemaId: string; usDateOrder?: boolean; cite: (row: TabularRow, column?: number) => KnowledgeCitation },
+  input: { decisionId: string; workspaceId: string; schemaId: string; usDateOrder?: boolean; cite: (row: TabularRow, column?: number) => KnowledgeCitation | readonly KnowledgeCitation[] },
   change: string,
   key: string,
   row: TabularRow,
@@ -314,13 +346,15 @@ function proposalFor(
   mentionId: string
 ): KnowledgeProposal {
   const value = knowledgeValue(binding, cellValue(row, binding.column), input.usDateOrder === true);
+  const cited = input.cite(row, binding.column);
+  const evidence = Array.isArray(cited) ? [...cited] : [cited];
   const proposal: KnowledgeProposal = {
     assertionId: deterministicId("as_", [input.decisionId, change, key, String(binding.column), binding.predicate]),
     workspaceId: input.workspaceId,
     kind: binding.kind,
     predicate: binding.predicate,
     value,
-    evidence: [input.cite(row, binding.column)],
+    evidence,
     schemaId: input.schemaId,
     provenance: { kind: "manual" }
   };
