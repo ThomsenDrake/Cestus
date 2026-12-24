@@ -1,4 +1,6 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
+import { execFileSync } from "node:child_process";
 import { describe, expect, it, vi } from "vitest";
 import { extractionArtifactSchema, mistralOcrEndpoint } from "../../ontology/src/extraction-contracts.js";
 import {
@@ -6,10 +8,15 @@ import {
   buildMistralOcrRequestBody,
   composeMistralOcrArtifact,
   createMistralOcrHttpTransport,
+  createPopplerPdfPageRenderer,
+  imageBytesMatch,
+  mistralOcrLimits,
   MistralOcrResponseError,
   planOcrWindows,
+  validateMistralOcrPageImageResponse,
   validateMistralOcrResponse
 } from "../src/mistral-ocr.js";
+import { syntheticPdf } from "./fixtures/synthetic-pdf.js";
 
 const recorded = JSON.parse(readFileSync(new URL("./fixtures/mistral-ocr-page.json", import.meta.url), "utf8")) as unknown;
 const unannotated = {
@@ -39,16 +46,26 @@ const unannotated = {
 const region = "Mistral processes this file in the European Union under the operator's published retention schedule.";
 
 describe("Mistral OCR contract", () => {
-  it("plans 50-page windows and admits a PDF past the local 32 MiB and 500-page caps", () => {
+  it("plans 50-page windows for <=50 MB PDFs and single-page image windows for >50 MB PDFs up to 200 MiB", () => {
     expect(planOcrWindows(120)).toEqual([
       { firstPage: 0, lastPage: 49 },
       { firstPage: 50, lastPage: 99 },
       { firstPage: 100, lastPage: 119 }
     ]);
-    expect(assessOcrAdmission({ byteLength: 32 * 1024 * 1024 + 1, pageCount: 600, mediaType: "application/pdf" })).toMatchObject({ ok: true, windows: expect.any(Array) });
-    expect(assessOcrAdmission({ byteLength: 50_000_001, pageCount: 1, mediaType: "application/pdf" })).toEqual({ ok: false, reason: "limit" });
+    expect(assessOcrAdmission({ byteLength: 32 * 1024 * 1024 + 1, pageCount: 600, mediaType: "application/pdf" })).toMatchObject({
+      ok: true,
+      transportMode: "pdf-document",
+      windows: expect.any(Array)
+    });
+    expect(assessOcrAdmission({ byteLength: 50_000_001, pageCount: 3, mediaType: "application/pdf" })).toEqual({
+      ok: true,
+      mediaType: "application/pdf",
+      transportMode: "pdf-page-images",
+      windows: [{ firstPage: 0, lastPage: 0 }, { firstPage: 1, lastPage: 1 }, { firstPage: 2, lastPage: 2 }]
+    });
+    expect(assessOcrAdmission({ byteLength: mistralOcrLimits.maxFallbackPdfBytes + 1, pageCount: 1, mediaType: "application/pdf" })).toEqual({ ok: false, reason: "limit" });
     expect(assessOcrAdmission({ byteLength: 20_000_001, pageCount: 1, mediaType: "image/png" })).toEqual({ ok: false, reason: "limit" });
-    expect(assessOcrAdmission({ byteLength: 20_000_000, pageCount: 1, mediaType: "image/tiff" })).toMatchObject({ ok: true, mediaType: "image/tiff" });
+    expect(assessOcrAdmission({ byteLength: 20_000_000, pageCount: 1, mediaType: "image/tiff" })).toMatchObject({ ok: true, mediaType: "image/tiff", transportMode: "image" });
     expect(assessOcrAdmission({ byteLength: 100, pageCount: 1, mediaType: "image/gif" })).toEqual({ ok: false, reason: "media" });
     expect(assessOcrAdmission({ byteLength: 100, pageCount: 1_001, mediaType: "application/pdf" })).toEqual({ ok: false, reason: "limit" });
     expect(region).not.toMatch(/api[_-]?key|bearer|token|secret/i);
@@ -191,5 +208,88 @@ describe("Mistral OCR contract", () => {
     const fetchImpl = vi.fn(async () => new Response(raw, { status: 200, headers: { "content-type": "application/json" } }));
     const transport = createMistralOcrHttpTransport({ MISTRAL_API_KEY: key }, fetchImpl as typeof fetch);
     await expect(transport.recognize({ mediaType: "image/png", bytes: Buffer.from([0x89, 0x50, 0x4e, 0x47]) })).rejects.toThrow("ocr-provider");
+  });
+
+  it("remaps single-page image OCR responses to their target PDF page index", () => {
+    const remapped = validateMistralOcrPageImageResponse(recorded, 4);
+    expect(remapped.pages).toHaveLength(1);
+    expect(remapped.pages[0]?.index).toBe(4);
+    expect(() => validateMistralOcrPageImageResponse(recorded, -1)).toThrow(MistralOcrResponseError);
+    expect(() => validateMistralOcrPageImageResponse(recorded, mistralOcrLimits.maxPages)).toThrow(MistralOcrResponseError);
+    expect(() => validateMistralOcrPageImageResponse(unannotated, 1)).toThrow(MistralOcrResponseError);
+  });
+
+  it("steps down pdftoppm DPI to stay within maxImageBytes and cleans up temporary files", async () => {
+    const fakeJpegHeader = Buffer.from([0xff, 0xd8, 0xff, 0xe0]);
+    const calls: readonly string[][] = [];
+    const observedTempDirs = new Set<string>();
+    const observedImagePaths: string[] = [];
+    const renderer = await createPopplerPdfPageRenderer(syntheticPdf(["Page one", "Page two"]), {
+      maxImageBytes: 128,
+      runPdftoppm: async (args) => {
+        (calls as string[][]).push([...args]);
+        const prefix = args.at(-1)!;
+        const imagePath = `${prefix}.jpg`;
+        observedTempDirs.add(dirname(prefix));
+        observedImagePaths.push(imagePath);
+        const dpi = Number(args[args.indexOf("-r") + 1]);
+        const size = dpi >= 150 ? 256 : 64;
+        const data = Buffer.alloc(size, 0x41);
+        fakeJpegHeader.copy(data);
+        writeFileSync(imagePath, data);
+      }
+    });
+    try {
+      const rendered = await renderer.renderPage(1);
+      expect(rendered.mediaType).toBe("image/jpeg");
+      expect(rendered.bytes.length).toBe(64);
+      expect(imageBytesMatch("image/jpeg", rendered.bytes)).toBe(true);
+      expect(calls.map((args) => args[args.indexOf("-r") + 1])).toEqual(["200", "150", "100"]);
+      expect(calls[0]).toContain("-f");
+      expect(calls[0]?.[calls[0].indexOf("-f") + 1]).toBe("2");
+      expect(observedImagePaths.every((path) => !existsSync(path))).toBe(true);
+    } finally {
+      await renderer.close();
+    }
+    expect([...observedTempDirs].every((dir) => !existsSync(dir))).toBe(true);
+  });
+
+  it("fails closed with limit when even lowest-DPI rendered JPEG exceeds maxImageBytes", async () => {
+    const fakeJpegHeader = Buffer.from([0xff, 0xd8, 0xff, 0xe0]);
+    const renderer = await createPopplerPdfPageRenderer(syntheticPdf(["Huge page"]), {
+      maxImageBytes: 16,
+      runPdftoppm: async (args) => {
+        const prefix = args.at(-1)!;
+        const data = Buffer.alloc(64, 0x42);
+        fakeJpegHeader.copy(data);
+        writeFileSync(`${prefix}.jpg`, data);
+      }
+    });
+    try {
+      await expect(renderer.renderPage(0)).rejects.toThrow("limit");
+    } finally {
+      await renderer.close();
+    }
+  });
+
+  it("renders real PDF pages via system pdftoppm when poppler-utils is installed", async () => {
+    let hasPdftoppm = false;
+    try {
+      execFileSync("pdftoppm", ["-v"], { stdio: "ignore" });
+      hasPdftoppm = true;
+    } catch {
+      hasPdftoppm = false;
+    }
+    if (!hasPdftoppm) return;
+    const renderer = await createPopplerPdfPageRenderer(syntheticPdf(["Page one", "Page two"]));
+    try {
+      const page2 = await renderer.renderPage(1);
+      expect(page2.mediaType).toBe("image/jpeg");
+      expect(page2.bytes.length).toBeGreaterThan(100);
+      expect(page2.bytes.length).toBeLessThanOrEqual(mistralOcrLimits.maxImageBytes);
+      expect(imageBytesMatch("image/jpeg", page2.bytes)).toBe(true);
+    } finally {
+      await renderer.close();
+    }
   });
 });

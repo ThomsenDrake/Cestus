@@ -3,9 +3,21 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { containsCredentialShapedEvidenceText } from "../../ontology/src/credential-text.js";
-import { extractionArtifactSchema, localExtractorIdentity, type ExtractedTableHeader, type ExtractionArtifact, type PdfCoverage } from "../../ontology/src/extraction-contracts.js";
+import {
+  extractionArtifactSchema,
+  localExtractorIdentity,
+  type ExtractedTableHeader,
+  type ExtractionArtifact,
+  type LocalOcrProvenance,
+  type PdfCoverage
+} from "../../ontology/src/extraction-contracts.js";
 import { isXlsxWorkbookBytes, xlsxMediaType } from "./media-type.js";
 import { isWorkspaceOcrMedia } from "./mistral-ocr.js";
+import {
+  LocalPdfOcrBudgetError,
+  runLocalPdfOcrFallback,
+  type LocalPdfOcrConfig
+} from "./pdf-local-ocr.js";
 import {
   excelSerialToIso,
   isDateColumnHeader,
@@ -15,12 +27,23 @@ import {
   type XlsxSheetGrid
 } from "./xlsx-workbook.js";
 
+export const localExtractionLimits = {
+  maxNonPdfInputBytes: 32 * 1024 * 1024,
+  maxPdfInputBytes: 200 * 1024 * 1024,
+  maxPdfPages: 500,
+  maxOutputChars: 8_000_000,
+  maxTablePassageBytes: 32 * 1024 * 1024,
+  maxPassages: 100_000
+} as const;
+
+export type PdfToolRunner = (tool: string, args: string[]) => Promise<{ stdout: string; stderr: string }>;
+
 export const extractionFailureMessages = {
   version: "The local extractor version has changed. Scan, approve, and import the source again to create a current extraction; previous citations remain preserved.",
   unsupported: "This format is not supported by the local extractor. Use UTF-8 text, CSV, a text-bearing PDF, or an .xlsx workbook.",
   ocrInvalid: "Mistral OCR response failed validation. No derivative was published.",
   ocrUncertain: "Mistral OCR stopped after a call that may have been processed. No automatic retry was sent.",
-  ocrLimit: "Mistral OCR was not sent. The file is outside the 50 MiB PDF cap, the 20 MiB image cap, or 1000 pages.",
+  ocrLimit: "Mistral OCR was not sent. The file is outside the 200 MiB PDF cap, the 20 MiB image cap, or 1000 pages.",
   ocrUnconfigured: "Mistral OCR was not sent because its environment variable is unset.",
   ocrWorkspaceApproval: "Mistral OCR is the workspace parse engine. Record the workspace approval, including the region and retention terms, before these bytes are sent.",
   ocrSupersedesLocal: "The workspace Mistral OCR engine parsed this file. The local parser was not used.",
@@ -29,7 +52,7 @@ export const extractionFailureMessages = {
   invalidCsv: "CSV is incomplete or malformed. Repair a copy and import it as a new source version.",
   invalidPdf: "PDF is corrupt, incomplete, or encrypted. Import a complete, readable copy as a new source version.",
   scan: "This PDF has a page without extractable text. Scanned-page OCR is not supported; no complete extraction was produced.",
-  limit: "Document exceeds local extraction limits (32 MiB input or table passages, 8 MiB text, 500 PDF pages, 100000 passages or spreadsheet rows).",
+  limit: "Document exceeds local extraction limits (32 MiB non-PDF input or table passages, 200 MiB PDF input, 8 MiB text, 500 PDF pages, 100000 passages or spreadsheet rows).",
   sheetLabel: "CSV extraction requires the source file label.",
   unavailable: "Local PDF tools are unavailable. Install Poppler pdfinfo and pdftotext, then retry.",
   interrupted: "Local extraction was interrupted. Retry explicitly; the original remains preserved.",
@@ -40,14 +63,33 @@ export const extractionFailureMessages = {
 export class ExtractionFailure extends Error {
   constructor(readonly code: keyof typeof extractionFailureMessages, readonly retryable = false) { super(extractionFailureMessages[code]); }
 }
-const maxOutput = 8_000_000;
-const maxTablePassageBytes = 32 * 1024 * 1024;
+const maxOutput = localExtractionLimits.maxOutputChars;
+const maxTablePassageBytes = localExtractionLimits.maxTablePassageBytes;
 export const MAX_TABLE_ROW_PASSAGE_CHARS = 1_200;
-export async function extractDocument(input: { evidenceId: string; extractionId: string; sourceContentHash: string; content: Buffer; mediaType: string; sheetLabel?: string; headerRow?: number }): Promise<ExtractionArtifact> {
-  if (input.content.length > 32 * 1024 * 1024) throw new ExtractionFailure("limit");
+export async function extractDocument(input: {
+  evidenceId: string;
+  extractionId: string;
+  sourceContentHash: string;
+  content: Buffer;
+  mediaType: string;
+  sheetLabel?: string;
+  headerRow?: number;
+  maxPdfInputBytes?: number;
+  localOcr?: LocalPdfOcrConfig;
+  runPdfTool?: PdfToolRunner;
+}): Promise<ExtractionArtifact> {
+  if (input.maxPdfInputBytes !== undefined && (!Number.isInteger(input.maxPdfInputBytes) || input.maxPdfInputBytes < 1)) {
+    throw new ExtractionFailure("limit");
+  }
+  const maxInputBytes = input.mediaType === "application/pdf"
+    ? (input.maxPdfInputBytes ?? localExtractionLimits.maxPdfInputBytes)
+    : localExtractionLimits.maxNonPdfInputBytes;
+  if (input.content.length > maxInputBytes) throw new ExtractionFailure("limit");
   let format: ExtractionArtifact["format"];
   let passages: ExtractionArtifact["passages"];
   let pdfCoverage: PdfCoverage | undefined;
+  let localOcr: LocalOcrProvenance | undefined;
+  let warnings: readonly string[] = [];
   let extractor: ExtractionArtifact["extractor"] = { ...localExtractorIdentity };
   let tablePassageBytes = 0;
   const countTableBytes = (value: ExtractionArtifact["passages"][number] | ExtractedTableHeader) => {
@@ -61,10 +103,15 @@ export async function extractDocument(input: { evidenceId: string; extractionId:
   };
   if (input.mediaType === "application/pdf") {
     format = "pdf";
-    const result = await extractPdf(input.content);
+    const result = await extractPdf(input.content, {
+      ...(input.localOcr === undefined ? {} : { localOcr: input.localOcr }),
+      ...(input.runPdfTool === undefined ? {} : { runPdfTool: input.runPdfTool })
+    });
     passages = result.passages;
     pdfCoverage = result.coverage;
-    extractor = { ...extractor, engine: "poppler-pdftotext", engineVersion: result.version };
+    localOcr = result.localOcr;
+    warnings = result.warnings;
+    extractor = { ...extractor, engine: result.engine, engineVersion: result.version };
   } else if (["text/plain", "text/csv", "application/csv"].includes(input.mediaType)) {
     const text = decodeText(input.content);
     format = input.mediaType === "text/plain" ? "text" : "csv";
@@ -86,9 +133,22 @@ export async function extractDocument(input: { evidenceId: string; extractionId:
     }
   } else throw new ExtractionFailure("unsupported");
   const text = passages.map((passage) => passage.text).join("\n\n");
-  if (text.length > maxOutput || passages.length > 100_000) throw new ExtractionFailure("limit");
+  if (text.length > maxOutput || passages.length > localExtractionLimits.maxPassages) throw new ExtractionFailure("limit");
   try {
-    return extractionArtifactSchema.parse({ schemaVersion: "evidence-extraction.v1", extractionId: input.extractionId, evidenceId: input.evidenceId, sourceContentHash: input.sourceContentHash, extractor, format, text, passages, ...(tableHeaders.length ? { tableHeaders } : {}), ...(pdfCoverage === undefined ? {} : { pdfCoverage }) });
+    return extractionArtifactSchema.parse({
+      schemaVersion: "evidence-extraction.v1",
+      extractionId: input.extractionId,
+      evidenceId: input.evidenceId,
+      sourceContentHash: input.sourceContentHash,
+      extractor,
+      format,
+      text,
+      passages,
+      ...(tableHeaders.length ? { tableHeaders } : {}),
+      ...(pdfCoverage === undefined ? {} : { pdfCoverage }),
+      ...(localOcr === undefined ? {} : { localOcr }),
+      ...(warnings.length ? { warnings: [...warnings] } : {})
+    });
   } catch (error) {
     if (error instanceof ExtractionFailure) throw error;
     if (error instanceof Error && error.name === "ZodError") throw new ExtractionFailure("limit");
@@ -102,13 +162,16 @@ function decodeText(content: Buffer): string {
   if (text.length > maxOutput) throw new ExtractionFailure("limit");
   return text;
 }
-function textPassages(text: string, page?: number): ExtractionArtifact["passages"] {
+function textPassages(text: string, page?: number, source?: "local-ocr"): ExtractionArtifact["passages"] {
   const passages: ExtractionArtifact["passages"] = [];
-  // Offsets refer to decoded original text (or that PDF page's extracted text), in UTF-16 code units.
   for (const match of text.matchAll(/[^\r\n]+(?:\r?\n(?!\r?\n)[^\r\n]+)*/g)) {
     if (!match[0].trim()) continue;
     const locator = { block: passages.length + 1, start: match.index, end: match.index + match[0].length };
-    passages.push({ locator: page === undefined ? { kind: "text", ...locator } : { kind: "pdf", page, ...locator }, text: match[0] });
+    passages.push({
+      locator: page === undefined ? { kind: "text", ...locator } : { kind: "pdf", page, ...locator },
+      text: match[0],
+      ...(source === undefined ? {} : { source })
+    });
   }
   return passages;
 }
@@ -356,7 +419,7 @@ function trimmedColumnCount(grid: CellGrid, row: number): number {
 }
 async function runTool(tool: string, args: string[]): Promise<{ stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
-    execFile(tool, args, { timeout: 30_000, maxBuffer: maxOutput, encoding: "utf8", env: { PATH: process.env.PATH, LC_ALL: "C" } }, (error, stdout, stderr) => {
+    execFile(tool, args, { timeout: 60_000, maxBuffer: maxOutput, encoding: "utf8", env: { PATH: process.env.PATH, LC_ALL: "C" } }, (error, stdout, stderr) => {
       if (error) {
         const code = (error as NodeJS.ErrnoException).code;
         reject(new ExtractionFailure(code === "ENOENT" ? "unavailable" : error.killed ? "timeout" : code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" ? "limit" : "invalidPdf", code === "ENOENT" || error.killed));
@@ -364,30 +427,83 @@ async function runTool(tool: string, args: string[]): Promise<{ stdout: string; 
     });
   });
 }
-async function extractPdf(content: Buffer): Promise<{ passages: ExtractionArtifact["passages"]; version: string; coverage: PdfCoverage }> {
+async function extractPdf(
+  content: Buffer,
+  options?: { readonly localOcr?: LocalPdfOcrConfig; readonly runPdfTool?: PdfToolRunner }
+): Promise<{
+  passages: ExtractionArtifact["passages"];
+  engine: string;
+  version: string;
+  coverage: PdfCoverage;
+  localOcr?: LocalOcrProvenance;
+  warnings: readonly string[];
+}> {
   if (!content.subarray(0, 8).toString("ascii").startsWith("%PDF-") || !/%%EOF\s*$/.test(content.subarray(-2048).toString("latin1"))) throw new ExtractionFailure("invalidPdf");
+  const tool = options?.runPdfTool ?? runTool;
   const directory = await mkdtemp(join(tmpdir(), "cestus-local-extraction-"));
   try {
     const path = join(directory, "original.pdf");
     await writeFile(path, content, { mode: 0o600, flag: "wx" });
-    const info = await runTool("pdfinfo", [path]);
+    const info = await tool("pdfinfo", [path]);
     const pageCount = Number(/^Pages:\s+(\d+)/m.exec(info.stdout)?.[1]);
     if (info.stderr.trim() || !Number.isInteger(pageCount) || pageCount < 1 || /^Encrypted:\s+yes/m.test(info.stdout)) throw new ExtractionFailure("invalidPdf");
-    if (pageCount > 500) throw new ExtractionFailure("limit");
-    const output = await runTool("pdftotext", ["-enc", "UTF-8", "-layout", path, "-"]);
+    if (pageCount > localExtractionLimits.maxPdfPages) throw new ExtractionFailure("limit");
+    const output = await tool("pdftotext", ["-enc", "UTF-8", "-layout", path, "-"]);
     if (output.stderr.trim()) throw new ExtractionFailure("invalidPdf");
     const pages = output.stdout.split("\f");
     if (pages.at(-1)?.trim() === "") pages.pop();
     if (pages.length !== pageCount) throw new ExtractionFailure("invalidPdf");
-    // No text is a coverage gap, not proof that a page is blank or scanned.
-    // Keep original page numbering while making the readable pages available.
     const pagePassages = pages.map((page, index) => textPassages(page, index + 1));
+    const zeroTextPages: number[] = [];
+    for (let index = 0; index < pagePassages.length; index += 1) {
+      if (pagePassages[index]!.length === 0) zeroTextPages.push(index + 1);
+    }
+    let localOcr: LocalOcrProvenance | undefined;
+    let warnings: readonly string[] = [];
+    if (zeroTextPages.length > 0) {
+      const embeddedChars = pagePassages.flat().map((passage) => passage.text).join("\n\n").length;
+      try {
+        const ocrResult = await runLocalPdfOcrFallback({
+          pdfPath: path,
+          zeroTextPages,
+          remainingCharBudget: Math.max(0, maxOutput - embeddedChars),
+          ...(options?.localOcr === undefined ? {} : { config: options.localOcr })
+        });
+        warnings = ocrResult.warnings;
+        for (const [pageNumber, ocrText] of ocrResult.pageTexts) {
+          pagePassages[pageNumber - 1] = textPassages(ocrText, pageNumber, "local-ocr");
+        }
+        if (ocrResult.available && ocrResult.attemptedPages.length > 0) {
+          const extractedPages = ocrResult.attemptedPages.filter((pageNumber) => pagePassages[pageNumber - 1]!.length > 0);
+          localOcr = {
+            engine: "tesseract",
+            engineVersion: ocrResult.tesseractVersion ?? "unknown",
+            language: ocrResult.language,
+            dpi: ocrResult.dpi,
+            psm: ocrResult.psm,
+            attemptedPages: [...ocrResult.attemptedPages],
+            extractedPages
+          };
+        }
+      } catch (error) {
+        if (error instanceof LocalPdfOcrBudgetError) throw new ExtractionFailure("limit");
+        throw error;
+      }
+    }
     const coverage: PdfCoverage = {
       status: pagePassages.some((passages) => passages.length === 0) ? "partial" : "complete",
       pages: pagePassages.map((passages, index) => ({ page: index + 1, status: passages.length === 0 ? "unextracted" : "text-extracted" }))
     };
-    const versionResult = await runTool("pdftotext", ["-v"]);
-    const version = /pdftotext version ([\w.-]+)/.exec(versionResult.stderr + versionResult.stdout)?.[1] ?? "unknown";
-    return { passages: pagePassages.flat(), version, coverage };
+    const versionResult = await tool("pdftotext", ["-v"]);
+    const popplerVersion = /pdftotext version ([\w.-]+)/.exec(versionResult.stderr + versionResult.stdout)?.[1] ?? "unknown";
+    const usedLocalOcr = localOcr !== undefined && localOcr.extractedPages.length > 0;
+    return {
+      passages: pagePassages.flat(),
+      engine: usedLocalOcr ? "poppler-pdftotext+tesseract" : "poppler-pdftotext",
+      version: usedLocalOcr ? `${popplerVersion}+${localOcr!.engineVersion}` : popplerVersion,
+      coverage,
+      ...(localOcr === undefined ? {} : { localOcr }),
+      warnings
+    };
   } finally { await rm(directory, { recursive: true, force: true }); }
 }

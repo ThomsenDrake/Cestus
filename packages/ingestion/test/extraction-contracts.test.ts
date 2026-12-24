@@ -35,4 +35,43 @@ describe("bounded workspace evidence and candidate contracts", () => {
     expect(extractionArtifactSchema.safeParse({ ...artifact, pdfCoverage: { status: "complete", pages: [{ page: 1, status: "text-extracted" }] } }).success).toBe(true);
   });
 
+  it("validates local OCR provenance and passage source metadata on PDF artifacts only", () => {
+    const pdfArtifact = {
+      schemaVersion: "evidence-extraction.v1",
+      extractionId: "parse_pdf_ocr",
+      evidenceId: "ev_one",
+      sourceContentHash: hash,
+      extractor: { name: "cestus-local-extraction", version: "1.3.0", engine: "poppler-pdftotext+tesseract", engineVersion: "25.03.0+5.3.4" },
+      format: "pdf",
+      text: "Scanned page text",
+      pdfCoverage: { status: "complete", pages: [{ page: 1, status: "text-extracted" }] },
+      localOcr: {
+        engine: "tesseract",
+        engineVersion: "5.3.4",
+        language: "eng",
+        dpi: 200,
+        psm: 6,
+        attemptedPages: [1],
+        extractedPages: [1]
+      },
+      warnings: ["Local OCR ran on 1 scanned page."],
+      passages: [{ locator: { kind: "pdf", page: 1, block: 1, start: 0, end: 17 }, text: "Scanned page text", source: "local-ocr" }]
+    };
+    expect(extractionArtifactSchema.safeParse(pdfArtifact).success).toBe(true);
+    expect(extractionArtifactSchema.safeParse({
+      ...pdfArtifact,
+      localOcr: { ...pdfArtifact.localOcr, extractedPages: [2] }
+    }).success).toBe(false);
+    expect(extractionArtifactSchema.safeParse({
+      ...pdfArtifact,
+      localOcr: { ...pdfArtifact.localOcr, attemptedPages: [1, 2] }
+    }).success).toBe(false);
+    expect(extractionArtifactSchema.safeParse({
+      ...pdfArtifact,
+      format: "text",
+      pdfCoverage: undefined,
+      passages: [{ locator: { kind: "text", block: 1, start: 0, end: 17 }, text: "Scanned page text", source: "local-ocr" }]
+    }).success).toBe(false);
+  });
+
 });

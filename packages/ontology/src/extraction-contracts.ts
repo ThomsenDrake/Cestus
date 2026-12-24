@@ -121,6 +121,28 @@ export const pageConfidenceSchema = z.array(z.object({
   page: z.number().int().positive(),
   confidence: z.number().finite().min(0).max(1)
 }).strict()).min(1).max(1_000);
+export const localOcrProvenanceSchema = z.object({
+  engine: z.literal("tesseract"),
+  engineVersion: identity,
+  language: identity,
+  dpi: z.number().int().positive().max(600),
+  psm: z.number().int().nonnegative().max(13),
+  attemptedPages: z.array(positiveInt).max(1_000),
+  extractedPages: z.array(positiveInt).max(1_000)
+}).strict().superRefine((provenance, ctx) => {
+  const attempted = new Set(provenance.attemptedPages);
+  if (attempted.size !== provenance.attemptedPages.length) {
+    ctx.addIssue({ code: "custom", message: "Local OCR attempted pages must be unique." });
+  }
+  const extracted = new Set(provenance.extractedPages);
+  if (extracted.size !== provenance.extractedPages.length) {
+    ctx.addIssue({ code: "custom", message: "Local OCR extracted pages must be unique." });
+  }
+  if (provenance.extractedPages.some((page) => !attempted.has(page))) {
+    ctx.addIssue({ code: "custom", message: "Every local OCR extracted page must have been attempted." });
+  }
+});
+export type LocalOcrProvenance = z.infer<typeof localOcrProvenanceSchema>;
 export type PdfCoverage = z.infer<typeof pdfCoverageSchema>;
 export const extractionArtifactSchema = z.object({
   schemaVersion: z.literal("evidence-extraction.v1"),
@@ -132,10 +154,25 @@ export const extractionArtifactSchema = z.object({
   text: z.string().max(8_000_000),
   tableHeaders: z.array(tableHeaderSchema).max(1024).optional(),
   pdfCoverage: pdfCoverageSchema.optional(),
+  localOcr: localOcrProvenanceSchema.optional(),
+  warnings: z.array(z.string().min(1).max(500)).max(100).optional(),
   pageConfidence: pageConfidenceSchema.optional(),
   ocrBlocks: z.array(ocrPageBlockSchema).max(100_000).optional(),
-  passages: z.array(z.object({ locator: evidenceLocatorSchema, text: z.string().max(8_000_000) }).strict()).max(100_000)
+  passages: z.array(z.object({
+    locator: evidenceLocatorSchema,
+    text: z.string().max(8_000_000),
+    source: z.enum(["embedded-text", "local-ocr"]).optional()
+  }).strict()).max(100_000)
 }).strict().superRefine((artifact, ctx) => {
+  if (artifact.localOcr !== undefined) {
+    if (artifact.format !== "pdf") ctx.addIssue({ code: "custom", message: "Local OCR provenance requires PDF format." });
+    if (artifact.pdfCoverage !== undefined && artifact.localOcr.attemptedPages.some((page) => page > artifact.pdfCoverage!.pages.length)) {
+      ctx.addIssue({ code: "custom", message: "Local OCR attempted pages must be within the PDF page count." });
+    }
+  }
+  if (artifact.passages.some((passage) => passage.source === "local-ocr") && artifact.format !== "pdf") {
+    ctx.addIssue({ code: "custom", message: "Local OCR passage provenance requires PDF format." });
+  }
   if (artifact.tableHeaders !== undefined) {
     if (artifact.format !== "csv" && artifact.format !== "xlsx") ctx.addIssue({ code: "custom", message: "Table headers require a CSV or workbook extraction." });
     if (new Set(artifact.tableHeaders.map(header => header.sheet)).size !== artifact.tableHeaders.length)
