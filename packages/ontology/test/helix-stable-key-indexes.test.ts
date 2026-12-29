@@ -926,7 +926,7 @@ describe("WAL flush default", () => {
 
 describe("HelixDB fork image pin", () => {
   const pinnedForkRef =
-    "ghcr.io/thomsendrake/helix-db@sha256:968282ad9dc2838fdec6116d05c0e3df3d0efc752812e7a60f397626a4f6e3ec";
+    "ghcr.io/thomsendrake/helix-db@sha256:6154074a81ccce4e6f70f65518162912e9c6d1af62d5a43fe4f8335f12376cca";
   const officialRollbackRef =
     "ghcr.io/helixdb/helixdb:v0.0.23@sha256:9c1678ad89746689eac5da74927476267737a26345a08313db27c674afe553ac";
 
@@ -941,7 +941,7 @@ describe("HelixDB fork image pin", () => {
     const runbook = readFileSync(join(repoRoot, "docs/ops/helix-t5600.md"), "utf8");
     expect(runbook).toContain(pinnedForkRef);
     expect(runbook).toContain("ThomsenDrake/helix-db@cestus-deploy");
-    expect(runbook).toContain("3a8678c2");
+    expect(runbook).toContain("b6b25326");
     for (const pr of ["#1401", "#1402", "#1479", "#1482", "#1483"]) {
       expect(runbook).toContain(pr);
     }
