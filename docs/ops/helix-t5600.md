@@ -29,9 +29,9 @@ Justification:
 
 ### Pinned Versions & Digests
 
-- **Server image (pinned fork):** `ghcr.io/thomsendrake/helix-db@sha256:968282ad9dc2838fdec6116d05c0e3df3d0efc752812e7a60f397626a4f6e3ec`
-- **Tags & architecture:** `ghcr.io/thomsendrake/helix-db:cestus-deploy`, `ghcr.io/thomsendrake/helix-db:sha-3a8678c2` (`linux/amd64`-only for the T5600, entrypoint `["/bin/helix-server"]`, `8080/tcp`)
-- **Source commit:** `ThomsenDrake/helix-db@cestus-deploy` (`3a8678c2c817dff7d07557adb838ed7cad012da9`), stacked on `HelixDB/helix-db@main` (`881f6d4d`)
+- **Server image (pinned fork):** `ghcr.io/thomsendrake/helix-db@sha256:6154074a81ccce4e6f70f65518162912e9c6d1af62d5a43fe4f8335f12376cca`
+- **Tags & architecture:** `ghcr.io/thomsendrake/helix-db:cestus-deploy`, `ghcr.io/thomsendrake/helix-db:sha-b6b25326` (`linux/amd64`-only for the T5600, entrypoint `["/bin/helix-server"]`, `8080/tcp`)
+- **Source commit:** `ThomsenDrake/helix-db@cestus-deploy` (`b6b2532685491ec70145e0f263c3622e9463258d`), stacked on `HelixDB/helix-db@main` (`05b26e53`)
 - **Stacked upstream PRs (`HelixDB/helix-db`):**
   - `#1401` (U6): Document and diagnose indexed stable-key lookups in the traversal DSL
   - `#1402` (U2): Opt-in low-latency durable write WAL flush profiles and coalesced flushes
@@ -127,7 +127,7 @@ docker compose -f ops/helix/docker-compose.yml up -d
 Verify the pinned image digest actually running (note: `.RepoDigests` lives on the image object, not on a container, so compare the container's `.Image` ID against the pinned image's `.Id`):
 
 ```bash
-PINNED_IMAGE="ghcr.io/thomsendrake/helix-db@sha256:968282ad9dc2838fdec6116d05c0e3df3d0efc752812e7a60f397626a4f6e3ec"
+PINNED_IMAGE="ghcr.io/thomsendrake/helix-db@sha256:6154074a81ccce4e6f70f65518162912e9c6d1af62d5a43fe4f8335f12376cca"
 CONTAINER_IMAGE_ID=$(docker inspect --format='{{.Image}}' cestus-helixdb)
 PINNED_IMAGE_ID=$(docker image inspect --format='{{.Id}}' "$PINNED_IMAGE")
 test "$CONTAINER_IMAGE_ID" = "$PINNED_IMAGE_ID" && echo "OK: container runs pinned image $CONTAINER_IMAGE_ID"
@@ -856,7 +856,7 @@ directly on `0.0.0.0` or the tailnet interface.
 If you ever need to run `helix-server` directly without Docker on Linux `x86_64`
 (the same method used for live CI/VM verification), extract `/bin/helix-server`
 from the pinned fork `linux/amd64` OCI image
-(`ghcr.io/thomsendrake/helix-db@sha256:968282ad9dc2838fdec6116d05c0e3df3d0efc752812e7a60f397626a4f6e3ec`),
+(`ghcr.io/thomsendrake/helix-db@sha256:6154074a81ccce4e6f70f65518162912e9c6d1af62d5a43fe4f8335f12376cca`),
 or from the official `v0.0.23` rollback `linux/amd64` OCI layer (where
 `/bin/helix-server` SHA-256 equals
 `a0a4381cbead77e70760d3d4b27c5fa6ec763c32fbefe0fa2fd9e2a83148967a`), and run it
