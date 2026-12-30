@@ -1,8 +1,14 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
+import type { HelixClient, HelixGraphTransport } from "../../helix-contrib/src/index.js";
 import { KnowledgeService, KnowledgeCommandError } from "../../ontology/src/knowledge-service.js";
 import type { ExtractionArtifact } from "../../ontology/src/extraction-contracts.js";
 import { knowledgeCitationSchema, knowledgeProposalSchema } from "../../ontology/src/knowledge-contracts.js";
+import { identifierHubKinds } from "../../ontology/src/helix-bridge.js";
+import { findInvestigativeConnectionPaths } from "../../ontology/src/helix-connection-paths.js";
+import { HelixProjectionLagError, HelixUnavailableError } from "../../ontology/src/helix-adapter.js";
+import { assertHelixWatermarkCurrent, ledgerWatermarkFromEvents, readHelixWatermark } from "../../ontology/src/helix-watermark.js";
+import { assertSecretSafeText } from "../../ontology/src/governance-policy.js";
 import type { ActorRef } from "../../ontology/src/contracts.js";
 import type { MountedWorkspace } from "../../ingestion/src/mount-contract.js";
 import type { runAfterLedgerCommit } from "../../ingestion/src/runtime.js";
@@ -77,9 +83,66 @@ const manualProposalRequest = z.object({
   })
 }).strict();
 
-export async function handleKnowledgeHttpRoute(input: { request: LocalRuntimeRequest; workspace: MountedWorkspace | undefined; actor: ActorRef; processing: DocumentProcessingService | undefined; syncWorkspace?: WorkspaceProjectionSync | undefined; readKnowledge?: ReadWorkspaceKnowledge | undefined }): Promise<LocalRuntimeResponse | undefined> {
+const safeQueryText = z.string().trim().min(1).max(240).refine((value) => {
+  try {
+    assertSecretSafeText(value);
+    return true;
+  } catch {
+    return false;
+  }
+}, { message: "Query text must be secret-safe." });
+
+const connectionSeedSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("entity"), entityId: z.string().regex(/^ent_[A-Za-z0-9_-]+$/), entityType: safeQueryText.optional() }).strict(),
+  z.object({ kind: z.literal("agency"), producerAgencyId: safeQueryText }).strict(),
+  z.object({ kind: z.literal("hub"), hubKind: z.enum(identifierHubKinds), value: safeQueryText }).strict(),
+  z.object({ kind: z.literal("node"), label: safeQueryText, stableKey: safeQueryText }).strict()
+]);
+
+const connectionPathsRequestSchema = z.object({
+  source: connectionSeedSchema,
+  target: connectionSeedSchema.optional(),
+  targetHubs: z.array(z.object({
+    hubKind: z.enum(identifierHubKinds),
+    value: safeQueryText.optional()
+  }).strict()).min(1).max(6).optional(),
+  minHops: z.number().int().min(1).max(4).optional(),
+  maxHops: z.number().int().min(1).max(4).optional(),
+  limit: z.number().int().min(1).max(20).optional(),
+  evidenceIds: z.array(z.string().regex(/^ev_[A-Za-z0-9_-]+$/)).min(1).max(64).optional()
+}).strict().superRefine((value, ctx) => {
+  if (value.target === undefined && (value.targetHubs === undefined || value.targetHubs.length === 0)) {
+    ctx.addIssue({ code: "custom", message: "Connection paths require a target or at least one targetHub." });
+  }
+});
+
+const queryExplainRequestSchema = z.object({
+  queryText: z.string().trim().max(500).optional(),
+  mode: z.enum(["connection_paths", "hybrid_search", "watermark"]).default("watermark")
+}).strict();
+
+export async function handleKnowledgeHttpRoute(input: {
+  request: LocalRuntimeRequest;
+  workspace: MountedWorkspace | undefined;
+  actor: ActorRef;
+  processing: DocumentProcessingService | undefined;
+  syncWorkspace?: WorkspaceProjectionSync | undefined;
+  readKnowledge?: ReadWorkspaceKnowledge | undefined;
+  helixClient?: HelixClient | undefined;
+  helixTransport?: HelixGraphTransport | undefined;
+  resolveHelixDatabaseName?: ((workspace?: MountedWorkspace) => string) | undefined;
+  helixEndpointUrl?: string | undefined;
+}): Promise<LocalRuntimeResponse | undefined> {
   const path = new URL(input.request.url, "http://localhost").pathname;
-  if (!["/api/ontology/knowledge", "/api/ontology/commands", "/api/ontology/import-provider", "/api/ontology/propose-manual", "/api/ontology/sync"].includes(path)) return undefined;
+  if (![
+    "/api/ontology/knowledge",
+    "/api/ontology/commands",
+    "/api/ontology/import-provider",
+    "/api/ontology/propose-manual",
+    "/api/ontology/sync",
+    "/api/ontology/connection-paths",
+    "/api/ontology/query-explain"
+  ].includes(path)) return undefined;
   if (!input.workspace?.capabilities.canReadLedger || !input.workspace.capabilities.canAppendLedger || input.actor.kind !== "human") return json(503, { ok: false, message: "Mount a writable portable workspace and sign in as its investigator." });
   const workspace = input.workspace;
   const service = createWorkspaceKnowledgeService(workspace);
@@ -100,6 +163,108 @@ export async function handleKnowledgeHttpRoute(input: { request: LocalRuntimeReq
       return json(helixSync?.ok ? 200 : 503, { helixSync });
     }
     const body: unknown = JSON.parse(input.request.body ?? "{}");
+    if (path === "/api/ontology/connection-paths") {
+      if (!input.helixClient) {
+        return json(503, {
+          ok: false,
+          code: "HELIX_UNAVAILABLE",
+          message: "Helix projection is not configured for connection path queries."
+        });
+      }
+      const parsed = connectionPathsRequestSchema.safeParse(body);
+      if (!parsed.success) {
+        return json(400, {
+          ok: false,
+          message: parsed.error.issues[0]?.message ?? "Connection path query input is invalid."
+        });
+      }
+      const databaseName = input.resolveHelixDatabaseName?.(workspace) ?? workspace.workspaceId;
+      const result = await findInvestigativeConnectionPaths(
+        {
+          client: input.helixClient,
+          databaseName,
+          workspaceId: workspace.workspaceId,
+          readEvents: () => workspace.ledger.readAll(),
+          blobStore: workspace.blobStore,
+          derivativeStore: workspace.derivativeStore,
+          ...(parsed.data.evidenceIds === undefined ? {} : { evidenceIds: parsed.data.evidenceIds }),
+          includeRedactionRequiredEvidence: false,
+          authorizeLocalRead: () => {
+            if (input.actor.kind !== "human") throw new Error("Human investigator required.");
+          }
+        },
+        {
+          source: parsed.data.source,
+          ...(parsed.data.target === undefined ? {} : { target: parsed.data.target }),
+          ...(parsed.data.targetHubs === undefined ? {} : { targetHubs: parsed.data.targetHubs }),
+          ...(parsed.data.minHops === undefined ? {} : { minHops: parsed.data.minHops }),
+          ...(parsed.data.maxHops === undefined ? {} : { maxHops: parsed.data.maxHops }),
+          ...(parsed.data.limit === undefined ? {} : { limit: parsed.data.limit })
+        }
+      );
+      return json(200, { ok: true, databaseName, ...result });
+    }
+    if (path === "/api/ontology/query-explain") {
+      const parsed = queryExplainRequestSchema.safeParse(body);
+      if (!parsed.success) {
+        return json(400, { ok: false, message: "Query explain input is invalid." });
+      }
+      if (!input.helixClient && !input.helixTransport) {
+        return json(503, {
+          ok: false,
+          code: "HELIX_UNAVAILABLE",
+          message: "Helix projection is not configured."
+        });
+      }
+      const databaseName = input.resolveHelixDatabaseName?.(workspace) ?? workspace.workspaceId;
+      const events = await workspace.ledger.readAll();
+      const head = ledgerWatermarkFromEvents(events);
+      const watermark = input.helixClient
+        ? await readHelixWatermark(input.helixClient, databaseName)
+        : undefined;
+      if (input.helixClient) {
+        assertHelixWatermarkCurrent(databaseName, head, watermark);
+      }
+      let explainSupported = false;
+      let explainStatus: number | undefined;
+      let explainBody: unknown;
+      if (input.helixEndpointUrl) {
+        try {
+          const explainUrl = new URL("/v2/query/explain", input.helixEndpointUrl).toString();
+          const explainResponse = await fetch(explainUrl, {
+            method: "POST",
+            headers: { "content-type": "application/json", accept: "application/json" },
+            body: JSON.stringify({
+              database: databaseName,
+              mode: parsed.data.mode,
+              ...(parsed.data.queryText ? { query: parsed.data.queryText } : {})
+            }),
+            signal: AbortSignal.timeout(2500)
+          });
+          explainStatus = explainResponse.status;
+          if (explainResponse.ok) {
+            explainSupported = true;
+            explainBody = await explainResponse.json().catch(() => undefined);
+          }
+        } catch {
+          explainSupported = false;
+        }
+      }
+      return json(200, {
+        ok: true,
+        databaseName,
+        mode: parsed.data.mode,
+        ledgerRevision: head.revision,
+        helixRevision: watermark?.revision ?? head.revision,
+        synced: watermark === undefined ? true : watermark.revision === head.revision,
+        explainSupported,
+        ...(explainStatus === undefined ? {} : { explainStatus }),
+        ...(explainBody === undefined ? {} : { plan: explainBody }),
+        diagnostics: explainSupported
+          ? ["Live /v2/query/explain plan returned from Helix."]
+          : ["Helix watermark verified current; /v2/query/explain endpoint unavailable or read-only summary mode active."]
+      });
+    }
     if (path === "/api/ontology/propose-manual") {
       const { decisionId, expectedRevision, proposal } = manualProposalRequest.parse(body);
       const contentByExtraction = new Map<string, Awaited<ReturnType<typeof readEvidenceContent>>>();
@@ -141,6 +306,18 @@ export async function handleKnowledgeHttpRoute(input: { request: LocalRuntimeReq
     }
     return await commit(body);
   } catch (error) {
+    if (error instanceof HelixProjectionLagError) {
+      return json(503, {
+        ok: false,
+        code: "HELIX_PROJECTION_LAG",
+        ledgerHighWaterMark: error.ledgerHighWaterMark,
+        helixHighWaterMark: error.helixHighWaterMark,
+        message: "Helix projection lags the authoritative ledger. Rebuild the projection before querying."
+      });
+    }
+    if (error instanceof HelixUnavailableError) {
+      return json(503, { ok: false, code: "HELIX_UNAVAILABLE", message: "Helix projection is unavailable." });
+    }
     if (error instanceof KnowledgeGraphUnavailable) return json(503, { ok: false, message: error.message });
     if (error instanceof KnowledgeCommandError) return json(409, { ok: false, message: error.message });
     return json(409, { ok: false, message: "Decision blocked. Refresh the ontology, check the selected source passage, vocabulary, identity endpoints and current review state, then submit a fresh decision. Nothing from this decision was partially accepted." });
