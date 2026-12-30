@@ -7,6 +7,8 @@ import { SQLiteEventLedger } from "../../ontology/src/sqlite-event-ledger.js";
 import { createFakeMountedWorkspace } from "../../ingestion/test/runtime-test-helpers.js";
 import { resolveLocalRuntimeConfig } from "../src/config.js";
 import type { LocalRuntimeHttpHandler } from "../src/http-handler.js";
+import { handleIngestionHttpRoute } from "../src/ingestion-http-routes.js";
+import { handleKnowledgeHttpRoute } from "../src/knowledge-http-routes.js";
 import { createAuthenticatedTestHandler } from "./support/authenticated-handler.js";
 
 const actor = {
@@ -162,5 +164,122 @@ describe("MAGI console runtime route wiring", () => {
       ok: false,
       code: "HELIX_UNAVAILABLE"
     });
+  });
+
+  it("triggers Helix projection sync after POST /api/ingestion/ocr/recompose and /api/ingestion/parse/reparse succeed", async () => {
+    const fake = createFakeMountedWorkspace();
+    const syncWorkspace = vi.fn(async () => ({
+      ok: true as const,
+      stale: false as const,
+      databaseName: "ws_magi_sync",
+      endpoint: "http://127.0.0.1:6969",
+      ledgerEventCount: 12
+    }));
+    const recomposeMistralOcr = vi.fn(async () => ({
+      ok: true as const,
+      recomposedEvidenceIds: ["ev_doc_001"],
+      skippedEvidenceIds: [],
+      jobs: [],
+      eventIds: ["evt_recompose_001"]
+    }));
+    const reparseWorkbooks = vi.fn(async () => ({
+      ok: true as const,
+      upgradedEvidenceIds: ["ev_wb_001"],
+      failedEvidenceIds: [],
+      skippedEvidenceIds: [],
+      jobs: [],
+      eventIds: ["evt_reparse_001"]
+    }));
+
+    const recomposeResponse = await handleIngestionHttpRoute({
+      request: {
+        method: "POST",
+        url: "/api/ingestion/ocr/recompose",
+        body: JSON.stringify({ evidenceId: "ev_doc_001" })
+      },
+      actor,
+      ingestionMountResolver: {
+        resolve: async () => ({ ok: true as const, workspace: fake })
+      },
+      ingestionRuntimeFactory: () => ({ recomposeMistralOcr: recomposeMistralOcr as never }),
+      syncWorkspace
+    });
+
+    expect(recomposeResponse?.status).toBe(200);
+    expect(JSON.parse(recomposeResponse!.body)).toMatchObject({
+      ok: true,
+      recomposedEvidenceIds: ["ev_doc_001"],
+      helixSync: { ok: true, stale: false, databaseName: "ws_magi_sync" }
+    });
+    expect(syncWorkspace).toHaveBeenCalledTimes(1);
+    expect(syncWorkspace).toHaveBeenCalledWith(fake);
+
+    const reparseResponse = await handleIngestionHttpRoute({
+      request: {
+        method: "POST",
+        url: "/api/ingestion/parse/reparse",
+        body: JSON.stringify({ evidenceId: "ev_wb_001", includePdfs: true })
+      },
+      actor,
+      ingestionMountResolver: {
+        resolve: async () => ({ ok: true as const, workspace: fake })
+      },
+      ingestionRuntimeFactory: () => ({ reparseWorkbooks: reparseWorkbooks as never }),
+      syncWorkspace
+    });
+
+    expect(reparseResponse?.status).toBe(200);
+    expect(JSON.parse(reparseResponse!.body)).toMatchObject({
+      ok: true,
+      upgradedEvidenceIds: ["ev_wb_001"],
+      helixSync: { ok: true, stale: false, databaseName: "ws_magi_sync" }
+    });
+    expect(syncWorkspace).toHaveBeenCalledTimes(2);
+    expect(syncWorkspace).toHaveBeenLastCalledWith(fake);
+  });
+
+  it("rejects secret-bearing queryText on POST /api/ontology/query-explain fail-closed before calling Helix", async () => {
+    const fake = createFakeMountedWorkspace();
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    try {
+      const response = await handleKnowledgeHttpRoute({
+        request: {
+          method: "POST",
+          url: "/api/ontology/query-explain",
+          body: JSON.stringify({
+            mode: "hybrid_search",
+            queryText: "find records with oauth token abc123"
+          })
+        },
+        workspace: fake,
+        actor,
+        processing: undefined,
+        helixEndpointUrl: "http://127.0.0.1:6969"
+      });
+
+      expect(response?.status).toBe(400);
+      expect(JSON.parse(response!.body)).toEqual({
+        ok: false,
+        message: "Query text must be secret-safe."
+      });
+      expect(fetchSpy).not.toHaveBeenCalled();
+
+      const { handler } = createHandlerWithWorkspace();
+      const viaHandler = await handler({
+        method: "POST",
+        url: "/api/ontology/query-explain",
+        body: JSON.stringify({
+          mode: "connection_paths",
+          queryText: "password abc123"
+        })
+      });
+      expect(viaHandler.status).toBe(400);
+      expect(JSON.parse(viaHandler.body)).toEqual({
+        ok: false,
+        message: "Query text must be secret-safe."
+      });
+    } finally {
+      fetchSpy.mockRestore();
+    }
   });
 });

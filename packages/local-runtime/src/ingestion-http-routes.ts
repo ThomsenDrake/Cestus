@@ -155,7 +155,8 @@ export async function handleIngestionHttpRoute(
     }
     const result = await method(validated.value as never);
     if (result.ok && (route.runtimeMethod === "dryRunScan" || route.runtimeMethod === "approveRawImport" ||
-        route.runtimeMethod === "approveProviderParsing")) {
+        route.runtimeMethod === "approveProviderParsing" || route.runtimeMethod === "recomposeMistralOcr" ||
+        route.runtimeMethod === "reparseWorkbooks")) {
       const helixSync = await input.syncWorkspace?.(mount.workspace);
       if (helixSync !== undefined) return json(200, { ...result, helixSync });
     }

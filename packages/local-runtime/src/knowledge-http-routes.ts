@@ -116,8 +116,20 @@ const connectionPathsRequestSchema = z.object({
   }
 });
 
+const safeExplainQueryText = z.string().trim().max(500).refine((value) => {
+  if (value.length === 0) {
+    return true;
+  }
+  try {
+    assertSecretSafeText(value);
+    return true;
+  } catch {
+    return false;
+  }
+}, { message: "Query text must be secret-safe." });
+
 const queryExplainRequestSchema = z.object({
-  queryText: z.string().trim().max(500).optional(),
+  queryText: safeExplainQueryText.optional(),
   mode: z.enum(["connection_paths", "hybrid_search", "watermark"]).default("watermark")
 }).strict();
 
@@ -207,7 +219,10 @@ export async function handleKnowledgeHttpRoute(input: {
     if (path === "/api/ontology/query-explain") {
       const parsed = queryExplainRequestSchema.safeParse(body);
       if (!parsed.success) {
-        return json(400, { ok: false, message: "Query explain input is invalid." });
+        return json(400, {
+          ok: false,
+          message: parsed.error.issues[0]?.message ?? "Query explain input is invalid."
+        });
       }
       if (!input.helixClient && !input.helixTransport) {
         return json(503, {
