@@ -12,6 +12,7 @@ import type {
   EvidenceOriginalResponse,
   EvidenceSearchResponse,
   HelixLagState,
+  LocalSessionExchangeResult,
   MagiApiClient,
   OcrRecoveryResult,
   QueryExplainApiResponse,
@@ -144,6 +145,35 @@ export function createMagiApiClient(options: CreateMagiApiClientOptions = {}): M
   }
 
   const client: MagiApiClient = {
+    async establishLocalSession(token: string): Promise<LocalSessionExchangeResult> {
+      const cleaned = token.trim();
+      if (cleaned.length === 0) {
+        return { authenticated: false, message: "Bearer token is required." };
+      }
+      try {
+        const response = await rawFetcher(`${baseUrl}/api/local-session`, {
+          method: "POST",
+          credentials: "same-origin",
+          cache: "no-store",
+          headers: {
+            accept: "application/json",
+            authorization: `Bearer ${cleaned}`
+          }
+        });
+        const parsed = (await response.json().catch(() => ({}))) as Record<string, unknown>;
+        if (response.ok && parsed.authenticated === true) {
+          return { authenticated: true, status: response.status };
+        }
+        return {
+          authenticated: false,
+          status: response.status,
+          message: errorMessage(parsed, `Local session exchange failed (HTTP ${response.status}).`)
+        };
+      } catch {
+        return { authenticated: false, message: "Local runtime is unreachable." };
+      }
+    },
+
     async loadWorkspaceStatus(): Promise<WorkspaceConnectionStatus> {
       try {
         const res = await requestJson<Record<string, unknown>>("/api/workspace-status");

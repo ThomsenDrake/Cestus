@@ -201,7 +201,14 @@ export interface ReportExportResult {
   readonly markdown?: string;
 }
 
+export interface LocalSessionExchangeResult {
+  readonly authenticated: boolean;
+  readonly status?: number;
+  readonly message?: string;
+}
+
 export interface MagiApiClient {
+  establishLocalSession(token: string): Promise<LocalSessionExchangeResult>;
   loadWorkspaceStatus(): Promise<WorkspaceConnectionStatus>;
   loadOperatorStatus(): Promise<OperatorStatusDto>;
   loadEvidenceWorkspace(): Promise<EvidenceWorkspaceDto>;

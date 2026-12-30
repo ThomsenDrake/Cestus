@@ -1179,6 +1179,37 @@ describe("runLocalRuntimeCli", () => {
     expect(stderr.join("\n")).toContain("Loopback local runtime config cannot use a non-loopback host");
   });
 
+  it("configures loopback --public-origin and shows it in redacted config output", async () => {
+    const configureStdout: string[] = [];
+    const configStdout: string[] = [];
+    const stderr: string[] = [];
+    tempDir = mkdtempSync(join(tmpdir(), "cestus-cli-"));
+
+    const configureExit = await runLocalRuntimeCli(
+      ["configure", "--bind", "loopback", "--port", "8790", "--public-origin", "https://example.ts.net:8443"],
+      {
+        cwd: tempDir,
+        env: {},
+        stdout: (line) => configureStdout.push(line),
+        stderr: (line) => stderr.push(line)
+      }
+    );
+    expect(configureExit).toBe(0);
+    expect(stderr).toEqual([]);
+    expect(configureStdout.join("\n")).toContain('"publicOrigin": "https://example.ts.net:8443"');
+    expect(configureStdout.join("\n")).toContain('"authToken": "[redacted]"');
+
+    const configExit = await runLocalRuntimeCli(["config"], {
+      cwd: tempDir,
+      env: {},
+      stdout: (line) => configStdout.push(line),
+      stderr: (line) => stderr.push(line)
+    });
+    expect(configExit).toBe(0);
+    expect(configStdout.join("\n")).toContain('"publicOrigin": "https://example.ts.net:8443"');
+    expect(configStdout.join("\n")).toContain('"authToken": "[redacted]"');
+  });
+
   it("rejects configure explicit-path storage without a SQLite path", async () => {
     const stdout: string[] = [];
     const stderr: string[] = [];

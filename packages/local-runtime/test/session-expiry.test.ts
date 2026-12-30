@@ -21,4 +21,32 @@ describe("local browser session lifetime", () => {
     now = 10 * 60 * 1000;
     expect(sessions.establish(sessions.bootstrapCode)).toBeUndefined();
   });
+  it("exchanges a valid bearer token for an 8-hour cookie and adds Secure only when publicOrigin is set", () => {
+    let now = 0;
+    const plainSessions = createLocalRuntimeSessions(config, () => now);
+    expect(plainSessions.establishFromBearer({})).toBeUndefined();
+    expect(plainSessions.establishFromBearer({ authorization: "Bearer wrong" })).toBeUndefined();
+    const plainSetCookie = plainSessions.establishFromBearer({
+      authorization: "Bearer disposable-session-test"
+    });
+    expect(plainSetCookie).toContain("HttpOnly; SameSite=Strict; Max-Age=28800");
+    expect(plainSetCookie).not.toContain("; Secure");
+
+    const httpsConfig = resolveLocalRuntimeConfig({
+      cwd: "/tmp/cestus-session-unit",
+      env: {
+        CESTUS_LOCAL_AUTH_TOKEN: "disposable-session-test",
+        CESTUS_LOCAL_PUBLIC_ORIGIN: "https://example.ts.net:8443"
+      }
+    });
+    const httpsSessions = createLocalRuntimeSessions(httpsConfig, () => now);
+    const httpsSetCookie = httpsSessions.establishFromBearer({
+      authorization: "Bearer disposable-session-test"
+    });
+    expect(httpsSetCookie).toContain("HttpOnly; SameSite=Strict; Secure; Max-Age=28800");
+    const cookie = httpsSetCookie!.split(";")[0]!;
+    expect(httpsSessions.authorized({ cookie })).toBe(true);
+    now = 8 * 60 * 60 * 1000;
+    expect(httpsSessions.authorized({ cookie })).toBe(false);
+  });
 });

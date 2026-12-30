@@ -10,13 +10,21 @@ export function createLocalRuntimeSessions(config: ResolvedLocalRuntimeConfig, n
   let bootstrapCode: string | undefined = randomBytes(32).toString("base64url");
   const bootstrapExpiresAt = now() + BOOTSTRAP_TTL_MS;
   let session: { value: string; expiresAt: number } | undefined;
+  function issueSessionCookie(): string {
+    session = { value: randomBytes(32).toString("base64url"), expiresAt: now() + SESSION_TTL_MS };
+    const secureAttribute = config.http.publicOrigin !== undefined ? "; Secure" : "";
+    return `${LOCAL_RUNTIME_SESSION_COOKIE_NAME}=${session.value}; Path=/; HttpOnly; SameSite=Strict${secureAttribute}; Max-Age=${SESSION_TTL_MS / 1000}`;
+  }
   return {
     bootstrapCode,
     establish(code: string | undefined): string | undefined {
       if (!bootstrapCode || now() >= bootstrapExpiresAt || !safeEqual(code, bootstrapCode)) return undefined;
       bootstrapCode = undefined;
-      session = { value: randomBytes(32).toString("base64url"), expiresAt: now() + SESSION_TTL_MS };
-      return `${LOCAL_RUNTIME_SESSION_COOKIE_NAME}=${session.value}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${SESSION_TTL_MS / 1000}`;
+      return issueSessionCookie();
+    },
+    establishFromBearer(headers: Record<string, string | undefined>): string | undefined {
+      if (!authorizedLocalRuntimeRequest(config, headers)) return undefined;
+      return issueSessionCookie();
     },
     authorized(headers: Record<string, string | undefined>): boolean {
       if (authorizedLocalRuntimeRequest(config, headers)) return true;

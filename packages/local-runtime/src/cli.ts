@@ -405,6 +405,7 @@ function parseConfigureArgs(argv: readonly string[]): ConfigureFlags {
     bindMode: ConfigureFlags["bindMode"];
     host?: string;
     port?: number;
+    publicOrigin?: string;
     storageStrategy?: ConfigureFlags["storageStrategy"];
     sqlitePath?: string;
     appDataDir?: string;
@@ -461,6 +462,12 @@ function parseConfigureArgs(argv: readonly string[]): ConfigureFlags {
       index = nextIndex;
       continue;
     }
+    if (arg === "--public-origin") {
+      const { value, nextIndex } = readFlagValue(argv, index, arg);
+      options.publicOrigin = value;
+      index = nextIndex;
+      continue;
+    }
     if (arg === "--storage") {
       const { value, nextIndex } = readFlagValue(argv, index, arg);
       options.storageStrategy = parseConfigureStorageStrategy(value);
@@ -514,6 +521,7 @@ function parseConfigureArgs(argv: readonly string[]): ConfigureFlags {
     ...(options.operatorLabel === undefined ? {} : { operatorLabel: options.operatorLabel }),
     ...(options.host === undefined ? {} : { host: options.host }),
     ...(options.port === undefined ? {} : { port: options.port }),
+    ...(options.publicOrigin === undefined ? {} : { publicOrigin: options.publicOrigin }),
     ...(options.storageStrategy === undefined ? {} : { storageStrategy: options.storageStrategy }),
     ...(options.sqlitePath === undefined ? {} : { sqlitePath: options.sqlitePath }),
     ...(options.appDataDir === undefined ? {} : { appDataDir: options.appDataDir }),

@@ -59,6 +59,7 @@ function parseHash(hash: string): ParsedHash {
 export function App({ api: injectedApi, initialView }: AppProps = {}) {
   const authTokenRef = useRef<string | undefined>(undefined);
   const [hasAuthToken, setHasAuthToken] = useState(false);
+  const [authError, setAuthError] = useState<string | undefined>();
 
   const api = useMemo(
     () =>
@@ -229,10 +230,28 @@ export function App({ api: injectedApi, initialView }: AppProps = {}) {
     handleSelectView("prr");
   }
 
-  function handleApplyAuthToken(token: string | undefined) {
+  async function handleApplyAuthToken(token: string | undefined): Promise<boolean> {
+    if (!token) {
+      authTokenRef.current = undefined;
+      setHasAuthToken(false);
+      setAuthError(undefined);
+      setReloadEpoch((epoch) => epoch + 1);
+      return true;
+    }
+
+    const session = await api.establishLocalSession(token);
+    if (!session.authenticated && (session.status === 401 || session.status === 403)) {
+      authTokenRef.current = undefined;
+      setHasAuthToken(false);
+      setAuthError(session.message ?? "Authentication failed.");
+      return false;
+    }
+
     authTokenRef.current = token;
-    setHasAuthToken(Boolean(token));
+    setHasAuthToken(true);
+    setAuthError(undefined);
     setReloadEpoch((epoch) => epoch + 1);
+    return true;
   }
 
   async function handleRebuildHelix() {
@@ -308,6 +327,7 @@ export function App({ api: injectedApi, initialView }: AppProps = {}) {
       rebuildingHelix={rebuildingHelix}
       onRebuildHelix={() => void handleRebuildHelix()}
       hasAuthToken={hasAuthToken}
+      authError={authError}
       onApplyAuthToken={handleApplyAuthToken}
       onRefreshAll={() => setReloadEpoch((epoch) => epoch + 1)}
     >
