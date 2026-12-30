@@ -174,6 +174,19 @@ export function createMagiApiClient(options: CreateMagiApiClientOptions = {}): M
       }
     },
 
+    async clearLocalSession(): Promise<void> {
+      try {
+        await rawFetcher(`${baseUrl}/api/local-session`, {
+          method: "DELETE",
+          credentials: "same-origin",
+          cache: "no-store",
+          headers: authHeaders()
+        });
+      } catch {
+        return;
+      }
+    },
+
     async loadWorkspaceStatus(): Promise<WorkspaceConnectionStatus> {
       try {
         const res = await requestJson<Record<string, unknown>>("/api/workspace-status");

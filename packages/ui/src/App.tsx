@@ -232,6 +232,7 @@ export function App({ api: injectedApi, initialView }: AppProps = {}) {
 
   async function handleApplyAuthToken(token: string | undefined): Promise<boolean> {
     if (!token) {
+      await api.clearLocalSession();
       authTokenRef.current = undefined;
       setHasAuthToken(false);
       setAuthError(undefined);

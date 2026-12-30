@@ -547,6 +547,63 @@ describe("startLocalRuntimeServer", () => {
       body: draftBody
     });
     expect(cookiePostMissingOrigin.statusCode).toBe(403);
+
+    const secondLogin = await rawHttpRequest(port, {
+      method: "POST",
+      path: "/api/local-session",
+      headers: {
+        host: loopbackHost,
+        origin: publicOrigin,
+        authorization: "Bearer secret-local-token"
+      }
+    });
+    expect(secondLogin.statusCode).toBe(200);
+    const secondSetCookieHeader = Array.isArray(secondLogin.headers["set-cookie"])
+      ? secondLogin.headers["set-cookie"][0] ?? ""
+      : secondLogin.headers["set-cookie"] ?? "";
+    const secondCookie = cookieHeaderFromSetCookie(secondSetCookieHeader);
+    expect(secondCookie).not.toBe(cookie);
+
+    const firstStillValid = await rawHttpRequest(port, {
+      method: "GET",
+      path: "/api/requests/workspace",
+      headers: { host: loopbackHost, origin: publicOrigin, cookie }
+    });
+    expect(firstStillValid.statusCode).toBe(200);
+
+    const logoutMissingOrigin = await rawHttpRequest(port, {
+      method: "DELETE",
+      path: "/api/local-session",
+      headers: { host: loopbackHost, cookie }
+    });
+    expect(logoutMissingOrigin.statusCode).toBe(403);
+
+    const logout = await rawHttpRequest(port, {
+      method: "DELETE",
+      path: "/api/local-session",
+      headers: { host: loopbackHost, origin: publicOrigin, cookie }
+    });
+    expect(logout.statusCode).toBe(200);
+    expect(JSON.parse(logout.body)).toEqual({ authenticated: false });
+    const clearedSetCookie = Array.isArray(logout.headers["set-cookie"])
+      ? logout.headers["set-cookie"][0] ?? ""
+      : logout.headers["set-cookie"] ?? "";
+    expect(clearedSetCookie).toContain("Max-Age=0");
+    expect(clearedSetCookie).toContain("Secure");
+
+    const firstRevoked = await rawHttpRequest(port, {
+      method: "GET",
+      path: "/api/requests/workspace",
+      headers: { host: loopbackHost, origin: publicOrigin, cookie }
+    });
+    expect(firstRevoked.statusCode).toBe(401);
+
+    const secondStillValid = await rawHttpRequest(port, {
+      method: "GET",
+      path: "/api/requests/workspace",
+      headers: { host: loopbackHost, origin: publicOrigin, cookie: secondCookie }
+    });
+    expect(secondStillValid.statusCode).toBe(200);
   });
 
   it("mints non-Secure HttpOnly cookie from POST /api/local-session when publicOrigin is unset", async () => {

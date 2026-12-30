@@ -46,7 +46,23 @@ describe("local browser session lifetime", () => {
     expect(httpsSetCookie).toContain("HttpOnly; SameSite=Strict; Secure; Max-Age=28800");
     const cookie = httpsSetCookie!.split(";")[0]!;
     expect(httpsSessions.authorized({ cookie })).toBe(true);
-    now = 8 * 60 * 60 * 1000;
+
+    now = 60 * 1000;
+    const secondSetCookie = httpsSessions.establishFromBearer({
+      authorization: "Bearer disposable-session-test"
+    });
+    const secondCookie = secondSetCookie!.split(";")[0]!;
+    expect(secondCookie).not.toBe(cookie);
+    expect(httpsSessions.authorized({ cookie })).toBe(true);
+    expect(httpsSessions.authorized({ cookie: secondCookie })).toBe(true);
+
+    const revokedHeader = httpsSessions.revoke({ cookie });
+    expect(revokedHeader).toContain("Max-Age=0");
+    expect(revokedHeader).toContain("; Secure");
     expect(httpsSessions.authorized({ cookie })).toBe(false);
+    expect(httpsSessions.authorized({ cookie: secondCookie })).toBe(true);
+
+    now = 8 * 60 * 60 * 1000 + 60 * 1000;
+    expect(httpsSessions.authorized({ cookie: secondCookie })).toBe(false);
   });
 });

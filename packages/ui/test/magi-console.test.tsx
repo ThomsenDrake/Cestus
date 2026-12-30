@@ -174,6 +174,7 @@ function createMockApi(overrides: Partial<MagiApiClient> = {}): MagiApiClient {
 
   return {
     establishLocalSession: vi.fn(async () => ({ authenticated: true, status: 200 })),
+    clearLocalSession: vi.fn(async () => undefined),
     loadWorkspaceStatus: vi.fn(async () => ({
       state: "ready" as const,
       workspaceId: "ws_synth",
@@ -721,5 +722,38 @@ describe("MAGI Matisse Console end-to-end UI behavior", () => {
     expect(input.value).toBe("");
     expect(await screen.findByText("AUTH ERROR")).toBeInTheDocument();
     expect(screen.getByText("Authentication is required for this local runtime route.")).toBeInTheDocument();
+  });
+
+  it("calls DELETE /api/local-session when CLEAR TOKEN is clicked", async () => {
+    const deleteCalls: { url: string; method: string; credentials?: RequestCredentials }[] = [];
+    const fetcher = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      deleteCalls.push({
+        url: String(input),
+        method: init?.method ?? "GET",
+        ...(init?.credentials === undefined ? {} : { credentials: init.credentials })
+      });
+      return new Response(JSON.stringify({ authenticated: false }), {
+        status: 200,
+        headers: { "content-type": "application/json" }
+      });
+    }) as unknown as typeof fetch;
+
+    const client = createMagiApiClient({ baseUrl: "", fetcher });
+    await client.clearLocalSession();
+    expect(deleteCalls).toEqual([
+      { url: "/api/local-session", method: "DELETE", credentials: "same-origin" }
+    ]);
+
+    const clearLocalSession = vi.fn(async () => undefined);
+    const api = createMockApi({ clearLocalSession });
+    render(<App api={api} />);
+
+    const linkBtn = await screen.findByRole("button", { name: "LINK OK" });
+    fireEvent.click(linkBtn);
+    fireEvent.click(await screen.findByRole("button", { name: "CLEAR TOKEN" }));
+
+    await waitFor(() => {
+      expect(clearLocalSession).toHaveBeenCalledTimes(1);
+    });
   });
 });

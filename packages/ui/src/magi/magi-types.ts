@@ -209,6 +209,7 @@ export interface LocalSessionExchangeResult {
 
 export interface MagiApiClient {
   establishLocalSession(token: string): Promise<LocalSessionExchangeResult>;
+  clearLocalSession(): Promise<void>;
   loadWorkspaceStatus(): Promise<WorkspaceConnectionStatus>;
   loadOperatorStatus(): Promise<OperatorStatusDto>;
   loadEvidenceWorkspace(): Promise<EvidenceWorkspaceDto>;

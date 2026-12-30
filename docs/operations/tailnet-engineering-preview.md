@@ -101,7 +101,16 @@ Security invariants for this pattern:
   / `ENTER TOKEN`, and submit the configured local bearer token. The console
   calls `POST /api/local-session` with `Authorization: Bearer` only to mint the
   `HttpOnly; SameSite=Strict; Secure` session cookie without storing tokens in
-  browser storage or URLs.
+  browser storage or URLs. Clicking `CLEAR TOKEN` revokes the server-side
+  session and expires the browser cookie via `DELETE /api/local-session`.
+- Hostname isolation for cookies (RFC 6265): browsers scope cookies by hostname
+  rather than port, so any other HTTPS service served on the same
+  `<host>.<tailnet>.ts.net` hostname on another port (such as `:443`) will
+  receive `cestus_local_runtime_session` from the browser. Only share a tailnet
+  hostname across HTTPS ports when every service on that hostname is
+  operator-trusted at the same privilege boundary; otherwise dedicate a separate
+  tailnet hostname (for example a dedicated node or Tailscale Services hostname)
+  to Cestus.
 - Keep HelixDB (`127.0.0.1:6969`) and TEI (`127.0.0.1:8082`) strictly
   loopback-only. Do not expose HelixDB or TEI through `tailscale serve` or
   non-loopback bindings.

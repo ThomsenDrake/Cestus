@@ -189,7 +189,7 @@ export function MagiShell({
               <button type="submit" className="btn btn-amber">
                 APPLY TOKEN
               </button>
-              {hasAuthToken ? (
+              {hasAuthToken || workspaceStatus.state === "ready" ? (
                 <button type="button" className="btn btn-wire" onClick={handleClearToken}>
                   CLEAR TOKEN
                 </button>

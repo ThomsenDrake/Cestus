@@ -118,6 +118,23 @@ export async function startLocalRuntimeServer(
         writeBearerLocalSessionResponse(sessions, headers, response);
         return;
       }
+      if (request.method === "DELETE" && path === "/api/local-session") {
+        if (
+          !authorizedLocalRuntimeRequest(config, headers) &&
+          (origin === undefined || !originCheck.allowedMutationOrigins.includes(origin))
+        ) {
+          writeJsonDiagnostic(response, 403, "Browser mutations require the same origin.", ["reload Cestus from its session URL"]);
+          return;
+        }
+        writeResponse(
+          response,
+          200,
+          "application/json; charset=utf-8",
+          Buffer.from(JSON.stringify({ authenticated: false })),
+          { "set-cookie": sessions.revoke(headers) }
+        );
+        return;
+      }
 
       if (path?.startsWith("/api/") === true) {
         if (isProtectedApiPath(path) && !sessions.authorized(headers)) {
