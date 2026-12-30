@@ -49,3 +49,68 @@ Keep the runtime bound only to the selected concrete tailnet address. Do not
 fall back to wildcard, LAN, public, or loopback binding for this preview. Do
 not run Vite development serving, invoke a provider, enable development seed,
 send a PRR, take legal action, export data, or publish from this flow.
+
+## Loopback runtime behind Tailscale Serve (HTTPS)
+
+When hosting the MAGI Matisse Console over HTTPS on a tailnet without binding
+`local-runtime` directly to a non-loopback interface, keep `local-runtime`
+strictly on loopback (`127.0.0.1:8790`) and front it with `tailscale serve` on
+a dedicated HTTPS port (for example `:8443` when `:443` serves another local
+service).
+
+Build the static UI first:
+
+```bash
+npm run ui:build
+```
+
+Configure `local-runtime` in `loopback` mode with a strict `https://`
+`publicOrigin` (either in `runtime.config.json` via `--public-origin` or at
+runtime via `CESTUS_LOCAL_PUBLIC_ORIGIN`):
+
+```bash
+npm run local:runtime:configure -- \
+  --bind loopback \
+  --host 127.0.0.1 \
+  --port 8790 \
+  --public-origin https://<host>.<tailnet>.ts.net:8443 \
+  --storage portable-workspace \
+  --workspace <durable-workspace-directory> \
+  --log-dir <durable-log-directory>
+```
+
+Or pass `CESTUS_LOCAL_PUBLIC_ORIGIN=https://<host>.<tailnet>.ts.net:8443` when
+starting `local-runtime` on `127.0.0.1:8790`.
+
+Expose only the loopback `local-runtime` port through Tailscale Serve:
+
+```bash
+tailscale serve --bg --https=8443 http://127.0.0.1:8790
+```
+
+Security invariants for this pattern:
+
+- `publicOrigin` is accepted only when `bindMode` is `loopback` with a loopback
+  bind host, and must be an exact `https://` origin with no path, query, hash,
+  credentials, whitespace, or wildcards.
+- `local-runtime` ignores `X-Forwarded-*` headers and enforces fail-closed
+  `Host`, `Origin`, and `Sec-Fetch-Site` validation.
+- When `publicOrigin` is set, session cookies add `; Secure` alongside
+  `HttpOnly; SameSite=Strict; Path=/`.
+- In the browser, open `https://<host>.<tailnet>.ts.net:8443`, open `AUTH REQ`
+  / `ENTER TOKEN`, and submit the configured local bearer token. The console
+  calls `POST /api/local-session` with `Authorization: Bearer` only to mint the
+  `HttpOnly; SameSite=Strict; Secure` session cookie without storing tokens in
+  browser storage or URLs. Clicking `CLEAR TOKEN` revokes the server-side
+  session and expires the browser cookie via `DELETE /api/local-session`.
+- Hostname isolation for cookies (RFC 6265): browsers scope cookies by hostname
+  rather than port, so any other HTTPS service served on the same
+  `<host>.<tailnet>.ts.net` hostname on another port (such as `:443`) will
+  receive `cestus_local_runtime_session` from the browser. Only share a tailnet
+  hostname across HTTPS ports when every service on that hostname is
+  operator-trusted at the same privilege boundary; otherwise dedicate a separate
+  tailnet hostname (for example a dedicated node or Tailscale Services hostname)
+  to Cestus.
+- Keep HelixDB (`127.0.0.1:6969`) and TEI (`127.0.0.1:8082`) strictly
+  loopback-only. Do not expose HelixDB or TEI through `tailscale serve` or
+  non-loopback bindings.

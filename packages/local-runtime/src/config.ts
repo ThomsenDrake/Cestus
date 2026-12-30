@@ -2,6 +2,7 @@ import { isIP } from "node:net";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { readLocalRuntimeConfigFile, type LocalRuntimeConfigFile } from "./config-file.js";
+import { assertPublicOriginLoopbackOnly, parsePublicOrigin } from "./public-origin.js";
 import { assertTailnetAddress } from "./tailnet-address.js";
 
 export type LocalRuntimeStorageStrategy =
@@ -35,6 +36,7 @@ export interface ResolvedLocalRuntimeConfig {
     readonly host: string;
     readonly port: number;
     readonly bindMode: LocalRuntimeBindMode;
+    readonly publicOrigin?: string;
     readonly authRequired: boolean;
     readonly authToken?: string;
     readonly devSeedEnabled: boolean;
@@ -69,6 +71,7 @@ export function resolveLocalRuntimeConfig(
   });
   const bindMode = parseBindMode(environmentBindMode ?? configFile?.http?.bindMode);
   const host = resolveHost(bindMode, env, configFile);
+  const publicOrigin = resolvePublicOrigin(bindMode, host, env, configFile);
   const authToken = normalizeOptional(env.CESTUS_LOCAL_AUTH_TOKEN) ?? configFile?.http?.authToken;
   const authRequired = true;
 
@@ -84,6 +87,7 @@ export function resolveLocalRuntimeConfig(
       host,
       port: parsePort(normalizeOptional(env.CESTUS_LOCAL_PORT) ?? configFile?.http?.port),
       bindMode,
+      ...(publicOrigin === undefined ? {} : { publicOrigin }),
       authRequired,
       ...(authToken === undefined ? {} : { authToken }),
       devSeedEnabled: resolveDevSeedEnabled(env, configFile)
@@ -197,6 +201,25 @@ function resolveHost(
     return explicitHost;
   }
   return bindMode === "loopback" ? "127.0.0.1" : "0.0.0.0";
+}
+
+function resolvePublicOrigin(
+  bindMode: LocalRuntimeBindMode,
+  host: string,
+  env: Record<string, string | undefined>,
+  configFile: LocalRuntimeConfigFile | undefined
+): string | undefined {
+  const rawEnvironmentOrigin = env.CESTUS_LOCAL_PUBLIC_ORIGIN;
+  const rawOrigin =
+    rawEnvironmentOrigin !== undefined && rawEnvironmentOrigin.length > 0
+      ? rawEnvironmentOrigin
+      : configFile?.http?.publicOrigin;
+  if (rawOrigin === undefined) {
+    return undefined;
+  }
+  const normalized = parsePublicOrigin(rawOrigin);
+  assertPublicOriginLoopbackOnly(bindMode, host);
+  return normalized;
 }
 
 function isLoopbackHost(host: string): boolean {

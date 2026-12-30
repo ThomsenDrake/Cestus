@@ -279,10 +279,404 @@ describe("startLocalRuntimeServer", () => {
     await expect(handle.close()).resolves.toBeUndefined();
     await expect(handle.close()).resolves.toBeUndefined();
   });
+
+  it("rejects injected non-loopback or malformed publicOrigin before runtime effects", async () => {
+    const base = configWithPortZero(resolveLocalRuntimeConfig({ cwd: tempDir(), env: {} }));
+    const nonLoopbackConfig: ResolvedLocalRuntimeConfig = {
+      ...base,
+      http: {
+        ...base.http,
+        bindMode: "lan",
+        host: "127.0.0.1",
+        publicOrigin: "https://example.ts.net:8443"
+      }
+    };
+
+    await expect(startLocalRuntimeServer({ config: nonLoopbackConfig })).rejects.toThrow(
+      "Local runtime publicOrigin is only allowed in loopback bind mode"
+    );
+    expect(existsSync(nonLoopbackConfig.storage.sqlitePath)).toBe(false);
+    expect(existsSync(nonLoopbackConfig.logs.dir)).toBe(false);
+
+    const badOriginBase = configWithPortZero(resolveLocalRuntimeConfig({ cwd: tempDir(), env: {} }));
+    const badOriginConfig: ResolvedLocalRuntimeConfig = {
+      ...badOriginBase,
+      http: {
+        ...badOriginBase.http,
+        publicOrigin: "http://example.ts.net:8443"
+      }
+    };
+
+    await expect(startLocalRuntimeServer({ config: badOriginConfig })).rejects.toThrow(
+      "Local runtime publicOrigin must be a strict https:// origin"
+    );
+    expect(existsSync(badOriginConfig.storage.sqlitePath)).toBe(false);
+  });
+
+  it("validates Host, Origin, sec-fetch-site, and ignores X-Forwarded-* behind Tailscale Serve publicOrigin", async () => {
+    const publicOrigin = "https://example.ts.net:8443";
+    const handle = await startTestServer(loopbackPublicOriginConfig(publicOrigin));
+    const port = serverPort(handle);
+    const loopbackHost = `127.0.0.1:${port}`;
+    const loopbackOrigin = `http://${loopbackHost}`;
+    const authHeader = "Bearer secret-local-token";
+
+    const rewrittenHostAllowed = await rawHttpRequest(port, {
+      method: "GET",
+      path: "/api/health",
+      headers: { host: loopbackHost, origin: publicOrigin }
+    });
+    expect(rewrittenHostAllowed.statusCode).toBe(200);
+
+    const publicHostAllowed = await rawHttpRequest(port, {
+      method: "GET",
+      path: "/api/health",
+      headers: { host: "example.ts.net:8443", origin: publicOrigin }
+    });
+    expect(publicHostAllowed.statusCode).toBe(200);
+
+    const caseInsensitivePublicHost = await rawHttpRequest(port, {
+      method: "GET",
+      path: "/api/health",
+      headers: { host: "EXAMPLE.TS.NET:8443", origin: publicOrigin }
+    });
+    expect(caseInsensitivePublicHost.statusCode).toBe(200);
+
+    const wrongPortHost = await rawHttpRequest(port, {
+      method: "GET",
+      path: "/api/health",
+      headers: { host: "example.ts.net", origin: publicOrigin }
+    });
+    expect(wrongPortHost.statusCode).toBe(403);
+
+    const publicHostWithLoopbackOrigin = await rawHttpRequest(port, {
+      method: "GET",
+      path: "/api/health",
+      headers: { host: "example.ts.net:8443", origin: loopbackOrigin }
+    });
+    expect(publicHostWithLoopbackOrigin.statusCode).toBe(403);
+
+    for (const badOrigin of ["https://other.ts.net:8443", "https://evil.example"]) {
+      const rejected = await rawHttpRequest(port, {
+        method: "GET",
+        path: "/api/health",
+        headers: { host: loopbackHost, origin: badOrigin }
+      });
+      expect(rejected.statusCode).toBe(403);
+    }
+
+    const unauthorizedHost = await rawHttpRequest(port, {
+      method: "GET",
+      path: "/api/health",
+      headers: { host: "other.ts.net:8443", origin: publicOrigin }
+    });
+    expect(unauthorizedHost.statusCode).toBe(403);
+
+    for (const badFetchSite of ["cross-site", "same-site"]) {
+      const rejected = await rawHttpRequest(port, {
+        method: "GET",
+        path: "/api/health",
+        headers: {
+          host: "example.ts.net:8443",
+          origin: publicOrigin,
+          "sec-fetch-site": badFetchSite
+        }
+      });
+      expect(rejected.statusCode).toBe(403);
+    }
+
+    for (const okFetchSite of ["same-origin", "none"]) {
+      const allowed = await rawHttpRequest(port, {
+        method: "GET",
+        path: "/api/health",
+        headers: {
+          host: "example.ts.net:8443",
+          origin: publicOrigin,
+          "sec-fetch-site": okFetchSite
+        }
+      });
+      expect(allowed.statusCode).toBe(200);
+    }
+
+    const spoofedForwarded = await rawHttpRequest(port, {
+      method: "GET",
+      path: "/api/requests/workspace",
+      headers: {
+        host: "evil.example",
+        origin: "https://evil.example",
+        "x-forwarded-host": "example.ts.net:8443",
+        "x-forwarded-proto": "https",
+        authorization: authHeader
+      }
+    });
+    expect(spoofedForwarded.statusCode).toBe(403);
+
+    const spoofedForwardedOriginOnly = await rawHttpRequest(port, {
+      method: "GET",
+      path: "/api/requests/workspace",
+      headers: {
+        host: loopbackHost,
+        origin: "https://evil.example",
+        "x-forwarded-host": "example.ts.net:8443",
+        "x-forwarded-proto": "https",
+        authorization: authHeader
+      }
+    });
+    expect(spoofedForwardedOriginOnly.statusCode).toBe(403);
+  });
+
+  it("supports POST /api/local-session bearer-to-cookie login with Secure cookie behind publicOrigin", async () => {
+    const publicOrigin = "https://example.ts.net:8443";
+    const handle = await startTestServer(loopbackPublicOriginConfig(publicOrigin));
+    const port = serverPort(handle);
+    const loopbackHost = `127.0.0.1:${port}`;
+
+    const missingAuth = await rawHttpRequest(port, {
+      method: "POST",
+      path: "/api/local-session",
+      headers: { host: loopbackHost, origin: publicOrigin }
+    });
+    expect(missingAuth.statusCode).toBe(401);
+
+    const wrongAuth = await rawHttpRequest(port, {
+      method: "POST",
+      path: "/api/local-session",
+      headers: { host: loopbackHost, origin: publicOrigin, authorization: "Bearer invalid-token" }
+    });
+    expect(wrongAuth.statusCode).toBe(401);
+
+    const queryTokenRejected = await rawHttpRequest(port, {
+      method: "POST",
+      path: "/api/local-session?token=secret-local-token",
+      headers: { host: loopbackHost, origin: publicOrigin }
+    });
+    expect(queryTokenRejected.statusCode).toBe(401);
+
+    const bodyTokenRejected = await rawHttpRequest(port, {
+      method: "POST",
+      path: "/api/local-session",
+      headers: {
+        host: loopbackHost,
+        origin: publicOrigin,
+        "content-type": "application/json"
+      },
+      body: JSON.stringify({ token: "secret-local-token" })
+    });
+    expect(bodyTokenRejected.statusCode).toBe(401);
+
+    const unauthorizedOrigin = await rawHttpRequest(port, {
+      method: "POST",
+      path: "/api/local-session",
+      headers: {
+        host: loopbackHost,
+        origin: "https://evil.example",
+        authorization: "Bearer secret-local-token"
+      }
+    });
+    expect(unauthorizedOrigin.statusCode).toBe(403);
+
+    const login = await rawHttpRequest(port, {
+      method: "POST",
+      path: "/api/local-session",
+      headers: {
+        host: loopbackHost,
+        origin: publicOrigin,
+        authorization: "Bearer secret-local-token"
+      }
+    });
+    expect(login.statusCode).toBe(200);
+    expect(login.headers["cache-control"]).toBe("no-store");
+    expect(JSON.parse(login.body)).toEqual({ authenticated: true });
+    const setCookieHeader = Array.isArray(login.headers["set-cookie"])
+      ? login.headers["set-cookie"][0] ?? ""
+      : login.headers["set-cookie"] ?? "";
+    expect(setCookieHeader).toContain("cestus_local_runtime_session=");
+    expect(setCookieHeader).toContain("HttpOnly");
+    expect(setCookieHeader).toContain("SameSite=Strict");
+    expect(setCookieHeader).toContain("Secure");
+    expect(setCookieHeader).not.toContain("secret-local-token");
+
+    const cookie = cookieHeaderFromSetCookie(setCookieHeader);
+    const cookieGet = await rawHttpRequest(port, {
+      method: "GET",
+      path: "/api/requests/workspace",
+      headers: { host: loopbackHost, origin: publicOrigin, cookie }
+    });
+    expect(cookieGet.statusCode).toBe(200);
+
+    const draftBody = JSON.stringify({
+      jurisdictionPack: { name: "florida-public-records", version: "0.1.0" },
+      agency: { name: "Synthetic clerk" },
+      requester: { name: "Synthetic investigator" },
+      requestText: "Synthetic Tailscale Serve mutation"
+    });
+    const cookiePostRewrittenHost = await rawHttpRequest(port, {
+      method: "POST",
+      path: "/api/requests/drafts",
+      headers: {
+        host: loopbackHost,
+        origin: publicOrigin,
+        cookie,
+        "content-type": "application/json"
+      },
+      body: draftBody
+    });
+    expect(cookiePostRewrittenHost.statusCode).toBe(200);
+
+    const cookiePostPublicHost = await rawHttpRequest(port, {
+      method: "POST",
+      path: "/api/requests/drafts",
+      headers: {
+        host: "example.ts.net:8443",
+        origin: publicOrigin,
+        cookie,
+        "content-type": "application/json"
+      },
+      body: draftBody
+    });
+    expect(cookiePostPublicHost.statusCode).toBe(200);
+
+    const cookiePostMissingOrigin = await rawHttpRequest(port, {
+      method: "POST",
+      path: "/api/requests/drafts",
+      headers: {
+        host: "example.ts.net:8443",
+        cookie,
+        "content-type": "application/json"
+      },
+      body: draftBody
+    });
+    expect(cookiePostMissingOrigin.statusCode).toBe(403);
+
+    const secondLogin = await rawHttpRequest(port, {
+      method: "POST",
+      path: "/api/local-session",
+      headers: {
+        host: loopbackHost,
+        origin: publicOrigin,
+        authorization: "Bearer secret-local-token"
+      }
+    });
+    expect(secondLogin.statusCode).toBe(200);
+    const secondSetCookieHeader = Array.isArray(secondLogin.headers["set-cookie"])
+      ? secondLogin.headers["set-cookie"][0] ?? ""
+      : secondLogin.headers["set-cookie"] ?? "";
+    const secondCookie = cookieHeaderFromSetCookie(secondSetCookieHeader);
+    expect(secondCookie).not.toBe(cookie);
+
+    const firstStillValid = await rawHttpRequest(port, {
+      method: "GET",
+      path: "/api/requests/workspace",
+      headers: { host: loopbackHost, origin: publicOrigin, cookie }
+    });
+    expect(firstStillValid.statusCode).toBe(200);
+
+    const logoutMissingOrigin = await rawHttpRequest(port, {
+      method: "DELETE",
+      path: "/api/local-session",
+      headers: { host: loopbackHost, cookie }
+    });
+    expect(logoutMissingOrigin.statusCode).toBe(403);
+
+    const logout = await rawHttpRequest(port, {
+      method: "DELETE",
+      path: "/api/local-session",
+      headers: { host: loopbackHost, origin: publicOrigin, cookie }
+    });
+    expect(logout.statusCode).toBe(200);
+    expect(JSON.parse(logout.body)).toEqual({ authenticated: false });
+    const clearedSetCookie = Array.isArray(logout.headers["set-cookie"])
+      ? logout.headers["set-cookie"][0] ?? ""
+      : logout.headers["set-cookie"] ?? "";
+    expect(clearedSetCookie).toContain("Max-Age=0");
+    expect(clearedSetCookie).toContain("Secure");
+
+    const firstRevoked = await rawHttpRequest(port, {
+      method: "GET",
+      path: "/api/requests/workspace",
+      headers: { host: loopbackHost, origin: publicOrigin, cookie }
+    });
+    expect(firstRevoked.statusCode).toBe(401);
+
+    const secondStillValid = await rawHttpRequest(port, {
+      method: "GET",
+      path: "/api/requests/workspace",
+      headers: { host: loopbackHost, origin: publicOrigin, cookie: secondCookie }
+    });
+    expect(secondStillValid.statusCode).toBe(200);
+  });
+
+  it("mints non-Secure HttpOnly cookie from POST /api/local-session when publicOrigin is unset", async () => {
+    const handle = await startTestServer(loopbackConfig());
+    const port = serverPort(handle);
+    const origin = `http://127.0.0.1:${port}`;
+
+    const login = await fetch(`${origin}/api/local-session`, {
+      method: "POST",
+      headers: { origin, authorization: "Bearer secret-local-token" }
+    });
+    expect(login.status).toBe(200);
+    expect(login.headers.get("cache-control")).toBe("no-store");
+    expect(await login.json()).toEqual({ authenticated: true });
+    const setCookie = login.headers.get("set-cookie") ?? "";
+    expect(setCookie).toContain("HttpOnly");
+    expect(setCookie).toContain("SameSite=Strict");
+    expect(setCookie).not.toContain("; Secure");
+
+    const apiResponse = await fetch(`${origin}/api/requests/workspace`, {
+      headers: { cookie: cookieHeaderFromSetCookie(setCookie) }
+    });
+    expect(apiResponse.status).toBe(200);
+  });
+
+  it("supports default-port https publicOrigin and rejects mismatched explicit ports", async () => {
+    const publicOrigin = "https://example.ts.net";
+    const handle = await startTestServer(loopbackPublicOriginConfig(publicOrigin));
+    const port = serverPort(handle);
+
+    expect(
+      (
+        await rawHttpRequest(port, {
+          method: "GET",
+          path: "/api/health",
+          headers: { host: "example.ts.net", origin: publicOrigin }
+        })
+      ).statusCode
+    ).toBe(200);
+
+    expect(
+      (
+        await rawHttpRequest(port, {
+          method: "GET",
+          path: "/api/health",
+          headers: { host: "example.ts.net:443", origin: publicOrigin }
+        })
+      ).statusCode
+    ).toBe(200);
+
+    expect(
+      (
+        await rawHttpRequest(port, {
+          method: "GET",
+          path: "/api/health",
+          headers: { host: "example.ts.net:8443", origin: publicOrigin }
+        })
+      ).statusCode
+    ).toBe(403);
+  });
 });
 
 function loopbackConfig(): ResolvedLocalRuntimeConfig {
   return configWithPortZero(resolveLocalRuntimeConfig({ cwd: tempDir(), env: {} }));
+}
+
+function loopbackPublicOriginConfig(publicOrigin: string): ResolvedLocalRuntimeConfig {
+  return configWithPortZero(
+    resolveLocalRuntimeConfig({
+      cwd: tempDir(),
+      env: { CESTUS_LOCAL_PUBLIC_ORIGIN: publicOrigin }
+    })
+  );
 }
 
 function authRequiredConfig(): ResolvedLocalRuntimeConfig {
@@ -376,6 +770,50 @@ function fakeLanInterfaces(...addresses: readonly string[]): NodeJS.Dict<Network
         cidr: `${address}/24`
     }))
   };
+}
+
+function rawHttpRequest(
+  port: number,
+  input: {
+    readonly method: string;
+    readonly path: string;
+    readonly headers?: Record<string, string>;
+    readonly body?: string;
+  }
+): Promise<{
+  readonly statusCode: number | undefined;
+  readonly headers: Record<string, string | string[] | undefined>;
+  readonly body: string;
+}> {
+  return new Promise((resolve, reject) => {
+    const req = httpRequest(
+      {
+        method: input.method,
+        hostname: "127.0.0.1",
+        port,
+        path: input.path,
+        headers: input.headers
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk) => {
+          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        });
+        res.on("end", () => {
+          resolve({
+            statusCode: res.statusCode,
+            headers: res.headers,
+            body: Buffer.concat(chunks).toString("utf8")
+          });
+        });
+      }
+    );
+    req.on("error", reject);
+    if (input.body !== undefined) {
+      req.write(input.body);
+    }
+    req.end();
+  });
 }
 
 function responseFrom(request: ReturnType<typeof httpRequest>): Promise<{

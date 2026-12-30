@@ -173,6 +173,8 @@ function createMockApi(overrides: Partial<MagiApiClient> = {}): MagiApiClient {
   const evidenceWorkspace = sampleEvidenceWorkspace();
 
   return {
+    establishLocalSession: vi.fn(async () => ({ authenticated: true, status: 200 })),
+    clearLocalSession: vi.fn(async () => undefined),
     loadWorkspaceStatus: vi.fn(async () => ({
       state: "ready" as const,
       workspaceId: "ws_synth",
@@ -623,5 +625,135 @@ describe("MAGI Matisse Console end-to-end UI behavior", () => {
     if (typeof window.sessionStorage?.length === "number") {
       expect(window.sessionStorage.length).toBe(0);
     }
+  });
+
+  it("exchanges bearer token through POST /api/local-session in the token drawer without touching browser storage", async () => {
+    const calls: { url: string; method: string; authHeader: string | null; credentials?: RequestCredentials; body?: BodyInit | null }[] = [];
+    const fetcher = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const headers = new Headers(init?.headers);
+      const url = String(input);
+      calls.push({
+        url,
+        method: init?.method ?? "GET",
+        authHeader: headers.get("authorization"),
+        ...(init?.credentials === undefined ? {} : { credentials: init.credentials }),
+        body: init?.body ?? null
+      });
+      if (url.endsWith("/api/local-session")) {
+        return new Response(JSON.stringify({ authenticated: true }), {
+          status: 200,
+          headers: { "content-type": "application/json", "cache-control": "no-store" }
+        });
+      }
+      return new Response(JSON.stringify({ ok: true, backend: "running", workspaceState: "ready", authRequired: true }), {
+        status: 200,
+        headers: { "content-type": "application/json" }
+      });
+    }) as unknown as typeof fetch;
+
+    const client = createMagiApiClient({ baseUrl: "", fetcher });
+    const sessionRes = await client.establishLocalSession("disposable-drawer-token");
+    expect(sessionRes).toEqual({ authenticated: true, status: 200 });
+    expect(calls[0]).toEqual({
+      url: "/api/local-session",
+      method: "POST",
+      authHeader: "Bearer disposable-drawer-token",
+      credentials: "same-origin",
+      body: null
+    });
+
+    const establishLocalSession = vi.fn(async (_token: string) => ({ authenticated: true, status: 200 }));
+    const loadWorkspaceStatus = vi
+      .fn()
+      .mockResolvedValueOnce({ state: "unauthenticated" as const, authRequired: true })
+      .mockResolvedValue({
+        state: "ready" as const,
+        workspaceId: "ws_synth",
+        label: "Synthetic Corridor Investigation",
+        operatorLabel: "Operator One"
+      });
+    const api = createMockApi({ establishLocalSession, loadWorkspaceStatus });
+
+    render(<App api={api} />);
+
+    const authBanner = await screen.findByLabelText("Authentication required banner");
+    fireEvent.click(within(authBanner).getByRole("button", { name: "ENTER TOKEN" }));
+
+    const input = screen.getByPlaceholderText("PASTE LOCAL RUNTIME TOKEN") as HTMLInputElement;
+    fireEvent.change(input, { target: { value: "disposable-drawer-token" } });
+    fireEvent.click(screen.getByRole("button", { name: "APPLY TOKEN" }));
+
+    expect(input.value).toBe("");
+    await waitFor(() => {
+      expect(establishLocalSession).toHaveBeenCalledWith("disposable-drawer-token");
+    });
+    await waitFor(() => {
+      expect(screen.queryByLabelText("Authentication required banner")).not.toBeInTheDocument();
+    });
+    expect(window.location.href).not.toContain("disposable-drawer-token");
+    if (typeof window.localStorage?.length === "number") {
+      expect(window.localStorage.length).toBe(0);
+    }
+    if (typeof window.sessionStorage?.length === "number") {
+      expect(window.sessionStorage.length).toBe(0);
+    }
+  });
+
+  it("keeps the token drawer open with AUTH ERROR when POST /api/local-session rejects a token with 401", async () => {
+    const establishLocalSession = vi.fn(async () => ({
+      authenticated: false,
+      status: 401,
+      message: "Authentication is required for this local runtime route."
+    }));
+    const api = createMockApi({
+      establishLocalSession,
+      loadWorkspaceStatus: vi.fn(async () => ({ state: "unauthenticated" as const, authRequired: true }))
+    });
+
+    render(<App api={api} />);
+
+    const authBanner = await screen.findByLabelText("Authentication required banner");
+    fireEvent.click(within(authBanner).getByRole("button", { name: "ENTER TOKEN" }));
+
+    const input = screen.getByPlaceholderText("PASTE LOCAL RUNTIME TOKEN") as HTMLInputElement;
+    fireEvent.change(input, { target: { value: "rejected-token" } });
+    fireEvent.click(screen.getByRole("button", { name: "APPLY TOKEN" }));
+
+    expect(input.value).toBe("");
+    expect(await screen.findByText("AUTH ERROR")).toBeInTheDocument();
+    expect(screen.getByText("Authentication is required for this local runtime route.")).toBeInTheDocument();
+  });
+
+  it("calls DELETE /api/local-session when CLEAR TOKEN is clicked", async () => {
+    const deleteCalls: { url: string; method: string; credentials?: RequestCredentials }[] = [];
+    const fetcher = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      deleteCalls.push({
+        url: String(input),
+        method: init?.method ?? "GET",
+        ...(init?.credentials === undefined ? {} : { credentials: init.credentials })
+      });
+      return new Response(JSON.stringify({ authenticated: false }), {
+        status: 200,
+        headers: { "content-type": "application/json" }
+      });
+    }) as unknown as typeof fetch;
+
+    const client = createMagiApiClient({ baseUrl: "", fetcher });
+    await client.clearLocalSession();
+    expect(deleteCalls).toEqual([
+      { url: "/api/local-session", method: "DELETE", credentials: "same-origin" }
+    ]);
+
+    const clearLocalSession = vi.fn(async () => undefined);
+    const api = createMockApi({ clearLocalSession });
+    render(<App api={api} />);
+
+    const linkBtn = await screen.findByRole("button", { name: "LINK OK" });
+    fireEvent.click(linkBtn);
+    fireEvent.click(await screen.findByRole("button", { name: "CLEAR TOKEN" }));
+
+    await waitFor(() => {
+      expect(clearLocalSession).toHaveBeenCalledTimes(1);
+    });
   });
 });

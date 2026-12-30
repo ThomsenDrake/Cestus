@@ -299,4 +299,92 @@ describe("resolveLocalRuntimeConfig", () => {
     expect(config.http.authRequired).toBe(true);
     expect(config.http.devSeedEnabled).toBe(true);
   });
+
+  it("accepts and normalizes strict https publicOrigin values in loopback mode", () => {
+    expect(
+      resolveLocalRuntimeConfig({
+        cwd,
+        env: { CESTUS_LOCAL_PUBLIC_ORIGIN: "https://example.ts.net:8443" }
+      }).http.publicOrigin
+    ).toBe("https://example.ts.net:8443");
+
+    expect(
+      resolveLocalRuntimeConfig({
+        cwd,
+        env: { CESTUS_LOCAL_PUBLIC_ORIGIN: "https://example.ts.net" }
+      }).http.publicOrigin
+    ).toBe("https://example.ts.net");
+
+    expect(
+      resolveLocalRuntimeConfig({
+        cwd,
+        env: { CESTUS_LOCAL_PUBLIC_ORIGIN: "HTTPS://EXAMPLE.TS.NET:443" }
+      }).http.publicOrigin
+    ).toBe("https://example.ts.net");
+
+    expect(
+      resolveLocalRuntimeConfig({
+        cwd,
+        env: { CESTUS_LOCAL_PUBLIC_ORIGIN: "" }
+      }).http.publicOrigin
+    ).toBeUndefined();
+  });
+
+  it.each([
+    "http://example.ts.net:8443",
+    "ftp://example.ts.net",
+    "https://example.ts.net:8443/",
+    "https://example.ts.net:8443/cestus",
+    "https://example.ts.net:8443?x=1",
+    "https://example.ts.net:8443?",
+    "https://example.ts.net:8443#frag",
+    "https://example.ts.net:8443#",
+    ["https://", "operator", ":", "unused", "@example.ts.net:8443"].join(""),
+    "https://user@example.ts.net:8443",
+    "https://@example.ts.net:8443",
+    "https://*.ts.net:8443",
+    " https://example.ts.net:8443",
+    "https://example.ts.net:8443 ",
+    "   ",
+    "https://example.ts.net:",
+    "https://example.ts.net:08443",
+    "not-a-url"
+  ])("rejects invalid publicOrigin %s", (publicOrigin) => {
+    expect(() =>
+      resolveLocalRuntimeConfig({
+        cwd,
+        env: { CESTUS_LOCAL_PUBLIC_ORIGIN: publicOrigin }
+      })
+    ).toThrow("Local runtime publicOrigin must be a strict https:// origin");
+  });
+
+  it.each(["tailnet", "lan"] as const)(
+    "rejects publicOrigin when bindMode is %s",
+    (bindMode) => {
+      expect(() =>
+        resolveLocalRuntimeConfig({
+          cwd,
+          env: {
+            CESTUS_LOCAL_BIND: bindMode,
+            CESTUS_LOCAL_HOST: "100.101.102.103",
+            CESTUS_LOCAL_AUTH_TOKEN: "local-secret",
+            CESTUS_LOCAL_PUBLIC_ORIGIN: "https://example.ts.net:8443"
+          }
+        })
+      ).toThrow("Local runtime publicOrigin is only allowed in loopback bind mode");
+    }
+  );
+
+  it("rejects publicOrigin when loopback bind uses a non-loopback host override", () => {
+    expect(() =>
+      resolveLocalRuntimeConfig({
+        cwd,
+        env: {
+          CESTUS_LOCAL_HOST: "0.0.0.0",
+          CESTUS_LOCAL_AUTH_TOKEN: "local-secret",
+          CESTUS_LOCAL_PUBLIC_ORIGIN: "https://example.ts.net:8443"
+        }
+      })
+    ).toThrow("Local runtime publicOrigin requires a loopback bind host");
+  });
 });

@@ -4,24 +4,72 @@ import type { ResolvedLocalRuntimeConfig } from "./config.js";
 export const LOCAL_RUNTIME_SESSION_COOKIE_NAME = "cestus_local_runtime_session";
 const SESSION_TTL_MS = 8 * 60 * 60 * 1000;
 const BOOTSTRAP_TTL_MS = 10 * 60 * 1000;
+const MAX_ACTIVE_SESSIONS = 16;
 
-/** Process-local sessions expire on the server and are revoked by a restart. */
 export function createLocalRuntimeSessions(config: ResolvedLocalRuntimeConfig, now = Date.now) {
   let bootstrapCode: string | undefined = randomBytes(32).toString("base64url");
   const bootstrapExpiresAt = now() + BOOTSTRAP_TTL_MS;
-  let session: { value: string; expiresAt: number } | undefined;
+  const activeSessions = new Map<string, number>();
+
+  function pruneExpired(currentTime: number): void {
+    for (const [value, expiresAt] of activeSessions) {
+      if (currentTime >= expiresAt) {
+        activeSessions.delete(value);
+      }
+    }
+  }
+
+  function secureAttribute(): string {
+    return config.http.publicOrigin !== undefined ? "; Secure" : "";
+  }
+
+  function issueSessionCookie(): string {
+    const currentTime = now();
+    pruneExpired(currentTime);
+    while (activeSessions.size >= MAX_ACTIVE_SESSIONS) {
+      const oldestKey = activeSessions.keys().next().value;
+      if (oldestKey === undefined) break;
+      activeSessions.delete(oldestKey);
+    }
+    const value = randomBytes(32).toString("base64url");
+    activeSessions.set(value, currentTime + SESSION_TTL_MS);
+    return `${LOCAL_RUNTIME_SESSION_COOKIE_NAME}=${value}; Path=/; HttpOnly; SameSite=Strict${secureAttribute()}; Max-Age=${SESSION_TTL_MS / 1000}`;
+  }
+
+  function findActiveSession(candidate: string | undefined): string | undefined {
+    if (candidate === undefined || candidate.length === 0) return undefined;
+    const currentTime = now();
+    pruneExpired(currentTime);
+    let matched: string | undefined;
+    for (const value of activeSessions.keys()) {
+      if (safeEqual(candidate, value)) {
+        matched = value;
+      }
+    }
+    return matched;
+  }
+
   return {
     bootstrapCode,
     establish(code: string | undefined): string | undefined {
       if (!bootstrapCode || now() >= bootstrapExpiresAt || !safeEqual(code, bootstrapCode)) return undefined;
       bootstrapCode = undefined;
-      session = { value: randomBytes(32).toString("base64url"), expiresAt: now() + SESSION_TTL_MS };
-      return `${LOCAL_RUNTIME_SESSION_COOKIE_NAME}=${session.value}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${SESSION_TTL_MS / 1000}`;
+      return issueSessionCookie();
+    },
+    establishFromBearer(headers: Record<string, string | undefined>): string | undefined {
+      if (!authorizedLocalRuntimeRequest(config, headers)) return undefined;
+      return issueSessionCookie();
+    },
+    revoke(headers: Record<string, string | undefined>): string {
+      const matched = findActiveSession(cookieValue(headers, LOCAL_RUNTIME_SESSION_COOKIE_NAME));
+      if (matched !== undefined) {
+        activeSessions.delete(matched);
+      }
+      return `${LOCAL_RUNTIME_SESSION_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Strict${secureAttribute()}; Max-Age=0`;
     },
     authorized(headers: Record<string, string | undefined>): boolean {
       if (authorizedLocalRuntimeRequest(config, headers)) return true;
-      return session !== undefined && now() < session.expiresAt &&
-        safeEqual(cookieValue(headers, LOCAL_RUNTIME_SESSION_COOKIE_NAME), session.value);
+      return findActiveSession(cookieValue(headers, LOCAL_RUNTIME_SESSION_COOKIE_NAME)) !== undefined;
     }
   };
 }

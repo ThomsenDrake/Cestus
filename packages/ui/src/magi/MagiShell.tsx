@@ -19,7 +19,8 @@ export interface MagiShellProps {
   readonly rebuildingHelix: boolean;
   readonly onRebuildHelix: () => void;
   readonly hasAuthToken: boolean;
-  readonly onApplyAuthToken: (token: string | undefined) => void;
+  readonly authError?: string | undefined;
+  readonly onApplyAuthToken: (token: string | undefined) => void | boolean | Promise<void | boolean>;
   readonly onRefreshAll: () => void;
   readonly children: ReactNode;
 }
@@ -40,6 +41,7 @@ export function MagiShell({
   rebuildingHelix,
   onRebuildHelix,
   hasAuthToken,
+  authError,
   onApplyAuthToken,
   onRefreshAll,
   children
@@ -72,14 +74,17 @@ export function MagiShell({
   function handleSaveToken(event: React.FormEvent) {
     event.preventDefault();
     const cleaned = tokenDraft.trim();
-    onApplyAuthToken(cleaned.length > 0 ? cleaned : undefined);
     setTokenDraft("");
-    setConnOpen(false);
+    void Promise.resolve(onApplyAuthToken(cleaned.length > 0 ? cleaned : undefined)).then((ok) => {
+      if (ok !== false) {
+        setConnOpen(false);
+      }
+    });
   }
 
   function handleClearToken() {
     setTokenDraft("");
-    onApplyAuthToken(undefined);
+    void onApplyAuthToken(undefined);
   }
 
   return (
@@ -184,12 +189,18 @@ export function MagiShell({
               <button type="submit" className="btn btn-amber">
                 APPLY TOKEN
               </button>
-              {hasAuthToken ? (
+              {hasAuthToken || workspaceStatus.state === "ready" ? (
                 <button type="button" className="btn btn-wire" onClick={handleClearToken}>
                   CLEAR TOKEN
                 </button>
               ) : null}
             </form>
+            {authError ? (
+              <div role="alert" className="field">
+                <span className="slab slab-red">AUTH ERROR</span>
+                <span className="kv-val">{authError}</span>
+              </div>
+            ) : null}
           </div>
 
           <div className="row-wrap">

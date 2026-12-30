@@ -459,6 +459,61 @@ describe("local runtime config files", () => {
       sqlitePath: "compat/prr-ledger.sqlite"
     });
   });
+
+  it("writes, resolves, and preserves non-secret publicOrigin while redacting authToken", () => {
+    const cwd = tempDir();
+
+    const written = writeLocalRuntimeOnboardingConfig({
+      cwd,
+      env: {},
+      bindMode: "loopback",
+      port: 8790,
+      publicOrigin: "HTTPS://EXAMPLE.TS.NET:8443"
+    });
+    const resolved = resolveLocalRuntimeConfig({ cwd, env: {} });
+    const redacted = redactLocalRuntimeConfigFile(readLocalRuntimeConfigFile({ cwd, env: {} }));
+
+    expect(written.config.http?.publicOrigin).toBe("https://example.ts.net:8443");
+    expect(resolved.http.publicOrigin).toBe("https://example.ts.net:8443");
+    expect(redacted?.http?.publicOrigin).toBe("https://example.ts.net:8443");
+    expect(redacted?.http?.authToken).toBe("[redacted]");
+    expect(JSON.stringify(redacted)).not.toContain(written.config.http?.authToken ?? "missing-token");
+  });
+
+  it("rejects publicOrigin in onboarding config when bindMode is not loopback", () => {
+    const cwd = tempDir();
+    const configPath = join(cwd, ".cestus/local/runtime.config.json");
+
+    expect(() =>
+      writeLocalRuntimeOnboardingConfig({
+        cwd,
+        env: {},
+        bindMode: "tailnet",
+        host: "100.101.102.103",
+        publicOrigin: "https://example.ts.net:8443"
+      })
+    ).toThrow("Local runtime publicOrigin is only allowed in loopback bind mode");
+    expect(existsSync(configPath)).toBe(false);
+  });
+
+  it("rejects invalid publicOrigin in hand-authored config files", () => {
+    const cwd = tempDir();
+    const configPath = join(cwd, ".cestus/local/runtime.config.json");
+    mkdirSync(join(cwd, ".cestus/local"), { recursive: true });
+    writeFileSync(
+      configPath,
+      JSON.stringify({
+        http: {
+          bindMode: "loopback",
+          publicOrigin: "http://example.ts.net:8443"
+        }
+      })
+    );
+
+    expect(() => resolveLocalRuntimeConfig({ cwd, env: {} })).toThrow(
+      "Local runtime publicOrigin must be a strict https:// origin"
+    );
+  });
 });
 
 function tempDir(): string {

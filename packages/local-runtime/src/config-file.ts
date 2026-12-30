@@ -2,6 +2,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { isIP } from "node:net";
 import { dirname, isAbsolute, resolve } from "node:path";
+import { assertPublicOriginLoopbackOnly, parsePublicOrigin } from "./public-origin.js";
 import { assertTailnetAddress } from "./tailnet-address.js";
 
 export interface LocalRuntimeConfigFile {
@@ -17,6 +18,7 @@ export interface LocalRuntimeConfigFile {
     readonly host?: string;
     readonly port?: number;
     readonly bindMode?: "loopback" | "tailnet" | "lan";
+    readonly publicOrigin?: string;
     readonly authToken?: string;
     readonly devSeedEnabled?: boolean;
   };
@@ -38,6 +40,7 @@ export interface WriteLocalRuntimeOnboardingConfigInput {
   readonly bindMode: "loopback" | "tailnet" | "lan";
   readonly host?: string;
   readonly port?: number;
+  readonly publicOrigin?: string;
   readonly storageStrategy?: "repo-local" | "explicit-path" | "app-data" | "portable-workspace";
   readonly sqlitePath?: string;
   readonly appDataDir?: string;
@@ -235,17 +238,26 @@ function mergeHttpConfig(
   existing: LocalRuntimeConfigFile,
   input: WriteLocalRuntimeOnboardingConfigInput
 ): NonNullable<LocalRuntimeConfigFile["http"]> {
+  const { publicOrigin: existingPublicOrigin, ...existingHttpWithoutPublicOrigin } = existing.http ?? {};
+  const publicOrigin =
+    input.publicOrigin !== undefined
+      ? parsePublicOrigin(input.publicOrigin)
+      : input.bindMode === "loopback"
+        ? existingPublicOrigin
+        : undefined;
   const http: {
     host?: string;
     port?: number;
     bindMode: "loopback" | "tailnet" | "lan";
+    publicOrigin?: string;
     authToken?: string;
     devSeedEnabled?: boolean;
   } = {
-    ...(existing.http ?? {}),
+    ...existingHttpWithoutPublicOrigin,
     bindMode: input.bindMode,
     ...(input.host === undefined ? {} : { host: input.host }),
     ...(input.port === undefined ? {} : { port: input.port }),
+    ...(publicOrigin === undefined ? {} : { publicOrigin }),
     ...(input.devSeedEnabled === undefined ? {} : { devSeedEnabled: input.devSeedEnabled })
   };
 
@@ -313,11 +325,14 @@ function parseHttpConfig(
   record: Record<string, unknown>,
   path: string
 ): NonNullable<LocalRuntimeConfigFile["http"]> {
-  assertAllowedKeys(record, ["host", "port", "bindMode", "authToken", "devSeedEnabled"], "http");
+  assertAllowedKeys(record, ["host", "port", "bindMode", "publicOrigin", "authToken", "devSeedEnabled"], "http");
+  const rawPublicOrigin = parseOptionalString(record, "publicOrigin", path).publicOrigin;
+  const publicOrigin = rawPublicOrigin === undefined ? undefined : parsePublicOrigin(rawPublicOrigin);
   return Object.freeze({
     ...parseOptionalString(record, "host", path),
     ...parseOptionalPort(record, "port", path),
     ...parseOptionalEnum(record, "bindMode", path, ["loopback", "tailnet", "lan"]),
+    ...(publicOrigin === undefined ? {} : { publicOrigin }),
     ...parseOptionalString(record, "authToken", path),
     ...parseOptionalBoolean(record, "devSeedEnabled", path)
   });
@@ -488,11 +503,23 @@ function validateWritableConfig(config: LocalRuntimeConfigFile): void {
   if (config.http?.bindMode === "tailnet") {
     assertTailnetAddress(config.http.host);
   }
+
+  if (config.http?.publicOrigin !== undefined) {
+    parsePublicOrigin(config.http.publicOrigin);
+    assertPublicOriginLoopbackOnly(config.http.bindMode ?? "loopback", config.http.host ?? "127.0.0.1");
+  }
 }
 
 function validateOnboardingInput(input: WriteLocalRuntimeOnboardingConfigInput): void {
   if (input.bindMode === "tailnet") {
     assertTailnetAddress(input.host);
+  }
+  if (input.publicOrigin !== undefined) {
+    parsePublicOrigin(input.publicOrigin);
+    assertPublicOriginLoopbackOnly(
+      input.bindMode,
+      input.host ?? (input.bindMode === "loopback" ? "127.0.0.1" : "0.0.0.0")
+    );
   }
 }
 

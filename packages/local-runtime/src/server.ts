@@ -11,6 +11,7 @@ import { resolveLocalRuntimeConfig, type ResolvedLocalRuntimeConfig } from "./co
 import { observeServerWorkspace, unavailableWorkspaceDiagnostic } from "./server-workspace.js";
 import { createLocalRuntimeHttpHandler, type LocalRuntimeHttpHandler, type OntologyReaderForTest } from "./http-handler.js";
 import type { HelixGraphTransport } from "../../helix-contrib/src/index.js";
+import { assertPublicOriginLoopbackOnly, parsePublicOrigin } from "./public-origin.js";
 import { readStaticUiFile } from "./static-files.js";
 import { assertTailnetAddress, ipAddressesEquivalent, isTailnetAddress } from "./tailnet-address.js";
 
@@ -46,6 +47,11 @@ export async function startLocalRuntimeServer(
   const interfaces = input.networkInterfaces ?? networkInterfaces;
   assertTailnetAuthentication(config);
   assertTailnetHostAssigned(config, interfaces);
+  const normalizedPublicOrigin =
+    config.http.publicOrigin === undefined ? undefined : parsePublicOrigin(config.http.publicOrigin);
+  if (normalizedPublicOrigin !== undefined) {
+    assertPublicOriginLoopbackOnly(config.http.bindMode, config.http.host);
+  }
   if (!config.http.authRequired || !config.http.authToken?.trim()) {
     throw new Error("Local runtime requires authentication. Run local:runtime:configure first.");
   }
@@ -98,17 +104,35 @@ export async function startLocalRuntimeServer(
       response.setHeader("x-frame-options", "DENY");
       const path = pathnameFromRequestUrl(request.url);
       const headers = headersFrom(request);
-      const allowedOrigins = buildServerOrigins(config, server, interfaces);
-      const hostOrigin = new URL(`http://${headers.host}`).origin;
+      const originCheck = authorizeRequestOrigin(config, server, interfaces, headers, normalizedPublicOrigin);
       const origin = headers.origin;
-      if (!allowedOrigins.includes(hostOrigin) ||
-          (origin !== undefined && (origin !== hostOrigin || !allowedOrigins.includes(origin))) ||
-          headers["sec-fetch-site"] === "cross-site" || headers["sec-fetch-site"] === "same-site") {
+      if (!originCheck.allowed) {
         writeJsonDiagnostic(response, 403, "This browser origin is not authorized.", ["open the local runtime URL from the server output"]);
         return;
       }
       if (request.method === "GET" && path === "/api/local-session") {
         writeLocalSessionResponse(sessions, request, response);
+        return;
+      }
+      if (request.method === "POST" && path === "/api/local-session") {
+        writeBearerLocalSessionResponse(sessions, headers, response);
+        return;
+      }
+      if (request.method === "DELETE" && path === "/api/local-session") {
+        if (
+          !authorizedLocalRuntimeRequest(config, headers) &&
+          (origin === undefined || !originCheck.allowedMutationOrigins.includes(origin))
+        ) {
+          writeJsonDiagnostic(response, 403, "Browser mutations require the same origin.", ["reload Cestus from its session URL"]);
+          return;
+        }
+        writeResponse(
+          response,
+          200,
+          "application/json; charset=utf-8",
+          Buffer.from(JSON.stringify({ authenticated: false })),
+          { "set-cookie": sessions.revoke(headers) }
+        );
         return;
       }
 
@@ -120,7 +144,11 @@ export async function startLocalRuntimeServer(
           return;
         }
 
-        if (shouldReadRequestBody(request) && !authorizedLocalRuntimeRequest(config, headers) && origin !== hostOrigin) {
+        if (
+          shouldReadRequestBody(request) &&
+          !authorizedLocalRuntimeRequest(config, headers) &&
+          (origin === undefined || !originCheck.allowedMutationOrigins.includes(origin))
+        ) {
           writeJsonDiagnostic(response, 403, "Browser mutations require the same origin.", ["reload Cestus from its session URL"]);
           return;
         }
@@ -200,7 +228,7 @@ export async function startLocalRuntimeServer(
   const sessionBootstrapUrls =
     sessionBootstrapCode === undefined
       ? []
-      : buildSessionBootstrapUrls(config, server, sessionBootstrapCode, interfaces);
+      : buildSessionBootstrapUrls(config, server, sessionBootstrapCode, interfaces, normalizedPublicOrigin);
 
   return Object.freeze({
     config,
@@ -298,6 +326,104 @@ function writeLocalSessionResponse(
   writeRedirect(response, "/", { "set-cookie": setCookie });
 }
 
+function writeBearerLocalSessionResponse(
+  sessions: ReturnType<typeof createLocalRuntimeSessions>,
+  headers: Record<string, string | undefined>,
+  response: ServerResponse
+): void {
+  const setCookie = sessions.establishFromBearer(headers);
+  if (setCookie === undefined) {
+    writeJsonDiagnostic(response, 401, "Authentication is required for this local runtime route.", [
+      "provide the configured local runtime auth token"
+    ]);
+    return;
+  }
+  writeResponse(
+    response,
+    200,
+    "application/json; charset=utf-8",
+    Buffer.from(JSON.stringify({ authenticated: true })),
+    { "set-cookie": setCookie }
+  );
+}
+
+function authorizeRequestOrigin(
+  config: ResolvedLocalRuntimeConfig,
+  server: Server,
+  interfaces: () => NodeJS.Dict<NetworkInterfaceInfo[]>,
+  headers: Record<string, string | undefined>,
+  publicOrigin: string | undefined
+):
+  | { readonly allowed: false }
+  | { readonly allowed: true; readonly allowedMutationOrigins: readonly string[] } {
+  const secFetchSite = headers["sec-fetch-site"]?.trim().toLowerCase();
+  if (secFetchSite !== undefined && secFetchSite !== "same-origin" && secFetchSite !== "none") {
+    return { allowed: false };
+  }
+
+  const localOrigins = buildServerOrigins(config, server, interfaces);
+  const origin = headers.origin;
+  const httpHostUrl = parseHostHeader(headers.host, "http:");
+  const matchedLocalOrigin =
+    httpHostUrl !== undefined && localOrigins.includes(httpHostUrl.origin) ? httpHostUrl.origin : undefined;
+
+  if (publicOrigin === undefined) {
+    if (matchedLocalOrigin === undefined) {
+      return { allowed: false };
+    }
+    if (origin !== undefined && (origin !== matchedLocalOrigin || !localOrigins.includes(origin))) {
+      return { allowed: false };
+    }
+    return { allowed: true, allowedMutationOrigins: [matchedLocalOrigin] };
+  }
+
+  if (matchedLocalOrigin !== undefined) {
+    if (origin !== undefined && origin !== matchedLocalOrigin && origin !== publicOrigin) {
+      return { allowed: false };
+    }
+    return { allowed: true, allowedMutationOrigins: [matchedLocalOrigin, publicOrigin] };
+  }
+
+  const publicOriginUrl = new URL(publicOrigin);
+  const httpsHostUrl = parseHostHeader(headers.host, "https:");
+  if (httpsHostUrl !== undefined && httpsHostUrl.host === publicOriginUrl.host) {
+    if (origin !== undefined && origin !== publicOrigin) {
+      return { allowed: false };
+    }
+    return { allowed: true, allowedMutationOrigins: [publicOrigin] };
+  }
+
+  return { allowed: false };
+}
+
+function parseHostHeader(rawHost: string | undefined, protocol: "http:" | "https:"): URL | undefined {
+  if (
+    rawHost === undefined ||
+    rawHost.length === 0 ||
+    /[\s/\\?#@\x00-\x1f\x7f]/.test(rawHost) ||
+    rawHost.endsWith(":")
+  ) {
+    return undefined;
+  }
+  try {
+    const parsed = new URL(`${protocol}//${rawHost}`);
+    if (
+      parsed.protocol !== protocol ||
+      parsed.username !== "" ||
+      parsed.password !== "" ||
+      parsed.pathname !== "/" ||
+      parsed.search !== "" ||
+      parsed.hash !== "" ||
+      parsed.hostname.length === 0
+    ) {
+      return undefined;
+    }
+    return parsed;
+  } catch {
+    return undefined;
+  }
+}
+
 function buildServerOrigins(
   config: ResolvedLocalRuntimeConfig,
   server: Server,
@@ -326,13 +452,17 @@ function buildSessionBootstrapUrls(
   config: ResolvedLocalRuntimeConfig,
   server: Server,
   code: string,
-  interfaces: () => NodeJS.Dict<NetworkInterfaceInfo[]>
+  interfaces: () => NodeJS.Dict<NetworkInterfaceInfo[]>,
+  publicOrigin?: string
 ): readonly string[] {
   const address = server.address();
   const port = typeof address === "object" && address !== null ? address.port : config.http.port;
-  return browserHostsFor(config, interfaces).map(
+  const localUrls = browserHostsFor(config, interfaces).map(
     (host) => `http://${hostForUrl(host)}:${port}/api/local-session?code=${encodeURIComponent(code)}`
   );
+  return publicOrigin === undefined
+    ? localUrls
+    : [...localUrls, `${publicOrigin}/api/local-session?code=${encodeURIComponent(code)}`];
 }
 
 export function browserHostsFor(
