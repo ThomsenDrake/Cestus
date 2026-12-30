@@ -77,10 +77,11 @@ describe("MAGI Matisse Console visual & security contract", () => {
     expect(css).toContain("font-variant-numeric: tabular-nums;");
   });
 
-  it("forbids dangerouslySetInnerHTML and query-string bearer tokens across UI sources", () => {
+  it("forbids dangerouslySetInnerHTML, storage persistence, and query-string bearer tokens across UI sources", () => {
     for (const { file, content } of uiSources) {
       expect(content, `${file} must not use dangerouslySetInnerHTML`).not.toContain("dangerouslySetInnerHTML");
       expect(content, `${file} must not place bearer tokens in query strings`).not.toMatch(/[?&](?:token|auth|bearer)=/i);
+      expect(content, `${file} must not persist tokens in browser storage`).not.toMatch(/\b(?:localStorage|sessionStorage)\b/);
     }
   });
 });

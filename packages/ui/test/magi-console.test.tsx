@@ -617,6 +617,11 @@ describe("MAGI Matisse Console end-to-end UI behavior", () => {
     expect(calls[0]!.url).not.toContain("disposable-memory-token");
     expect(calls[0]!.authHeader).toBe("Bearer disposable-memory-token");
     expect(window.location.href).not.toContain("disposable-memory-token");
-    expect(window.localStorage.length).toBe(0);
+    if (typeof window.localStorage?.length === "number") {
+      expect(window.localStorage.length).toBe(0);
+    }
+    if (typeof window.sessionStorage?.length === "number") {
+      expect(window.sessionStorage.length).toBe(0);
+    }
   });
 });
