@@ -393,8 +393,18 @@ export function createLocalRuntimeHttpHandler(
 
     if (path.startsWith("/api/ontology/")) {
       const knowledgeMount = await humanMountResolver?.resolve({});
-      const knowledgeResponse = await handleKnowledgeHttpRoute({ request, actor: input.actor,
-        workspace: knowledgeMount?.ok ? knowledgeMount.workspace : undefined, processing: await documentProcessing, syncWorkspace, readKnowledge });
+      const knowledgeResponse = await handleKnowledgeHttpRoute({
+        request,
+        actor: input.actor,
+        workspace: knowledgeMount?.ok ? knowledgeMount.workspace : undefined,
+        processing: await documentProcessing,
+        syncWorkspace,
+        readKnowledge,
+        helixClient,
+        helixTransport,
+        resolveHelixDatabaseName,
+        helixEndpointUrl: input.config.helix?.url
+      });
       if (knowledgeResponse) return knowledgeResponse;
       const readAuthorized = input.ontologyReaderForTest !== undefined
         ? () => input.ontologyReaderForTest!({

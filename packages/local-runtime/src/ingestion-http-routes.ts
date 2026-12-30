@@ -149,9 +149,14 @@ export async function handleIngestionHttpRoute(
   }
 
   try {
-    const result = await method(runtimePayload(route, payload.value, input.actor) as never);
+    const validated = validateRuntimePayload(route, payload.value, input.actor);
+    if (!validated.ok) {
+      return json(validated.status, validated.error);
+    }
+    const result = await method(validated.value as never);
     if (result.ok && (route.runtimeMethod === "dryRunScan" || route.runtimeMethod === "approveRawImport" ||
-        route.runtimeMethod === "approveProviderParsing")) {
+        route.runtimeMethod === "approveProviderParsing" || route.runtimeMethod === "recomposeMistralOcr" ||
+        route.runtimeMethod === "reparseWorkbooks")) {
       const helixSync = await input.syncWorkspace?.(mount.workspace);
       if (helixSync !== undefined) return json(200, { ...result, helixSync });
     }
@@ -166,6 +171,85 @@ export async function handleIngestionHttpRoute(
       })
     );
   }
+}
+
+function validateRuntimePayload(
+  route: RuntimeRoute,
+  payload: Record<string, unknown>,
+  actor: CreateIngestionRuntimeInput["actor"]
+):
+  | { readonly ok: true; readonly value: Record<string, unknown> }
+  | { readonly ok: false; readonly status: 400 | 403; readonly error: { readonly ok: false; readonly error: IngestionRuntimeError } } {
+  if (route.runtimeMethod === "recomposeMistralOcr" || route.runtimeMethod === "reparseWorkbooks") {
+    if (actor.kind !== "human") {
+      return {
+        ok: false,
+        status: 403,
+        error: ingestionErrorBody({
+          code: "INGESTION_RUNTIME_INTERNAL",
+          message: "Extraction recovery requires a human actor.",
+          allowedRepairActions: ["sign in as an authenticated human operator"]
+        })
+      };
+    }
+    const allowed = route.runtimeMethod === "reparseWorkbooks"
+      ? ["sourceCollectionId", "evidenceId", "includePdfs"]
+      : ["sourceCollectionId", "evidenceId"];
+    if (Object.keys(payload).some((key) => !allowed.includes(key))) {
+      return {
+        ok: false,
+        status: 400,
+        error: ingestionErrorBody({
+          code: "INGESTION_RUNTIME_INTERNAL",
+          message: "Unsupported field in extraction recovery request.",
+          allowedRepairActions: ["send only optional evidenceId, sourceCollectionId, and includePdfs"]
+        })
+      };
+    }
+    if (payload.evidenceId !== undefined && (typeof payload.evidenceId !== "string" || !/^ev_[A-Za-z0-9_-]+$/.test(payload.evidenceId))) {
+      return {
+        ok: false,
+        status: 400,
+        error: ingestionErrorBody({
+          code: "INGESTION_RUNTIME_INTERNAL",
+          message: "Invalid evidenceId for extraction recovery.",
+          allowedRepairActions: ["provide a valid ev_ evidence identifier"]
+        })
+      };
+    }
+    if (payload.sourceCollectionId !== undefined && (typeof payload.sourceCollectionId !== "string" || !/^src_[A-Za-z0-9_-]+$/.test(payload.sourceCollectionId))) {
+      return {
+        ok: false,
+        status: 400,
+        error: ingestionErrorBody({
+          code: "INGESTION_RUNTIME_INTERNAL",
+          message: "Invalid sourceCollectionId for extraction recovery.",
+          allowedRepairActions: ["provide a valid src_ source collection identifier"]
+        })
+      };
+    }
+    if (payload.includePdfs !== undefined && typeof payload.includePdfs !== "boolean") {
+      return {
+        ok: false,
+        status: 400,
+        error: ingestionErrorBody({
+          code: "INGESTION_RUNTIME_INTERNAL",
+          message: "includePdfs must be a boolean.",
+          allowedRepairActions: ["pass includePdfs as true or false"]
+        })
+      };
+    }
+    return {
+      ok: true,
+      value: {
+        ...(payload.evidenceId === undefined ? {} : { evidenceId: payload.evidenceId }),
+        ...(payload.sourceCollectionId === undefined ? {} : { sourceCollectionId: payload.sourceCollectionId }),
+        ...(payload.includePdfs === undefined ? {} : { includePdfs: payload.includePdfs })
+      }
+    };
+  }
+
+  return { ok: true, value: runtimePayload(route, payload, actor) };
 }
 
 function runtimePayload(
@@ -201,6 +285,8 @@ type RuntimeRoute = {
     | "listJobs"
     | "readReview"
     | "runParseJobs"
+    | "recomposeMistralOcr"
+    | "reparseWorkbooks"
     | "listSources"
     | "retryJob"
     | "registerSource"
@@ -219,6 +305,12 @@ function routeFor(method: string, path: string): Route | undefined {
   }
   if (method === "POST" && path === "/api/ingestion/parse/run") {
     return { kind: "runtime", runtimeMethod: "runParseJobs", bodyKind: "json" };
+  }
+  if (method === "POST" && path === "/api/ingestion/ocr/recompose") {
+    return { kind: "runtime", runtimeMethod: "recomposeMistralOcr", bodyKind: "json" };
+  }
+  if (method === "POST" && path === "/api/ingestion/parse/reparse") {
+    return { kind: "runtime", runtimeMethod: "reparseWorkbooks", bodyKind: "json" };
   }
   if (method === "POST" && path === "/api/ingestion/resident-source-boundaries/discover") {
     return { kind: "resident-source-boundary", bodyKind: "json", action: "discover" };
