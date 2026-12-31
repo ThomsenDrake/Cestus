@@ -664,6 +664,59 @@ describe("startLocalRuntimeServer", () => {
       ).statusCode
     ).toBe(403);
   });
+
+  it("suppresses bootstrap URLs and rejects GET /api/local-session fail-closed when CESTUS_LOCAL_DISABLE_BOOTSTRAP_SESSION=1", async () => {
+    const base = resolveLocalRuntimeConfig({
+      cwd: tempDir(),
+      env: {
+        CESTUS_LOCAL_AUTH_TOKEN: "secret-daemon-token",
+        CESTUS_LOCAL_DISABLE_BOOTSTRAP_SESSION: "1"
+      }
+    });
+    const handle = await startTestServer(configWithPortZero(base));
+    const origin = `http://127.0.0.1:${serverPort(handle)}`;
+
+    expect(handle.sessionBootstrapUrl).toBeUndefined();
+    expect(handle.sessionBootstrapUrls).toEqual([]);
+
+    const getBootstrap = await fetch(`${origin}/api/local-session?code=anything`, {
+      redirect: "manual"
+    });
+    expect(getBootstrap.status).toBe(403);
+    expect(getBootstrap.headers.get("set-cookie")).toBeNull();
+
+    const postLogin = await fetch(`${origin}/api/local-session`, {
+      method: "POST",
+      headers: {
+        origin,
+        authorization: "Bearer secret-daemon-token"
+      }
+    });
+    expect(postLogin.status).toBe(200);
+    const cookie = (postLogin.headers.get("set-cookie") ?? "").split(";")[0]!;
+    expect(cookie).toContain("cestus_local_runtime_session=");
+
+    const cookieHealth = await fetch(`${origin}/api/requests/workspace`, {
+      headers: { cookie }
+    });
+    expect(cookieHealth.status).toBe(200);
+
+    const bearerRead = await fetch(`${origin}/api/requests/workspace`, {
+      headers: { authorization: "Bearer secret-daemon-token" }
+    });
+    expect(bearerRead.status).toBe(200);
+
+    const logout = await fetch(`${origin}/api/local-session`, {
+      method: "DELETE",
+      headers: { origin, cookie }
+    });
+    expect(logout.status).toBe(200);
+
+    const afterLogout = await fetch(`${origin}/api/requests/workspace`, {
+      headers: { cookie }
+    });
+    expect(afterLogout.status).toBe(401);
+  });
 });
 
 function loopbackConfig(): ResolvedLocalRuntimeConfig {

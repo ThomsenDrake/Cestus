@@ -12,6 +12,7 @@ import type {
   EvidenceOriginalResponse,
   EvidenceSearchResponse,
   HelixLagState,
+  HelixRebuildStatusDto,
   LocalSessionExchangeResult,
   MagiApiClient,
   OcrRecoveryResult,
@@ -119,6 +120,10 @@ export function createMagiApiClient(options: CreateMagiApiClientOptions = {}): M
     if (typeof record.message === "string" && record.message.trim()) return record.message;
     if (typeof record.diagnostic === "object" && record.diagnostic !== null) {
       const msg = (record.diagnostic as Record<string, unknown>).message;
+      if (typeof msg === "string" && msg.trim()) return msg;
+    }
+    if (typeof record.helixSync === "object" && record.helixSync !== null) {
+      const msg = (record.helixSync as Record<string, unknown>).message;
       if (typeof msg === "string" && msg.trim()) return msg;
     }
     if (typeof record.error === "object" && record.error !== null) {
@@ -476,6 +481,9 @@ export function createMagiApiClient(options: CreateMagiApiClientOptions = {}): M
 
     async loadOntologyWorkspace() {
       const res = await requestJson<unknown>("/api/ontology/workspace");
+      if (res.status === 401) {
+        return { authRequired: true };
+      }
       const lag = extractLag(res.status, res.body);
       if (lag) {
         return { lag };
@@ -494,6 +502,9 @@ export function createMagiApiClient(options: CreateMagiApiClientOptions = {}): M
 
     async loadOntologyKnowledge() {
       const res = await requestJson<KnowledgeWorkspaceDto>("/api/ontology/knowledge");
+      if (res.status === 401) {
+        return { authRequired: true };
+      }
       const lag = extractLag(res.status, res.body);
       if (lag) {
         return { lag };
@@ -511,14 +522,40 @@ export function createMagiApiClient(options: CreateMagiApiClientOptions = {}): M
     },
 
     async syncOntologyProjection() {
-      const res = await requestJson<{ readonly helixSync?: { readonly ok?: boolean } }>("/api/ontology/sync", {
+      const res = await requestJson<{ readonly helixSync?: { readonly ok?: boolean; readonly message?: string } }>("/api/ontology/sync", {
         method: "POST",
         body: {}
       });
       if (!res.ok || res.body.helixSync?.ok === false) {
+        return { ok: false, message: errorMessage(res.body, `Helix sync failed (HTTP ${res.status}).`) };
+      }
+      return { ok: true, message: "Helix projection synchronized." };
+    },
+
+    async rebuildOntologyProjection() {
+      const res = await requestJson<HelixRebuildStatusDto>("/api/ontology/rebuild", {
+        method: "POST",
+        body: {}
+      });
+      if (!res.ok) {
         return { ok: false, message: errorMessage(res.body, `Helix rebuild failed (HTTP ${res.status}).`) };
       }
-      return { ok: true, message: "Helix projection rebuilt and synchronized." };
+      return {
+        ok: true,
+        status: res.body,
+        ...(typeof res.body.message === "string" ? { message: res.body.message } : {})
+      };
+    },
+
+    async getOntologyRebuildStatus() {
+      const res = await requestJson<HelixRebuildStatusDto>("/api/ontology/rebuild");
+      if (res.status === 401) {
+        return { authRequired: true };
+      }
+      if (!res.ok) {
+        return { message: errorMessage(res.body, `Helix rebuild status unavailable (HTTP ${res.status}).`) };
+      }
+      return { status: res.body };
     },
 
     async queryConnectionPaths(input: ConnectionPathQueryInput) {

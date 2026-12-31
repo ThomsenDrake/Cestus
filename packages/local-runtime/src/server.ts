@@ -87,7 +87,8 @@ export async function startLocalRuntimeServer(
   }
   let closed = false;
   const sessions = createLocalRuntimeSessions(config);
-  const sessionBootstrapCode = sessions.bootstrapCode;
+  const bootstrapSessionDisabled = config.http.disableBootstrapSession === true;
+  const sessionBootstrapCode = bootstrapSessionDisabled ? undefined : sessions.bootstrapCode;
   function storageAvailable(): boolean {
     if (unavailable) return false;
     try {
@@ -111,6 +112,12 @@ export async function startLocalRuntimeServer(
         return;
       }
       if (request.method === "GET" && path === "/api/local-session") {
+        if (bootstrapSessionDisabled) {
+          writeJsonDiagnostic(response, 403, "Bootstrap session login via query string is disabled.", [
+            "sign in with POST /api/local-session using Authorization: Bearer"
+          ]);
+          return;
+        }
         writeLocalSessionResponse(sessions, request, response);
         return;
       }
@@ -229,16 +236,13 @@ export async function startLocalRuntimeServer(
     sessionBootstrapCode === undefined
       ? []
       : buildSessionBootstrapUrls(config, server, sessionBootstrapCode, interfaces, normalizedPublicOrigin);
+  const firstSessionBootstrapUrl = sessionBootstrapUrls[0];
 
   return Object.freeze({
     config,
     server,
-    ...(sessionBootstrapUrls.length === 0
-      ? {}
-      : {
-          sessionBootstrapUrl: sessionBootstrapUrls[0],
-          sessionBootstrapUrls: Object.freeze(sessionBootstrapUrls)
-        }),
+    ...(firstSessionBootstrapUrl === undefined ? {} : { sessionBootstrapUrl: firstSessionBootstrapUrl }),
+    sessionBootstrapUrls: Object.freeze(sessionBootstrapUrls),
     async close() {
       if (closed) {
         return;

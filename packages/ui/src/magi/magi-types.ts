@@ -62,6 +62,16 @@ export interface HelixLagState {
   readonly helixHighWaterMark?: number;
 }
 
+export interface HelixRebuildStatusDto {
+  readonly status: "idle" | "running" | "succeeded" | "failed";
+  readonly jobId?: string;
+  readonly startedAt?: string;
+  readonly completedAt?: string;
+  readonly revision?: number;
+  readonly message?: string;
+  readonly errorCode?: string;
+}
+
 export interface EvidenceSearchHit {
   readonly evidenceId: string;
   readonly extractionId: string;
@@ -272,12 +282,24 @@ export interface MagiApiClient {
   loadOntologyWorkspace(): Promise<{
     readonly workspace?: OntologyWorkspaceDto;
     readonly lag?: HelixLagState;
+    readonly authRequired?: boolean;
   }>;
   loadOntologyKnowledge(): Promise<{
     readonly knowledge?: KnowledgeWorkspaceDto;
     readonly lag?: HelixLagState;
+    readonly authRequired?: boolean;
   }>;
   syncOntologyProjection(): Promise<{ readonly ok: boolean; readonly message?: string }>;
+  rebuildOntologyProjection(): Promise<{
+    readonly ok: boolean;
+    readonly status?: HelixRebuildStatusDto;
+    readonly message?: string;
+  }>;
+  getOntologyRebuildStatus(): Promise<{
+    readonly status?: HelixRebuildStatusDto;
+    readonly authRequired?: boolean;
+    readonly message?: string;
+  }>;
   queryConnectionPaths(input: ConnectionPathQueryInput): Promise<{
     readonly data?: ConnectionPathsApiResponse;
     readonly lag?: HelixLagState;

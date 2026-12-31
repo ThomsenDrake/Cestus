@@ -1,12 +1,19 @@
+import { randomUUID } from "node:crypto";
 import {
+  HelixAppendOnlyError,
   HelixClient,
   HttpHelixGraphTransport,
   type HelixGraphTransport
 } from "../../helix-contrib/src/index.js";
 import {
+  HelixProjectionLagError,
+  HelixUnavailableError,
   readOntologyWorkspaceFromHelix,
+  rebuildHelixFromLedger,
   syncLedgerToHelix
 } from "../../ontology/src/helix-adapter.js";
+import { acquireWorkspaceHelixWriteLock } from "../../ontology/src/helix-workspace-lock.js";
+import { assertSecretSafeText } from "../../ontology/src/governance-policy.js";
 import {
   resolveEmbeddingCacheFromEnv,
   resolveLocalEmbeddingProviderFromEnv
@@ -51,7 +58,12 @@ import { handleDocumentProcessingHttpRoute } from "./document-processing-http-ro
 import { resolveCorpusDocument, resolveExternalDocumentSelection } from "./evidence-content.js";
 import type { LocalIngestionRuntimeFactory } from "./ingestion-runtime-factory.js";
 import { createDefaultOperatorStatusProviders } from "./operator-status-providers.js";
-import { handleKnowledgeHttpRoute, resolveExportableEntityContext } from "./knowledge-http-routes.js";
+import {
+  handleKnowledgeHttpRoute,
+  resolveExportableEntityContext,
+  type HelixRebuildJobStatus,
+  type WorkspaceProjectionRebuilder
+} from "./knowledge-http-routes.js";
 import { handleOntologyHttpRoute } from "./ontology-http-routes.js";
 import { handleOperatorStatusRoute } from "./operator-status-routes.js";
 import type { OperatorStatusProviderSet } from "./operator-status.js";
@@ -244,6 +256,91 @@ export function createLocalRuntimeHttpHandler(
     syncProjection && ((workspace) => syncProjection(workspace, false));
   const syncWorkspace = syncProjection === undefined ? undefined :
     (workspace: MountedWorkspace) => runAfterLedgerCommit(mount => syncProjection(mount, true), workspace);
+  const rebuildStates = new Map<string, HelixRebuildJobStatus>();
+  const rebuildWorkspace: WorkspaceProjectionRebuilder | undefined =
+    helixTransport === undefined
+      ? undefined
+      : {
+          getStatus(workspace) {
+            const key = JSON.stringify([workspace.workspaceId, resolveHelixDatabaseName(workspace)]);
+            return rebuildStates.get(key) ?? Object.freeze({ status: "idle" as const });
+          },
+          start(workspace) {
+            const databaseName = resolveHelixDatabaseName(workspace);
+            const key = JSON.stringify([workspace.workspaceId, databaseName]);
+            const current = rebuildStates.get(key);
+            if (current?.status === "running") {
+              return current;
+            }
+            const jobId = `rb_${randomUUID().replaceAll("-", "").slice(0, 16)}`;
+            const startedAt = runtimeNow();
+            const running: HelixRebuildJobStatus = Object.freeze({
+              status: "running",
+              jobId,
+              startedAt
+            });
+            rebuildStates.set(key, running);
+            void (async () => {
+              let releaseLock: (() => Promise<void>) | undefined;
+              try {
+                if (workspace.projectionCacheRoot !== undefined) {
+                  try {
+                    releaseLock = await acquireWorkspaceHelixWriteLock(workspace.projectionCacheRoot);
+                  } catch (error) {
+                    if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+                      throw Object.assign(
+                        new Error("Another Helix projection write holds this workspace lock. Retry after it finishes."),
+                        { rebuildErrorCode: "HELIX_LOCK_CONTENTION" }
+                      );
+                    }
+                    throw new Error("Projection root is not available for a Helix rebuild.", { cause: error });
+                  }
+                }
+                const embeddingProvider = resolveLocalEmbeddingProviderFromEnv(process.env);
+                const embeddingCache =
+                  embeddingProvider === undefined
+                    ? undefined
+                    : resolveEmbeddingCacheFromEnv(workspace.projectionCacheRoot, process.env);
+                const events = await workspace.ledger.readAll();
+                const rebuilt = await rebuildHelixFromLedger({
+                  transport: helixTransport,
+                  databaseName,
+                  events,
+                  blobStore: workspace.blobStore,
+                  derivativeStore: workspace.derivativeStore,
+                  ...(embeddingProvider === undefined ? {} : { embeddingProvider }),
+                  ...(embeddingCache === undefined ? {} : { embeddingCache })
+                });
+                rebuildStates.set(
+                  key,
+                  Object.freeze({
+                    status: "succeeded",
+                    jobId,
+                    startedAt,
+                    completedAt: runtimeNow(),
+                    revision: rebuilt.ledgerEventCount,
+                    message: `Helix projection rebuilt to revision ${rebuilt.ledgerEventCount}.`
+                  })
+                );
+              } catch (error) {
+                rebuildStates.set(
+                  key,
+                  Object.freeze({
+                    status: "failed",
+                    jobId,
+                    startedAt,
+                    completedAt: runtimeNow(),
+                    message: safeRebuildErrorMessage(error),
+                    errorCode: rebuildErrorCodeFor(error)
+                  })
+                );
+              } finally {
+                await releaseLock?.().catch(() => undefined);
+              }
+            })();
+            return running;
+          }
+        };
   const documentProcessing = humanMountResolver?.resolve({}).then(async mount => {
     if (!mount.ok) return undefined;
     const service = createDocumentProcessingService({
@@ -399,6 +496,7 @@ export function createLocalRuntimeHttpHandler(
         workspace: knowledgeMount?.ok ? knowledgeMount.workspace : undefined,
         processing: await documentProcessing,
         syncWorkspace,
+        rebuildWorkspace,
         readKnowledge,
         helixClient,
         helixTransport,
@@ -738,6 +836,42 @@ function diagnostic(message: string, allowedRepairActions: readonly string[]): {
       allowedRepairActions: Object.freeze([...allowedRepairActions])
     })
   });
+}
+
+function rebuildErrorCodeFor(error: unknown): string {
+  if (
+    typeof error === "object" &&
+    error !== null &&
+    "rebuildErrorCode" in error &&
+    typeof (error as { rebuildErrorCode?: unknown }).rebuildErrorCode === "string"
+  ) {
+    return (error as { rebuildErrorCode: string }).rebuildErrorCode;
+  }
+  if (error instanceof HelixUnavailableError) return "HELIX_UNAVAILABLE";
+  if (error instanceof HelixProjectionLagError) return "HELIX_PROJECTION_LAG";
+  if (error instanceof HelixAppendOnlyError) return "HELIX_APPEND_ONLY_ERROR";
+  return "HELIX_REBUILD_FAILED";
+}
+
+function safeRebuildErrorMessage(error: unknown): string {
+  const raw =
+    error instanceof Error && error.message.trim().length > 0
+      ? error.message.trim()
+      : "Helix projection rebuild failed.";
+  const redacted = raw
+    .replaceAll(/bearer\s+[a-z0-9._~+/=-]+/gi, "Bearer [redacted]")
+    .replaceAll(
+      /(token|secret|password|authorization|api_key|oauth|credential|private_key|session)(["'\s:=]+)[^\s"',;}]*/gi,
+      "$1$2[redacted]"
+    )
+    .replaceAll(/[\x00-\x1f\x7f]+/g, " ")
+    .slice(0, 500);
+  try {
+    assertSecretSafeText(redacted);
+    return redacted;
+  } catch {
+    return "Helix projection rebuild failed (diagnostic redacted).";
+  }
 }
 
 function json(status: number, body: unknown): LocalRuntimeResponse {

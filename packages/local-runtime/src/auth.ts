@@ -7,7 +7,10 @@ const BOOTSTRAP_TTL_MS = 10 * 60 * 1000;
 const MAX_ACTIVE_SESSIONS = 16;
 
 export function createLocalRuntimeSessions(config: ResolvedLocalRuntimeConfig, now = Date.now) {
-  let bootstrapCode: string | undefined = randomBytes(32).toString("base64url");
+  const bootstrapDisabled = config.http.disableBootstrapSession === true;
+  let bootstrapCode: string | undefined = bootstrapDisabled
+    ? undefined
+    : randomBytes(32).toString("base64url");
   const bootstrapExpiresAt = now() + BOOTSTRAP_TTL_MS;
   const activeSessions = new Map<string, number>();
 
@@ -52,7 +55,9 @@ export function createLocalRuntimeSessions(config: ResolvedLocalRuntimeConfig, n
   return {
     bootstrapCode,
     establish(code: string | undefined): string | undefined {
-      if (!bootstrapCode || now() >= bootstrapExpiresAt || !safeEqual(code, bootstrapCode)) return undefined;
+      if (bootstrapDisabled || !bootstrapCode || now() >= bootstrapExpiresAt || !safeEqual(code, bootstrapCode)) {
+        return undefined;
+      }
       bootstrapCode = undefined;
       return issueSessionCookie();
     },

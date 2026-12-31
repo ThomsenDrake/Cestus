@@ -40,6 +40,7 @@ export interface ResolvedLocalRuntimeConfig {
     readonly authRequired: boolean;
     readonly authToken?: string;
     readonly devSeedEnabled: boolean;
+    readonly disableBootstrapSession?: boolean;
   };
   readonly staticUi: {
     readonly distDir: string;
@@ -90,7 +91,8 @@ export function resolveLocalRuntimeConfig(
       ...(publicOrigin === undefined ? {} : { publicOrigin }),
       authRequired,
       ...(authToken === undefined ? {} : { authToken }),
-      devSeedEnabled: resolveDevSeedEnabled(env, configFile)
+      devSeedEnabled: resolveDevSeedEnabled(env, configFile),
+      disableBootstrapSession: resolveDisableBootstrapSession(env, configFile)
     },
     staticUi: {
       distDir: resolvePath(cwd, normalizeOptional(env.CESTUS_UI_DIST_DIR) ?? configFile?.staticUi?.distDir ?? "dist")
@@ -253,6 +255,24 @@ function resolveDevSeedEnabled(
     return envValue === "true";
   }
   return configFile?.http?.devSeedEnabled === true;
+}
+
+function resolveDisableBootstrapSession(
+  env: Record<string, string | undefined>,
+  configFile: LocalRuntimeConfigFile | undefined
+): boolean {
+  const envValue = normalizeOptional(env.CESTUS_LOCAL_DISABLE_BOOTSTRAP_SESSION);
+  if (envValue !== undefined) {
+    const normalized = envValue.toLowerCase();
+    if (normalized === "1" || normalized === "true") {
+      return true;
+    }
+    if (normalized === "0" || normalized === "false") {
+      return false;
+    }
+    throw new Error(`Invalid CESTUS_LOCAL_DISABLE_BOOTSTRAP_SESSION value: ${envValue}`);
+  }
+  return configFile?.http?.disableBootstrapSession === true;
 }
 
 function resolveHelixConfig(

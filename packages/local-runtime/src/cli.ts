@@ -270,14 +270,18 @@ export async function runLocalRuntimeCli(
     }
 
     if (command === "serve") {
+      const serveFlags = parseServeArgs(argv.slice(1));
       if (dependencies.serve !== undefined) {
         await dependencies.serve();
         return 0;
       }
 
+      const serveEnv = serveFlags.disableBootstrapSession
+        ? { ...(dependencies.env ?? process.env), CESTUS_LOCAL_DISABLE_BOOTSTRAP_SESSION: "1" }
+        : dependencies.env;
       const started = await startLocalRuntimeServer({
         ...(dependencies.cwd === undefined ? {} : { cwd: dependencies.cwd }),
-        ...(dependencies.env === undefined ? {} : { env: dependencies.env })
+        ...(serveEnv === undefined ? {} : { env: serveEnv })
       });
       stdout(
         `Cestus local runtime listening on http://${started.config.http.host}:${started.config.http.port}`
@@ -414,6 +418,7 @@ function parseConfigureArgs(argv: readonly string[]): ConfigureFlags {
     distDir?: string;
     logDir?: string;
     devSeedEnabled?: boolean;
+    disableBootstrapSession?: boolean;
     rotateAuthToken?: boolean;
     operatorLabel?: string;
   } = {
@@ -431,6 +436,14 @@ function parseConfigureArgs(argv: readonly string[]): ConfigureFlags {
     }
     if (arg === "--no-dev-seed") {
       options.devSeedEnabled = false;
+      continue;
+    }
+    if (arg === "--disable-bootstrap-session") {
+      options.disableBootstrapSession = true;
+      continue;
+    }
+    if (arg === "--no-disable-bootstrap-session") {
+      options.disableBootstrapSession = false;
       continue;
     }
     if (arg === "--rotate-auth-token") {
@@ -530,8 +543,25 @@ function parseConfigureArgs(argv: readonly string[]): ConfigureFlags {
     ...(options.distDir === undefined ? {} : { distDir: options.distDir }),
     ...(options.logDir === undefined ? {} : { logDir: options.logDir }),
     ...(options.devSeedEnabled === undefined ? {} : { devSeedEnabled: options.devSeedEnabled }),
+    ...(options.disableBootstrapSession === undefined
+      ? {}
+      : { disableBootstrapSession: options.disableBootstrapSession }),
     ...(options.rotateAuthToken === undefined ? {} : { rotateAuthToken: options.rotateAuthToken })
   };
+}
+
+function parseServeArgs(argv: readonly string[]): { readonly disableBootstrapSession: boolean } {
+  let disableBootstrapSession = false;
+  for (const arg of argv) {
+    if (arg === "--disable-bootstrap-session") {
+      disableBootstrapSession = true;
+      continue;
+    }
+    throw new Error(
+      arg.startsWith("--") ? `Unknown serve flag: ${arg}` : `Unexpected serve argument: ${arg}`
+    );
+  }
+  return { disableBootstrapSession };
 }
 
 function resolveConfigureFlags(

@@ -514,6 +514,24 @@ describe("local runtime config files", () => {
       "Local runtime publicOrigin must be a strict https:// origin"
     );
   });
+
+  it("writes, resolves, and preserves http.disableBootstrapSession", () => {
+    const cwd = tempDir();
+    const written = writeLocalRuntimeOnboardingConfig({
+      cwd,
+      env: {},
+      bindMode: "loopback",
+      disableBootstrapSession: true
+    });
+
+    expect(written.config.http?.disableBootstrapSession).toBe(true);
+    expect(resolveLocalRuntimeConfig({ cwd, env: {} }).http.disableBootstrapSession).toBe(true);
+    expect(
+      resolveLocalRuntimeConfig({ cwd, env: { CESTUS_LOCAL_DISABLE_BOOTSTRAP_SESSION: "0" } }).http
+        .disableBootstrapSession
+    ).toBe(false);
+    expect(redactLocalRuntimeConfigFile(written.config)?.http?.disableBootstrapSession).toBe(true);
+  });
 });
 
 function tempDir(): string {

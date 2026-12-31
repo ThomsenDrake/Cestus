@@ -65,4 +65,26 @@ describe("local browser session lifetime", () => {
     now = 8 * 60 * 60 * 1000 + 60 * 1000;
     expect(httpsSessions.authorized({ cookie: secondCookie })).toBe(false);
   });
+  it("suppresses bootstrap code generation when disableBootstrapSession is enabled while keeping bearer login intact", () => {
+    const daemonConfig = resolveLocalRuntimeConfig({
+      cwd: "/tmp/cestus-session-unit",
+      env: {
+        CESTUS_LOCAL_AUTH_TOKEN: "disposable-session-test",
+        CESTUS_LOCAL_DISABLE_BOOTSTRAP_SESSION: "1"
+      }
+    });
+    const sessions = createLocalRuntimeSessions(daemonConfig);
+    expect(sessions.bootstrapCode).toBeUndefined();
+    expect(sessions.establish(undefined)).toBeUndefined();
+    expect(sessions.establish("anything")).toBeUndefined();
+
+    const setCookie = sessions.establishFromBearer({
+      authorization: "Bearer disposable-session-test"
+    });
+    expect(setCookie).toContain("HttpOnly; SameSite=Strict");
+    const cookie = setCookie!.split(";")[0]!;
+    expect(sessions.authorized({ cookie })).toBe(true);
+    sessions.revoke({ cookie });
+    expect(sessions.authorized({ cookie })).toBe(false);
+  });
 });

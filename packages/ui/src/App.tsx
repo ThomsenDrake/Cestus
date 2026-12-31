@@ -19,6 +19,7 @@ import { createMagiApiClient } from "./magi/magi-api.js";
 import { MagiShell, type TriCoreSummary } from "./magi/MagiShell.js";
 import type {
   HelixLagState,
+  HelixRebuildStatusDto,
   MagiApiClient,
   MagiViewId,
   WorkspaceConnectionStatus
@@ -30,6 +31,7 @@ import { SpecialistsView } from "./magi/SpecialistsView.js";
 export interface AppProps {
   readonly api?: MagiApiClient;
   readonly initialView?: MagiViewId;
+  readonly rebuildPollIntervalMs?: number;
 }
 
 interface ParsedHash {
@@ -56,7 +58,7 @@ function parseHash(hash: string): ParsedHash {
   return { view: "corpus" };
 }
 
-export function App({ api: injectedApi, initialView }: AppProps = {}) {
+export function App({ api: injectedApi, initialView, rebuildPollIntervalMs = 2000 }: AppProps = {}) {
   const authTokenRef = useRef<string | undefined>(undefined);
   const [hasAuthToken, setHasAuthToken] = useState(false);
   const [authError, setAuthError] = useState<string | undefined>();
@@ -101,8 +103,10 @@ export function App({ api: injectedApi, initialView }: AppProps = {}) {
   const [ontologyWorkspace, setOntologyWorkspace] = useState<OntologyWorkspaceDto | undefined>();
   const [knowledgeWorkspace, setKnowledgeWorkspace] = useState<KnowledgeWorkspaceDto | undefined>();
   const [helixLag, setHelixLag] = useState<HelixLagState | undefined>();
-  const [rebuildingHelix, setRebuildingHelix] = useState(false);
+  const [rebuildStarting, setRebuildStarting] = useState(false);
+  const [rebuildStatus, setRebuildStatus] = useState<HelixRebuildStatusDto | undefined>();
   const [reloadEpoch, setReloadEpoch] = useState(0);
+  const rebuildingHelix = rebuildStarting || rebuildStatus?.status === "running";
 
   useEffect(() => {
     function onHashChange() {
@@ -161,10 +165,11 @@ export function App({ api: injectedApi, initialView }: AppProps = {}) {
   const loadPrrAndGraphState = useCallback(async () => {
     setRequestsLoading(true);
     setRequestsError(undefined);
-    const [prrResult, ontoResult, knowResult] = await Promise.allSettled([
+    const [prrResult, ontoResult, knowResult, rebuildResult] = await Promise.allSettled([
       api.loadRequestsWorkspace(),
       api.loadOntologyWorkspace(),
-      api.loadOntologyKnowledge()
+      api.loadOntologyKnowledge(),
+      api.getOntologyRebuildStatus()
     ]);
 
     if (prrResult.status === "fulfilled") {
@@ -175,22 +180,35 @@ export function App({ api: injectedApi, initialView }: AppProps = {}) {
       );
     }
 
+    let nextLag: HelixLagState | undefined;
     if (ontoResult.status === "fulfilled") {
-      if (ontoResult.value.lag) {
-        setHelixLag(ontoResult.value.lag);
+      if (ontoResult.value.authRequired) {
+        setOntologyWorkspace(undefined);
+      } else if (ontoResult.value.lag) {
+        nextLag = ontoResult.value.lag;
         setOntologyWorkspace(undefined);
       } else {
         setOntologyWorkspace(ontoResult.value.workspace);
-        setHelixLag(undefined);
       }
     }
 
     if (knowResult.status === "fulfilled") {
-      if (knowResult.value.lag) {
-        setHelixLag(knowResult.value.lag);
+      if (knowResult.value.authRequired) {
+        setKnowledgeWorkspace(undefined);
+      } else if (knowResult.value.lag) {
+        nextLag = nextLag ?? knowResult.value.lag;
         setKnowledgeWorkspace(undefined);
       } else {
         setKnowledgeWorkspace(knowResult.value.knowledge);
+      }
+    }
+    setHelixLag(nextLag);
+
+    if (rebuildResult.status === "fulfilled") {
+      if (rebuildResult.value.authRequired) {
+        setRebuildStatus(undefined);
+      } else if (rebuildResult.value.status) {
+        setRebuildStatus(rebuildResult.value.status);
       }
     }
     setRequestsLoading(false);
@@ -201,6 +219,74 @@ export function App({ api: injectedApi, initialView }: AppProps = {}) {
     void loadAgentState();
     void loadPrrAndGraphState();
   }, [loadWorkspaceAndCorpus, loadAgentState, loadPrrAndGraphState, reloadEpoch]);
+
+  const rebuildRunning = rebuildStatus?.status === "running" && workspaceStatus.state !== "unauthenticated";
+
+  useEffect(() => {
+    if (!rebuildRunning) {
+      return;
+    }
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    async function poll() {
+      try {
+        const res = await api.getOntologyRebuildStatus();
+        if (cancelled) return;
+        if (res.authRequired) {
+          setRebuildStatus(undefined);
+          return;
+        }
+        const job = res.status;
+        if (!job) {
+          setRebuildStatus(undefined);
+          const failureMessage = res.message;
+          if (failureMessage) {
+            setHelixLag((current) => ({
+              ...(current ?? {}),
+              lagging: true,
+              code: current?.code ?? "HELIX_UNAVAILABLE",
+              message: failureMessage
+            }));
+          }
+          return;
+        }
+        setRebuildStatus(job);
+        if (job.status === "running") {
+          timer = setTimeout(() => void poll(), rebuildPollIntervalMs);
+          return;
+        }
+        if (job.status === "succeeded") {
+          setHelixLag(undefined);
+          setReloadEpoch((epoch) => epoch + 1);
+        } else if (job.status === "failed") {
+          setHelixLag((current) => ({
+            ...(current ?? {}),
+            lagging: true,
+            code: job.errorCode === "HELIX_UNAVAILABLE" ? "HELIX_UNAVAILABLE" : (current?.code ?? "HELIX_PROJECTION_LAG"),
+            message: job.message ?? "Helix projection rebuild failed."
+          }));
+        }
+      } catch (error) {
+        if (cancelled) return;
+        setRebuildStatus(undefined);
+        setHelixLag((current) => ({
+          ...(current ?? {}),
+          lagging: true,
+          code: current?.code ?? "HELIX_UNAVAILABLE",
+          message: error instanceof Error ? error.message : "Helix projection rebuild failed."
+        }));
+      }
+    }
+
+    timer = setTimeout(() => void poll(), rebuildPollIntervalMs);
+    return () => {
+      cancelled = true;
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
+    };
+  }, [rebuildRunning, api, rebuildPollIntervalMs]);
 
   function handleSelectView(view: MagiViewId) {
     setActiveView(view);
@@ -236,6 +322,9 @@ export function App({ api: injectedApi, initialView }: AppProps = {}) {
       authTokenRef.current = undefined;
       setHasAuthToken(false);
       setAuthError(undefined);
+      setHelixLag(undefined);
+      setRebuildStarting(false);
+      setRebuildStatus(undefined);
       setReloadEpoch((epoch) => epoch + 1);
       return true;
     }
@@ -256,35 +345,66 @@ export function App({ api: injectedApi, initialView }: AppProps = {}) {
   }
 
   async function handleRebuildHelix() {
-    setRebuildingHelix(true);
+    if (rebuildingHelix) {
+      return;
+    }
+    setRebuildStarting(true);
     try {
-      const res = await api.syncOntologyProjection();
-      if (res.ok) {
+      const res = await api.rebuildOntologyProjection();
+      if (!res.ok) {
+        setHelixLag((current) => ({
+          ...(current ?? {}),
+          lagging: true,
+          code: current?.code ?? "HELIX_PROJECTION_LAG",
+          message: res.message ?? "Helix projection rebuild failed."
+        }));
+        return;
+      }
+      const job = res.status;
+      setRebuildStatus(job);
+      if (job?.status === "succeeded") {
         setHelixLag(undefined);
         setReloadEpoch((epoch) => epoch + 1);
-      } else {
-        setHelixLag({
+      } else if (job?.status === "failed") {
+        setHelixLag((current) => ({
+          ...(current ?? {}),
           lagging: true,
-          code: "HELIX_PROJECTION_LAG",
-          message: res.message ?? "Helix projection rebuild failed."
-        });
+          code: job.errorCode === "HELIX_UNAVAILABLE" ? "HELIX_UNAVAILABLE" : (current?.code ?? "HELIX_PROJECTION_LAG"),
+          message: job.message ?? res.message ?? "Helix projection rebuild failed."
+        }));
       }
+    } catch (error) {
+      setHelixLag((current) => ({
+        ...(current ?? {}),
+        lagging: true,
+        code: current?.code ?? "HELIX_PROJECTION_LAG",
+        message: error instanceof Error ? error.message : "Helix projection rebuild failed."
+      }));
     } finally {
-      setRebuildingHelix(false);
+      setRebuildStarting(false);
     }
   }
 
   const triCore = useMemo<TriCoreSummary>(() => {
-    const helixState: TriCoreSummary["helixState"] = helixLag?.lagging
-      ? "red"
-      : ontologyWorkspace?.status === "ready"
-        ? "green"
-        : "amber";
-    const helixValue = helixLag?.lagging
-      ? `503 ${helixLag.code === "HELIX_PROJECTION_LAG" ? "LAG" : "OFFLINE"}`
-      : ontologyWorkspace
-        ? `SYNCED · HWM ${ontologyWorkspace.sourceHighWaterMark}`
-        : "STANDBY";
+    const unauthenticated = workspaceStatus.state === "unauthenticated";
+    const helixState: TriCoreSummary["helixState"] = unauthenticated
+      ? "amber"
+      : rebuildingHelix
+        ? "amber"
+        : helixLag?.lagging
+          ? "red"
+          : ontologyWorkspace?.status === "ready"
+            ? "green"
+            : "amber";
+    const helixValue = unauthenticated
+      ? "AUTH REQ"
+      : rebuildingHelix
+        ? "REBUILDING..."
+        : helixLag?.lagging
+          ? `503 ${helixLag.code === "HELIX_PROJECTION_LAG" ? "LAG" : "OFFLINE"}`
+          : ontologyWorkspace
+            ? `SYNCED · HWM ${ontologyWorkspace.sourceHighWaterMark}`
+            : "STANDBY";
 
     const pendingApprovals = agentApprovals?.summary.pendingCount ?? agentStatus?.pendingApprovalCount ?? 0;
     const specialistsState: TriCoreSummary["specialistsState"] =
@@ -316,7 +436,7 @@ export function App({ api: injectedApi, initialView }: AppProps = {}) {
       governanceState,
       governanceValue
     };
-  }, [helixLag, ontologyWorkspace, agentApprovals, agentStatus, evidenceWorkspace, requestsWorkspace]);
+  }, [workspaceStatus.state, rebuildingHelix, helixLag, ontologyWorkspace, agentApprovals, agentStatus, evidenceWorkspace, requestsWorkspace]);
 
   return (
     <MagiShell
