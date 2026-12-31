@@ -228,7 +228,7 @@ export function MagiShell({
         </div>
       ) : null}
 
-      {helixLag?.lagging ? (
+      {workspaceStatus.state !== "unauthenticated" && helixLag?.lagging ? (
         <div role="alert" className="lag-banner" aria-label="Helix projection lag banner">
           <div className="lag-banner-left">
             <span className="slab slab-red">
@@ -247,6 +247,20 @@ export function MagiShell({
             onClick={onRebuildHelix}
           >
             {rebuildingHelix ? "REBUILDING PROJECTION..." : "REBUILD PROJECTION"}
+          </button>
+        </div>
+      ) : null}
+
+      {workspaceStatus.state !== "unauthenticated" && !helixLag?.lagging && rebuildingHelix ? (
+        <div role="status" className="lag-banner" aria-label="Helix projection rebuild status banner">
+          <div className="lag-banner-left">
+            <span className="slab slab-amber">REBUILDING</span>
+            <p className="lag-banner-msg">
+              Helix graph projection rebuild is running from the authoritative ledger.
+            </p>
+          </div>
+          <button type="button" className="btn btn-amber" disabled>
+            REBUILDING PROJECTION...
           </button>
         </div>
       ) : null}

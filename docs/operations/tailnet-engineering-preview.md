@@ -111,6 +111,15 @@ Security invariants for this pattern:
   operator-trusted at the same privilege boundary; otherwise dedicate a separate
   tailnet hostname (for example a dedicated node or Tailscale Services hostname)
   to Cestus.
+- For long-running `systemd` daemon deployments, set
+  `CESTUS_LOCAL_DISABLE_BOOTSTRAP_SESSION=1` (or configure
+  `--disable-bootstrap-session` / `http.disableBootstrapSession: true` in
+  `runtime.config.json`, or pass `--disable-bootstrap-session` to `serve`).
+  This prevents `local-runtime` from generating a single-use bootstrap code,
+  printing `/api/local-session?code=...` into stdout/`journalctl`, or accepting
+  query-string login on `GET /api/local-session` (which fails closed with HTTP
+  `403`), while keeping `POST /api/local-session`, `DELETE /api/local-session`,
+  and `Authorization: Bearer` authentication working normally.
 - Keep HelixDB (`127.0.0.1:6969`) and TEI (`127.0.0.1:8082`) strictly
   loopback-only. Do not expose HelixDB or TEI through `tailscale serve` or
   non-loopback bindings.

@@ -75,6 +75,21 @@ export async function resolveExportableEntityContext(workspace: MountedWorkspace
 
 export type WorkspaceProjectionSync = (workspace: MountedWorkspace) => ReturnType<typeof runAfterLedgerCommit>;
 
+export interface HelixRebuildJobStatus {
+  readonly status: "idle" | "running" | "succeeded" | "failed";
+  readonly jobId?: string;
+  readonly startedAt?: string;
+  readonly completedAt?: string;
+  readonly revision?: number;
+  readonly message?: string;
+  readonly errorCode?: string;
+}
+
+export interface WorkspaceProjectionRebuilder {
+  readonly getStatus: (workspace: MountedWorkspace) => HelixRebuildJobStatus;
+  readonly start: (workspace: MountedWorkspace) => HelixRebuildJobStatus;
+}
+
 const manualProposalRequest = z.object({
   decisionId: z.string().min(1).max(200),
   expectedRevision: z.number().int().nonnegative(),
@@ -139,6 +154,7 @@ export async function handleKnowledgeHttpRoute(input: {
   actor: ActorRef;
   processing: DocumentProcessingService | undefined;
   syncWorkspace?: WorkspaceProjectionSync | undefined;
+  rebuildWorkspace?: WorkspaceProjectionRebuilder | undefined;
   readKnowledge?: ReadWorkspaceKnowledge | undefined;
   helixClient?: HelixClient | undefined;
   helixTransport?: HelixGraphTransport | undefined;
@@ -152,6 +168,7 @@ export async function handleKnowledgeHttpRoute(input: {
     "/api/ontology/import-provider",
     "/api/ontology/propose-manual",
     "/api/ontology/sync",
+    "/api/ontology/rebuild",
     "/api/ontology/connection-paths",
     "/api/ontology/query-explain"
   ].includes(path)) return undefined;
@@ -168,7 +185,19 @@ export async function handleKnowledgeHttpRoute(input: {
       if (!input.readKnowledge) throw new KnowledgeGraphUnavailable("Helix projection is not configured.");
       return json(200, await input.readKnowledge(workspace, input.actor, service));
     }
+    if (input.request.method === "GET" && path === "/api/ontology/rebuild") {
+      if (!input.rebuildWorkspace) {
+        return json(503, { ok: false, code: "HELIX_UNAVAILABLE", message: "Helix projection is not configured." });
+      }
+      return json(200, input.rebuildWorkspace.getStatus(workspace));
+    }
     if (input.request.method !== "POST") return json(405, { ok: false, message: "Use the displayed review controls." });
+    if (path === "/api/ontology/rebuild") {
+      if (!input.rebuildWorkspace) {
+        return json(503, { ok: false, code: "HELIX_UNAVAILABLE", message: "Helix projection is not configured." });
+      }
+      return json(202, input.rebuildWorkspace.start(workspace));
+    }
     if (path === "/api/ontology/sync") {
       if (!input.syncWorkspace) return json(503, { ok: false, message: "Helix projection is not configured." });
       const helixSync = await input.syncWorkspace(workspace);

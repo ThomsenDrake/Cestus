@@ -1226,6 +1226,57 @@ describe("runLocalRuntimeCli", () => {
     expect(stdout).toEqual([]);
     expect(stderr.join("\n")).toContain("explicit-path storage requires a sqlitePath");
   });
+
+  it("configures --disable-bootstrap-session and rejects unknown serve flags", async () => {
+    const configureStdout: string[] = [];
+    const configStdout: string[] = [];
+    const stderr: string[] = [];
+    tempDir = mkdtempSync(join(tmpdir(), "cestus-cli-"));
+
+    const configureExit = await runLocalRuntimeCli(
+      ["configure", "--bind", "loopback", "--disable-bootstrap-session"],
+      {
+        cwd: tempDir,
+        env: {},
+        stdout: (line) => configureStdout.push(line),
+        stderr: (line) => stderr.push(line)
+      }
+    );
+    expect(configureExit).toBe(0);
+    expect(stderr).toEqual([]);
+    expect(configureStdout.join("\n")).toContain('"disableBootstrapSession": true');
+
+    const configExit = await runLocalRuntimeCli(["config"], {
+      cwd: tempDir,
+      env: {},
+      stdout: (line) => configStdout.push(line),
+      stderr: (line) => stderr.push(line)
+    });
+    expect(configExit).toBe(0);
+    expect(configStdout.join("\n")).toContain('"disableBootstrapSession": true');
+
+    const serveCalls: string[] = [];
+    const serveExit = await runLocalRuntimeCli(["serve", "--disable-bootstrap-session"], {
+      cwd: tempDir,
+      env: {},
+      stdout: () => undefined,
+      stderr: (line) => stderr.push(line),
+      serve: async () => {
+        serveCalls.push("serve");
+      }
+    });
+    expect(serveExit).toBe(0);
+    expect(serveCalls).toEqual(["serve"]);
+
+    const badServeExit = await runLocalRuntimeCli(["serve", "--unknown-flag"], {
+      cwd: tempDir,
+      env: {},
+      stdout: () => undefined,
+      stderr: (line) => stderr.push(line)
+    });
+    expect(badServeExit).toBe(1);
+    expect(stderr.join("\n")).toContain("Unknown serve flag: --unknown-flag");
+  });
 });
 
 async function eventTypes(config: ReturnType<typeof resolveLocalRuntimeConfig>): Promise<readonly string[]> {

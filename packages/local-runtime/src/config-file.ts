@@ -21,6 +21,7 @@ export interface LocalRuntimeConfigFile {
     readonly publicOrigin?: string;
     readonly authToken?: string;
     readonly devSeedEnabled?: boolean;
+    readonly disableBootstrapSession?: boolean;
   };
   readonly staticUi?: {
     readonly distDir?: string;
@@ -49,6 +50,7 @@ export interface WriteLocalRuntimeOnboardingConfigInput {
   readonly distDir?: string;
   readonly logDir?: string;
   readonly devSeedEnabled?: boolean;
+  readonly disableBootstrapSession?: boolean;
   readonly rotateAuthToken?: boolean;
   readonly operatorLabel?: string;
 }
@@ -252,13 +254,17 @@ function mergeHttpConfig(
     publicOrigin?: string;
     authToken?: string;
     devSeedEnabled?: boolean;
+    disableBootstrapSession?: boolean;
   } = {
     ...existingHttpWithoutPublicOrigin,
     bindMode: input.bindMode,
     ...(input.host === undefined ? {} : { host: input.host }),
     ...(input.port === undefined ? {} : { port: input.port }),
     ...(publicOrigin === undefined ? {} : { publicOrigin }),
-    ...(input.devSeedEnabled === undefined ? {} : { devSeedEnabled: input.devSeedEnabled })
+    ...(input.devSeedEnabled === undefined ? {} : { devSeedEnabled: input.devSeedEnabled }),
+    ...(input.disableBootstrapSession === undefined
+      ? {}
+      : { disableBootstrapSession: input.disableBootstrapSession })
   };
 
   return {
@@ -325,7 +331,11 @@ function parseHttpConfig(
   record: Record<string, unknown>,
   path: string
 ): NonNullable<LocalRuntimeConfigFile["http"]> {
-  assertAllowedKeys(record, ["host", "port", "bindMode", "publicOrigin", "authToken", "devSeedEnabled"], "http");
+  assertAllowedKeys(
+    record,
+    ["host", "port", "bindMode", "publicOrigin", "authToken", "devSeedEnabled", "disableBootstrapSession"],
+    "http"
+  );
   const rawPublicOrigin = parseOptionalString(record, "publicOrigin", path).publicOrigin;
   const publicOrigin = rawPublicOrigin === undefined ? undefined : parsePublicOrigin(rawPublicOrigin);
   return Object.freeze({
@@ -334,7 +344,8 @@ function parseHttpConfig(
     ...parseOptionalEnum(record, "bindMode", path, ["loopback", "tailnet", "lan"]),
     ...(publicOrigin === undefined ? {} : { publicOrigin }),
     ...parseOptionalString(record, "authToken", path),
-    ...parseOptionalBoolean(record, "devSeedEnabled", path)
+    ...parseOptionalBoolean(record, "devSeedEnabled", path),
+    ...parseOptionalBoolean(record, "disableBootstrapSession", path)
   });
 }
 

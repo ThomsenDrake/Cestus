@@ -387,4 +387,23 @@ describe("resolveLocalRuntimeConfig", () => {
       })
     ).toThrow("Local runtime publicOrigin requires a loopback bind host");
   });
+
+  it("resolves CESTUS_LOCAL_DISABLE_BOOTSTRAP_SESSION fail-closed with false default", () => {
+    expect(resolveLocalRuntimeConfig({ cwd, env: {} }).http.disableBootstrapSession).toBe(false);
+    expect(
+      resolveLocalRuntimeConfig({ cwd, env: { CESTUS_LOCAL_DISABLE_BOOTSTRAP_SESSION: "1" } }).http
+        .disableBootstrapSession
+    ).toBe(true);
+    expect(
+      resolveLocalRuntimeConfig({ cwd, env: { CESTUS_LOCAL_DISABLE_BOOTSTRAP_SESSION: "true" } }).http
+        .disableBootstrapSession
+    ).toBe(true);
+    expect(
+      resolveLocalRuntimeConfig({ cwd, env: { CESTUS_LOCAL_DISABLE_BOOTSTRAP_SESSION: "0" } }).http
+        .disableBootstrapSession
+    ).toBe(false);
+    expect(() =>
+      resolveLocalRuntimeConfig({ cwd, env: { CESTUS_LOCAL_DISABLE_BOOTSTRAP_SESSION: "maybe" } })
+    ).toThrow("Invalid CESTUS_LOCAL_DISABLE_BOOTSTRAP_SESSION value: maybe");
+  });
 });

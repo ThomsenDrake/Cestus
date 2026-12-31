@@ -374,7 +374,14 @@ function createMockApi(overrides: Partial<MagiApiClient> = {}): MagiApiClient {
         diagnostics: []
       } as never
     })),
-    syncOntologyProjection: vi.fn(async () => ({ ok: true, message: "Helix projection rebuilt." })),
+    syncOntologyProjection: vi.fn(async () => ({ ok: true, message: "Helix projection synchronized." })),
+    rebuildOntologyProjection: vi.fn(async () => ({
+      ok: true,
+      status: { status: "running" as const, jobId: "rb_mock_01", startedAt: "2026-10-15T12:00:00.000Z" }
+    })),
+    getOntologyRebuildStatus: vi.fn(async () => ({
+      status: { status: "idle" as const }
+    })),
     queryConnectionPaths: vi.fn(async () => ({
       data: {
         ok: true as const,
@@ -550,8 +557,27 @@ describe("MAGI Matisse Console end-to-end UI behavior", () => {
     });
   });
 
-  it("displays fail-closed 503 HELIX_PROJECTION_LAG banner and triggers rebuild via POST /api/ontology/sync", async () => {
-    const syncOntologyProjection = vi.fn(async () => ({ ok: true, message: "Helix projection rebuilt." }));
+  it("displays fail-closed 503 HELIX_PROJECTION_LAG banner, starts async POST /api/ontology/rebuild, polls GET /api/ontology/rebuild, and reloads on success", async () => {
+    const rebuildOntologyProjection = vi.fn(async () => ({
+      ok: true,
+      status: { status: "running" as const, jobId: "rb_poll_01", startedAt: "2026-10-15T12:00:00.000Z" }
+    }));
+    const getOntologyRebuildStatus = vi
+      .fn()
+      .mockResolvedValueOnce({ status: { status: "idle" as const } })
+      .mockResolvedValueOnce({
+        status: { status: "running" as const, jobId: "rb_poll_01", startedAt: "2026-10-15T12:00:00.000Z" }
+      })
+      .mockResolvedValue({
+        status: {
+          status: "succeeded" as const,
+          jobId: "rb_poll_01",
+          startedAt: "2026-10-15T12:00:00.000Z",
+          completedAt: "2026-10-15T12:00:02.000Z",
+          revision: 42,
+          message: "Helix projection rebuilt to revision 42."
+        }
+      });
     const loadOntologyWorkspace = vi
       .fn()
       .mockResolvedValueOnce({
@@ -578,10 +604,11 @@ describe("MAGI Matisse Console end-to-end UI behavior", () => {
     const api = createMockApi({
       loadOntologyWorkspace,
       loadOntologyKnowledge: vi.fn(async () => ({})),
-      syncOntologyProjection
+      rebuildOntologyProjection,
+      getOntologyRebuildStatus
     });
 
-    render(<App api={api} />);
+    render(<App api={api} rebuildPollIntervalMs={10} />);
 
     const banner = await screen.findByLabelText("Helix projection lag banner");
     expect(within(banner).getByText("503 HELIX_PROJECTION_LAG")).toBeInTheDocument();
@@ -589,11 +616,127 @@ describe("MAGI Matisse Console end-to-end UI behavior", () => {
 
     fireEvent.click(within(banner).getByRole("button", { name: "REBUILD PROJECTION" }));
     await waitFor(() => {
-      expect(syncOntologyProjection).toHaveBeenCalledTimes(1);
+      expect(rebuildOntologyProjection).toHaveBeenCalledTimes(1);
     });
     await waitFor(() => {
       expect(screen.queryByLabelText("Helix projection lag banner")).not.toBeInTheDocument();
     });
+    expect(await screen.findByText("SYNCED · HWM 42")).toBeInTheDocument();
+    expect(getOntologyRebuildStatus.mock.calls.length).toBeGreaterThanOrEqual(3);
+  });
+
+  it("surfaces exact secret-safe failure message when async Helix rebuild fails", async () => {
+    const rebuildOntologyProjection = vi.fn(async () => ({
+      ok: true,
+      status: { status: "running" as const, jobId: "rb_fail_01", startedAt: "2026-10-15T12:00:00.000Z" }
+    }));
+    const getOntologyRebuildStatus = vi
+      .fn()
+      .mockResolvedValueOnce({ status: { status: "idle" as const } })
+      .mockResolvedValue({
+        status: {
+          status: "failed" as const,
+          jobId: "rb_fail_01",
+          startedAt: "2026-10-15T12:00:00.000Z",
+          completedAt: "2026-10-15T12:00:01.000Z",
+          errorCode: "HELIX_LOCK_CONTENTION",
+          message: "Another Helix projection write holds this workspace lock. Retry after it finishes."
+        }
+      });
+    const api = createMockApi({
+      loadOntologyWorkspace: vi.fn(async () => ({
+        lag: {
+          lagging: true,
+          code: "HELIX_PROJECTION_LAG" as const,
+          message: "Helix projection lags authoritative ledger."
+        }
+      })),
+      loadOntologyKnowledge: vi.fn(async () => ({})),
+      rebuildOntologyProjection,
+      getOntologyRebuildStatus
+    });
+
+    render(<App api={api} rebuildPollIntervalMs={10} />);
+
+    const banner = await screen.findByLabelText("Helix projection lag banner");
+    fireEvent.click(within(banner).getByRole("button", { name: "REBUILD PROJECTION" }));
+
+    expect(
+      await screen.findByText(/Another Helix projection write holds this workspace lock/)
+    ).toBeInTheDocument();
+  });
+
+  it("reflects an already-running rebuild on initial authenticated load and polls until completion", async () => {
+    const getOntologyRebuildStatus = vi
+      .fn()
+      .mockResolvedValueOnce({
+        status: { status: "running" as const, jobId: "rb_refresh_01", startedAt: "2026-10-15T12:00:00.000Z" }
+      })
+      .mockResolvedValue({
+        status: {
+          status: "succeeded" as const,
+          jobId: "rb_refresh_01",
+          startedAt: "2026-10-15T12:00:00.000Z",
+          completedAt: "2026-10-15T12:00:05.000Z",
+          revision: 42
+        }
+      });
+    const api = createMockApi({
+      getOntologyRebuildStatus
+    });
+
+    render(<App api={api} rebuildPollIntervalMs={15} />);
+
+    expect(await screen.findByText("REBUILDING PROJECTION...")).toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.queryByText("REBUILDING PROJECTION...")).not.toBeInTheDocument();
+    });
+    expect(await screen.findByText("SYNCED · HWM 42")).toBeInTheDocument();
+  });
+
+  it("surfaces body.helixSync.message on HTTP 503 sync failures and does not misclassify HTTP 401 as 503 HELIX_UNAVAILABLE", async () => {
+    const fetcher = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/api/ontology/sync") && init?.method === "POST") {
+        return new Response(
+          JSON.stringify({
+            helixSync: {
+              ok: false,
+              stale: true,
+              message: "Helix investigative projection schema requires an explicit ledger rebuild."
+            }
+          }),
+          { status: 503, headers: { "content-type": "application/json" } }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          ok: false,
+          diagnostic: { message: "Authentication is required for this local runtime route." }
+        }),
+        { status: 401, headers: { "content-type": "application/json" } }
+      );
+    }) as unknown as typeof fetch;
+
+    const client = createMagiApiClient({ baseUrl: "", fetcher });
+
+    const syncRes = await client.syncOntologyProjection();
+    expect(syncRes).toEqual({
+      ok: false,
+      message: "Helix investigative projection schema requires an explicit ledger rebuild."
+    });
+
+    expect(await client.loadOntologyWorkspace()).toEqual({ authRequired: true });
+    expect(await client.loadOntologyKnowledge()).toEqual({ authRequired: true });
+    expect(await client.getOntologyRebuildStatus()).toEqual({ authRequired: true });
+
+    render(<App api={client} />);
+
+    expect(await screen.findByLabelText("Authentication required banner")).toBeInTheDocument();
+    expect(screen.queryByLabelText("Helix projection lag banner")).not.toBeInTheDocument();
+    expect(screen.queryByText(/503 HELIX_UNAVAILABLE/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/503 OFFLINE/)).not.toBeInTheDocument();
+    expect(screen.getByLabelText("Helix watermark status: AUTH REQ")).toBeInTheDocument();
   });
 
   it("sends bearer token strictly via Authorization header in memory and never in URLs or storage", async () => {
